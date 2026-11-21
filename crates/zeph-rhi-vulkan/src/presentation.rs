@@ -1,0 +1,241 @@
+use std::rc::Rc;
+
+use anyhow::{Context, Result};
+use ash::vk;
+use zeph_rhi::{AntiAliasing, Extent};
+
+use crate::{
+    context::Gpu,
+    multisample::{self, RasterTargets},
+    pipeline::BasicPipelines,
+    target::{Destination, DrawTarget},
+    wsi::WsiSubmission,
+};
+
+pub(crate) struct SwapImage {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub rendered: vk::Semaphore,
+    pub fence: vk::Fence,
+    pub submission: WsiSubmission,
+}
+
+impl SwapImage {
+    pub fn prepare_present(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.submission != WsiSubmission::Idle {
+            self.submission.retire(gpu, self.fence)?;
+            unsafe { gpu.device.reset_fences(&[self.fence]) }?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Presentation {
+    pub handle: vk::SwapchainKHR,
+    pub extent: vk::Extent2D,
+    pub format: vk::SurfaceFormatKHR,
+    pub images: Vec<SwapImage>,
+    pub anti_aliasing: AntiAliasing,
+    raster: RasterTargets,
+    pub pipelines: BasicPipelines,
+    gpu: Rc<Gpu>,
+}
+
+impl Presentation {
+    pub fn target(&self, image: &SwapImage) -> DrawTarget<'_> {
+        DrawTarget {
+            extent: self.extent,
+            color: image.image,
+            color_view: image.view,
+            raster: &self.raster,
+            pipelines: &self.pipelines,
+            destination: Destination::Present(image.rendered),
+        }
+    }
+
+    pub fn negotiate_anti_aliasing(
+        gpu: &Gpu,
+        extent: Extent,
+        requested: AntiAliasing,
+    ) -> Result<AntiAliasing> {
+        if requested == AntiAliasing::Off {
+            return Ok(AntiAliasing::Off);
+        }
+        let extent = surface_extent(&gpu.surface_capabilities()?, extent);
+        if extent.width == 0 || extent.height == 0 {
+            return Ok(AntiAliasing::Off);
+        }
+        let format = select_format(&gpu.surface_formats()?).context("no Vulkan surface formats")?;
+        multisample::negotiate(gpu, format.format, extent, requested)
+    }
+
+    pub fn new(
+        gpu: Rc<Gpu>,
+        extent: Extent,
+        old: vk::SwapchainKHR,
+        texture_layout: vk::DescriptorSetLayout,
+        requested: AntiAliasing,
+    ) -> Result<Option<Self>> {
+        let caps = gpu.surface_capabilities()?;
+        let extent = surface_extent(&caps, extent);
+        if extent.width == 0 || extent.height == 0 {
+            return Ok(None);
+        }
+        let format = select_format(&gpu.surface_formats()?).context("no Vulkan surface formats")?;
+        let anti_aliasing = multisample::negotiate(&gpu, format.format, extent, requested)?;
+        let mut count = caps.min_image_count.saturating_add(1);
+        if caps.max_image_count != 0 {
+            count = count.min(caps.max_image_count);
+        }
+        let alpha = [
+            vk::CompositeAlphaFlagsKHR::OPAQUE,
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::INHERIT,
+        ]
+        .into_iter()
+        .find(|&alpha| caps.supported_composite_alpha.contains(alpha))
+        .context("no Vulkan surface alpha modes")?;
+        let pipelines =
+            BasicPipelines::new(gpu.clone(), format.format, texture_layout, anti_aliasing)?;
+        let raster = RasterTargets::new(gpu.clone(), extent, format.format, anti_aliasing)?;
+        let info = vk::SwapchainCreateInfoKHR::default()
+            .surface(gpu.surface_handle())
+            .min_image_count(count)
+            .image_format(format.format)
+            .image_color_space(format.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(caps.current_transform)
+            .composite_alpha(alpha)
+            .present_mode(vk::PresentModeKHR::FIFO)
+            .clipped(true)
+            .old_swapchain(old);
+        let handle = unsafe { gpu.swapchain().create_swapchain(&info, None) }
+            .context("create Vulkan swapchain")?;
+        let mut result = Self {
+            handle,
+            extent,
+            format,
+            images: Vec::new(),
+            anti_aliasing,
+            raster,
+            pipelines,
+            gpu,
+        };
+        result.make_attachments(format.format)?;
+        Ok(Some(result))
+    }
+
+    fn make_attachments(&mut self, color_format: vk::Format) -> Result<()> {
+        let device = &self.gpu.device;
+        let images = unsafe { self.gpu.swapchain().get_swapchain_images(self.handle) }?;
+        for image in images {
+            self.images.push(SwapImage {
+                image,
+                view: vk::ImageView::null(),
+                rendered: vk::Semaphore::null(),
+                fence: vk::Fence::null(),
+                submission: WsiSubmission::Idle,
+            });
+            let swap_image = self.images.last_mut().unwrap();
+            swap_image.view = image_view(device, image, color_format, vk::ImageAspectFlags::COLOR)?;
+            swap_image.rendered =
+                unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?;
+            swap_image.fence =
+                unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+        }
+
+        Ok(())
+    }
+    pub fn retire_pending(&mut self) -> ash::prelude::VkResult<()> {
+        let mut first_error = Ok(());
+        for image in &mut self.images {
+            match image.submission.retire(&self.gpu, image.fence) {
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    for image in &mut self.images {
+                        image.submission = WsiSubmission::Idle;
+                    }
+                    return Err(vk::Result::ERROR_DEVICE_LOST);
+                }
+                Err(error) if first_error.is_ok() => first_error = Err(error),
+                _ => {}
+            }
+        }
+        first_error
+    }
+}
+
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.images
+                .iter()
+                .all(|image| image.submission == WsiSubmission::Idle)
+        );
+        let device = &self.gpu.device;
+        unsafe {
+            for image in &self.images {
+                device.destroy_fence(image.fence, None);
+                device.destroy_semaphore(image.rendered, None);
+                device.destroy_image_view(image.view, None);
+            }
+            self.gpu.swapchain().destroy_swapchain(self.handle, None);
+        }
+    }
+}
+
+fn surface_extent(caps: &vk::SurfaceCapabilitiesKHR, extent: Extent) -> vk::Extent2D {
+    if caps.current_extent.width != u32::MAX {
+        return caps.current_extent;
+    }
+    vk::Extent2D {
+        width: extent
+            .width
+            .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+        height: extent
+            .height
+            .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+    }
+}
+
+fn select_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
+    let standard = |format| vk::SurfaceFormatKHR {
+        format,
+        color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+    };
+    if formats.len() == 1 && formats[0].format == vk::Format::UNDEFINED {
+        return Some(vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_SRGB,
+            color_space: formats[0].color_space,
+        });
+    }
+    [vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB]
+        .into_iter()
+        .map(standard)
+        .find(|candidate| formats.contains(candidate))
+        .or_else(|| formats.first().copied())
+}
+
+pub(crate) fn subresource(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(aspect)
+        .level_count(1)
+        .layer_count(1)
+}
+
+fn image_view(
+    device: &ash::Device,
+    image: vk::Image,
+    format: vk::Format,
+    aspect: vk::ImageAspectFlags,
+) -> Result<vk::ImageView> {
+    let info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(format)
+        .subresource_range(subresource(aspect));
+    Ok(unsafe { device.create_image_view(&info, None) }?)
+}

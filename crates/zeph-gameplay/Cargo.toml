@@ -1,0 +1,12 @@
+[package]
+name = "zeph-gameplay"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+reload = ["dep:libloading", "dep:tempfile"]
+
+[dependencies]
+libloading = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }

@@ -1,0 +1,19 @@
+[package]
+name = "zeph-rhi-vulkan"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+anyhow.workspace = true
+ash.workspace = true
+ash-window.workspace = true
+bytemuck.workspace = true
+raw-window-handle.workspace = true
+winit.workspace = true
+zeph-rhi.workspace = true
+zeph-profile.workspace = true
+
+[build-dependencies]
+naga.workspace = true
+zeph-rhi.workspace = true

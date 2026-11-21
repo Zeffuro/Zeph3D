@@ -1,0 +1,17 @@
+[package]
+name = "zeph-gameplay-module"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+fast = []
+abi-mismatch = []
+restore-failure = []
+invalid-command = []
+
+[dependencies]
+zeph-gameplay = { path = "../zeph-gameplay", default-features = false }

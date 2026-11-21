@@ -1,0 +1,17 @@
+[package]
+name = "zeph-wasm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+zeph-asset.workspace = true
+wasmtime.workspace = true
+
+[dev-dependencies]
+wat = "1"
+
+[[bench]]
+name = "startup"
+harness = false

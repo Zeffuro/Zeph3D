@@ -1,0 +1,24 @@
+[package]
+name = "zeph-scene"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+gameplay-reload = ["zeph-gameplay/reload"]
+luau = ["dep:zeph-luau"]
+luau-jit = ["luau", "zeph-luau/jit"]
+wasm = ["dep:zeph-wasm"]
+
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+zeph-ecs.workspace = true
+zeph-gameplay.workspace = true
+zeph-luau = { workspace = true, optional = true }
+zeph-physics.workspace = true
+zeph-schedule.workspace = true
+zeph-wasm = { workspace = true, optional = true }
+
+[dev-dependencies]
+wat = "1"

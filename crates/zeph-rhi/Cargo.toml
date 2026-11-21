@@ -1,0 +1,10 @@
+[package]
+name = "zeph-rhi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+zeph-render-graph.workspace = true

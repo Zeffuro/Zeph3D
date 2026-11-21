@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "source": "textured.slang",
+  "entry_points": [
+    { "name": "vertex_main", "stage": "vertex" },
+    { "name": "fragment_main", "stage": "fragment" }
+  ],
+  "bindings": [
+    { "name": "albedo", "set": 1, "binding": 0, "kind": "sampled_texture_2d_float4" },
+    { "name": "albedo_sampler", "set": 1, "binding": 1, "kind": "sampler" },
+    {
+      "name": "material", "set": 1, "binding": 2, "kind": "uniform_buffer",
+      "uniform": {
+        "size": 32,
+        "alignment": 16,
+        "fields": [
+          { "name": "tint", "type": "float4", "offset": 0, "size": 16 },
+          { "name": "uv_scale", "type": "float2", "offset": 16, "size": 8 },
+          { "name": "uv_bias", "type": "float2", "offset": 24, "size": 8 }
+        ]
+      }
+    }
+  ]
+}

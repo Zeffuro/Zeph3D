@@ -1,0 +1,221 @@
+use std::any::type_name;
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+
+use zeph_ecs::{
+    AliasedQuery, Component, EntityError, EntityId, PairQuery, Query, SharedAccess, World,
+};
+
+use crate::{Access, AccessKind, AccessMode, SystemTime};
+
+#[derive(Debug)]
+pub enum SystemError {
+    Undeclared {
+        kind: AccessKind,
+        mode: AccessMode,
+        type_name: &'static str,
+    },
+    MissingResource(&'static str),
+    Entity(EntityError),
+    AliasedQuery(AliasedQuery),
+    Execution(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl fmt::Display for SystemError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Undeclared {
+                kind,
+                mode,
+                type_name,
+            } => write!(
+                formatter,
+                "undeclared {kind:?} {mode:?} access to {type_name}"
+            ),
+            Self::MissingResource(name) => write!(formatter, "missing resource {name}"),
+            Self::Entity(error) => error.fmt(formatter),
+            Self::AliasedQuery(error) => error.fmt(formatter),
+            Self::Execution(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for SystemError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Entity(error) => Some(error),
+            Self::AliasedQuery(error) => Some(error),
+            Self::Execution(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<EntityError> for SystemError {
+    fn from(error: EntityError) -> Self {
+        Self::Entity(error)
+    }
+}
+
+impl From<AliasedQuery> for SystemError {
+    fn from(error: AliasedQuery) -> Self {
+        Self::AliasedQuery(error)
+    }
+}
+
+pub struct Resources {
+    world: World,
+    entity: EntityId,
+}
+
+impl Default for Resources {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Resources {
+    pub fn new() -> Self {
+        let mut world = World::new();
+        let entity = world.spawn(());
+        Self { world, entity }
+    }
+
+    pub fn insert<T: Component>(&mut self, value: T) {
+        self.world
+            .insert(self.entity, value)
+            .expect("resource entity is live");
+    }
+
+    pub fn get<T: Component>(&self) -> Option<impl Deref<Target = T> + '_> {
+        self.world.get::<T>(self.entity).ok()
+    }
+
+    pub fn get_mut<T: Component>(&mut self) -> Option<impl DerefMut<Target = T> + '_> {
+        self.world.get_mut::<T>(self.entity).ok()
+    }
+
+    pub(crate) fn share(&mut self) -> SharedResources<'_> {
+        SharedResources {
+            world: self.world.shared_access(),
+            entity: self.entity,
+        }
+    }
+}
+
+pub(crate) struct SharedResources<'a> {
+    world: SharedAccess<'a>,
+    entity: EntityId,
+}
+
+pub struct SystemContext<'a> {
+    pub components: ComponentAccess<'a>,
+    pub resources: ResourceAccess<'a>,
+    time: SystemTime,
+}
+
+impl<'a> SystemContext<'a> {
+    pub(crate) fn new(
+        world: &'a SharedAccess<'a>,
+        resources: &'a SharedResources<'a>,
+        access: &'a Access,
+        time: SystemTime,
+    ) -> Self {
+        Self {
+            components: ComponentAccess { world, access },
+            resources: ResourceAccess { resources, access },
+            time,
+        }
+    }
+
+    pub fn time(&self) -> SystemTime {
+        self.time
+    }
+}
+
+pub struct ComponentAccess<'a> {
+    world: &'a SharedAccess<'a>,
+    access: &'a Access,
+}
+
+impl ComponentAccess<'_> {
+    pub fn get<T: Component>(
+        &mut self,
+        entity: EntityId,
+    ) -> Result<impl Deref<Target = T> + '_, SystemError> {
+        self.access
+            .require::<T>(AccessKind::Component, AccessMode::Read)?;
+        Ok(self.world.get::<T>(entity)?)
+    }
+
+    pub fn get_mut<T: Component>(
+        &mut self,
+        entity: EntityId,
+    ) -> Result<impl DerefMut<Target = T> + '_, SystemError> {
+        self.access
+            .require::<T>(AccessKind::Component, AccessMode::Write)?;
+        Ok(self.world.get_mut::<T>(entity)?)
+    }
+
+    pub fn query<T: Component>(&mut self) -> Result<Query<'_, T>, SystemError> {
+        self.access
+            .require::<T>(AccessKind::Component, AccessMode::Read)?;
+        Ok(self.world.query())
+    }
+
+    pub fn query_pair<A: Component, B: Component>(
+        &mut self,
+    ) -> Result<PairQuery<'_, A, B>, SystemError> {
+        self.access
+            .require::<A>(AccessKind::Component, AccessMode::Read)?;
+        self.access
+            .require::<B>(AccessKind::Component, AccessMode::Read)?;
+        Ok(self.world.query_pair())
+    }
+
+    pub fn for_each_mut<T: Component>(
+        &mut self,
+        visit: impl FnMut(EntityId, &mut T),
+    ) -> Result<(), SystemError> {
+        self.access
+            .require::<T>(AccessKind::Component, AccessMode::Write)?;
+        self.world.for_each_mut(visit);
+        Ok(())
+    }
+
+    pub fn for_each_read_write<R: Component, W: Component>(
+        &mut self,
+        visit: impl FnMut(EntityId, &R, &mut W),
+    ) -> Result<(), SystemError> {
+        self.access
+            .require::<R>(AccessKind::Component, AccessMode::Read)?;
+        self.access
+            .require::<W>(AccessKind::Component, AccessMode::Write)?;
+        Ok(self.world.for_each_read_write(visit)?)
+    }
+}
+
+pub struct ResourceAccess<'a> {
+    resources: &'a SharedResources<'a>,
+    access: &'a Access,
+}
+
+impl ResourceAccess<'_> {
+    pub fn get<T: Component>(&mut self) -> Result<impl Deref<Target = T> + '_, SystemError> {
+        self.access
+            .require::<T>(AccessKind::Resource, AccessMode::Read)?;
+        self.resources
+            .world
+            .get::<T>(self.resources.entity)
+            .map_err(|_| SystemError::MissingResource(type_name::<T>()))
+    }
+
+    pub fn get_mut<T: Component>(&mut self) -> Result<impl DerefMut<Target = T> + '_, SystemError> {
+        self.access
+            .require::<T>(AccessKind::Resource, AccessMode::Write)?;
+        self.resources
+            .world
+            .get_mut::<T>(self.resources.entity)
+            .map_err(|_| SystemError::MissingResource(type_name::<T>()))
+    }
+}

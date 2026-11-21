@@ -1,0 +1,387 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use super::rapier::dynamics::{SoftBodySet, SoftBodyTearEvent};
+use super::rapier::parry::query::RayIntersection;
+use super::rapier::pipeline::PhysicsWorld as Backend;
+use super::rapier::prelude::{
+    ActiveEvents, Collider, ColliderHandle, ColliderSet, CollisionEvent, ContactPair, EventHandler,
+    Group, InteractionGroups, InteractionTestMode, QueryFilter, Ray, RigidBodyBuilder,
+    RigidBodyHandle, RigidBodySet,
+};
+use super::{BodyDesc, BodyState, RayHit, Rotation, Shape, VecN};
+use crate::{
+    BodyHandle, BodyKind, CollisionLayers, ContactEvent, ContactKind, Identity, PhysicsError,
+    ShapeHandle, next_world,
+};
+
+/// A fixed-step rigid body simulation. Handles and contact events are local to the world.
+pub struct PhysicsWorld {
+    id: u64,
+    next_serial: u64,
+    backend: Backend,
+    query_dirty: bool,
+    collector: EventCollector,
+    contacts: BTreeMap<[ShapeHandle; 2], [BodyHandle; 2]>,
+    events: Vec<ContactEvent>,
+}
+
+impl PhysicsWorld {
+    pub fn new(gravity: VecN, fixed_dt: f32) -> Result<Self, PhysicsError> {
+        if !fixed_dt.is_finite() || fixed_dt <= 0.0 || !fixed_dt.recip().is_finite() {
+            return Err(PhysicsError::InvalidStep);
+        }
+        if !gravity.is_finite() {
+            return Err(PhysicsError::InvalidGravity);
+        }
+        let mut backend = Backend {
+            gravity: super::to_backend(gravity),
+            ..Backend::default()
+        };
+        backend.integration_parameters.dt = fixed_dt;
+        Ok(Self {
+            id: next_world(),
+            next_serial: 1,
+            backend,
+            query_dirty: false,
+            collector: EventCollector::default(),
+            contacts: BTreeMap::new(),
+            events: Vec::new(),
+        })
+    }
+
+    pub fn fixed_dt(&self) -> f32 {
+        self.backend.integration_parameters.dt
+    }
+
+    pub fn insert_body(&mut self, desc: BodyDesc) -> Result<BodyHandle, PhysicsError> {
+        let pose = super::pose(desc.position, desc.rotation)?;
+        if !desc.linear_velocity.is_finite() {
+            return Err(PhysicsError::InvalidVelocity);
+        }
+        let builder = match desc.kind {
+            BodyKind::Static => RigidBodyBuilder::fixed(),
+            BodyKind::Dynamic => RigidBodyBuilder::dynamic(),
+            BodyKind::Kinematic => RigidBodyBuilder::kinematic_velocity_based(),
+        };
+        let serial = self.next_serial();
+        let mut builder = builder.pose(pose).user_data(serial.into());
+        if desc.kind != BodyKind::Static {
+            builder = builder.linvel(super::to_backend(desc.linear_velocity));
+        }
+        let backend = self.backend.insert_body(builder).into_raw_parts();
+        Ok(BodyHandle(Identity {
+            world: self.id,
+            serial,
+            backend,
+        }))
+    }
+
+    /// Attach a shape centered at its body's origin and aligned with its local axes.
+    pub fn insert_shape(
+        &mut self,
+        body: BodyHandle,
+        shape: Shape,
+        layers: CollisionLayers,
+    ) -> Result<ShapeHandle, PhysicsError> {
+        let parent = self.resolve_body(body)?;
+        let builder = super::collider(shape)?;
+        let serial = self.next_serial();
+        let shape = builder
+            .user_data(serial.into())
+            .collision_groups(backend_layers(layers))
+            .active_events(ActiveEvents::COLLISION_EVENTS);
+        let backend = self
+            .backend
+            .insert_collider(shape, Some(parent))
+            .into_raw_parts();
+        self.query_dirty = true;
+        Ok(ShapeHandle(Identity {
+            world: self.id,
+            serial,
+            backend,
+        }))
+    }
+
+    /// Remove the body and every shape it owns. Active contacts end immediately.
+    pub fn remove_body(&mut self, body: BodyHandle) -> Result<(), PhysicsError> {
+        let handle = self.resolve_body(body)?;
+        self.backend.remove_body(handle);
+        self.end_contacts(|_, bodies| bodies.contains(&body));
+        self.query_dirty = true;
+        Ok(())
+    }
+
+    /// Remove the shape and end its active contacts immediately.
+    pub fn remove_shape(&mut self, shape: ShapeHandle) -> Result<(), PhysicsError> {
+        let handle = self.resolve_shape(shape)?;
+        self.backend.remove_collider(handle);
+        self.end_contacts(|shapes, _| shapes.contains(&shape));
+        self.query_dirty = true;
+        Ok(())
+    }
+
+    pub fn body_state(&self, body: BodyHandle) -> Option<BodyState> {
+        let handle = self.resolve_body(body).ok()?;
+        Some(super::state(&self.backend.bodies[handle]))
+    }
+
+    pub fn shape_body(&self, shape: ShapeHandle) -> Option<BodyHandle> {
+        let shape = self.resolve_shape(shape).ok()?;
+        participant(self.id, &self.backend, shape).map(|(_, body)| body)
+    }
+
+    /// Teleport a body and its shapes. Contact changes are reported on the next step.
+    pub fn set_body_pose(
+        &mut self,
+        body: BodyHandle,
+        position: VecN,
+        rotation: Rotation,
+    ) -> Result<(), PhysicsError> {
+        let handle = self.resolve_body(body)?;
+        let pose = super::pose(position, rotation)?;
+        self.backend.bodies[handle].set_position(pose, true);
+        self.backend
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.backend.colliders);
+        self.query_dirty = true;
+        Ok(())
+    }
+
+    /// Set velocity for a dynamic or kinematic body. Static bodies remain stationary.
+    pub fn set_body_linear_velocity(
+        &mut self,
+        body: BodyHandle,
+        velocity: VecN,
+    ) -> Result<(), PhysicsError> {
+        let handle = self.resolve_body(body)?;
+        if !velocity.is_finite() {
+            return Err(PhysicsError::InvalidVelocity);
+        }
+        self.backend.bodies[handle].set_linvel(super::to_backend(velocity), true);
+        Ok(())
+    }
+
+    pub fn set_shape_layers(
+        &mut self,
+        shape: ShapeHandle,
+        layers: CollisionLayers,
+    ) -> Result<(), PhysicsError> {
+        let handle = self.resolve_shape(shape)?;
+        self.backend.colliders[handle].set_collision_groups(backend_layers(layers));
+        Ok(())
+    }
+
+    pub fn step(&mut self) {
+        self.backend.step_with_events(&(), &self.collector);
+        self.query_dirty = false;
+        let first = self.events.len();
+        for event in self.collector.0.get_mut().unwrap().drain(..) {
+            let Some(first) = participant(self.id, &self.backend, event.collider1()) else {
+                continue;
+            };
+            let Some(second) = participant(self.id, &self.backend, event.collider2()) else {
+                continue;
+            };
+            let [(a_shape, a_body), (b_shape, b_body)] = if first.0 <= second.0 {
+                [first, second]
+            } else {
+                [second, first]
+            };
+            let shapes = [a_shape, b_shape];
+            let bodies = [a_body, b_body];
+            let kind = if event.started() {
+                self.contacts.insert(shapes, bodies);
+                ContactKind::Started
+            } else if self.contacts.remove(&shapes).is_some() {
+                ContactKind::Stopped
+            } else {
+                continue;
+            };
+            self.events.push(ContactEvent {
+                kind,
+                shapes,
+                bodies,
+            });
+        }
+        self.events[first..].sort_by_key(|event| event.shapes);
+    }
+
+    /// Consume contact transitions from completed steps and explicit removals.
+    pub fn drain_contact_events(&mut self) -> impl Iterator<Item = ContactEvent> + '_ {
+        self.events.drain(..)
+    }
+
+    /// Find the closest shape whose membership intersects `mask`.
+    /// Distance uses world units regardless of direction length. Starting inside a shape hits at zero.
+    pub fn raycast(
+        &self,
+        origin: VecN,
+        direction: VecN,
+        max_distance: f32,
+        mask: u32,
+    ) -> Result<Option<RayHit>, PhysicsError> {
+        let scale = direction.abs().max_element();
+        if !origin.is_finite()
+            || !direction.is_finite()
+            || scale == 0.0
+            || !max_distance.is_finite()
+            || max_distance < 0.0
+        {
+            return Err(PhysicsError::InvalidRay);
+        }
+        let direction = (direction / scale).normalize();
+        let ray = Ray::new(super::to_backend(origin), super::to_backend(direction));
+        let included = |_: ColliderHandle, shape: &Collider| {
+            shape.is_enabled() && shape.collision_groups().memberships.bits() & mask != 0
+        };
+        let hit = if self.query_dirty {
+            // Rapier refreshes its broad phase during the fixed step.
+            self.backend
+                .colliders
+                .iter_enabled()
+                .filter(|(handle, shape)| included(*handle, shape))
+                .filter_map(|(handle, shape)| {
+                    shape
+                        .shape()
+                        .cast_ray_and_get_normal(shape.position(), &ray, max_distance, true)
+                        .map(|hit| (handle, hit))
+                })
+                .min_by(|(_, a), (_, b)| a.time_of_impact.total_cmp(&b.time_of_impact))
+        } else {
+            self.backend.cast_ray_and_get_normal(
+                &ray,
+                max_distance,
+                true,
+                QueryFilter::default().predicate(&included),
+            )
+        };
+        Ok(hit.and_then(|(handle, hit): (_, RayIntersection)| {
+            let (shape, body) = participant(self.id, &self.backend, handle)?;
+            let distance = hit.time_of_impact;
+            Some(RayHit {
+                shape,
+                body,
+                distance,
+                position: origin + direction * distance,
+                normal: super::from_backend(hit.normal),
+            })
+        }))
+    }
+
+    fn resolve_body(&self, body: BodyHandle) -> Result<RigidBodyHandle, PhysicsError> {
+        let BodyHandle(Identity {
+            world,
+            serial,
+            backend,
+        }) = body;
+        if world != self.id {
+            return Err(PhysicsError::ForeignBody(body));
+        }
+        let handle = RigidBodyHandle::from_raw_parts(backend.0, backend.1);
+        self.backend
+            .bodies
+            .get(handle)
+            .filter(|value| value.user_data == u128::from(serial))
+            .map(|_| handle)
+            .ok_or(PhysicsError::StaleBody(body))
+    }
+
+    fn resolve_shape(&self, shape: ShapeHandle) -> Result<ColliderHandle, PhysicsError> {
+        let ShapeHandle(Identity {
+            world,
+            serial,
+            backend,
+        }) = shape;
+        if world != self.id {
+            return Err(PhysicsError::ForeignShape(shape));
+        }
+        let handle = ColliderHandle::from_raw_parts(backend.0, backend.1);
+        self.backend
+            .colliders
+            .get(handle)
+            .filter(|value| value.user_data == u128::from(serial))
+            .map(|_| handle)
+            .ok_or(PhysicsError::StaleShape(shape))
+    }
+
+    fn next_serial(&mut self) -> u64 {
+        let serial = self.next_serial;
+        self.next_serial = serial
+            .checked_add(1)
+            .expect("physics handle space exhausted");
+        serial
+    }
+
+    fn end_contacts(&mut self, matches: impl Fn(&[ShapeHandle; 2], &[BodyHandle; 2]) -> bool) {
+        self.contacts.retain(|shapes, bodies| {
+            if matches(shapes, bodies) {
+                self.events.push(ContactEvent {
+                    kind: ContactKind::Stopped,
+                    shapes: *shapes,
+                    bodies: *bodies,
+                });
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn participant(
+    world: u64,
+    backend: &Backend,
+    shape: ColliderHandle,
+) -> Option<(ShapeHandle, BodyHandle)> {
+    let collider = backend.colliders.get(shape)?;
+    let body_handle = collider.parent()?;
+    let body = backend.bodies.get(body_handle)?;
+    Some((
+        ShapeHandle(Identity {
+            world,
+            serial: collider.user_data as u64,
+            backend: shape.into_raw_parts(),
+        }),
+        BodyHandle(Identity {
+            world,
+            serial: body.user_data as u64,
+            backend: body_handle.into_raw_parts(),
+        }),
+    ))
+}
+
+fn backend_layers(layers: CollisionLayers) -> InteractionGroups {
+    InteractionGroups::new(
+        Group::from_bits_retain(layers.membership),
+        Group::from_bits_retain(layers.mask),
+        InteractionTestMode::And,
+    )
+}
+
+#[derive(Default)]
+struct EventCollector(Mutex<Vec<CollisionEvent>>);
+
+impl EventHandler for EventCollector {
+    fn handle_collision_event(
+        &self,
+        _: &RigidBodySet,
+        _: &ColliderSet,
+        event: CollisionEvent,
+        _: Option<&ContactPair>,
+    ) {
+        self.0.lock().unwrap().push(event);
+    }
+
+    fn handle_contact_force_event(
+        &self,
+        _: f32,
+        _: &RigidBodySet,
+        _: &ColliderSet,
+        _: &ContactPair,
+        _: f32,
+    ) {
+    }
+
+    fn handle_soft_body_tear_event(&self, _: &SoftBodySet, _: &SoftBodyTearEvent) {}
+}

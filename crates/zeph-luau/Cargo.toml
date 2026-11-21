@@ -1,0 +1,15 @@
+[package]
+name = "zeph-luau"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+jit = ["mlua/luau-jit"]
+
+[dependencies]
+mlua.workspace = true
+
+[[bench]]
+name = "batch"
+harness = false

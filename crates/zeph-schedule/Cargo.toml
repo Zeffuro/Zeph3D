@@ -1,0 +1,10 @@
+[package]
+name = "zeph-schedule"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rayon.workspace = true
+zeph-ecs.workspace = true
+zeph-profile.workspace = true

@@ -1,0 +1,6 @@
+/target/
+/.dev_docs/
+/.agents/
+/.aws/
+/.codex/
+**/.zeph-editor-layout.json

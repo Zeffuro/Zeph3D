@@ -1,0 +1,265 @@
+{
+  "version": 1,
+  "title": "Zeph3D Feature Showcase",
+  "default_scene": "cube",
+  "scenes": [
+    {
+      "id": "clear",
+      "title": "Animated Color Clear",
+      "background": [0.009, 0.024, 0.055],
+      "geometry": { "type": "clear", "alternate": [0.07, 0.25, 0.31] }
+    },
+    {
+      "id": "triangle",
+      "title": "Vertex Color Triangle",
+      "background": [0.009, 0.014, 0.027],
+      "geometry": { "type": "triangle" }
+    },
+    {
+      "id": "cube",
+      "title": "Depth-Tested Cube",
+      "background": [0.009, 0.014, 0.027],
+      "geometry": { "type": "cube", "spin_radians_per_second": 0.72 }
+    },
+    {
+      "id": "hierarchy",
+      "title": "Parented Cube Transforms",
+      "background": [0.015, 0.019, 0.033],
+      "geometry": { "type": "hierarchy", "spin_radians_per_second": 0.57 }
+    },
+    {
+      "id": "beacon",
+      "title": "Cooked glTF Beacon",
+      "background": [0.013, 0.019, 0.037],
+      "geometry": { "type": "mesh", "asset": "mesh/beacon", "spin_radians_per_second": 0.61 }
+    },
+    {
+      "id": "checker",
+      "title": "Cooked KTX2 Checker",
+      "background": [0.009, 0.014, 0.027],
+      "geometry": { "type": "textured_quad", "asset": "texture/checker" }
+    },
+    {
+      "id": "materials",
+      "title": "Metallic and Roughness Materials",
+      "background": [0.009, 0.014, 0.027],
+      "geometry": {
+        "type": "material_spheres",
+        "spheres": [
+          { "position": [-1.7, 0, 0], "radius": 0.74, "albedo": [0.50, 0.24, 0.06], "metallic": 0, "roughness": 0.25 },
+          { "position": [0, 0, 0], "radius": 0.74, "albedo": [0.50, 0.24, 0.06], "metallic": 1, "roughness": 0.25 },
+          { "position": [1.7, 0, 0], "radius": 0.74, "albedo": [0.50, 0.24, 0.06], "metallic": 1, "roughness": 0.65 }
+        ]
+      }
+    },
+    {
+      "id": "normals",
+      "title": "Cooked Mesh World Normals",
+      "background": [0.013, 0.019, 0.037],
+      "style": "world_normals",
+      "geometry": { "type": "mesh", "asset": "mesh/beacon", "spin_radians_per_second": 0.61 }
+    },
+    {
+      "id": "sprite-tiles",
+      "title": "Atlas Sprites and Tiles",
+      "background": [0.009, 0.014, 0.027],
+      "geometry": {
+        "type": "sprite_tiles",
+        "canvas_size": [32, 20],
+        "atlas": { "asset": "texture/checker", "grid": [8, 8], "cell_size": [16, 16] },
+        "tile_layers": [
+          {
+            "origin": [3, 5],
+            "grid": [13, 6],
+            "tile_size": [2, 2],
+            "tiles": [
+              null, null,    1, 1, 1, null, null, null, 1, 1, 1, null, null,
+              null,    1,    2, 2, 2,    1, null,    1, 2, 2, 2,    1, null,
+                 1,    2,    2, 1, 2,    2,    1,    2, 2, 1, 2,    2,    1,
+                 1,    2,    1, 1, 1,    2,    2,    2, 1, 1, 1,    2,    1,
+              null,    1,    2, 2, 2,    1,    2,    1, 2, 2, 2,    1, null,
+              null, null, null, 1, 1,    1,    2,    1, 1, 1, 1, null, null
+            ]
+          }
+        ],
+        "sprites": [
+          { "position": [5.4, 3.9], "size": [3.8, 3.8], "tile": 0 },
+          { "position": [23, 3.3], "size": [3.8, 3.8], "tile": 7 },
+          { "position": [8.9, 11], "size": [3.5, 3.5], "tile": 56 },
+          { "position": [19.9, 10.1], "size": [4, 4], "tile": 63 }
+        ]
+      }
+    },
+    {
+      "id": "bitmap-text",
+      "title": "Bitmap Text and Alpha Cutout",
+      "background": [0.009, 0.014, 0.027],
+      "geometry": {
+        "type": "sprite_tiles",
+        "canvas_size": [320, 200],
+        "atlas": { "asset": "texture/canvas-font", "grid": [16, 8], "cell_size": [8, 8] },
+        "font": { "first_tile": 0, "first_ascii": 33, "glyph_count": 94 },
+        "tile_layers": [
+          { "origin": [20, 28], "grid": [1, 1], "tile_size": [280, 144], "tiles": [96] },
+          { "origin": [232, 57], "grid": [2, 2], "tile_size": [16, 16], "tiles": [97, 98, 99, 100] }
+        ],
+        "sprites": [
+          { "position": [20, 28], "size": [280, 3], "tile": 102 },
+          { "position": [248, 74], "size": [21, 21], "tile": 101 },
+          { "position": [41, 112], "size": [238, 1], "tile": 97 }
+        ],
+        "text_runs": [
+          { "position": [41, 47], "glyph_size": [24, 24], "text": "ZEPH3D" },
+          { "position": [41, 87], "glyph_size": [12, 12], "text": "NATIVE 2D TEXT" },
+          { "position": [41, 126], "glyph_size": [10, 10], "text": "ASCII 0123456789\nAa Zz !? + /" }
+        ]
+      }
+    },
+    {
+      "id": "hybrid",
+      "title": "Hybrid Mesh and World Sprites",
+      "background": [0.013, 0.019, 0.037],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hybrid",
+        "mesh": "mesh/beacon",
+        "texture": "texture/checker",
+        "spin_radians_per_second": 0.38,
+        "sprites": [
+          { "position": [-1.311, -0.615, -0.533], "size": [1.65, 1.65] },
+          { "position": [1.385, 0.328, -0.160], "size": [1.10, 1.10] }
+        ]
+      }
+    },
+    {
+      "id": "physics-2d",
+      "title": "2D Rigid Bodies and Colliders",
+      "background": [0.010, 0.020, 0.036],
+      "geometry": {
+        "type": "physics_2d",
+        "gravity": [0, -9.81],
+        "bodies": [
+          { "kind": "static", "position": [0, -2.80], "collider": { "type": "box", "half_extents": [3.4, 0.22] }, "color": [0.15, 0.24, 0.34] },
+          { "kind": "static", "position": [-3.23, -1.12], "collider": { "type": "box", "half_extents": [0.15, 1.53] }, "color": [0.15, 0.24, 0.34] },
+          { "kind": "static", "position": [3.23, -1.12], "collider": { "type": "box", "half_extents": [0.15, 1.53] }, "color": [0.15, 0.24, 0.34] },
+          { "kind": "static", "position": [-1.60, -0.65], "rotation": -0.38, "collider": { "type": "box", "half_extents": [1.18, 0.13] }, "color": [0.21, 0.38, 0.54] },
+          { "position": [-2.02, 1.65], "collider": { "type": "ball", "radius": 0.39 }, "color": [0.06, 0.67, 0.55] },
+          { "position": [-0.12, 1.18], "rotation": 0.25, "collider": { "type": "box", "half_extents": [0.34, 0.42] }, "color": [0.15, 0.39, 0.89] },
+          { "position": [1.10, 2.15], "rotation": -0.24, "collider": { "type": "box", "half_extents": [0.43, 0.36] }, "color": [0.86, 0.26, 0.16] },
+          { "position": [2.28, 1.26], "collider": { "type": "ball", "radius": 0.43 }, "color": [0.94, 0.63, 0.15] }
+        ]
+      }
+    },
+    {
+      "id": "physics-3d",
+      "title": "3D Rigid Bodies and Colliders",
+      "background": [0.010, 0.020, 0.036],
+      "projection": "isometric",
+      "geometry": {
+        "type": "physics_3d",
+        "gravity": [0, -9.81, 0],
+        "bodies": [
+          { "kind": "static", "position": [0, -1.65, 0], "collider": { "type": "box", "half_extents": [1.96, 0.21, 1.46] }, "color": [0.15, 0.24, 0.34] },
+          { "kind": "static", "position": [-0.91, -0.47, -0.31], "rotation": 0.25, "collider": { "type": "box", "half_extents": [0.89, 0.12, 0.57] }, "color": [0.24, 0.40, 0.57] },
+          { "position": [-1.22, 1.48, -0.50], "rotation": 0.32, "collider": { "type": "box", "half_extents": [0.31, 0.34, 0.30] }, "color": [0.86, 0.27, 0.18] },
+          { "position": [0.20, 1.50, -0.15], "rotation": -0.24, "collider": { "type": "box", "half_extents": [0.30, 0.40, 0.34] }, "color": [0.15, 0.40, 0.88] },
+          { "position": [0.83, 1.04, 0.84], "rotation": 0.10, "collider": { "type": "box", "half_extents": [0.27, 0.35, 0.28] }, "color": [0.45, 0.24, 0.83] },
+          { "position": [-0.53, 1.14, 0.57], "collider": { "type": "ball", "radius": 0.37 }, "color": [0.06, 0.70, 0.55] },
+          { "position": [1.25, 1.34, -0.78], "collider": { "type": "ball", "radius": 0.42 }, "color": [0.96, 0.64, 0.15] }
+        ]
+      }
+    },
+    {
+      "id": "signal-arm",
+      "title": "Skinned Signal Arm",
+      "background": [0.010, 0.020, 0.036],
+      "geometry": {
+        "type": "skinned",
+        "asset": "anim/signal-arm",
+        "clip": 0,
+        "blend_to": 1,
+        "blend_weight": 0.14
+      }
+    },
+    {
+      "id": "spatial-audio",
+      "title": "Streamed Spatial Audio",
+      "background": [0.010, 0.020, 0.036],
+      "geometry": {
+        "type": "spatial_audio",
+        "asset": "audio/showcase-chime",
+        "center": [0, 0.65, -0.75],
+        "travel": 2.15,
+        "period_seconds": 4,
+        "gain": 0.65
+      }
+    },
+    {
+      "id": "gameplay-reload",
+      "title": "Fixed-Tick Gameplay",
+      "background": [0.009, 0.023, 0.040],
+      "geometry": { "type": "gameplay_reload" }
+    },
+    {
+      "id": "hdr-lighting",
+      "title": "Shadows and HDR Lighting",
+      "background": [0.009, 0.02, 0.035],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/beacon",
+        "exposure_ev": -0.4,
+        "environment": "studio",
+        "sun_intensity": 8.5
+      }
+    },
+    {
+      "id": "scripted-motion",
+      "title": "Scripted Orbital Formation",
+      "background": [0.010, 0.020, 0.038],
+      "projection": "isometric",
+      "geometry": { "type": "scripted_motion", "script": "script/formation" }
+    },
+    {
+      "id": "plugin-motion",
+      "title": "Wasm Shuttle Tracks",
+      "background": [0.010, 0.020, 0.038],
+      "projection": "isometric",
+      "geometry": { "type": "plugin_motion", "plugin": "plugin/shuttle" }
+    },
+    {
+      "id": "visibility-grid",
+      "title": "Instance Visibility",
+      "background": [0.012, 0.019, 0.034],
+      "projection": "isometric",
+      "geometry": { "type": "visibility_grid" }
+    },
+    {
+      "id": "entity-workshop",
+      "title": "Editable Entity Workshop",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "assembly", "name": "Assembly", "transform": { "rotation_degrees": [0, -18, 0] } },
+          {
+            "id": "beacon", "name": "Beacon", "parent": "assembly",
+            "transform": { "translation": [0, 0.32, 0], "scale": [0.62, 0.62, 0.62] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon" }
+          },
+          {
+            "id": "left-marker", "name": "Left Marker", "parent": "assembly",
+            "transform": { "translation": [-1.25, -0.5, 0.2], "rotation_degrees": [0, -14, 0], "scale": [0.32, 0.32, 0.32] },
+            "visual": { "type": "cube" }
+          },
+          {
+            "id": "right-marker", "name": "Right Marker",
+            "transform": { "translation": [1.32, -0.5, 0.12], "rotation_degrees": [0, 25, 0], "scale": [0.4, 0.4, 0.4] },
+            "visual": { "type": "cube" }
+          }
+        ]
+      }
+    }
+  ]
+}

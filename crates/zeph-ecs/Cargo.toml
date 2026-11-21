@@ -1,0 +1,12 @@
+[package]
+name = "zeph-ecs"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+hecs.workspace = true
+
+[[bench]]
+name = "transform_velocity"
+harness = false

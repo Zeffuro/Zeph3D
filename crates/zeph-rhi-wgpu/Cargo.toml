@@ -1,0 +1,18 @@
+[package]
+name = "zeph-rhi-wgpu"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+zeph-rhi.workspace = true
+zeph-profile.workspace = true
+
+[[bench]]
+name = "visibility"
+harness = false

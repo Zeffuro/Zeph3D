@@ -1,0 +1,17 @@
+[package]
+name = "zeph-cook"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+glam.workspace = true
+gltf.workspace = true
+meshopt.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+zeph-asset.workspace = true

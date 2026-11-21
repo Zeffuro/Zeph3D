@@ -1,0 +1,59 @@
+[workspace]
+members = ["apps/zeph-editor", "apps/zeph-player", "crates/*", "tools/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+ash = "0.38.0"
+ash-window = "0.13.0"
+base64 = "0.22.1"
+basisu = { version = "0.1.0", default-features = false, features = ["std"] }
+blake3 = "1.8.7"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+cc = "=1.11.3"
+eframe = { version = "=0.35.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+glam = "0.27.0"
+gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
+hecs = "0.11.2"
+ktx2 = "0.5.0"
+libloading = "=0.8.9"
+meshopt = "0.6.2"
+mlua = { version = "=0.12.2", default-features = false, features = ["luau", "send"] }
+naga = { version = "29.0.4", features = ["wgsl-in", "spv-out"] }
+percent-encoding = "2.3.2"
+pollster = "0.4.0"
+png = "0.18.1"
+raw-window-handle = "0.6.2"
+rapier2d = { version = "=0.36.1", features = ["enhanced-determinism"] }
+rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+tracing-tracy = { version = "=0.12.0", default-features = false, features = ["enable", "ondemand", "only-localhost", "only-ipv4"] }
+wasmtime = { version = "~48.0.10", default-features = false, features = ["anyhow", "cranelift", "runtime", "std"] }
+wgpu = "29.0.4"
+winit = "0.30.13"
+zeph-rhi = { path = "crates/zeph-rhi" }
+zeph-rhi-vulkan = { path = "crates/zeph-rhi-vulkan" }
+zeph-rhi-wgpu = { path = "crates/zeph-rhi-wgpu" }
+zeph-render = { path = "crates/zeph-render" }
+zeph-asset = { path = "crates/zeph-asset" }
+zeph-audio = { path = "crates/zeph-audio" }
+zeph-ecs = { path = "crates/zeph-ecs" }
+zeph-fs = { path = "crates/zeph-fs" }
+zeph-gameplay = { path = "crates/zeph-gameplay" }
+zeph-luau = { path = "crates/zeph-luau" }
+zeph-render-graph = { path = "crates/zeph-render-graph" }
+zeph-physics = { path = "crates/zeph-physics" }
+zeph-profile = { path = "crates/zeph-profile" }
+zeph-scene = { path = "crates/zeph-scene" }
+zeph-schedule = { path = "crates/zeph-schedule" }
+zeph-wasm = { path = "crates/zeph-wasm" }

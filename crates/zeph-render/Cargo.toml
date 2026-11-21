@@ -1,0 +1,21 @@
+[package]
+name = "zeph-render"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+gameplay-reload = ["zeph-scene/gameplay-reload"]
+luau = ["zeph-scene/luau"]
+luau-jit = ["luau", "zeph-scene/luau-jit"]
+wasm = ["zeph-scene/wasm"]
+
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeph-asset.workspace = true
+zeph-profile.workspace = true
+zeph-rhi.workspace = true
+zeph-scene.workspace = true
