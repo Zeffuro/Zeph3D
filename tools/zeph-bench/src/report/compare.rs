@@ -120,7 +120,7 @@ impl Receipt {
         );
         ensure!(
             timings.cpu_scope == cpu_scope(workload.mode)
-                && valid_gpu_scope(workload.mode, &timings.gpu_scope),
+                && valid_gpu_scope(workload.mode, workload.anti_aliasing, &timings.gpu_scope),
             "unsupported benchmark timing scope"
         );
         ensure!(

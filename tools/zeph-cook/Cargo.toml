@@ -8,10 +8,14 @@ publish.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 glam.workspace = true
-gltf.workspace = true
+gltf = { workspace = true, features = ["names"] }
+half.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["hdr", "jpeg", "png"] }
+libm.workspace = true
 meshopt.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 zeph-asset.workspace = true
+zeph-text.workspace = true

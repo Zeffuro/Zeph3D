@@ -1,0 +1,15 @@
+[package]
+name = "zeph-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+unicode-segmentation.workspace = true
+zeph-asset.workspace = true
+zeph-input.workspace = true
+zeph-text.workspace = true

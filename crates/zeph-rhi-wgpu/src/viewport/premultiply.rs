@@ -13,15 +13,12 @@ pub(super) fn required(frame: Frame<'_>) -> bool {
         return true;
     }
     if let Some(visibility) = frame.visibility {
-        return visibility
-            .instances
-            .iter()
-            .any(|instance| instance.color[3] != 1.0);
+        return visibility.has_nonopaque();
     }
     frame
         .draws
         .iter()
-        .filter(|draw| draw.texture.is_none())
+        .filter(|draw| draw.raster_texture().is_none() && !draw.is_particle())
         .any(|draw| {
             let start = draw.first_vertex as usize;
             let end = start + draw.vertex_count as usize;
@@ -70,7 +67,7 @@ pub(super) fn pipeline(device: &wgpu::Device) -> Result<wgpu::RenderPipeline> {
 }
 
 pub(super) struct Input {
-    pub(super) color: ColorViews,
+    color: ColorViews,
     binding: wgpu::BindGroup,
 }
 
@@ -93,17 +90,24 @@ impl Input {
             Self { color, binding }
         })
     }
+}
 
-    pub(super) fn encode(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        pipeline: &wgpu::RenderPipeline,
-    ) {
+pub(crate) struct Pass<'a> {
+    pub(super) input: &'a Input,
+    pub(super) pipeline: &'a wgpu::RenderPipeline,
+    pub(super) output: &'a wgpu::TextureView,
+}
+
+impl Pass<'_> {
+    pub(crate) fn render_input(&self) -> &wgpu::TextureView {
+        &self.input.color.render
+    }
+
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Viewport premultiplication"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
+                view: self.output,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -113,8 +117,57 @@ impl Input {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.binding, &[]);
+        pass.set_pipeline(self.pipeline);
+        pass.set_bind_group(0, &self.input.binding, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeph_rhi::{AlphaMode, Draw, DrawTexture, Vertex};
+
+    #[test]
+    fn particles_use_the_opaque_viewport_without_alpha_conversion() -> Result<()> {
+        let draw = Draw {
+            first_vertex: 0,
+            vertex_count: 3,
+            texture: None,
+            alpha: AlphaMode::Blend,
+        };
+        let frame = Frame {
+            clear: [0.0, 0.0, 0.0, 1.0],
+            vertices: &[Vertex {
+                color: [1.0, 0.0, 0.0, 0.5],
+                ..Default::default()
+            }; 3],
+            material_details: &[],
+            material_uvs: &[],
+            draws: &[draw],
+            lighting: None,
+            visibility: None,
+        };
+        frame.validate()?;
+        assert!(!required(frame));
+        let straight_alpha_frame = Frame {
+            draws: &[Draw {
+                alpha: AlphaMode::Opaque,
+                ..draw
+            }],
+            ..frame
+        };
+        straight_alpha_frame.validate()?;
+        assert!(required(straight_alpha_frame));
+        let overlay = Frame {
+            draws: &[Draw {
+                texture: Some(DrawTexture::ScreenOverlay(None)),
+                ..straight_alpha_frame.draws[0]
+            }],
+            ..straight_alpha_frame
+        };
+        overlay.validate()?;
+        assert!(required(overlay));
+        Ok(())
     }
 }

@@ -1,0 +1,406 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use glam::Mat4;
+use zeph_rhi::{
+    AlphaMode, Draw, Extent, Frame, HdrMotion, HdrTemporalInputs, LightingStage, TextureHandle,
+    Vertex, VisibilityInstance,
+};
+
+use crate::{
+    lighting::HdrTemporalPass,
+    render::{FrameTarget, RenderDevice},
+};
+
+use super::{
+    HdrInput, HdrReprojection, Settings, Temporal,
+    hdr::{HdrResolve, Inputs as HdrInputs},
+    history::{Geometry, IndexedPose, Sample},
+    jitter_ndc, next_phase, next_samples,
+};
+
+impl Temporal {
+    pub(in crate::viewport) fn prepare_hdr(
+        &mut self,
+        render: &mut RenderDevice,
+        frame: Frame<'_>,
+        visualize_motion: bool,
+    ) -> Result<zeph_rhi::IndexedTransparency> {
+        let mut prepared = frame;
+        if !visualize_motion && let Some(mut batch) = frame.visibility {
+            batch.view = crate::visibility::temporal_cull_view(batch.view, self.extent)?;
+            prepared.visibility = Some(batch);
+        }
+        let transparency =
+            render.prepare_temporal_lighting(self.extent, prepared, visualize_motion)?;
+        if self.hdr.is_none() {
+            self.hdr = Some(Box::new(HdrResolve::new(&render.device)?));
+        }
+        self.hdr.as_mut().unwrap().prepare(
+            &render.device,
+            &self.resolve,
+            HdrInputs {
+                source: render.temporal_hdr_color(),
+                motion: &self.motion,
+                depth: self.history.each_ref().map(|slot| &slot.depth),
+                color: self.history.each_ref().map(|slot| &slot.color),
+                settings: &self.settings,
+            },
+        )?;
+        Ok(transparency)
+    }
+
+    pub(in crate::viewport) fn prepare_hdr_motion(
+        &mut self,
+        render: &mut RenderDevice,
+        frame: Frame<'_>,
+        motion: HdrMotion<'_>,
+    ) -> Result<()> {
+        render.prepare_hdr_velocity(
+            frame,
+            motion,
+            &self.settings,
+            self.history.each_ref().map(|slot| &slot.depth),
+        )
+    }
+
+    pub(in crate::viewport) fn prepare_indexed_hdr_motion(
+        &mut self,
+        render: &mut RenderDevice,
+        frame: Frame<'_>,
+    ) -> Result<()> {
+        render.prepare_temporal_indexed_hdr_motion(
+            frame,
+            &self.settings,
+            self.history.each_ref().map(|slot| &slot.depth),
+        )
+    }
+
+    pub(in crate::viewport) fn encode_hdr(
+        &mut self,
+        render: &RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        input: HdrInput<'_>,
+    ) -> Result<super::EncodedTemporal> {
+        let HdrInput {
+            mut frame,
+            motion,
+            clip,
+            continuous,
+            reprojection,
+            visualize_motion,
+        } = input;
+        self.pending = None;
+        let prior = self
+            .committed
+            .as_ref()
+            .filter(|sample| sample.visualize_motion == visualize_motion)
+            .and_then(|sample| match &sample.geometry {
+                Geometry::Hdr {
+                    pose,
+                    reprojection: old,
+                } if *old == reprojection => Some((sample, pose.as_ref())),
+                _ => None,
+            });
+        let pose = HdrPose::new(frame, clip, prior.map(|(_, pose)| pose));
+        let previous = prior.filter(|(_, old)| {
+            continuous
+                && pose.environment == old.environment
+                && match reprojection {
+                    HdrReprojection::Camera => {
+                        pose.same_geometry(old) && pose.lod_view() == old.lod_view()
+                    }
+                    HdrReprojection::Stream => true,
+                    HdrReprojection::Indexed => pose.moving_slots_from(old).is_some(),
+                }
+        });
+        let old_sample = previous.map(|(sample, _)| sample);
+        let phase = if visualize_motion {
+            0
+        } else {
+            next_phase(old_sample)
+        };
+        let current = pose.jittered_clip(phase, self.extent);
+        let stationary = !visualize_motion
+            && previous.is_some_and(|(_, old)| pose.same_camera(old) && pose.same_geometry(old));
+        let settings = Settings::new(self.extent, phase, old_sample, stationary);
+        let hdr = self.hdr.as_ref().expect("prepared HDR temporal resolve");
+        let temporal_inputs;
+        let transform = match reprojection {
+            HdrReprojection::Camera => {
+                temporal_inputs = HdrTemporalInputs::Camera;
+                previous.map_or(Mat4::IDENTITY, |(sample, old)| {
+                    old.jittered_clip(sample.phase, self.extent) * current.inverse()
+                })
+            }
+            HdrReprojection::Indexed => {
+                self.prior_instance_poses.clear();
+                let clip = previous.map_or(Mat4::IDENTITY, |(sample, old)| {
+                    let poses = pose.moving_slots_from(old).expect("matching indexed slots");
+                    render.pack_previous_indexed_poses(
+                        frame,
+                        poses,
+                        old.lod_view(),
+                        visualize_motion,
+                        &mut self.prior_instance_poses,
+                    );
+                    old.jittered_clip(sample.phase, self.extent)
+                });
+                temporal_inputs = HdrTemporalInputs::Indexed {
+                    upload_history: !self.prior_instance_poses.is_empty(),
+                };
+                clip
+            }
+            HdrReprojection::Stream => {
+                temporal_inputs = HdrTemporalInputs::Stream;
+                Mat4::IDENTITY
+            }
+        };
+        let upload = || {
+            render
+                .queue
+                .write_buffer(&self.settings, 0, bytemuck::bytes_of(&settings));
+            match temporal_inputs {
+                HdrTemporalInputs::Camera => hdr.write(&render.queue, transform.to_cols_array_2d()),
+                HdrTemporalInputs::Stream => {
+                    render.write_hdr_velocity(motion.expect("prepared HDR motion"))
+                }
+                HdrTemporalInputs::Indexed {
+                    upload_history: true,
+                } => {
+                    render.write_temporal_indexed_hdr_motion(transform, &self.prior_instance_poses);
+                }
+                HdrTemporalInputs::Indexed {
+                    upload_history: false,
+                } => {}
+            }
+        };
+        frame.lighting.as_mut().unwrap().uniforms.camera_matrix = current.to_cols_array_2d();
+        let frame = jitter_world_layers(frame, phase, self.extent, &mut self.world_layers);
+        let current_depth = &self.history[self.write].depth;
+        let debug = visualize_motion.then(|| {
+            self.motion_display
+                .as_ref()
+                .expect("prepared motion visualization")
+        });
+        let encode_velocity = |encoder: &mut wgpu::CommandEncoder| {
+            render.encode_hdr_velocity(encoder, frame, current_depth, &self.motion, self.write ^ 1);
+        };
+        let pass =
+            |encoder: &mut wgpu::CommandEncoder, stage, target: &wgpu::TextureView| match stage {
+                LightingStage::TemporalResolve => hdr.resolve(encoder, &self.resolve, self.write),
+                LightingStage::TemporalCompose => hdr.present(encoder, target, self.write),
+                LightingStage::MotionReproject => match reprojection {
+                    HdrReprojection::Camera => hdr.reproject_depth(encoder, self.write),
+                    HdrReprojection::Stream => encode_velocity(encoder),
+                    HdrReprojection::Indexed => unreachable!("indexed HDR shade writes motion"),
+                },
+                LightingStage::MotionDisplay => debug
+                    .expect("prepared motion visualization")
+                    .present(encoder, target, self.write),
+                _ => unreachable!("expected an HDR temporal stage"),
+            };
+        let pass = HdrTemporalPass {
+            encode: &pass,
+            inputs: temporal_inputs,
+            upload: &upload,
+            velocity: reprojection == HdrReprojection::Stream,
+            indexed_motion: (reprojection == HdrReprojection::Indexed)
+                .then_some((&self.motion, self.write ^ 1)),
+            visualize_motion,
+        };
+        let graph = render.encode_lighting(
+            encoder,
+            FrameTarget::new(output, current_depth, zeph_rhi::FrameOutput::Color),
+            frame,
+            Some(&pass),
+        )?;
+        let samples = next_samples(old_sample);
+        self.pending = Some(Sample {
+            phase,
+            samples,
+            visualize_motion,
+            geometry: Geometry::Hdr {
+                pose: Box::new(pose),
+                reprojection,
+            },
+        });
+        Ok(super::EncodedTemporal { samples, graph })
+    }
+}
+
+pub(super) struct HdrPose {
+    geometry: HdrGeometry,
+    clip: Mat4,
+    eye: [f32; 4],
+    environment: Option<(TextureHandle, bool)>,
+}
+
+enum HdrGeometry {
+    Indexed(IndexedPose),
+    Stream(Arc<StreamGeometry>),
+}
+
+struct StreamGeometry {
+    draws: Box<[Draw]>,
+    bytes: Box<[u8]>,
+}
+
+impl HdrPose {
+    pub(super) fn new(frame: Frame<'_>, clip: Mat4, previous: Option<&Self>) -> Self {
+        let geometry = if let Some(batch) = frame.visibility {
+            let previous = previous.and_then(|pose| match &pose.geometry {
+                HdrGeometry::Indexed(indexed) => Some(indexed),
+                HdrGeometry::Stream(_) => None,
+            });
+            HdrGeometry::Indexed(IndexedPose::new(batch, frame.draws, previous))
+        } else {
+            let draws = solid_draws(frame);
+            let cached = previous.and_then(|pose| match &pose.geometry {
+                HdrGeometry::Stream(old)
+                    if draws.iter().eq(old.draws.iter()) && old.matches(frame, draws) =>
+                {
+                    Some(old.clone())
+                }
+                _ => None,
+            });
+            HdrGeometry::Stream(
+                cached.unwrap_or_else(|| Arc::new(StreamGeometry::capture(frame, draws))),
+            )
+        };
+        let lighting = frame.lighting.unwrap();
+        Self {
+            geometry,
+            clip,
+            eye: lighting.uniforms.eye,
+            environment: lighting
+                .environment
+                .map(|handle| (handle, lighting.shows_sky())),
+        }
+    }
+
+    pub(super) fn same_geometry(&self, other: &Self) -> bool {
+        match (&self.geometry, &other.geometry) {
+            (HdrGeometry::Indexed(a), HdrGeometry::Indexed(b)) => a.same_geometry(b),
+            (HdrGeometry::Stream(a), HdrGeometry::Stream(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn moving_slots_from<'a>(&self, previous: &'a Self) -> Option<&'a [VisibilityInstance]> {
+        match (&self.geometry, &previous.geometry) {
+            (HdrGeometry::Indexed(current), HdrGeometry::Indexed(old)) => {
+                current.moving_slots_from(old)
+            }
+            _ => None,
+        }
+    }
+
+    fn lod_view(&self) -> Option<zeph_rhi::VisibilityLodView> {
+        match &self.geometry {
+            HdrGeometry::Indexed(indexed) => indexed.lod_view(),
+            HdrGeometry::Stream(_) => None,
+        }
+    }
+
+    pub(super) fn same_camera(&self, other: &Self) -> bool {
+        self.clip == other.clip && self.eye == other.eye
+    }
+
+    pub(super) fn jittered_clip(&self, phase: usize, extent: Extent) -> Mat4 {
+        let [x, y] = jitter_ndc(phase, extent);
+        let mut clip = self.clip.to_cols_array_2d();
+        for column in &mut clip {
+            column[0] += x * column[3];
+            column[1] += y * column[3];
+        }
+        Mat4::from_cols_array_2d(&clip)
+    }
+}
+
+impl StreamGeometry {
+    fn capture(frame: Frame<'_>, draws: &[Draw]) -> Self {
+        let mut bytes = Vec::with_capacity(solid_bytes(frame, draws).map(<[u8]>::len).sum());
+        for slice in solid_bytes(frame, draws) {
+            bytes.extend_from_slice(slice);
+        }
+        Self {
+            draws: Box::from(draws),
+            bytes: bytes.into_boxed_slice(),
+        }
+    }
+
+    fn matches(&self, frame: Frame<'_>, draws: &[Draw]) -> bool {
+        let mut expected = self.bytes.as_ref();
+        for bytes in solid_bytes(frame, draws) {
+            let Some((head, tail)) = expected.split_at_checked(bytes.len()) else {
+                return false;
+            };
+            if head != bytes {
+                return false;
+            }
+            expected = tail;
+        }
+        expected.is_empty()
+    }
+}
+
+fn solid_draws(frame: Frame<'_>) -> &[Draw] {
+    let len = frame
+        .draws
+        .iter()
+        .take_while(|draw| {
+            draw.alpha != AlphaMode::Blend && draw.lighting_material_bindings().is_some()
+        })
+        .count();
+    &frame.draws[..len]
+}
+
+fn solid_bytes<'a>(frame: Frame<'a>, draws: &'a [Draw]) -> impl Iterator<Item = &'a [u8]> {
+    std::iter::once(bytemuck::cast_slice(frame.lighting.unwrap().vertices)).chain(
+        draws.iter().flat_map(move |draw| {
+            let start = draw.first_vertex as usize;
+            let end = start + draw.vertex_count as usize;
+            [
+                bytemuck::cast_slice(&frame.vertices[start..end]),
+                bytemuck::cast_slice(&frame.material_details[start..end]),
+                bytemuck::cast_slice(&frame.material_uvs[start..end]),
+            ]
+        }),
+    )
+}
+
+pub(super) fn jitter_world_layers<'a>(
+    frame: Frame<'a>,
+    phase: usize,
+    extent: Extent,
+    scratch: &'a mut Vec<Vertex>,
+) -> Frame<'a> {
+    let mut draws = frame
+        .draws
+        .iter()
+        .filter(|draw| {
+            draw.is_hdr_world_guide() || draw.is_particle() || draw.hdr_world_sprite().is_some()
+        })
+        .peekable();
+    if phase == 0 || draws.peek().is_none() {
+        return frame;
+    }
+    let [x, y] = jitter_ndc(phase, extent);
+    scratch.clear();
+    scratch.extend_from_slice(frame.vertices);
+    for draw in draws {
+        let start = draw.first_vertex as usize;
+        let end = start + draw.vertex_count as usize;
+        for vertex in &mut scratch[start..end] {
+            let clip = &mut vertex.clip_position;
+            clip[0] += x * clip[3];
+            clip[1] += y * clip[3];
+        }
+    }
+    Frame {
+        vertices: scratch,
+        ..frame
+    }
+}

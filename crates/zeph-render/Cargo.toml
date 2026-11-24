@@ -12,10 +12,16 @@ wasm = ["zeph-scene/wasm"]
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeph-asset.workspace = true
+zeph-input.workspace = true
+zeph-gameplay.workspace = true
+zeph-physics.workspace = true
+zeph-ui.workspace = true
+zeph-text.workspace = true
 zeph-profile.workspace = true
 zeph-rhi.workspace = true
 zeph-scene.workspace = true

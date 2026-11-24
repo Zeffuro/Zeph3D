@@ -1,29 +1,83 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use zeph_rhi::{
-    ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS, ENVIRONMENT_WIDTH, Extent, Frame,
-    LIGHTING_SHADER, LightingFrame, LightingStage, LightingUniforms, LightingVertex,
-    MAX_LIGHTING_VERTICES, SHADOW_SIZE, TONEMAP_SHADER, environment_bytes, lighting_steps,
+    Draw, ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS, ENVIRONMENT_WIDTH, Extent,
+    LIGHTING_SHADER, LightingFrame, LightingUniforms, LightingVertex, MAX_LIGHTING_VERTICES,
+    SHADOW_SIZE, TONEMAP_SHADER, environment_bytes,
 };
 
+mod bloom;
+mod composition;
+mod encode;
+mod environment;
+mod indexed;
+mod indexed_motion;
+mod local_shadows;
+mod materials;
+mod pipeline;
+mod surface;
+mod velocity;
+use bloom::Bloom;
+use composition::{OverlayPipelines, WorldSprites, create_particle, create_world_guide};
+pub(super) use encode::{FrameGeometry, HdrTemporalPass, LightingOutput};
+use environment::{ImportedEnvironment, upload_environment_brdf};
+use indexed::{IndexedLighting, scene_uniform};
+use indexed_motion::IndexedMotion;
+pub(super) use indexed_motion::IndexedMotionPrepare;
+use local_shadows::LocalShadows;
+pub(super) use materials::DrawGeometry;
+use materials::{MaterialPass, MaterialPipelines, ShadePhase};
+use pipeline::pipeline;
+use surface::Surface;
+use velocity::HdrVelocity;
+pub(super) use velocity::opaque_material;
+
 use crate::{
-    attachments::{DEPTH_FORMAT, HDR_FORMAT, attachment, color_attachment},
+    attachments::{DEPTH_FORMAT, HDR_FORMAT, attachment},
     gpu_errors,
-    timing::Timing,
+    texture::queue_sampled_texture_upload,
 };
 
 const SAMPLED_ATTACHMENT: wgpu::TextureUsages =
     wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING);
+const VERTEX_BUFFERS: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBufferLayout {
+    array_stride: size_of::<LightingVertex>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32, 4 => Float32
+    ],
+}];
 
 pub(super) struct Lighting {
     uniforms: wgpu::Buffer,
     vertices: wgpu::Buffer,
+    scene_layout: wgpu::BindGroupLayout,
     scene_group: wgpu::BindGroup,
+    shade_layout: wgpu::BindGroupLayout,
     shade_group: wgpu::BindGroup,
+    environment: wgpu::TextureView,
+    environment_brdf: wgpu::TextureView,
+    environment_sampler: wgpu::Sampler,
+    imported_environment: Option<ImportedEnvironment>,
     resolve_layout: wgpu::BindGroupLayout,
     shadow_map: wgpu::TextureView,
     shadow: wgpu::RenderPipeline,
+    shadow_atlas: Option<ShadowAtlas>,
+    local_shadows: Option<LocalShadows>,
     shade: wgpu::RenderPipeline,
+    sky: [Option<wgpu::RenderPipeline>; 2],
     resolve: wgpu::RenderPipeline,
+    geometry: wgpu::ShaderModule,
+    tonemap: wgpu::ShaderModule,
+    bloom: Option<Bloom>,
+    surface: Option<Surface>,
+    materials: MaterialPipelines,
+    indexed: IndexedLighting,
+    indexed_motion: Option<IndexedMotion>,
+    world_guides: Option<wgpu::RenderPipeline>,
+    world_sprites: WorldSprites,
+    particles: Option<wgpu::RenderPipeline>,
+    overlays: OverlayPipelines,
+    velocity: Option<HdrVelocity>,
     targets: Targets,
 }
 
@@ -31,7 +85,15 @@ struct Targets {
     extent: Extent,
     hdr: wgpu::TextureView,
     multisampled: Option<wgpu::TextureView>,
+    temporal_composition_depth: Option<wgpu::TextureView>,
     resolve_group: wgpu::BindGroup,
+    atlas_resolve_group: Option<wgpu::BindGroup>,
+}
+
+struct ShadowAtlas {
+    view: wgpu::TextureView,
+    far: wgpu::RenderPipeline,
+    shade_group: wgpu::BindGroup,
 }
 
 impl Lighting {
@@ -43,22 +105,7 @@ impl Lighting {
         samples: u32,
     ) -> Result<Self> {
         gpu_errors(device, "creating wgpu lighting resources", || {
-            let scene_layout = bind_layout(
-                device,
-                "Lighting scene layout",
-                &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            size_of::<LightingUniforms>() as u64
-                        ),
-                    },
-                    count: None,
-                }],
-            );
+            let scene_layout = bind_layout(device, "Lighting scene layout", &[scene_uniform()]);
             let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Lighting uniforms"),
                 size: size_of::<LightingUniforms>() as u64,
@@ -105,9 +152,16 @@ impl Lighting {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    texture_binding(3, depth, wgpu::TextureViewDimension::D2),
+                    texture_binding(
+                        4,
+                        wgpu::TextureSampleType::Float { filterable: true },
+                        wgpu::TextureViewDimension::D2,
+                    ),
                 ],
             );
             let environment = upload_environment(device, queue);
+            let environment_brdf = upload_environment_brdf(device, queue);
             let environment_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Lighting environment sampler"),
                 address_mode_u: wgpu::AddressMode::Repeat,
@@ -117,15 +171,13 @@ impl Lighting {
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             });
-            let shade_group = bind_group(
+            let shade_group = shade_textures(
                 device,
-                "Lighting shade textures",
                 &shade_layout,
-                &[
-                    wgpu::BindingResource::TextureView(&shadow_map),
-                    wgpu::BindingResource::TextureView(&environment),
-                    wgpu::BindingResource::Sampler(&environment_sampler),
-                ],
+                [&shadow_map, &shadow_map],
+                &environment,
+                &environment_sampler,
+                &environment_brdf,
             );
             let resolve_layout = bind_layout(
                 device,
@@ -139,7 +191,7 @@ impl Lighting {
                     texture_binding(1, depth, wgpu::TextureViewDimension::D2),
                 ],
             );
-            let targets = Targets::new(device, extent, &shadow_map, &resolve_layout, samples);
+            let targets = Targets::new(device, extent, &shadow_map, &resolve_layout);
             let geometry = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Lighting geometry shader"),
                 source: wgpu::ShaderSource::Wgsl(LIGHTING_SHADER.into()),
@@ -148,19 +200,11 @@ impl Lighting {
                 label: Some("Lighting tone-map shader"),
                 source: wgpu::ShaderSource::Wgsl(TONEMAP_SHADER.into()),
             });
-            let attributes = wgpu::vertex_attr_array![
-                0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32
-            ];
-            let buffers = [wgpu::VertexBufferLayout {
-                array_stride: size_of::<LightingVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &attributes,
-            }];
             let shadow = pipeline(
                 device,
                 &geometry,
                 &[Some(&scene_layout)],
-                ("vs_shadow", &buffers),
+                ("vs_shadow", &VERTEX_BUFFERS),
                 None,
                 true,
                 1,
@@ -169,7 +213,7 @@ impl Lighting {
                 device,
                 &geometry,
                 &[Some(&scene_layout), Some(&shade_layout)],
-                ("vs_lit", &buffers),
+                ("vs_lit", &VERTEX_BUFFERS),
                 Some(("fs_lit", HDR_FORMAT)),
                 true,
                 samples,
@@ -187,116 +231,274 @@ impl Lighting {
             Self {
                 uniforms,
                 vertices,
+                scene_layout,
                 scene_group,
+                shade_layout,
                 shade_group,
+                environment,
+                environment_brdf,
+                environment_sampler,
+                imported_environment: None,
                 resolve_layout,
                 shadow_map,
                 shadow,
+                shadow_atlas: None,
+                local_shadows: None,
                 shade,
+                sky: [None, None],
                 resolve,
+                geometry,
+                tonemap,
+                bloom: None,
+                surface: None,
+                materials: MaterialPipelines::default(),
+                indexed: IndexedLighting::default(),
+                indexed_motion: None,
+                world_guides: None,
+                world_sprites: WorldSprites::default(),
+                particles: None,
+                overlays: OverlayPipelines::default(),
+                velocity: None,
                 targets,
             }
         })
     }
 
-    pub(super) fn resize(
+    pub(super) fn prepare_targets(
         &mut self,
         device: &wgpu::Device,
         extent: Extent,
-        samples: u32,
+        sorted_samples: u32,
     ) -> Result<()> {
         if self.targets.extent != extent {
             self.targets = gpu_errors(device, "resizing wgpu lighting targets", || {
-                Targets::new(
-                    device,
-                    extent,
-                    &self.shadow_map,
-                    &self.resolve_layout,
-                    samples,
-                )
+                let mut targets =
+                    Targets::new(device, extent, &self.shadow_map, &self.resolve_layout);
+                if let Some(atlas) = &self.shadow_atlas {
+                    targets.atlas_resolve_group = Some(resolve_textures(
+                        device,
+                        &self.resolve_layout,
+                        &targets.hdr,
+                        &atlas.view,
+                    ));
+                }
+                targets
             })?;
+        }
+        if sorted_samples == 1 {
+            self.targets.multisampled = None;
+        } else if self.targets.multisampled.is_none() {
+            self.targets.multisampled = Some(gpu_errors(
+                device,
+                "creating wgpu multisampled HDR color",
+                || {
+                    attachment(
+                        device,
+                        "Lighting multisampled HDR color",
+                        extent,
+                        HDR_FORMAT,
+                        sorted_samples,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    )
+                },
+            )?);
         }
         Ok(())
     }
 
-    pub(super) fn write(&self, queue: &wgpu::Queue, lighting: LightingFrame<'_>) {
-        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&lighting.uniforms));
-        queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(lighting.vertices));
+    pub(super) fn discard_multisampled_color(&mut self) {
+        self.targets.multisampled = None;
     }
 
-    pub(super) fn encode(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        frame: Frame<'_>,
-        timing: Option<&Timing>,
-        offscreen: bool,
-    ) -> Result<()> {
-        let vertices = frame
-            .lighting
-            .expect("lighting frame was uploaded")
-            .vertices
-            .len() as u32;
-        let [r, g, b, a] = frame.clear.map(f64::from);
-        let clear = wgpu::Color { r, g, b, a };
-        for (stage, _) in lighting_steps(offscreen) {
-            let (label, index, pipeline, color, depth, group) = match stage {
-                LightingStage::Shadow => (
-                    "Directional shadow",
-                    0,
-                    &self.shadow,
-                    None,
-                    Some(depth_attachment(&self.shadow_map, wgpu::StoreOp::Store)),
-                    None,
-                ),
-                LightingStage::Shade => (
-                    "HDR shade",
-                    1,
-                    &self.shade,
-                    Some(color_attachment(
-                        &self.targets.hdr,
-                        self.targets.multisampled.as_ref(),
-                        clear,
-                    )),
-                    Some(depth_attachment(depth, wgpu::StoreOp::Discard)),
-                    Some(&self.shade_group),
-                ),
-                LightingStage::ToneMap => (
-                    "HDR resolve",
-                    2,
-                    &self.resolve,
-                    Some(color_attachment(output, None, wgpu::Color::BLACK)),
-                    None,
-                    Some(&self.targets.resolve_group),
-                ),
-                LightingStage::Readback if offscreen => return Ok(()),
-                LightingStage::Present if !offscreen => return Ok(()),
-                LightingStage::Readback | LightingStage::Present => {
-                    bail!("unexpected wgpu lighting graph output stage")
-                }
-            };
-            let colors = [color];
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
-                color_attachments: if colors[0].is_some() { &colors } else { &[] },
-                depth_stencil_attachment: depth,
-                timestamp_writes: timing.map(|timing| timing.pass_writes(index)),
-                ..Default::default()
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.scene_group, &[]);
-            if let Some(group) = group {
-                pass.set_bind_group(1, group, &[]);
-            }
-            if stage == LightingStage::ToneMap {
-                pass.draw(0..3, 0..1);
-            } else {
-                pass.set_vertex_buffer(0, self.vertices.slice(..));
-                pass.draw(0..vertices, 0..1);
-            }
+    pub(super) fn hdr_color(&self) -> &wgpu::TextureView {
+        &self.targets.hdr
+    }
+
+    pub(super) fn prepare_shadow_atlas(&mut self, device: &wgpu::Device) -> Result<()> {
+        if self.shadow_atlas.is_none() {
+            let (atlas, resolve_group) =
+                gpu_errors(device, "creating wgpu directional shadow atlas", || {
+                    let view = attachment(
+                        device,
+                        "Directional shadow atlas",
+                        Extent {
+                            width: 2 * SHADOW_SIZE,
+                            height: SHADOW_SIZE,
+                        },
+                        DEPTH_FORMAT,
+                        1,
+                        SAMPLED_ATTACHMENT,
+                    );
+                    let far = pipeline(
+                        device,
+                        &self.geometry,
+                        &[Some(&self.scene_layout)],
+                        ("vs_shadow_far", &VERTEX_BUFFERS),
+                        None,
+                        true,
+                        1,
+                    );
+                    let shade_group = shade_textures(
+                        device,
+                        &self.shade_layout,
+                        [&view, &view],
+                        &self.environment,
+                        &self.environment_sampler,
+                        &self.environment_brdf,
+                    );
+                    let resolve_group =
+                        resolve_textures(device, &self.resolve_layout, &self.targets.hdr, &view);
+                    (
+                        ShadowAtlas {
+                            view,
+                            far,
+                            shade_group,
+                        },
+                        resolve_group,
+                    )
+                })?;
+            self.shadow_atlas = Some(atlas);
+            self.targets.atlas_resolve_group = Some(resolve_group);
         }
-        bail!("wgpu lighting graph is missing an output stage")
+        Ok(())
+    }
+
+    pub(super) fn write(
+        &self,
+        queue: &wgpu::Queue,
+        lighting: LightingFrame<'_>,
+        flat_vertices: bool,
+    ) {
+        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&lighting.uniforms));
+        if flat_vertices {
+            queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(lighting.vertices));
+        }
+    }
+
+    pub(super) fn prepare_bloom(
+        &mut self,
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+    ) -> Result<()> {
+        let extent = zeph_rhi::bloom_extent(self.targets.extent);
+        if let Some(bloom) = &mut self.bloom {
+            return bloom.resize(device, extent);
+        }
+        self.bloom = Some(gpu_errors(device, "creating wgpu bloom resources", || {
+            Bloom::new(
+                device,
+                extent,
+                color_format,
+                &self.tonemap,
+                &self.scene_layout,
+                &self.resolve_layout,
+            )
+        })?);
+        Ok(())
+    }
+
+    pub(super) fn prepare_surface(&mut self, device: &wgpu::Device, samples: u32) -> Result<()> {
+        let extent = self.targets.extent;
+        if let Some(surface) = &mut self.surface {
+            return surface.resize(device, extent);
+        }
+        self.surface = Some(gpu_errors(device, "creating wgpu AO resources", || {
+            Surface::new(
+                device,
+                extent,
+                samples,
+                &self.geometry,
+                &self.scene_layout,
+                &self.shade_layout,
+            )
+        })?);
+        Ok(())
+    }
+
+    pub(super) fn prepare_materials(
+        &mut self,
+        device: &wgpu::Device,
+        material_layout: &wgpu::BindGroupLayout,
+        lighting: LightingFrame<'_>,
+        samples: (u32, bool),
+    ) -> Result<()> {
+        let ao_layout = lighting.uses_ao().then(|| {
+            &self
+                .surface
+                .as_ref()
+                .expect("AO resources were prepared")
+                .layout
+        });
+        self.materials.prepare(
+            device,
+            &self.geometry,
+            [
+                Some(&self.scene_layout),
+                Some(&self.shade_layout),
+                ao_layout,
+                Some(material_layout),
+            ],
+            lighting.uses_cascaded_shadows(),
+            lighting.uses_local_shadows(),
+            samples,
+        )
+    }
+
+    pub(super) fn prepare_composition(
+        &mut self,
+        device: &wgpu::Device,
+        texture_layout: &wgpu::BindGroupLayout,
+        lighting: LightingFrame<'_>,
+        (format, samples): (wgpu::TextureFormat, u32),
+        draws: &[Draw],
+        composition_depth: bool,
+    ) -> Result<()> {
+        if self.world_guides.is_none()
+            && lighting.shows_world_guides()
+            && draws.iter().any(Draw::is_hdr_world_guide)
+        {
+            self.world_guides = Some(create_world_guide(device, samples)?);
+        }
+        if composition_depth
+            && lighting.shows_world_guides()
+            && self.targets.temporal_composition_depth.is_none()
+            && draws.iter().any(Draw::writes_hdr_composition_depth)
+        {
+            self.targets.temporal_composition_depth = Some(gpu_errors(
+                device,
+                "creating wgpu HDR temporal composition depth",
+                || {
+                    attachment(
+                        device,
+                        "HDR temporal composition depth",
+                        self.targets.extent,
+                        DEPTH_FORMAT,
+                        1,
+                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                    )
+                },
+            )?);
+        }
+        if lighting.shows_world_guides() {
+            self.world_sprites
+                .prepare(device, texture_layout, draws, samples)?;
+        }
+        if self.particles.is_none()
+            && lighting.shows_particles()
+            && draws.iter().any(Draw::is_particle)
+        {
+            self.particles = Some(create_particle(
+                device,
+                &self.geometry,
+                &self.scene_layout,
+                samples,
+            )?);
+        }
+        if lighting.shows_overlay() {
+            self.overlays
+                .prepare(device, &self.scene_layout, texture_layout, format, draws)?;
+        }
+        Ok(())
     }
 }
 
@@ -306,7 +508,6 @@ impl Targets {
         extent: Extent,
         shadow_map: &wgpu::TextureView,
         resolve_layout: &wgpu::BindGroupLayout,
-        samples: u32,
     ) -> Self {
         let hdr = attachment(
             device,
@@ -316,32 +517,60 @@ impl Targets {
             1,
             SAMPLED_ATTACHMENT,
         );
-        let multisampled = (samples > 1).then(|| {
-            attachment(
-                device,
-                "Lighting multisampled HDR color",
-                extent,
-                HDR_FORMAT,
-                samples,
-                wgpu::TextureUsages::RENDER_ATTACHMENT,
-            )
-        });
-        let resolve_group = bind_group(
-            device,
-            "Lighting resolve textures",
-            resolve_layout,
-            &[
-                wgpu::BindingResource::TextureView(&hdr),
-                wgpu::BindingResource::TextureView(shadow_map),
-            ],
-        );
+        let resolve_group = resolve_textures(device, resolve_layout, &hdr, shadow_map);
         Self {
             extent,
             hdr,
-            multisampled,
+            multisampled: None,
+            temporal_composition_depth: None,
             resolve_group,
+            atlas_resolve_group: None,
         }
     }
+}
+
+fn shadow_tile(pass: &mut wgpu::RenderPass<'_>, x: u32, y: u32, side: u32) {
+    pass.set_viewport(x as f32, y as f32, side as f32, side as f32, 0.0, 1.0);
+    pass.set_scissor_rect(x, y, side, side);
+}
+
+fn shade_textures(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    [shadow, local]: [&wgpu::TextureView; 2],
+    environment: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    brdf: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    bind_group(
+        device,
+        "Lighting shade textures",
+        layout,
+        &[
+            wgpu::BindingResource::TextureView(shadow),
+            wgpu::BindingResource::TextureView(environment),
+            wgpu::BindingResource::Sampler(sampler),
+            wgpu::BindingResource::TextureView(local),
+            wgpu::BindingResource::TextureView(brdf),
+        ],
+    )
+}
+
+fn resolve_textures(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    hdr: &wgpu::TextureView,
+    shadow: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    bind_group(
+        device,
+        "Lighting resolve textures",
+        layout,
+        &[
+            wgpu::BindingResource::TextureView(hdr),
+            wgpu::BindingResource::TextureView(shadow),
+        ],
+    )
 }
 
 fn upload_environment(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
@@ -355,31 +584,33 @@ fn upload_environment(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Textu
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    for level in 0..ENVIRONMENT_LEVELS {
-        let width = (ENVIRONMENT_WIDTH >> level).max(1);
-        let height = (ENVIRONMENT_HEIGHT >> level).max(1);
-        for layer in 0..ENVIRONMENT_LAYERS {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer,
+    queue_sampled_texture_upload(queue, false, || {
+        for level in 0..ENVIRONMENT_LEVELS {
+            let width = (ENVIRONMENT_WIDTH >> level).max(1);
+            let height = (ENVIRONMENT_HEIGHT >> level).max(1);
+            for layer in 0..ENVIRONMENT_LAYERS {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: level,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &environment_bytes(layer, level),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                extent_3d(width, height, 1),
-            );
+                    &environment_bytes(layer, level),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    extent_3d(width, height, 1),
+                );
+            }
         }
-    }
+    });
     texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
@@ -441,57 +672,6 @@ fn bind_group(
         label: Some(label),
         layout,
         entries: &entries,
-    })
-}
-
-fn pipeline(
-    device: &wgpu::Device,
-    shader: &wgpu::ShaderModule,
-    layouts: &[Option<&wgpu::BindGroupLayout>],
-    (vertex_entry, buffers): (&str, &[wgpu::VertexBufferLayout<'_>]),
-    fragment: Option<(&str, wgpu::TextureFormat)>,
-    depth: bool,
-    samples: u32,
-) -> wgpu::RenderPipeline {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(vertex_entry),
-        bind_group_layouts: layouts,
-        immediate_size: 0,
-    });
-    let targets = fragment.map(|(_, format)| wgpu::ColorTargetState {
-        format,
-        blend: None,
-        write_mask: wgpu::ColorWrites::ALL,
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(vertex_entry),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(vertex_entry),
-            compilation_options: Default::default(),
-            buffers,
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: depth.then_some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: samples,
-            ..Default::default()
-        },
-        fragment: fragment.map(|(entry, _)| wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            targets: std::slice::from_ref(&targets),
-        }),
-        multiview_mask: None,
-        cache: None,
     })
 }
 

@@ -1,29 +1,105 @@
+pub mod ascii;
 mod buffer;
+mod frame_streams;
 mod lighting;
+mod lighting_material;
+mod mesh_upload;
+mod motion_graph;
 mod presentation;
+pub mod render_bench;
 mod slots;
+mod temporal;
 mod texture;
 mod texture_bindings;
 mod visibility;
 
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
+pub use zeph_render_graph as graph;
 
-pub use buffer::{BufferCopy, BufferDesc, BufferDevice, BufferHandle, BufferRole, BufferSlots};
+pub use buffer::{
+    BufferCopy, BufferCopyBatch, BufferCopyRegion, BufferDesc, BufferDevice, BufferHandle,
+    BufferRole, BufferSlots, BufferSubmission, BufferSubmissions,
+};
+pub use frame_streams::{VertexStream, VertexStreams};
+mod visibility_inputs;
 pub use lighting::{
-    ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS, ENVIRONMENT_WIDTH, LIGHTING_SHADER,
-    LightingFrame, LightingResource, LightingStage, LightingUniforms, LightingVertex,
-    MAX_LIGHTING_VERTICES, SHADOW_SIZE, TONEMAP_SHADER, environment_bytes, lighting_resource,
-    lighting_steps,
+    AoUniform, ENVIRONMENT_BRDF_SIZE, ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS,
+    ENVIRONMENT_WIDTH, FogUniform, GradeUniform, HDR_OVERLAY_SHADER, HDR_TEMPORAL_COMPOSE_PASS,
+    HDR_TEMPORAL_DEPTH_COPY_PASS, HDR_TEMPORAL_LAYERS_PASS, HDR_TEMPORAL_RESOLVE_PASS,
+    HdrTemporalInputs, HeightFogUniform, LIGHTING_PASSES, LIGHTING_SHADER,
+    LOCAL_SHADOW_ATLAS_COLUMNS, LOCAL_SHADOW_ATLAS_ROWS, LOCAL_SHADOW_TILE_SIZE, LightingFrame,
+    LightingInputs, LightingPlan, LightingResource, LightingStage, LightingTemporal,
+    LightingUniforms, LightingVertex, LocalLightUniform, LocalShadowUniform, MAX_LIGHTING_VERTICES,
+    MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, SHADOW_SIZE, ShadowCascadeUniform, TONEMAP_SHADER,
+    bloom_extent, environment_brdf_bytes, environment_bytes, lighting_motion_plan, lighting_plan,
+    lighting_plan_for_frame, lighting_plan_with_visibility, lighting_resource,
+    lighting_resource_for, lighting_resource_for_effects, lighting_resource_for_passes,
+    lighting_resource_for_temporal, lighting_steps, lighting_steps_for, lighting_steps_for_effects,
+    lighting_steps_for_passes, lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
 };
-pub use presentation::{OffscreenStage, PresentationStage, offscreen_steps, presentation_steps};
-pub use texture::{TextureFormat, TextureHandle, TextureSlots, TextureUpload};
+pub use lighting_material::LightingMaterialBindings;
+pub use mesh_upload::{MeshUploadLayout, MeshUploadPlan, MeshUploadStage, mesh_upload_plan};
+pub use motion_graph::{ClipMotionPlan, ClipMotionStage, MOTION_DISPLAY_PASS, clip_motion_plan};
+pub use presentation::{
+    FrameOutput, OffscreenStage, PresentationStage, RasterAa, RasterPlan, RasterStage,
+    offscreen_steps, premultiplied_viewport_plan, presentation_steps, raster_plan,
+    raster_plan_for_frame, raster_plan_with_visibility,
+};
+mod weighted_graph;
+pub use temporal::{
+    TEMPORAL_BLEND_PASSES, TEMPORAL_CULL_PASSES, TEMPORAL_PASSES, TEMPORAL_SAMPLES,
+    TemporalIndexedHistory, TemporalPlan, TemporalStage, ldr_motion_plan,
+    temporal_composition_steps, temporal_frame_steps, temporal_passes, temporal_plan,
+    temporal_plan_for_frame, temporal_plan_with_visibility, temporal_steps,
+    temporal_steps_with_blend,
+};
+pub use texture::{
+    TextureAddressMode, TextureFilter, TextureFormat, TextureHandle, TextureMipFilter,
+    TextureSampler, TextureSlots, TextureUpload, TextureUploadPlan, TextureUploadStage,
+    texture_upload_plan,
+};
 pub use visibility::{
-    VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame, VisibilityInstance, VisibilityView,
+    INDEXED_SHADOW_TILES, IndexedBlend, IndexedBlendRun, IndexedShadowCasters,
+    IndexedShadowCastersTile, IndexedTransparency, MAX_INDEXED_BLEND_INSTANCES,
+    MAX_RESIDENT_VISIBILITY_INSTANCES, MAX_VISIBILITY_MESH_GROUPS, ResidentVisibilityInstances,
+    VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame, VisibilityGroupRanges,
+    VisibilityInstance, VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView,
+    VisibilityMaterialVertex, VisibilityMesh, VisibilityTranslationSource, VisibilityView,
 };
+pub use visibility_inputs::{
+    BufferUpdate, FullShadowBuffer, IndexedFrameInputs, IndexedShadowInputs, VisibilityInputs,
+};
+pub use weighted_graph::WeightedResource;
 pub use zeph_render_graph::{ResourceId, Transition, Usage};
 
-pub const SHADER: &str = include_str!("vertex_color.wgsl");
+pub const SHADER: &str = concat!(
+    include_str!("coverage.wgsl"),
+    include_str!("vertex_color.wgsl")
+);
+pub const MATERIAL_SHADER: &str = SHADER;
+pub const PARTICLE_SHADER: &str = include_str!("particle.wgsl");
+pub const HDR_WORLD_GUIDE_SHADER: &str = include_str!("hdr_world_guide.wgsl");
+pub const HDR_WORLD_SPRITE_SHADER: &str = include_str!("hdr_world_sprite.wgsl");
+pub const FXAA_SHADER: &str = include_str!("fxaa.wgsl");
+pub const VISIBILITY_MATERIAL_SHADER: &str = concat!(
+    include_str!("visibility_input.wgsl"),
+    include_str!("visibility/oit_accumulate.wgsl"),
+    include_str!("visibility_material.wgsl"),
+);
+pub const INDEXED_HDR_WGSL: &str = concat!(
+    include_str!("visibility_input.wgsl"),
+    include_str!("visibility/oit_accumulate.wgsl"),
+    include_str!("lighting/indexed.wgsl"),
+);
+pub const INDEXED_OIT_RESOLVE_WGSL: &str = concat!(
+    include_str!("visibility/oit_resolve.wgsl"),
+    include_str!("visibility/oit_resolve_single.wgsl"),
+);
+pub const INDEXED_OIT_RESOLVE_MSAA_WGSL: &str = concat!(
+    include_str!("visibility/oit_resolve.wgsl"),
+    include_str!("visibility/oit_resolve_msaa.wgsl"),
+);
 pub const TEXTURE_SHADER: &str = include_str!("texture.wgsl");
 const ALBEDO: (&str, u32, u32) = texture_bindings::SLOTS[0];
 const SAMPLER: (&str, u32, u32) = texture_bindings::SLOTS[1];
@@ -35,6 +111,22 @@ pub const MAX_VERTICES: usize = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct MotionVertex {
+    pub current_clip: [f32; 4],
+    pub previous_clip: [f32; 4],
+    pub history_valid: u32,
+}
+
+#[derive(Clone, Copy)]
+pub struct HdrMotion<'a> {
+    /// Corresponds to LightingFrame::vertices.
+    pub flat: &'a [MotionVertex],
+    /// Corresponds to the world material prefix of Frame::vertices.
+    pub materials: &'a [MotionVertex],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct Vertex {
     pub clip_position: [f32; 4],
     pub color: [f32; 4],
@@ -42,6 +134,24 @@ pub struct Vertex {
     // The fourth lane selects normal visualization (-1), unlit (0), or PBR (1 + roughness).
     pub normal_roughness: [f32; 4],
     pub view_metallic: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct MaterialDetailVertex {
+    pub tangent: [f32; 4],
+    pub emissive_occlusion: [f32; 4],
+    pub normal_scale: f32,
+    pub alpha_cutoff: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct MaterialUvVertex {
+    pub metallic_roughness: [f32; 2],
+    pub normal: [f32; 2],
+    pub occlusion: [f32; 2],
+    pub emissive: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,68 +169,325 @@ impl Extent {
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
     pub clear: [f32; 4],
+    /// HDR materials store world positions. Billboards and overlays store clip positions.
     pub vertices: &'a [Vertex],
+    /// In HDR frames the two material attribute arrays cover the world-material prefix.
+    pub material_details: &'a [MaterialDetailVertex],
+    pub material_uvs: &'a [MaterialUvVertex],
     pub draws: &'a [Draw],
     pub lighting: Option<LightingFrame<'a>>,
     pub visibility: Option<VisibilityFrame<'a>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Draw {
+    /// The start and count refer to indices for textured visibility submissions.
     pub first_vertex: u32,
     pub vertex_count: u32,
-    pub texture: Option<TextureHandle>,
+    pub texture: Option<DrawTexture>,
+    pub alpha: AlphaMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Coverage,
+    Blend,
+}
+
+impl AlphaMode {
+    pub fn is_masked(self) -> bool {
+        matches!(self, Self::Mask | Self::Coverage)
+    }
+
+    pub fn for_samples(self, samples: u32) -> Self {
+        if self == Self::Coverage && samples != 4 {
+            Self::Mask
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawTexture {
+    /// An untextured, depth-tested guide in the linear HDR scene.
+    WorldGuide,
+    Sprite(TextureHandle),
+    /// A textured, depth-tested billboard before tone mapping.
+    WorldSprite(TextureHandle),
+    /// A runtime UI draw composited over the scene.
+    ScreenOverlay(Option<TextureHandle>),
+    Material {
+        base_color: TextureHandle,
+        metallic_roughness: TextureHandle,
+        samplers: [TextureSampler; 2],
+        separate_uvs: bool,
+    },
+    DetailedMaterial {
+        base_color: TextureHandle,
+        metallic_roughness: TextureHandle,
+        normal: TextureHandle,
+        occlusion: TextureHandle,
+        emissive: TextureHandle,
+        samplers: [TextureSampler; 5],
+        separate_uvs: bool,
+    },
+}
+
+impl Draw {
+    pub fn is_screen_overlay(self) -> bool {
+        matches!(self.texture, Some(DrawTexture::ScreenOverlay(_)))
+    }
+
+    pub fn raster_texture(self) -> Option<DrawTexture> {
+        match self.texture {
+            Some(DrawTexture::ScreenOverlay(texture)) => texture.map(DrawTexture::Sprite),
+            texture => texture,
+        }
+    }
+
+    /// An untextured blend draw uses billboard UVs from 0 to 1 and straight linear vertex RGBA.
+    pub fn is_particle(&self) -> bool {
+        self.texture.is_none() && self.alpha == AlphaMode::Blend
+    }
+
+    pub fn is_hdr_overlay(&self) -> bool {
+        matches!(
+            (self.texture, self.alpha),
+            (
+                None | Some(DrawTexture::Sprite(_) | DrawTexture::ScreenOverlay(_)),
+                AlphaMode::Opaque
+            ) | (Some(DrawTexture::ScreenOverlay(Some(_))), AlphaMode::Blend)
+        )
+    }
+
+    pub fn is_hdr_world_guide(&self) -> bool {
+        self.texture == Some(DrawTexture::WorldGuide) && self.alpha == AlphaMode::Opaque
+    }
+
+    pub fn hdr_world_sprite(&self) -> Option<TextureHandle> {
+        match self.texture {
+            Some(DrawTexture::WorldSprite(handle)) => Some(handle),
+            _ => None,
+        }
+    }
+
+    pub fn writes_hdr_composition_depth(&self) -> bool {
+        self.alpha == AlphaMode::Opaque
+            && matches!(
+                self.texture,
+                Some(DrawTexture::WorldGuide | DrawTexture::WorldSprite(_))
+            )
+    }
+
+    pub fn has_separate_uvs(&self) -> bool {
+        matches!(
+            self.texture,
+            Some(
+                DrawTexture::Material {
+                    separate_uvs: true,
+                    ..
+                } | DrawTexture::DetailedMaterial {
+                    separate_uvs: true,
+                    ..
+                }
+            )
+        )
+    }
+
+    pub fn textures(&self) -> impl Iterator<Item = TextureHandle> {
+        match self.texture {
+            None | Some(DrawTexture::WorldGuide | DrawTexture::ScreenOverlay(None)) => [None; 5],
+            Some(
+                DrawTexture::Sprite(handle)
+                | DrawTexture::WorldSprite(handle)
+                | DrawTexture::ScreenOverlay(Some(handle)),
+            ) => [Some(handle), None, None, None, None],
+            Some(DrawTexture::Material {
+                base_color,
+                metallic_roughness,
+                ..
+            }) => [Some(base_color), Some(metallic_roughness), None, None, None],
+            Some(DrawTexture::DetailedMaterial {
+                base_color,
+                metallic_roughness,
+                normal,
+                occlusion,
+                emissive,
+                ..
+            }) => [base_color, metallic_roughness, normal, occlusion, emissive].map(Some),
+        }
+        .into_iter()
+        .flatten()
+    }
 }
 
 impl Frame<'_> {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.clear[3] == 1.0
+                || self
+                    .draws
+                    .iter()
+                    .all(|draw| draw.alpha != AlphaMode::Coverage),
+            "alpha-to-coverage draws require an opaque background"
+        );
         if let Some(visibility) = self.visibility {
             ensure!(
-                self.lighting.is_none() && self.vertices.is_empty() && self.draws.is_empty(),
+                self.vertices.is_empty()
+                    && self.material_details.is_empty()
+                    && self.material_uvs.is_empty(),
                 "visibility and other draws need separate submissions"
             );
             ensure!(
                 self.clear.iter().all(|value| (0.0..=1.0).contains(value)),
                 "invalid visibility clear color"
             );
-            return visibility.validate();
+            visibility.validate()?;
+            visibility.validate_draws(self.draws)?;
+            let blended = self
+                .draws
+                .iter()
+                .filter(|draw| draw.alpha == AlphaMode::Blend)
+                .count();
+            ensure!(
+                blended == 0 || self.clear[3] == 1.0,
+                "blended draws require an opaque background"
+            );
+            ensure!(
+                visibility.blend_pairs(self.draws, blended) <= MAX_INDEXED_BLEND_INSTANCES,
+                "indexed blend batch exceeds the {MAX_INDEXED_BLEND_INSTANCES} instance-range limit"
+            );
+            if let Some(lighting) = self.lighting {
+                ensure!(
+                    lighting.vertices.is_empty()
+                        && visibility
+                            .mesh()
+                            .is_some_and(|mesh| mesh.material_vertices().is_some()),
+                    "indexed HDR requires a cooked material mesh without streamed geometry"
+                );
+                ensure!(
+                    &lighting.uniforms.camera_matrix == visibility.view.clip_from_world(),
+                    "indexed HDR lighting and visibility require the same camera"
+                );
+                lighting.validate()?;
+            }
+            return Ok(());
         }
         if let Some(lighting) = self.lighting {
-            ensure!(
-                self.vertices.is_empty() && self.draws.is_empty(),
-                "lighting and basic draws need separate submissions"
-            );
             ensure!(
                 self.clear.iter().all(|value| (0.0..=1.0).contains(value)),
                 "invalid linear lighting clear color"
             );
+            lighting_material::validate(self, lighting.vertices.len())?;
             return lighting.validate();
         }
         ensure!(
             self.vertices.len() <= MAX_VERTICES,
             "frame exceeds the vertex submission limit"
         );
-        let mut end = 0_u32;
+        let (blended, alpha_coverage) =
+            self.draws
+                .iter()
+                .fold((false, false), |(blend, coverage), draw| {
+                    (
+                        blend || draw.alpha == AlphaMode::Blend,
+                        coverage || draw.alpha == AlphaMode::Coverage,
+                    )
+                });
+        ensure!(
+            !blended || self.clear[3] == 1.0,
+            "blended draws require an opaque background"
+        );
+        let mut coverage = if blended {
+            Some([0_u64; (MAX_VERTICES / 3).div_ceil(64)])
+        } else {
+            None
+        };
+        let mut covered = 0_u32;
+        let mut detailed = false;
+        let mut separate_uvs = false;
         for draw in self.draws {
             ensure!(
-                draw.first_vertex == end
+                draw.texture != Some(DrawTexture::WorldGuide) && draw.hdr_world_sprite().is_none(),
+                "world guide and HDR world sprite draws require HDR"
+            );
+            ensure!(
+                draw.first_vertex.is_multiple_of(3)
                     && draw.vertex_count != 0
                     && draw.vertex_count.is_multiple_of(3),
-                "draws must cover consecutive nonempty triangle ranges"
+                "draws must cover nonempty triangle ranges"
             );
-            end = end
+            let end = draw
+                .first_vertex
                 .checked_add(draw.vertex_count)
                 .context("draw vertex range overflow")?;
+            ensure!(
+                end as usize <= self.vertices.len(),
+                "draw range exceeds the vertex stream"
+            );
+            if let Some(coverage) = &mut coverage {
+                ensure!(
+                    include_triangles(coverage, draw.first_vertex / 3, end / 3),
+                    "overlapping draw vertex ranges"
+                );
+            } else {
+                ensure!(
+                    draw.first_vertex == covered,
+                    "draws must cover consecutive triangle ranges"
+                );
+            }
+            if (blended || alpha_coverage)
+                && draw.raster_texture().is_none()
+                && draw.alpha == AlphaMode::Opaque
+            {
+                ensure!(
+                    self.vertices[draw.first_vertex as usize..end as usize]
+                        .iter()
+                        .all(|vertex| vertex.color[3] == 1.0),
+                    "colored draws must have opaque vertex alpha with blending or alpha-to-coverage"
+                );
+            }
+            ensure!(
+                draw.alpha == AlphaMode::Opaque
+                    || draw.is_particle()
+                    || (draw.alpha == AlphaMode::Blend
+                        && matches!(draw.raster_texture(), Some(DrawTexture::Sprite(_))))
+                    || matches!(
+                        draw.texture,
+                        Some(DrawTexture::Material { .. } | DrawTexture::DetailedMaterial { .. })
+                    ),
+                "unsupported alpha mode for draw texture"
+            );
+            detailed |= draw.alpha.is_masked()
+                || matches!(draw.texture, Some(DrawTexture::DetailedMaterial { .. }));
+            separate_uvs |= draw.has_separate_uvs();
+            covered += draw.vertex_count;
         }
+        let expected_details = if detailed { self.vertices.len() } else { 0 };
         ensure!(
-            end as usize == self.vertices.len(),
+            self.material_details.len() == expected_details,
+            "material detail vertices must cover the frame when detailed materials are drawn"
+        );
+        let expected_uvs = if separate_uvs { self.vertices.len() } else { 0 };
+        ensure!(
+            self.material_uvs.len() == expected_uvs,
+            "material UV vertices must match the frame when separate UVs are drawn"
+        );
+        ensure!(
+            covered as usize == self.vertices.len(),
             "draws must cover all vertices in the frame"
         );
         Ok(())
     }
 
     pub fn is_textured(&self) -> bool {
-        self.draws.iter().any(|draw| draw.texture.is_some())
+        self.draws
+            .iter()
+            .any(|draw| draw.raster_texture().is_some())
     }
 
     pub fn with_cpu_visibility<T>(self, draw: impl FnOnce(Frame<'_>) -> Result<T>) -> Result<T> {
@@ -133,18 +500,50 @@ impl Frame<'_> {
     }
 }
 
+fn include_triangles(coverage: &mut [u64], first: u32, end: u32) -> bool {
+    let first = first as usize;
+    let last = (end - 1) as usize;
+    let first_word = first / 64;
+    let last_word = last / 64;
+    for (offset, word) in coverage[first_word..=last_word].iter_mut().enumerate() {
+        let low = if offset == 0 {
+            u64::MAX << (first % 64)
+        } else {
+            u64::MAX
+        };
+        let high = if first_word + offset == last_word {
+            u64::MAX >> (63 - (last % 64))
+        } else {
+            u64::MAX
+        };
+        let mask = low & high;
+        if *word & mask != 0 {
+            return false;
+        }
+        *word |= mask;
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AntiAliasing {
     #[default]
     Off,
     Msaa4x,
+    Fxaa,
+    Taa,
 }
 
 impl AntiAliasing {
+    pub const SPATIAL: [Self; 3] = [Self::Off, Self::Msaa4x, Self::Fxaa];
+    pub const ALL: [Self; 4] = [Self::Off, Self::Msaa4x, Self::Fxaa, Self::Taa];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Msaa4x => "msaa4x",
+            Self::Fxaa => "fxaa",
+            Self::Taa => "taa",
         }
     }
 }
@@ -156,7 +555,9 @@ impl std::str::FromStr for AntiAliasing {
         match value {
             "off" => Ok(Self::Off),
             "msaa4x" => Ok(Self::Msaa4x),
-            _ => Err("expected off or msaa4x"),
+            "fxaa" => Ok(Self::Fxaa),
+            "taa" => Ok(Self::Taa),
+            _ => Err("expected off, msaa4x, fxaa or taa"),
         }
     }
 }
@@ -174,6 +575,12 @@ pub enum FrameStatus {
     Presented { gpu_ns: Option<f64> },
 }
 
+#[derive(Clone, Copy)]
+pub enum TemporalInput<'a> {
+    Clip(&'a [MotionVertex]),
+    Hdr(HdrMotion<'a>),
+}
+
 pub trait Renderer {
     fn adapter_name(&self) -> &str;
     fn anti_aliasing(&self) -> AntiAliasing {
@@ -185,8 +592,25 @@ pub trait Renderer {
     fn resize(&mut self, extent: Extent);
     fn supports_texture_format(&self, format: TextureFormat) -> bool;
     fn upload_texture(&mut self, upload: TextureUpload<'_>) -> Result<TextureHandle>;
+    /// Returns handles in source order after uploading the whole batch.
+    fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>> {
+        match uploads {
+            [] => Ok(Vec::new()),
+            [upload] => Ok(vec![self.upload_texture(*upload)?]),
+            _ => anyhow::bail!("renderer does not support texture upload batches"),
+        }
+    }
     fn unload_texture(&mut self, texture: TextureHandle) -> Result<()>;
     fn draw(&mut self, frame: Frame<'_>) -> Result<FrameStatus>;
+    /// Returns the temporal history length when this frame used temporal AA.
+    fn draw_with_temporal(
+        &mut self,
+        frame: Frame<'_>,
+        _input: Option<TemporalInput<'_>>,
+        _continuous: bool,
+    ) -> Result<(FrameStatus, Option<u8>)> {
+        Ok((self.draw(frame)?, None))
+    }
     fn finish(self: Box<Self>) -> Result<()> {
         Ok(())
     }
@@ -203,11 +627,14 @@ mod tests {
             first_vertex,
             vertex_count,
             texture: None,
+            alpha: AlphaMode::Opaque,
         };
         let validate = |draws: &[Draw]| {
             Frame {
                 clear: [0.0; 4],
                 vertices: &vertices,
+                material_details: &[],
+                material_uvs: &[],
                 draws,
                 lighting: None,
                 visibility: None,
@@ -223,6 +650,184 @@ mod tests {
             assert!(validate(&invalid).is_err());
         }
         assert!(validate(&[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn alpha_draws_allow_reordered_coverage_without_overlap() -> Result<()> {
+        let texture = TextureSlots::default().insert(());
+        let vertices = [Vertex {
+            color: [1.0; 4],
+            ..Default::default()
+        }; 6];
+        let blend = Draw {
+            first_vertex: 0,
+            vertex_count: 3,
+            texture: Some(DrawTexture::Material {
+                base_color: texture,
+                metallic_roughness: texture,
+                samplers: Default::default(),
+                separate_uvs: false,
+            }),
+            alpha: AlphaMode::Blend,
+        };
+        let solid = Draw {
+            first_vertex: 3,
+            vertex_count: 3,
+            texture: None,
+            alpha: AlphaMode::Opaque,
+        };
+        let frame = Frame {
+            clear: [0.0, 0.0, 0.0, 1.0],
+            vertices: &vertices,
+            material_details: &[],
+            material_uvs: &[],
+            draws: &[solid, blend],
+            lighting: None,
+            visibility: None,
+        };
+        frame.validate()?;
+        assert!(
+            Frame {
+                draws: &[
+                    solid,
+                    Draw {
+                        first_vertex: 3,
+                        ..blend
+                    }
+                ],
+                ..frame
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Frame {
+                clear: [0.0; 4],
+                ..frame
+            }
+            .validate()
+            .is_err()
+        );
+        let mask = Draw {
+            alpha: AlphaMode::Mask,
+            ..blend
+        };
+        let mask_frame = Frame {
+            draws: &[mask, solid],
+            ..frame
+        };
+        assert!(mask_frame.validate().is_err());
+        let detailed = Frame {
+            material_details: &[MaterialDetailVertex::default(); 6],
+            material_uvs: &[],
+            ..mask_frame
+        };
+        detailed.validate()?;
+        let coverage = Frame {
+            draws: &[
+                Draw {
+                    alpha: AlphaMode::Coverage,
+                    ..mask
+                },
+                solid,
+            ],
+            ..detailed
+        };
+        coverage.validate()?;
+        assert!(
+            Frame {
+                clear: [0.0; 4],
+                ..coverage
+            }
+            .validate()
+            .is_err()
+        );
+        let mut transparent = vertices;
+        transparent[3].color[3] = 0.5;
+        assert!(
+            Frame {
+                vertices: &transparent,
+                ..coverage
+            }
+            .validate()
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn particles_allow_translucent_vertices_in_an_opaque_frame() -> Result<()> {
+        let translucent = Vertex {
+            color: [1.0, 0.3, 0.0, 0.5],
+            ..Default::default()
+        };
+        let opaque = Vertex {
+            color: [1.0; 4],
+            ..Default::default()
+        };
+        let mut vertices = [opaque; 6];
+        vertices[..3].fill(translucent);
+        let particle = Draw {
+            first_vertex: 0,
+            vertex_count: 3,
+            texture: None,
+            alpha: AlphaMode::Blend,
+        };
+        let solid = Draw {
+            first_vertex: 3,
+            alpha: AlphaMode::Opaque,
+            ..particle
+        };
+        let frame = Frame {
+            clear: [0.0, 0.0, 0.0, 1.0],
+            vertices: &vertices,
+            material_details: &[],
+            material_uvs: &[],
+            draws: &[solid, particle],
+            lighting: None,
+            visibility: None,
+        };
+        frame.validate()?;
+        assert!(!frame.is_textured());
+        let rejected = [
+            [
+                solid,
+                Draw {
+                    first_vertex: 3,
+                    ..particle
+                },
+            ],
+            [
+                Draw {
+                    first_vertex: 0,
+                    ..solid
+                },
+                Draw {
+                    first_vertex: 3,
+                    ..particle
+                },
+            ],
+        ];
+        for draws in &rejected {
+            assert!(Frame { draws, ..frame }.validate().is_err());
+        }
+        assert!(
+            Frame {
+                material_details: &[MaterialDetailVertex::default(); 6],
+                material_uvs: &[],
+                draws: &[
+                    Draw {
+                        alpha: AlphaMode::Mask,
+                        ..particle
+                    },
+                    solid
+                ],
+                ..frame
+            }
+            .validate()
+            .is_err()
+        );
         Ok(())
     }
 }

@@ -1,14 +1,11 @@
-use std::{ffi::OsStr, fmt::Write, path::Path, process::Command};
+use std::{ffi::OsStr, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail, ensure};
-use zeph_asset::{
-    AssetId, AssetKind, Dependency, DependencyKind, MAX_TEXTURE_DIMENSION, Texture, content_hash,
-    encode, read_file,
-};
+use zeph_asset::{AssetId, AssetKind, MAX_TEXTURE_DIMENSION, Texture, encode, read_file};
 
 pub fn cook(path: &Path, id: &AssetId, ktx: Option<&OsStr>, linear: bool) -> Result<Vec<u8>> {
     let bytes = read_file(path)?;
-    let hash = content_hash(&bytes);
+    let dependency = crate::source_dependency(id, &bytes)?;
     let extension = path.extension().and_then(OsStr::to_str).unwrap_or_default();
     let data = if extension.eq_ignore_ascii_case("png") {
         encode_png(&bytes, ktx, linear)?
@@ -25,15 +22,6 @@ pub fn cook(path: &Path, id: &AssetId, ktx: Option<&OsStr>, linear: bool) -> Res
     texture
         .transcode(false)
         .context("validate every texture mip before cooking")?;
-    let mut origin = String::from("source/");
-    for byte in content_hash(id.as_str().as_bytes()) {
-        write!(&mut origin, "{byte:02x}")?;
-    }
-    let dependency = Dependency {
-        kind: DependencyKind::Source,
-        id: AssetId::parse(origin)?,
-        hash,
-    };
     encode(
         id,
         AssetKind::Texture,
@@ -43,7 +31,7 @@ pub fn cook(path: &Path, id: &AssetId, ktx: Option<&OsStr>, linear: bool) -> Res
     )
 }
 
-fn encode_png(bytes: &[u8], ktx: Option<&OsStr>, linear: bool) -> Result<Vec<u8>> {
+pub(super) fn encode_png(bytes: &[u8], ktx: Option<&OsStr>, linear: bool) -> Result<Vec<u8>> {
     ensure!(
         bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"),
         "invalid PNG signature or header"

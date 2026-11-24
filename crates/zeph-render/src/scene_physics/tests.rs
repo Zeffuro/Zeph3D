@@ -3,7 +3,33 @@ use std::{path::Path, time::Duration};
 use anyhow::Result;
 use zeph_rhi::Extent;
 
-use crate::{Project, SceneRenderer};
+use crate::{PhysicsCollider, Project, Scene, SceneRenderer};
+
+#[test]
+fn collider_edit_rolls_back_if_it_exceeds_the_vertex_budget() -> Result<()> {
+    let collider = PhysicsCollider::Capsule {
+        half_height: 1.0,
+        radius: 0.3,
+    };
+    let body = serde_json::json!({
+        "position": [0.0, 0.0, 0.0], "color": [1.0, 1.0, 1.0], "collider": collider
+    });
+    let mut bodies = vec![body.clone(); 8];
+    let original = PhysicsCollider::Box {
+        half_extents: [0.2; 3],
+    };
+    bodies[7]["collider"] = serde_json::to_value(original)?;
+    let mut scene: Scene = serde_json::from_value(serde_json::json!({
+        "id": "shape-budget", "title": "Shape Budget", "background": [0.0, 0.0, 0.0],
+        "geometry": { "type": "physics_3d", "gravity": [0.0, 0.0, 0.0], "bodies": bodies }
+    }))?;
+    scene.validate()?;
+    let error = scene.replace_physics_collider(7, collider).unwrap_err();
+    assert!(error.to_string().contains("vertex budget"));
+    assert_eq!(scene.physics_collider(7), Some(original));
+    scene.validate()?;
+    Ok(())
+}
 
 #[test]
 fn showcase_colliders_follow_fixed_body_motion_in_both_modes() -> Result<()> {

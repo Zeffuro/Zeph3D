@@ -1,16 +1,18 @@
 mod format;
 mod pose;
+mod surfaces;
 
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, ensure};
-use glam::{DMat4, Mat4, Quat, Vec3};
+use glam::{DMat3, DMat4, Mat4, Quat, Vec3};
 use serde::Deserialize;
 
 use crate::{ContentHash, MeshMaterial, MeshVertex};
 
-pub use pose::SkinPose;
+pub use pose::{SkinPose, SkinTangentFrame};
+pub use surfaces::{SkinPrimitive, SkinSurfaces};
 
 const MAX_JOINTS: usize = 1024;
 const MAX_CLIPS: usize = 256;
@@ -100,14 +102,23 @@ pub struct SkinAsset {
     joints: Vec<SkeletonJoint>,
     inverse_bind: Vec<DMat4>,
     skeleton_hash: ContentHash,
+    clip_names: Option<Vec<String>>,
     clips: Vec<AnimationClip>,
     vertices: Vec<SkinVertex>,
     indices: Vec<u32>,
     material: MeshMaterial,
+    surfaces: Option<SkinSurfaces>,
+}
+
+struct ImportedBindings {
+    inverse_bind: Vec<[[f32; 4]; 4]>,
+    clip_names: Vec<String>,
 }
 
 impl SkinAsset {
     pub const SCHEMA_VERSION: u16 = 1;
+    pub const IMPORTED_SCHEMA_VERSION: u16 = 2;
+    pub const SURFACES_SCHEMA_VERSION: u16 = 3;
 
     pub fn new(
         joints: Vec<SkeletonJoint>,
@@ -115,6 +126,39 @@ impl SkinAsset {
         vertices: Vec<SkinVertex>,
         indices: Vec<u32>,
         material: MeshMaterial,
+    ) -> Result<Self> {
+        Self::with_bindings(joints, clips, vertices, indices, material, None)
+    }
+
+    pub fn new_imported(
+        joints: Vec<SkeletonJoint>,
+        clips: Vec<AnimationClip>,
+        vertices: Vec<SkinVertex>,
+        indices: Vec<u32>,
+        material: MeshMaterial,
+        inverse_bind: Vec<[[f32; 4]; 4]>,
+        clip_names: Vec<String>,
+    ) -> Result<Self> {
+        Self::with_bindings(
+            joints,
+            clips,
+            vertices,
+            indices,
+            material,
+            Some(ImportedBindings {
+                inverse_bind,
+                clip_names,
+            }),
+        )
+    }
+
+    fn with_bindings(
+        joints: Vec<SkeletonJoint>,
+        clips: Vec<AnimationClip>,
+        vertices: Vec<SkinVertex>,
+        indices: Vec<u32>,
+        material: MeshMaterial,
+        imported: Option<ImportedBindings>,
     ) -> Result<Self> {
         ensure!(
             (1..=MAX_JOINTS).contains(&joints.len()),
@@ -128,14 +172,43 @@ impl SkinAsset {
             !vertices.is_empty() && !indices.is_empty() && indices.len().is_multiple_of(3),
             "skin mesh must contain indexed triangles"
         );
-        format::encoded_size(&joints, &clips, &vertices, &indices)?;
+        let names = imported.as_ref().map(|data| data.clip_names.as_slice());
+        if let Some(names) = names {
+            ensure!(
+                names.len() == clips.len()
+                    && names.iter().all(|name| {
+                        !name.trim().is_empty()
+                            && name.len() <= u8::MAX as usize
+                            && !name.chars().any(char::is_control)
+                    }),
+                "imported clips require nonblank display names of at most 255 bytes"
+            );
+        }
+        format::encoded_size(&joints, &clips, &vertices, &indices, names)?;
         material.validate()?;
         for (index, clip) in clips.iter().enumerate() {
             clip.validate(joints.len())
                 .with_context(|| format!("animation clip {index}"))?;
         }
         validate_transform_ranges(&joints, &clips)?;
-        let inverse_bind = inverse_bind(&joints)?;
+        let (inverse_bind, clip_names) = if let Some(imported) = imported {
+            ensure!(
+                imported.inverse_bind.len() == joints.len(),
+                "imported skin must specify one inverse bind matrix per joint"
+            );
+            let bindings = imported
+                .inverse_bind
+                .into_iter()
+                .enumerate()
+                .map(|(index, matrix)| {
+                    validate_inverse_bind(matrix)
+                        .with_context(|| format!("joint {index} inverse bind"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (bindings, Some(imported.clip_names))
+        } else {
+            (inverse_bind(&joints)?, None)
+        };
         ensure!(
             indices
                 .iter()
@@ -147,16 +220,35 @@ impl SkinAsset {
                 .validate(joints.len())
                 .with_context(|| format!("skin vertex {index}"))?;
         }
-        let skeleton_hash = format::skeleton_hash(&joints);
+        let skeleton_hash = format::skeleton_hash(
+            &joints,
+            clip_names.as_ref().map(|_| inverse_bind.as_slice()),
+        );
         Ok(Self {
             joints,
             inverse_bind,
             skeleton_hash,
+            clip_names,
             clips,
             vertices,
             indices,
             material,
+            surfaces: None,
         })
+    }
+
+    pub fn schema_version(&self) -> u16 {
+        if self.surfaces.is_some() {
+            Self::SURFACES_SCHEMA_VERSION
+        } else if self.clip_names.is_some() {
+            Self::IMPORTED_SCHEMA_VERSION
+        } else {
+            Self::SCHEMA_VERSION
+        }
+    }
+
+    pub fn clip_name(&self, index: usize) -> Option<&str> {
+        self.clip_names.as_ref()?.get(index).map(String::as_str)
     }
 
     pub fn joints(&self) -> &[SkeletonJoint] {
@@ -178,6 +270,57 @@ impl SkinAsset {
     pub fn material(&self) -> MeshMaterial {
         self.material
     }
+
+    pub fn with_surfaces(mut self, surfaces: SkinSurfaces) -> Result<Self> {
+        ensure!(
+            self.clip_names.is_some(),
+            "skin surfaces require imported bindings"
+        );
+        let core_bytes = format::encoded_size(
+            &self.joints,
+            &self.clips,
+            &self.vertices,
+            &self.indices,
+            self.clip_names.as_deref(),
+        )?;
+        surfaces.validate(self.vertices.len(), &self.indices, core_bytes)?;
+        self.surfaces = Some(surfaces);
+        Ok(self)
+    }
+
+    pub fn surfaces(&self) -> Option<&SkinSurfaces> {
+        self.surfaces.as_ref()
+    }
+}
+
+fn validate_inverse_bind(columns: [[f32; 4]; 4]) -> Result<DMat4> {
+    let bind = Mat4::from_cols_array_2d(&columns).as_dmat4();
+    ensure!(
+        bind.is_finite()
+            && [columns[0][3], columns[1][3], columns[2][3], columns[3][3]] == [0.0, 0.0, 0.0, 1.0],
+        "inverse bind must be a finite affine matrix"
+    );
+    let linear = DMat3::from_mat4(bind);
+    ensure!(
+        linear.determinant() > 0.0,
+        "inverse bind must be invertible and orientation preserving"
+    );
+    let frobenius_norm = |matrix: DMat3| {
+        (matrix.x_axis.length_squared()
+            + matrix.y_axis.length_squared()
+            + matrix.z_axis.length_squared())
+        .sqrt()
+    };
+    let high = frobenius_norm(linear);
+    let inverse_high = frobenius_norm(linear.inverse());
+    ensure!(
+        high <= 3.0_f64.sqrt() * MAX_SCALE
+            && inverse_high <= 3.0_f64.sqrt() / MIN_SCALE
+            && high * inverse_high <= 3.0 * MAX_CONDITION
+            && bind.w_axis.truncate().length() <= MAX_TRANSLATION,
+        "inverse bind exceeds supported transform bounds"
+    );
+    Ok(bind)
 }
 
 fn inverse_bind(joints: &[SkeletonJoint]) -> Result<Vec<DMat4>> {

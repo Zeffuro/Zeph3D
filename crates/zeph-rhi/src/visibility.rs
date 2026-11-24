@@ -1,7 +1,23 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 
 use crate::{Draw, Frame, MAX_VERTICES, Vertex};
+
+mod blend;
+mod groups;
+mod lod;
+mod shadow_casters;
+mod translation;
+pub use blend::*;
+use groups::MeshGroups;
+pub use groups::{MAX_VISIBILITY_MESH_GROUPS, VisibilityGroupRanges};
+use lod::MeshLodLayout;
+pub use lod::{VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView};
+pub use shadow_casters::*;
+use translation::InstanceValues;
+pub use translation::VisibilityTranslationSource;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -10,15 +26,239 @@ pub struct VisibilityInstance {
     pub color: [f32; 4],
 }
 
+pub const MAX_RESIDENT_VISIBILITY_INSTANCES: usize = 65_536;
+
+#[derive(Clone, Debug)]
+pub struct ResidentVisibilityInstances {
+    values: Arc<InstanceValues>,
+    has_nonopaque: bool,
+    motion_slots: Option<Arc<()>>,
+    group_ends: Option<Arc<Vec<u32>>>,
+}
+
+impl ResidentVisibilityInstances {
+    pub fn new(instances: Vec<VisibilityInstance>) -> Result<Self> {
+        ensure!(
+            instances.len() <= MAX_RESIDENT_VISIBILITY_INSTANCES,
+            "resident visibility instances exceed the limit of {MAX_RESIDENT_VISIBILITY_INSTANCES}"
+        );
+        validate_instances(&instances)?;
+        let has_nonopaque = instances.iter().any(|instance| instance.color[3] < 1.0);
+        Ok(Self {
+            values: Arc::new(InstanceValues::Dense(instances.into_boxed_slice())),
+            has_nonopaque,
+            motion_slots: None,
+            group_ends: None,
+        })
+    }
+
+    pub fn new_moving(instances: Vec<VisibilityInstance>) -> Result<Self> {
+        let mut batch = Self::new(instances)?;
+        batch.motion_slots = Some(Arc::new(()));
+        Ok(batch)
+    }
+
+    /// Keep each instance in its original slot when changing its center or size.
+    pub fn with_moved_instances(&self, instances: Vec<VisibilityInstance>) -> Result<Self> {
+        ensure!(
+            self.motion_slots.is_some() && self.values.len() == instances.len(),
+            "moving visibility snapshots require the original instance slots"
+        );
+        ensure!(
+            self.as_slice()
+                .iter()
+                .zip(&instances)
+                .all(|(old, new)| old.color == new.color),
+            "moving visibility snapshots must preserve slot colors"
+        );
+        validate_instances(&instances)?;
+        Ok(Self {
+            values: Arc::new(InstanceValues::Dense(instances.into_boxed_slice())),
+            has_nonopaque: self.has_nonopaque,
+            motion_slots: self.motion_slots.clone(),
+            group_ends: self.group_ends.clone(),
+        })
+    }
+
+    pub fn has_motion_slots(&self) -> bool {
+        self.motion_slots.is_some()
+    }
+
+    pub fn same_motion_slots(&self, other: &Self) -> bool {
+        self.motion_slots
+            .as_ref()
+            .zip(other.motion_slots.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    pub fn as_slice(&self) -> &[VisibilityInstance] {
+        self.values.as_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn translation(&self) -> Option<(&VisibilityTranslationSource, [f32; 3])> {
+        match self.values.as_ref() {
+            InstanceValues::Dense(_) => None,
+            InstanceValues::Translated(recipe) => Some((&recipe.source, recipe.displacement)),
+        }
+    }
+
+    pub fn same_allocation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values, &other.values)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VisibilityMesh(Arc<MeshData>);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct VisibilityMaterialVertex {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+    pub uv: [f32; 2],
+    pub normal_roughness: [f32; 4],
+    pub tangent: [f32; 4],
+    pub emissive_occlusion: [f32; 4],
+    /// Metallic factor, normal scale, alpha cutoff and cooked sidedness.
+    pub surface: [f32; 4],
+    pub metal_normal_uv: [f32; 4],
+    pub occlusion_emissive_uv: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+enum MeshVertices {
+    Shaded(Vec<[f32; 4]>),
+    Material(Vec<VisibilityMaterialVertex>),
+}
+
+#[derive(Clone, Debug)]
+struct MeshData {
+    vertices: MeshVertices,
+    indices: Vec<u16>,
+    lods: MeshLodLayout,
+    groups: Option<MeshGroups>,
+}
+
+impl VisibilityMesh {
+    pub fn new(vertices: Vec<[f32; 4]>, indices: Vec<u16>) -> Result<Self> {
+        Self::validate_indices(vertices.len(), &indices)?;
+        ensure!(
+            vertices.iter().all(|&[x, y, z, shade]| {
+                Self::inside_bounds([x, y, z]) && (0.0..=1.0).contains(&shade)
+            }),
+            "visibility mesh positions must fit the unit bounds and shades must be normalized"
+        );
+        Ok(Self(Arc::new(MeshData {
+            vertices: MeshVertices::Shaded(vertices),
+            indices,
+            lods: MeshLodLayout::default(),
+            groups: None,
+        })))
+    }
+
+    pub fn new_textured(
+        vertices: Vec<VisibilityMaterialVertex>,
+        indices: Vec<u16>,
+    ) -> Result<Self> {
+        Self::validate_indices(vertices.len(), &indices)?;
+        ensure!(
+            vertices.iter().all(|vertex| {
+                let [metallic, _, cutoff, side] = vertex.surface;
+                Self::inside_bounds(vertex.position)
+                    && bytemuck::cast_slice::<_, f32>(std::slice::from_ref(vertex))
+                        .iter()
+                        .all(|value| value.is_finite())
+                    && vertex.color.iter().all(|value| (0.0..=1.0).contains(value))
+                    && (1.0..=2.0).contains(&vertex.normal_roughness[3])
+                    && (0.0..=1.0).contains(&metallic)
+                    && cutoff >= 0.0
+                    && matches!(side, 0.0 | 1.0 | 2.0)
+            }),
+            "invalid indexed material vertex"
+        );
+        Ok(Self(Arc::new(MeshData {
+            vertices: MeshVertices::Material(vertices),
+            indices,
+            lods: MeshLodLayout::default(),
+            groups: None,
+        })))
+    }
+
+    fn inside_bounds(position: [f32; 3]) -> bool {
+        position.iter().all(|axis| (-1.0..=1.0).contains(axis))
+    }
+
+    fn validate_indices(vertices: usize, indices: &[u16]) -> Result<()> {
+        ensure!(
+            vertices <= usize::from(u16::MAX) + 1
+                && !indices.is_empty()
+                && indices.len().is_multiple_of(3)
+                && indices.len() <= MAX_VERTICES,
+            "visibility mesh requires at most {MAX_VERTICES} triangle indices"
+        );
+        ensure!(
+            indices.iter().all(|&index| usize::from(index) < vertices),
+            "visibility mesh index is outside the vertex stream"
+        );
+        Ok(())
+    }
+
+    pub fn vertices(&self) -> &[[f32; 4]] {
+        match &self.0.vertices {
+            MeshVertices::Shaded(vertices) => vertices,
+            MeshVertices::Material(_) => &[],
+        }
+    }
+
+    pub fn material_vertices(&self) -> Option<&[VisibilityMaterialVertex]> {
+        match &self.0.vertices {
+            MeshVertices::Material(vertices) => Some(vertices),
+            MeshVertices::Shaded(_) => None,
+        }
+    }
+
+    pub fn indices(&self) -> &[u16] {
+        let end = self
+            .0
+            .groups
+            .as_ref()
+            .map(|groups| groups.base_index_count)
+            .or_else(|| self.0.lods.base_count())
+            .unwrap_or(self.0.indices.len());
+        &self.0.indices[..end]
+    }
+
+    pub fn all_indices(&self) -> &[u16] {
+        &self.0.indices
+    }
+
+    pub fn same_allocation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct VisibilityView {
     clip: [[f32; 4]; 4],
     planes: [[f32; 4]; 6],
+    eye: [f32; 4],
 }
 
 impl VisibilityView {
     pub fn new(clip_from_world: [[f32; 4]; 4]) -> Result<Self> {
+        Self::with_eye(clip_from_world, [0.0, 0.0, 1.0, 0.0])
+    }
+
+    pub fn with_eye(clip_from_world: [[f32; 4]; 4], eye: [f32; 4]) -> Result<Self> {
         let [x, y, z, w] = std::array::from_fn(|row| clip_from_world.map(|column| column[row]));
         let side = |row: [f32; 4], sign| std::array::from_fn(|i| w[i] + row[i] * sign);
         // The clip depth interval is [0, w] in both reverse-Z and forward-Z.
@@ -33,6 +273,7 @@ impl VisibilityView {
         let view = Self {
             clip: clip_from_world,
             planes,
+            eye,
         };
         view.validate()?;
         Ok(view)
@@ -44,10 +285,20 @@ impl VisibilityView {
                 .iter()
                 .chain(&self.planes)
                 .flatten()
-                .all(|value| value.is_finite()),
+                .chain(&self.eye)
+                .all(|value| value.is_finite())
+                && matches!(self.eye[3], 0.0 | 1.0),
             "nonfinite visibility transform"
         );
         Ok(())
+    }
+
+    pub fn clip_from_world(&self) -> &[[f32; 4]; 4] {
+        &self.clip
+    }
+
+    pub fn eye(&self) -> &[f32; 4] {
+        &self.eye
     }
 
     pub fn contains(&self, instance: &VisibilityInstance) -> bool {
@@ -78,35 +329,166 @@ impl VisibilityView {
 #[derive(Clone, Copy)]
 pub struct VisibilityFrame<'a> {
     pub view: VisibilityView,
-    pub instances: &'a [VisibilityInstance],
+    geometry: VisibilityGeometry<'a>,
+    transparency: IndexedTransparency,
+    lod_view: Option<VisibilityLodView>,
 }
 
-impl VisibilityFrame<'_> {
+#[derive(Clone, Copy)]
+enum VisibilityGeometry<'a> {
+    Cubes(&'a [VisibilityInstance]),
+    Mesh(&'a VisibilityMesh, &'a ResidentVisibilityInstances),
+}
+
+impl<'a> VisibilityFrame<'a> {
+    pub fn new(view: VisibilityView, instances: &'a [VisibilityInstance]) -> Self {
+        Self {
+            view,
+            geometry: VisibilityGeometry::Cubes(instances),
+            transparency: IndexedTransparency::Sorted,
+            lod_view: None,
+        }
+    }
+
+    pub fn with_mesh(
+        view: VisibilityView,
+        mesh: &'a VisibilityMesh,
+        instances: &'a ResidentVisibilityInstances,
+    ) -> Self {
+        Self {
+            view,
+            geometry: VisibilityGeometry::Mesh(mesh, instances),
+            transparency: IndexedTransparency::Sorted,
+            lod_view: None,
+        }
+    }
+
+    pub fn with_transparency(mut self, transparency: IndexedTransparency) -> Self {
+        self.transparency = transparency;
+        self
+    }
+
+    pub fn transparency(&self) -> IndexedTransparency {
+        self.transparency
+    }
+
+    pub fn instances(&self) -> &'a [VisibilityInstance] {
+        match self.geometry {
+            VisibilityGeometry::Cubes(instances) => instances,
+            VisibilityGeometry::Mesh(_, instances) => instances.as_slice(),
+        }
+    }
+
+    pub fn instance_count(&self) -> usize {
+        match self.geometry {
+            VisibilityGeometry::Cubes(instances) => instances.len(),
+            VisibilityGeometry::Mesh(_, instances) => instances.len(),
+        }
+    }
+
+    pub fn mesh(&self) -> Option<&'a VisibilityMesh> {
+        match self.geometry {
+            VisibilityGeometry::Cubes(_) => None,
+            VisibilityGeometry::Mesh(mesh, _) => Some(mesh),
+        }
+    }
+
+    pub fn resident_instances(&self) -> Option<&'a ResidentVisibilityInstances> {
+        match self.geometry {
+            VisibilityGeometry::Cubes(_) => None,
+            VisibilityGeometry::Mesh(_, instances) => Some(instances),
+        }
+    }
+
+    pub fn has_nonopaque(&self) -> bool {
+        match self.geometry {
+            VisibilityGeometry::Cubes(instances) => {
+                instances.iter().any(|instance| instance.color[3] < 1.0)
+            }
+            VisibilityGeometry::Mesh(_, instances) => instances.has_nonopaque,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
-        self.validate_capacity(MAX_VERTICES / VISIBILITY_INDICES.len())
+        let capacity = match self.geometry {
+            VisibilityGeometry::Cubes(_) => MAX_VERTICES / VISIBILITY_INDICES.len(),
+            VisibilityGeometry::Mesh(..) => MAX_RESIDENT_VISIBILITY_INSTANCES,
+        };
+        self.validate_capacity(capacity)
+    }
+
+    pub(super) fn validate_draws(&self, draws: &[Draw]) -> Result<()> {
+        let Some(mesh) = self
+            .mesh()
+            .filter(|mesh| mesh.material_vertices().is_some())
+        else {
+            ensure!(
+                draws.is_empty(),
+                "untextured indexed mesh cannot have material draws"
+            );
+            return Ok(());
+        };
+        let mut covered = 0_u32;
+        for draw in draws {
+            ensure!(
+                draw.first_vertex == covered
+                    && draw.vertex_count > 0
+                    && draw.vertex_count.is_multiple_of(3)
+                    && draw.lighting_material_bindings().is_some(),
+                "indexed material draws must cover consecutive triangle indices"
+            );
+            covered = covered
+                .checked_add(draw.vertex_count)
+                .context("indexed material draw range overflow")?;
+        }
+        mesh.0.lods.validate_draws(draws)?;
+        if let Some(groups) = &mesh.0.groups {
+            ensure!(
+                draws
+                    .iter()
+                    .map(|draw| draw.vertex_count)
+                    .eq(groups.draw_counts.iter().copied()),
+                "indexed material draws must use the mesh group layout"
+            );
+        }
+        ensure!(
+            covered as usize == mesh.indices().len(),
+            "indexed material draws must cover the mesh"
+        );
+        Ok(())
     }
 
     pub fn validate_capacity(&self, capacity: usize) -> Result<()> {
         ensure!(
-            self.instances.len() <= capacity,
+            self.instance_count() <= capacity,
             "visibility instances exceed the limit of {capacity}"
         );
         self.view.validate()?;
-        for instance in self.instances {
-            let [x, y, z, half_size] = instance.center_half_size;
+        if let VisibilityGeometry::Mesh(mesh, resident) = self.geometry {
             ensure!(
-                [x, y, z, half_size].iter().all(|value| value.is_finite()) && half_size > 0.0,
-                "invalid visibility bounds"
-            );
-            ensure!(
-                instance
-                    .color
-                    .iter()
-                    .all(|value| (0.0..=1.0).contains(value)),
-                "invalid visibility color"
+                mesh.draw_group_ends().len() == resident.group_ends().len(),
+                "indexed geometry and instances must declare matching mesh groups"
             );
         }
+        if let VisibilityGeometry::Cubes(instances) = self.geometry {
+            validate_instances(instances)?;
+        }
         Ok(())
+    }
+
+    pub(crate) fn blend_pairs(&self, draws: &[Draw], blended: usize) -> usize {
+        let Some((mesh, groups)) = self.mesh().zip(
+            self.resident_instances()
+                .and_then(|resident| resident.group_ranges(None)),
+        ) else {
+            return self.instance_count() * blended;
+        };
+        draws
+            .iter()
+            .enumerate()
+            .filter(|(_, draw)| draw.alpha == crate::AlphaMode::Blend)
+            .map(|(index, _)| groups.range(mesh.draw_group(index)).len())
+            .sum()
     }
 
     pub(super) fn with_cpu_draw<T>(
@@ -114,12 +496,14 @@ impl VisibilityFrame<'_> {
         clear: [f32; 4],
         draw: impl FnOnce(Frame<'_>) -> Result<T>,
     ) -> Result<T> {
+        let VisibilityGeometry::Cubes(instances) = self.geometry else {
+            anyhow::bail!("indexed visibility requires an instanced renderer")
+        };
         let mut vertices = Vec::new();
         vertices
-            .try_reserve_exact(self.instances.len() * VISIBILITY_INDICES.len())
+            .try_reserve_exact(instances.len() * VISIBILITY_INDICES.len())
             .context("allocate CPU visibility vertices")?;
-        for instance in self
-            .instances
+        for instance in instances
             .iter()
             .filter(|instance| self.view.contains(instance))
         {
@@ -142,8 +526,11 @@ impl VisibilityFrame<'_> {
             first_vertex: 0,
             vertex_count: vertices.len() as u32,
             texture: None,
+            alpha: crate::AlphaMode::Opaque,
         }];
         draw(Frame {
+            material_details: &[],
+            material_uvs: &[],
             clear,
             vertices: &vertices,
             draws: if vertices.is_empty() { &[] } else { &draws },
@@ -151,6 +538,24 @@ impl VisibilityFrame<'_> {
             visibility: None,
         })
     }
+}
+
+fn validate_instances(instances: &[VisibilityInstance]) -> Result<()> {
+    for instance in instances {
+        let [x, y, z, half_size] = instance.center_half_size;
+        ensure!(
+            [x, y, z, half_size].iter().all(|value| value.is_finite()) && half_size > 0.0,
+            "invalid visibility bounds"
+        );
+        ensure!(
+            instance
+                .color
+                .iter()
+                .all(|value| (0.0..=1.0).contains(value)),
+            "invalid visibility color"
+        );
+    }
+    Ok(())
 }
 
 pub const VISIBILITY_VERTICES: [[f32; 4]; 24] = [
@@ -217,10 +622,7 @@ mod tests {
             instance([0., 0., 0.5, 0.125]),
             instance([2., 0., 0.5, 0.125]),
         ];
-        let batch = VisibilityFrame {
-            view,
-            instances: &instances,
-        };
+        let batch = VisibilityFrame::new(view, &instances);
         batch.validate()?;
         batch.with_cpu_draw([0.; 4], |frame| {
             assert_eq!(frame.vertices.len(), VISIBILITY_INDICES.len());

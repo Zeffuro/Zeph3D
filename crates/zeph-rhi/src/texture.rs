@@ -1,14 +1,88 @@
+mod upload_plan;
+
 use anyhow::{Result, ensure};
+
+pub use upload_plan::{TextureUploadPlan, TextureUploadStage, texture_upload_plan};
 
 use crate::{
     Extent,
     slots::{SlotKey, Slots},
 };
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum TextureAddressMode {
+    #[default]
+    ClampToEdge,
+    Repeat,
+    MirrorRepeat,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum TextureFilter {
+    #[default]
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum TextureMipFilter {
+    None,
+    #[default]
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct TextureSampler {
+    pub address_u: TextureAddressMode,
+    pub address_v: TextureAddressMode,
+    pub mag_filter: TextureFilter,
+    pub min_filter: TextureFilter,
+    pub mip_filter: TextureMipFilter,
+    pub anisotropy: u16,
+}
+
+impl Default for TextureSampler {
+    fn default() -> Self {
+        Self {
+            address_u: TextureAddressMode::default(),
+            address_v: TextureAddressMode::default(),
+            mag_filter: TextureFilter::default(),
+            min_filter: TextureFilter::default(),
+            mip_filter: TextureMipFilter::default(),
+            anisotropy: 1,
+        }
+    }
+}
+
+impl TextureSampler {
+    pub fn trilinear() -> Self {
+        Self {
+            mag_filter: TextureFilter::Linear,
+            min_filter: TextureFilter::Linear,
+            mip_filter: TextureMipFilter::Linear,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_anisotropy(mut self, requested: u16) -> Self {
+        self.anisotropy = if self.mag_filter == TextureFilter::Linear
+            && self.min_filter == TextureFilter::Linear
+            && self.mip_filter == TextureMipFilter::Linear
+        {
+            requested.clamp(1, 16)
+        } else {
+            1
+        };
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextureFormat {
     Rgba8Srgb,
     Rgba8Unorm,
+    Rgba16Float,
     Bc7Srgb,
     Bc7Unorm,
 }
@@ -16,7 +90,7 @@ pub enum TextureFormat {
 impl TextureFormat {
     pub const fn block_extent(self) -> u32 {
         match self {
-            Self::Rgba8Srgb | Self::Rgba8Unorm => 1,
+            Self::Rgba8Srgb | Self::Rgba8Unorm | Self::Rgba16Float => 1,
             Self::Bc7Srgb | Self::Bc7Unorm => 4,
         }
     }
@@ -24,11 +98,13 @@ impl TextureFormat {
     pub const fn block_size(self) -> u32 {
         match self {
             Self::Rgba8Srgb | Self::Rgba8Unorm => 4,
+            Self::Rgba16Float => 8,
             Self::Bc7Srgb | Self::Bc7Unorm => 16,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct TextureUpload<'a> {
     pub extent: Extent,
     pub format: TextureFormat,
@@ -75,7 +151,7 @@ impl TextureUpload<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TextureHandle(SlotKey);
 
 pub struct TextureSlots<T>(Slots<T>);

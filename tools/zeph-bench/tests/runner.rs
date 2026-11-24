@@ -53,10 +53,17 @@ fn fixture_player(args: &[OsString]) -> ExitCode {
     assert_eq!(timing, "--gpu-timing");
     assert_eq!(timings_json, "--timings-json");
     let msaa = id == "msaa" || id == "fallback-aa";
+    let taa = matches!(id.to_str(), Some("taa" | "bad-scope-taa" | "fallback-taa"));
     let headless = rest
         .first()
         .is_some_and(|argument| argument == "--headless");
-    let expected_aa = if msaa { &["--aa", "msaa4x"][..] } else { &[] };
+    let expected_aa = if taa {
+        &["--aa", "taa"][..]
+    } else if msaa {
+        &["--aa", "msaa4x"][..]
+    } else {
+        &[]
+    };
     assert_eq!(&rest[usize::from(headless)..], expected_aa);
     assert_eq!(
         headless,
@@ -65,6 +72,7 @@ fn fixture_player(args: &[OsString]) -> ExitCode {
             || id == "legacy-headless"
             || id == "bad-scope-headless"
             || msaa
+            || taa
     );
     let mut samples = vec![
         json!({"cpu_ns": 100, "gpu_ns": 200.0}),
@@ -90,12 +98,17 @@ fn fixture_player(args: &[OsString]) -> ExitCode {
         receipt["mode"] = json!("headless");
         receipt["gpu_scope"] = if id == "bad-scope-headless" {
             json!("GPU timestamp interval for the draw pass only")
+        } else if id == "taa" {
+            json!("GPU interval across temporal frame commands")
         } else {
             json!(FRAME_GPU_SCOPE)
         };
     }
     if id == "msaa" {
         receipt["anti_aliasing"] = json!("msaa4x");
+    }
+    if matches!(id.to_str(), Some("taa" | "bad-scope-taa")) {
+        receipt["anti_aliasing"] = json!("taa");
     }
     if id == "modern-presented" {
         receipt["mode"] = json!("presented");
@@ -142,7 +155,9 @@ fn exercise_benchmark() -> Result<()> {
         if headless {
             command.arg("--headless");
         }
-        if matches!(scene, "msaa" | "fallback-aa") {
+        if matches!(scene, "taa" | "bad-scope-taa" | "fallback-taa") {
+            command.args(["--aa", "taa"]);
+        } else if matches!(scene, "msaa" | "fallback-aa") {
             command.args(["--aa", "msaa4x"]);
         }
         Ok(command.output()?)
@@ -202,6 +217,19 @@ fn exercise_benchmark() -> Result<()> {
     );
     let msaa: Value = serde_json::from_slice(&fs::read(msaa_output)?)?;
     assert_eq!(msaa["workload"]["anti_aliasing"], "msaa4x");
+    let taa_output = root.path().join("taa.json");
+    let success = run("taa", &taa_output, "wgpu", true)?;
+    ensure!(
+        success.status.success(),
+        "{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    let taa: Value = serde_json::from_slice(&fs::read(taa_output)?)?;
+    assert_eq!(taa["workload"]["anti_aliasing"], "taa");
+    assert_eq!(
+        taa["timings"]["gpu_scope"],
+        "GPU interval across temporal frame commands"
+    );
     assert_eq!(headless["workload"]["headless_frames"], 5);
     assert!(headless["workload"].get("presented_frames").is_none());
     assert_eq!(headless["timings"]["gpu_scope"], FRAME_GPU_SCOPE);
@@ -252,6 +280,19 @@ fn exercise_benchmark() -> Result<()> {
             true,
             "player reported AA off, expected msaa4x",
         ),
+        (
+            "bad-scope-taa",
+            "wgpu",
+            true,
+            "unsupported player GPU timing scope",
+        ),
+        (
+            "fallback-taa",
+            "wgpu",
+            true,
+            "player reported AA off, expected taa",
+        ),
+        ("taa", "vulkan", true, "--aa taa requires --backend wgpu"),
         ("short", "wgpu", false, "expected 5 presented frames"),
         ("failed", "wgpu", false, "player failed with"),
         (
@@ -273,7 +314,7 @@ fn exercise_benchmark() -> Result<()> {
             "unsupported player GPU timing scope",
         ),
     ] {
-        let output = root.path().join(format!("{scene}.json"));
+        let output = root.path().join(format!("rejected-{scene}.json"));
         let failed = run(scene, &output, backend, headless)?;
         assert!(!failed.status.success());
         assert!(!output.exists());

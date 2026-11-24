@@ -2,6 +2,228 @@
   "version": 1,
   "title": "Zeph3D Feature Showcase",
   "default_scene": "cube",
+  "materials": {
+    "sky-polished": { "version": 1, "base_color": [0.86, 0.88, 0.90], "metallic": 1, "roughness": 0.10 },
+    "sky-brushed": { "version": 1, "base_color": [0.86, 0.88, 0.90], "metallic": 1, "roughness": 0.66 },
+    "sky-ceramic": { "version": 1, "base_color": [0.77, 0.83, 0.86], "metallic": 0, "roughness": 0.88 },
+    "swatch-both": {
+      "version": 1,
+      "base_color": [0.86, 0.86, 0.86],
+      "metallic": 1,
+      "roughness": 1,
+      "base_color_texture": "texture/swatch-base-color",
+      "metallic_roughness_texture": "texture/swatch-metallic-roughness"
+    },
+    "swatch-base-only": {
+      "version": 1,
+      "base_color": [0.86, 0.86, 0.86],
+      "metallic": 1,
+      "roughness": 1,
+      "base_color_texture": "texture/swatch-base-color"
+    },
+    "swatch-data-only": {
+      "version": 1,
+      "base_color": [0.86, 0.86, 0.86],
+      "metallic": 1,
+      "roughness": 1,
+      "metallic_roughness_texture": "texture/swatch-metallic-roughness"
+    },
+    "swatch-constant": {
+      "version": 1,
+      "base_color": [0.86, 0.86, 0.86],
+      "metallic": 1,
+      "roughness": 1
+    },
+    "detail-normal": {
+      "version": 1,
+      "base_color": [0.30, 0.45, 0.53],
+      "metallic": 0.63,
+      "roughness": 0.57,
+      "normal_texture": "texture/swatch-normal",
+      "normal_scale": 0.88
+    },
+    "detail-occlusion": {
+      "version": 1,
+      "base_color": [0.30, 0.45, 0.53],
+      "metallic": 0.63,
+      "roughness": 0.57,
+      "occlusion_texture": "texture/swatch-occlusion"
+    },
+    "detail-emissive": {
+      "version": 1,
+      "base_color": [0.30, 0.45, 0.53],
+      "metallic": 0.63,
+      "roughness": 0.57,
+      "emissive_texture": "texture/swatch-emissive",
+      "emissive": [0.85, 0.85, 0.85]
+    },
+    "detail-combined": {
+      "version": 1,
+      "base_color": [0.83, 0.83, 0.83],
+      "metallic": 0.63,
+      "roughness": 0.57,
+      "base_color_texture": "texture/swatch-base-color",
+      "metallic_roughness_texture": "texture/swatch-metallic-roughness",
+      "normal_texture": "texture/swatch-normal",
+      "normal_scale": 0.88,
+      "occlusion_texture": "texture/swatch-occlusion",
+      "emissive_texture": "texture/swatch-emissive",
+      "emissive": [0.85, 0.85, 0.85]
+    },
+    "alpha-blue-plate": {
+      "version": 1,
+      "base_color": [0.035, 0.29, 0.43],
+      "metallic": 0.16,
+      "roughness": 0.63
+    },
+    "alpha-gold-grille": {
+      "version": 1,
+      "base_color": [0.90, 0.51, 0.10],
+      "metallic": 0.22,
+      "roughness": 0.53,
+      "base_color_texture": "texture/alpha-grille",
+      "alpha_mode": "mask",
+      "alpha_cutoff": 0.5
+    },
+    "alpha-cyan-glass": {
+      "version": 1,
+      "base_color": [0.035, 0.65, 0.83],
+      "metallic": 0,
+      "roughness": 0.64,
+      "alpha_mode": "blend",
+      "opacity": 0.52
+    },
+    "alpha-amber-glass": {
+      "version": 1,
+      "base_color": [0.88, 0.36, 0.055],
+      "metallic": 0,
+      "roughness": 0.64,
+      "alpha_mode": "blend",
+      "opacity": 0.58
+    },
+    "alpha-violet-glass": {
+      "version": 1,
+      "base_color": [0.62, 0.16, 0.42],
+      "metallic": 0,
+      "roughness": 0.66,
+      "alpha_mode": "blend",
+      "opacity": 0.62
+    },
+    "alpha-dark-plate": {
+      "version": 1,
+      "base_color": [0.032, 0.069, 0.083],
+      "metallic": 0.10,
+      "roughness": 0.60
+    },
+    "alpha-lime-glass": {
+      "version": 1,
+      "base_color": [0.37, 0.86, 0.25],
+      "metallic": 0,
+      "roughness": 0.66,
+      "alpha_mode": "blend",
+      "opacity": 0.57
+    },
+    "alpha-emissive-glass": {
+      "version": 1,
+      "base_color": [0.12, 0.25, 0.31],
+      "metallic": 0.35,
+      "roughness": 0.60,
+      "normal_texture": "texture/swatch-normal",
+      "normal_scale": 0.70,
+      "emissive_texture": "texture/swatch-emissive",
+      "emissive": [0.80, 0.80, 0.80],
+      "alpha_mode": "blend",
+      "opacity": 0.69
+    }
+  },
+  "prefabs": {
+    "beacon-stand": {
+      "version": 1,
+      "entities": [
+        {
+          "id": "pedestal", "name": "Pedestal",
+          "transform": { "translation": [0, -0.5, 0], "scale": [0.65, 0.18, 0.65] },
+          "visual": { "type": "cube" }
+        },
+        {
+          "id": "beacon", "name": "Beacon",
+          "transform": { "translation": [0, 0.22, 0], "scale": [0.58, 0.58, 0.58] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon" }
+        }
+      ]
+    },
+    "trial-avatar": {
+      "version": 1,
+      "entities": [
+        { "id": "torso", "name": "Avatar torso",
+          "transform": { "translation": [0, 0.54, 0], "scale": [0.24, 0.51, 0.24] },
+          "visual": { "type": "cube" } },
+        { "id": "head", "name": "Avatar head",
+          "transform": { "translation": [0, 1.23, 0], "scale": [0.24, 0.24, 0.24] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon" } }
+      ]
+    },
+    "trial-target": {
+      "version": 1,
+      "entities": [
+        { "id": "base", "name": "Target base",
+          "transform": { "translation": [0, -0.65, 0], "scale": [0.35, 0.13, 0.35] },
+          "visual": { "type": "cube" } },
+        { "id": "core", "name": "Target core",
+          "transform": { "scale": [0.36, 0.36, 0.36] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon" } }
+      ]
+    },
+    "signal-display": {
+      "version": 1,
+      "entities": [
+        { "id": "stand", "name": "Beacon Stand" },
+        {
+          "id": "marker", "name": "Marker",
+          "transform": { "translation": [0.95, -0.46, 0.23], "scale": [0.16, 0.16, 0.16] },
+          "visual": { "type": "cube" }
+        }
+      ],
+      "instances": [{ "anchor": "stand", "prefab": "beacon-stand" }]
+    }
+  },
+  "recipes": {
+    "trial-target": {
+      "version": 1,
+      "revision": 1,
+      "title": "Ability Trial Target",
+      "prefab": "trial-target",
+      "requires": ["engine.entities", "engine.prefabs"],
+      "parameters": {
+        "core_size": {
+          "type": "number", "default": 0.36, "min": 0.2, "max": 0.6,
+          "targets": [{ "field": "uniform_scale", "member": "core" }]
+        }
+      }
+    },
+    "signal-display": {
+      "version": 1,
+      "revision": 1,
+      "title": "Signal Display",
+      "prefab": "signal-display",
+      "requires": ["engine.entities", "engine.prefabs"],
+      "assets": ["mesh/beacon"],
+      "parameters": {
+        "beacon_height": {
+          "type": "number", "default": 0.32, "min": 0.15, "max": 0.95,
+          "targets": [{ "field": "translation", "member": "stand/beacon", "axis": "y" }]
+        },
+        "beacon_name": {
+          "type": "text", "default": "Signal Beacon",
+          "targets": [{ "field": "name", "member": "stand/beacon" }]
+        },
+        "marker_scale": {
+          "type": "number", "default": 0.18, "min": 0.08, "max": 0.5,
+          "targets": [{ "field": "uniform_scale", "member": "marker" }]
+        }
+      }
+    }
+  },
   "scenes": [
     {
       "id": "clear",
@@ -132,6 +354,44 @@
       }
     },
     {
+      "id": "world-sprite-blend",
+      "title": "Translucent World Sprites",
+      "background": [0.010, 0.017, 0.030],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hybrid",
+        "mesh": "mesh/beacon",
+        "texture": "texture/signal-ring",
+        "spin_radians_per_second": 0.38,
+        "sprites": [
+          { "position": [0.65, 0.18, 0.78], "size": [2.28, 2.28], "tint": [0.12, 0.82, 1.0, 0.68], "alpha_mode": "blend" },
+          { "position": [-1.12, -0.44, -0.52], "size": [2.58, 2.58], "tint": [1.0, 0.30, 0.10, 0.76], "alpha_mode": "blend" },
+          { "position": [1.18, 0.53, -0.48], "size": [1.60, 1.60], "tint": [0.59, 0.27, 1.0, 0.56], "alpha_mode": "blend" }
+        ]
+      }
+    },
+    {
+      "id": "hdr-world-sprites",
+      "title": "HDR World Sprites",
+      "background": [0.010, 0.017, 0.030],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": 0.6,
+        "bloom": { "threshold": 0.28, "intensity": 0.22 }
+      },
+      "geometry": {
+        "type": "hybrid",
+        "mesh": "mesh/beacon",
+        "texture": "texture/signal-ring",
+        "spin_radians_per_second": 0.38,
+        "sprites": [
+          { "position": [0.65, 0.18, 0.78], "size": [2.28, 2.28], "tint": [0.12, 0.82, 1.0, 0.68], "alpha_mode": "blend" },
+          { "position": [-1.12, -0.44, -0.52], "size": [2.58, 2.58], "tint": [1.0, 0.30, 0.10, 0.76], "alpha_mode": "blend" },
+          { "position": [1.18, 0.53, -0.48], "size": [1.60, 1.60], "tint": [0.59, 0.27, 1.0, 0.56], "alpha_mode": "blend" }
+        ]
+      }
+    },
+    {
       "id": "physics-2d",
       "title": "2D Rigid Bodies and Colliders",
       "background": [0.010, 0.020, 0.036],
@@ -166,6 +426,113 @@
           { "position": [0.83, 1.04, 0.84], "rotation": 0.10, "collider": { "type": "box", "half_extents": [0.27, 0.35, 0.28] }, "color": [0.45, 0.24, 0.83] },
           { "position": [-0.53, 1.14, 0.57], "collider": { "type": "ball", "radius": 0.37 }, "color": [0.06, 0.70, 0.55] },
           { "position": [1.25, 1.34, -0.78], "collider": { "type": "ball", "radius": 0.42 }, "color": [0.96, 0.64, 0.15] }
+        ]
+      }
+    },
+    {
+      "id": "physics-hinges-2d",
+      "title": "2D Double Pendulum",
+      "background": [0.010, 0.020, 0.036],
+      "geometry": {
+        "type": "physics_2d",
+        "gravity": [0, -9.81],
+        "bodies": [
+          { "kind": "static", "position": [0, -2.35], "collider": { "type": "box", "half_extents": [3.15, 0.15] }, "color": [0.17, 0.27, 0.39] },
+          { "kind": "static", "position": [-1.7, -0.3], "collider": { "type": "box", "half_extents": [0.20, 1.90] }, "color": [0.24, 0.37, 0.50] },
+          { "position": [-0.8, 1.6], "collider": { "type": "box", "half_extents": [0.9, 0.17] }, "color": [0.90, 0.41, 0.14] },
+          { "position": [0.75, 1.6], "collider": { "type": "box", "half_extents": [0.65, 0.14] }, "color": [0.11, 0.67, 0.62] }
+        ],
+        "joints": [
+          { "bodies": [1, 2], "local_anchors": [[0, 1.9, 0], [-0.9, 0, 0]] },
+          { "bodies": [2, 3], "local_anchors": [[0.9, 0, 0], [-0.65, 0, 0]] }
+        ]
+      }
+    },
+    {
+      "id": "physics-hinge-3d",
+      "title": "3D Hinged Platform",
+      "background": [0.010, 0.020, 0.036],
+      "projection": "isometric",
+      "geometry": {
+        "type": "physics_3d",
+        "gravity": [0, -9.81, 0],
+        "bodies": [
+          { "kind": "static", "position": [0, -1.7, 0], "collider": { "type": "box", "half_extents": [2.4, 0.15, 2.4] }, "color": [0.17, 0.27, 0.39] },
+          { "kind": "static", "position": [0, -0.125, 0], "collider": { "type": "box", "half_extents": [0.22, 1.425, 0.22] }, "color": [0.25, 0.40, 0.55] },
+          { "position": [0, 1.3, 0.95], "collider": { "type": "box", "half_extents": [0.8, 0.11, 0.82] }, "color": [0.91, 0.45, 0.15] }
+        ],
+        "joints": [
+          { "bodies": [1, 2], "local_anchors": [[0, 1.425, 0], [0, 0, -0.95]], "local_axes": [[1, 0, 0], [1, 0, 0]] }
+        ]
+      }
+    },
+    {
+      "id": "physics-capsules-2d",
+      "title": "2D Capsule Colliders",
+      "background": [0.010, 0.020, 0.036],
+      "geometry": {
+        "type": "physics_2d",
+        "gravity": [0, -9.81],
+        "bodies": [
+          { "kind": "static", "position": [0, -2.35], "collider": { "type": "box", "half_extents": [3.15, 0.15] }, "color": [0.17, 0.27, 0.39] },
+          { "kind": "static", "position": [-1.12, -0.7], "rotation": 1.14, "collider": { "type": "capsule", "half_height": 1.12, "radius": 0.15 }, "color": [0.23, 0.43, 0.64] },
+          { "position": [-1.32, 1.32], "rotation": 0.32, "collider": { "type": "capsule", "half_height": 0.53, "radius": 0.30 }, "color": [0.07, 0.71, 0.59] },
+          { "position": [1.32, 1.02], "rotation": -0.72, "collider": { "type": "capsule", "half_height": 0.68, "radius": 0.24 }, "color": [0.93, 0.47, 0.16] }
+        ]
+      }
+    },
+    {
+      "id": "physics-primitives-3d",
+      "title": "3D Capsule and Cylinder Colliders",
+      "background": [0.010, 0.020, 0.036],
+      "projection": "isometric",
+      "geometry": {
+        "type": "physics_3d",
+        "gravity": [0, -9.81, 0],
+        "bodies": [
+          { "kind": "static", "position": [0, -1.65, 0], "collider": { "type": "box", "half_extents": [2.4, 0.15, 2.4] }, "color": [0.17, 0.27, 0.39] },
+          { "kind": "static", "position": [-0.62, -1.31, 0.54], "collider": { "type": "cylinder", "half_height": 0.19, "radius": 0.72 }, "color": [0.34, 0.26, 0.77] },
+          { "position": [-0.62, 1.17, 0.54], "rotation": 0.34, "collider": { "type": "capsule", "half_height": 0.60, "radius": 0.31 }, "color": [0.07, 0.71, 0.59] },
+          { "position": [1.12, 0.96, -0.31], "rotation": -0.31, "collider": { "type": "cylinder", "half_height": 0.34, "radius": 0.51 }, "color": [0.93, 0.47, 0.16] }
+        ]
+      }
+    },
+    {
+      "id": "physics-rail-2d",
+      "title": "2D Slider Rail and Fixed Payload",
+      "background": [0.010, 0.020, 0.036],
+      "geometry": {
+        "type": "physics_2d",
+        "gravity": [0, -9.81],
+        "bodies": [
+          { "kind": "static", "position": [0, -2.35], "collider": { "type": "box", "half_extents": [3.15, 0.15] }, "color": [0.17, 0.27, 0.39] },
+          { "kind": "static", "position": [-0.5, 0.2], "collider": { "type": "box", "half_extents": [1.75, 0.10] }, "color": [0.27, 0.43, 0.57] },
+          { "position": [-0.5, 0.65], "velocity": [3.0, 0], "collider": { "type": "box", "half_extents": [0.34, 0.23] }, "color": [0.95, 0.49, 0.16] },
+          { "position": [-0.5, 1.38], "collider": { "type": "capsule", "half_height": 0.26, "radius": 0.16 }, "color": [0.07, 0.71, 0.59] }
+        ],
+        "constraints": [
+          { "bodies": [1, 2], "local_anchors": [[0, 0.45, 0], [0, 0, 0]], "motion": { "type": "slider", "limits": [-1.25, 1.25] } },
+          { "bodies": [2, 3], "local_anchors": [[0, 0.55, 0], [0, -0.18, 0]], "motion": { "type": "fixed" } }
+        ]
+      }
+    },
+    {
+      "id": "physics-lift-3d",
+      "title": "3D Slider Lift and Fixed Payload",
+      "background": [0.010, 0.020, 0.036],
+      "projection": "isometric",
+      "geometry": {
+        "type": "physics_3d",
+        "gravity": [0, -9.81, 0],
+        "bodies": [
+          { "kind": "static", "position": [0, -1.68, 0], "collider": { "type": "box", "half_extents": [1.85, 0.15, 1.52] }, "color": [0.17, 0.27, 0.39] },
+          { "kind": "static", "position": [-0.60, -0.15, 0], "collider": { "type": "box", "half_extents": [0.14, 1.35, 0.32] }, "color": [0.28, 0.40, 0.56] },
+          { "position": [0.20, 1.05, 0], "velocity": [0, -0.50, 0], "collider": { "type": "box", "half_extents": [0.49, 0.14, 0.46] }, "color": [0.91, 0.44, 0.15] },
+          { "position": [0.20, 1.50, 0], "collider": { "type": "cylinder", "half_height": 0.23, "radius": 0.25 }, "color": [0.07, 0.71, 0.59] }
+        ],
+        "constraints": [
+          { "bodies": [1, 2], "local_anchors": [[0.8, 0.33, 0], [0, 0, 0]], "local_euler_degrees": [[0, 0, 90], [0, 0, 90]], "motion": { "type": "slider", "limits": [-0.65, 0.90] } },
+          { "bodies": [2, 3], "local_anchors": [[0, 0.28, 0], [0, -0.17, 0]], "motion": { "type": "fixed" } }
         ]
       }
     },
@@ -214,6 +581,187 @@
       }
     },
     {
+      "id": "local-lighting",
+      "title": "Point and Spot Lighting",
+      "background": [0.008, 0.013, 0.024],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/beacon",
+        "exposure_ev": -0.75,
+        "environment": "studio",
+        "sun_intensity": 0.45,
+        "local_lights": [
+          {
+            "name": "Warm point",
+            "position": [-1.72, 0.72, 0.92],
+            "color": [1.0, 0.29, 0.10],
+            "intensity": 12.0,
+            "range": 2.8
+          },
+          {
+            "name": "Cyan spotlight",
+            "position": [1.52, 2.12, 0.74],
+            "color": [0.06, 0.69, 1.0],
+            "intensity": 27.0,
+            "range": 4.1,
+            "spot": {
+              "direction": [-0.06, -1.0, -0.10],
+              "inner_degrees": 15.0,
+              "outer_degrees": 29.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "local-shadow-workshop",
+      "title": "Local Shadow Workshop",
+      "background": [0.010, 0.017, 0.029],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 0.22,
+        "shadow_cascades": {},
+        "local_lights": [
+          { "name": "Warm point", "position": [-2.4, 1.65, 1.25], "color": [1.0, 0.41, 0.14],
+            "intensity": 24, "range": 6, "casts_shadows": true },
+          { "name": "Cool spotlight", "position": [2.15, 3.8, 0.55], "color": [0.23, 0.67, 1.0],
+            "intensity": 84, "range": 7, "casts_shadows": true,
+            "spot": { "direction": [0, -1, -0.15], "inner_degrees": 23, "outer_degrees": 34 } }
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "floor", "name": "Receiver floor", "visual": { "type": "cube" },
+            "transform": { "translation": [0, -0.16, 0], "scale": [4.1, 0.16, 2.45] } },
+          { "id": "block", "name": "Point light blocker", "visual": { "type": "cube" },
+            "transform": { "translation": [-2.2, 0.46, 0.18], "scale": [0.35, 0.46, 0.32],
+              "rotation_degrees": [0, 18, 0] } },
+          { "id": "rear-wall", "name": "Point light side receiver", "visual": { "type": "cube" },
+            "transform": { "translation": [-2.8, 0.48, -1.9], "scale": [1.14, 0.48, 0.1] } },
+          { "id": "grille", "name": "Cutout shadow caster",
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-gold-grille" },
+            "transform": { "translation": [2.08, 0.92, 0.08], "scale": [0.74, 0.74, 0.74],
+              "rotation_degrees": [-58, 0, 0] } },
+          { "id": "grille-foot", "name": "Grille support", "visual": { "type": "cube" },
+            "transform": { "translation": [2.63, 0.30, -0.17], "scale": [0.065, 0.30, 0.06] } }
+        ]
+      }
+    },
+    {
+      "id": "distance-fog",
+      "title": "Distance Fog",
+      "background": [0.020, 0.032, 0.052],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/beacon",
+        "exposure_ev": -0.75,
+        "environment": "studio",
+        "sun_intensity": 2.4,
+        "fog": {
+          "color": [0.20, 0.32, 0.46],
+          "near": 6.1,
+          "far": 10.2,
+          "strength": 0.84
+        }
+      }
+    },
+    {
+      "id": "height-fog",
+      "title": "Height Fog",
+      "background": [0.024, 0.038, 0.058],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/beacon",
+        "exposure_ev": -0.75,
+        "environment": "studio",
+        "sun_intensity": 2.4,
+        "height_fog": { "color": [0.23, 0.31, 0.39], "base_height": -0.55, "half_height": 0.55, "density": 0.40 },
+        "boxes": [
+          { "min": [-2.30, -1.05, -1.85], "max": [-1.60, 2.00, -1.15], "color": [0.60, 0.39, 0.22] },
+          { "min": [-2.40, 1.65, -1.95], "max": [-1.50, 1.85, -1.05], "color": [0.50, 0.32, 0.18] },
+          { "min": [1.50, -1.05, -1.70], "max": [2.26, 0.64, -0.94], "color": [0.35, 0.50, 0.58] },
+          { "min": [-0.95, -1.05, 1.06], "max": [-0.19, -0.26, 1.82], "color": [0.60, 0.39, 0.22] }
+        ]
+      }
+    },
+    {
+      "id": "hdr-bloom",
+      "title": "HDR Bloom",
+      "background": [0.010, 0.017, 0.032],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/beacon",
+        "exposure_ev": -0.75,
+        "environment": "studio",
+        "sun_intensity": 0.0,
+        "swatch_emission": [5.0, 0.40],
+        "bloom": { "threshold": 1.5, "intensity": 0.75 }
+      }
+    },
+    {
+      "id": "hdr-color-grade",
+      "title": "HDR Color Grading",
+      "background": [0.020, 0.032, 0.052],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/beacon",
+        "exposure_ev": -0.75,
+        "environment": "studio",
+        "sun_intensity": 2.4,
+        "swatch_emission": [1.50, 0.20],
+        "bloom": { "threshold": 1.10, "intensity": 0.35 },
+        "fog": { "color": [0.14, 0.19, 0.25], "near": 7.2, "far": 10.2, "strength": 0.38 },
+        "grade": { "gain": [1.16, 0.92, 0.74], "contrast": 1.18, "saturation": 0.68 }
+      }
+    },
+    {
+      "id": "directional-shadow-cascades",
+      "title": "Directional Shadow Cascades",
+      "background": [0.025, 0.038, 0.059],
+      "projection": "perspective",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/beacon",
+        "exposure_ev": -0.75,
+        "environment": "studio",
+        "sun_intensity": 2.8,
+        "shadow_cascades": { "split_depth": 10.5, "blend_width": 2.5, "far_depth": 25.0 },
+        "boxes": [
+          { "min": [-3.35, -1.25, -14.80], "max": [3.35, -1.05, -2.40], "color": [0.28, 0.34, 0.39] },
+          { "min": [-2.30, -1.05, -4.15], "max": [-1.60, 0.18, -3.45], "color": [0.55, 0.28, 0.15] },
+          { "min": [1.50, -1.05, -6.75], "max": [2.26, 0.48, -5.99], "color": [0.35, 0.53, 0.63] },
+          { "min": [-0.86, -1.05, -9.60], "max": [-0.10, 0.78, -8.84], "color": [0.50, 0.64, 0.56] },
+          { "min": [1.32, -1.05, -12.56], "max": [2.08, 0.70, -11.80], "color": [0.55, 0.38, 0.26] }
+        ]
+      }
+    },
+    {
+      "id": "screen-space-ao",
+      "title": "Screen-Space Ambient Occlusion",
+      "background": [0.020, 0.032, 0.052],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/beacon",
+        "exposure_ev": -0.5,
+        "environment": "studio",
+        "sun_intensity": 0.4,
+        "ambient_occlusion": { "radius": 1.3, "intensity": 2.2 },
+        "boxes": [
+          { "min": [-1.4, -1.05, 0.92], "max": [0.05, -0.32, 1.08], "color": [0.38, 0.41, 0.45] },
+          { "min": [-1.4, -1.05, 1.08], "max": [-1.24, -0.32, 2.02], "color": [0.38, 0.41, 0.45] },
+          { "min": [1.68, -1.05, 1.42], "max": [2.28, 0.02, 1.47], "color": [0.54, 0.30, 0.14] }
+        ]
+      }
+    },
+    {
       "id": "scripted-motion",
       "title": "Scripted Orbital Formation",
       "background": [0.010, 0.020, 0.038],
@@ -235,6 +783,197 @@
       "geometry": { "type": "visibility_grid" }
     },
     {
+      "id": "cooked-mesh-visibility",
+      "title": "Cooked Mesh Visibility",
+      "background": [0.012, 0.019, 0.034],
+      "projection": "isometric",
+      "geometry": { "type": "mesh_visibility", "mesh": "mesh/beacon", "side": 128, "orbit_radians_per_second": 0.18 }
+    },
+    {
+      "id": "indexed-textured-materials",
+      "title": "Indexed Textured Materials",
+      "background": [0.012, 0.019, 0.034],
+      "projection": "isometric",
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/indexed-material-panel", "side": 128,
+        "orbit_radians_per_second": 0.18, "cooked_materials": true
+      }
+    },
+    {
+      "id": "indexed-mesh-lods",
+      "title": "Indexed Mesh Detail Levels",
+      "background": [0.010, 0.020, 0.036],
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 2.8,
+        "environment": "studio"
+      },
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/lod-panel", "side": 64,
+        "cooked_materials": true, "lods": true, "orbit_radians_per_second": 0.13
+      }
+    },
+    {
+      "id": "mixed-indexed-materials",
+      "title": "Mixed Mesh Material Garden",
+      "background": [0.026, 0.036, 0.031],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": -0.3,
+        "sun_intensity": 2.6,
+        "environment": "courtyard",
+        "shadow_cascades": {},
+        "ambient_occlusion": { "radius": 0.48, "intensity": 0.82 },
+        "bloom": { "threshold": 0.78, "intensity": 0.13 },
+        "local_lights": [
+          {
+            "name": "Garden lantern", "position": [-1.4, 1.65, 1.35],
+            "color": [1.0, 0.64, 0.36], "intensity": 12, "range": 4
+          }
+        ]
+      },
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/indexed-material-panel",
+        "additional_meshes": ["mesh/coverage-foliage", "mesh/indexed-glass-panel"],
+        "side": 5, "cooked_materials": true, "orbit_radians_per_second": 0.16,
+        "translation_animation": { "offset": [0.13, 0.19, 0.0], "period_ms": 2400 }
+      }
+    },
+    {
+      "id": "mixed-indexed-lods",
+      "title": "Indexed Detail Conservatory",
+      "background": [0.026, 0.020, 0.043],
+      "projection": "perspective",
+      "hdr": {
+        "exposure_ev": -0.3,
+        "sun_intensity": 2.45,
+        "environment": "courtyard",
+        "shadow_cascades": {},
+        "ambient_occlusion": { "radius": 0.48, "intensity": 0.78 },
+        "bloom": { "threshold": 0.82, "intensity": 0.13 }
+      },
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/coverage-foliage",
+        "additional_meshes": ["mesh/lod-panel", "mesh/crossing-glass"],
+        "side": 16, "cooked_materials": true, "lods": true, "transparency": "weighted",
+        "orbit_radians_per_second": 0.16,
+        "translation_animation": { "offset": [0.11, 0.16, 0.0], "period_ms": 2400 }
+      }
+    },
+    {
+      "id": "indexed-hdr-workshop",
+      "title": "Indexed HDR Workshop",
+      "background": [0.012, 0.019, 0.034],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": -0.75,
+        "sun_intensity": 2.4,
+        "environment": "courtyard",
+        "shadow_cascades": {},
+        "ambient_occlusion": { "radius": 0.55, "intensity": 1.0 },
+        "bloom": { "threshold": 0.72, "intensity": 0.18 },
+        "local_lights": [
+          {
+            "name": "Warm spot", "position": [-2.4, 3.2, 1.8],
+            "color": [1.0, 0.46, 0.19], "intensity": 54, "range": 8, "casts_shadows": true,
+            "spot": { "direction": [0.5, -1.0, -0.35], "inner_degrees": 25, "outer_degrees": 42 }
+          },
+          {
+            "name": "Cool fill", "position": [3.0, 1.7, -1.0],
+            "color": [0.19, 0.54, 1.0], "intensity": 16, "range": 6
+          }
+        ]
+      },
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/indexed-material-panel", "side": 128,
+        "orbit_radians_per_second": 0.18, "cooked_materials": true
+      }
+    },
+    {
+      "id": "indexed-glass-workshop",
+      "title": "Indexed Glass Workshop",
+      "background": [0.019, 0.027, 0.043],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": -0.15,
+        "sun_intensity": 1.65,
+        "shadow_cascades": {},
+        "ambient_occlusion": { "radius": 0.48, "intensity": 0.75 }
+      },
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/indexed-glass-panel", "side": 10,
+        "orbit_radians_per_second": 0.55, "cooked_materials": true
+      }
+    },
+    {
+      "id": "crossing-glass-workshop",
+      "title": "Crossing Glass Workshop",
+      "background": [0.018, 0.026, 0.045],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": -0.15,
+        "sun_intensity": 1.65,
+        "shadow_cascades": {},
+        "ambient_occlusion": { "radius": 0.48, "intensity": 0.75 }
+      },
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/crossing-glass", "side": 6,
+        "orbit_radians_per_second": 0.55, "cooked_materials": true, "transparency": "weighted"
+      }
+    },
+    {
+      "id": "foliage-coverage-workshop",
+      "title": "Foliage Coverage Workshop",
+      "background": [0.014, 0.025, 0.043],
+      "projection": "isometric",
+      "alpha_to_coverage": true,
+      "hdr": {
+        "exposure_ev": -0.15,
+        "sun_intensity": 1.65,
+        "shadow_cascades": {},
+        "ambient_occlusion": { "radius": 0.5, "intensity": 0.7 }
+      },
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/coverage-foliage", "side": 4,
+        "orbit_radians_per_second": 0.18, "cooked_materials": true
+      }
+    },
+    {
+      "id": "edge-quality-workshop",
+      "title": "Anti-Aliasing Edge Workshop",
+      "background": [0.008, 0.015, 0.027],
+      "projection": "isometric",
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "signal", "name": "Signal beacon",
+            "transform": { "translation": [-0.95, 0.27, 0], "scale": [0.68, 0.68, 0.68] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon" }
+          },
+          {
+            "id": "rails", "name": "Diagonal rails",
+            "transform": { "translation": [0.96, 0.25, 0], "rotation_degrees": [0, 14, 8] }
+          },
+          {
+            "id": "wide", "name": "Wide rail", "parent": "rails",
+            "transform": { "translation": [0, 0.55, 0], "scale": [0.97, 0.12, 0.08] },
+            "visual": { "type": "cube" }
+          },
+          {
+            "id": "medium", "name": "Medium rail", "parent": "rails",
+            "transform": { "translation": [0, 0.18, 0], "scale": [0.97, 0.045, 0.036] },
+            "visual": { "type": "cube" }
+          },
+          {
+            "id": "thin", "name": "Thin rail", "parent": "rails",
+            "transform": { "translation": [0, -0.15, 0], "scale": [0.97, 0.012, 0.012] },
+            "visual": { "type": "cube" }
+          }
+        ]
+      }
+    },
+    {
       "id": "entity-workshop",
       "title": "Editable Entity Workshop",
       "background": [0.012, 0.021, 0.033],
@@ -246,7 +985,8 @@
           {
             "id": "beacon", "name": "Beacon", "parent": "assembly",
             "transform": { "translation": [0, 0.32, 0], "scale": [0.62, 0.62, 0.62] },
-            "visual": { "type": "mesh", "asset": "mesh/beacon" }
+            "visual": { "type": "mesh", "asset": "mesh/beacon" },
+            "components": [{ "type": "zeph/visual-offset", "version": 1 }]
           },
           {
             "id": "left-marker", "name": "Left Marker", "parent": "assembly",
@@ -256,9 +996,1544 @@
           {
             "id": "right-marker", "name": "Right Marker",
             "transform": { "translation": [1.32, -0.5, 0.12], "rotation_degrees": [0, 25, 0], "scale": [0.4, 0.4, 0.4] },
+            "visual": { "type": "cube" },
+            "components": [{ "type": "zeph/shared-visual", "version": 1 }]
+          }
+        ]
+      }
+    },
+    {
+      "id": "editor-visibility-workshop",
+      "title": "Editor Visibility Workshop",
+      "background": [0.012, 0.021, 0.036],
+      "geometry": {
+        "type": "entities",
+        "editor_states": {
+          "front-beacon": { "locked": true },
+          "hidden-assembly": { "hidden": true }
+        },
+        "entities": [
+          {
+            "id": "rear-marker", "name": "Rear marker",
+            "transform": { "translation": [0, 0, -0.75], "scale": [0.68, 0.55, 0.32] },
+            "visual": { "type": "cube" }
+          },
+          {
+            "id": "front-beacon", "name": "Front beacon",
+            "transform": { "translation": [0, 0, 0.85], "rotation_degrees": [0, 24, 0], "scale": [0.52, 0.52, 0.52] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon" }
+          },
+          {
+            "id": "hidden-assembly", "name": "Side assembly",
+            "transform": { "translation": [1.32, -0.15, 0.15] }
+          },
+          {
+            "id": "side-marker", "name": "Side marker", "parent": "hidden-assembly",
+            "transform": { "translation": [0, 0.12, 0], "rotation_degrees": [14, -25, 0], "scale": [0.34, 0.34, 0.34] },
             "visual": { "type": "cube" }
           }
         ]
+      }
+    },
+    {
+      "id": "prefab-workshop",
+      "title": "Prefab Workshop",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "left-display", "name": "Left Display",
+            "transform": { "translation": [-1.6, 0, 0.2], "rotation_degrees": [0, 15, 0] }
+          },
+          {
+            "id": "right-display", "name": "Right Display",
+            "transform": { "translation": [1.35, 0, -0.25], "rotation_degrees": [0, -25, 0] }
+          }
+        ],
+        "prefab_instances": [
+          { "anchor": "left-display", "prefab": "signal-display" },
+          {
+            "anchor": "right-display", "prefab": "signal-display",
+            "overrides": {
+              "stand/beacon": { "name": "Raised Beacon", "transform": { "translation": [null, 0.58, null] } }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "input-workshop",
+      "title": "Action Input Workshop",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "geometry": { "type": "input_workshop" }
+    },
+    {
+      "id": "character-course",
+      "title": "Character and Camera Course",
+      "background": [0.018, 0.028, 0.048],
+      "runtime_ui": { "document": "ui/workshop", "font": "texture/canvas-font" },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "actor", "name": "Character", "transform": { "translation": [0, 0.02, 1.75] } },
+          { "id": "body", "name": "Body", "parent": "actor",
+            "transform": { "translation": [0, 0.53, 0], "scale": [0.24, 0.51, 0.24] }, "visual": { "type": "cube" } },
+          { "id": "head", "name": "Head", "parent": "actor",
+            "transform": { "translation": [0, 1.24, 0], "scale": [0.27, 0.27, 0.27] }, "visual": { "type": "mesh", "asset": "mesh/beacon" } },
+          { "id": "floor", "name": "Main deck", "transform": { "translation": [0, -0.25, -0.6], "scale": [4.5, 0.25, 4.5] }, "visual": { "type": "cube" } },
+          { "id": "ramp", "name": "Ramp", "transform": { "translation": [2.45, 0.5, 0.17], "rotation_degrees": [22, 0, 0], "scale": [0.8, 0.13, 1.6] }, "visual": { "type": "cube" } },
+          { "id": "step", "name": "Step", "transform": { "translation": [-1.65, 0.11, 0.9], "scale": [0.725, 0.11, 0.65] }, "visual": { "type": "cube" } },
+          { "id": "ceiling", "name": "Low beam", "transform": { "translation": [-1.65, 1.94, -1.05], "scale": [0.75, 0.16, 0.675] }, "visual": { "type": "cube" } },
+          { "id": "camera-wall", "name": "Camera obstruction", "transform": { "translation": [0, 1.3, 4], "scale": [1.25, 1.3, 0.115] }, "visual": { "type": "cube" } },
+          { "id": "platform", "name": "Moving platform", "transform": { "translation": [0, 0.1, -6.1], "scale": [1.2, 0.1, 1.125] }, "visual": { "type": "cube" } },
+          { "id": "island", "name": "Landing deck", "transform": { "translation": [0, -0.25, -9.6], "scale": [2.1, 0.25, 2.0] }, "visual": { "type": "cube" } },
+          { "id": "checkpoint", "name": "Checkpoint beacon", "transform": { "translation": [1.2, 0.76, 1.25], "scale": [0.38, 0.38, 0.38] }, "visual": { "type": "mesh", "asset": "mesh/beacon" } },
+          { "id": "checkpoint-base", "name": "Checkpoint spawn", "transform": { "translation": [1.0, 0.02, 0.5] } }
+        ],
+        "character": {
+          "actor": "actor",
+          "motor": { "height": 1.55, "radius": 0.28, "step_height": 0.32, "speed": 3.6 },
+          "camera": { "distance": 4.8, "target_height": 1.3, "pitch": 0.42 },
+          "interaction": { "range": 2.35 },
+          "respawn": { "kill_plane": -5.0 },
+          "colliders": [
+            { "entity": "floor" }, { "entity": "ramp" }, { "entity": "step" },
+            { "entity": "ceiling" }, { "entity": "camera-wall" }, { "entity": "island" },
+            { "entity": "platform", "motion": { "axis": [1, 0, 0], "amplitude": 1.55, "period_seconds": 4.0 } }
+          ],
+          "checkpoints": [{ "entity": "checkpoint", "spawn": "checkpoint-base" }]
+        }
+      }
+    },
+    {
+      "id": "root-motion-course",
+      "title": "Root Motion Course",
+      "background": [0.018, 0.029, 0.044],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "actor", "name": "Stride actor", "transform": { "translation": [0, 0.02, 2.2] } },
+          { "id": "avatar", "name": "Stride robot", "parent": "actor" },
+          { "id": "floor", "name": "Deck", "transform": { "translation": [0, -0.22, -1.6], "scale": [4.5, 0.22, 6] }, "visual": { "type": "cube" } },
+          { "id": "wall", "name": "Stride stop", "transform": { "translation": [0, 0.69, -2.55], "scale": [1.32, 0.69, 0.20] }, "visual": { "type": "cube" } },
+          { "id": "step", "name": "Side step", "transform": { "translation": [-2.2, 0.10, -1.75], "scale": [0.55, 0.10, 0.55] }, "visual": { "type": "cube" } }
+        ],
+        "character": {
+          "actor": "actor",
+          "motor": { "height": 1.5, "radius": 0.28, "step_height": 0.29, "speed": 3.6 },
+          "camera": { "distance": 5.2, "target_height": 1.0, "pitch": 0.51 },
+          "colliders": [{ "entity": "floor" }, { "entity": "wall" }, { "entity": "step" }],
+          "root_motion": { "asset": "anim/root-stride", "clip": 0, "joint": 0, "speed": 1.0, "scale": 1.0, "looping": true, "avatar": "avatar" }
+        }
+      }
+    },
+    {
+      "id": "root-turn-workshop",
+      "title": "Root Turn Workshop",
+      "background": [0.018, 0.029, 0.044],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "actor", "name": "Turning actor", "transform": { "translation": [0.6, 0.02, 0.4], "rotation_degrees": [0, 15, 0] } },
+          { "id": "avatar", "name": "Stride robot", "parent": "actor" },
+          { "id": "floor", "name": "Turn deck", "transform": { "translation": [0, -0.22, 0], "scale": [3.7, 0.22, 3.3] }, "visual": { "type": "cube" } },
+          { "id": "forward", "name": "Start direction", "transform": { "translation": [0.16, 0.18, -1.45], "scale": [0.17, 0.18, 0.34] }, "visual": { "type": "cube" } },
+          { "id": "side", "name": "End direction", "transform": { "translation": [-1.66, 0.35, 1.0], "scale": [0.31, 0.35, 0.17] }, "visual": { "type": "cube" } }
+        ],
+        "character": {
+          "actor": "actor",
+          "motor": { "height": 1.5, "radius": 0.28, "step_height": 0.29, "speed": 0 },
+          "camera": { "distance": 4.7, "target_height": 0.9, "pitch": 0.53 },
+          "colliders": [{ "entity": "floor" }],
+          "root_motion": { "asset": "anim/root-stride", "clip": 1, "joint": 0, "speed": 1, "scale": 1, "looping": false, "extract_yaw": true, "avatar": "avatar" }
+        }
+      }
+    },
+    {
+      "id": "arcade-range",
+      "title": "Arcade Target Range",
+      "background": [0.012, 0.028, 0.052],
+      "hdr": { "shadow_cascades": {} },
+      "runtime_ui": { "document": "ui/ability-trials", "font": "texture/canvas-font",
+        "trial_hud": { "heading": 3, "status": 4, "controls": 6 } },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "actor", "name": "Player avatar", "transform": { "translation": [0, 0.02, 2.4] } },
+          { "id": "deck", "name": "Range deck",
+            "transform": { "translation": [0, -0.25, -2.6], "scale": [4.5, 0.25, 7.1] }, "visual": { "type": "cube" } },
+          { "id": "cover", "name": "Cover block",
+            "transform": { "translation": [-2.1, 0.61, -2.25], "scale": [0.55, 0.61, 0.32] }, "visual": { "type": "cube" } },
+          { "id": "near-target", "name": "Near target", "transform": { "translation": [0, 0.8, -0.7] } },
+          { "id": "far-target", "name": "Far target", "transform": { "translation": [0, 0.8, -4.55] } },
+          { "id": "ally", "name": "Blue-team marker", "transform": { "translation": [0.10, 0.8, 0.65], "scale": [0.23, 0.23, 0.23] }, "visual": { "type": "cube" } }
+        ],
+        "prefab_instances": [
+          { "anchor": "actor", "prefab": "trial-avatar" },
+          { "anchor": "near-target", "prefab": "trial-target" },
+          { "anchor": "far-target", "prefab": "trial-target" }
+        ],
+        "character": {
+          "actor": "actor",
+          "motor": { "height": 1.55, "radius": 0.28, "speed": 3.8 },
+          "camera": { "distance": 5.3, "target_height": 1.0, "pitch": 0.46 },
+          "respawn": { "kill_plane": -5.0 },
+          "colliders": [{ "entity": "deck" }, { "entity": "cover" }],
+          "trial": {
+            "team": 1, "health": 100,
+            "ability": { "targeting": { "kind": "ray", "range": 12.0 }, "damage": 55, "cooldown_ticks": 24 },
+            "targets": [
+              { "entity": "near-target", "team": 2, "health": 55, "radius": 0.5 },
+              { "entity": "far-target", "team": 2, "health": 55, "radius": 0.5 },
+              { "entity": "ally", "team": 1, "health": 80, "radius": 0.44 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "traveling-pulse-range",
+      "title": "Traveling Pulse Range",
+      "background": [0.026, 0.018, 0.05],
+      "hdr": { "shadow_cascades": {} },
+      "runtime_ui": { "document": "ui/ability-trials", "font": "texture/canvas-font",
+        "trial_hud": { "heading": 3, "status": 4, "controls": 6 } },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "actor", "name": "Player avatar", "transform": { "translation": [0, 0.02, 2.4] } },
+          { "id": "deck", "name": "Range deck",
+            "transform": { "translation": [0, -0.25, -2.6], "scale": [4.5, 0.25, 7.1] }, "visual": { "type": "cube" } },
+          { "id": "cover", "name": "Cover block",
+            "transform": { "translation": [-2.1, 0.61, -2.25], "scale": [0.55, 0.61, 0.32] }, "visual": { "type": "cube" } },
+          { "id": "near-target", "name": "Near target", "transform": { "translation": [0, 0.8, -0.7] } },
+          { "id": "far-target", "name": "Far target", "transform": { "translation": [0, 0.8, -4.55] } },
+          { "id": "ally", "name": "Blue-team marker", "transform": { "translation": [0.1, 0.8, 0.65], "scale": [0.23, 0.23, 0.23] }, "visual": { "type": "cube" } }
+        ],
+        "prefab_instances": [
+          { "anchor": "actor", "prefab": "trial-avatar" },
+          { "anchor": "near-target", "prefab": "trial-target" },
+          { "anchor": "far-target", "prefab": "trial-target" }
+        ],
+        "character": {
+          "actor": "actor",
+          "motor": { "height": 1.55, "radius": 0.28, "speed": 3.8 },
+          "camera": { "distance": 6.2, "target_height": 1.0, "pitch": 0.70, "yaw": -0.58 },
+          "respawn": { "kill_plane": -5.0 },
+          "colliders": [{ "entity": "deck" }, { "entity": "cover" }],
+          "trial": {
+            "team": 1, "health": 100,
+            "ability": { "targeting": { "kind": "ray", "range": 12.0 }, "damage": 55, "cooldown_ticks": 24 },
+            "delivery": { "kind": "projectile", "speed": 9.0 },
+            "targets": [
+              { "entity": "near-target", "team": 2, "health": 55, "radius": 0.5 },
+              { "entity": "far-target", "team": 2, "health": 55, "radius": 0.5 },
+              { "entity": "ally", "team": 1, "health": 80, "radius": 0.44 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "ability-trial",
+      "title": "Top-Down Ability Trial",
+      "background": [0.018, 0.040, 0.039],
+      "projection": "isometric",
+      "hdr": { "shadow_cascades": {} },
+      "runtime_ui": { "document": "ui/ability-trials", "font": "texture/canvas-font",
+        "trial_hud": { "heading": 3, "status": 4, "controls": 6 } },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "actor", "name": "Player avatar", "transform": { "translation": [0, 0.02, 1.9] } },
+          { "id": "field", "name": "Trial deck",
+            "transform": { "translation": [0, -0.25, -0.5], "scale": [4.4, 0.25, 5] }, "visual": { "type": "cube" } },
+          { "id": "screen", "name": "Left screen",
+            "transform": { "translation": [-2.65, 0.42, -1.35], "scale": [0.95, 0.42, 0.22] }, "visual": { "type": "cube" } },
+          { "id": "left-target", "name": "West target", "transform": { "translation": [-1.25, 0.8, 1.0] } },
+          { "id": "right-target", "name": "East target", "transform": { "translation": [1.25, 0.8, 0.9] } },
+          { "id": "guard", "name": "Contact sentinel", "transform": { "translation": [0, 0.8, -2.25] } },
+          { "id": "ally", "name": "Blue-team marker", "transform": { "translation": [0.12, 0.68, 0.34], "scale": [0.23, 0.23, 0.23] }, "visual": { "type": "cube" } }
+        ],
+        "prefab_instances": [
+          { "anchor": "actor", "prefab": "trial-avatar" },
+          { "anchor": "left-target", "prefab": "trial-target" },
+          { "anchor": "right-target", "prefab": "trial-target" },
+          { "anchor": "guard", "prefab": "trial-target" }
+        ],
+        "character": {
+          "actor": "actor",
+          "motor": { "height": 1.55, "radius": 0.28, "speed": 4.2 },
+          "camera": { "distance": 10.5, "target_height": 0.35, "pitch": 1.34 },
+          "respawn": { "kill_plane": -5.0 },
+          "colliders": [{ "entity": "field" }, { "entity": "screen" }],
+          "trial": {
+            "team": 1, "health": 100,
+            "ability": { "targeting": { "kind": "burst", "radius": 2.35 }, "damage": 45, "cooldown_ticks": 36 },
+            "targets": [
+              { "entity": "left-target", "team": 2, "health": 45, "radius": 0.56 },
+              { "entity": "right-target", "team": 2, "health": 45, "radius": 0.56 },
+              { "entity": "guard", "team": 2, "health": 45, "radius": 0.72,
+                "contact": { "damage": 30, "cooldown_ticks": 24 } },
+              { "entity": "ally", "team": 1, "health": 80, "radius": 0.38 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "navigation-course",
+      "title": "Navigation and Formations",
+      "background": [0.015, 0.029, 0.048],
+      "projection": "isometric",
+      "hdr": { "shadow_cascades": {} },
+      "runtime_ui": { "document": "ui/navigation-board", "font": "texture/canvas-font" },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "deck", "name": "Board",
+            "transform": { "translation": [0, -0.17, 0], "scale": [8, 0.17, 6] }, "visual": { "type": "cube" } },
+          { "id": "divider", "name": "Main divider",
+            "transform": { "translation": [-0.5, 0.45, -1.5], "scale": [0.45, 0.45, 4.5] }, "visual": { "type": "cube" } },
+          { "id": "pocket-north", "name": "Pocket north",
+            "transform": { "translation": [5.5, 0.32, -4.5], "scale": [0.44, 0.32, 0.44] }, "visual": { "type": "cube" } },
+          { "id": "pocket-south", "name": "Pocket south",
+            "transform": { "translation": [5.5, 0.32, -2.5], "scale": [0.44, 0.32, 0.44] }, "visual": { "type": "cube" } },
+          { "id": "pocket-east", "name": "Pocket east",
+            "transform": { "translation": [6.5, 0.32, -3.5], "scale": [0.44, 0.32, 0.44] }, "visual": { "type": "cube" } },
+          { "id": "pocket-west", "name": "Pocket west",
+            "transform": { "translation": [4.5, 0.32, -3.5], "scale": [0.44, 0.32, 0.44] }, "visual": { "type": "cube" } },
+          { "id": "unit-one", "name": "Unit one",
+            "transform": { "translation": [-5.5, 0.25, -3.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "unit-two", "name": "Unit two",
+            "transform": { "translation": [-4.5, 0.25, -3.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "unit-three", "name": "Unit three",
+            "transform": { "translation": [-5.5, 0.25, -2.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "unit-four", "name": "Unit four",
+            "transform": { "translation": [-4.5, 0.25, -2.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "unit-five", "name": "Unit five",
+            "transform": { "translation": [-5.5, 0.25, -1.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "unit-six", "name": "Unit six",
+            "transform": { "translation": [-4.5, 0.25, -1.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } }
+        ],
+        "navigation": {
+          "grid": { "width": 16, "height": 12, "cell_size": 1.0, "origin": [-8, -6] },
+          "obstacles": ["divider", "pocket-north", "pocket-south", "pocket-east", "pocket-west"],
+          "units": ["unit-one", "unit-two", "unit-three", "unit-four", "unit-five", "unit-six"],
+          "speed": 5.0,
+          "seed": 4815162342
+        }
+      }
+    },
+    {
+      "id": "navigation-passing-bay",
+      "title": "Crowd Navigation Passing Bay",
+      "background": [0.015, 0.029, 0.048],
+      "projection": "isometric",
+      "hdr": { "shadow_cascades": {} },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "deck", "name": "Corridor floor", "transform": { "translation": [0, -0.15, 0], "scale": [4.5, 0.15, 1.5] }, "visual": { "type": "cube" } },
+          { "id": "north-wall", "name": "North wall", "transform": { "translation": [0, 0.16, -1.0], "scale": [4.49, 0.16, 0.48] }, "visual": { "type": "cube" } },
+          { "id": "south-west", "name": "South west wall", "transform": { "translation": [-2.5, 0.16, 1.0], "scale": [1.99, 0.16, 0.48] }, "visual": { "type": "cube" } },
+          { "id": "south-east", "name": "South east wall", "transform": { "translation": [2.5, 0.16, 1.0], "scale": [1.99, 0.16, 0.48] }, "visual": { "type": "cube" } },
+          { "id": "bay-marker", "name": "Passing bay", "transform": { "translation": [0, 0.021, 1.0], "scale": [0.42, 0.021, 0.42] }, "visual": { "type": "cube" } },
+          { "id": "west-unit", "name": "West unit", "transform": { "translation": [-3.0, 0.25, 0], "scale": [0.23, 0.25, 0.23] }, "visual": { "type": "cube" } },
+          { "id": "east-unit", "name": "East unit", "transform": { "translation": [3.0, 0.38, 0], "scale": [0.21, 0.38, 0.21] }, "visual": { "type": "cube" } }
+        ],
+        "navigation": {
+          "grid": { "width": 9, "height": 3, "cell_size": 1.0, "origin": [-4.5, -1.5] },
+          "obstacles": ["north-wall", "south-west", "south-east"],
+          "units": ["west-unit", "east-unit"],
+          "speed": 4.0,
+          "seed": 301,
+          "crowd_avoidance": true
+        }
+      }
+    },
+    {
+      "id": "lane-battle",
+      "title": "Lane Battle",
+      "background": [0.015, 0.029, 0.048],
+      "projection": "isometric",
+      "hdr": { "shadow_cascades": {} },
+      "runtime_ui": {
+        "document": "ui/lane-battle",
+        "font": "texture/canvas-font",
+        "lane_hud": { "heading": 3, "status": 4, "controls": 6 }
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "field", "name": "Field", "transform": { "translation": [0, -0.18, 0], "scale": [7, 0.18, 5] }, "visual": { "type": "cube" } },
+          { "id": "north-wall", "name": "North wall", "transform": { "translation": [0, 0.35, -2.5], "scale": [0.4, 0.35, 1.93] }, "visual": { "type": "cube" } },
+          { "id": "south-wall", "name": "South wall", "transform": { "translation": [0, 0.35, 3.5], "scale": [0.4, 0.35, 1.43] }, "visual": { "type": "cube" } },
+          { "id": "hero", "name": "Hero", "transform": { "translation": [-5.5, 0.3, 0.5], "scale": [0.33, 0.3, 0.33] }, "visual": { "type": "cube" } },
+          { "id": "core", "name": "Enemy core", "transform": { "translation": [5.5, 0.52, 0.5], "scale": [0.43, 0.52, 0.43] }, "visual": { "type": "cube" } },
+          { "id": "ally-one", "name": "Ally one", "transform": { "translation": [-4.5, 0.2, -0.5], "scale": [0.21, 0.2, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "ally-two", "name": "Ally two", "transform": { "translation": [-4.5, 0.2, 1.5], "scale": [0.21, 0.2, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "enemy-one", "name": "Enemy one", "transform": { "translation": [4.5, 0.2, -0.5], "scale": [0.21, 0.2, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "enemy-two", "name": "Enemy two", "transform": { "translation": [4.5, 0.2, 1.5], "scale": [0.21, 0.2, 0.21] }, "visual": { "type": "cube" } }
+        ],
+        "navigation": {
+          "grid": { "width": 14, "height": 10, "cell_size": 1, "origin": [-7, -5] },
+          "units": ["hero", "core", "ally-one", "ally-two", "enemy-one", "enemy-two"],
+          "obstacles": ["north-wall", "south-wall"],
+          "speed": 4.5,
+          "seed": 19538497,
+          "lane": {
+            "hero": "hero",
+            "hero_health": 110,
+            "ability": { "targeting": { "kind": "burst", "radius": 3.2 }, "damage": 40, "cooldown_ticks": 30 },
+            "energy": 70,
+            "ability_cost": 24,
+            "energy_regen_ticks": 12,
+            "vision_cells": 4,
+            "objective": "core",
+            "objective_health": 105,
+            "wave_interval_ticks": 144,
+            "attack_range_cells": 1,
+            "attack_damage": 5,
+            "attack_cooldown_ticks": 18,
+            "unit_health": 34,
+            "allies": [ { "unit": "ally-one", "goal": { "x": 11, "z": 5 } }, { "unit": "ally-two", "goal": { "x": 12, "z": 6 } } ],
+            "enemies": [ { "unit": "enemy-one", "goal": { "x": 2, "z": 5 } }, { "unit": "enemy-two", "goal": { "x": 2, "z": 6 } } ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lane-battle-crowd",
+      "title": "Lane Battle with Crowd Avoidance",
+      "background": [0.015, 0.029, 0.048],
+      "projection": "isometric",
+      "hdr": { "shadow_cascades": {} },
+      "runtime_ui": {
+        "document": "ui/lane-battle",
+        "font": "texture/canvas-font",
+        "lane_hud": { "heading": 3, "status": 4, "controls": 6 }
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "field", "name": "Crossing field", "transform": { "translation": [0, -0.18, 0], "scale": [7, 0.18, 5] }, "visual": { "type": "cube" } },
+          { "id": "north-wall", "name": "North wall", "transform": { "translation": [0, 0.35, -2.5], "scale": [0.4, 0.35, 1.93] }, "visual": { "type": "cube" } },
+          { "id": "south-wall", "name": "South wall", "transform": { "translation": [0, 0.35, 3.5], "scale": [0.4, 0.35, 1.43] }, "visual": { "type": "cube" } },
+          { "id": "hero", "name": "Hero", "transform": { "translation": [-2.5, 0.30, 0.5], "scale": [0.33, 0.30, 0.33] }, "visual": { "type": "cube" } },
+          { "id": "core", "name": "Enemy core", "transform": { "translation": [3.5, 0.52, 0.5], "scale": [0.43, 0.52, 0.43] }, "visual": { "type": "cube" } },
+          { "id": "ally-one", "name": "Ally one", "transform": { "translation": [-1.5, 0.20, 0.5], "scale": [0.21, 0.20, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "ally-two", "name": "Ally two", "transform": { "translation": [-2.5, 0.20, 1.5], "scale": [0.21, 0.20, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "enemy-one", "name": "Enemy one", "transform": { "translation": [1.5, 0.20, 0.5], "scale": [0.21, 0.20, 0.21] }, "visual": { "type": "cube" } },
+          { "id": "enemy-two", "name": "Enemy two", "transform": { "translation": [1.5, 0.20, 1.5], "scale": [0.21, 0.20, 0.21] }, "visual": { "type": "cube" } }
+        ],
+        "navigation": {
+          "grid": { "width": 14, "height": 10, "cell_size": 1, "origin": [-7, -5] },
+          "units": ["hero", "core", "ally-one", "ally-two", "enemy-one", "enemy-two"],
+          "obstacles": ["north-wall", "south-wall"],
+          "speed": 4.5,
+          "seed": 19538497,
+          "crowd_avoidance": true,
+          "lane": {
+            "hero": "hero",
+            "hero_health": 110,
+            "ability": { "targeting": { "kind": "burst", "radius": 3.2 }, "damage": 40, "cooldown_ticks": 30 },
+            "energy": 70,
+            "ability_cost": 24,
+            "energy_regen_ticks": 12,
+            "vision_cells": 4,
+            "objective": "core",
+            "objective_health": 105,
+            "wave_interval_ticks": 48,
+            "attack_range_cells": 1,
+            "attack_damage": 5,
+            "attack_cooldown_ticks": 18,
+            "unit_health": 34,
+            "allies": [ { "unit": "ally-one", "goal": { "x": 9, "z": 5 } }, { "unit": "ally-two", "goal": { "x": 10, "z": 6 } } ],
+            "enemies": [ { "unit": "enemy-one", "goal": { "x": 3, "z": 5 } }, { "unit": "enemy-two", "goal": { "x": 3, "z": 6 } } ]
+          }
+        }
+      }
+    },
+    {
+      "id": "duel-lab",
+      "title": "Duel Lab",
+      "background": [0.015, 0.026, 0.042],
+      "projection": "isometric",
+      "hdr": { "shadow_cascades": {} },
+      "runtime_ui": {
+        "document": "ui/duel-lab",
+        "font": "texture/canvas-font",
+        "duel_hud": { "heading": 3, "status": 4 }
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "ring", "name": "Ring floor",
+            "transform": { "translation": [0, -0.125, 0], "scale": [4.48, 0.125, 0.72] }, "visual": { "type": "cube" } },
+          { "id": "ring-left", "name": "Left ring post",
+            "transform": { "translation": [-4.4, 0.63, -0.58], "scale": [0.05, 0.63, 0.05] }, "visual": { "type": "cube" } },
+          { "id": "ring-right", "name": "Right ring post",
+            "transform": { "translation": [4.4, 0.63, -0.58], "scale": [0.05, 0.63, 0.05] }, "visual": { "type": "cube" } },
+          { "id": "fighter-one", "name": "Player One",
+            "transform": { "translation": [-2.3, 0.74, 0], "scale": [0.26, 0.72, 0.26] }, "visual": { "type": "cube" } },
+          { "id": "fighter-two", "name": "Player Two",
+            "transform": { "translation": [2.3, 0.74, 0], "scale": [0.26, 0.72, 0.26] }, "visual": { "type": "cube" } }
+        ],
+        "duel": {
+          "fighters": ["fighter-one", "fighter-two"],
+          "units_per_world": 1000,
+          "show_boxes": true,
+          "rules": {
+            "max_health": 100, "arena_half_width": 4400, "spawn_distance": 2300,
+            "walk_speed": 72, "push_half_width": 280, "input_buffer_ticks": 8, "round_ticks": 3600,
+            "hurtbox": { "x": 0, "y": 740, "half_width": 320, "half_height": 720 },
+            "strike": {
+              "startup": 6, "active": 3, "recovery": 14, "hitstop": 5, "hitstun": 16, "damage": 25,
+              "hitbox": { "x": 630, "y": 760, "half_width": 420, "half_height": 230 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "runtime-ui",
+      "title": "Runtime UI Workshop",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "runtime_ui": { "document": "ui/workshop", "font": "texture/canvas-font" },
+      "geometry": { "type": "input_workshop" }
+    },
+    {
+      "id": "runtime-ui-presets",
+      "title": "Runtime UI Presets",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "runtime_ui": { "document": "ui/presets", "font": "texture/canvas-font" },
+      "geometry": { "type": "input_workshop" }
+    },
+    {
+      "id": "runtime-ui-images",
+      "title": "Runtime UI Images",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "runtime_ui": { "document": "ui/images", "font": "texture/canvas-font" },
+      "geometry": { "type": "input_workshop" }
+    },
+    {
+      "id": "runtime-ui-scroll",
+      "title": "Runtime UI Scroll Panels",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "runtime_ui": { "document": "ui/scroll-panels", "font": "texture/canvas-font" },
+      "geometry": { "type": "input_workshop" }
+    },
+    {
+      "id": "runtime-ui-text",
+      "title": "Runtime UI Text Entry",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "runtime_ui": { "document": "ui/text-entry", "font": "texture/canvas-font" },
+      "geometry": { "type": "input_workshop" }
+    },
+    {
+      "id": "runtime-ui-shaped-text",
+      "title": "Runtime UI Unicode Labels",
+      "background": [0.012, 0.021, 0.033],
+      "projection": "isometric",
+      "runtime_ui": { "document": "ui/unicode-labels", "font": "texture/shaped-ui-font", "shaped_font": true },
+      "geometry": { "type": "input_workshop" }
+    },
+    {
+      "id": "textured-materials",
+      "title": "Textured Material Swatches",
+      "background": [0.012, 0.018, 0.029],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "swatch-both",
+            "name": "Base color and metallic/roughness",
+            "transform": { "translation": [-0.98, 0.84, 0], "scale": [0.712, 0.712, 0.712] },
+            "visual": { "type": "mesh", "asset": "mesh/material-swatch", "material": "swatch-both" }
+          },
+          {
+            "id": "swatch-base-only",
+            "name": "Base color only",
+            "transform": { "translation": [0.98, 0.84, 0], "scale": [0.712, 0.712, 0.712] },
+            "visual": { "type": "mesh", "asset": "mesh/material-swatch", "material": "swatch-base-only" }
+          },
+          {
+            "id": "swatch-data-only",
+            "name": "Metallic/roughness only",
+            "transform": { "translation": [-0.98, -0.84, 0], "scale": [0.712, 0.712, 0.712] },
+            "visual": { "type": "mesh", "asset": "mesh/material-swatch", "material": "swatch-data-only" }
+          },
+          {
+            "id": "swatch-constant",
+            "name": "Constant material reference",
+            "transform": { "translation": [0.98, -0.84, 0], "scale": [0.712, 0.712, 0.712] },
+            "visual": { "type": "mesh", "asset": "mesh/material-swatch", "material": "swatch-constant" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "material-details",
+      "title": "Normal, Occlusion, and Emissive Maps",
+      "background": [0.012, 0.018, 0.029],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "detail-normal",
+            "name": "Normal map ribs",
+            "transform": { "translation": [-0.98, 0.84, 0], "scale": [0.712, 0.712, 0.712] },
+            "visual": { "type": "mesh", "asset": "mesh/material-swatch", "material": "detail-normal" }
+          },
+          {
+            "id": "detail-occlusion",
+            "name": "Occlusion map grooves",
+            "transform": { "translation": [0.98, 0.84, 0], "scale": [0.712, 0.712, 0.712] },
+            "visual": { "type": "mesh", "asset": "mesh/material-swatch", "material": "detail-occlusion" }
+          },
+          {
+            "id": "detail-emissive",
+            "name": "Emissive map trace",
+            "transform": { "translation": [-0.98, -0.84, 0], "scale": [0.712, 0.712, 0.712] },
+            "visual": { "type": "mesh", "asset": "mesh/material-swatch", "material": "detail-emissive" }
+          },
+          {
+            "id": "detail-combined",
+            "name": "All five maps",
+            "transform": { "translation": [0.98, -0.84, 0], "scale": [0.712, 0.712, 0.712] },
+            "visual": { "type": "mesh", "asset": "mesh/material-swatch", "material": "detail-combined" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "imported-gltf-materials",
+      "title": "Imported glTF Materials",
+      "background": [0.012, 0.018, 0.029],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "imported-panel",
+            "name": "Enamel, cutout and blue glass",
+            "visual": { "type": "mesh", "asset": "mesh/imported-material-panel" },
+            "transform": { "scale": [1.32, 1.32, 1.32] }
+          }
+        ]
+      }
+    },
+    {
+      "id": "gltf-texture-samplers",
+      "title": "glTF Texture Samplers",
+      "background": [0.012, 0.018, 0.029],
+      "geometry": { "type": "mesh", "asset": "mesh/texture-sampler-panel", "spin_radians_per_second": 0.95 }
+    },
+    {
+      "id": "anisotropy-runway",
+      "title": "Grazing Texture Filtering",
+      "background": [0.010, 0.017, 0.029],
+      "material_anisotropy": 8,
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "runway", "name": "Striped calibration deck",
+            "transform": { "translation": [0, -0.62, 0], "scale": [3.65, 1, 2.8] },
+            "visual": { "type": "mesh", "asset": "mesh/anisotropy-runway" }
+          },
+          {
+            "id": "marker", "name": "Far distance marker",
+            "transform": { "translation": [0, -0.14, -3.13], "scale": [0.29, 0.29, 0.29] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "gltf-mixed-uvs",
+      "title": "glTF Material UV Sets",
+      "background": [0.012, 0.018, 0.029],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "uv-panel", "name": "Shared, separate, cutout and blended UVs",
+            "visual": { "type": "mesh", "asset": "mesh/mixed-uv-panel" },
+            "transform": { "scale": [1.50, 1.50, 1.50] } }
+        ]
+      }
+    },
+    {
+      "id": "projected-decals",
+      "title": "Projected Decals",
+      "background": [0.010, 0.020, 0.035],
+      "projection": "isometric",
+      "hdr": { "exposure_ev": -0.5, "sun_intensity": 2.4 },
+      "geometry": {
+        "type": "entities",
+        "terrain": {
+          "origin": [-2.4, -0.80, -1.60], "cell_size": 0.80, "width": 7, "depth": 5,
+          "low_color": [0.17, 0.22, 0.28], "high_color": [0.31, 0.38, 0.43],
+          "heights": [
+            0.00, 0.00, 0.02, 0.06, 0.12, 0.11, 0.11,
+            0.00, 0.00, 0.03, 0.12, 0.18, 0.17, 0.13,
+            0.00, 0.00, 0.02, 0.13, 0.25, 0.21, 0.13,
+            0.00, 0.00, 0.02, 0.10, 0.29, 0.20, 0.13,
+            0.00, 0.00, 0.01, 0.06, 0.19, 0.15, 0.09
+          ]
+        },
+        "entities": [
+          { "id": "wall", "name": "Bulkhead receiver", "visual": { "type": "cube" },
+            "transform": { "translation": [-1.0, -0.05, -0.66], "scale": [0.88, 0.69, 0.22] } },
+          { "id": "panel", "name": "Curved enamel receiver", "visual": { "type": "mesh", "asset": "mesh/lod-panel" },
+            "transform": { "translation": [1.12, -0.02, -0.70], "scale": [0.61, 0.61, 0.61] } },
+          { "id": "occluder", "name": "Foreground depth occluder", "visual": { "type": "cube" },
+            "transform": { "translation": [0.21, -0.35, 0.88], "scale": [0.16, 0.38, 0.17] } },
+          {
+            "id": "wall-stencil", "name": "Clipped bulkhead stencil",
+            "transform": { "translation": [-0.66, 0.05, -0.44], "rotation_degrees": [0, 0, -11], "scale": [0.70, 0.55, 0.23] },
+            "components": [{ "type": "zeph/projected-decal", "version": 1, "fields": { "texture": "texture/landing-stencil" } }]
+          },
+          {
+            "id": "ramp-stencil", "name": "Terrain landing marker",
+            "transform": { "translation": [0.44, -0.62, 0.71], "rotation_degrees": [-90, 0, 12], "scale": [0.82, 0.72, 0.27] },
+            "components": [{ "type": "zeph/projected-decal", "version": 1, "fields": { "texture": "texture/landing-stencil", "opacity": 0.94 } }]
+          },
+          {
+            "id": "panel-stencil", "name": "Curved panel stencil",
+            "transform": { "translation": [1.12, -0.02, -0.66], "scale": [0.43, 0.39, 0.18] },
+            "components": [{ "type": "zeph/projected-decal", "version": 1, "fields": { "texture": "texture/landing-stencil", "opacity": 0.78 } }]
+          }
+        ]
+      }
+    },
+    {
+      "id": "mesh-lod-gallery",
+      "title": "Static Mesh Detail Levels",
+      "background": [0.012, 0.021, 0.036],
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 2.8,
+        "local_lights": [
+          { "name": "Panel key", "position": [-1.4, 1.8, 2.4], "color": [0.78, 0.90, 1.0], "intensity": 15, "range": 5.2 },
+          { "name": "Warm edge", "position": [1.8, 0.35, 0.8], "color": [1.0, 0.59, 0.35], "intensity": 10, "range": 4.0 }
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "near-panel", "name": "Near enamel panel",
+            "transform": { "translation": [-1.34, 0.10, 0.38], "rotation_degrees": [0, 17, -4], "scale": [1.06, 1.06, 1.06] },
+            "visual": { "type": "mesh", "asset": "mesh/lod-panel" }
+          },
+          {
+            "id": "middle-panel", "name": "Middle enamel panel",
+            "transform": { "translation": [0.72, 0.0, -0.33], "rotation_degrees": [0, 17, -4], "scale": [0.59, 0.59, 0.59] },
+            "visual": { "type": "mesh", "asset": "mesh/lod-panel" }
+          },
+          {
+            "id": "far-panel", "name": "Far enamel panel",
+            "transform": { "translation": [1.95, -0.08, -0.78], "rotation_degrees": [0, 17, -4], "scale": [0.31, 0.31, 0.31] },
+            "visual": { "type": "mesh", "asset": "mesh/lod-panel" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "hdr-textured-materials",
+      "title": "HDR Textured Materials",
+      "background": [0.009, 0.015, 0.025],
+      "projection": "isometric",
+      "geometry": {
+        "type": "hdr_lighting",
+        "asset": "mesh/mixed-uv-panel",
+        "exposure_ev": -0.5,
+        "environment": "studio",
+        "sun_intensity": 2.8,
+        "local_lights": [
+          { "name": "Warm panel key", "position": [-0.9, 1.2, 0.7], "color": [1.0, 0.53, 0.26], "intensity": 19.0, "range": 4.1 },
+          { "name": "Cool panel fill", "position": [1.1, 0.65, 0.9], "color": [0.25, 0.65, 1.0], "intensity": 13.0, "range": 3.4 }
+        ],
+        "shadow_cascades": { "split_depth": 7.7, "blend_width": 2.0, "far_depth": 20.0 },
+        "ambient_occlusion": { "radius": 0.65, "intensity": 1.2 },
+        "bloom": { "threshold": 0.95, "intensity": 0.32 }
+      }
+    },
+    {
+      "id": "hdr-entity-workshop",
+      "title": "HDR Entity Workshop",
+      "background": [0.015, 0.024, 0.037],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 2.4,
+        "local_lights": [
+          { "name": "Warm display key", "position": [-1.4, 1.65, 1.2], "color": [1.0, 0.58, 0.32], "intensity": 15, "range": 4.1 },
+          { "name": "Cool beacon fill", "position": [1.55, 1.10, 0.9], "color": [0.28, 0.65, 1.0], "intensity": 9, "range": 3.1 }
+        ],
+        "shadow_cascades": { "split_depth": 7.7, "blend_width": 2, "far_depth": 20 },
+        "ambient_occlusion": { "radius": 0.55, "intensity": 1.0 },
+        "bloom": { "threshold": 0.9, "intensity": 0.25 }
+      },
+      "geometry": {
+        "type": "entities",
+        "terrain": {
+          "origin": [-2.7, -0.86, -1.65],
+          "cell_size": 0.9,
+          "width": 7,
+          "depth": 5,
+          "low_color": [0.13, 0.17, 0.21],
+          "high_color": [0.25, 0.30, 0.36],
+          "heights": [
+            0.08, 0.05, 0.04, 0.03, 0.03, 0.05, 0.08,
+            0.04, 0.01, 0, 0, 0, 0.02, 0.05,
+            0.02, 0, 0, 0, 0, 0, 0.03,
+            0.03, 0.01, 0, 0, 0, 0.01, 0.04,
+            0.05, 0.04, 0.02, 0.01, 0.01, 0.03, 0.07
+          ]
+        },
+        "entities": [
+          { "id": "exhibit", "name": "Material exhibit", "transform": { "rotation_degrees": [0, -13, 0] } },
+          {
+            "id": "panel", "name": "Mirrored glTF material panel", "parent": "exhibit",
+            "transform": { "translation": [-0.73, 0.39, -0.14], "scale": [-1.38, 1.38, 1.38] },
+            "visual": { "type": "mesh", "asset": "mesh/mixed-uv-panel" }
+          },
+          {
+            "id": "pedestal", "name": "Beacon pedestal",
+            "transform": { "translation": [1.37, -0.69, 0.5], "rotation_degrees": [0, 20, 0], "scale": [0.54, 0.18, 0.53] },
+            "visual": { "type": "cube" }
+          },
+          {
+            "id": "beacon", "name": "Beacon with authored material", "parent": "pedestal",
+            "transform": { "translation": [0, 4.25, 0], "scale": [0.93, 2.8, 0.95] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "detail-emissive" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "gltf-surface-sidedness",
+      "title": "glTF Surface Sidedness",
+      "background": [0.012, 0.018, 0.029],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "front",
+            "name": "Front faces",
+            "visual": { "type": "mesh", "asset": "mesh/sidedness-panel" },
+            "transform": { "translation": [0, 1.16, 0], "scale": [1.728, 1.728, 1.728] }
+          },
+          {
+            "id": "back",
+            "name": "Back faces",
+            "visual": { "type": "mesh", "asset": "mesh/sidedness-panel" },
+            "transform": { "translation": [0, 0.385, 0], "rotation_degrees": [180, 0, 0], "scale": [1.728, 1.728, 1.728] }
+          },
+          {
+            "id": "mirrored-front",
+            "name": "Front faces on a reflected entity",
+            "visual": { "type": "mesh", "asset": "mesh/sidedness-panel" },
+            "transform": { "translation": [0, -0.385, 0], "scale": [1.728, -1.728, 1.728] }
+          },
+          {
+            "id": "mirrored-back",
+            "name": "Back faces on a reflected entity",
+            "visual": { "type": "mesh", "asset": "mesh/sidedness-panel" },
+            "transform": { "translation": [0, -1.16, 0], "rotation_degrees": [180, 0, 0], "scale": [1.728, -1.728, 1.728] }
+          }
+        ]
+      }
+    },
+    {
+      "id": "material-transparency",
+      "title": "Material Cutout and Transparency",
+      "background": [0.012, 0.018, 0.029],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "alpha-back-blue",
+            "name": "Blue grille backing",
+            "transform": { "translation": [-1.02, 0.83, 0.03], "scale": [0.66, 0.66, 0.66] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-blue-plate" }
+          },
+          {
+            "id": "alpha-front-grille",
+            "name": "Gold cutout grille",
+            "transform": { "translation": [-1.02, 0.83, 0.23], "scale": [0.615, 0.615, 0.615] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-gold-grille" }
+          },
+          {
+            "id": "alpha-front-cyan",
+            "name": "Near cyan glass",
+            "transform": { "translation": [1.15, 0.93, 0.32], "scale": [0.52, 0.52, 0.52] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-cyan-glass" }
+          },
+          {
+            "id": "alpha-rear-amber",
+            "name": "Far amber glass",
+            "transform": { "translation": [0.87, 0.72, 0.02], "scale": [0.59, 0.59, 0.59] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-amber-glass" }
+          },
+          {
+            "id": "alpha-rear-violet",
+            "name": "Violet glass behind the plate",
+            "transform": { "translation": [-1.04, -0.83, -0.02], "scale": [0.65, 0.65, 0.65] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-violet-glass" }
+          },
+          {
+            "id": "alpha-depth-occluder",
+            "name": "Opaque depth test plate",
+            "transform": { "translation": [-1.04, -0.84, 0.24], "scale": [0.225, 0.44, 0.36] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-dark-plate" }
+          },
+          {
+            "id": "alpha-front-lime",
+            "name": "Lime glass in front of the plate",
+            "transform": { "translation": [-0.82, -0.69, 0.39], "scale": [0.36, 0.24, 0.64] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-lime-glass" }
+          },
+          {
+            "id": "alpha-lit-panel",
+            "name": "Glass with a lit trace and normal map",
+            "transform": { "translation": [1.04, -0.83, 0.08], "scale": [0.64, 0.64, 0.64] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-emissive-glass" }
+          }
+        ]
+      }
+    },
+    {
+      "id": "gltf-signal-arm",
+      "title": "Imported glTF Signal Arm",
+      "background": [0.010, 0.020, 0.036],
+      "geometry": {
+        "type": "skinned",
+        "asset": "anim/gltf-signal-arm",
+        "clip": 0,
+        "blend_to": 1,
+        "blend_weight": 0.14,
+        "markers": [
+          { "clip": 0, "time_ms": 400, "name": "arm_raised" },
+          { "clip": 0, "time_ms": 1000, "name": "signal_complete" },
+          { "clip": 1, "time_ms": 500, "name": "counter_signal" }
+        ]
+      }
+    },
+    {
+      "id": "textured-signal-arm",
+      "title": "Textured Signal Arm",
+      "background": [0.010, 0.020, 0.036],
+      "geometry": {
+        "type": "skinned",
+        "asset": "anim/textured-signal-arm",
+        "clip": 0,
+        "blend_to": 1,
+        "blend_weight": 0.14
+      }
+    },
+    {
+      "id": "hdr-signal-arm",
+      "title": "HDR Signal Arm",
+      "background": [0.010, 0.020, 0.036],
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 2.4,
+        "local_lights": [
+          { "name": "Warm arm key", "position": [-1.25, 0.85, 1.4], "color": [1.0, 0.55, 0.3], "intensity": 12, "range": 4.0 },
+          { "name": "Cool arm fill", "position": [1.2, 0.35, 1.2], "color": [0.28, 0.64, 1.0], "intensity": 8, "range": 3.0 }
+        ],
+        "shadow_cascades": { "split_depth": 7.7, "blend_width": 2, "far_depth": 20 },
+        "ambient_occlusion": { "radius": 0.55, "intensity": 1.0 },
+        "bloom": { "threshold": 0.88, "intensity": 0.24 }
+      },
+      "geometry": {
+        "type": "skinned",
+        "asset": "anim/textured-signal-arm",
+        "clip": 0,
+        "blend_to": 1,
+        "blend_weight": 0.14
+      }
+    },
+    {
+      "id": "skin-playback-workshop",
+      "title": "Skin Playback Workshop",
+      "background": [0.010, 0.020, 0.036],
+      "hdr": { "exposure_ev": -0.3, "sun_intensity": 2.4, "shadow_cascades": {} },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "deck", "name": "Workshop deck", "transform": { "translation": [0, -0.98, 0], "scale": [2.4, 0.12, 1.4] }, "visual": { "type": "cube" } },
+          { "id": "mount", "name": "Arm mount", "transform": { "translation": [-1.12, 0, 0], "rotation_degrees": [0, 12, 0] } },
+          { "id": "slow-arm", "name": "Slow signal arm", "parent": "mount", "transform": { "scale": [0.76, 0.76, 0.76] },
+            "visual": { "type": "skinned", "asset": "anim/textured-signal-arm", "playback": { "clip": 0, "speed": 0.55 },
+              "markers": [
+                { "clip": 0, "time_ms": 220, "name": "slow_signal", "burst": { "joint": 4, "count": 24, "lifetime_ticks": 44, "speed": 1.65, "size": 0.15, "color": [0.10, 0.72, 1, 0.95] } },
+                { "clip": 1, "time_ms": 50, "name": "alternate_signal" }
+              ] } },
+          { "id": "blend-arm", "name": "Blended signal arm", "transform": { "translation": [1.01, 0, 0], "scale": [0.76, 0.76, 0.76] },
+            "visual": { "type": "skinned", "asset": "anim/textured-signal-arm", "playback": { "clip": 1, "blend_to": 0, "blend_weight": 0.30 },
+              "markers": [
+                { "clip": 1, "time_ms": 300, "name": "blend_signal", "burst": { "joint": 4, "count": 18, "lifetime_ticks": 38, "speed": 1.4, "size": 0.17, "color": [1, 0.42, 0.09, 0.95] } },
+                { "clip": 0, "time_ms": 100, "name": "blend_target_only" }
+              ] } },
+          { "id": "robot", "name": "Stride robot", "transform": { "translation": [0.05, -0.86, 0.85], "scale": [0.72, 0.72, 0.72] },
+            "visual": { "type": "skinned", "asset": "anim/root-stride", "playback": { "clip": 0, "speed": 0 },
+              "markers": [{ "clip": 0, "time_ms": 200, "name": "frozen_signal" }] } }
+        ]
+      }
+    },
+    {
+      "id": "signal-burst-workshop",
+      "title": "Signal Burst Workshop",
+      "background": [0.010, 0.020, 0.036],
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 2.4,
+        "local_lights": [
+          { "name": "Warm arm key", "position": [-1.25, 0.85, 1.4], "color": [1.0, 0.55, 0.3], "intensity": 12, "range": 4.0 },
+          { "name": "Cool arm fill", "position": [1.2, 0.35, 1.4], "color": [0.28, 0.64, 1.0], "intensity": 8, "range": 3.0 }
+        ],
+        "shadow_cascades": { "split_depth": 7.7, "blend_width": 2, "far_depth": 20 },
+        "ambient_occlusion": { "radius": 0.55, "intensity": 1.0 },
+        "bloom": { "threshold": 0.88, "intensity": 0.24 }
+      },
+      "geometry": {
+        "type": "skinned",
+        "asset": "anim/textured-signal-arm",
+        "clip": 0,
+        "blend_to": 1,
+        "blend_weight": 0.14,
+        "markers": [
+          { "clip": 0, "time_ms": 400, "name": "charge_flash", "burst": { "joint": 4, "count": 30, "lifetime_ticks": 38, "speed": 1.85, "size": 0.18, "color": [0.12, 0.79, 1.0, 0.95] } },
+          { "clip": 0, "time_ms": 1200, "name": "return_flash", "burst": { "joint": 4, "count": 22, "lifetime_ticks": 28, "speed": 1.25, "size": 0.16, "color": [1.0, 0.45, 0.10, 0.96] } }
+        ]
+      }
+    },
+    {
+      "id": "particle-foundry",
+      "title": "Particle Foundry",
+      "background": [0.006, 0.01, 0.02],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "platform",
+            "name": "Foundry platform",
+            "transform": { "translation": [0, -1.32, 0], "scale": [1.77, 0.13, 0.64] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-dark-plate" }
+          },
+          {
+            "id": "hot-nozzle",
+            "name": "Ember nozzle",
+            "transform": { "translation": [-0.73, -0.91, 0.05], "scale": [0.25, 0.25, 0.25] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon" }
+          },
+          {
+            "id": "hot-emitter",
+            "name": "Ember particles",
+            "parent": "hot-nozzle",
+            "transform": { "translation": [0, 0.78, 0], "scale": [4, 4, 4] }
+          },
+          {
+            "id": "cool-nozzle",
+            "name": "Plasma nozzle",
+            "transform": { "translation": [0.73, -0.91, -0.05], "scale": [0.25, 0.25, 0.25] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon" }
+          },
+          {
+            "id": "cool-emitter",
+            "name": "Plasma particles",
+            "parent": "cool-nozzle",
+            "transform": { "translation": [0, 0.78, 0], "scale": [4, 4, 4] }
+          },
+          {
+            "id": "glass-guard",
+            "name": "Plasma sight glass",
+            "transform": { "translation": [0.73, -0.61, 0.02], "scale": [0.21, 0.055, 0.10] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-cyan-glass" }
+          }
+        ],
+        "particle_emitters": {
+          "hot-emitter": {
+            "seed": 174,
+            "rate": 58,
+            "lifetime_ticks": 115,
+            "velocity": [0.19, 1.04, 0.12],
+            "velocity_jitter": 0.53,
+            "acceleration": [0.14, 0.34, 0],
+            "start_size": 0.21,
+            "end_size": 0.07,
+            "start_color": [1, 0.49, 0.105, 0.85],
+            "end_color": [0.85, 0.12, 0.035, 0]
+          },
+          "cool-emitter": {
+            "seed": 353,
+            "rate": 44,
+            "lifetime_ticks": 118,
+            "max_particles": 82,
+            "velocity": [-0.18, 1.07, -0.1],
+            "velocity_jitter": 0.42,
+            "acceleration": [-0.2, 0.25, 0],
+            "start_size": 0.24,
+            "end_size": 0.15,
+            "start_color": [0.08, 0.74, 1, 0.78],
+            "end_color": [0.36, 0.21, 0.92, 0]
+          }
+        }
+      }
+    },
+    {
+      "id": "hdr-composition-workshop",
+      "title": "HDR Composition Workshop",
+      "background": [0.012, 0.021, 0.036],
+      "runtime_ui": { "document": "ui/workshop", "font": "texture/canvas-font" },
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 2.2,
+        "local_lights": [
+          { "name": "Warm exhibit light", "position": [-1.6, 1.65, 0.95], "color": [1.0, 0.54, 0.29], "intensity": 10, "range": 3.5 },
+          { "name": "Cool exhibit light", "position": [1.6, 1.4, 0.95], "color": [0.26, 0.63, 1.0], "intensity": 9, "range": 3.5 }
+        ],
+        "shadow_cascades": { "split_depth": 7.7, "blend_width": 2, "far_depth": 20 },
+        "ambient_occlusion": { "radius": 0.55, "intensity": 0.9 },
+        "fog": { "color": [0.078, 0.14, 0.22], "near": 4.2, "far": 10.5, "strength": 0.34 },
+        "bloom": { "threshold": 0.52, "intensity": 0.29 }
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "actor", "name": "Workshop visitor", "transform": { "translation": [0, 0.02, 1.15] } },
+          { "id": "floor", "name": "Workshop floor",
+            "transform": { "translation": [0, -0.21, -0.1], "scale": [3.7, 0.21, 3.6] }, "visual": { "type": "cube" } },
+          { "id": "display", "name": "Exhibit platform",
+            "transform": { "translation": [0, 0.11, -1.12], "scale": [2.28, 0.11, 0.76] }, "visual": { "type": "cube" } },
+          { "id": "beacon", "name": "Emissive beacon",
+            "transform": { "translation": [0, 0.84, -1.15], "scale": [0.40, 0.48, 0.40] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "detail-emissive" } },
+          { "id": "amber", "name": "Amber emitter",
+            "transform": { "translation": [-1.46, 0.26, -0.92] } },
+          { "id": "cyan", "name": "Cyan emitter",
+            "transform": { "translation": [1.47, 0.26, -1.05] } },
+          { "id": "sight-glass", "name": "Cyan sight glass",
+            "transform": { "translation": [1.47, 0.75, -0.93], "scale": [0.41, 0.28, 0.15] },
+            "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-cyan-glass" } }
+        ],
+        "prefab_instances": [{ "anchor": "actor", "prefab": "trial-avatar" }],
+        "character": {
+          "actor": "actor",
+          "motor": { "height": 1.55, "radius": 0.28, "speed": 3.8 },
+          "camera": { "distance": 5.9, "target_height": 0.9, "pitch": 0.38 },
+          "respawn": { "kill_plane": -5.0 },
+          "colliders": [{ "entity": "floor" }, { "entity": "display" }]
+        },
+        "particle_emitters": {
+          "amber": {
+            "seed": 191, "rate": 50, "lifetime_ticks": 105, "max_particles": 56,
+            "velocity": [0.10, 1.28, 0.12], "velocity_jitter": 0.4,
+            "start_size": 0.29, "end_size": 0.07,
+            "start_color": [1.0, 0.49, 0.12, 0.9], "end_color": [0.84, 0.11, 0.03, 0]
+          },
+          "cyan": {
+            "seed": 291, "rate": 46, "lifetime_ticks": 105, "max_particles": 56,
+            "velocity": [-0.13, 1.30, 0.10], "velocity_jitter": 0.42,
+            "start_size": 0.26, "end_size": 0.10,
+            "start_color": [0.09, 0.73, 1.0, 0.88], "end_color": [0.24, 0.20, 0.84, 0]
+          }
+        }
+      }
+    },
+    {
+      "id": "terrain-survey",
+      "title": "Terrain Survey",
+      "background": [
+        0.026,
+        0.058,
+        0.089
+      ],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "surveyor",
+            "name": "Surveyor",
+            "transform": {
+              "translation": [
+                0,
+                -0.548,
+                3.25
+              ]
+            }
+          },
+          {
+            "id": "surveyor-body",
+            "name": "Surveyor body",
+            "parent": "surveyor",
+            "transform": {
+              "translation": [
+                0,
+                0.45,
+                0
+              ],
+              "scale": [
+                0.19,
+                0.39,
+                0.19
+              ]
+            },
+            "visual": {
+              "type": "cube"
+            }
+          },
+          {
+            "id": "surveyor-head",
+            "name": "Surveyor head",
+            "parent": "surveyor",
+            "transform": {
+              "translation": [
+                0,
+                1.04,
+                0
+              ],
+              "scale": [
+                0.2,
+                0.2,
+                0.2
+              ]
+            },
+            "visual": {
+              "type": "mesh",
+              "asset": "mesh/beacon"
+            }
+          },
+          {
+            "id": "start-marker",
+            "name": "Trailhead",
+            "transform": {
+              "translation": [
+                -0.65,
+                -0.3175,
+                3.25
+              ],
+              "scale": [
+                0.33,
+                0.33,
+                0.33
+              ]
+            },
+            "visual": {
+              "type": "mesh",
+              "asset": "mesh/beacon"
+            }
+          },
+          {
+            "id": "slope-marker",
+            "name": "Slope marker",
+            "transform": {
+              "translation": [
+                0.65,
+                0.15,
+                0.65
+              ],
+              "scale": [
+                0.32,
+                0.32,
+                0.32
+              ]
+            },
+            "visual": {
+              "type": "mesh",
+              "asset": "mesh/beacon"
+            }
+          },
+          {
+            "id": "ridge-marker",
+            "name": "Ridge marker",
+            "transform": {
+              "translation": [
+                -0.65,
+                1.3455,
+                -2.6
+              ],
+              "scale": [
+                0.43,
+                0.43,
+                0.43
+              ]
+            },
+            "visual": {
+              "type": "mesh",
+              "asset": "mesh/beacon"
+            }
+          }
+        ],
+        "character": {
+          "actor": "surveyor",
+          "motor": {
+            "height": 1.45,
+            "radius": 0.24,
+            "speed": 3.6
+          },
+          "camera": {
+            "yaw": 0.0,
+            "distance": 5.9,
+            "target_height": 1.0,
+            "pitch": 0.48
+          },
+          "respawn": {
+            "kill_plane": -5.0
+          },
+          "colliders": []
+        },
+        "terrain": {
+          "origin": [
+            -6.5,
+            -0.75,
+            -6.5
+          ],
+          "cell_size": 0.65,
+          "width": 21,
+          "depth": 21,
+          "heights": [
+          0.145, 0.148, 0.147, 0.144, 0.142, 0.142, 0.147, 0.156, 0.168, 0.181, 0.192, 0.199, 0.205, 0.207, 0.205, 0.195, 0.177, 0.155, 0.135, 0.122, 0.119,
+          0.102, 0.102, 0.113, 0.136, 0.166, 0.201, 0.236, 0.266, 0.286, 0.292, 0.286, 0.276, 0.274, 0.284, 0.3, 0.306, 0.29, 0.258, 0.222, 0.193, 0.171,
+          0.067, 0.068, 0.094, 0.145, 0.213, 0.289, 0.363, 0.427, 0.469, 0.482, 0.472, 0.46, 0.474, 0.523, 0.583, 0.606, 0.564, 0.472, 0.37, 0.288, 0.229,
+          0.05, 0.056, 0.103, 0.19, 0.301, 0.42, 0.538, 0.648, 0.73, 0.769, 0.773, 0.781, 0.84, 0.964, 1.094, 1.133, 1.027, 0.812, 0.582, 0.403, 0.286,
+          0.055, 0.075, 0.155, 0.29, 0.45, 0.605, 0.759, 0.917, 1.053, 1.135, 1.167, 1.201, 1.306, 1.497, 1.685, 1.722, 1.528, 1.168, 0.789, 0.502, 0.325,
+          0.084, 0.129, 0.258, 0.46, 0.672, 0.843, 1.004, 1.192, 1.378, 1.507, 1.564, 1.601, 1.699, 1.881, 2.052, 2.048, 1.781, 1.33, 0.869, 0.526, 0.323,
+          0.132, 0.213, 0.409, 0.697, 0.958, 1.11, 1.224, 1.398, 1.61, 1.773, 1.84, 1.846, 1.867, 1.938, 1.997, 1.913, 1.619, 1.185, 0.759, 0.449, 0.273,
+          0.188, 0.31, 0.581, 0.963, 1.261, 1.351, 1.361, 1.467, 1.665, 1.837, 1.903, 1.866, 1.787, 1.71, 1.621, 1.456, 1.18, 0.839, 0.527, 0.309, 0.193,
+          0.238, 0.394, 0.728, 1.181, 1.492, 1.494, 1.368, 1.369, 1.517, 1.674, 1.736, 1.679, 1.54, 1.368, 1.181, 0.973, 0.736, 0.498, 0.301, 0.175, 0.117,
+          0.27, 0.441, 0.797, 1.27, 1.56, 1.478, 1.236, 1.135, 1.216, 1.344, 1.402, 1.356, 1.221, 1.037, 0.835, 0.633, 0.442, 0.278, 0.156, 0.087, 0.066,
+          0.275, 0.435, 0.763, 1.19, 1.428, 1.297, 1.002, 0.841, 0.865, 0.956, 1.011, 0.989, 0.896, 0.755, 0.593, 0.433, 0.288, 0.171, 0.09, 0.049, 0.046,
+          0.252, 0.38, 0.638, 0.971, 1.143, 1.008, 0.735, 0.569, 0.559, 0.617, 0.661, 0.66, 0.61, 0.524, 0.419, 0.311, 0.212, 0.131, 0.076, 0.05, 0.052,
+          0.209, 0.295, 0.47, 0.695, 0.806, 0.705, 0.504, 0.375, 0.353, 0.382, 0.409, 0.412, 0.389, 0.345, 0.288, 0.227, 0.171, 0.124, 0.093, 0.078, 0.08,
+          0.156, 0.203, 0.307, 0.444, 0.516, 0.463, 0.348, 0.269, 0.247, 0.252, 0.257, 0.251, 0.235, 0.213, 0.188, 0.166, 0.147, 0.134, 0.125, 0.121, 0.121,
+          0.104, 0.123, 0.181, 0.264, 0.319, 0.312, 0.268, 0.232, 0.213, 0.199, 0.18, 0.158, 0.136, 0.121, 0.117, 0.122, 0.134, 0.149, 0.162, 0.167, 0.164,
+          0.064, 0.067, 0.101, 0.159, 0.212, 0.237, 0.239, 0.231, 0.213, 0.185, 0.147, 0.108, 0.078, 0.064, 0.069, 0.093, 0.128, 0.164, 0.193, 0.206, 0.2,
+          0.042, 0.037, 0.061, 0.109, 0.163, 0.206, 0.231, 0.236, 0.219, 0.183, 0.135, 0.087, 0.05, 0.035, 0.046, 0.078, 0.125, 0.173, 0.211, 0.227, 0.219,
+          0.042, 0.035, 0.054, 0.094, 0.144, 0.189, 0.219, 0.229, 0.214, 0.179, 0.131, 0.084, 0.049, 0.034, 0.045, 0.078, 0.124, 0.172, 0.209, 0.226, 0.218,
+          0.064, 0.058, 0.071, 0.1, 0.136, 0.171, 0.195, 0.203, 0.192, 0.166, 0.13, 0.095, 0.068, 0.058, 0.066, 0.091, 0.126, 0.162, 0.19, 0.202, 0.196,
+          0.101, 0.098, 0.104, 0.116, 0.132, 0.148, 0.158, 0.162, 0.157, 0.146, 0.13, 0.114, 0.103, 0.098, 0.102, 0.113, 0.128, 0.144, 0.156, 0.162, 0.159,
+          0.145, 0.146, 0.143, 0.137, 0.129, 0.121, 0.116, 0.114, 0.116, 0.122, 0.13, 0.138, 0.144, 0.146, 0.144, 0.139, 0.131, 0.123, 0.117, 0.114, 0.115
+        ],
+          "low_color": [
+            0.066,
+            0.235,
+            0.148
+          ],
+          "high_color": [
+            0.62,
+            0.49,
+            0.275
+          ]
+        }
+      }
+    },
+    {
+      "id": "baked-navigation",
+      "title": "Baked Terrain Navigation",
+      "hdr": { "shadow_cascades": {} },
+      "background": [
+        0.022,
+        0.051,
+        0.086
+      ],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {"id": "trail-agent", "name": "Trail Agent", "transform": {"translation": [-4.225, -0.36, 2.275]}},
+          {"id": "agent-body", "name": "Agent Body", "parent": "trail-agent", "visual": {"type": "cube"}, "transform": {"translation": [0, 0.29, 0], "scale": [0.19, 0.29, 0.19]}},
+          {"id": "agent-signal", "name": "Agent Signal", "parent": "trail-agent", "visual": {"type": "mesh", "asset": "mesh/beacon"}, "transform": {"translation": [0, 0.74, 0], "scale": [0.21, 0.21, 0.21]}},
+          {"id": "trail-divider", "name": "Trail Divider", "visual": {"type": "cube"}, "transform": {"translation": [-0.325, -0.1795, 1.625], "scale": [0.26, 0.66, 1.52], "rotation_degrees": [0, -12, 0]}},
+          {"id": "trailhead", "name": "Trailhead", "visual": {"type": "mesh", "asset": "mesh/beacon"}, "transform": {"translation": [4.225, -0.2245, 1.625], "scale": [0.39, 0.39, 0.39]}}
+        ],
+        "terrain": {
+          "origin": [
+            -6.5,
+            -0.75,
+            -6.5
+          ],
+          "cell_size": 0.65,
+          "width": 21,
+          "depth": 21,
+          "heights": [
+            0.145, 0.148, 0.147, 0.144, 0.142, 0.142, 0.147, 0.156, 0.168, 0.181, 0.192, 0.199, 0.205, 0.207, 0.205, 0.195, 0.177, 0.155, 0.135, 0.122, 0.119,
+            0.102, 0.102, 0.113, 0.136, 0.166, 0.201, 0.236, 0.266, 0.286, 0.292, 0.286, 0.276, 0.274, 0.284, 0.3, 0.306, 0.29, 0.258, 0.222, 0.193, 0.171,
+            0.067, 0.068, 0.094, 0.145, 0.213, 0.289, 0.363, 0.427, 0.469, 0.482, 0.472, 0.46, 0.474, 0.523, 0.583, 0.606, 0.564, 0.472, 0.37, 0.288, 0.229,
+            0.05, 0.056, 0.103, 0.19, 0.301, 0.42, 0.538, 0.648, 0.73, 0.769, 0.773, 0.781, 0.84, 0.964, 1.094, 1.133, 1.027, 0.812, 0.582, 0.403, 0.286,
+            0.055, 0.075, 0.155, 0.29, 0.45, 0.605, 0.759, 0.917, 1.053, 1.135, 1.167, 1.201, 1.306, 1.497, 1.685, 1.722, 1.528, 1.168, 0.789, 0.502, 0.325,
+            0.084, 0.129, 0.258, 0.46, 0.672, 0.843, 1.004, 1.192, 1.378, 1.507, 1.564, 1.601, 1.699, 1.881, 2.052, 2.048, 1.781, 1.33, 0.869, 0.526, 0.323,
+            0.132, 0.213, 0.409, 0.697, 0.958, 1.11, 1.224, 1.398, 1.61, 1.773, 1.84, 1.846, 1.867, 1.938, 1.997, 1.913, 1.619, 1.185, 0.759, 0.449, 0.273,
+            0.188, 0.31, 0.581, 0.963, 1.261, 1.351, 1.361, 1.467, 1.665, 1.837, 1.903, 1.866, 1.787, 1.71, 1.621, 1.456, 1.18, 0.839, 0.527, 0.309, 0.193,
+            0.238, 0.394, 0.728, 1.181, 1.492, 1.494, 1.368, 1.369, 1.517, 1.674, 1.736, 1.679, 1.54, 1.368, 1.181, 0.973, 0.736, 0.498, 0.301, 0.175, 0.117,
+            0.27, 0.441, 0.797, 1.27, 1.56, 1.478, 1.236, 1.135, 1.216, 1.344, 1.402, 1.356, 1.221, 1.037, 0.835, 0.633, 0.442, 0.278, 0.156, 0.087, 0.066,
+            0.275, 0.435, 0.763, 1.19, 1.428, 1.297, 1.002, 0.841, 0.865, 0.956, 1.011, 0.989, 0.896, 0.755, 0.593, 0.433, 0.288, 0.171, 0.09, 0.049, 0.046,
+            0.252, 0.38, 0.638, 0.971, 1.143, 1.008, 0.735, 0.569, 0.559, 0.617, 0.661, 0.66, 0.61, 0.524, 0.419, 0.311, 0.212, 0.131, 0.076, 0.05, 0.052,
+            0.209, 0.295, 0.47, 0.695, 0.806, 0.705, 0.504, 0.375, 0.353, 0.382, 0.409, 0.412, 0.389, 0.345, 0.288, 0.227, 0.171, 0.124, 0.093, 0.078, 0.08,
+            0.156, 0.203, 0.307, 0.444, 0.516, 0.463, 0.348, 0.269, 0.247, 0.252, 0.257, 0.251, 0.235, 0.213, 0.188, 0.166, 0.147, 0.134, 0.125, 0.121, 0.121,
+            0.104, 0.123, 0.181, 0.264, 0.319, 0.312, 0.268, 0.232, 0.213, 0.199, 0.18, 0.158, 0.136, 0.121, 0.117, 0.122, 0.134, 0.149, 0.162, 0.167, 0.164,
+            0.064, 0.067, 0.101, 0.159, 0.212, 0.237, 0.239, 0.231, 0.213, 0.185, 0.147, 0.108, 0.078, 0.064, 0.069, 0.093, 0.128, 0.164, 0.193, 0.206, 0.2,
+            0.042, 0.037, 0.061, 0.109, 0.163, 0.206, 0.231, 0.236, 0.219, 0.183, 0.135, 0.087, 0.05, 0.035, 0.046, 0.078, 0.125, 0.173, 0.211, 0.227, 0.219,
+            0.042, 0.035, 0.054, 0.094, 0.144, 0.189, 0.219, 0.229, 0.214, 0.179, 0.131, 0.084, 0.049, 0.034, 0.045, 0.078, 0.124, 0.172, 0.209, 0.226, 0.218,
+            0.064, 0.058, 0.071, 0.1, 0.136, 0.171, 0.195, 0.203, 0.192, 0.166, 0.13, 0.095, 0.068, 0.058, 0.066, 0.091, 0.126, 0.162, 0.19, 0.202, 0.196,
+            0.101, 0.098, 0.104, 0.116, 0.132, 0.148, 0.158, 0.162, 0.157, 0.146, 0.13, 0.114, 0.103, 0.098, 0.102, 0.113, 0.128, 0.144, 0.156, 0.162, 0.159,
+            0.145, 0.146, 0.143, 0.137, 0.129, 0.121, 0.116, 0.114, 0.116, 0.122, 0.13, 0.138, 0.144, 0.146, 0.144, 0.139, 0.131, 0.123, 0.117, 0.114, 0.115
+          ],
+          "low_color": [
+            0.06,
+            0.19,
+            0.16
+          ],
+          "high_color": [
+            0.53,
+            0.44,
+            0.26
+          ]
+        },
+        "navigation": {
+          "grid": {
+            "width": 20,
+            "height": 20,
+            "cell_size": 0.65,
+            "origin": [
+              -6.5,
+              -6.5
+            ]
+          },
+          "obstacles": [
+            "trail-divider"
+          ],
+          "units": [
+            "trail-agent"
+          ],
+          "speed": 5.25,
+          "seed": 187403,
+          "bake": {
+            "max_slope_degrees": 29,
+            "agent_radius": 0.2,
+            "data": {
+              "version": 1,
+              "grid": {
+                "width": 20,
+                "height": 20,
+                "cell_size": 0.65,
+                "origin": [
+                  -6.5,
+                  -6.5
+                ]
+              },
+              "blocked": [
+                {"x": 11, "z": 2}, {"x": 12, "z": 2}, {"x": 13, "z": 2}, {"x": 14, "z": 2}, {"x": 15, "z": 2},
+                {"x": 16, "z": 2}, {"x": 8, "z": 3}, {"x": 9, "z": 3}, {"x": 10, "z": 3}, {"x": 11, "z": 3},
+                {"x": 12, "z": 3}, {"x": 13, "z": 3}, {"x": 14, "z": 3}, {"x": 15, "z": 3}, {"x": 16, "z": 3},
+                {"x": 17, "z": 3}, {"x": 7, "z": 4}, {"x": 8, "z": 4}, {"x": 9, "z": 4}, {"x": 10, "z": 4},
+                {"x": 11, "z": 4}, {"x": 12, "z": 4}, {"x": 13, "z": 4}, {"x": 14, "z": 4}, {"x": 15, "z": 4},
+                {"x": 16, "z": 4}, {"x": 17, "z": 4}, {"x": 2, "z": 5}, {"x": 3, "z": 5}, {"x": 16, "z": 5},
+                {"x": 17, "z": 5}, {"x": 2, "z": 6}, {"x": 3, "z": 6}, {"x": 13, "z": 6}, {"x": 14, "z": 6},
+                {"x": 15, "z": 6}, {"x": 16, "z": 6}, {"x": 17, "z": 6}, {"x": 18, "z": 6}, {"x": 1, "z": 7},
+                {"x": 2, "z": 7}, {"x": 3, "z": 7}, {"x": 12, "z": 7}, {"x": 13, "z": 7}, {"x": 14, "z": 7},
+                {"x": 15, "z": 7}, {"x": 16, "z": 7}, {"x": 17, "z": 7}, {"x": 1, "z": 8}, {"x": 2, "z": 8},
+                {"x": 12, "z": 8}, {"x": 13, "z": 8}, {"x": 14, "z": 8}, {"x": 15, "z": 8}, {"x": 16, "z": 8},
+                {"x": 2, "z": 9}, {"x": 5, "z": 9}, {"x": 8, "z": 9}, {"x": 9, "z": 9}, {"x": 10, "z": 9},
+                {"x": 11, "z": 9}, {"x": 12, "z": 9}, {"x": 2, "z": 10}, {"x": 5, "z": 10}, {"x": 8, "z": 10},
+                {"x": 9, "z": 10}, {"x": 10, "z": 10}, {"x": 2, "z": 11}, {"x": 4, "z": 11}, {"x": 5, "z": 11},
+                {"x": 8, "z": 11}, {"x": 9, "z": 11}, {"x": 10, "z": 11}, {"x": 8, "z": 12}, {"x": 9, "z": 12},
+                {"x": 10, "z": 12}, {"x": 8, "z": 13}, {"x": 9, "z": 13}, {"x": 10, "z": 13}, {"x": 8, "z": 14},
+                {"x": 9, "z": 14}, {"x": 10, "z": 14}, {"x": 8, "z": 15}, {"x": 9, "z": 15}, {"x": 10, "z": 15}
+              ],
+              "source_fingerprint": "b082b386f2ad229f10ee064bd4ba31ea5f579fdfa67c68359eee9d5fcb251e26",
+              "checksum": "e0103158205de925ec75a98e4e4504c9bd90d7f0828cd11cec47161c09574e38"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "attached-light-workshop",
+      "title": "Attached Light Workshop",
+      "background": [0.010, 0.017, 0.029],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 0.14,
+        "local_lights": [
+          { "name": "Rig spotlight", "attached_to": "spot-anchor", "position": [0, 0, 0],
+            "color": [0.23, 0.67, 1.0], "intensity": 82, "range": 8, "casts_shadows": true,
+            "spot": { "direction": [0, -1, -0.25], "inner_degrees": 18, "outer_degrees": 32 } },
+          { "name": "Rig point", "attached_to": "point-anchor", "position": [0, 0, 0],
+            "color": [1.0, 0.38, 0.15], "intensity": 12, "range": 5.5, "casts_shadows": true },
+          { "name": "World fill", "position": [2.4, 2.2, -1.6], "color": [0.62, 0.8, 1.0],
+            "intensity": 9, "range": 7 }
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "floor", "name": "Receiver floor", "visual": { "type": "cube" },
+            "transform": { "translation": [0, -0.12, 0], "scale": [4.1, 0.12, 2.6] } },
+          { "id": "post-left", "name": "Left caster", "visual": { "type": "cube" },
+            "transform": { "translation": [-1.25, 0.54, 0], "scale": [0.28, 0.54, 0.3],
+              "rotation_degrees": [0, 24, 0] } },
+          { "id": "post-right", "name": "Right caster", "visual": { "type": "cube" },
+            "transform": { "translation": [1.55, 0.36, -0.2], "scale": [0.36, 0.36, 0.36] } },
+          { "id": "light-rig", "name": "Light Rig",
+            "transform": { "translation": [-1.35, 0, 0] } },
+          { "id": "spot-anchor", "name": "Spot Anchor", "parent": "light-rig",
+            "transform": { "translation": [0, 2.9, 0.9] } },
+          { "id": "point-anchor", "name": "Point Anchor", "parent": "light-rig",
+            "transform": { "translation": [-0.75, 1.45, 0.6] } }
+        ]
+      }
+    },
+    {
+      "id": "imported-hdr-environment",
+      "title": "Imported HDR Environment",
+      "background": [0.010, 0.017, 0.029],
+      "hdr": {
+        "exposure_ev": -0.75,
+        "sun_intensity": 0,
+        "environment_map": "environment/dawn"
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "polished", "name": "Polished metal", "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "sky-polished" },
+            "transform": { "translation": [-1.40, -0.13, 0], "scale": [0.63, 0.63, 0.63] } },
+          { "id": "brushed", "name": "Brushed metal", "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "sky-brushed" },
+            "transform": { "translation": [0, -0.13, 0], "scale": [0.63, 0.63, 0.63] } },
+          { "id": "ceramic", "name": "Diffuse ceramic", "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "sky-ceramic" },
+            "transform": { "translation": [1.40, -0.13, 0], "scale": [0.63, 0.63, 0.63] } }
+        ]
+      }
+    },
+    {
+      "id": "moving-indexed-hdr",
+      "title": "Moving Indexed HDR",
+      "background": [0.012, 0.019, 0.034],
+      "projection": "isometric",
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 2.4,
+        "environment": "courtyard",
+        "shadow_cascades": {},
+        "ambient_occlusion": { "radius": 0.55, "intensity": 0.85 },
+        "bloom": { "threshold": 0.72, "intensity": 0.15 }
+      },
+      "geometry": {
+        "type": "mesh_visibility", "mesh": "mesh/indexed-material-panel", "side": 4,
+        "cooked_materials": true,
+        "translation_animation": { "offset": [0.22, 0.3, 0.0], "period_ms": 2400 }
       }
     }
   ]

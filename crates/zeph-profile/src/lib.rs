@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "tracy")]
+#[cfg(feature = "scopes")]
 #[doc(hidden)]
 pub use tracing;
 
 #[cfg(feature = "tracy")]
 use tracing_tracy::client::Client;
 
-#[cfg(feature = "tracy")]
+#[cfg(feature = "scopes")]
 #[macro_export]
 macro_rules! scope {
     ($name:literal) => {
@@ -15,7 +15,7 @@ macro_rules! scope {
     };
 }
 
-#[cfg(not(feature = "tracy"))]
+#[cfg(not(feature = "scopes"))]
 #[macro_export]
 macro_rules! scope {
     ($name:literal) => {};

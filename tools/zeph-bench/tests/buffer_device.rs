@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 
 use anyhow::Result;
-use zeph_rhi::{BufferCopy, BufferDesc, BufferDevice, BufferRole, BufferSlots};
+use zeph_rhi::{
+    BufferCopy, BufferCopyBatch, BufferCopyRegion, BufferDesc, BufferDevice, BufferRole,
+    BufferSlots, BufferSubmissions,
+};
 
 #[test]
 #[ignore = "requires a wgpu adapter"]
@@ -98,9 +101,194 @@ fn exercise(device: &mut dyn BufferDevice) -> Result<()> {
     for handle in [reused, spare, short_upload, upload, readback, small] {
         device.destroy_buffer(handle)?;
     }
+    exercise_ranges(device)?;
+    exercise_submissions(device)?;
     println!(
-        "Verified ordered copies, remaps and rejected batches on {}",
+        "Verified whole and partial copies, remaps and rejected batches on {}",
         device.adapter_name()
     );
+    Ok(())
+}
+
+fn exercise_submissions(device: &mut dyn BufferDevice) -> Result<()> {
+    let desc = |role| BufferDesc { size: 12, role };
+    let upload = device.create_buffer(desc(BufferRole::Upload))?;
+    let unrelated = device.create_buffer(desc(BufferRole::Upload))?;
+    let gpu = device.create_buffer(desc(BufferRole::Device))?;
+    let readback = device.create_buffer(desc(BufferRole::Readback))?;
+    let stage = BufferCopyRegion {
+        source: upload,
+        source_offset: 4,
+        destination: gpu,
+        destination_offset: 0,
+        size: 4,
+    };
+    let download = BufferCopyRegion {
+        source: gpu,
+        source_offset: 0,
+        destination: readback,
+        destination_offset: 4,
+        size: 4,
+    };
+
+    assert!(device.enqueue_copies(BufferCopyBatch::Whole(&[])).is_err());
+    device.write_upload_range(upload, 4, b"zeph")?;
+    let first = device.enqueue_copies(BufferCopyBatch::Regions(&[stage]))?;
+    let second = device.enqueue_copies(BufferCopyBatch::Regions(&[download]))?;
+    let premature = BufferCopyRegion {
+        size: 8,
+        ..download
+    };
+    let unrelated_write = BufferCopyRegion {
+        destination_offset: 8,
+        ..stage
+    };
+    assert!(
+        device
+            .enqueue_copies(BufferCopyBatch::Regions(&[unrelated_write, premature]))
+            .is_err()
+    );
+    assert!(
+        device
+            .enqueue_copies(BufferCopyBatch::Regions(&[BufferCopyRegion {
+                source_offset: 8,
+                ..download
+            }]))
+            .is_err()
+    );
+    assert!(device.write_upload_range(upload, 4, b"busy").is_err());
+    assert!(device.read_buffer_range(readback, 4, 4).is_err());
+    assert!(device.destroy_buffer(gpu).is_err());
+    device.write_upload(unrelated, b"independent!")?;
+    device.destroy_buffer(unrelated)?;
+
+    let mut foreign_queue = BufferSubmissions::default();
+    foreign_queue.reserve()?;
+    let foreign = foreign_queue.push((), Vec::new());
+    assert!(device.poll_submission(foreign).is_err());
+    assert!(device.wait_submission(foreign).is_err());
+    if !device.poll_submission(second)? {
+        device.wait_submission(second)?;
+    }
+    assert!(device.poll_submission(first)?);
+    assert!(device.poll_submission(second)?);
+    assert_eq!(device.read_buffer_range(readback, 4, 4)?, b"zeph");
+    assert!(device.read_buffer(readback).is_err());
+
+    device.write_upload(upload, b"second batch")?;
+    let copy = BufferCopy {
+        source: upload,
+        destination: gpu,
+    };
+    let tickets = (0..8)
+        .map(|_| device.enqueue_copies(BufferCopyBatch::Whole(&[copy])))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        device
+            .enqueue_copies(BufferCopyBatch::Whole(&[copy]))
+            .is_err()
+    );
+    device.wait_submission(tickets[3])?;
+    assert!(device.poll_submission(tickets[0])?);
+    assert!(device.destroy_buffer(upload).is_err());
+    let latest = device.enqueue_copies(BufferCopyBatch::Whole(&[copy]))?;
+    let read = BufferCopy {
+        source: gpu,
+        destination: readback,
+    };
+    device.submit_copies(&[read])?;
+    assert!(device.poll_submission(latest)?);
+    assert_eq!(device.read_buffer(readback)?, b"second batch");
+    device.destroy_buffer(readback)?;
+
+    // Let device teardown release the last in-flight copy and its resources.
+    let _outstanding = device.enqueue_copies(BufferCopyBatch::Whole(&[copy]))?;
+    Ok(())
+}
+
+fn exercise_ranges(device: &mut dyn BufferDevice) -> Result<()> {
+    let upload = device.create_buffer(BufferDesc {
+        size: 20,
+        role: BufferRole::Upload,
+    })?;
+    let gpu = device.create_buffer(BufferDesc {
+        size: 16,
+        role: BufferRole::Device,
+    })?;
+    let readback = device.create_buffer(BufferDesc {
+        size: 24,
+        role: BufferRole::Readback,
+    })?;
+    let stage = |source_offset, destination_offset, size| BufferCopyRegion {
+        source: upload,
+        source_offset,
+        destination: gpu,
+        destination_offset,
+        size,
+    };
+    let download = |source_offset, destination_offset, size| BufferCopyRegion {
+        source: gpu,
+        source_offset,
+        destination: readback,
+        destination_offset,
+        size,
+    };
+    device.submit_copy_regions(&[])?;
+    for (offset, bytes) in [(0, b"abcd"), (4, b"efgh"), (12, b"mnop")] {
+        device.write_upload_range(upload, offset, bytes)?;
+    }
+
+    assert!(device.write_upload_range(upload, 2, b"oops").is_err());
+    assert!(device.write_upload_range(upload, 16, b"").is_err());
+    assert!(device.write_upload_range(upload, 20, b"oops").is_err());
+    assert!(device.write_upload_range(gpu, 0, b"oops").is_err());
+    assert!(device.submit_copy_regions(&[stage(0, 0, 12)]).is_err());
+    device.submit_copy_regions(&[stage(4, 4, 4)])?;
+
+    assert!(
+        device
+            .submit_copy_regions(&[stage(0, 0, 4), download(0, 4, 12)])
+            .is_err()
+    );
+    assert!(device.submit_copy_regions(&[download(0, 4, 4)]).is_err());
+    assert!(device.read_buffer_range(readback, 4, 4).is_err());
+    device.submit_copy_regions(&[stage(0, 0, 4), stage(12, 8, 4), download(0, 4, 12)])?;
+    assert_eq!(device.read_buffer_range(readback, 4, 12)?, b"abcdefghmnop");
+    assert_eq!(device.read_buffer_range(readback, 12, 4)?, b"mnop");
+    assert!(device.read_buffer(readback).is_err());
+    assert!(device.read_buffer_range(readback, 0, 8).is_err());
+    assert!(device.read_buffer_range(readback, 4, 0).is_err());
+    assert!(device.read_buffer_range(readback, 6, 4).is_err());
+
+    device.write_upload_range(upload, 4, b"wxyz")?;
+    for invalid in [
+        download(0, 4, 0),
+        download(0, 2, 4),
+        download(0, 4, 6),
+        download(0, 24, 4),
+        download(usize::MAX - 3, 0, 8),
+        BufferCopyRegion {
+            destination: gpu,
+            ..download(0, 8, 4)
+        },
+    ] {
+        assert!(
+            device
+                .submit_copy_regions(&[stage(0, 0, 8), download(0, 4, 12), invalid])
+                .is_err()
+        );
+        device.submit_copy_regions(&[download(0, 4, 12)])?;
+        assert_eq!(device.read_buffer_range(readback, 4, 12)?, b"abcdefghmnop");
+    }
+    device.submit_copy_regions(&[
+        stage(0, 0, 8),
+        download(0, 4, 12),
+        download(8, 0, 4),
+        download(0, 16, 8),
+    ])?;
+    assert_eq!(device.read_buffer(readback)?, b"mnopabcdwxyzmnopabcdwxyz");
+    for handle in [upload, gpu, readback] {
+        device.destroy_buffer(handle)?;
+    }
     Ok(())
 }

@@ -16,6 +16,7 @@ const VERSION: u32 = 1;
 const QUANTILE_METHOD: &str = "nearest_rank";
 const LEGACY_GPU_SCOPE: &str = "GPU timestamp interval for the draw pass only";
 const FRAME_GPU_SCOPE: &str = "Sum of recorded GPU frame pass intervals";
+const TEMPORAL_GPU_SCOPE: &str = "GPU interval across temporal frame commands";
 
 fn cpu_scope(mode: Mode) -> &'static str {
     match mode {
@@ -154,7 +155,7 @@ impl Receipt {
             .to_owned()
         });
         ensure!(
-            valid_gpu_scope(timing.mode, &gpu_scope),
+            valid_gpu_scope(timing.mode, timing.anti_aliasing, &gpu_scope),
             "unsupported player GPU timing scope {gpu_scope:?}"
         );
         ensure!(
@@ -236,8 +237,12 @@ impl Receipt {
     }
 }
 
-fn valid_gpu_scope(mode: Mode, scope: &str) -> bool {
-    scope == FRAME_GPU_SCOPE || (mode == Mode::Presented && scope == LEGACY_GPU_SCOPE)
+fn valid_gpu_scope(mode: Mode, aa: AntiAliasing, scope: &str) -> bool {
+    if aa == AntiAliasing::Taa {
+        scope == TEMPORAL_GPU_SCOPE
+    } else {
+        scope == FRAME_GPU_SCOPE || (mode == Mode::Presented && scope == LEGACY_GPU_SCOPE)
+    }
 }
 
 impl Distribution {

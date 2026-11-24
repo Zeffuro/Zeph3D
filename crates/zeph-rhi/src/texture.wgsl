@@ -20,3 +20,8 @@ fn fs_main(vertex: RasterVertex) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(color.rgb, 1.0);
 }
+
+@fragment
+fn fs_blend(vertex: RasterVertex) -> @location(0) vec4<f32> {
+    return vertex.color * textureSample(albedo_texture, albedo_sampler, vertex.uv);
+}

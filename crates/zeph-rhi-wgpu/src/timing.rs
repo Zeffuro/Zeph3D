@@ -1,10 +1,12 @@
 use std::{sync::mpsc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use zeph_rhi::{LIGHTING_PASSES, LightingFrame};
 
-pub(super) const LIGHTING_PASSES: usize = 3;
-const QUERY_COUNT: u32 = (LIGHTING_PASSES * 2) as u32;
-const QUERY_BYTES: u64 = query_bytes::<LIGHTING_PASSES>();
+const MAX_TIMED_PASSES: usize = LIGHTING_PASSES + 1;
+const INTERVAL_START: u32 = (MAX_TIMED_PASSES * 2) as u32;
+const QUERY_COUNT: u32 = INTERVAL_START + 2;
+const QUERY_BYTES: u64 = query_bytes(MAX_TIMED_PASSES);
 
 pub(crate) struct Timing {
     queries: wgpu::QuerySet,
@@ -53,6 +55,20 @@ impl Timing {
         }
     }
 
+    pub(crate) fn pass_start(&self, pass_index: u32) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            end_of_pass_write_index: None,
+            ..self.pass_writes(pass_index)
+        }
+    }
+
+    pub(crate) fn pass_end(&self, pass_index: u32) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            beginning_of_pass_write_index: None,
+            ..self.pass_writes(pass_index)
+        }
+    }
+
     pub(crate) fn compute_writes(&self, pass_index: u32) -> wgpu::ComputePassTimestampWrites<'_> {
         wgpu::ComputePassTimestampWrites {
             query_set: &self.queries,
@@ -62,9 +78,50 @@ impl Timing {
     }
 
     pub(crate) fn resolve<const N: usize>(&self, encoder: &mut wgpu::CommandEncoder) {
-        let count = (N * 2) as u32;
-        encoder.resolve_query_set(&self.queries, 0..count, &self.resolve, 0);
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, query_bytes::<N>());
+        self.resolve_passes(encoder, N);
+    }
+
+    pub(crate) fn begin_interval(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.write_timestamp(&self.queries, INTERVAL_START);
+    }
+
+    pub(crate) fn end_interval(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.write_timestamp(&self.queries, INTERVAL_START + 1);
+        encoder.resolve_query_set(&self.queries, INTERVAL_START..QUERY_COUNT, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, query_bytes(1));
+    }
+
+    fn resolve_passes(&self, encoder: &mut wgpu::CommandEncoder, passes: usize) {
+        let queries = (passes * 2) as u32;
+        encoder.resolve_query_set(&self.queries, 0..queries, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, query_bytes(passes));
+    }
+
+    pub(crate) fn resolve_lighting(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        lighting: LightingFrame<'_>,
+        gpu_visibility: bool,
+    ) {
+        let passes = lighting_visibility_index(lighting) as usize + usize::from(gpu_visibility);
+        self.resolve_passes(encoder, passes);
+    }
+
+    pub(crate) fn read_lighting(
+        &self,
+        device: &wgpu::Device,
+        submission: wgpu::SubmissionIndex,
+        lighting: LightingFrame<'_>,
+        gpu_visibility: bool,
+    ) -> Result<([f64; LIGHTING_PASSES], f64)> {
+        let indices = lighting_query_indices(lighting);
+        let visibility = indices.into_iter().flatten().count();
+        let passes = visibility + usize::from(gpu_visibility);
+        let durations = self.read_passes::<MAX_TIMED_PASSES>(device, submission, passes)?;
+        Ok((
+            indices.map(|index| index.map_or(0.0, |index| durations[index as usize])),
+            durations[visibility],
+        ))
     }
 
     pub(crate) fn read<const N: usize>(
@@ -72,8 +129,17 @@ impl Timing {
         device: &wgpu::Device,
         submission: wgpu::SubmissionIndex,
     ) -> Result<[f64; N]> {
+        self.read_passes(device, submission, N)
+    }
+
+    fn read_passes<const N: usize>(
+        &self,
+        device: &wgpu::Device,
+        submission: wgpu::SubmissionIndex,
+        passes: usize,
+    ) -> Result<[f64; N]> {
         zeph_profile::scope!("wgpu timestamp completion wait");
-        let slice = self.readback.slice(..query_bytes::<N>());
+        let slice = self.readback.slice(..query_bytes(passes));
         let (sender, receiver) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
@@ -106,6 +172,34 @@ impl Timing {
     }
 }
 
-const fn query_bytes<const N: usize>() -> u64 {
-    (N * 2 * wgpu::QUERY_SIZE as usize) as u64
+pub(crate) fn lighting_query_indices(
+    lighting: LightingFrame<'_>,
+) -> [Option<u32>; LIGHTING_PASSES] {
+    let active = [
+        true,
+        true,
+        true,
+        lighting.uses_bloom(),
+        lighting.uses_ao(),
+        lighting.uses_local_shadows(),
+    ];
+    let mut next = 0;
+    active.map(|active| {
+        active.then(|| {
+            let index = next;
+            next += 1;
+            index
+        })
+    })
+}
+
+pub(crate) fn lighting_visibility_index(lighting: LightingFrame<'_>) -> u32 {
+    lighting_query_indices(lighting)
+        .into_iter()
+        .flatten()
+        .count() as u32
+}
+
+const fn query_bytes(passes: usize) -> u64 {
+    (passes * 2 * wgpu::QUERY_SIZE as usize) as u64
 }

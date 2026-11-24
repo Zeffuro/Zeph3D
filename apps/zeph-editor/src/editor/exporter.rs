@@ -1,0 +1,189 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use zeph_pack::Receipt;
+
+use self::{
+    job::{Job, JobInspection},
+    player::{Player, PlayerInspection},
+    view::Form,
+};
+
+mod job;
+mod player;
+mod view;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Profile {
+    #[default]
+    Standalone,
+    Checked,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Mode {
+    Preflight,
+    Export {
+        output: PathBuf,
+        #[serde(default)]
+        profile: Profile,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Request {
+    #[serde(default)]
+    pub player: PathBuf,
+    pub mode: Mode,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LaunchRequest {
+    pub scene: Option<String>,
+    pub frames: Option<u32>,
+    #[serde(default)]
+    pub mute: bool,
+}
+
+pub(super) enum Action {
+    Start(Request),
+    Cancel,
+    Launch(LaunchRequest),
+    StopPlayer,
+}
+
+#[derive(Clone, Serialize)]
+struct Snapshot {
+    source: PathBuf,
+    revision: u64,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Serialize)]
+struct Outcome {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    status: Status,
+    receipt: Option<Receipt>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct Package {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    receipt: Receipt,
+}
+
+#[derive(Serialize)]
+pub(super) struct Inspection {
+    job: Option<JobInspection>,
+    result: Option<Outcome>,
+    package: Option<Package>,
+    player: Option<PlayerInspection>,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Exporter {
+    job: Option<Job>,
+    result: Option<Outcome>,
+    package: Option<Package>,
+    player: Player,
+    error: Option<String>,
+    form: Form,
+}
+
+impl Exporter {
+    pub fn inspect(&self) -> Inspection {
+        Inspection {
+            job: self.job.as_ref().map(Job::inspect),
+            result: self.result.clone(),
+            package: self.package.clone(),
+            player: self.player.inspect().cloned(),
+            error: self.error.clone(),
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub fn start(
+        &mut self,
+        source: PathBuf,
+        manifest: Vec<u8>,
+        revision: u64,
+        request: Request,
+    ) -> Result<()> {
+        self.poll();
+        ensure!(!self.is_busy(), "An export job is already running");
+        let snapshot = Snapshot {
+            source,
+            revision,
+            mode: request.mode,
+        };
+        self.job = Some(Job::start(snapshot, manifest, request.player)?);
+        self.result = None;
+        self.error = None;
+        Ok(())
+    }
+
+    pub fn poll(&mut self) {
+        self.player.poll();
+        if self.job.as_ref().is_some_and(Job::is_finished) {
+            let result = self.job.take().expect("finished export job").finish();
+            if let Some(receipt) = &result.receipt
+                && receipt.output.is_some()
+            {
+                self.package = Some(Package {
+                    snapshot: result.snapshot.clone(),
+                    receipt: receipt.clone(),
+                });
+            }
+            self.result = Some(result);
+        }
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.job.as_ref().is_some_and(Job::cancel)
+    }
+
+    pub fn launch(&mut self, request: LaunchRequest) -> Result<()> {
+        let receipt = self.package.as_ref().map(|package| &package.receipt);
+        self.player.launch(receipt, request)?;
+        self.error = None;
+        Ok(())
+    }
+
+    pub fn stop_player(&mut self) -> bool {
+        self.player.stop()
+    }
+
+    pub fn player_running(&self) -> bool {
+        self.player.is_running()
+    }
+
+    pub fn record_error(&mut self, error: anyhow::Error) {
+        self.error = Some(format!("{error:#}"));
+    }
+}
+
+fn adjacent_player(editor: &Path) -> PathBuf {
+    editor.with_file_name(format!("zeph-player{}", std::env::consts::EXE_SUFFIX))
+}

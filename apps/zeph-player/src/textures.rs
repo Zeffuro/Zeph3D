@@ -1,54 +1,67 @@
+use std::time::Instant;
+
 use anyhow::Result;
-use zeph_asset::{Texture, TexturePixels};
-use zeph_rhi::{Extent, TextureFormat, TextureHandle, TextureUpload};
+use zeph_render::{PreparedTextureBatch, TextureSource};
+use zeph_rhi::{Renderer, TextureFormat, TextureHandle, TextureUpload};
 
 use crate::offscreen::Offscreen;
 
-pub(super) struct PreparedTexture {
-    pixels: TexturePixels,
-    format: TextureFormat,
-}
-
-impl PreparedTexture {
-    pub fn new(
-        texture: &Texture,
-        force_rgba8: bool,
-        supports: impl FnOnce(TextureFormat) -> bool,
-    ) -> Result<Self> {
-        zeph_profile::scope!("Prepare cooked texture");
-        let bc7 = if texture.srgb() {
-            TextureFormat::Bc7Srgb
-        } else {
-            TextureFormat::Bc7Unorm
-        };
-        let pixels = texture.transcode(!force_rgba8 && supports(bc7))?;
-        let format = match (pixels.bc7, pixels.srgb) {
-            (true, _) => bc7,
-            (false, true) => TextureFormat::Rgba8Srgb,
-            (false, false) => TextureFormat::Rgba8Unorm,
-        };
-        Ok(Self { pixels, format })
-    }
-
-    pub fn upload(&self) -> TextureUpload<'_> {
-        TextureUpload {
-            extent: Extent {
-                width: self.pixels.width,
-                height: self.pixels.height,
-            },
-            format: self.format,
-            mips: &self.pixels.mips,
-        }
-    }
-}
-
 pub(super) fn upload_offscreen(
     target: &mut Offscreen,
-    texture: &Texture,
+    sources: &[TextureSource<'_>],
     force_rgba8: bool,
-) -> Result<TextureHandle> {
-    let prepared = PreparedTexture::new(texture, force_rgba8, |format| {
-        target.supports_texture_format(format)
+) -> Result<Vec<TextureHandle>> {
+    upload(
+        target,
+        sources,
+        force_rgba8,
+        Offscreen::supports_texture_format,
+        Offscreen::upload_textures,
+    )
+}
+
+pub(super) fn upload_window(
+    target: &mut dyn Renderer,
+    sources: &[TextureSource<'_>],
+    force_rgba8: bool,
+) -> Result<Vec<TextureHandle>> {
+    upload(
+        target,
+        sources,
+        force_rgba8,
+        Renderer::supports_texture_format,
+        Renderer::upload_textures,
+    )
+}
+
+fn upload<T: ?Sized>(
+    target: &mut T,
+    sources: &[TextureSource<'_>],
+    force_rgba8: bool,
+    supports_format: impl Fn(&T, TextureFormat) -> bool,
+    upload_textures: impl FnOnce(&mut T, &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>>,
+) -> Result<Vec<TextureHandle>> {
+    let started = Instant::now();
+    let prepared = PreparedTextureBatch::new(sources, force_rgba8, |format| {
+        supports_format(target, format)
     })?;
-    target.upload_texture(prepared.upload())
+    let uploads = prepared.uploads();
+    let prepare_us = started.elapsed().as_micros();
+    let started = Instant::now();
+    let handles = upload_textures(target, &uploads)?;
+    let upload_us = started.elapsed().as_micros();
+    for (source, upload) in sources.iter().zip(&uploads) {
+        if let TextureSource::Cooked(id, _) = source {
+            println!(
+                "Texture {id} uploaded as {:?} ({} mip levels)",
+                upload.format,
+                upload.mips.len()
+            );
+        }
+    }
+    println!(
+        "Texture batch uploaded ({} textures, prepare {prepare_us} us, upload call {upload_us} us)",
+        uploads.len()
+    );
+    Ok(handles)
 }

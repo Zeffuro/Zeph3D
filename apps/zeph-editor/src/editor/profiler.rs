@@ -1,0 +1,373 @@
+use std::{
+    borrow::Cow,
+    cell::OnceCell,
+    collections::{VecDeque, hash_map::RandomState},
+    hash::BuildHasher,
+};
+
+use serde::Serialize;
+use zeph_rhi::graph::CompiledGraph;
+
+mod memory;
+mod render_graph;
+mod view;
+
+pub(super) use memory::GpuMemorySample;
+
+#[cfg(test)]
+mod tests;
+
+const SAMPLE_CAPACITY: usize = 240;
+const LOG_CAPACITY: usize = 128;
+const LOG_MESSAGE_BYTES: usize = 2_048;
+const CPU_SCOPE: &str = "CPU viewport update";
+const GPU_SCOPE: &str = "GPU viewport commands";
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(super) struct Availability {
+    pub gpu_timestamps: bool,
+    pub collider_overlay: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct Resources {
+    pub adapter: String,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub anti_aliasing: &'static str,
+    pub cached_viewport_textures: usize,
+    pub scene_assets: Option<Vec<String>>,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct Submission {
+    pub draw_calls: usize,
+    pub vertices: Option<usize>,
+    pub visibility_candidates: Option<usize>,
+    pub gpu_visibility: bool,
+    pub gpu_visibility_sampled: bool,
+    pub gpu_visible_instances: Option<u32>,
+    pub textured_draw_calls: usize,
+    pub masked_draw_calls: usize,
+    pub alpha_coverage_draw_calls: usize,
+    pub blended_draw_calls: usize,
+    pub local_lights: Option<u32>,
+    pub shadow_cascades: u32,
+    pub local_shadow_faces: u32,
+    pub indexed_shadow_instances: Option<usize>,
+    pub indexed_blend_instances: Option<usize>,
+    pub indexed_transparency: Option<zeph_render::VisibilityTransparency>,
+    pub weighted_attachment_bytes: u64,
+    pub fog_active: bool,
+    pub height_fog_active: bool,
+    pub bloom_active: bool,
+    pub grade_active: bool,
+    pub ao_active: bool,
+    pub passes: Cow<'static, [&'static str]>,
+    pub gpu_sampled: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct Sample {
+    pub id: u64,
+    pub viewport_cpu_ns: u64,
+    pub gpu_viewport_ns: Option<f64>,
+    pub tick: u32,
+    pub scene: String,
+    pub submission: Submission,
+    #[serde(skip)]
+    pub graph: Option<&'static CompiledGraph>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LogLevel {
+    Status,
+    Error,
+}
+
+#[derive(Serialize)]
+struct Log {
+    level: LogLevel,
+    message: String,
+    truncated: bool,
+    #[serde(skip)]
+    overflow_hash: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct TimingSummary {
+    viewport_cpu_ns: Option<Percentiles>,
+    gpu_viewport_ns: Option<Percentiles>,
+}
+
+#[derive(Serialize)]
+struct Percentiles {
+    count: usize,
+    p50: f64,
+    p95: f64,
+    p99: f64,
+}
+
+impl Percentiles {
+    fn from_samples(mut samples: Vec<f64>) -> Option<Self> {
+        let count = samples.len();
+        if count == 0 {
+            return None;
+        }
+        samples.sort_unstable_by(f64::total_cmp);
+        let rank = |percent: usize| samples[(count * percent).div_ceil(100) - 1];
+        Some(Self {
+            count,
+            p50: rank(50),
+            p95: rank(95),
+            p99: rank(99),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    requested: bool,
+    active: bool,
+    availability: Availability,
+    collider_overlay: bool,
+    cpu_scope: &'static str,
+    gpu_scope: &'static str,
+    sample_count: usize,
+    log_count: usize,
+    summary: &'a TimingSummary,
+    samples: Vec<&'a Sample>,
+    logs: Vec<&'a Log>,
+    resources: Option<Resources>,
+    gpu_memory: Option<&'a GpuMemorySample>,
+}
+
+struct PreviousMessage {
+    prefix: String,
+    overflow_hash: Option<u64>,
+}
+
+pub(super) struct Profiler {
+    enabled: bool,
+    active: bool,
+    next_id: u64,
+    samples: VecDeque<Sample>,
+    summary: OnceCell<TimingSummary>,
+    logs: VecDeque<Log>,
+    previous_status: Option<PreviousMessage>,
+    previous_error: Option<PreviousMessage>,
+    log_hasher: RandomState,
+    pub(super) gpu_memory: Option<GpuMemorySample>,
+}
+
+impl Default for Profiler {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            active: false,
+            next_id: 0,
+            samples: VecDeque::new(),
+            summary: OnceCell::new(),
+            logs: VecDeque::new(),
+            previous_status: None,
+            previous_error: None,
+            log_hasher: RandomState::new(),
+            gpu_memory: None,
+        }
+    }
+}
+
+impl Profiler {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.active = false;
+        }
+    }
+
+    pub fn set_active(&mut self, visible: bool) {
+        self.active = self.enabled && visible;
+    }
+
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    pub fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn clear_samples(&mut self) {
+        self.samples.clear();
+        self.summary.take();
+        self.gpu_memory = None;
+    }
+
+    pub fn record(&mut self, sample: Sample) {
+        if self.active {
+            push_bounded(&mut self.samples, SAMPLE_CAPACITY, sample);
+            self.summary.take();
+        }
+    }
+
+    pub fn apply_gpu(&mut self, id: u64, ns: f64) {
+        if !ns.is_finite() || ns < 0.0 {
+            return;
+        }
+        let Some(sample) = self.samples.iter_mut().rev().find(|sample| sample.id == id) else {
+            return;
+        };
+        if sample.submission.gpu_sampled && sample.gpu_viewport_ns.is_none() {
+            sample.gpu_viewport_ns = Some(ns);
+            self.summary.take();
+        }
+    }
+
+    pub fn apply_gpu_visibility(&mut self, id: u64, count: u32) {
+        if let Some(sample) = self.samples.iter_mut().rev().find(|sample| sample.id == id) {
+            let submission = &mut sample.submission;
+            if submission.gpu_visibility_sampled
+                && submission.gpu_visible_instances.is_none()
+                && submission
+                    .visibility_candidates
+                    .is_some_and(|candidates| count as usize <= candidates)
+            {
+                submission.gpu_visible_instances = Some(count);
+            }
+        }
+    }
+
+    pub fn note_status(&mut self, status: &str, error: Option<&str>) {
+        note_message(
+            &mut self.logs,
+            &mut self.previous_status,
+            &self.log_hasher,
+            status,
+            LogLevel::Status,
+        );
+        if let Some(error) = error {
+            note_message(
+                &mut self.logs,
+                &mut self.previous_error,
+                &self.log_hasher,
+                error,
+                LogLevel::Error,
+            );
+        } else {
+            self.previous_error = None;
+        }
+    }
+
+    pub fn note_command_error(&mut self, message: &str) {
+        let (prefix, overflow_hash) = bound_message(message, &self.log_hasher);
+        if self.logs.back().is_some_and(|log| {
+            log.level == LogLevel::Error
+                && log.message == prefix
+                && log.overflow_hash == overflow_hash
+        }) {
+            return;
+        }
+        push_log(&mut self.logs, LogLevel::Error, prefix, overflow_hash);
+    }
+
+    pub fn inspect(
+        &self,
+        limit: usize,
+        availability: Availability,
+        resources: Option<Resources>,
+        collider_overlay: bool,
+    ) -> impl Serialize + '_ {
+        Snapshot {
+            requested: self.enabled,
+            active: self.active,
+            availability,
+            collider_overlay,
+            cpu_scope: CPU_SCOPE,
+            gpu_scope: GPU_SCOPE,
+            sample_count: self.samples.len(),
+            log_count: self.logs.len(),
+            summary: self.summary(),
+            samples: self
+                .samples
+                .iter()
+                .skip(self.samples.len().saturating_sub(limit))
+                .collect(),
+            logs: self
+                .logs
+                .iter()
+                .skip(self.logs.len().saturating_sub(limit))
+                .collect(),
+            resources,
+            gpu_memory: self.gpu_memory.as_ref(),
+        }
+    }
+
+    fn summary(&self) -> &TimingSummary {
+        self.summary.get_or_init(|| TimingSummary {
+            viewport_cpu_ns: Percentiles::from_samples(
+                self.samples
+                    .iter()
+                    .map(|sample| sample.viewport_cpu_ns as f64)
+                    .collect(),
+            ),
+            gpu_viewport_ns: Percentiles::from_samples(
+                self.samples
+                    .iter()
+                    .filter_map(|sample| sample.gpu_viewport_ns)
+                    .collect(),
+            ),
+        })
+    }
+}
+
+fn note_message(
+    logs: &mut VecDeque<Log>,
+    previous: &mut Option<PreviousMessage>,
+    hasher: &RandomState,
+    message: &str,
+    level: LogLevel,
+) {
+    let (prefix, overflow_hash) = bound_message(message, hasher);
+    if previous.as_ref().is_some_and(|previous| {
+        previous.prefix == prefix && previous.overflow_hash == overflow_hash
+    }) {
+        return;
+    }
+    *previous = Some(PreviousMessage {
+        prefix: prefix.to_owned(),
+        overflow_hash,
+    });
+    push_log(logs, level, prefix, overflow_hash);
+}
+
+fn bound_message<'a>(message: &'a str, hasher: &RandomState) -> (&'a str, Option<u64>) {
+    let prefix = &message[..message.floor_char_boundary(LOG_MESSAGE_BYTES)];
+    let hash = (prefix.len() < message.len()).then(|| hasher.hash_one(message));
+    (prefix, hash)
+}
+
+fn push_log(logs: &mut VecDeque<Log>, level: LogLevel, prefix: &str, overflow_hash: Option<u64>) {
+    push_bounded(
+        logs,
+        LOG_CAPACITY,
+        Log {
+            level,
+            message: prefix.to_owned(),
+            truncated: overflow_hash.is_some(),
+            overflow_hash,
+        },
+    );
+}
+
+fn push_bounded<T>(ring: &mut VecDeque<T>, capacity: usize, item: T) {
+    if ring.len() == capacity {
+        ring.pop_front();
+    }
+    ring.push_back(item);
+}

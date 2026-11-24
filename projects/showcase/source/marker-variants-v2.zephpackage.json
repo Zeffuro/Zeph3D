@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "api": 1,
+  "id": "marker-variants",
+  "version": 2,
+  "dependencies": { "marker-kit": 2 },
+  "capabilities": ["recipes"],
+  "recipes": {
+    "marker-variants-tower": {
+      "version": 1,
+      "revision": 2,
+      "title": "Signal Tower",
+      "prefab": "marker-kit-display",
+      "requires": ["engine.entities", "engine.prefabs"],
+      "parameters": {
+        "head_height": {
+          "type": "number",
+          "default": 0.55,
+          "min": 0.25,
+          "max": 1.6,
+          "targets": [{ "field": "translation", "member": "head", "axis": "y" }]
+        },
+        "head_size": {
+          "type": "number",
+          "default": 0.48,
+          "min": 0.3,
+          "max": 0.8,
+          "targets": [{ "field": "uniform_scale", "member": "head" }]
+        }
+      }
+    }
+  }
+}

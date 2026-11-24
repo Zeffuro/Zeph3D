@@ -1,0 +1,342 @@
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    ERROR, Editor,
+    actions::{
+        DUPLICATE, FIND, FRAME_SELECTION, PLAY_PAUSE, PLAY_START, PLAY_STOP, REDO, RENAME, SAVE,
+        SAVE_COPY, UNDO, action_label,
+    },
+};
+
+const FILE: &str = ".zeph-editor-keymap.json";
+const VERSION: u32 = 1;
+const MAX_FILE_BYTES: u64 = 8192;
+const DEFAULTS: [(&str, &str); 11] = [
+    (FIND, "Command+Shift+A"),
+    (PLAY_START, "F5"),
+    (PLAY_STOP, "Shift+F5"),
+    (PLAY_PAUSE, "F6"),
+    (FRAME_SELECTION, "F"),
+    (UNDO, "Command+Z"),
+    (REDO, "Command+Shift+Z"),
+    (RENAME, "F2"),
+    (DUPLICATE, "Command+D"),
+    (SAVE, "Command+S"),
+    (SAVE_COPY, "Command+Shift+S"),
+];
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Shortcuts {
+    version: u32,
+    bindings: BTreeMap<String, String>,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            bindings: DEFAULTS
+                .into_iter()
+                .map(|(action, chord)| (action.to_owned(), chord.to_owned()))
+                .collect(),
+        }
+    }
+}
+
+impl Shortcuts {
+    fn read(path: &Path) -> Result<Self> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_FILE_BYTES,
+            "Shortcut file is too large"
+        );
+        serde_json::from_slice(&bytes).context("Read keyboard shortcuts")
+    }
+
+    fn compile(&self) -> Result<BTreeMap<String, KeyboardShortcut>> {
+        ensure!(
+            self.version == VERSION,
+            "Unsupported keyboard shortcut version"
+        );
+        let mut used = BTreeMap::<String, KeyboardShortcut>::new();
+        for (action, chord) in &self.bindings {
+            let label =
+                action_label(action).with_context(|| format!("Unknown action {action:?}"))?;
+            if chord.trim().is_empty() {
+                continue;
+            }
+            let shortcut = parse_chord(chord).with_context(|| format!("{label} shortcut"))?;
+            if let Some((other, _)) = used.iter().find(|(_, bound)| **bound == shortcut) {
+                let other = action_label(other).expect("known action");
+                anyhow::bail!("{label} conflicts with {other}");
+            }
+            used.insert(action.clone(), shortcut);
+        }
+        Ok(used)
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut file, self)?;
+        file.write_all(b"\n")?;
+        file.as_file().sync_all()?;
+        file.persist(path)
+            .with_context(|| format!("Install {}", path.display()))?;
+        Ok(())
+    }
+}
+
+fn parse_chord(chord: &str) -> Result<KeyboardShortcut> {
+    let mut keys = chord.split('+').map(str::trim);
+    let key = keys
+        .next_back()
+        .and_then(Key::from_name)
+        .context("Unknown key")?;
+    let mut modifiers = Modifiers::NONE;
+    for modifier in keys {
+        let modifier = match modifier.to_ascii_lowercase().as_str() {
+            "command" | "cmd" | "ctrl" => Modifiers::COMMAND,
+            "shift" => Modifiers::SHIFT,
+            "alt" | "option" => Modifiers::ALT,
+            _ => anyhow::bail!("Unknown modifier {modifier:?}"),
+        };
+        ensure!(!modifiers.contains(modifier), "Repeated modifier");
+        modifiers |= modifier;
+    }
+    ensure!(key != Key::Escape, "Escape is reserved for cancellation");
+    Ok(KeyboardShortcut::new(modifiers, key))
+}
+
+pub(super) struct Keymap {
+    path: PathBuf,
+    current: Shortcuts,
+    compiled: BTreeMap<String, KeyboardShortcut>,
+    draft: Option<Shortcuts>,
+    error: Option<String>,
+}
+
+impl Keymap {
+    pub fn load(root: &Path) -> (Self, Option<anyhow::Error>) {
+        let path = root.join(FILE);
+        let loaded = Shortcuts::read(&path).and_then(|mut current| {
+            let mut compiled = current.compile()?;
+            if !current.bindings.contains_key(DUPLICATE) {
+                let chord = "Command+D";
+                let shortcut = parse_chord(chord)?;
+                if !compiled.values().any(|bound| *bound == shortcut) {
+                    current.bindings.insert(DUPLICATE.into(), chord.into());
+                    compiled.insert(DUPLICATE.into(), shortcut);
+                }
+            }
+            Ok((compiled, current))
+        });
+        let (compiled, current, error) = match loaded {
+            Ok((compiled, current)) => (compiled, current, None),
+            Err(error) => {
+                let current = Shortcuts::default();
+                (
+                    current.compile().expect("default shortcuts"),
+                    current,
+                    Some(error),
+                )
+            }
+        };
+        (
+            Self {
+                path,
+                current,
+                compiled,
+                draft: None,
+                error: None,
+            },
+            error,
+        )
+    }
+
+    pub fn shortcut(&self, action: &str) -> Option<KeyboardShortcut> {
+        self.compiled.get(action).copied()
+    }
+
+    pub fn open(&mut self) {
+        self.draft = Some(self.current.clone());
+        self.error = None;
+    }
+
+    pub fn set_binding(&mut self, action: String, chord: String) -> Result<()> {
+        let mut draft = self.current.clone();
+        draft.bindings.insert(action, chord);
+        self.apply(draft)
+    }
+
+    fn apply(&mut self, current: Shortcuts) -> Result<()> {
+        let compiled = current.compile()?;
+        current.write(&self.path)?;
+        self.current = current;
+        self.compiled = compiled;
+        Ok(())
+    }
+
+    fn pressed(&self, ctx: &egui::Context) -> Option<String> {
+        ctx.input_mut(|input| {
+            let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
+                let egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                self.compiled.iter().find_map(|(action, shortcut)| {
+                    (*key == shortcut.logical_key && modifiers.matches_exact(shortcut.modifiers))
+                        .then_some((index, action))
+                })
+            })?;
+            input.events.remove(index);
+            Some(action.clone())
+        })
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.draft.take() else {
+            return;
+        };
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("editor-keymap")).show(ctx, |ui| {
+            ui.set_width(365.0);
+            ui.heading("Keyboard shortcuts");
+            ui.label("Use Command, Shift or Alt with a key. Leave blank to unbind.");
+            egui::Grid::new("shortcut-rows")
+                .striped(true)
+                .show(ui, |ui| {
+                    for (id, _) in DEFAULTS {
+                        ui.label(action_label(id).expect("registered shortcut"));
+                        ui.add(
+                            egui::TextEdit::singleline(
+                                draft.bindings.entry(id.to_owned()).or_default(),
+                            )
+                            .desired_width(178.0),
+                        );
+                        ui.end_row();
+                    }
+                });
+            if let Some(error) = &self.error {
+                ui.colored_label(ERROR, error);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Reset defaults").clicked() {
+                    draft = Shortcuts::default();
+                    self.error = None;
+                }
+                if ui.button("Apply").clicked() {
+                    match self.apply(draft.clone()) {
+                        Ok(()) => close = true,
+                        Err(error) => self.error = Some(format!("{error:#}")),
+                    }
+                }
+                close |= ui.button("Cancel").clicked();
+            });
+        });
+        if !close && !modal.should_close() {
+            self.draft = Some(draft);
+        }
+    }
+}
+
+impl Editor {
+    pub(super) fn handle_shortcut(&mut self, ctx: &egui::Context) {
+        if self.palette.is_open()
+            || self.keymap.draft.is_some()
+            || self.session.has_active_transaction()
+            || ctx.text_edit_focused()
+            || self.navigation.capturing()
+            || ctx.any_popup_open()
+            || self.game_input_captured(ctx)
+        {
+            return;
+        }
+        if self.handle_entity_clipboard(ctx) {
+            return;
+        }
+        if let Some(id) = self.keymap.pressed(ctx) {
+            if id == FRAME_SELECTION && !self.navigation.focused(ctx) {
+                return;
+            }
+            if id == RENAME && !self.play.active() && self.entities.rename_focused_row(ctx) {
+                ctx.request_repaint();
+                return;
+            }
+            if let Err(error) = self.start_action(&id, ctx) {
+                self.error = Some(format!("{error:#}"));
+            } else {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_duplicate_binding_preserves_existing_choices() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(FILE);
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.bindings.remove(DUPLICATE);
+        shortcuts.write(&path)?;
+        let (keymap, error) = Keymap::load(directory.path());
+        assert!(error.is_none());
+        assert_eq!(keymap.shortcut(DUPLICATE), Some(parse_chord("Command+D")?));
+
+        shortcuts.bindings.insert(RENAME.into(), "Command+D".into());
+        shortcuts.write(&path)?;
+        let (keymap, error) = Keymap::load(directory.path());
+        assert!(error.is_none());
+        assert_eq!(keymap.shortcut(DUPLICATE), None);
+        assert_eq!(keymap.shortcut(RENAME), Some(parse_chord("Command+D")?));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_conflicts_and_recovers_invalid_preferences() -> Result<()> {
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.bindings.insert(REDO.into(), "Ctrl+Z".into());
+        assert!(shortcuts.compile().is_err());
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(FILE);
+        shortcuts.write(&path)?;
+        let (keymap, error) = Keymap::load(directory.path());
+        assert!(error.is_some());
+        assert_eq!(keymap.shortcut(REDO), Some(parse_chord("Command+Shift+Z")?));
+        shortcuts.bindings.insert(REDO.into(), "Command+R".into());
+        shortcuts.write(&path)?;
+        let (keymap, error) = Keymap::load(directory.path());
+        assert!(error.is_none());
+        assert_eq!(keymap.shortcut(REDO), Some(parse_chord("Command+R")?));
+        Ok(())
+    }
+}

@@ -1,190 +1,365 @@
 use std::collections::HashMap;
 
-use eframe::egui::{self, RichText};
-use zeph_asset::AssetId;
-use zeph_render::editing::EditCommand;
+use eframe::egui;
+use zeph_render::editing::{EditCommand, EntityPropertyEdit, EntityTransformField};
 use zeph_render::{Entity, EntityScene, EntityTransform, EntityVisual};
 
 use super::{ACCENT, MUTED};
 
+mod browser;
+mod inspector;
+mod selection;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+pub(super) use inspector::{AnimationAssets, InspectorAssets};
+use selection::Selection;
+use tree::Tree;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InspectorMode {
+    Idle,
+    ExternalPreview,
+    DragPreview,
+}
+
+pub(super) enum InspectorEdit {
+    Apply(EditCommand),
+    ApplyVisuals(Vec<EditCommand>),
+    Drag { update: DragUpdate, released: bool },
+}
+
+pub(super) enum DragUpdate {
+    Unchanged,
+    Restore,
+    Preview(EntityPropertyEdit),
+}
+
 #[derive(Default)]
 pub(super) struct EntityEditor {
+    scene_id: Option<String>,
+    loaded: bool,
+    selection: HashMap<String, Selection>,
+    tree: Tree,
+    reveal: Option<String>,
     draft: Option<Draft>,
+    rename: Option<browser::InlineRename>,
+    hierarchy_drag: Option<browser::RowDrag>,
+    hierarchy_focus: Option<egui::Id>,
+    inspector: inspector::Inspector,
     next_id: u64,
+    #[cfg(test)]
+    rows_drawn: std::ops::Range<usize>,
 }
 
 struct Draft {
     id: String,
     name: String,
     transform: EntityTransform,
+    source_name: String,
+    source_transform: EntityTransform,
+    mixed_name: bool,
+    selection: Vec<String>,
 }
 
-impl From<&Entity> for Draft {
-    fn from(entity: &Entity) -> Self {
+impl Draft {
+    fn new(entity: &Entity, selection: Vec<String>, mixed_name: bool) -> Self {
         Self {
             id: entity.id.clone(),
-            name: entity.name.clone(),
+            name: if mixed_name {
+                String::new()
+            } else {
+                entity.name.clone()
+            },
             transform: entity.transform,
+            source_name: entity.name.clone(),
+            source_transform: entity.transform,
+            mixed_name,
+            selection,
         }
     }
 }
 
 impl EntityEditor {
+    pub fn cancel_inspector_drag(&mut self) {
+        self.inspector.cancel_drag();
+    }
+
+    pub fn clear_hierarchy_focus(&mut self) {
+        self.hierarchy_focus = None;
+    }
+
     pub fn clear_selection(&mut self) {
+        if let Some(selection) = self.active_selection_mut() {
+            selection.replace(None);
+        }
         self.draft = None;
+        self.rename = None;
+        self.inspector.clear_edit();
+        self.reveal = None;
     }
 
-    pub fn refresh(&mut self, scene: Option<&EntityScene>, preferred: Option<&str>) {
-        let selected = preferred.or_else(|| self.selected());
-        self.draft = scene
-            .and_then(|scene| {
-                selected
-                    .and_then(|id| find_entity(scene, id))
-                    .or_else(|| scene.entities.iter().find(|entity| entity.parent.is_none()))
-            })
-            .map(Draft::from);
+    pub fn selected(&self) -> Option<&str> {
+        self.active_selection()?.active()
     }
 
-    pub fn browser(
-        &mut self,
-        ui: &mut egui::Ui,
-        scene_id: &str,
-        scene: &EntityScene,
-    ) -> Option<EditCommand> {
-        let mut children = HashMap::<_, Vec<_>>::new();
-        for entity in &scene.entities {
-            children
-                .entry(entity.parent.as_deref())
-                .or_default()
-                .push(entity);
-        }
-        ui.heading("Entities");
-        let (add_root, add_child) = ui
-            .horizontal(|ui| {
-                (
-                    ui.button("Add root").clicked(),
-                    ui.add_enabled(self.selected().is_some(), egui::Button::new("Add child"))
-                        .clicked(),
-                )
-            })
-            .inner;
-        if scene.entities.is_empty() {
-            ui.label(RichText::new("No entities").color(MUTED));
-        } else {
-            let selected = self.selected();
-            let mut clicked = None;
-            egui::ScrollArea::both()
-                .id_salt(("entity-tree", scene_id))
-                .show(ui, |ui| {
-                    show_rows(ui, &children, None, 0, selected, &mut clicked);
-                });
-            if let Some(entity) = clicked {
-                self.draft = Some(Draft::from(entity));
-            }
-        }
-        if add_root || add_child {
-            let parent = self.selected().filter(|_| add_child).map(str::to_owned);
-            return Some(EditCommand::CreateEntity {
-                scene: scene_id.to_owned(),
-                entity: self.new_entity(scene, parent),
-            });
-        }
-        None
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.tree
+            .index(id)
+            .is_some_and(|node| self.tree.is_hidden(node))
     }
 
-    pub fn inspector<'a>(
-        &mut self,
-        ui: &mut egui::Ui,
-        scene_id: &str,
-        scene: &EntityScene,
-        mesh_assets: impl Iterator<Item = &'a AssetId>,
-    ) -> Option<EditCommand> {
-        let draft = self.draft.as_mut()?;
-        let entity = find_entity(scene, &draft.id)?;
-        ui.push_id((scene_id, &entity.id), |ui| {
-            let mut command = None;
-            ui.label(RichText::new(&entity.id).monospace().color(ACCENT));
-            ui.label("Entity name");
-            let name = ui.text_edit_singleline(&mut draft.name);
-            let enter = name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            let name_changed = draft.name != entity.name;
-            let rename = ui.add_enabled(name_changed, egui::Button::new("Rename"));
-            if name_changed && (rename.clicked() || enter) {
-                command = Some(EditCommand::RenameEntity {
-                    scene: scene_id.to_owned(),
-                    entity: entity.id.clone(),
-                    name: draft.name.clone(),
-                });
-            }
-            ui.add_space(8.0);
-            ui.label("Parent");
-            if let Some(parent) = choose_parent(ui, scene, entity) {
-                command = Some(EditCommand::ReparentEntity {
-                    scene: scene_id.to_owned(),
-                    entity: entity.id.clone(),
+    pub fn selection_count(&self) -> usize {
+        self.active_selection().map_or(0, Selection::len)
+    }
+
+    pub fn selected_ids(&self) -> impl Iterator<Item = &str> {
+        let selection = self.active_selection();
+        let single = selection
+            .filter(|selection| selection.len() == 1)
+            .and_then(Selection::active)
+            .filter(|id| self.tree.index(id).is_some());
+        let multiple = selection.filter(|selection| selection.len() > 1);
+        single.into_iter().chain(
+            multiple
+                .into_iter()
+                .flat_map(|selection| self.tree.ids().filter(move |id| selection.contains(id))),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn scale_fixture(count: usize) -> (Self, EntityScene) {
+        const WORKSHOP_SIZE: usize = 100;
+        const WORKSTATION_SIZE: usize = 11;
+
+        let id = |index| format!("scale-entity-{index:06}");
+        let entities = (0..count)
+            .map(|index| {
+                let workshop = index / WORKSHOP_SIZE;
+                let offset = index % WORKSHOP_SIZE;
+                let root = index - offset;
+                let (name, parent) = if offset == 0 {
+                    (format!("Workshop {workshop}"), None)
+                } else {
+                    let branch = root + 1 + ((offset - 1) / WORKSTATION_SIZE) * WORKSTATION_SIZE;
+                    if branch == index {
+                        (format!("Workstation {index}"), Some(id(root)))
+                    } else if offset == WORKSHOP_SIZE - 1 && workshop % 25 == 24 {
+                        (format!("inspection-marker {index}"), Some(id(branch)))
+                    } else {
+                        (format!("Component {index}"), Some(id(branch)))
+                    }
+                };
+                Entity {
+                    id: id(index),
+                    name,
                     parent,
-                });
-            }
-            ui.label("Visual");
-            if let Some(visual) = choose_visual(ui, entity, mesh_assets) {
-                command = Some(EditCommand::SetEntityVisual {
-                    scene: scene_id.to_owned(),
-                    entity: entity.id.clone(),
-                    visual,
-                });
-            }
-            ui.add_space(8.0);
-            vector(
-                ui,
-                "Local translation",
-                &mut draft.transform.translation,
-                0.05,
-            );
-            vector(
-                ui,
-                "Local rotation (degrees)",
-                &mut draft.transform.rotation_degrees,
-                1.0,
-            );
-            vector(ui, "Local scale", &mut draft.transform.scale, 0.01);
-            if ui
-                .add_enabled(
-                    draft.transform != entity.transform,
-                    egui::Button::new("Apply transform"),
-                )
-                .clicked()
-            {
-                command = Some(EditCommand::SetEntityTransform {
-                    scene: scene_id.to_owned(),
-                    entity: entity.id.clone(),
-                    transform: draft.transform,
-                });
-            }
-            ui.add_space(8.0);
-            let leaf = !scene
-                .entities
-                .iter()
-                .any(|candidate| candidate.parent.as_deref() == Some(entity.id.as_str()));
-            if ui
-                .add_enabled(leaf, egui::Button::new("Delete entity"))
-                .on_disabled_hover_text("Move or delete its children first")
-                .clicked()
-            {
-                command = Some(EditCommand::DeleteEntity {
-                    scene: scene_id.to_owned(),
-                    entity: entity.id.clone(),
-                });
-            }
-            command
-        })
-        .inner
+                    transform: EntityTransform::default(),
+                    visual: None,
+                    components: Default::default(),
+                }
+            })
+            .collect();
+        let scene = EntityScene::new(entities);
+        let mut editor = Self::default();
+        editor.refresh("scale-hierarchy", Some(&scene), None);
+        (editor, scene)
     }
 
-    fn selected(&self) -> Option<&str> {
-        self.draft.as_ref().map(|draft| draft.id.as_str())
+    #[cfg(test)]
+    pub(super) fn scale_stats(&self) -> (usize, usize, usize) {
+        (
+            self.tree.rows().len(),
+            self.rows_drawn.len(),
+            self.tree.row_rebuilds(),
+        )
     }
 
-    fn new_entity(&mut self, scene: &EntityScene, parent: Option<String>) -> Entity {
+    pub fn set_filter(&mut self, filter: String) {
+        let current = self.tree.filter_mut();
+        if *current != filter {
+            *current = filter;
+            self.tree.rebuild_rows();
+        }
+    }
+
+    pub fn set_expanded(&mut self, id: &str, expanded: bool) -> bool {
+        let Some(node) = self
+            .tree
+            .index(id)
+            .filter(|&node| self.tree.has_children(node))
+        else {
+            return false;
+        };
+        if self.tree.is_collapsed(node) == expanded {
+            self.tree.toggle(node);
+        }
+        true
+    }
+
+    pub fn refresh(
+        &mut self,
+        scene_id: &str,
+        scene: Option<&EntityScene>,
+        preferred: Option<&str>,
+    ) {
+        if self.scene_id.as_deref() != Some(scene_id) {
+            self.scene_id = Some(scene_id.to_owned());
+            self.tree = Tree::default();
+            self.draft = None;
+            self.rename = None;
+            self.hierarchy_drag = None;
+            self.hierarchy_focus = None;
+            self.inspector.clear_edit();
+            self.reveal = None;
+        }
+        self.loaded = scene.is_some();
+        let Some(scene) = scene else {
+            self.tree = Tree::default();
+            self.clear_selection();
+            return;
+        };
+        self.tree.refresh(scene);
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|rename| !rename.matches(&self.tree))
+        {
+            self.rename = None;
+        }
+        if self
+            .reveal
+            .as_deref()
+            .is_some_and(|id| !self.tree.can_select(id))
+        {
+            self.reveal = None;
+        }
+        let selection = self
+            .selection
+            .entry(scene_id.to_owned())
+            .or_insert_with(|| {
+                let mut selection = Selection::default();
+                selection.replace(self.tree.first_root());
+                selection
+            });
+        selection.reconcile(&self.tree);
+        if let Some(id) = preferred.filter(|id| self.tree.can_select(id)) {
+            selection.replace(Some(id));
+            self.reveal_selected();
+        }
+        self.sync_draft(scene);
+    }
+
+    pub fn select_entity(
+        &mut self,
+        scene_id: &str,
+        scene: &EntityScene,
+        id: Option<&str>,
+        additive: bool,
+    ) -> bool {
+        if self.scene_id.as_deref() != Some(scene_id) || !self.loaded {
+            return false;
+        }
+        if let Some(id) = id {
+            if self.tree.entity(scene, id).is_none()
+                || !self.tree.can_select(id)
+                || scene.editor_state(id).locked
+            {
+                return false;
+            }
+            self.select_row(scene, id, additive, false);
+            self.reveal_selected();
+        } else {
+            self.clear_selection();
+        }
+        true
+    }
+
+    fn active_selection(&self) -> Option<&Selection> {
+        self.selection.get(self.scene_id.as_deref()?)
+    }
+
+    fn active_selection_mut(&mut self) -> Option<&mut Selection> {
+        self.selection.get_mut(self.scene_id.as_deref()?)
+    }
+
+    fn ensure_scene(&mut self, scene_id: &str, scene: &EntityScene) {
+        if !self.loaded || self.scene_id.as_deref() != Some(scene_id) {
+            self.refresh(scene_id, Some(scene), None);
+        }
+    }
+
+    fn select_row(&mut self, scene: &EntityScene, id: &str, additive: bool, range: bool) {
+        if self.tree.can_select(id)
+            && self.tree.entity(scene, id).is_some()
+            && let Some(selection) = self
+                .scene_id
+                .as_deref()
+                .and_then(|scene_id| self.selection.get_mut(scene_id))
+        {
+            self.rename = None;
+            selection.select(&self.tree, id, additive, range);
+            self.sync_draft(scene);
+        }
+    }
+
+    pub fn reveal_selected(&mut self) {
+        let Some(id) = self.selected().map(str::to_owned) else {
+            return;
+        };
+        self.tree.reveal(&id);
+        self.reveal = Some(id);
+    }
+
+    fn sync_draft(&mut self, scene: &EntityScene) {
+        self.inspector.cancel_drag();
+        let Some(entity) = self.selected().and_then(|id| self.tree.entity(scene, id)) else {
+            self.draft = None;
+            self.inspector.clear_edit();
+            return;
+        };
+        let selection: Vec<_> = self.selected_ids().map(str::to_owned).collect();
+        let mixed_name = selection.iter().any(|id| {
+            self.tree
+                .entity(scene, id)
+                .is_some_and(|other| other.name != entity.name)
+        });
+        match self
+            .draft
+            .as_mut()
+            .filter(|draft| draft.id == entity.id && draft.selection == selection)
+        {
+            Some(draft) => {
+                if draft.source_name != entity.name || draft.mixed_name != mixed_name {
+                    if mixed_name {
+                        draft.name.clear();
+                    } else {
+                        draft.name.clone_from(&entity.name);
+                    }
+                    draft.source_name.clone_from(&entity.name);
+                    draft.mixed_name = mixed_name;
+                }
+                for field in EntityTransformField::ALL {
+                    let source = field.values(&draft.source_transform);
+                    let current = field.values(&entity.transform);
+                    let values = field.values_mut(&mut draft.transform);
+                    for (axis, (&before, &after)) in source.iter().zip(current).enumerate() {
+                        if before.to_bits() != after.to_bits() {
+                            values[axis] = after;
+                        }
+                    }
+                }
+                draft.source_transform = entity.transform;
+            }
+            None => {
+                self.inspector.clear_edit();
+                self.draft = Some(Draft::new(entity, selection, mixed_name));
+            }
+        }
+    }
+
+    fn new_entity(&mut self, parent: Option<String>) -> Entity {
         let mut transform = EntityTransform::default();
         if parent.is_some() {
             transform.translation[1] = 1.5;
@@ -192,148 +367,16 @@ impl EntityEditor {
         loop {
             self.next_id += 1;
             let id = format!("entity-{}", self.next_id);
-            if find_entity(scene, &id).is_none() {
+            if self.tree.index(&id).is_none() {
                 return Entity {
                     id,
                     name: format!("Cube {}", self.next_id),
                     parent,
                     transform,
                     visual: Some(EntityVisual::Cube),
+                    components: Default::default(),
                 };
             }
         }
     }
-}
-
-fn find_entity<'a>(scene: &'a EntityScene, id: &str) -> Option<&'a Entity> {
-    scene.entities.iter().find(|entity| entity.id == id)
-}
-
-fn show_rows<'a>(
-    ui: &mut egui::Ui,
-    children: &HashMap<Option<&'a str>, Vec<&'a Entity>>,
-    parent: Option<&'a str>,
-    depth: u32,
-    selected: Option<&str>,
-    clicked: &mut Option<&'a Entity>,
-) {
-    let Some(siblings) = children.get(&parent) else {
-        return;
-    };
-    for &entity in siblings {
-        let id = entity.id.as_str();
-        ui.push_id(id, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(14.0 * depth as f32);
-                if ui
-                    .add_sized(
-                        [ui.available_width().max(76.0), 22.0],
-                        egui::Button::new(&entity.name)
-                            .truncate()
-                            .selected(selected == Some(id)),
-                    )
-                    .on_hover_ui(|ui| {
-                        ui.label(&entity.name);
-                        ui.monospace(id);
-                    })
-                    .clicked()
-                    && selected != Some(id)
-                {
-                    *clicked = Some(entity);
-                }
-            });
-        });
-        show_rows(ui, children, Some(id), depth + 1, selected, clicked);
-    }
-}
-
-fn choose_parent(
-    ui: &mut egui::Ui,
-    scene: &EntityScene,
-    entity: &Entity,
-) -> Option<Option<String>> {
-    let current = entity.parent.as_deref();
-    let current_name = current
-        .and_then(|id| find_entity(scene, id))
-        .map_or("Root", |parent| &parent.name);
-    let mut selected = current;
-    egui::ComboBox::from_id_salt("parent")
-        .selected_text(current_name)
-        .truncate()
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut selected, None, "Root");
-            for candidate in &scene.entities {
-                if !in_subtree(scene, candidate, &entity.id) {
-                    ui.selectable_value(
-                        &mut selected,
-                        Some(candidate.id.as_str()),
-                        &candidate.name,
-                    )
-                    .on_hover_text(&candidate.id);
-                }
-            }
-        });
-    (selected != current).then(|| selected.map(str::to_owned))
-}
-
-fn in_subtree<'a>(scene: &'a EntityScene, mut candidate: &'a Entity, root: &str) -> bool {
-    loop {
-        if candidate.id == root {
-            return true;
-        }
-        let Some(parent) = candidate
-            .parent
-            .as_deref()
-            .and_then(|id| find_entity(scene, id))
-        else {
-            return false;
-        };
-        candidate = parent;
-    }
-}
-
-fn choose_visual<'a>(
-    ui: &mut egui::Ui,
-    entity: &Entity,
-    mesh_assets: impl Iterator<Item = &'a AssetId>,
-) -> Option<Option<EntityVisual>> {
-    let current = entity.visual.as_ref();
-    let label = match current {
-        None => "None",
-        Some(EntityVisual::Cube) => "Cube",
-        Some(EntityVisual::Mesh { asset }) => asset.as_str(),
-    };
-    egui::ComboBox::from_id_salt("visual")
-        .selected_text(label)
-        .truncate()
-        .show_ui(ui, |ui| {
-            if ui.selectable_label(current.is_none(), "None").clicked() && current.is_some() {
-                return Some(None);
-            }
-            let cube = matches!(current, Some(EntityVisual::Cube));
-            if ui.selectable_label(cube, "Cube").clicked() && !cube {
-                return Some(Some(EntityVisual::Cube));
-            }
-            for asset in mesh_assets {
-                let active =
-                    matches!(current, Some(EntityVisual::Mesh { asset: id }) if id == asset);
-                if ui.selectable_label(active, asset.as_str()).clicked() && !active {
-                    return Some(Some(EntityVisual::Mesh {
-                        asset: asset.clone(),
-                    }));
-                }
-            }
-            None
-        })
-        .inner
-        .flatten()
-}
-
-fn vector(ui: &mut egui::Ui, label: &str, values: &mut [f32; 3], speed: f64) {
-    ui.label(label);
-    ui.horizontal(|ui| {
-        for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(values) {
-            ui.add(egui::DragValue::new(value).prefix(axis).speed(speed));
-        }
-    });
 }

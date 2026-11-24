@@ -1,6 +1,6 @@
 use glam::Vec2;
 use rapier::math::{Pose, Vector};
-use rapier::prelude::{ColliderBuilder, RigidBody};
+use rapier::prelude::{ColliderBuilder, GenericJoint, RevoluteJointBuilder, RigidBody};
 use rapier2d as rapier;
 
 use crate::{BodyHandle, BodyKind, PhysicsError, ShapeHandle};
@@ -29,8 +29,23 @@ pub struct BodyState2d {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shape2d {
-    Box { half_extents: Vec2 },
-    Ball { radius: f32 },
+    Box {
+        half_extents: Vec2,
+    },
+    Ball {
+        radius: f32,
+    },
+    /// Local Y axis. Half height excludes the two round caps.
+    Capsule {
+        half_height: f32,
+        radius: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HingeDesc2d {
+    pub local_anchors: [Vec2; 2],
+    pub contacts_enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,6 +59,7 @@ pub struct RayHit2d {
 
 use BodyDesc2d as BodyDesc;
 use BodyState2d as BodyState;
+use HingeDesc2d as Hinge;
 use RayHit2d as RayHit;
 use Shape2d as Shape;
 use Vec2 as VecN;
@@ -73,6 +89,18 @@ fn state(body: &RigidBody) -> BodyState {
     }
 }
 
+fn hinge(desc: Hinge) -> Result<GenericJoint, PhysicsError> {
+    let [first, second] = desc.local_anchors;
+    if !first.is_finite() || !second.is_finite() {
+        return Err(PhysicsError::InvalidJoint);
+    }
+    Ok(RevoluteJointBuilder::new()
+        .local_anchor1(to_backend(first))
+        .local_anchor2(to_backend(second))
+        .contacts_enabled(desc.contacts_enabled)
+        .into())
+}
+
 fn collider(shape: Shape) -> Result<ColliderBuilder, PhysicsError> {
     match shape {
         Shape::Box { half_extents }
@@ -82,6 +110,14 @@ fn collider(shape: Shape) -> Result<ColliderBuilder, PhysicsError> {
         }
         Shape::Ball { radius } if radius.is_finite() && radius > 0.0 => {
             Ok(ColliderBuilder::ball(radius))
+        }
+        Shape::Capsule {
+            half_height,
+            radius,
+        } if crate::valid_axial_shape(half_height, radius)
+            && (half_height + radius).is_finite() =>
+        {
+            Ok(ColliderBuilder::capsule_y(half_height, radius))
         }
         _ => Err(PhysicsError::InvalidShape),
     }

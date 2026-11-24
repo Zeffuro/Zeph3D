@@ -1,0 +1,575 @@
+mod decal;
+mod references;
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Write};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+
+pub use decal::PROJECTED_DECAL_ID;
+pub(crate) use decal::ProjectedDecal;
+pub use references::SHARED_VISUAL_ID;
+use references::{SHARED_VISUAL_DESCRIPTOR, SHARED_VISUAL_V1, SharedVisual};
+
+pub const VISUAL_OFFSET_ID: &str = "zeph/visual-offset";
+const MAX_ID_BYTES: usize = 96;
+pub(crate) const MAX_COMPONENTS: usize = 16;
+const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+const MAX_PAYLOAD_DEPTH: usize = 8;
+const MAX_PAYLOAD_NODES: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ComponentValue {
+    Bool(bool),
+    Number(f32),
+    Reference(String),
+    Unset,
+}
+
+pub type ComponentFieldEdits = BTreeMap<String, Option<ComponentValue>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ComponentFieldKind {
+    Bool,
+    Number {
+        min: f32,
+        max: f32,
+        units: &'static str,
+    },
+    Asset {
+        namespace: &'static str,
+    },
+    Entity,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ComponentField {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub kind: ComponentFieldKind,
+    pub default: ComponentValue,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ComponentDescriptor {
+    pub id: &'static str,
+    pub version: u32,
+    pub label: &'static str,
+    pub fields: &'static [ComponentField],
+    #[serde(skip)]
+    decode: fn(&Map<String, Value>) -> Result<DecodedComponent>,
+    #[serde(skip)]
+    migrate_from: Option<fn(&mut AuthoredComponent) -> bool>,
+}
+
+const fn axis(id: &'static str, label: &'static str) -> ComponentField {
+    ComponentField {
+        id,
+        label,
+        kind: ComponentFieldKind::Number {
+            min: -64.0,
+            max: 64.0,
+            units: "scene units",
+        },
+        default: ComponentValue::Number(0.0),
+    }
+}
+
+const VISUAL_OFFSET_FIELDS: [ComponentField; 4] = [
+    ComponentField {
+        id: "enabled",
+        label: "Enabled",
+        kind: ComponentFieldKind::Bool,
+        default: ComponentValue::Bool(true),
+    },
+    axis("x", "X"),
+    axis("y", "Y"),
+    axis("z", "Z"),
+];
+
+static DESCRIPTORS: [ComponentDescriptor; 3] = [
+    ComponentDescriptor {
+        id: VISUAL_OFFSET_ID,
+        version: 1,
+        label: "Visual Offset",
+        fields: &VISUAL_OFFSET_FIELDS,
+        decode: decode_visual_offset,
+        migrate_from: None,
+    },
+    SHARED_VISUAL_DESCRIPTOR,
+    decal::DESCRIPTOR,
+];
+
+pub fn descriptors() -> &'static [ComponentDescriptor] {
+    &DESCRIPTORS
+}
+
+pub fn descriptor(id: &str) -> Option<&'static ComponentDescriptor> {
+    descriptors().iter().find(|schema| schema.id == id)
+}
+
+fn versioned_descriptor(id: &str, version: u32) -> Option<&'static ComponentDescriptor> {
+    if id == SHARED_VISUAL_ID && version == SHARED_VISUAL_V1.version {
+        return Some(&SHARED_VISUAL_V1);
+    }
+    descriptor(id).filter(|schema| schema.version == version)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthoredComponent {
+    #[serde(rename = "type")]
+    id: String,
+    version: u32,
+    #[serde(default)]
+    fields: Map<String, Value>,
+    #[serde(default = "required_by_default")]
+    required: bool,
+}
+
+fn required_by_default() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DecodedComponent {
+    Opaque,
+    VisualOffset([f32; 3]),
+    SharedVisual(Arc<SharedVisual>),
+    ProjectedDecal(Arc<ProjectedDecal>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentRecord {
+    authored: Arc<AuthoredComponent>,
+    decoded: DecodedComponent,
+}
+
+impl Serialize for ComponentRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.authored.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ComponentRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let authored = AuthoredComponent::deserialize(deserializer)?;
+        Self::new(authored).map_err(serde::de::Error::custom)
+    }
+}
+
+impl ComponentRecord {
+    fn new(authored: AuthoredComponent) -> Result<Self> {
+        validate_id(&authored.id)?;
+        ensure!(
+            authored.version > 0,
+            "component {:?} schema version must be positive",
+            authored.id
+        );
+        let decode = || {
+            validate_payload(&authored.fields)?;
+            match versioned_descriptor(&authored.id, authored.version) {
+                Some(schema) => (schema.decode)(&authored.fields),
+                None => Ok(DecodedComponent::Opaque),
+            }
+        };
+        let decoded = decode().map_err(|error| {
+            anyhow::anyhow!(
+                "component {:?} version {}: {error}",
+                authored.id,
+                authored.version
+            )
+        })?;
+        Ok(Self {
+            authored: Arc::new(authored),
+            decoded,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.authored.id
+    }
+
+    pub fn version(&self) -> u32 {
+        self.authored.version
+    }
+
+    pub fn required(&self) -> bool {
+        self.authored.required
+    }
+
+    pub fn descriptor(&self) -> Option<&'static ComponentDescriptor> {
+        versioned_descriptor(self.id(), self.version())
+    }
+
+    pub fn fields(&self) -> &Map<String, Value> {
+        &self.authored.fields
+    }
+
+    pub fn has_authored_field(&self, id: &str) -> bool {
+        self.fields().contains_key(self.field_id(id))
+    }
+
+    pub fn field(&self, field: &ComponentField) -> ComponentValue {
+        self.fields()
+            .get(self.field_id(field.id))
+            .and_then(|value| field.decode(value).ok())
+            .unwrap_or_else(|| field.default.clone())
+    }
+
+    fn field_id<'a>(&self, id: &'a str) -> &'a str {
+        if self.id() == SHARED_VISUAL_ID {
+            return references::shared_visual_field_id(self.version(), id);
+        }
+        id
+    }
+
+    pub(crate) fn migrated(&self) -> Result<Option<Self>> {
+        let Some(schema) = descriptor(self.id()).filter(|schema| schema.version > self.version())
+        else {
+            return Ok(None);
+        };
+        let Some(migrate) = schema.migrate_from else {
+            return Ok(None);
+        };
+        let mut candidate = (*self.authored).clone();
+        if !migrate(&mut candidate) {
+            return Ok(None);
+        }
+        candidate.version = schema.version;
+        Self::new(candidate).map(Some)
+    }
+}
+
+impl ComponentField {
+    fn decode(&self, value: &Value) -> Result<ComponentValue> {
+        let id = self.id;
+        match self.kind {
+            ComponentFieldKind::Bool => value
+                .as_bool()
+                .map(ComponentValue::Bool)
+                .with_context(|| format!("field {id:?} must be a boolean")),
+            ComponentFieldKind::Number { min, max, units } => {
+                let number = value.as_f64().with_context(|| {
+                    format!("field {id:?} must be a number in {min}..={max} {units}")
+                })?;
+                ensure!(
+                    (f64::from(min)..=f64::from(max)).contains(&number),
+                    "field {id:?} must be a finite number in {min}..={max} {units}"
+                );
+                Ok(ComponentValue::Number(number as f32))
+            }
+            ComponentFieldKind::Asset { namespace } => Ok(self
+                .decode_asset(value, namespace)?
+                .map_or(ComponentValue::Unset, |asset| {
+                    ComponentValue::Reference(asset.into())
+                })),
+            ComponentFieldKind::Entity => Ok(self
+                .decode_entity_reference(value)?
+                .map_or(ComponentValue::Unset, |id| {
+                    ComponentValue::Reference(id.to_owned())
+                })),
+        }
+    }
+}
+
+fn decode_visual_offset(fields: &Map<String, Value>) -> Result<DecodedComponent> {
+    let mut values = VISUAL_OFFSET_FIELDS.map(|field| field.default);
+    for (id, value) in fields {
+        let index = VISUAL_OFFSET_FIELDS
+            .iter()
+            .position(|field| field.id == id)
+            .with_context(|| format!("unknown field {id:?}; use enabled, x, y or z"))?;
+        values[index] = VISUAL_OFFSET_FIELDS[index].decode(value)?;
+    }
+    let [
+        ComponentValue::Bool(enabled),
+        ComponentValue::Number(x),
+        ComponentValue::Number(y),
+        ComponentValue::Number(z),
+    ] = values
+    else {
+        unreachable!("visual offset schema has invalid default types")
+    };
+    Ok(DecodedComponent::VisualOffset(if enabled {
+        [x, y, z]
+    } else {
+        [0.0; 3]
+    }))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ComponentSet(Vec<ComponentRecord>);
+
+impl<'de> Deserialize<'de> for ComponentSet {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let components = Self(Vec::deserialize(deserializer)?);
+        components.validate().map_err(serde::de::Error::custom)?;
+        Ok(components)
+    }
+}
+
+impl ComponentSet {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ComponentRecord> {
+        self.0.iter()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ComponentRecord> {
+        self.iter().find(|record| record.id() == id)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.0.len() <= MAX_COMPONENTS,
+            "an entity may have at most {MAX_COMPONENTS} components"
+        );
+        for (index, record) in self.0.iter().enumerate() {
+            ensure!(
+                !self.0[..index]
+                    .iter()
+                    .any(|earlier| earlier.id() == record.id()),
+                "duplicate component type {:?}",
+                record.id()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_runtime(&self) -> Result<()> {
+        for record in self.iter() {
+            if record.required() && record.decoded == DecodedComponent::Opaque {
+                bail!(
+                    "required component {:?} schema version {} is unavailable; use a build that supports it or remove the component",
+                    record.id(),
+                    record.version()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_present(&mut self, id: &str, present: bool) -> Result<()> {
+        let registered = descriptor(id);
+        if let Some(record) = self.get(id) {
+            if present {
+                ensure!(
+                    record.descriptor().is_some(),
+                    "component {id:?} schema version {} is unavailable",
+                    record.version()
+                );
+            } else {
+                self.replace(id, None);
+            }
+            return Ok(());
+        }
+        let schema =
+            registered.with_context(|| format!("component type {id:?} is not registered"))?;
+        if present {
+            ensure!(
+                self.0.len() < MAX_COMPONENTS,
+                "an entity may have at most {MAX_COMPONENTS} components"
+            );
+            let record = ComponentRecord::new(AuthoredComponent {
+                id: schema.id.to_owned(),
+                version: schema.version,
+                fields: Map::new(),
+                required: true,
+            })?;
+            self.0.push(record);
+        }
+        Ok(())
+    }
+
+    pub fn set_field(
+        &mut self,
+        id: &str,
+        field_id: &str,
+        value: Option<ComponentValue>,
+    ) -> Result<()> {
+        self.edit_fields(id, [(field_id, value.as_ref())].into_iter())
+    }
+
+    pub fn set_fields(&mut self, id: &str, fields: &ComponentFieldEdits) -> Result<()> {
+        self.edit_fields(
+            id,
+            fields
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_ref())),
+        )
+    }
+
+    fn edit_fields<'a>(
+        &mut self,
+        id: &str,
+        edits: impl ExactSizeIterator<Item = (&'a str, Option<&'a ComponentValue>)>,
+    ) -> Result<()> {
+        let record = self
+            .get(id)
+            .with_context(|| format!("component {id:?} is absent"))?;
+        let schema = record.descriptor().with_context(|| {
+            format!(
+                "component {id:?} schema version {} is unavailable",
+                record.version()
+            )
+        })?;
+        ensure!(
+            edits.len() != 0 && edits.len() <= schema.fields.len(),
+            "component {id:?} expects 1 to {} field edits",
+            schema.fields.len()
+        );
+        let mut seen = (edits.len() > 1).then(HashSet::new);
+        let mut authored = None;
+        for (requested, value) in edits {
+            let field_id = record.field_id(requested);
+            ensure!(
+                seen.as_mut().is_none_or(|seen| seen.insert(field_id)),
+                "component {id:?} edits field {field_id:?} more than once"
+            );
+            let field = schema
+                .fields
+                .iter()
+                .find(|field| field.id == field_id)
+                .with_context(|| format!("unknown field {requested:?} on component {id:?}"))?;
+            let replacement = if let Some(value) = value {
+                ensure!(
+                    !matches!(value, ComponentValue::Number(number) if !number.is_finite()),
+                    "component {id:?}: field {field_id:?} must have a finite value"
+                );
+                let json = serde_json::to_value(value)?;
+                field
+                    .decode(&json)
+                    .map_err(|error| anyhow::anyhow!("component {id:?}: {error}"))?;
+                if matches!(value, ComponentValue::Unset) {
+                    None
+                } else if record.field(field) == *value {
+                    continue;
+                } else {
+                    Some(json)
+                }
+            } else {
+                None
+            };
+            if replacement.is_none() && !record.has_authored_field(field_id) {
+                continue;
+            }
+            let draft = authored.get_or_insert_with(|| (*record.authored).clone());
+            if let Some(json) = replacement {
+                draft.fields.insert(field_id.to_owned(), json);
+            } else {
+                draft.fields.remove(field_id);
+            }
+        }
+        if let Some(authored) = authored {
+            let replacement = ComponentRecord::new(authored)?;
+            self.replace(id, Some(replacement));
+        }
+        Ok(())
+    }
+
+    pub fn replace(&mut self, id: &str, replacement: Option<ComponentRecord>) {
+        if let Some(replacement) = &replacement {
+            assert_eq!(id, replacement.id());
+        }
+        if let Some(index) = self.0.iter().position(|record| record.id() == id) {
+            match replacement {
+                Some(replacement) => self.0[index] = replacement,
+                None => {
+                    self.0.remove(index);
+                }
+            }
+        } else if let Some(replacement) = replacement {
+            self.0.push(replacement);
+        }
+    }
+
+    pub fn visual_offset(&self) -> [f32; 3] {
+        self.iter()
+            .find_map(|record| match record.decoded {
+                DecodedComponent::VisualOffset(offset) => Some(offset),
+                _ => None,
+            })
+            .unwrap_or([0.0; 3])
+    }
+}
+
+pub(crate) fn validate_id(id: &str) -> Result<()> {
+    ensure!(
+        id.len() <= MAX_ID_BYTES,
+        "component type exceeds {MAX_ID_BYTES} bytes"
+    );
+    let valid_segment = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+    };
+    ensure!(
+        id.split_once('/')
+            .is_some_and(|(namespace, name)| valid_segment(namespace) && valid_segment(name)),
+        "invalid component type {id:?}; expected a lowercase namespace/name identifier"
+    );
+    Ok(())
+}
+
+fn validate_payload(fields: &Map<String, Value>) -> Result<()> {
+    fn visit(value: &Value, depth: usize, nodes: &mut usize) -> Result<()> {
+        ensure!(
+            depth <= MAX_PAYLOAD_DEPTH,
+            "field data exceeds {MAX_PAYLOAD_DEPTH} levels"
+        );
+        *nodes += 1;
+        ensure!(
+            *nodes <= MAX_PAYLOAD_NODES,
+            "field data exceeds {MAX_PAYLOAD_NODES} values"
+        );
+        match value {
+            Value::Array(values) => {
+                for value in values {
+                    visit(value, depth + 1, nodes)?;
+                }
+            }
+            Value::Object(object) => {
+                for value in object.values() {
+                    visit(value, depth + 1, nodes)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut nodes = 0;
+    for value in fields.values() {
+        visit(value, 1, &mut nodes)?;
+    }
+    serde_json::to_writer(PayloadBudget(MAX_PAYLOAD_BYTES), fields)?;
+    Ok(())
+}
+
+struct PayloadBudget(usize);
+
+impl Write for PayloadBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
+            io::Error::other(format!("field data exceeds {MAX_PAYLOAD_BYTES} JSON bytes"))
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

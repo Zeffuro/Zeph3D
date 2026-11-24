@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
+serde.workspace = true
 tempfile.workspace = true
 zeph-asset.workspace = true
 zeph-fs.workspace = true

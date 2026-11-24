@@ -8,20 +8,38 @@ use std::{env, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use eframe::{egui, egui_wgpu, wgpu};
-use zeph_render::editing::EditSession;
 
-const HELP: &str = "Usage: zeph-editor <project-dir>";
+const HELP: &str = "Usage: zeph-editor [--state-dir DIRECTORY] [--control-stdio | --control-live] <project-dir-or-manifest>";
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let root = args.next().context(HELP)?;
-    if root == "--help" || root == "-h" {
+    let mut first = args.next().context(HELP)?;
+    let state_directory = if first == "--state-dir" {
+        let path = std::path::absolute(PathBuf::from(args.next().context(HELP)?))?;
+        first = args.next().context(HELP)?;
+        Some(path)
+    } else {
+        None
+    };
+    if first == "--help" || first == "-h" {
         println!("{HELP}");
         return Ok(());
     }
+    let headless = first == "--control-stdio";
+    let live_control = first == "--control-live";
+    let root = if headless || live_control {
+        args.next().context(HELP)?
+    } else {
+        first
+    };
     ensure!(args.next().is_none(), "{HELP}");
     let root = PathBuf::from(root);
-    let session = EditSession::load(&root)?;
+    let (document, session) = editor::Document::load(&root)?;
+    let root = document.root().to_owned();
+    if headless {
+        return editor::run_control(document, session, &root, state_directory);
+    }
+    let state_directory = state_directory.or_else(editor::default_state_directory);
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1370.0, 850.0])
@@ -33,15 +51,25 @@ fn main() -> Result<()> {
         let defaults = Arc::clone(&setup.device_descriptor);
         setup.device_descriptor = Arc::new(move |adapter| {
             let mut descriptor = defaults(adapter);
-            descriptor.required_features |=
-                adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+            descriptor.required_features |= adapter.features()
+                & (wgpu::Features::TEXTURE_COMPRESSION_BC
+                    | wgpu::Features::INDIRECT_FIRST_INSTANCE
+                    | wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
             descriptor
         });
     }
     eframe::run_native(
         "Zeph3D Editor",
         options,
-        Box::new(move |context| Ok(Box::new(editor::EditorApp::new(context, session, &root)))),
+        Box::new(move |context| {
+            let mut app =
+                editor::EditorApp::new(context, document, session, &root, state_directory);
+            if live_control {
+                app.enable_stdio_control(context.egui_ctx.clone());
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|error| anyhow!("{error}"))
 }

@@ -1,0 +1,64 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use eframe::egui;
+
+use super::{EditorApp, ExportAction};
+use crate::editor::exporter::Request;
+
+impl EditorApp {
+    pub(in crate::editor) fn start_export(&mut self, request: Request) -> Result<()> {
+        ensure!(
+            !self.close_after_export && !self.confirm_close,
+            "Finish closing the editor before starting an export"
+        );
+        ensure!(!self.exporter.is_busy(), "An export job is already running");
+        ensure!(
+            !self.editor.session.has_active_transaction(),
+            "Finish or cancel the current edit before exporting"
+        );
+        let document = self
+            .editor
+            .document
+            .as_ref()
+            .context("No document is open")?;
+        self.editor
+            .session
+            .validate_runtime_ui_sources(document.root())?;
+        self.exporter.start(
+            document.path().to_path_buf(),
+            self.editor.session.manifest_json()?,
+            self.editor.session.revision(),
+            request,
+        )
+    }
+
+    pub(super) fn poll_export(&mut self, ctx: &egui::Context) {
+        self.exporter.poll();
+        if self.exporter.is_busy() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if std::mem::take(&mut self.close_after_export) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.exporter.player_running() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    pub(super) fn dispatch_export_action(&mut self, action: ExportAction) {
+        let result = match action {
+            ExportAction::Start(request) => self.start_export(request),
+            ExportAction::Cancel => {
+                self.exporter.cancel();
+                Ok(())
+            }
+            ExportAction::Launch(request) => self.exporter.launch(request),
+            ExportAction::StopPlayer => {
+                self.exporter.stop_player();
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            self.exporter.record_error(error);
+        }
+    }
+}

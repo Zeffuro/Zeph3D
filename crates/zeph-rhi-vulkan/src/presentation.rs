@@ -5,10 +5,12 @@ use ash::vk;
 use zeph_rhi::{AntiAliasing, Extent};
 
 use crate::{
+    ascii::{AsciiOutput, AsciiPass, CELL_FORMAT, cell_extent},
     context::Gpu,
     multisample::{self, RasterTargets},
     pipeline::BasicPipelines,
     target::{Destination, DrawTarget},
+    texture::TextureBindings,
     wsi::WsiSubmission,
 };
 
@@ -37,6 +39,7 @@ pub(crate) struct Presentation {
     pub images: Vec<SwapImage>,
     pub anti_aliasing: AntiAliasing,
     raster: RasterTargets,
+    ascii: Option<AsciiPass>,
     pub pipelines: BasicPipelines,
     gpu: Rc<Gpu>,
 }
@@ -44,12 +47,41 @@ pub(crate) struct Presentation {
 impl Presentation {
     pub fn target(&self, image: &SwapImage) -> DrawTarget<'_> {
         DrawTarget {
-            extent: self.extent,
-            color: image.image,
-            color_view: image.view,
+            extent: self.scene_extent(),
+            format: self.scene_format(),
+            color: self
+                .ascii
+                .as_ref()
+                .map_or(image.image, |pass| pass.cells.handle),
+            color_view: self
+                .ascii
+                .as_ref()
+                .map_or(image.view, |pass| pass.cells.view),
             raster: &self.raster,
             pipelines: &self.pipelines,
             destination: Destination::Present(image.rendered),
+            ascii: self.ascii.as_ref().map(|pass| AsciiOutput {
+                image: image.image,
+                view: image.view,
+                extent: self.extent,
+                pass,
+            }),
+        }
+    }
+
+    pub fn scene_extent(&self) -> vk::Extent2D {
+        if self.ascii.is_some() {
+            cell_extent(self.extent)
+        } else {
+            self.extent
+        }
+    }
+
+    pub fn scene_format(&self) -> vk::SurfaceFormatKHR {
+        if self.ascii.is_some() {
+            CELL_FORMAT
+        } else {
+            self.format
         }
     }
 
@@ -57,6 +89,7 @@ impl Presentation {
         gpu: &Gpu,
         extent: Extent,
         requested: AntiAliasing,
+        ascii: Option<zeph_rhi::ascii::Source>,
     ) -> Result<AntiAliasing> {
         if requested == AntiAliasing::Off {
             return Ok(AntiAliasing::Off);
@@ -66,15 +99,23 @@ impl Presentation {
             return Ok(AntiAliasing::Off);
         }
         let format = select_format(&gpu.surface_formats()?).context("no Vulkan surface formats")?;
-        multisample::negotiate(gpu, format.format, extent, requested)
+        let (extent, format) = scene_target(extent, format, ascii.is_some());
+        multisample::negotiate_with_depth_sampling(
+            gpu,
+            format.format,
+            extent,
+            requested,
+            ascii == Some(zeph_rhi::ascii::Source::Depth),
+        )
     }
 
     pub fn new(
         gpu: Rc<Gpu>,
         extent: Extent,
         old: vk::SwapchainKHR,
-        texture_layout: vk::DescriptorSetLayout,
+        bindings: &TextureBindings,
         requested: AntiAliasing,
+        ascii: Option<zeph_rhi::ascii::Source>,
     ) -> Result<Option<Self>> {
         let caps = gpu.surface_capabilities()?;
         let extent = surface_extent(&caps, extent);
@@ -82,7 +123,15 @@ impl Presentation {
             return Ok(None);
         }
         let format = select_format(&gpu.surface_formats()?).context("no Vulkan surface formats")?;
-        let anti_aliasing = multisample::negotiate(&gpu, format.format, extent, requested)?;
+        let (scene_extent, scene_format) = scene_target(extent, format, ascii.is_some());
+        let sampled_depth = ascii == Some(zeph_rhi::ascii::Source::Depth);
+        let anti_aliasing = multisample::negotiate_with_depth_sampling(
+            &gpu,
+            scene_format.format,
+            scene_extent,
+            requested,
+            sampled_depth,
+        )?;
         let mut count = caps.min_image_count.saturating_add(1);
         if caps.max_image_count != 0 {
             count = count.min(caps.max_image_count);
@@ -97,8 +146,24 @@ impl Presentation {
         .find(|&alpha| caps.supported_composite_alpha.contains(alpha))
         .context("no Vulkan surface alpha modes")?;
         let pipelines =
-            BasicPipelines::new(gpu.clone(), format.format, texture_layout, anti_aliasing)?;
-        let raster = RasterTargets::new(gpu.clone(), extent, format.format, anti_aliasing)?;
+            BasicPipelines::new(gpu.clone(), scene_format.format, bindings, anti_aliasing)?;
+        let raster = RasterTargets::with_depth_sampling(
+            gpu.clone(),
+            scene_extent,
+            scene_format.format,
+            anti_aliasing,
+            sampled_depth,
+        )?;
+        let ascii = ascii
+            .map(|_| {
+                AsciiPass::new(
+                    gpu.clone(),
+                    scene_extent,
+                    format.format,
+                    sampled_depth.then_some((raster.depth.view, anti_aliasing)),
+                )
+            })
+            .transpose()?;
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(gpu.surface_handle())
             .min_image_count(count)
@@ -122,6 +187,7 @@ impl Presentation {
             images: Vec::new(),
             anti_aliasing,
             raster,
+            ascii,
             pipelines,
             gpu,
         };
@@ -165,6 +231,18 @@ impl Presentation {
             }
         }
         first_error
+    }
+}
+
+fn scene_target(
+    extent: vk::Extent2D,
+    format: vk::SurfaceFormatKHR,
+    ascii: bool,
+) -> (vk::Extent2D, vk::SurfaceFormatKHR) {
+    if ascii {
+        (cell_extent(extent), CELL_FORMAT)
+    } else {
+        (extent, format)
     }
 }
 

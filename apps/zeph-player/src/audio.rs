@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use zeph_audio::{CHANNELS, Engine, Mode, SAMPLE_RATE, SourceId, SourceParams};
+use zeph_audio::{CHANNELS, Engine, Mode, Playback, SAMPLE_RATE, SourceId, SourceParams};
 use zeph_render::{Project, Scene, SceneAudio};
 
 use crate::capture::parent;
@@ -123,7 +123,7 @@ impl LiveAudio {
         if matches!(self, Self::Idle)
             && let Some(audio) = scene.audio()
         {
-            match Playback::new(project, audio) {
+            match open_playback(project, audio) {
                 Ok(playback) => *self = Self::Active(Box::new(playback)),
                 Err(error) => self.disable(error),
             }
@@ -131,15 +131,10 @@ impl LiveAudio {
     }
 
     pub fn update(&mut self, scene: &Scene, elapsed: Duration, running: bool) {
-        if let (Self::Active(playback), Some(audio)) = (&mut *self, scene.audio()) {
-            let result = playback
-                .engine
-                .update(playback.source, params(audio, elapsed.as_secs_f32()))
-                .map_err(anyhow::Error::from)
-                .and_then(|()| playback.set_running(running));
-            if let Err(error) = result {
-                self.disable(error);
-            }
+        if let (Self::Active(playback), Some(audio)) = (&mut *self, scene.audio())
+            && let Err(error) = playback.update(params(audio, elapsed.as_secs_f32()), running)
+        {
+            self.disable(error.into());
         }
     }
 
@@ -147,13 +142,13 @@ impl LiveAudio {
         if let Self::Active(playback) = self
             && let Err(error) = playback.set_running(false)
         {
-            self.disable(error);
+            self.disable(error.into());
         }
     }
 
     pub fn clear(&mut self) {
         if let Self::Active(playback) = self {
-            match playback.engine.stop() {
+            match playback.stop_device() {
                 Ok(()) => *self = Self::Idle,
                 Err(error) => self.disable(error.into()),
             }
@@ -166,35 +161,22 @@ impl LiveAudio {
     }
 }
 
-pub(super) struct Playback {
-    engine: Engine,
-    source: SourceId,
-    running: bool,
-}
-
-impl Playback {
-    fn new(project: &Project, audio: &SceneAudio) -> Result<Self> {
-        let mut engine = Engine::new(Mode::DefaultDevice).context("open default output device")?;
-        let source = load_stream(&mut engine, project, audio)?;
-        engine.start().context("start default output device")?;
-        Ok(Self {
-            engine,
-            source,
-            running: false,
-        })
-    }
-
-    fn set_running(&mut self, running: bool) -> Result<()> {
-        if running != self.running {
-            if running {
-                self.engine.play(self.source)?;
-            } else {
-                self.engine.pause(self.source)?;
-            }
-            self.running = running;
-        }
-        Ok(())
-    }
+fn open_playback(project: &Project, audio: &SceneAudio) -> Result<Playback> {
+    let asset = audio.asset();
+    let path = project
+        .audio_path(asset)
+        .with_context(|| format!("missing audio asset {asset}"))?;
+    let mut playback =
+        Playback::open(Mode::DefaultDevice, path, params(audio, 0.0)).with_context(|| {
+            format!(
+                "open audio asset {asset} from {} on default output device",
+                path.display()
+            )
+        })?;
+    playback
+        .start_device()
+        .context("start default output device")?;
+    Ok(playback)
 }
 
 #[cfg(test)]

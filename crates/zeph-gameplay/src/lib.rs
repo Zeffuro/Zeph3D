@@ -1,7 +1,12 @@
 mod abi;
+pub mod ability;
+pub mod character;
+pub mod duel;
 #[cfg(all(feature = "reload", debug_assertions))]
 mod dynamic;
+pub mod lane;
 mod logic;
+pub mod navigation;
 
 use std::fmt;
 

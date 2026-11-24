@@ -2,9 +2,12 @@ mod args;
 mod audio;
 mod benchmark;
 mod capture;
+mod input;
 mod offscreen;
 mod overview;
 mod player;
+mod replay;
+mod temporal;
 mod textures;
 mod timings;
 
@@ -13,8 +16,8 @@ use std::{process::ExitCode, time::Duration};
 use anyhow::{Context, Result, ensure};
 use args::{Args, Capture};
 use winit::event_loop::EventLoop;
-use zeph_render::{Project, SceneRenderer};
-use zeph_rhi::Extent;
+use zeph_render::{Project, SceneRenderer, SceneTextureCache};
+use zeph_rhi::{Extent, TextureSlots};
 
 fn main() -> ExitCode {
     match run() {
@@ -40,7 +43,14 @@ fn run() -> Result<()> {
         args.tracy_wait_ms
             .map(|ms| Duration::from_millis(u64::from(ms))),
     )?;
-    let project = Project::load(&args.project)?;
+    let project = if args.project.is_dir() {
+        Project::load(&args.project)?
+    } else {
+        Project::load_manifest(&args.project)?
+    };
+    if let Some(ticks) = args.animation_events {
+        return report_animation_events(&args, &project, ticks);
+    }
     if !args.lighting.is_empty() && !matches!(args.capture, Some(Capture::All(_))) {
         let index = project.scene_index(args.scene.as_deref())?;
         ensure!(
@@ -57,8 +67,16 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    let playback = args
+        .input_replay
+        .as_deref()
+        .map(|path| replay::run(&args, &project, path))
+        .transpose()?;
     if args.capture.is_some() {
-        return capture::run(&args, &project);
+        return capture::run(&args, &project, playback);
+    }
+    if playback.is_some() {
+        return Ok(());
     }
     if args.headless {
         return benchmark::run(&args, &project);
@@ -73,6 +91,33 @@ fn run() -> Result<()> {
     player.finish()
 }
 
+fn report_animation_events(args: &Args, project: &Project, ticks: u32) -> Result<()> {
+    let index = project.scene_index(args.scene.as_deref())?;
+    let definition = &project.scenes[index];
+    let mut scene = args.make_scene(project, index)?;
+    ensure!(
+        definition.animation_playback().is_some() || scene.entity_animation_events().is_some(),
+        "scene {} must use skinned animation for --animation-events",
+        definition.id
+    );
+    for tick in 0..=u64::from(ticks) {
+        if tick != 0 && scene.has_fixed_actor_input() {
+            scene.apply_player_inputs(Default::default())?;
+        }
+        scene.advance_simulation(capture::fixed_time(tick))?;
+    }
+    let report = if let Some(events) = scene.animation_events() {
+        serde_json::to_value(events)?
+    } else {
+        let events = scene
+            .entity_animation_events()
+            .context("missing animation event snapshot")?;
+        serde_json::to_value(events)?
+    };
+    println!("{report}");
+    Ok(())
+}
+
 fn check_project(project: &Project) -> Result<()> {
     for (id, texture) in project.texture_assets() {
         texture
@@ -83,32 +128,45 @@ fn check_project(project: &Project) -> Result<()> {
         width: 960,
         height: 600,
     };
+    let mut textures = SceneTextureCache::default();
+    let mut validation_handles = TextureSlots::default();
     for (index, scene) in project.scenes.iter().enumerate() {
-        let check = || -> Result<String> {
+        let mut check = || -> Result<String> {
             audio::check(project, scene)?;
             let mut renderer = SceneRenderer::new(project, index)?;
+            let validates_material_draws = scene.is_lighting()
+                || scene.is_visibility()
+                || scene.animation_playback().is_some();
+            if validates_material_draws {
+                renderer.prepare_textures(project, &mut textures, |_| {
+                    Ok(validation_handles.insert(()))
+                })?;
+            }
             renderer.frame(project, extent, Duration::ZERO)?;
+            if renderer.has_fixed_actor_input() {
+                renderer.apply_input(Default::default())?;
+            }
             let frame = renderer.frame(project, extent, Duration::from_millis(17))?;
             let count = frame.vertex_count();
             if scene.is_visibility() {
-                return frame.with_frame(None, |frame| {
+                return frame.with_textures(&textures, scene.texture_id(), |frame| {
                     frame.validate()?;
                     let batch = frame
                         .visibility
                         .context("missing scene visibility instances")?;
                     let visible = batch
-                        .instances
+                        .instances()
                         .iter()
                         .filter(|instance| batch.view.contains(instance))
                         .count();
                     Ok(format!(
                         "{visible}/{} visibility instances",
-                        batch.instances.len()
+                        batch.instance_count()
                     ))
                 });
             }
-            if scene.is_lighting() {
-                frame.with_frame(None, |frame| frame.validate())?;
+            if validates_material_draws {
+                frame.with_textures(&textures, scene.texture_id(), |frame| frame.validate())?;
             }
             Ok(format!("{count} vertices"))
         };

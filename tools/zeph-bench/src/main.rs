@@ -5,7 +5,11 @@ mod args;
 mod buffers;
 mod inputs;
 mod machine;
+#[cfg(feature = "render-bench")]
+mod render;
 mod report;
+#[cfg(feature = "texture-bench")]
+mod textures;
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
@@ -36,6 +40,16 @@ fn run() -> Result<ExitCode> {
         #[cfg(feature = "buffer-bench")]
         Some(Action::Buffers(config)) => {
             buffers::run(config)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "texture-bench")]
+        Some(Action::Textures(config)) => {
+            textures::run(config)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(feature = "render-bench")]
+        Some(Action::Render(config)) => {
+            render::run(config)?;
             Ok(ExitCode::SUCCESS)
         }
         Some(Action::Compare {

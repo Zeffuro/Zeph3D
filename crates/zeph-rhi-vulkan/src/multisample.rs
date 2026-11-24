@@ -7,6 +7,7 @@ use zeph_rhi::AntiAliasing;
 use crate::{
     commands::image_barrier,
     context::{DEPTH_FORMAT, Gpu},
+    fxaa,
     image::Image,
     presentation::subresource,
 };
@@ -17,7 +18,7 @@ const DEPTH_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::DEPTH_STENCIL_ATTA
 
 pub(crate) fn samples(mode: AntiAliasing) -> vk::SampleCountFlags {
     match mode {
-        AntiAliasing::Off => vk::SampleCountFlags::TYPE_1,
+        AntiAliasing::Off | AntiAliasing::Fxaa | AntiAliasing::Taa => vk::SampleCountFlags::TYPE_1,
         AntiAliasing::Msaa4x => vk::SampleCountFlags::TYPE_4,
     }
 }
@@ -28,14 +29,33 @@ pub(crate) fn negotiate(
     extent: vk::Extent2D,
     requested: AntiAliasing,
 ) -> Result<AntiAliasing> {
+    negotiate_with_depth_sampling(gpu, format, extent, requested, false)
+}
+
+pub(crate) fn negotiate_with_depth_sampling(
+    gpu: &Gpu,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    requested: AntiAliasing,
+    sampled_depth: bool,
+) -> Result<AntiAliasing> {
+    if requested == AntiAliasing::Fxaa {
+        return Ok(if fxaa::supported(gpu, format, extent)? {
+            AntiAliasing::Fxaa
+        } else {
+            AntiAliasing::Off
+        });
+    }
     let msaa = vk::SampleCountFlags::TYPE_4;
-    if requested == AntiAliasing::Off || !gpu.framebuffer_sample_counts().contains(msaa) {
+    if matches!(requested, AntiAliasing::Off | AntiAliasing::Taa)
+        || !gpu.framebuffer_sample_counts().contains(msaa)
+    {
         return Ok(AntiAliasing::Off);
     }
     for (format, usage) in [
         (format, COLOR_USAGE),
         (HDR_FORMAT, COLOR_USAGE),
-        (DEPTH_FORMAT, DEPTH_USAGE),
+        (DEPTH_FORMAT, depth_usage(sampled_depth)),
     ] {
         let props = match gpu.image_format_properties(format, usage) {
             Ok(props) => props,
@@ -52,6 +72,14 @@ pub(crate) fn negotiate(
     Ok(requested)
 }
 
+fn depth_usage(sampled: bool) -> vk::ImageUsageFlags {
+    if sampled {
+        DEPTH_USAGE | vk::ImageUsageFlags::SAMPLED
+    } else {
+        DEPTH_USAGE
+    }
+}
+
 pub(crate) struct RasterTargets {
     pub depth: Image,
     pub multisampled_color: Option<Image>,
@@ -64,11 +92,21 @@ impl RasterTargets {
         format: vk::Format,
         mode: AntiAliasing,
     ) -> Result<Self> {
+        Self::with_depth_sampling(gpu, extent, format, mode, false)
+    }
+
+    pub fn with_depth_sampling(
+        gpu: Rc<Gpu>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        mode: AntiAliasing,
+        sampled_depth: bool,
+    ) -> Result<Self> {
         let depth = Image::new_with_samples(
             gpu.clone(),
             extent,
             DEPTH_FORMAT,
-            DEPTH_USAGE,
+            depth_usage(sampled_depth),
             subresource(vk::ImageAspectFlags::DEPTH),
             samples(mode),
         )
@@ -87,7 +125,7 @@ pub(crate) fn color_image(
     format: vk::Format,
     mode: AntiAliasing,
 ) -> Result<Option<Image>> {
-    if mode == AntiAliasing::Off {
+    if mode != AntiAliasing::Msaa4x {
         return Ok(None);
     }
     Image::new_with_samples(

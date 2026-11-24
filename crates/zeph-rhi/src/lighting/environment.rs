@@ -4,8 +4,17 @@ pub const ENVIRONMENT_WIDTH: u32 = 128;
 pub const ENVIRONMENT_HEIGHT: u32 = 64;
 pub const ENVIRONMENT_LEVELS: u32 = 6;
 pub const ENVIRONMENT_LAYERS: u32 = 2;
+pub const ENVIRONMENT_BRDF_SIZE: u32 = 64;
 
 const RADIANCE_RANGE: f32 = 8.0;
+
+/// RGBA16F lookup table with GGX Fresnel scale and bias in R and G.
+pub fn environment_brdf_bytes() -> &'static [u8] {
+    const BYTES: usize = (ENVIRONMENT_BRDF_SIZE * ENVIRONMENT_BRDF_SIZE * 8) as usize;
+    const TABLE: &[u8; BYTES] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/environment_brdf.rgba16"));
+    TABLE
+}
 
 /// Linear radiance divided by eight. Small resolution probes keep both
 /// backends on filterable baseline formats while retaining bright emitters.
@@ -77,5 +86,26 @@ mod tests {
         let diffuse = environment_bytes(0, ENVIRONMENT_LEVELS - 1);
         let sharp = environment_bytes(0, 0);
         assert!(sharp.iter().step_by(4).max() > diffuse.iter().step_by(4).max());
+    }
+
+    #[test]
+    fn brdf_lookup_preserves_mirror_energy_and_rough_normal_incidence_response() {
+        let size = ENVIRONMENT_BRDF_SIZE as usize;
+        let texel = |x, y| {
+            let offset = (y * size + x) * 8;
+            let bytes: &[u8] = &environment_brdf_bytes()[offset..offset + 8];
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texel(size - 1, 0), [0x3c00, 0, 0, 0x3c00]);
+        let rough = texel(size - 1, size - 1);
+        assert!((0x34d9..=0x34f6).contains(&rough[0]), "{rough:?}");
+        assert!((1..0x0c00).contains(&rough[1]), "{rough:?}");
+        assert_eq!(rough[2..], [0, 0x3c00]);
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail, ensure};
 use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
 use ktx2::{ColorModel, Format, Reader, SupercompressionScheme, TransferFunction};
@@ -14,13 +16,13 @@ enum Encoding {
     Etc1s,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Texture {
-    ktx: Vec<u8>,
+    ktx: Arc<Vec<u8>>,
     meta: Metadata,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Metadata {
     width: u32,
     height: u32,
@@ -46,7 +48,10 @@ impl Texture {
         );
         let reader = Reader::new(ktx.as_slice()).context("parse KTX2 texture")?;
         let meta = Metadata::inspect(&reader)?;
-        Ok(Self { ktx, meta })
+        Ok(Self {
+            ktx: Arc::new(ktx),
+            meta,
+        })
     }
 
     pub fn decode(asset: &Asset<'_>) -> Result<Self> {

@@ -1,32 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use zeph_rhi::Extent;
 
-pub const CELL_WIDTH: u32 = 8;
-pub const CELL_HEIGHT: u32 = 10;
-
-const BACKGROUND: [u8; 4] = [9, 14, 21, 255];
-const GLYPHS: [[u8; 7]; 10] = [
-    [0, 0, 0, 0, 0, 0, 0],                         // space
-    [0, 0, 0, 0, 0, 0b00100, 0b00100],             // .
-    [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0], // :
-    [0, 0, 0, 0b11111, 0b11111, 0, 0],             // -
-    [0, 0b11111, 0b11111, 0, 0b11111, 0b11111, 0], // =
-    [
-        0b00100, 0b01110, 0b01110, 0b11111, 0b01110, 0b01110, 0b00100,
-    ], // +
-    [
-        0b10101, 0b01110, 0b01110, 0b11111, 0b01110, 0b01110, 0b10101,
-    ], // *
-    [
-        0b01010, 0b01010, 0b11111, 0b11111, 0b01010, 0b11111, 0b01010,
-    ], // #
-    [
-        0b11001, 0b11011, 0b00110, 0b01100, 0b11000, 0b11011, 0b10011,
-    ], // %
-    [
-        0b01110, 0b11011, 0b10111, 0b11111, 0b10111, 0b11000, 0b01111,
-    ], // @
-];
+use zeph_rhi::ascii::{BACKGROUND, GLYPHS};
+pub use zeph_rhi::ascii::{CELL_HEIGHT, CELL_WIDTH};
 
 pub fn resolve(cells: Extent, srgb: &[u8]) -> Result<(Extent, Vec<u8>)> {
     let output = Extent {

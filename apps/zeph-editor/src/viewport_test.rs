@@ -17,6 +17,10 @@ struct NativeGpu {
 
 impl NativeGpu {
     fn new(validation: bool) -> Result<Self> {
+        Self::with_features(validation, wgpu::Features::empty())
+    }
+
+    fn with_features(validation: bool, extra: wgpu::Features) -> Result<Self> {
         let platform = if cfg!(target_os = "windows") {
             wgpu::Backends::DX12
         } else if cfg!(target_os = "macos") {
@@ -36,7 +40,8 @@ impl NativeGpu {
         }))?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_features: adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC,
+                required_features: adapter.features()
+                    & (wgpu::Features::TEXTURE_COMPRESSION_BC | extra),
                 required_limits:
                     wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
                 ..Default::default()
@@ -64,6 +69,24 @@ impl NativeGpu {
         })?;
         Ok(())
     }
+}
+
+pub(crate) fn benchmark_render_state() -> Result<egui_wgpu::RenderState> {
+    let gpu = NativeGpu::with_features(
+        false,
+        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+    )?;
+    let target_format = wgpu::TextureFormat::Rgba8Unorm;
+    let renderer = egui_wgpu::Renderer::new(&gpu.device, target_format, Default::default());
+    Ok(egui_wgpu::RenderState {
+        adapter: gpu.adapter,
+        available_adapters: Vec::new(),
+        device: gpu.device,
+        queue: gpu.queue,
+        target_format,
+        renderer: std::sync::Arc::new(egui::mutex::RwLock::new(renderer)),
+        surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+    })
 }
 
 struct Compositor<'a> {
@@ -248,6 +271,8 @@ fn showcase() -> Result<Project> {
 
 fn clear(color: [f32; 4]) -> Frame<'static> {
     Frame {
+        material_details: &[],
+        material_uvs: &[],
         clear: color,
         vertices: &[],
         draws: &[],
@@ -302,12 +327,15 @@ fn gpu_viewport_composes_the_headless_colors_and_rebinds_after_resize() -> Resul
         first_vertex: 0,
         vertex_count: 3,
         texture: None,
+        alpha: zeph_rhi::AlphaMode::Opaque,
     }];
     compare(
         &mut viewport,
         &mut compositor,
         &mut headless,
         Frame {
+            material_details: &[],
+            material_uvs: &[],
             vertices: &vertices,
             draws: &draws,
             ..clear([0.07, 0.25, 0.31, 0.38])

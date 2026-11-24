@@ -1,5 +1,8 @@
 use anyhow::Result;
-use zeph_rhi::{AntiAliasing, Extent, Frame, Options, TextureFormat, TextureHandle, TextureUpload};
+use zeph_rhi::{
+    AntiAliasing, Extent, Frame, Options, TemporalInput, TextureFormat, TextureHandle,
+    TextureUpload,
+};
 use zeph_rhi_wgpu::WgpuOffscreen;
 
 use crate::args::Backend;
@@ -12,16 +15,37 @@ pub(super) enum Offscreen {
 
 impl Offscreen {
     pub fn new(backend: Backend, extent: Extent, options: Options) -> Result<Self> {
+        Self::open(backend, extent, options, false)
+    }
+
+    pub fn new_with_ascii_depth(
+        backend: Backend,
+        extent: Extent,
+        options: Options,
+    ) -> Result<Self> {
+        Self::open(backend, extent, options, true)
+    }
+
+    fn open(backend: Backend, extent: Extent, options: Options, ascii_depth: bool) -> Result<Self> {
         let target = match backend {
             Backend::Wgpu => {
-                Self::Wgpu(Box::new(WgpuOffscreen::new_with_options(extent, options)?))
+                let create = if ascii_depth {
+                    WgpuOffscreen::new_with_ascii_depth
+                } else {
+                    WgpuOffscreen::new_with_options
+                };
+                Self::Wgpu(Box::new(create(extent, options)?))
             }
             Backend::Vulkan => {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
-                    Self::Vulkan(Box::new(
-                        zeph_rhi_vulkan::VulkanOffscreen::new_with_options(extent, options)?,
-                    ))
+                    use zeph_rhi_vulkan::VulkanOffscreen;
+                    let create = if ascii_depth {
+                        VulkanOffscreen::new_with_ascii_depth
+                    } else {
+                        VulkanOffscreen::new_with_options
+                    };
+                    Self::Vulkan(Box::new(create(extent, options)?))
                 }
                 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 anyhow::bail!(
@@ -29,7 +53,9 @@ impl Offscreen {
                 );
             }
         };
-        report_anti_aliasing(options.anti_aliasing, target.anti_aliasing());
+        if options.anti_aliasing != AntiAliasing::Taa {
+            report_anti_aliasing(options.anti_aliasing, target.anti_aliasing());
+        }
         Ok(target)
     }
 
@@ -65,11 +91,11 @@ impl Offscreen {
         }
     }
 
-    pub fn upload_texture(&mut self, upload: TextureUpload<'_>) -> Result<TextureHandle> {
+    pub fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>> {
         match self {
-            Self::Wgpu(target) => target.upload_texture(upload),
+            Self::Wgpu(target) => target.upload_textures(uploads),
             #[cfg(any(target_os = "windows", target_os = "linux"))]
-            Self::Vulkan(target) => target.upload_texture(upload),
+            Self::Vulkan(target) => target.upload_textures(uploads),
         }
     }
 
@@ -89,7 +115,34 @@ impl Offscreen {
         }
     }
 
-    pub fn last_lighting_timings(&self) -> Option<[f64; 3]> {
+    pub fn draw_with_temporal(
+        &mut self,
+        frame: Frame<'_>,
+        input: Option<TemporalInput<'_>>,
+        continuous: bool,
+        read_pixels: bool,
+    ) -> Result<(Option<Vec<u8>>, Option<u8>)> {
+        match self {
+            Self::Wgpu(target) => target.draw_with_temporal(frame, input, continuous, read_pixels),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::Vulkan(_) => anyhow::bail!("Temporal AA requires the wgpu renderer"),
+        }
+    }
+
+    pub fn timed_frame_with_temporal(
+        &mut self,
+        frame: Frame<'_>,
+        input: Option<TemporalInput<'_>>,
+        continuous: bool,
+    ) -> Result<(f64, Option<u8>)> {
+        match self {
+            Self::Wgpu(target) => target.timed_frame_with_temporal(frame, input, continuous),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::Vulkan(_) => anyhow::bail!("Temporal AA requires the wgpu renderer"),
+        }
+    }
+
+    pub fn last_lighting_timings(&self) -> Option<[f64; zeph_rhi::LIGHTING_PASSES]> {
         match self {
             Self::Wgpu(target) => target.last_lighting_timings(),
             #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -100,10 +153,186 @@ impl Offscreen {
 
 pub(super) fn report_anti_aliasing(requested: AntiAliasing, effective: AntiAliasing) {
     if effective != requested {
+        let scope = if requested == AntiAliasing::Taa {
+            "this frame"
+        } else {
+            "this render target"
+        };
         eprintln!(
-            "Anti-aliasing set to {} because {} is unavailable for this render target",
+            "Anti-aliasing set to {} because {} is unavailable for {scope}",
             effective.as_str(),
             requested.as_str(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, time::Duration};
+
+    use anyhow::Context;
+    use zeph_render::{Project, SceneRenderer, SceneTextureCache};
+
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a native graphics adapter with four-sample depth"]
+    fn depth_ascii_matches_exact_glyphs_for_equal_color_and_partial_coverage() -> Result<()> {
+        use zeph_rhi::{AlphaMode, Draw, Vertex, ascii};
+
+        let extent = Extent {
+            width: 31,
+            height: 9,
+        };
+        let mut vertices = Vec::new();
+        for (left, right, depth) in [(-1.0, -0.5, 0.005), (-0.5, 0.0, 0.5), (0.5, 0.625, 0.5)] {
+            vertices.extend(
+                [
+                    [left, 1.0],
+                    [right, 1.0],
+                    [right, -1.0],
+                    [left, 1.0],
+                    [right, -1.0],
+                    [left, -1.0],
+                ]
+                .map(|[x, y]| Vertex {
+                    clip_position: [x, y, depth, 1.0],
+                    color: [1.0; 4],
+                    ..Default::default()
+                }),
+            );
+        }
+        let frame = Frame {
+            clear: [1.0; 4],
+            vertices: &vertices,
+            draws: &[Draw {
+                first_vertex: 0,
+                vertex_count: vertices.len() as u32,
+                texture: None,
+                alpha: AlphaMode::Opaque,
+            }],
+            material_details: &[],
+            material_uvs: &[],
+            lighting: None,
+            visibility: None,
+        };
+        for backend in [Backend::Wgpu, Backend::Vulkan] {
+            if matches!(backend, Backend::Vulkan)
+                && !cfg!(any(target_os = "windows", target_os = "linux"))
+            {
+                continue;
+            }
+            for mode in [AntiAliasing::Off, AntiAliasing::Fxaa, AntiAliasing::Msaa4x] {
+                let mut target = Offscreen::new_with_ascii_depth(
+                    backend,
+                    extent,
+                    Options {
+                        anti_aliasing: mode,
+                        validation: std::env::var_os("VK_LAYER_PATH").is_some(),
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(target.anti_aliasing(), mode);
+                let pixels = target.draw_rgba8(frame)?;
+                assert_eq!(pixels.len(), (extent.width * extent.height * 4) as usize);
+                for (index, rgba) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    let x = index as u32 % extent.width;
+                    let y = index as u32 / extent.width;
+                    let glyphs = [2, 9, 0, if mode == AntiAliasing::Msaa4x { 9 } else { 0 }];
+                    let glyph = glyphs[(x / ascii::CELL_WIDTH) as usize];
+                    let column = x % ascii::CELL_WIDTH;
+                    let ink = (1..=5).contains(&column)
+                        && (1..=7).contains(&y)
+                        && ascii::GLYPHS[glyph][y as usize - 1] & (1 << (5 - column)) != 0;
+                    assert_eq!(
+                        *rgba,
+                        if ink { [255; 4] } else { ascii::BACKGROUND },
+                        "{} {mode:?} at {x},{y}",
+                        backend.name()
+                    );
+                }
+                let clear = target.draw_rgba8(Frame {
+                    vertices: &[],
+                    draws: &[],
+                    ..frame
+                })?;
+                assert!(
+                    clear
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| *pixel == ascii::BACKGROUND)
+                );
+                assert_eq!(target.draw_rgba8(frame)?, pixels);
+                println!(
+                    "{} {} {mode:?} passed",
+                    backend.name(),
+                    target.adapter_name()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires native wgpu GPU compute and timestamps"]
+    fn cooked_showcase_gpu_visibility_matches_the_cpu_after_camera_motion() -> Result<()> {
+        let project =
+            Project::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase"))?;
+        let extent = crate::capture::CANVAS;
+        let target = WgpuOffscreen::new_with_options(
+            extent,
+            Options {
+                gpu_timing: true,
+                ..Default::default()
+            },
+        )?;
+        let mut textured_ids = None;
+        for id in [
+            "cooked-mesh-visibility",
+            "indexed-textured-materials",
+            "indexed-hdr-workshop",
+        ] {
+            let mut scene = SceneRenderer::new(&project, project.scene_index(Some(id))?)?;
+            let mut handles = zeph_rhi::TextureSlots::default();
+            let mut textures = SceneTextureCache::default();
+            scene.prepare_textures(&project, &mut textures, |_| Ok(handles.insert(())))?;
+            let sample = |scene: &mut SceneRenderer| {
+                scene
+                    .frame(&project, extent, Duration::ZERO)?
+                    .with_textures(&textures, None, |frame| {
+                        frame.validate()?;
+                        assert_eq!(frame.lighting.is_some(), id == "indexed-hdr-workshop");
+                        let batch = frame
+                            .visibility
+                            .context("missing showcase visibility batch")?;
+                        let mesh = batch.mesh().context("missing cooked visibility mesh")?;
+                        let mut expected = Vec::new();
+                        batch.view.select(batch.instances(), &mut expected);
+                        assert!(expected.len() * mesh.indices().len() > zeph_rhi::MAX_VERTICES);
+                        assert!(expected.len() < batch.instances().len());
+                        let measurement = target.measure_visibility(batch, 1, 1)?;
+                        assert_eq!(expected, measurement.visible_ids, "{id}");
+                        println!(
+                            "{} | {id} | {}/{} candidate IDs agree",
+                            target.adapter_name(),
+                            expected.len(),
+                            batch.instances().len()
+                        );
+                        Ok(expected)
+                    })
+            };
+            let initial = sample(&mut scene)?;
+            scene.orbit(0.35, -0.19);
+            scene.zoom(-1.0);
+            let moved = sample(&mut scene)?;
+            assert_ne!(initial, moved);
+            match id {
+                "indexed-textured-materials" => textured_ids = Some((initial, moved)),
+                "indexed-hdr-workshop" => assert_eq!(textured_ids, Some((initial, moved))),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }

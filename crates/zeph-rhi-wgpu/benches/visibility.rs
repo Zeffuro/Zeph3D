@@ -35,15 +35,12 @@ fn main() -> Result<()> {
     );
     println!("instances,visible,stage,p50_ms,p95_ms,p99_ms");
     for count in [10_000, 100_000, 1_000_000] {
-        let batch = VisibilityFrame {
-            view,
-            instances: &instances[..count],
-        };
+        let batch = VisibilityFrame::new(view, &instances[..count]);
         let mut ids = Vec::with_capacity(count);
         let mut host_times = Vec::with_capacity(SAMPLES);
         for sample in 0..WARMUPS + SAMPLES {
             let start = Instant::now();
-            view.select(black_box(batch.instances), &mut ids);
+            view.select(black_box(batch.instances()), &mut ids);
             black_box(&ids);
             if sample >= WARMUPS {
                 host_times.push(start.elapsed().as_secs_f64() * 1e9);

@@ -1,6 +1,9 @@
 mod animation;
 mod container;
+mod environment;
+mod location;
 mod mesh;
+mod runtime_location;
 mod script;
 mod texture;
 mod wave;
@@ -16,10 +19,20 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub use animation::{
-    AnimationClip, JointKeyframe, JointTransform, SkeletonJoint, SkinAsset, SkinPose, SkinVertex,
+    AnimationClip, JointKeyframe, JointTransform, SkeletonJoint, SkinAsset, SkinPose,
+    SkinPrimitive, SkinSurfaces, SkinTangentFrame, SkinVertex,
 };
 pub use container::{Asset, AssetKind, Dependency, DependencyKind, encode};
-pub use mesh::{Bounds, Mesh, MeshMaterial, MeshPrimitive, MeshVertex};
+pub use environment::{EnvironmentMap, MAX_ENVIRONMENT_WIDTH};
+pub use location::CookedAssetDir;
+pub use mesh::{
+    Bounds, ImportedAlphaMode, ImportedMagFilter, ImportedMaterial, ImportedMinFilter,
+    ImportedSampler, ImportedWrap, MAX_MESH_LODS, Mesh, MeshLod, MeshMaterial, MeshMaterials,
+    MeshPrimitive, MeshSidedness, MeshUvSets, MeshVertex, embedded_texture_id,
+};
+pub use runtime_location::{
+    RUNTIME_LOCATIONS_FILE, RuntimeAssetDir, runtime_relative_path, validate_runtime_path,
+};
 pub use script::{MAX_WASM_PLUGIN_BYTES, load_script, load_wasm_plugin};
 pub use texture::{MAX_TEXTURE_DIMENSION, Texture, TexturePixels};
 pub use wave::{load_audio_path, open_wave};
@@ -139,31 +152,15 @@ fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub fn load_mesh(directory: &Path, id: &AssetId) -> Result<Mesh> {
-    load_asset(directory, id, |asset| Mesh::decode(&asset))
+    CookedAssetDir::open(directory)?.load_mesh(id)
 }
 
 pub fn load_texture(directory: &Path, id: &AssetId) -> Result<Texture> {
-    load_asset(directory, id, |asset| Texture::decode(&asset))
+    CookedAssetDir::open(directory)?.load_texture(id)
 }
 
 pub fn load_skin(directory: &Path, id: &AssetId) -> Result<SkinAsset> {
-    load_asset(directory, id, |asset| SkinAsset::decode(&asset))
-}
-
-fn load_asset<T>(
-    directory: &Path,
-    id: &AssetId,
-    decode: impl FnOnce(Asset<'_>) -> Result<T>,
-) -> Result<T> {
-    let path = id.relative_path();
-    let data = read_file(&directory.join(&path))?;
-    let asset = Asset::decode(&data).with_context(|| format!("decode {}", path.display()))?;
-    ensure!(
-        &asset.id == id,
-        "asset {path:?} declares ID {} instead of {id}",
-        asset.id
-    );
-    decode(asset).with_context(|| format!("read asset {id}"))
+    CookedAssetDir::open(directory)?.load_skin(id)
 }
 
 struct Reader<'a>(&'a [u8]);

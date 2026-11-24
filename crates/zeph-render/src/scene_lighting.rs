@@ -1,10 +1,35 @@
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use zeph_asset::AssetId;
-use zeph_rhi::{LightingFrame, LightingUniforms, LightingVertex};
+use zeph_rhi::{
+    AoUniform, FogUniform, GradeUniform, HeightFogUniform, LightingFrame, LightingUniforms,
+    LightingVertex, LocalLightUniform, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES,
+    ShadowCascadeUniform,
+};
+use zeph_scene::{EntityId, Runtime};
 
-use crate::{Project, ViewStyle, materials::View};
+use crate::{Geometry, Project, Scene, ViewStyle, materials::View};
+
+mod ambient_occlusion;
+mod boxes;
+mod cascades;
+mod grade;
+mod height_fog;
+mod local_lights;
+mod local_shadow;
+mod mesh;
+mod probe;
+pub use ambient_occlusion::AmbientOcclusionSettings;
+use boxes::LightingBox;
+pub use cascades::ShadowCascadeSettings;
+use cascades::{CasterBounds, ShadowCascades};
+pub use grade::GradeSettings;
+pub use height_fog::HeightFogSettings;
+use local_lights::PreparedLocalLights;
+pub(crate) use mesh::{LightingMesh, MaterialPrimitive, append_flat};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,7 +39,8 @@ pub enum LightingEnvironment {
     Courtyard,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LightingView {
     #[default]
     Lit,
@@ -22,6 +48,14 @@ pub enum LightingView {
     Normals,
     Linear,
     Environment,
+    LocalLights,
+    Fog,
+    Bloom,
+    Ungraded,
+    AmbientOcclusion,
+    LinearDepth,
+    ShadowCascades,
+    LocalShadows,
 }
 
 impl LightingView {
@@ -32,6 +66,14 @@ impl LightingView {
             Self::Normals => 2.0,
             Self::Linear => 3.0,
             Self::Environment => 4.0,
+            Self::LocalLights => 5.0,
+            Self::Fog => 6.0,
+            Self::Bloom => 7.0,
+            Self::Ungraded => 8.0,
+            Self::AmbientOcclusion => 9.0,
+            Self::LinearDepth => 10.0,
+            Self::ShadowCascades => 11.0,
+            Self::LocalShadows => 12.0,
         }
     }
 
@@ -41,9 +83,207 @@ impl LightingView {
             Self::Shadow => Self::Normals,
             Self::Normals => Self::Linear,
             Self::Linear => Self::Environment,
-            Self::Environment => Self::Lit,
+            Self::Environment => Self::LocalLights,
+            Self::LocalLights => Self::Fog,
+            Self::Fog => Self::Bloom,
+            Self::Bloom => Self::Ungraded,
+            Self::Ungraded => Self::AmbientOcclusion,
+            Self::AmbientOcclusion => Self::LinearDepth,
+            Self::LinearDepth => Self::ShadowCascades,
+            Self::ShadowCascades => Self::LocalShadows,
+            Self::LocalShadows => Self::Lit,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalLight {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_to: Option<String>,
+    pub position: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    #[serde(default = "light_enabled")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub casts_shadows: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<SpotCone>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpotCone {
+    pub direction: [f32; 3],
+    pub inner_degrees: f32,
+    pub outer_degrees: f32,
+}
+
+const fn light_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FogSettings {
+    #[serde(default = "light_enabled")]
+    pub enabled: bool,
+    pub color: [f32; 3],
+    pub near: f32,
+    pub far: f32,
+    #[serde(default = "full_strength")]
+    pub strength: f32,
+}
+
+const fn full_strength() -> f32 {
+    1.0
+}
+
+impl FogSettings {
+    pub(super) fn validate(self) -> Result<()> {
+        ensure!(
+            self.color
+                .into_iter()
+                .all(|value| (0.0..=1.0).contains(&value)),
+            "fog color must be in 0..=1"
+        );
+        ensure!(
+            self.near >= 0.0 && self.far <= 10_000.0 && self.far - self.near >= 0.001,
+            "fog distances must satisfy 0 <= near < far <= 10000 with a gap of at least 0.001"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.strength),
+            "fog strength must be in 0..=1"
+        );
+        Ok(())
+    }
+
+    pub(super) fn same_authored_value(self, other: Self) -> bool {
+        self.enabled == other.enabled
+            && self.color.map(f32::to_bits) == other.color.map(f32::to_bits)
+            && self.near.to_bits() == other.near.to_bits()
+            && self.far.to_bits() == other.far.to_bits()
+            && self.strength.to_bits() == other.strength.to_bits()
+    }
+
+    fn uniform(self, camera: View) -> FogUniform {
+        let [r, g, b] = self.color;
+        FogUniform {
+            view_depth: camera.view_depth.to_array(),
+            color_strength: [r, g, b, self.strength],
+            distance: [self.near, self.far, 0.0, 0.0],
+        }
+    }
+}
+
+impl LocalLight {
+    pub(super) fn same_authored_value(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.attached_to == other.attached_to
+            && self.position.map(f32::to_bits) == other.position.map(f32::to_bits)
+            && self.color.map(f32::to_bits) == other.color.map(f32::to_bits)
+            && self.intensity.to_bits() == other.intensity.to_bits()
+            && self.range.to_bits() == other.range.to_bits()
+            && self.enabled == other.enabled
+            && self.casts_shadows == other.casts_shadows
+            && match (&self.spot, &other.spot) {
+                (Some(a), Some(b)) => {
+                    a.direction.map(f32::to_bits) == b.direction.map(f32::to_bits)
+                        && a.inner_degrees.to_bits() == b.inner_degrees.to_bits()
+                        && a.outer_degrees.to_bits() == b.outer_degrees.to_bits()
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn uniform(&self) -> LocalLightUniform {
+        let mut uniform = LocalLightUniform {
+            position_range: Vec3::from_array(self.position)
+                .extend(self.range)
+                .to_array(),
+            color_intensity: Vec3::from_array(self.color)
+                .extend(self.intensity)
+                .to_array(),
+            ..Default::default()
+        };
+        if let Some(spot) = &self.spot {
+            // Scaling first also preserves directions with subnormal components.
+            let scale = Vec3::from_array(spot.direction).abs().max_element();
+            let direction = Vec3::from_array(spot.direction.map(|value| value / scale)).normalize();
+            let [inner, outer] = spot.cosines();
+            uniform.direction_inner_cos = direction.extend(inner).to_array();
+            uniform.cone = [outer, 1.0, 0.0, 0.0];
+        }
+        uniform
+    }
+}
+
+impl SpotCone {
+    fn cosines(&self) -> [f32; 2] {
+        [self.inner_degrees, self.outer_degrees]
+            .map(|degrees| f64::from(degrees).to_radians().cos() as f32)
+    }
+}
+
+pub(super) fn validate_local_lights(lights: &[LocalLight]) -> Result<()> {
+    ensure!(
+        lights.len() <= MAX_LOCAL_LIGHTS,
+        "lighting scenes support at most {MAX_LOCAL_LIGHTS} local lights"
+    );
+    let bounded = |value| (-10_000.0..=10_000.0).contains(&value);
+    let mut names = HashSet::new();
+    let mut shadow_faces = 0;
+    for light in lights {
+        let name = &light.name;
+        ensure!(
+            !name.trim().is_empty() && name.len() <= 64,
+            "local light names must be nonempty and at most 64 bytes"
+        );
+        ensure!(names.insert(name), "duplicate local light name {name:?}");
+        ensure!(
+            light.position.into_iter().all(bounded),
+            "local light {name:?} position must be within -10000..=10000"
+        );
+        ensure!(
+            light
+                .color
+                .into_iter()
+                .all(|value| (0.0..=1.0).contains(&value)),
+            "local light {name:?} color must be in 0..=1"
+        );
+        ensure!(
+            (0.0..=10_000.0).contains(&light.intensity),
+            "local light {name:?} intensity must be in 0..=10000"
+        );
+        ensure!(
+            (0.01..=10_000.0).contains(&light.range),
+            "local light {name:?} range must be in 0.01..=10000"
+        );
+        if let Some(spot) = &light.spot {
+            ensure!(
+                spot.direction.into_iter().all(bounded) && spot.direction != [0.0; 3],
+                "spot light {name:?} needs a nonzero direction within -10000..=10000"
+            );
+            let [inner, outer] = spot.cosines();
+            ensure!(
+                spot.inner_degrees >= 0.0
+                    && spot.inner_degrees < spot.outer_degrees
+                    && spot.outer_degrees < 90.0
+                    && inner > outer,
+                "spot light {name:?} needs distinct cone cosines and 0 <= inner < outer < 90 degrees"
+            );
+        }
+        shadow_faces += light.shadow_face_count();
+    }
+    ensure!(
+        shadow_faces <= MAX_LOCAL_SHADOW_FACES,
+        "enabled local shadows need {shadow_faces} faces and the atlas supports {MAX_LOCAL_SHADOW_FACES}"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,32 +299,288 @@ impl LightingOverrides {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct BloomSettings {
+    #[serde(default = "light_enabled")]
+    pub enabled: bool,
+    pub threshold: f32,
+    pub intensity: f32,
+}
+
+impl BloomSettings {
+    pub(super) fn validate(self) -> Result<()> {
+        ensure!(
+            (0.0..=100.0).contains(&self.threshold) && (0.0..=4.0).contains(&self.intensity),
+            "bloom threshold must be in 0..=100 and intensity in 0..=4"
+        );
+        Ok(())
+    }
+
+    pub(super) fn same_authored_value(self, other: Self) -> bool {
+        self.enabled == other.enabled
+            && self.threshold.to_bits() == other.threshold.to_bits()
+            && self.intensity.to_bits() == other.intensity.to_bits()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HdrSettings {
+    pub exposure_ev: f32,
+    pub environment: LightingEnvironment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_map: Option<AssetId>,
+    pub sun_intensity: f32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_lights: Vec<LocalLight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fog: Option<FogSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_fog: Option<HeightFogSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_cascades: Option<ShadowCascadeSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bloom: Option<BloomSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grade: Option<GradeSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambient_occlusion: Option<AmbientOcclusionSettings>,
+}
+
+impl Default for HdrSettings {
+    fn default() -> Self {
+        Self {
+            exposure_ev: 0.0,
+            environment: LightingEnvironment::Studio,
+            environment_map: None,
+            sun_intensity: 2.4,
+            local_lights: Vec::new(),
+            fog: None,
+            height_fog: None,
+            shadow_cascades: None,
+            bloom: None,
+            grade: None,
+            ambient_occlusion: None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub(super) struct LightingScene {
     pub(super) asset: AssetId,
-    exposure_ev: f32,
-    #[serde(default)]
-    environment: LightingEnvironment,
-    sun_intensity: f32,
+    #[serde(flatten)]
+    pub(super) settings: HdrSettings,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    boxes: Vec<LightingBox>,
+    #[serde(skip_serializing_if = "no_swatch_emission")]
+    swatch_emission: [f32; 2],
+}
+
+impl<'de> Deserialize<'de> for LightingScene {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Legacy manifests require exposure and sun intensity.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LegacyLighting {
+            asset: AssetId,
+            exposure_ev: f32,
+            sun_intensity: f32,
+            #[serde(flatten)]
+            settings: HdrSettings,
+            #[serde(default)]
+            boxes: Vec<LightingBox>,
+            #[serde(default)]
+            swatch_emission: [f32; 2],
+        }
+
+        let legacy = LegacyLighting::deserialize(deserializer)?;
+        Ok(Self {
+            asset: legacy.asset,
+            settings: HdrSettings {
+                exposure_ev: legacy.exposure_ev,
+                sun_intensity: legacy.sun_intensity,
+                ..legacy.settings
+            },
+            boxes: legacy.boxes,
+            swatch_emission: legacy.swatch_emission,
+        })
+    }
+}
+
+fn no_swatch_emission(value: &[f32; 2]) -> bool {
+    *value == [0.0; 2]
+}
+
+impl Scene {
+    pub fn hdr(&self) -> Option<&HdrSettings> {
+        self.hdr.as_deref()
+    }
+
+    pub fn supports_entity_hdr(&self) -> bool {
+        self.entities().is_some()
+    }
+
+    pub fn supports_scene_hdr(&self) -> bool {
+        self.can_configure_hdr()
+            && (self.supports_entity_hdr() || !self.has_runtime_ui())
+            && self.visibility_materials() != Some(false)
+    }
+
+    pub(super) fn can_configure_hdr(&self) -> bool {
+        matches!(
+            self.geometry,
+            Geometry::Entities(_)
+                | Geometry::Hybrid(_)
+                | Geometry::Skinned(_)
+                | Geometry::MeshVisibility(_)
+        )
+    }
+
+    pub(super) fn validate_scene_hdr_compatibility(&self) -> Result<()> {
+        ensure!(
+            self.can_configure_hdr(),
+            "HDR requires an entity, hybrid, skinned or indexed mesh scene"
+        );
+        if !self.supports_entity_hdr() {
+            ensure!(
+                !self.has_runtime_ui(),
+                "runtime UI in HDR requires an authored entity scene"
+            );
+        }
+        ensure!(
+            self.visibility_materials() != Some(false),
+            "indexed HDR requires cooked materials"
+        );
+        Ok(())
+    }
+
+    pub(super) fn lighting_settings(&self) -> Option<&HdrSettings> {
+        match &self.geometry {
+            Geometry::HdrLighting(definition) => Some(&definition.settings),
+            _ => self.hdr(),
+        }
+    }
+
+    pub(super) fn lighting_settings_mut(&mut self) -> Option<&mut HdrSettings> {
+        match &mut self.geometry {
+            Geometry::HdrLighting(definition) => Some(&mut definition.settings),
+            _ => self.hdr.as_deref_mut(),
+        }
+    }
+
+    pub fn is_lighting(&self) -> bool {
+        self.lighting_settings().is_some()
+    }
+
+    pub fn environment_asset(&self) -> Option<&AssetId> {
+        self.lighting_settings()?.environment_map.as_ref()
+    }
+
+    pub fn local_lights(&self) -> Option<&[LocalLight]> {
+        Some(&self.lighting_settings()?.local_lights)
+    }
+
+    pub fn fog(&self) -> Option<FogSettings> {
+        self.lighting_settings()?.fog
+    }
+
+    pub fn height_fog(&self) -> Option<HeightFogSettings> {
+        self.lighting_settings()?.height_fog
+    }
+
+    pub fn shadow_cascades(&self) -> Option<ShadowCascadeSettings> {
+        self.lighting_settings()?.shadow_cascades
+    }
+
+    pub fn bloom(&self) -> Option<BloomSettings> {
+        self.lighting_settings()?.bloom
+    }
+
+    pub fn grade(&self) -> Option<GradeSettings> {
+        self.lighting_settings()?.grade
+    }
+
+    pub fn ambient_occlusion(&self) -> Option<AmbientOcclusionSettings> {
+        self.lighting_settings()?.ambient_occlusion
+    }
+}
+
+impl HdrSettings {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.environment_map
+                .as_ref()
+                .is_none_or(|id| id.as_str().starts_with("environment/")),
+            "HDR environment asset ID must start with environment/"
+        );
+        ensure!(
+            valid_exposure(self.exposure_ev) && (0.0..=100.0).contains(&self.sun_intensity),
+            "lighting exposure or directional intensity is outside the supported range"
+        );
+        validate_local_lights(&self.local_lights)?;
+        if let Some(fog) = self.fog {
+            fog.validate()?;
+        }
+        if let Some(fog) = self.height_fog {
+            fog.validate()?;
+        }
+        if let Some(shadows) = self.shadow_cascades {
+            shadows.validate()?;
+        }
+        if let Some(bloom) = self.bloom {
+            bloom.validate()?;
+        }
+        if let Some(grade) = self.grade {
+            grade.validate()?;
+        }
+        if let Some(ao) = self.ambient_occlusion {
+            ao.validate()?;
+        }
+        Ok(())
+    }
 }
 
 impl LightingScene {
     pub(super) fn validate(&self) -> Result<()> {
+        self.settings.validate()?;
         ensure!(
-            valid_exposure(self.exposure_ev) && (0.0..=100.0).contains(&self.sun_intensity),
-            "lighting exposure or directional intensity is outside the supported range"
+            self.boxes.len() <= 16,
+            "lighting scenes support at most 16 boxes"
+        );
+        for block in &self.boxes {
+            block.validate()?;
+        }
+        ensure!(
+            self.swatch_emission
+                .iter()
+                .all(|value| (0.0..=32.0).contains(value)),
+            "HDR swatch emission must be in 0..=32"
         );
         Ok(())
     }
 }
 
 pub(super) struct PreparedLighting {
-    vertices: Vec<LightingVertex>,
+    pub(crate) vertices: Vec<LightingVertex>,
+    pub(crate) material_mesh: LightingMesh,
+    geometry_shadow: Option<GeometryShadow>,
     exposure_ev: f32,
-    environment: LightingEnvironment,
+    environment: probe::PreparedEnvironment,
     view: LightingView,
     sun_intensity: f32,
+    local_lights: PreparedLocalLights,
+    fog: Option<FogSettings>,
+    height_fog: HeightFogUniform,
+    shadow_cascades: Option<ShadowCascades>,
+    bloom: [f32; 4],
+    grade: GradeUniform,
+    ao: [f32; 4],
+}
+
+struct GeometryShadow {
+    settings: Option<ShadowCascadeSettings>,
+    bounds: CasterBounds,
 }
 
 impl PreparedLighting {
@@ -93,15 +589,18 @@ impl PreparedLighting {
             .mesh_ids
             .get(&scene.asset)
             .context("missing lighting mesh")?;
-        let mesh = &project.meshes[mesh_index as usize];
         let mut vertices = Vec::new();
         floor(&mut vertices);
+        for block in &scene.boxes {
+            block.append(&mut vertices);
+        }
         sphere(
             &mut vertices,
             [-1.52, -0.35, 0.60],
             0.70,
             [0.83, 0.46, 0.20, 0.96],
             0.18,
+            scene.swatch_emission[0],
         );
         sphere(
             &mut vertices,
@@ -109,48 +608,107 @@ impl PreparedLighting {
             0.62,
             [0.20, 0.68, 0.75, 0.06],
             0.62,
+            scene.swatch_emission[1],
         );
-        let delta = Vec3::from_array(mesh.bounds().max) - Vec3::from_array(mesh.bounds().min);
-        let bottom =
-            Vec3::from_array(mesh.bounds().min) + Vec3::new(delta.x / 2.0, 0.0, delta.z / 2.0);
-        let longest = delta.max_element();
-        ensure!(
-            longest.is_finite() && longest > 1e-8,
-            "lighting mesh must have a finite nonzero bounding extent"
-        );
-        let scale = 1.95 / longest;
-        let rotation = Quat::from_rotation_y(0.44);
-        let base = Vec3::new(0.0, -1.05, -0.70);
-        for primitive in mesh.primitives() {
-            for &index in &primitive.indices {
-                let vertex = primitive.vertices[index as usize];
-                let position =
-                    base + rotation * ((Vec3::from_array(vertex.position) - bottom) * scale);
-                let normal = (rotation * Vec3::from_array(vertex.normal)).normalize_or_zero();
-                vertices.push(LightingVertex {
-                    position: position.to_array(),
-                    normal: normal.to_array(),
-                    albedo_metallic: [
-                        vertex.color[0],
-                        vertex.color[1],
-                        vertex.color[2],
-                        primitive.material.metallic,
-                    ],
-                    roughness: primitive.material.roughness,
-                });
-            }
-        }
-        Ok(Self {
+        let material_mesh = LightingMesh::new(project, mesh_index as usize, &mut vertices)?;
+        Ok(Self::from_settings(
+            &scene.settings,
+            style,
             vertices,
-            exposure_ev: scene.exposure_ev,
-            environment: scene.environment,
+            material_mesh,
+            None,
+            |_| None,
+        ))
+    }
+
+    pub(super) fn for_geometry(
+        settings: &HdrSettings,
+        style: ViewStyle,
+        materials: Vec<crate::material_library::SurfaceMaterial>,
+        entity_id: impl Fn(&str) -> Option<EntityId>,
+    ) -> Self {
+        let mut mesh = LightingMesh::default();
+        mesh.materials = materials;
+        Self::from_settings(
+            settings,
+            style,
+            Vec::new(),
+            mesh,
+            Some(GeometryShadow {
+                settings: settings.shadow_cascades.filter(|settings| settings.enabled),
+                bounds: CasterBounds::default(),
+            }),
+            entity_id,
+        )
+    }
+
+    pub(super) fn for_indexed(settings: &HdrSettings, style: ViewStyle, bounds: [Vec3; 2]) -> Self {
+        let mut lighting = Self::for_geometry(settings, style, Vec::new(), |_| None);
+        lighting.geometry_shadow.as_mut().unwrap().bounds = CasterBounds::new(bounds);
+        lighting
+    }
+
+    fn from_settings(
+        settings: &HdrSettings,
+        style: ViewStyle,
+        vertices: Vec<LightingVertex>,
+        material_mesh: LightingMesh,
+        geometry_shadow: Option<GeometryShadow>,
+        entity_id: impl Fn(&str) -> Option<EntityId>,
+    ) -> Self {
+        let local_lights = PreparedLocalLights::new(&settings.local_lights, entity_id);
+        let shadow_cascades = settings
+            .shadow_cascades
+            .filter(|settings| settings.enabled && geometry_shadow.is_none())
+            .map(|settings| {
+                let positions = vertices
+                    .iter()
+                    .map(|vertex| Vec3::from_array(vertex.position));
+                ShadowCascades::new(settings, positions.chain(material_mesh.casters()))
+            });
+        Self {
+            vertices,
+            material_mesh,
+            exposure_ev: settings.exposure_ev,
+            environment: probe::PreparedEnvironment::from_settings(settings),
+            geometry_shadow,
             view: if style == ViewStyle::WorldNormals {
                 LightingView::Normals
             } else {
                 LightingView::Lit
             },
-            sun_intensity: scene.sun_intensity,
-        })
+            sun_intensity: settings.sun_intensity,
+            local_lights,
+            shadow_cascades,
+            fog: settings.fog.filter(|fog| fog.enabled && fog.strength > 0.0),
+            height_fog: settings
+                .height_fog
+                .filter(|fog| fog.enabled && fog.density > 0.0)
+                .map(HeightFogSettings::uniform)
+                .unwrap_or_default(),
+            bloom: settings
+                .bloom
+                .filter(|bloom| bloom.enabled)
+                .map_or([0.0; 4], |bloom| {
+                    [bloom.threshold, bloom.intensity, 0.0, 0.0]
+                }),
+            grade: settings
+                .grade
+                .map(GradeSettings::uniform)
+                .unwrap_or_default(),
+            ao: settings
+                .ambient_occlusion
+                .filter(|ao| ao.enabled)
+                .map_or([0.0; 4], |ao| [ao.radius, ao.intensity, 0.0, 0.0]),
+        }
+    }
+
+    pub(super) fn prepare_environment(&mut self, project: &Project) -> Result<()> {
+        self.environment.prepare(project)
+    }
+
+    pub(super) fn environment_asset(&self) -> Option<&AssetId> {
+        self.environment.asset()
     }
 
     pub(super) fn configure(&mut self, settings: LightingOverrides) -> Result<()> {
@@ -162,7 +720,7 @@ impl PreparedLighting {
             self.exposure_ev = exposure;
         }
         if let Some(environment) = settings.environment {
-            self.environment = environment;
+            self.environment.set_preset(environment);
         }
         if let Some(view) = settings.view {
             self.view = view;
@@ -175,10 +733,7 @@ impl PreparedLighting {
     }
 
     pub(super) fn cycle_environment(&mut self) {
-        self.environment = match self.environment {
-            LightingEnvironment::Studio => LightingEnvironment::Courtyard,
-            LightingEnvironment::Courtyard => LightingEnvironment::Studio,
-        };
+        self.environment.cycle();
     }
 
     pub(super) fn adjust_exposure(&mut self, delta: f32) {
@@ -188,32 +743,77 @@ impl PreparedLighting {
     }
 
     pub(super) fn frame(&self, camera: View, elapsed_seconds: f32) -> LightingFrame<'_> {
-        let (x, z) = (-0.78 + 0.75 * elapsed_seconds).sin_cos();
+        let packed = &self.local_lights.packed;
+        let (environment, environment_irradiance) = self.environment.uniforms();
+        let sun_time = if self.geometry_shadow.is_some() {
+            0.0
+        } else {
+            elapsed_seconds
+        };
+        let (x, z) = (-0.78 + 0.75 * sun_time).sin_cos();
         let sun = Vec3::new(x, 1.0, z).normalize();
-        let focus = Vec3::new(0.0, -0.55, 0.0);
-        let light_view = Mat4::look_at_rh(focus + sun * 10.0, focus, Vec3::Y);
-        let light_projection = Mat4::orthographic_rh(-5.0, 5.0, -5.0, 5.0, 24.0, 0.1);
+        let (light_matrix, shadow_cascades) = self
+            .shadow_cascades
+            .as_ref()
+            .and_then(|cascades| cascades.matrices(camera, sun))
+            .unwrap_or_else(|| {
+                if let Some(shadow) = &self.geometry_shadow {
+                    if let Some(settings) = shadow.settings
+                        && let Some(matrices) =
+                            ShadowCascades::fitted(settings, shadow.bounds).matrices(camera, sun)
+                    {
+                        return matrices;
+                    }
+                    return (shadow.bounds.matrix(sun), ShadowCascadeUniform::default());
+                }
+                let focus = Vec3::new(0.0, -0.55, 0.0);
+                let light_view = Mat4::look_at_rh(focus + sun * 10.0, focus, Vec3::Y);
+                let light_projection = Mat4::orthographic_rh(-5.0, 5.0, -5.0, 5.0, 24.0, 0.1);
+                (
+                    light_projection * light_view,
+                    ShadowCascadeUniform::default(),
+                )
+            });
         LightingFrame {
             vertices: &self.vertices,
+            environment: None,
             uniforms: LightingUniforms {
                 camera_matrix: camera.clip.to_cols_array_2d(),
-                light_matrix: (light_projection * light_view).to_cols_array_2d(),
+                light_matrix: light_matrix.to_cols_array_2d(),
                 eye: camera
                     .eye
                     .extend(if camera.orthographic { 1.0 } else { 0.0 })
                     .to_array(),
                 sun: sun.extend(self.sun_intensity).to_array(),
-                settings: [
-                    self.exposure_ev,
-                    if self.environment == LightingEnvironment::Studio {
-                        0.0
-                    } else {
-                        1.0
-                    },
-                    self.view.code(),
-                    0.0,
-                ],
+                settings: [self.exposure_ev, environment, self.view.code(), 0.0],
+                local_light_count: [packed.count, 0, 0, 0],
+                local_lights: packed.lights,
+                fog: self.fog.map(|fog| fog.uniform(camera)).unwrap_or_default(),
+                bloom: self.bloom,
+                grade: self.grade,
+                ao: AoUniform { settings: self.ao },
+                view_depth: camera.view_depth.to_array(),
+                height_fog: self.height_fog,
+                shadow_cascades,
+                local_shadows: packed.shadows,
+                sky_matrix: [[0.0; 4]; 4],
+                environment_irradiance,
             },
+        }
+    }
+
+    pub(super) fn update_attached_lights(&mut self, runtime: &Runtime) {
+        self.local_lights.update_attachments(runtime);
+    }
+
+    pub(super) fn prepare_mesh(&mut self, camera: View) {
+        self.material_mesh.sort_blends(camera);
+        if let Some(shadow) = &mut self.geometry_shadow {
+            let flat = self
+                .vertices
+                .iter()
+                .map(|vertex| Vec3::from_array(vertex.position));
+            shadow.bounds = CasterBounds::new(flat.chain(self.material_mesh.casters()));
         }
     }
 }
@@ -228,6 +828,7 @@ fn sphere(
     radius: f32,
     material: [f32; 4],
     roughness: f32,
+    emission: f32,
 ) {
     let center = Vec3::from_array(center);
     vertices.extend(
@@ -238,6 +839,7 @@ fn sphere(
                 normal: normal.to_array(),
                 albedo_metallic: material,
                 roughness,
+                emission,
             }),
     );
 }
@@ -258,6 +860,7 @@ fn floor(vertices: &mut Vec<LightingVertex>) {
                 normal: [0.0, 1.0, 0.0],
                 albedo_metallic: [r, g, b, metallic],
                 roughness: 0.88,
+                emission: 0.0,
             });
         }
     };
@@ -274,50 +877,4 @@ fn floor(vertices: &mut Vec<LightingVertex>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{path::Path, time::Duration};
-
-    use zeph_rhi::Extent;
-
-    use super::*;
-    use crate::SceneRenderer;
-
-    #[test]
-    fn moving_sun_and_overrides_reuse_the_same_world_geometry() -> Result<()> {
-        let project =
-            Project::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase"))?;
-        let index = project.scene_index(Some("hdr-lighting"))?;
-        let mut scene = SceneRenderer::new(&project, index)?;
-        let sample = |scene: &mut SceneRenderer, seconds| -> Result<_> {
-            let frame = scene.frame_at_current_pose(
-                &project,
-                Extent {
-                    width: 960,
-                    height: 600,
-                },
-                Duration::from_secs(seconds),
-            )?;
-            frame.with_frame(None, |frame| {
-                frame.validate()?;
-                let lighting = frame.lighting.context("missing scene lighting")?;
-                Ok((
-                    lighting.uniforms,
-                    lighting.vertices.as_ptr(),
-                    lighting.vertices.len(),
-                ))
-            })
-        };
-        let (initial, geometry, count) = sample(&mut scene, 0)?;
-        scene.configure_lighting(LightingOverrides {
-            exposure_ev: Some(1.0),
-            environment: Some(LightingEnvironment::Courtyard),
-            view: Some(LightingView::Shadow),
-        })?;
-        let (advanced, current, current_count) = sample(&mut scene, 2)?;
-        assert_eq!((current, current_count), (geometry, count));
-        assert_eq!(advanced.camera_matrix, initial.camera_matrix);
-        assert_ne!(advanced.light_matrix, initial.light_matrix);
-        assert_eq!(advanced.settings, [1.0, 1.0, 1.0, 0.0]);
-        Ok(())
-    }
-}
+mod tests;

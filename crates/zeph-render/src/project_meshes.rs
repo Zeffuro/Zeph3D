@@ -1,28 +1,186 @@
-use std::{collections::hash_map::Entry, path::Path};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
-use zeph_asset::{Mesh, load_mesh};
+use zeph_asset::{AssetId, CookedAssetDir, Mesh, MeshMaterials, SkinAsset, Texture, load_mesh};
 use zeph_rhi::MAX_VERTICES;
 
 use crate::{
-    Geometry, Project,
+    Entity, Geometry, PrefabLibrary, Project,
     entity_scene::{EntityScene, EntityVisual},
     geometry::{CUBE_VERTICES, QUAD_VERTICES},
 };
 
+#[derive(Default)]
+pub(crate) struct PendingEntityAssets {
+    meshes: BTreeMap<AssetId, Mesh>,
+    skins: BTreeMap<AssetId, Arc<SkinAsset>>,
+    decals: BTreeMap<AssetId, Texture>,
+}
+
+impl PendingEntityAssets {
+    pub(crate) fn prepare_decals<'a>(
+        &mut self,
+        project: &Project,
+        ids: impl IntoIterator<Item = &'a AssetId>,
+    ) -> Result<()> {
+        if let Some(directory) = &project.cooked_asset_root {
+            let mut missing = Vec::new();
+            for id in ids {
+                if let Some(texture) = project.textures.get(id) {
+                    validate_decal_color_space(id, texture)?;
+                } else if !self.decals.contains_key(id) {
+                    missing.push(id);
+                }
+            }
+            if !missing.is_empty() {
+                self.decals.extend(
+                    project.read_decal_textures(&CookedAssetDir::open(directory)?, missing)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_meshes<'a>(
+        &mut self,
+        project: &Project,
+        ids: impl IntoIterator<Item = &'a AssetId>,
+    ) -> Result<()> {
+        for id in ids {
+            if !project.manifest_mesh_ids.contains(id)
+                && let Entry::Vacant(slot) = self.meshes.entry(id.clone())
+            {
+                slot.insert(project.prepare_edit_mesh(id)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_skins<'a>(
+        &mut self,
+        project: &Project,
+        ids: impl IntoIterator<Item = &'a AssetId>,
+    ) -> Result<()> {
+        for id in ids {
+            if project.entity_skins.contains_key(id) {
+                continue;
+            }
+            if project.cooked_asset_root.is_none() {
+                ensure!(
+                    project.manifest_animation_ids.contains(id),
+                    "unknown animation asset {id} in a manifest-only session"
+                );
+            } else if let Entry::Vacant(slot) = self.skins.entry(id.clone()) {
+                slot.insert(project.load_animation_asset(id)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_textures(
+        &self,
+        project: &Project,
+        avatar: Option<(&AssetId, &SkinAsset)>,
+    ) -> Result<()> {
+        let materials = self
+            .meshes
+            .iter()
+            .map(|(id, mesh)| (id, mesh.imported_materials()))
+            .chain(
+                self.skins
+                    .iter()
+                    .map(|(id, skin)| (id, crate::skinned::skin_materials(skin))),
+            )
+            .chain(avatar.map(|(id, skin)| (id, crate::skinned::skin_materials(skin))));
+        validate_pending_textures(project, materials)
+    }
+
+    pub(crate) fn register(self, project: &mut Project) {
+        project.textures.extend(self.decals);
+        for (id, mesh) in self.meshes {
+            project.register_edit_mesh(id, mesh);
+        }
+        for (id, skin) in self.skins {
+            project.register_entity_skin(id, skin);
+        }
+    }
+}
+
+fn validate_pending_textures<'a>(
+    project: &Project,
+    assets: impl IntoIterator<Item = (&'a AssetId, Option<&'a MeshMaterials>)>,
+) -> Result<()> {
+    let mut pending = BTreeMap::new();
+    for (asset, materials) in assets {
+        project.validate_embedded_textures(asset, materials)?;
+        if let Some(materials) = materials {
+            for (id, texture) in &materials.textures {
+                let existing = pending.entry(id).or_insert(texture);
+                ensure!(
+                    *existing == texture,
+                    "asset {asset} embeds texture {id} with different content from another edited asset"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_decal_color_space(id: &AssetId, texture: &Texture) -> Result<()> {
+    ensure!(texture.srgb(), "projected decal texture {id} must be sRGB");
+    Ok(())
+}
+
 impl Project {
-    pub(super) fn load_scene_meshes(&mut self, directory: &Path) -> Result<()> {
+    pub(super) fn read_decal_textures<'a>(
+        &self,
+        assets: &CookedAssetDir,
+        ids: impl IntoIterator<Item = &'a AssetId>,
+    ) -> Result<BTreeMap<AssetId, Texture>> {
+        let mut textures = BTreeMap::new();
+        for id in ids {
+            if let Some(texture) = self.textures.get(id) {
+                validate_decal_color_space(id, texture)?;
+            } else if let Entry::Vacant(slot) = textures.entry(id.clone()) {
+                let texture = assets
+                    .load_texture(id)
+                    .with_context(|| format!("projected decal texture {id}"))?;
+                validate_decal_color_space(id, &texture)?;
+                slot.insert(texture);
+            }
+        }
+        Ok(textures)
+    }
+
+    pub(super) fn load_scene_meshes(&mut self, directory: &CookedAssetDir) -> Result<()> {
+        let mut assets: Vec<_> = self.manifest_mesh_ids.iter().cloned().collect();
+        assets.sort_unstable();
+        for asset in assets {
+            if !self.mesh_ids.contains_key(&asset) {
+                let mesh = checked_mesh(directory, &asset)?;
+                self.validate_mesh_textures(&asset, &mesh)?;
+                self.register_mesh(asset, mesh);
+            }
+        }
         for scene in &self.scenes {
-            for asset in scene.mesh_ids() {
-                if let Entry::Vacant(slot) = self.mesh_ids.entry(asset.clone()) {
-                    let mesh = load_mesh(directory, asset)
-                        .with_context(|| format!("scene {}", scene.id))?;
+            if let Geometry::MeshVisibility(grid) = &scene.geometry {
+                if !grid.additional_meshes.is_empty() {
+                    crate::scene_visibility::validate_meshes(self, grid)
+                        .with_context(|| format!("scene {:?}", scene.id))?;
+                } else {
+                    let mesh = &self.meshes[self.mesh_ids[&grid.mesh] as usize];
+                    if grid.cooked_materials {
+                        crate::scene_visibility::validate_mesh(mesh, grid.instance_count())
+                            .with_context(|| format!("scene {:?}", scene.id))?;
+                    }
                     ensure!(
-                        expanded_vertices(&mesh) <= MAX_VERTICES,
-                        "mesh {asset} exceeds the current vertex submission limit of {MAX_VERTICES}"
+                        !grid.lods || !mesh.lods().is_empty(),
+                        "scene {:?} requires a mesh cooked with indexed detail levels",
+                        scene.id
                     );
-                    slot.insert(self.meshes.len() as u32);
-                    self.meshes.push(mesh);
                 }
             }
             if let Geometry::Hybrid(hybrid) = &scene.geometry {
@@ -34,44 +192,279 @@ impl Project {
                 );
             }
         }
-        self.validate_entity_scene_assets()
+        Ok(())
+    }
+
+    fn prepare_edit_mesh(&self, asset: &AssetId) -> Result<Mesh> {
+        let directory = self
+            .cooked_asset_root
+            .as_deref()
+            .with_context(|| format!("unknown mesh asset {asset} in a manifest-only session"))?;
+        checked_mesh(&CookedAssetDir::open(directory)?, asset)
+    }
+
+    fn register_edit_mesh(&mut self, asset: AssetId, mesh: Mesh) {
+        self.manifest_mesh_ids.insert(asset.clone());
+        self.register_mesh(asset, mesh);
+    }
+
+    fn register_mesh(&mut self, asset: AssetId, mesh: Mesh) {
+        self.register_mesh_textures(&mesh);
+        let base = self.meshes.len();
+        let count = mesh.lods().len();
+        self.mesh_ids.insert(asset, base as u32);
+        self.mesh_lods
+            .push(crate::presenter::MeshLods::new(&mesh, base as u32));
+        self.meshes.push(mesh);
+        self.mesh_tangents.push(Default::default());
+        for index in 0..count {
+            let level = self.meshes[base]
+                .lod_variant(index)
+                .expect("validated mesh LOD");
+            self.meshes.push(level);
+            self.mesh_tangents.push(Default::default());
+            self.mesh_lods.push(Default::default());
+        }
+    }
+
+    pub(crate) fn validate_package_mesh(&self, asset: &AssetId) -> Result<()> {
+        let index = self.mesh_ids.get(asset).with_context(|| {
+            format!(
+                "package mesh asset {asset} is missing or has not been validated in this project"
+            )
+        })?;
+        let root = self
+            .cooked_asset_root
+            .as_deref()
+            .context("project meshes have no source directory")?;
+        let current = load_mesh(root, asset)
+            .with_context(|| format!("validate package mesh asset {asset}"))?;
+        ensure!(
+            current == self.meshes[*index as usize],
+            "package mesh asset {asset} changed on disk. Reopen the project to load the new mesh"
+        );
+        Ok(())
     }
 
     pub(super) fn validate_entity_scene_assets(&self) -> Result<()> {
-        for scene in &self.scenes {
+        for (index, scene) in self.scenes.iter().enumerate() {
             if let Some(entities) = scene.entities() {
-                self.validate_entity_assets(entities)
+                self.validate_entity_assets(index, entities)
                     .with_context(|| format!("scene {:?}", scene.id))?;
             }
         }
         Ok(())
     }
 
-    pub(crate) fn validate_entity_assets(&self, scene: &EntityScene) -> Result<()> {
-        let mut vertices = 0;
-        for entity in &scene.entities {
-            vertices += match &entity.visual {
-                Some(EntityVisual::Cube) => CUBE_VERTICES,
-                Some(EntityVisual::Mesh { asset }) => {
-                    ensure!(
-                        self.manifest_mesh_ids.contains(asset),
-                        "unknown mesh asset {asset} for entity {:?}",
-                        entity.id
-                    );
-                    // A manifest-only project knows the ID but has no decoded index counts.
-                    self.mesh_ids
-                        .get(asset)
-                        .map_or(3, |index| expanded_vertices(&self.meshes[*index as usize]))
-                }
-                None => 0,
-            };
-            ensure!(
-                vertices <= MAX_VERTICES,
-                "entity scene exceeds the vertex submission limit of {MAX_VERTICES}"
-            );
+    pub(crate) fn validate_entity_assets(&self, index: usize, scene: &EntityScene) -> Result<()> {
+        self.validate_entity_assets_with_pending(
+            index,
+            scene,
+            &PendingEntityAssets::default(),
+            None,
+        )
+    }
+
+    pub(crate) fn validate_prefab_skins(
+        &self,
+        prefabs: &PrefabLibrary,
+        pending: &PendingEntityAssets,
+    ) -> Result<()> {
+        for (id, prefab) in prefabs {
+            for entity in &prefab.entities {
+                self.validate_entity_skin(entity, pending)
+                    .with_context(|| format!("prefab {id:?}"))?;
+            }
         }
         Ok(())
     }
+
+    pub(crate) fn validate_entity_assets_with_pending(
+        &self,
+        index: usize,
+        scene: &EntityScene,
+        pending: &PendingEntityAssets,
+        avatar: Option<&SkinAsset>,
+    ) -> Result<()> {
+        self.scenes[index].validate_light_attachments_for(Some(scene))?;
+        if self.cooked_asset_root.is_some() {
+            for id in scene.entities.iter().filter_map(Entity::decal_texture) {
+                ensure!(
+                    self.textures.contains_key(id) || pending.decals.contains_key(id),
+                    "missing projected decal texture {id}"
+                );
+            }
+        }
+        let vertices = self.entity_vertex_count_with_pending(scene, pending, avatar)?;
+        if let Some(ui) = &self.scenes[index].runtime_ui
+            && let Some(document) = self.runtime_ui(ui.document())
+        {
+            let labels = ui.bound_hud(scene);
+            crate::runtime_ui::validate_world_budget(document, vertices, labels)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn entity_vertex_count(&self, scene: &EntityScene) -> Result<usize> {
+        self.entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)
+    }
+
+    fn entity_vertex_count_with_pending(
+        &self,
+        scene: &EntityScene,
+        pending: &PendingEntityAssets,
+        avatar: Option<&SkinAsset>,
+    ) -> Result<usize> {
+        let mut vertices = scene
+            .character
+            .as_ref()
+            .and_then(|character| character.trial.as_ref())
+            .map(|trial| crate::trial_view::trial_vertex_reserve(trial))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(settings) = scene
+            .character
+            .as_ref()
+            .and_then(|character| character.root_motion.as_ref())
+            .filter(|root| root.avatar.is_some())
+        {
+            // Manifest-only validation has no decoded index counts.
+            vertices += avatar
+                .or_else(|| self.animation_asset(&settings.asset))
+                .map_or(3, |skin| skin.indices().len());
+        }
+        if let Some(board) = &scene.navigation {
+            vertices += crate::presenter::navigation_guide_budget(board.units.len());
+            if board.bake.is_some() {
+                vertices += crate::presenter::NAVIGATION_BLOCKER_GUIDE_BUDGET;
+            }
+            if let Some(lane) = &board.lane {
+                vertices += crate::trial_view::vertex_reserve(lane.ability.targeting);
+            }
+        }
+        if scene.duel.as_ref().is_some_and(|duel| duel.show_boxes) {
+            vertices += crate::presenter::DUEL_BOX_VERTICES;
+        }
+        vertices += scene.particle_vertex_budget();
+        let decals = scene
+            .entities
+            .iter()
+            .filter_map(|entity| entity.components.projected_decal())
+            .filter(|decal| decal.enabled && decal.opacity > 0.0 && decal.texture.is_some())
+            .count();
+        ensure!(
+            decals <= crate::presenter::MAX_PROJECTORS,
+            "entity scene supports up to {} active decal projectors",
+            crate::presenter::MAX_PROJECTORS
+        );
+        if decals != 0 {
+            vertices += crate::presenter::DECAL_VERTEX_RESERVE;
+        }
+        vertices += scene
+            .terrain
+            .as_ref()
+            .map_or(0, crate::TerrainSettings::vertex_budget);
+        let mut visual_for = scene.visual_resolver();
+        let mut tracks = 0;
+        let mut marker_count = 0;
+        for entity in &scene.entities {
+            self.validate_entity_skin(entity, pending)?;
+            if let Some(EntityVisual::Mesh {
+                material: Some(material),
+                ..
+            }) = &entity.visual
+            {
+                ensure!(
+                    self.materials.contains_key(material),
+                    "unknown material {material:?} for entity {:?}",
+                    entity.id
+                );
+            }
+            vertices += match visual_for(entity) {
+                Some(EntityVisual::Cube) => CUBE_VERTICES,
+                Some(EntityVisual::Mesh { asset, .. }) => {
+                    if let Some(&index) = self.mesh_ids.get(asset) {
+                        expanded_vertices(&self.meshes[index as usize])
+                    } else if let Some(mesh) = pending.meshes.get(asset) {
+                        expanded_vertices(mesh)
+                    } else {
+                        ensure!(
+                            self.manifest_mesh_ids.contains(asset),
+                            "unknown mesh asset {asset} for entity {:?}",
+                            entity.id
+                        );
+                        // Manifest-only validation has no decoded index counts.
+                        3
+                    }
+                }
+                Some(EntityVisual::Skinned {
+                    asset,
+                    playback,
+                    markers,
+                }) => {
+                    tracks += usize::from(!markers.is_empty());
+                    marker_count += markers.len();
+                    self.pending_skin(asset, pending)
+                        .map_or(3, |skin| skin.indices().len())
+                        + crate::particles::entity_burst_capacity(*playback, markers)
+                            * QUAD_VERTICES
+                }
+                None => 0,
+            };
+        }
+        ensure!(
+            tracks <= 64 && marker_count <= 256,
+            "entity scene supports up to 64 animation tracks and 256 total markers"
+        );
+        ensure!(
+            vertices <= MAX_VERTICES,
+            "entity scene exceeds the vertex submission limit of {MAX_VERTICES}"
+        );
+        Ok(vertices)
+    }
+
+    fn pending_skin<'a>(
+        &'a self,
+        asset: &AssetId,
+        pending: &'a PendingEntityAssets,
+    ) -> Option<&'a SkinAsset> {
+        pending
+            .skins
+            .get(asset)
+            .map(Arc::as_ref)
+            .or_else(|| self.animation_asset(asset))
+    }
+
+    fn validate_entity_skin(&self, entity: &Entity, pending: &PendingEntityAssets) -> Result<()> {
+        if let Some(EntityVisual::Skinned {
+            asset,
+            playback,
+            markers,
+        }) = &entity.visual
+        {
+            if let Some(skin) = self.pending_skin(asset, pending) {
+                playback
+                    .validate_asset(asset, skin)
+                    .with_context(|| format!("animation of entity {:?}", entity.id))?;
+                crate::skinned::validate_markers(skin, markers)
+                    .with_context(|| format!("animation markers of entity {:?}", entity.id))?;
+            } else {
+                ensure!(
+                    self.cooked_asset_root.is_none() && self.manifest_animation_ids.contains(asset),
+                    "unknown animation asset {asset} for entity {:?}",
+                    entity.id
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn scene_has_trial(scene: &EntityScene) -> bool {
+    scene
+        .character
+        .as_ref()
+        .is_some_and(|character| character.trial.is_some())
 }
 
 fn expanded_vertices(mesh: &Mesh) -> usize {
@@ -79,4 +472,15 @@ fn expanded_vertices(mesh: &Mesh) -> usize {
         .iter()
         .map(|primitive| primitive.indices.len())
         .sum()
+}
+
+fn checked_mesh(directory: &CookedAssetDir, asset: &AssetId) -> Result<Mesh> {
+    let mesh = directory
+        .load_mesh(asset)
+        .with_context(|| format!("mesh asset {asset}"))?;
+    ensure!(
+        expanded_vertices(&mesh) <= MAX_VERTICES,
+        "mesh {asset} exceeds the current vertex submission limit of {MAX_VERTICES}"
+    );
+    Ok(mesh)
 }

@@ -19,17 +19,33 @@ pub(super) enum Panel {
     Viewport,
     Hierarchy,
     Project,
+    Assets,
+    Prefabs,
+    Export,
+    Input,
+    RuntimeUi,
     Inspector,
     Console,
+    Profiler,
+    Preferences,
+    ExtensionTools,
 }
 
 impl Panel {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 13] = [
         Self::Viewport,
         Self::Hierarchy,
         Self::Project,
+        Self::Assets,
+        Self::Prefabs,
+        Self::Export,
+        Self::Input,
+        Self::RuntimeUi,
         Self::Inspector,
         Self::Console,
+        Self::Profiler,
+        Self::Preferences,
+        Self::ExtensionTools,
     ];
 
     pub fn label(self) -> &'static str {
@@ -37,8 +53,16 @@ impl Panel {
             Self::Viewport => "Viewport",
             Self::Hierarchy => "Hierarchy",
             Self::Project => "Project",
+            Self::Assets => "Assets",
+            Self::Prefabs => "Prefabs",
+            Self::Export => "Export",
+            Self::Input => "Input",
+            Self::RuntimeUi => "Runtime UI",
             Self::Inspector => "Inspector",
             Self::Console => "Console",
+            Self::Profiler => "Profiler",
+            Self::Preferences => "Preferences",
+            Self::ExtensionTools => "Extension panels",
         }
     }
 }
@@ -78,6 +102,60 @@ impl Layout {
         }
     }
 
+    pub fn panel_visible(&self, panel: Panel) -> bool {
+        self.docks.find_tab(&panel).is_some()
+    }
+
+    pub fn panel_active(&self, panel: Panel) -> bool {
+        self.docks.find_tab(&panel).is_some_and(|path| {
+            matches!(&self.docks[path.node_path()], Node::Leaf(leaf) if leaf.active == path.tab)
+        })
+    }
+
+    pub fn activate_panel(&mut self, panel: Panel) -> Result<()> {
+        self.set_panel_visible(panel, true);
+        let path = self
+            .docks
+            .find_tab(&panel)
+            .context("Panel is unavailable")?;
+        self.docks
+            .set_active_tab(path)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        Ok(())
+    }
+
+    pub fn set_panel_visible(&mut self, panel: Panel, visible: bool) {
+        match (self.docks.find_tab(&panel), visible) {
+            (Some(path), false) => {
+                self.docks.remove_tab(path);
+            }
+            (None, true) => {
+                if panel == Panel::RuntimeUi
+                    && let Some(inspector) = self.docks.find_tab(&Panel::Inspector)
+                {
+                    self.docks[inspector.node_path()].append_tab(panel);
+                } else {
+                    self.docks.push_to_focused_leaf(panel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(LayoutFile::snapshot(&self.docks))?)
+    }
+
+    pub fn apply_snapshot(&mut self, data: serde_json::Value) -> Result<()> {
+        let layout: LayoutFile = serde_json::from_value(data).context("Read layout settings")?;
+        layout.validate()?;
+        self.docks = layout.docks();
+        if self.file_invalid {
+            self.saved = None;
+        }
+        Ok(())
+    }
+
     pub fn save_if_changed(&mut self) -> Result<bool> {
         let current = LayoutFile::snapshot(&self.docks);
         if self.saved.as_ref() == Some(&current) {
@@ -103,9 +181,26 @@ impl Layout {
 fn default_docks() -> DockState<Panel> {
     let mut docks = DockState::new(vec![Panel::Viewport]);
     let tree = docks.main_surface_mut();
-    let [work, _] = tree.split_below(NodeIndex::root(), 0.88, vec![Panel::Console]);
-    let [work, _] = tree.split_right(work, 0.78, vec![Panel::Inspector]);
-    let [_, sidebar] = tree.split_left(work, 0.24, vec![Panel::Project]);
+    let [work, _] = tree.split_below(
+        NodeIndex::root(),
+        0.88,
+        vec![Panel::Console, Panel::Profiler],
+    );
+    let [work, _] = tree.split_right(
+        work,
+        0.78,
+        vec![
+            Panel::Inspector,
+            Panel::Export,
+            Panel::Input,
+            Panel::RuntimeUi,
+        ],
+    );
+    let [_, sidebar] = tree.split_left(
+        work,
+        0.24,
+        vec![Panel::Project, Panel::Assets, Panel::Prefabs],
+    );
     tree.split_below(sidebar, 0.58, vec![Panel::Hierarchy]);
     docks
 }
@@ -153,15 +248,20 @@ impl LayoutFile {
             "layout file is too large"
         );
         let layout: Self = serde_json::from_slice(&bytes).context("read layout settings")?;
+        layout.validate()?;
+        Ok(Some(layout))
+    }
+
+    fn validate(&self) -> Result<()> {
         ensure!(
-            layout.version == VERSION,
+            self.version == VERSION,
             "unsupported layout version {}",
-            layout.version
+            self.version
         );
-        if let Some(root) = &layout.root {
+        if let Some(root) = &self.root {
             root.validate(&mut HashSet::new())?;
         }
-        Ok(Some(layout))
+        Ok(())
     }
 
     fn snapshot(docks: &DockState<Panel>) -> Self {

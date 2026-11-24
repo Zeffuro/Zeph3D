@@ -8,5 +8,7 @@ publish.workspace = true
 reload = ["dep:libloading", "dep:tempfile"]
 
 [dependencies]
+glam.workspace = true
 libloading = { workspace = true, optional = true }
+serde.workspace = true
 tempfile = { workspace = true, optional = true }

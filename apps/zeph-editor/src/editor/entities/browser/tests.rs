@@ -1,0 +1,511 @@
+use std::path::Path;
+
+use anyhow::Result;
+use zeph_render::editing::EditSession;
+
+use super::*;
+
+const SCENE: &str = "entity-workshop";
+
+#[derive(Default)]
+struct Harness {
+    context: egui::Context,
+    browser: EntityEditor,
+}
+
+impl Harness {
+    fn draw(
+        &mut self,
+        scene: &EntityScene,
+        events: Vec<egui::Event>,
+    ) -> (Option<EditCommand>, egui::FullOutput) {
+        let mut command = None;
+        let modifiers = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::Key { modifiers, .. }
+                | egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let result = self.context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(350.0, 480.0),
+                )),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    command = self.browser.browser(ui, SCENE, scene);
+                });
+            },
+        );
+        (command, result)
+    }
+
+    fn click(&mut self, scene: &EntityScene, point: egui::Pos2) -> Option<EditCommand> {
+        assert!(
+            self.draw(
+                scene,
+                vec![egui::Event::PointerMoved(point), button(point, true)]
+            )
+            .0
+            .is_none()
+        );
+        self.draw(scene, vec![button(point, false)]).0
+    }
+
+    fn drag(
+        &mut self,
+        scene: &EntityScene,
+        origin: egui::Pos2,
+        target: egui::Pos2,
+    ) -> Option<EditCommand> {
+        self.drag_with_release(scene, origin, target, egui::Modifiers::NONE)
+    }
+
+    fn drag_with_release(
+        &mut self,
+        scene: &EntityScene,
+        origin: egui::Pos2,
+        target: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> Option<EditCommand> {
+        assert!(
+            self.draw(
+                scene,
+                vec![egui::Event::PointerMoved(origin), button(origin, true)]
+            )
+            .0
+            .is_none()
+        );
+        assert!(
+            self.draw(scene, vec![egui::Event::PointerMoved(target)])
+                .0
+                .is_none()
+        );
+        self.draw(scene, vec![button_with_modifiers(target, false, modifiers)])
+            .0
+    }
+}
+
+fn workshop() -> Result<EditSession> {
+    EditSession::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase"))
+}
+
+fn entity_scene(session: &EditSession) -> &EntityScene {
+    session
+        .inspect_scene(SCENE)
+        .unwrap()
+        .scene
+        .entities()
+        .unwrap()
+}
+
+fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    button_with_modifiers(pos, pressed, egui::Modifiers::NONE)
+}
+
+fn button_with_modifiers(
+    pos: egui::Pos2,
+    pressed: bool,
+    modifiers: egui::Modifiers,
+) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    }
+}
+
+fn key(key: egui::Key) -> egui::Event {
+    key_with_modifiers(key, egui::Modifiers::NONE)
+}
+
+fn key_with_modifiers(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn location(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+    fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_position(shape, label)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| text_position(&shape.shape, label))
+        .unwrap_or_else(|| panic!("missing hierarchy row {label:?}"))
+}
+
+fn state_control(output: &egui::FullOutput, name: &str, lock: bool) -> egui::Pos2 {
+    let row = location(output, name);
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            let center = match &shape.shape {
+                egui::Shape::Ellipse(ellipse) if !lock => ellipse.center,
+                egui::Shape::Rect(rect) if lock && rect.rect.size() == egui::vec2(10.0, 6.0) => {
+                    rect.rect.center()
+                }
+                _ => return None,
+            };
+            (center.x > row.x && (center.y - row.y).abs() < 9.0).then_some(center)
+        })
+        .unwrap_or_else(|| panic!("missing editor state control on {name}"))
+}
+
+#[test]
+fn visibility_and_lock_controls_preserve_hierarchy_selection_rules() -> Result<()> {
+    let mut session = workshop()?;
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(entity_scene(&session), vec![]);
+    let initial_rebuilds = gui.browser.tree.row_rebuilds();
+    let hide = gui
+        .click(
+            entity_scene(&session),
+            state_control(&output, "Assembly", false),
+        )
+        .expect("clicking the assembly eye hides its subtree");
+    session.execute(hide)?;
+    let scene = entity_scene(&session);
+    gui.browser.refresh(SCENE, Some(scene), None);
+    assert!(gui.browser.is_hidden("assembly"));
+    assert!(gui.browser.is_hidden("beacon"));
+    assert!(gui.browser.is_hidden("left-marker"));
+    assert!(!gui.browser.is_hidden("right-marker"));
+    assert!(!scene.editor_state("beacon").hidden);
+
+    let (_, output) = gui.draw(scene, vec![]);
+    let beacon = location(&output, "Beacon");
+    let right = location(&output, "Right Marker");
+    assert!(gui.click(scene, beacon).is_none());
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    let beacon_lock = state_control(&output, "Beacon", true);
+    let lock = gui
+        .click(scene, beacon_lock)
+        .expect("clicking the lock locks Beacon");
+    session.execute(lock)?;
+    let scene = entity_scene(&session);
+    gui.browser.refresh(SCENE, Some(scene), Some("beacon"));
+    assert_eq!(gui.browser.selected(), None);
+    assert!(
+        !gui.browser
+            .select_entity(SCENE, scene, Some("beacon"), true)
+    );
+    assert!(gui.click(scene, beacon).is_none());
+    assert_eq!(gui.browser.selected(), None);
+    assert!(gui.drag(scene, beacon, right).is_none());
+
+    assert!(gui.click(scene, location(&output, "Assembly")).is_none());
+    gui.draw(
+        scene,
+        vec![key_with_modifiers(
+            egui::Key::ArrowDown,
+            egui::Modifiers::SHIFT,
+        )],
+    );
+    assert_eq!(gui.browser.selected(), Some("left-marker"));
+    assert_eq!(
+        gui.browser.selected_ids().collect::<Vec<_>>(),
+        ["assembly", "left-marker"]
+    );
+
+    let unlock = gui
+        .click(scene, beacon_lock)
+        .expect("a locked row can unlock itself");
+    session.execute(unlock)?;
+    let scene = entity_scene(&session);
+    gui.browser.refresh(SCENE, Some(scene), None);
+    assert!(
+        gui.browser
+            .select_entity(SCENE, scene, Some("beacon"), false)
+    );
+    assert!(gui.browser.is_hidden("beacon"));
+    let (_, output) = gui.draw(scene, vec![]);
+    session.execute(
+        gui.click(scene, state_control(&output, "Assembly", false))
+            .expect("show assembly"),
+    )?;
+    gui.browser
+        .refresh(SCENE, Some(entity_scene(&session)), None);
+    assert!(!gui.browser.is_hidden("beacon"));
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    assert_eq!(gui.browser.tree.row_rebuilds(), initial_rebuilds);
+    Ok(())
+}
+
+#[test]
+fn inline_rename_commits_once_and_escape_preserves_the_document() -> Result<()> {
+    let mut session = workshop()?;
+    let initial = session.manifest_json()?;
+    let scene = entity_scene(&session);
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(scene, vec![]);
+    let at = location(&output, "Beacon");
+    gui.draw(scene, vec![egui::Event::PointerMoved(at), button(at, true)]);
+    gui.draw(scene, vec![button(at, false)]);
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    assert!(gui.browser.rename_focused_row(&gui.context));
+    assert!(gui.draw(scene, vec![]).0.is_none());
+    assert!(
+        gui.draw(scene, vec![egui::Event::Text("Discarded".into())])
+            .0
+            .is_none()
+    );
+    assert!(gui.draw(scene, vec![key(egui::Key::Escape)]).0.is_none());
+    assert!(gui.browser.rename.is_none());
+    assert_eq!(session.manifest_json()?, initial);
+
+    assert!(gui.browser.rename_focused_row(&gui.context));
+    assert!(gui.draw(scene, vec![]).0.is_none());
+    assert!(
+        gui.draw(scene, vec![egui::Event::Text("Signal Lamp".into())])
+            .0
+            .is_none()
+    );
+    let Some(command @ EditCommand::RenameEntity { .. }) =
+        gui.draw(scene, vec![key(egui::Key::Enter)]).0
+    else {
+        panic!("Enter did not commit inline rename");
+    };
+    session.execute(command)?;
+    let scene = entity_scene(&session);
+    assert_eq!(
+        scene
+            .entities
+            .iter()
+            .find(|row| row.id == "beacon")
+            .unwrap()
+            .name,
+        "Signal Lamp"
+    );
+    gui.browser.refresh(SCENE, Some(scene), None);
+    assert!(gui.draw(scene, vec![]).0.is_none());
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, initial);
+    assert!(!session.can_undo());
+    Ok(())
+}
+
+#[test]
+fn coalesced_press_and_motion_keep_the_original_drag_source() -> Result<()> {
+    for combined in [true, false] {
+        let mut session = workshop()?;
+        let scene = entity_scene(&session);
+        let mut gui = Harness::default();
+        let (_, output) = gui.draw(scene, vec![]);
+        let beacon = location(&output, "Beacon");
+        let marker = location(&output, "Left Marker");
+        let mut events = vec![
+            egui::Event::PointerMoved(beacon),
+            button(beacon, true),
+            egui::Event::PointerMoved(marker),
+        ];
+        if !combined {
+            assert!(gui.draw(scene, std::mem::take(&mut events)).0.is_none());
+        }
+        let mode = if combined {
+            events.push(button_with_modifiers(marker, false, egui::Modifiers::ALT));
+            ReparentMode::KeepLocal
+        } else {
+            events.push(button(marker, false));
+            ReparentMode::KeepWorld
+        };
+        let local = scene.entities[1].transform;
+        let world = scene.world_transforms("beacon")?.unwrap().world;
+        let command = gui
+            .draw(scene, events)
+            .0
+            .expect("coalesced pointer events must reparent the pressed row");
+        assert!(
+            matches!(&command, EditCommand::ReparentEntity { mode: actual, .. } if *actual == mode)
+        );
+        session.execute(command)?;
+        let scene = entity_scene(&session);
+        assert_eq!(scene.entities[1].id, "beacon");
+        assert_eq!(scene.entities[1].parent.as_deref(), Some("left-marker"));
+        let new_world = scene.world_transforms("beacon")?.unwrap().world;
+        if mode == ReparentMode::KeepLocal {
+            assert_eq!(scene.entities[1].transform, local);
+            assert!(!new_world.abs_diff_eq(world, 1e-5));
+        } else {
+            assert_ne!(scene.entities[1].transform, local);
+            assert!(new_world.abs_diff_eq(world, 1e-5));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_or_stale_drag_leaves_hierarchy_unchanged() -> Result<()> {
+    let mut session = workshop()?;
+    let initial = session.manifest_json()?;
+    let scene = entity_scene(&session);
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(scene, vec![]);
+    let assembly = location(&output, "Assembly");
+    let beacon = location(&output, "Beacon");
+    let rows_built = gui.browser.tree.row_rebuilds();
+    assert!(gui.drag(scene, assembly, beacon).is_none());
+    assert_eq!(gui.browser.tree.row_rebuilds(), rows_built);
+    let (_, output) = gui.draw(scene, vec![]);
+    location(
+        &output,
+        "An entity cannot be parented to itself or its descendants.",
+    );
+    let assembly = location(&output, "Assembly");
+    let beacon = location(&output, "Beacon");
+    assert!(gui.drag(scene, beacon, assembly).is_none());
+    let (_, output) = gui.draw(scene, vec![]);
+    location(&output, "The entity already has this parent.");
+    let beacon = location(&output, "Beacon");
+    let marker = location(&output, "Left Marker");
+
+    gui.draw(
+        scene,
+        vec![egui::Event::PointerMoved(beacon), button(beacon, true)],
+    );
+    gui.draw(scene, vec![egui::Event::PointerMoved(marker)]);
+    gui.draw(scene, vec![key(egui::Key::Escape)]);
+    assert!(gui.draw(scene, vec![button(marker, false)]).0.is_none());
+
+    session.execute(EditCommand::RenameEntity {
+        scene: SCENE.to_owned(),
+        entity: "beacon".to_owned(),
+        name: "Changed while dragging".to_owned(),
+    })?;
+    let scene = entity_scene(&session);
+    gui.browser.refresh(SCENE, Some(scene), None);
+    let (_, output) = gui.draw(scene, vec![]);
+    let beacon = location(&output, "Changed while dragging");
+    gui.draw(
+        scene,
+        vec![egui::Event::PointerMoved(beacon), button(beacon, true)],
+    );
+    gui.draw(scene, vec![egui::Event::PointerMoved(marker)]);
+    assert!(gui.browser.hierarchy_drag.is_some());
+    session.execute(EditCommand::Undo {})?;
+    let scene = entity_scene(&session);
+    gui.browser.refresh(SCENE, Some(scene), None);
+    assert!(gui.draw(scene, vec![button(marker, false)]).0.is_none());
+    assert_eq!(session.manifest_json()?, initial);
+    assert!(!session.can_undo());
+    assert!(session.can_redo());
+    Ok(())
+}
+
+#[test]
+fn invalid_keep_world_drop_preserves_history_and_alt_drop_can_proceed() -> Result<()> {
+    let mut session = workshop()?;
+    let scene = entity_scene(&session);
+    let mut destination = scene.entities[2].transform;
+    destination.scale = [0.32, 0.32, 0.64];
+    session.execute(EditCommand::SetEntityTransform {
+        scene: SCENE.to_owned(),
+        entity: "left-marker".to_owned(),
+        transform: destination,
+    })?;
+    let initial = session.manifest_json()?;
+    let revision = session.revision();
+    let scene = entity_scene(&session);
+    let local = scene.entities[1].transform;
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(scene, vec![]);
+    let beacon = location(&output, "Beacon");
+    let marker = location(&output, "Left Marker");
+    let command = gui
+        .drag(scene, beacon, marker)
+        .expect("structurally valid drop");
+    let error = session.execute(command).unwrap_err();
+    assert!(format!("{error:#}").contains("shear"), "{error:#}");
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.manifest_json()?, initial);
+
+    let scene = entity_scene(&session);
+    let command = gui
+        .drag_with_release(scene, beacon, marker, egui::Modifiers::ALT)
+        .expect("Alt selects Keep Local");
+    session.execute(command)?;
+    let scene = entity_scene(&session);
+    assert_eq!(scene.entities[1].parent.as_deref(), Some("left-marker"));
+    assert_eq!(scene.entities[1].transform, local);
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, initial);
+    Ok(())
+}
+
+#[test]
+fn default_row_and_root_drops_keep_world_pose_and_commit_one_edit_each() -> Result<()> {
+    let mut session = workshop()?;
+    let initial = session.manifest_json()?;
+    let scene = entity_scene(&session);
+    let world = scene.world_transforms("beacon")?.unwrap().world;
+    let order: Vec<_> = scene.entities.iter().map(|row| row.id.clone()).collect();
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(scene, vec![]);
+    let beacon = location(&output, "Beacon");
+    let marker = location(&output, "Left Marker");
+    let command = gui
+        .drag(scene, beacon, marker)
+        .expect("valid drop must reparent");
+    session.execute(command)?;
+    let parented = session.manifest_json()?;
+    let scene = entity_scene(&session);
+    assert_eq!(scene.entities[1].parent.as_deref(), Some("left-marker"));
+    assert!(
+        scene
+            .world_transforms("beacon")?
+            .unwrap()
+            .world
+            .abs_diff_eq(world, 1e-5)
+    );
+    gui.browser.refresh(SCENE, Some(scene), None);
+    let (_, output) = gui.draw(scene, vec![]);
+    let beacon = location(&output, "Beacon");
+    let root = location(&output, "Entities");
+    session.execute(
+        gui.drag(scene, beacon, root)
+            .expect("drop onto heading must unparent"),
+    )?;
+    let root = session.manifest_json()?;
+    let scene = entity_scene(&session);
+    assert!(scene.entities[1].parent.is_none());
+    assert!(
+        scene
+            .world_transforms("beacon")?
+            .unwrap()
+            .world
+            .abs_diff_eq(world, 1e-5)
+    );
+    assert!(scene.entities.iter().map(|row| &row.id).eq(&order));
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, parented);
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, initial);
+    assert!(!session.can_undo());
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, parented);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, root);
+    assert!(!session.can_redo());
+    Ok(())
+}

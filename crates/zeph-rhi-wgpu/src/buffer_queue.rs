@@ -1,10 +1,18 @@
 use std::{
-    sync::{Arc, OnceLock, mpsc},
+    ops::Range,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use zeph_rhi::{BufferCopy, BufferDesc, BufferDevice, BufferHandle, BufferRole, BufferSlots};
+use zeph_rhi::{
+    BufferCopy, BufferCopyBatch, BufferCopyRegion, BufferDesc, BufferDevice, BufferHandle,
+    BufferRole, BufferSlots, BufferSubmission, BufferSubmissions,
+};
 
 use crate::{gpu_errors, new_instance, request_adapter};
 
@@ -16,8 +24,14 @@ pub struct WgpuBufferDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
     buffers: BufferSlots<wgpu::Buffer>,
+    submissions: BufferSubmissions<PendingCopy>,
     device_lost: Arc<OnceLock<String>>,
     transfer_failed: bool,
+}
+
+struct PendingCopy {
+    index: wgpu::SubmissionIndex,
+    completed: Arc<AtomicBool>,
 }
 
 impl WgpuBufferDevice {
@@ -58,6 +72,7 @@ impl WgpuBufferDevice {
             device,
             queue,
             buffers: BufferSlots::default(),
+            submissions: BufferSubmissions::default(),
             device_lost,
             transfer_failed: false,
         })
@@ -85,9 +100,13 @@ impl WgpuBufferDevice {
         &self,
         buffer: &wgpu::Buffer,
         mode: wgpu::MapMode,
-        apply: impl FnOnce(wgpu::BufferSlice<'_>),
+        range: Range<usize>,
+        apply: impl FnOnce(wgpu::BufferSlice<'_>, Range<usize>),
     ) -> Result<()> {
-        let slice = buffer.slice(..);
+        // A four-byte copy offset can fall inside an eight-byte map alignment unit.
+        let aligned_start = range.start as u64 / wgpu::MAP_ALIGNMENT * wgpu::MAP_ALIGNMENT;
+        let relative = range.start - aligned_start as usize..range.end - aligned_start as usize;
+        let slice = buffer.slice(aligned_start..range.end as u64);
         let (sender, receiver) = mpsc::channel();
         let result = (|| {
             gpu_errors(&self.device, "requesting wgpu buffer mapping", || {
@@ -105,7 +124,7 @@ impl WgpuBufferDevice {
                 .try_recv()
                 .context("wgpu buffer map callback did not run")?
                 .context("mapping wgpu transfer buffer")?;
-            apply(slice);
+            apply(slice, relative);
             Ok::<_, anyhow::Error>(())
         })();
         // Reset the public map state even when the native mapping failed or is still pending.
@@ -113,6 +132,88 @@ impl WgpuBufferDevice {
             buffer.unmap();
         });
         result.and(unmap)
+    }
+
+    fn write_validated(
+        &mut self,
+        handle: BufferHandle,
+        range: Range<usize>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let buffer = self.buffers.get(handle)?;
+        let written = self.with_mapped(buffer, wgpu::MapMode::Write, range.clone(), |slice, at| {
+            slice
+                .get_mapped_range_mut()
+                .slice(at)
+                .copy_from_slice(bytes);
+        });
+        self.finish_transfer(written)?;
+        self.buffers.mark_range_written(handle, range);
+        Ok(())
+    }
+
+    fn submit_native(&self, batch: BufferCopyBatch<'_>) -> Result<wgpu::SubmissionIndex> {
+        gpu_errors(&self.device, "submitting wgpu buffer copies", || {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Buffer copy commands"),
+                });
+            for copy in self.buffers.copy_regions(batch) {
+                let copy = copy?;
+                let source = self.buffers.get(copy.source)?;
+                let destination = self.buffers.get(copy.destination)?;
+                encoder.copy_buffer_to_buffer(
+                    source,
+                    copy.source_offset as u64,
+                    destination,
+                    copy.destination_offset as u64,
+                    Some(copy.size as u64),
+                );
+            }
+            Ok::<_, anyhow::Error>(self.queue.submit([encoder.finish()]))
+        })?
+    }
+
+    fn wait_native(&mut self, submission: Result<wgpu::SubmissionIndex>) -> Result<()> {
+        let completion = submission.and_then(|index| {
+            self.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: Some(WAIT_TIMEOUT),
+                })
+                .context("waiting for wgpu buffer copies")
+        });
+        self.finish_transfer(completion)
+    }
+
+    fn submit_batch(&mut self, batch: BufferCopyBatch<'_>) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.check_device()?;
+        self.buffers
+            .validate_batch_after(batch, self.submissions.pending_copies())?;
+        let submission = self.submit_native(batch);
+        self.wait_native(submission)?;
+        if let Some(previous) = self.submissions.last_pending() {
+            self.submissions
+                .retire_through(previous, &mut self.buffers, drop);
+        }
+        self.buffers.mark_batch_copied(batch);
+        Ok(())
+    }
+
+    fn read_validated(&self, buffer: &wgpu::Buffer, range: Range<usize>) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(range.len())
+            .context("allocating wgpu buffer readback")?;
+        self.with_mapped(buffer, wgpu::MapMode::Read, range, |slice, at| {
+            bytes.extend_from_slice(&slice.get_mapped_range()[at]);
+        })?;
+        self.check_device()?;
+        Ok(bytes)
     }
 }
 
@@ -161,63 +262,107 @@ impl BufferDevice for WgpuBufferDevice {
 
     fn write_upload(&mut self, handle: BufferHandle, bytes: &[u8]) -> Result<()> {
         self.check_device()?;
+        self.submissions.check_idle(handle)?;
         self.buffers.validate_write(handle, bytes)?;
-        let buffer = self.buffers.get(handle)?;
-        let written = self.with_mapped(buffer, wgpu::MapMode::Write, |slice| {
-            slice.get_mapped_range_mut().copy_from_slice(bytes);
-        });
-        self.finish_transfer(written)?;
-        self.buffers.mark_written(handle);
-        Ok(())
+        self.write_validated(handle, 0..bytes.len(), bytes)
+    }
+
+    fn write_upload_range(
+        &mut self,
+        handle: BufferHandle,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.check_device()?;
+        self.submissions.check_idle(handle)?;
+        let range = self.buffers.validate_write_range(handle, offset, bytes)?;
+        self.write_validated(handle, range, bytes)
     }
 
     fn submit_copies(&mut self, copies: &[BufferCopy]) -> Result<()> {
-        if copies.is_empty() {
-            return Ok(());
-        }
+        self.submit_batch(BufferCopyBatch::Whole(copies))
+    }
+
+    fn submit_copy_regions(&mut self, copies: &[BufferCopyRegion]) -> Result<()> {
+        self.submit_batch(BufferCopyBatch::Regions(copies))
+    }
+
+    fn enqueue_copies(&mut self, batch: BufferCopyBatch<'_>) -> Result<BufferSubmission> {
         self.check_device()?;
-        self.buffers.validate_copies(copies)?;
-        let submission = gpu_errors(&self.device, "submitting wgpu buffer copies", || {
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Buffer copy commands"),
-                });
-            for copy in copies {
-                let source = self.buffers.get(copy.source)?;
-                let destination = self.buffers.get(copy.destination)?;
-                encoder.copy_buffer_to_buffer(source, 0, destination, 0, Some(source.size()));
-            }
-            Ok::<_, anyhow::Error>(self.queue.submit([encoder.finish()]))
-        });
-        let retired = submission.and_then(|submission| {
-            self.device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission?),
-                    timeout: Some(WAIT_TIMEOUT),
-                })
-                .context("waiting for wgpu buffer copies")
-        });
-        self.finish_transfer(retired)?;
-        self.buffers.mark_copied(copies);
+        ensure!(
+            !batch.is_empty(),
+            "cannot enqueue an empty buffer copy batch"
+        );
+        self.submissions.reserve()?;
+        self.buffers
+            .validate_batch_after(batch, self.submissions.pending_copies())?;
+        let copies = self
+            .buffers
+            .copy_regions(batch)
+            .collect::<Result<Vec<_>>>()?;
+        let index = self.submit_native(BufferCopyBatch::Regions(&copies));
+        self.transfer_failed |= index.is_err();
+        let index = index?;
+        let completed = Arc::new(AtomicBool::new(false));
+        let callback = completed.clone();
+        self.queue
+            .on_submitted_work_done(move || callback.store(true, Ordering::Release));
+        let ticket = self
+            .submissions
+            .push(PendingCopy { index, completed }, copies);
+        self.check_device()?;
+        Ok(ticket)
+    }
+
+    fn poll_submission(&mut self, submission: BufferSubmission) -> Result<bool> {
+        self.check_device()?;
+        let Some(pending) = self.submissions.native(submission)? else {
+            return Ok(true);
+        };
+        let completion = self
+            .device
+            .poll(wgpu::PollType::Poll)
+            .context("polling wgpu buffer copies");
+        let completed = pending.completed.load(Ordering::Acquire);
+        self.finish_transfer(completion)?;
+        if completed {
+            self.submissions
+                .retire_through(submission, &mut self.buffers, drop);
+        }
+        Ok(completed)
+    }
+
+    fn wait_submission(&mut self, submission: BufferSubmission) -> Result<()> {
+        self.check_device()?;
+        if let Some(pending) = self.submissions.native(submission)? {
+            self.wait_native(Ok(pending.index.clone()))?;
+            self.submissions
+                .retire_through(submission, &mut self.buffers, drop);
+        }
         Ok(())
     }
 
     fn read_buffer(&mut self, handle: BufferHandle) -> Result<Vec<u8>> {
         self.check_device()?;
+        self.submissions.check_idle(handle)?;
         let buffer = self.buffers.readable(handle)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(buffer.size() as usize)
-            .context("allocating wgpu buffer readback")?;
-        self.with_mapped(buffer, wgpu::MapMode::Read, |slice| {
-            bytes.extend_from_slice(&slice.get_mapped_range());
-        })?;
+        self.read_validated(buffer, 0..buffer.size() as usize)
+    }
+
+    fn read_buffer_range(
+        &mut self,
+        handle: BufferHandle,
+        offset: usize,
+        size: usize,
+    ) -> Result<Vec<u8>> {
         self.check_device()?;
-        Ok(bytes)
+        self.submissions.check_idle(handle)?;
+        let buffer = self.buffers.readable_range(handle, offset, size)?;
+        self.read_validated(buffer, offset..offset + size)
     }
 
     fn destroy_buffer(&mut self, handle: BufferHandle) -> Result<()> {
+        self.submissions.check_idle(handle)?;
         self.buffers.remove(handle).map(drop)
     }
 }

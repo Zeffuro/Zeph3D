@@ -1,9 +1,13 @@
 use super::*;
 
-use std::ffi::OsString;
+use std::{ffi::OsString, io};
 
 use tempfile::TempDir;
-use zeph_asset::{Dependency, MeshMaterial, MeshPrimitive, MeshVertex, encode};
+use zeph_asset::{Dependency, MeshMaterial, MeshPrimitive, MeshVertex, encode, load_script};
+
+mod runtime_locations;
+mod runtime_ui;
+mod workflow;
 
 const PROJECT: &str = r#"{
     "version": 1,
@@ -143,6 +147,8 @@ fn mesh_with_triangles(
         vertices: vertices.to_vec(),
         indices: [0, 1, 2].repeat(triangles),
         material: MeshMaterial::default(),
+        sidedness: Default::default(),
+        uv_sets: None,
     }])?;
     encode(
         &AssetId::parse(id)?,
@@ -168,6 +174,41 @@ fn names(directory: &Path) -> Result<Vec<OsString>> {
         .collect::<io::Result<Vec<_>>>()?;
     names.sort();
     Ok(names)
+}
+
+#[test]
+fn relocated_references_and_transitive_assets_export_by_declared_id() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let shared = mesh("mesh/shared", &[], 1.0)?;
+    let beacon = mesh(
+        "mesh/beacon",
+        &[dependency(&shared, DependencyKind::Asset)?],
+        1.0,
+    )?;
+    let moved = fixture.project.join("assets/collection");
+    fs::create_dir_all(&moved)?;
+    fs::write(moved.join("Beacon Model.zasset"), &beacon)?;
+    fs::write(moved.join("Transitive Asset.zasset"), &shared)?;
+    fs::write(moved.join("Duplicate.zasset"), &shared)?;
+    let error = fixture.pack().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("multiple relocated cooked files declare ID mesh/shared")
+    );
+    fixture.assert_absent()?;
+    fs::remove_file(moved.join("Duplicate.zasset"))?;
+    Project::load(&fixture.project)?;
+    fixture.pack()?;
+    assert_eq!(
+        fs::read(fixture.output.join("assets/mesh/beacon.zasset"))?,
+        beacon
+    );
+    assert_eq!(
+        fs::read(fixture.output.join("assets/mesh/shared.zasset"))?,
+        shared
+    );
+    assert!(!fixture.output.join("assets/collection").exists());
+    assert_eq!(fs::read(fixture.output.join(MANIFEST))?, PROJECT.as_bytes());
+    Ok(())
 }
 
 #[test]
@@ -212,7 +253,7 @@ fn exports_only_the_player_manifest_and_transitive_runtime_assets() -> Result<()
     let player_name = format!("zeph-player{}", std::env::consts::EXE_SUFFIX);
     assert_eq!(
         names(&fixture.output)?,
-        ["assets", "project.json", &player_name]
+        ["Font Notices.txt", "assets", "project.json", &player_name]
     );
     assert_eq!(names(&fixture.output.join(ASSETS))?, ["mesh"]);
     assert_eq!(
@@ -282,9 +323,95 @@ fn exports_entity_meshes_and_checks_the_combined_expanded_vertex_limit() -> Resu
 }
 
 #[test]
+fn exports_skins_referenced_only_by_a_prefab_and_its_override() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let base = "anim/signal-arm";
+    let textured = "anim/textured-signal-arm";
+    fixture.write_asset(
+        base,
+        include_bytes!("../../../../projects/showcase/assets/anim/signal-arm.zasset"),
+    )?;
+    fixture.write_asset(
+        textured,
+        include_bytes!("../../../../projects/showcase/assets/anim/textured-signal-arm.zasset"),
+    )?;
+    let manifest = r#"{
+        "version": 1,
+        "title": "Skinned prefabs",
+        "default_scene": "workshop",
+        "prefabs": {"arm": {"version": 1, "entities": [
+            {"id": "rig", "name": "Rig", "visual": {"type": "skinned", "asset": "anim/signal-arm"}}
+        ]}},
+        "scenes": [{
+            "id": "workshop",
+            "title": "Workshop",
+            "background": [0.0, 0.0, 0.0],
+            "geometry": {
+                "type": "entities",
+                "entities": [{"id": "display", "name": "Display"}],
+                "prefab_instances": [{
+                    "anchor": "display",
+                    "prefab": "arm",
+                    "overrides": {"rig": {"visual": {
+                        "type": "skinned", "asset": "anim/textured-signal-arm",
+                        "playback": {"speed": 0.5, "looping": false}
+                    }}}
+                }]
+            }
+        }]
+    }"#;
+    fs::write(fixture.project.join(MANIFEST), manifest)?;
+    fixture.pack()?;
+    assert_eq!(
+        names(&fixture.output.join("assets/anim"))?,
+        ["signal-arm.zasset", "textured-signal-arm.zasset"]
+    );
+    let project = Project::load(&fixture.output)?;
+    let base = AssetId::parse(base)?;
+    let textured = AssetId::parse(textured)?;
+    let base_skin = project
+        .animation_asset(&base)
+        .context("missing prefab skin")?;
+    let textured_skin = project
+        .animation_asset(&textured)
+        .context("missing override skin")?;
+    assert_ne!(base_skin, textured_skin);
+    let materials = textured_skin
+        .surfaces()
+        .unwrap()
+        .materials
+        .as_ref()
+        .unwrap();
+    assert!(!materials.textures.is_empty());
+    for (id, texture) in &materials.textures {
+        assert!(project.texture_assets().any(|entry| entry == (id, texture)));
+    }
+    let scene = project.scenes[0].entities().unwrap();
+    let resolved = &scene
+        .entities
+        .iter()
+        .find(|row| row.id != "display")
+        .unwrap()
+        .visual;
+    assert_eq!(
+        resolved,
+        &Some(zeph_render::EntityVisual::Skinned {
+            asset: textured,
+            playback: zeph_render::AnimationPlayback {
+                speed: 0.5,
+                looping: false,
+                ..Default::default()
+            },
+            markers: Vec::new(),
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn missing_stale_and_wrong_id_dependencies_leave_no_package_or_staging_files() -> Result<()> {
     for (replacement, expected_error) in [
-        (None, "find project file"),
+        (None, "cooked asset mesh/dependency is missing"),
         (
             Some(mesh("mesh/dependency", &[], 2.0)?),
             "has a stale dependency hash",
@@ -543,7 +670,11 @@ fn asset_links_outside_the_selected_project_are_rejected() -> Result<()> {
     symlink(outside.path(), fixture.project.join(ASSETS))?;
 
     let error = fixture.pack().unwrap_err();
-    assert!(error.to_string().contains("resolves to a different path"));
+    assert!(
+        error
+            .to_string()
+            .contains("must be an ordinary cooked asset directory")
+    );
     fixture.assert_absent()?;
     Ok(())
 }

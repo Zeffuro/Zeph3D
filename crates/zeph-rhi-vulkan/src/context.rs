@@ -200,6 +200,7 @@ struct Candidate {
     queue_family: u32,
     timestamp_bits: u32,
     texture_compression_bc: bool,
+    max_sampler_anisotropy: u16,
     maintenance_extension: Option<&'static CStr>,
 }
 
@@ -278,6 +279,11 @@ fn select_device(
         }
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
         let texture_compression_bc = features.features.texture_compression_bc == vk::TRUE;
+        let max_sampler_anisotropy = if features.features.sampler_anisotropy == vk::TRUE {
+            (properties.limits.max_sampler_anisotropy as u16).clamp(1, 16)
+        } else {
+            1
+        };
         if core.dynamic_rendering == vk::FALSE
             || core.synchronization2 == vk::FALSE
             || (maintenance_extension.is_some() && present.swapchain_maintenance1 == vk::FALSE)
@@ -308,6 +314,7 @@ fn select_device(
                 queue_family: index as u32,
                 timestamp_bits: family.timestamp_valid_bits,
                 texture_compression_bc,
+                max_sampler_anisotropy,
                 maintenance_extension,
             });
             break;
@@ -332,6 +339,7 @@ pub(crate) struct Gpu {
     pub name: String,
     pub driver_info: String,
     pub texture_compression_bc: bool,
+    pub max_sampler_anisotropy: u16,
     physical: vk::PhysicalDevice,
     memory: vk::PhysicalDeviceMemoryProperties,
     surface: Option<Surface>,
@@ -366,7 +374,8 @@ impl Gpu {
         let mut present = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default()
             .swapchain_maintenance1(true);
         let features = vk::PhysicalDeviceFeatures::default()
-            .texture_compression_bc(selected.texture_compression_bc);
+            .texture_compression_bc(selected.texture_compression_bc)
+            .sampler_anisotropy(selected.max_sampler_anisotropy > 1);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(extensions.as_slice().first().map_or(&[], |list| &list[..]))
@@ -406,6 +415,7 @@ impl Gpu {
             name,
             driver_info,
             texture_compression_bc: selected.texture_compression_bc,
+            max_sampler_anisotropy: selected.max_sampler_anisotropy,
             queue_family: selected.queue_family,
             physical: selected.physical,
             timestamp_bits: selected.timestamp_bits,
@@ -471,6 +481,15 @@ impl Gpu {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> ash::prelude::VkResult<vk::ImageFormatProperties> {
+        self.image_format_properties_with_flags(format, usage, vk::ImageCreateFlags::empty())
+    }
+
+    pub fn image_format_properties_with_flags(
+        &self,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+    ) -> ash::prelude::VkResult<vk::ImageFormatProperties> {
         unsafe {
             self.instance
                 .handle
@@ -480,18 +499,36 @@ impl Gpu {
                     vk::ImageType::TYPE_2D,
                     vk::ImageTiling::OPTIMAL,
                     usage,
-                    vk::ImageCreateFlags::empty(),
+                    flags,
                 )
         }
     }
 
-    pub fn framebuffer_sample_counts(&self) -> vk::SampleCountFlags {
-        let limits = unsafe {
+    pub fn supports_attachment_blend(&self, format: vk::Format) -> bool {
+        self.optimal_format_features(format)
+            .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND)
+    }
+
+    pub fn optimal_format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        unsafe {
+            self.instance
+                .handle
+                .get_physical_device_format_properties(self.physical, format)
+        }
+        .optimal_tiling_features
+    }
+
+    pub(crate) fn physical_limits(&self) -> vk::PhysicalDeviceLimits {
+        unsafe {
             self.instance
                 .handle
                 .get_physical_device_properties(self.physical)
         }
-        .limits;
+        .limits
+    }
+
+    pub fn framebuffer_sample_counts(&self) -> vk::SampleCountFlags {
+        let limits = self.physical_limits();
         limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts
     }
 

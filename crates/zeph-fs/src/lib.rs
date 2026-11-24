@@ -1,29 +1,31 @@
 use std::{io, path::Path};
 
+pub use rename_no_replace as install_directory;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn install_directory(stage: &Path, output: &Path) -> io::Result<()> {
+pub fn rename_no_replace(stage: &Path, output: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
 
     renameat_with(CWD, stage, CWD, output, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
 #[cfg(windows)]
-pub fn install_directory(stage: &Path, output: &Path) -> io::Result<()> {
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    fn wide(path: &Path) -> io::Result<Vec<u16>> {
-        let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if path.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "directory path contains a NUL",
-            ));
-        }
-        path.push(0);
-        Ok(path)
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rename path contains a NUL",
+        ));
     }
+    path.push(0);
+    Ok(path)
+}
 
+#[cfg(windows)]
+pub fn rename_no_replace(stage: &Path, output: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let stage = wide(stage)?;
     let output = wide(output)?;
     // Both paths are NUL-terminated and the move disallows replacement.
@@ -34,9 +36,67 @@ pub fn install_directory(stage: &Path, output: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub fn install_directory(_: &Path, _: &Path) -> io::Result<()> {
+pub fn rename_no_replace(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "atomic directory installation is unavailable",
+        "atomic no-replace rename is unavailable",
+    ))
+}
+
+/// Atomically exchanges two existing directories. Windows additionally needs an unused
+/// scratch name on the same volume.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn exchange_directories(stage: &Path, output: &Path, _scratch: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, stage, CWD, output, RenameFlags::EXCHANGE).map_err(Into::into)
+}
+
+#[cfg(windows)]
+pub fn exchange_directories(stage: &Path, output: &Path, scratch: &Path) -> io::Result<()> {
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{CommitTransaction, CreateTransaction, MoveFileTransactedW},
+    };
+
+    let stage = wide(stage)?;
+    let output = wide(output)?;
+    let scratch = wide(scratch)?;
+    let transaction = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 0, null()) };
+    if transaction == INVALID_HANDLE_VALUE || transaction.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // Closing an uncommitted transaction rolls back every directory move.
+    let transaction = unsafe { OwnedHandle::from_raw_handle(transaction) };
+    for (from, to) in [(&output, &scratch), (&stage, &output), (&scratch, &stage)] {
+        if unsafe {
+            MoveFileTransactedW(
+                from.as_ptr(),
+                to.as_ptr(),
+                None,
+                null(),
+                0,
+                transaction.as_raw_handle(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    if unsafe { CommitTransaction(transaction.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn exchange_directories(_: &Path, _: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic directory exchange is unavailable",
     ))
 }

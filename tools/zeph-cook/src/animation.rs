@@ -20,10 +20,15 @@ struct Source {
 }
 
 pub fn cook(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
+    let extension = path.extension();
+    if extension
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb"))
+    {
+        return crate::gltf_skin::cook(path, id);
+    }
     ensure!(
-        path.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
-        "animation source must be JSON"
+        extension.is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
+        "animation source must end in .json, .gltf or .glb"
     );
     let bytes = read_file(path)?;
     let source = serde_json::from_slice::<Source>(&bytes)

@@ -1,284 +1,295 @@
-use std::time::Duration;
+use std::{ops::Range, sync::OnceLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Quat, Vec3};
-use zeph_rhi::{
-    Draw, Extent, Frame, FrameStatus, LightingFrame, Renderer, TextureHandle, Vertex,
-    VisibilityFrame,
-};
-use zeph_scene::{LocalTransform, Runtime, Spin, Visual};
+use zeph_rhi::{Draw, Extent, Vertex};
+use zeph_scene::{Runtime, Visual};
 
 use crate::{
-    Geometry, PickTarget, Project, Projection, ViewStyle, colliders, entity_runtime, geometry,
-    hybrid, materials, scene_gameplay, scene_plugin, scene_scripted, scene_visibility,
+    EditorCamera, Geometry, PickTarget, Project, Projection, colliders, geometry, hybrid,
+    materials, scene_gameplay, scene_plugin, scene_scripted, scene_visibility,
 };
 use crate::{
+    camera::Camera,
+    character::CharacterScene,
+    navigation::NavigationScene,
+    picking::{AuthoredGeometry, AuthoredPickFrame, ViewportProjection},
+    runtime_ui::RuntimeUi,
     scene_lighting::{LightingOverrides, PreparedLighting},
-    skinned::SkinnedGeometry,
+    terrain::TerrainMesh,
 };
+
+mod decals;
+mod duel;
+mod entity_hdr;
+mod gameplay_draw;
+mod hybrid_hdr;
+mod mesh;
+mod mesh_lod;
+mod motion;
+mod navigation;
+mod particles;
+mod skinning;
+mod submit;
+pub(crate) use submit::{SurfaceKind, SurfaceRange};
+mod world;
+pub use decals::DecalReport;
+use decals::DecalScene;
+pub(crate) use decals::{DECAL_VERTEX_RESERVE, MAX_PROJECTORS};
+pub use duel::DuelReport;
+pub(crate) use duel::{BOX_VERTICES as DUEL_BOX_VERTICES, DuelReadout};
+use mesh::HdrMeshes;
+pub(crate) use mesh::MeshSurfaces;
+pub use mesh_lod::MeshLodReport;
+pub(crate) use mesh_lod::MeshLods;
+pub use motion::{MotionFrame, MotionHistory};
+use motion::{MotionSource, source_id};
+pub(crate) use navigation::BLOCKER_GUIDE_BUDGET as NAVIGATION_BLOCKER_GUIDE_BUDGET;
+pub use navigation::NavigationPointer;
+pub(crate) use navigation::guide_budget as navigation_guide_budget;
+use particles::ParticleScene;
+pub(crate) use skinning::EntitySkins;
+use skinning::{Avatar, SkinnedDraw};
+pub use submit::SceneFrame;
+use world::WorldParts;
+
+struct HybridPickFrame {
+    extent: Extent,
+    mesh_vertices: usize,
+    blended: u64,
+    hdr_clip: Option<glam::Mat4>,
+}
+
+#[derive(Default)]
+struct ProjectionCapture {
+    view: Option<ViewportProjection>,
+}
 
 pub struct SceneRenderer {
     scene: usize,
+    motion_source: OnceLock<u64>,
     runtime: Option<Runtime>,
     vertices: Vec<Vertex>,
+    surfaces: MeshSurfaces,
+    mesh_lod_samples: Vec<mesh_lod::Sample>,
+    draws: Vec<Draw>,
     elapsed: Duration,
     camera: Camera,
-    pick_geometry: Option<(Extent, usize)>,
+    projection_capture: Option<ProjectionCapture>,
+    pick_geometry: Option<HybridPickFrame>,
+    pick_sprite_texture: Option<std::sync::Arc<hybrid::SpriteTexture>>,
+    authored_geometry: Option<AuthoredGeometry>,
     selected: Option<PickTarget>,
     collider_debug: bool,
-    skinning: Option<SkinnedGeometry>,
+    skinning: Option<SkinnedDraw>,
+    entity_skins: EntitySkins,
+    avatar: Option<Avatar>,
+    animation_events: Option<Box<crate::skinned::EventTrack>>,
     lighting: Option<PreparedLighting>,
-}
-
-pub struct SceneFrame<'a> {
-    pub clear: [f32; 4],
-    pub vertices: &'a [Vertex],
-    textured_start: u32,
-    lighting: Option<LightingFrame<'a>>,
-    visibility: Option<VisibilityFrame<'a>>,
-}
-
-impl SceneFrame<'_> {
-    pub fn vertex_count(&self) -> usize {
-        self.lighting
-            .map_or(self.vertices.len(), |lighting| lighting.vertices.len())
-    }
-
-    pub fn submit(
-        self,
-        renderer: &mut dyn Renderer,
-        texture: Option<TextureHandle>,
-    ) -> Result<FrameStatus> {
-        self.with_frame(texture, |frame| renderer.draw(frame))
-    }
-
-    pub fn with_frame<T>(
-        self,
-        texture: Option<TextureHandle>,
-        use_frame: impl FnOnce(Frame<'_>) -> Result<T>,
-    ) -> Result<T> {
-        let total = self.vertices.len() as u32;
-        let first = self.textured_start;
-        ensure!(
-            first == total || texture.is_some(),
-            "scene texture was not uploaded"
-        );
-        let draws = [
-            Draw {
-                first_vertex: 0,
-                vertex_count: first,
-                texture: None,
-            },
-            Draw {
-                first_vertex: first,
-                vertex_count: total - first,
-                texture,
-            },
-        ];
-        let start = usize::from(first == 0);
-        let end = if first == total { 1 } else { 2 };
-        use_frame(Frame {
-            clear: self.clear,
-            vertices: self.vertices,
-            draws: &draws[start..end],
-            lighting: self.lighting,
-            visibility: self.visibility,
-        })
-    }
+    hdr_meshes: Option<HdrMeshes>,
+    mesh_visibility: Option<scene_visibility::MeshBatch>,
+    visibility_view: Option<(materials::View, Extent)>,
+    input_workshop: Option<crate::input_workshop::Workshop>,
+    character: Option<Box<CharacterScene>>,
+    navigation: Option<Box<NavigationScene>>,
+    board_view: Option<Box<navigation::BoardView>>,
+    board_projection: Option<ViewportProjection>,
+    duel: Option<Box<duel::DuelScene>>,
+    runtime_ui: Option<RuntimeUi>,
+    particles: Option<ParticleScene>,
+    decals: Option<Box<DecalScene>>,
+    terrain: Option<TerrainMesh>,
+    terrain_pick: Option<(ViewportProjection, Range<usize>)>,
 }
 
 impl SceneRenderer {
     pub fn new(project: &Project, scene: usize) -> Result<Self> {
+        Self::build(project, scene, None, true)
+    }
+
+    pub fn authored(project: &Project, scene: usize) -> Result<Self> {
+        Self::build(project, scene, None, false)
+    }
+
+    pub fn preview_entities(
+        project: &Project,
+        scene: usize,
+        entities: &crate::EntityScene,
+    ) -> Result<Self> {
+        Self::build(project, scene, Some(entities), false)
+    }
+
+    fn build(
+        project: &Project,
+        scene: usize,
+        entities: Option<&crate::EntityScene>,
+        play: bool,
+    ) -> Result<Self> {
         let definition = project
             .scenes
             .get(scene)
             .context("scene index outside project")?;
         let geometry = &definition.geometry;
-        let runtime = if matches!(
+        ensure!(
+            entities.is_none() || definition.entities().is_some(),
+            "entity previews require an authored scene"
+        );
+        let WorldParts {
+            runtime,
+            authored: authored_geometry,
+            hidden,
+            character,
+            navigation,
+            board_view,
+            duel,
+            mut surfaces,
+            entity_skins,
+            particles,
+        } = if matches!(
             geometry,
             Geometry::SpriteTiles(_)
                 | Geometry::SpatialAudio(_)
                 | Geometry::HdrLighting(_)
                 | Geometry::VisibilityGrid {}
+                | Geometry::MeshVisibility(_)
+                | Geometry::InputWorkshop {}
         ) {
-            None
+            WorldParts::default()
         } else {
-            Some(Self::world_runtime(geometry, project)?)
+            world::build(definition, project, entities, play)?
         };
-        let mut camera = Camera::new(definition.projection);
-        if matches!(geometry, Geometry::Physics3d(_)) {
-            camera.distance = 7.2;
-        }
-        if definition.is_visibility() {
-            camera.distance = 6.4;
-        }
-        let lighting = if let Geometry::HdrLighting(scene) = geometry {
-            camera.distance = 7.8;
-            camera.yaw = 0.58;
-            camera.pitch = -0.58;
+        let camera = Camera::for_scene(definition);
+        let decals = entities
+            .or_else(|| definition.entities())
+            .zip(authored_geometry.as_ref())
+            .and_then(|(scene, geometry)| DecalScene::new(scene, geometry, &hidden))
+            .map(Box::new);
+        let terrain = entities
+            .or_else(|| definition.entities())
+            .and_then(|scene| scene.terrain.as_ref())
+            .map(TerrainMesh::new)
+            .transpose()?;
+        let runtime_ui = definition
+            .runtime_ui
+            .as_ref()
+            .map(|root| -> Result<_> {
+                let id = root.document();
+                let document = project
+                    .runtime_ui(id)
+                    .with_context(|| format!("missing runtime UI document {id}"))?;
+                let mut ui =
+                    RuntimeUi::new(document.clone(), &project.textures, root.shaped_font())?;
+                if let Some((labels, kind)) = root.combat_hud() {
+                    if entities
+                        .or_else(|| definition.entities())
+                        .and_then(|entities| root.bound_hud(entities))
+                        .is_none()
+                    {
+                        ui.hide_combat_labels(labels)?;
+                    } else if play && kind != "duel" {
+                        ui.bind_combat_actions(labels, project.input_map())?;
+                    }
+                }
+                Ok(ui)
+            })
+            .transpose()?;
+        let avatar = entities
+            .or_else(|| definition.entities())
+            .map(|entities| Avatar::new(project, entities))
+            .transpose()?
+            .flatten();
+        let skinning = SkinnedDraw::for_scene(definition, avatar.as_ref(), &mut surfaces);
+        let animation_events = match geometry {
+            Geometry::Skinned(skin) if play => crate::skinned::EventTrack::new(skin).map(Box::new),
+            _ => None,
+        };
+        let particles = match geometry {
+            Geometry::Skinned(skin) if play => ParticleScene::for_animation(skin),
+            _ => particles,
+        };
+        let mesh_visibility = if let Geometry::MeshVisibility(grid) = geometry {
+            Some(scene_visibility::MeshBatch::new(project, grid)?)
+        } else {
+            None
+        };
+        let mut lighting = if let Geometry::HdrLighting(scene) = geometry {
             Some(PreparedLighting::new(project, scene, definition.style)?)
         } else {
-            None
+            definition.hdr().map(|settings| {
+                if let Some(batch) = &mesh_visibility {
+                    PreparedLighting::for_indexed(settings, definition.style, batch.caster_bounds())
+                } else {
+                    PreparedLighting::for_geometry(
+                        settings,
+                        definition.style,
+                        std::mem::take(&mut surfaces.materials),
+                        |id| {
+                            let authored = authored_geometry
+                                .as_ref()
+                                .filter(|_| !hidden.contains(id))?;
+                            authored
+                                .entities()
+                                .find_map(|(entity, name)| (name == id).then_some(entity))
+                        },
+                    )
+                }
+            })
         };
-        if matches!(geometry, Geometry::GameplayReload {}) {
-            if definition.projection == Projection::Perspective {
-                camera.yaw = 0.14;
-                camera.pitch = -0.22;
-            }
-            camera.distance = 5.2;
+        if let Some(lighting) = &mut lighting {
+            lighting.prepare_environment(project)?;
         }
         Ok(Self {
             scene,
+            motion_source: OnceLock::new(),
             runtime,
             vertices: Vec::new(),
+            surfaces,
+            mesh_lod_samples: Vec::new(),
+            decals,
+            draws: Vec::new(),
             elapsed: Duration::ZERO,
             camera,
+            projection_capture: None,
             pick_geometry: None,
+            pick_sprite_texture: match geometry {
+                Geometry::Hybrid(hybrid) => hybrid.pick_texture.clone(),
+                _ => None,
+            },
+            authored_geometry,
             selected: None,
             collider_debug: false,
-            skinning: matches!(geometry, Geometry::Skinned(_)).then(SkinnedGeometry::default),
+            skinning,
+            entity_skins,
+            avatar,
+            animation_events,
             lighting,
+            hdr_meshes: (definition.hdr().is_some()
+                && (definition.entities().is_some() || matches!(geometry, Geometry::Hybrid(_))))
+            .then(HdrMeshes::default),
+            mesh_visibility,
+            visibility_view: None,
+            input_workshop: matches!(geometry, Geometry::InputWorkshop {}).then(Default::default),
+            character,
+            navigation,
+            board_view,
+            board_projection: None,
+            duel,
+            runtime_ui,
+            particles,
+            terrain,
+            terrain_pick: None,
         })
-    }
-
-    fn world_runtime(geometry: &Geometry, project: &Project) -> Result<Runtime> {
-        let mut runtime = Runtime::default();
-        match geometry {
-            Geometry::Clear { .. }
-            | Geometry::SpriteTiles(_)
-            | Geometry::SpatialAudio(_)
-            | Geometry::HdrLighting(_)
-            | Geometry::VisibilityGrid {} => {}
-            Geometry::Physics2d(scene) => scene.spawn(&mut runtime)?,
-            Geometry::Physics3d(scene) => scene.spawn(&mut runtime)?,
-            Geometry::Entities(scene) => entity_runtime::spawn(&mut runtime, project, scene)?,
-            Geometry::GameplayReload {} => {
-                runtime.spawn_gameplay_actor(Vec3::splat(0.34))?;
-            }
-            Geometry::ScriptedMotion { script: _script } => {
-                runtime.spawn_scripted_motion(
-                    #[cfg(feature = "luau")]
-                    _script.as_str(),
-                    #[cfg(feature = "luau")]
-                    project
-                        .scripts
-                        .get(_script)
-                        .with_context(|| format!("missing script {_script}"))?,
-                )?;
-            }
-            Geometry::PluginMotion { plugin } => {
-                runtime
-                    .spawn_plugin_motion(
-                        #[cfg(feature = "wasm")]
-                        project
-                            .plugins
-                            .get(plugin)
-                            .with_context(|| format!("missing plugin {plugin}"))?,
-                    )
-                    .with_context(|| format!("initialize plugin {plugin}"))?;
-            }
-            Geometry::Skinned(_) => {
-                runtime.spawn(None, LocalTransform::default(), None, Some(Visual::Skinned))?;
-            }
-            Geometry::Triangle {} => {
-                runtime.spawn(
-                    None,
-                    LocalTransform::default(),
-                    None,
-                    Some(Visual::Triangle),
-                )?;
-            }
-            Geometry::TexturedQuad { .. } => {
-                for (x, scale) in [(-0.55, 1.0), (1.25, 0.14)] {
-                    runtime.spawn(
-                        None,
-                        LocalTransform {
-                            translation: Vec3::new(x, 0.0, 0.0),
-                            scale: Vec3::splat(scale),
-                            ..Default::default()
-                        },
-                        None,
-                        Some(Visual::Quad),
-                    )?;
-                }
-            }
-            Geometry::Cube {
-                spin_radians_per_second,
-            } => {
-                runtime.spawn(
-                    None,
-                    LocalTransform::default(),
-                    Some(spin(*spin_radians_per_second)),
-                    Some(Visual::Cube),
-                )?;
-            }
-            Geometry::Hierarchy {
-                spin_radians_per_second,
-            } => {
-                let root = runtime.spawn(
-                    None,
-                    LocalTransform::default(),
-                    Some(spin(*spin_radians_per_second)),
-                    None,
-                )?;
-                for (x, scale, roll) in [(-1.25, 0.60, -0.15), (1.15, 0.42, 0.27)] {
-                    runtime.spawn(
-                        Some(root),
-                        LocalTransform {
-                            translation: Vec3::new(x, 0.0, 0.0),
-                            rotation: Quat::from_rotation_z(roll),
-                            scale: Vec3::splat(scale),
-                        },
-                        None,
-                        Some(Visual::Cube),
-                    )?;
-                }
-            }
-            Geometry::MaterialSpheres { spheres } => {
-                for (index, sphere) in spheres.iter().enumerate() {
-                    runtime.spawn(
-                        None,
-                        LocalTransform {
-                            translation: Vec3::from_array(sphere.position),
-                            scale: Vec3::splat(sphere.radius),
-                            ..Default::default()
-                        },
-                        None,
-                        Some(Visual::Sphere(index as u32)),
-                    )?;
-                }
-            }
-            Geometry::Mesh {
-                asset,
-                spin_radians_per_second,
-            } => {
-                spawn_mesh(&mut runtime, project, asset, *spin_radians_per_second)?;
-            }
-            Geometry::Hybrid(scene) => {
-                spawn_mesh(
-                    &mut runtime,
-                    project,
-                    &scene.mesh,
-                    scene.spin_radians_per_second,
-                )?;
-                for (index, sprite) in scene.sprites.iter().enumerate() {
-                    runtime.spawn(
-                        None,
-                        LocalTransform {
-                            translation: Vec3::from_array(sprite.position),
-                            ..Default::default()
-                        },
-                        None,
-                        Some(Visual::Sprite(index as u32)),
-                    )?;
-                }
-            }
-        }
-        Ok(runtime)
     }
 
     pub fn scene_index(&self) -> usize {
         self.scene
+    }
+
+    pub fn menu(&self) -> Option<&zeph_ui::menu::Menu> {
+        self.runtime_ui.as_ref().map(|ui| &ui.menu)
+    }
+
+    pub fn menu_mut(&mut self) -> Option<&mut zeph_ui::menu::Menu> {
+        self.runtime_ui.as_mut().map(|ui| &mut ui.menu)
     }
 
     pub fn configure_lighting(&mut self, settings: LightingOverrides) -> Result<()> {
@@ -321,11 +332,54 @@ impl SceneRenderer {
     }
 
     pub fn orbit(&mut self, yaw: f32, pitch: f32) {
+        if let Some(character) = &mut self.character {
+            character.orbit(yaw, pitch);
+            return;
+        }
         self.camera.yaw = (self.camera.yaw + yaw).rem_euclid(std::f32::consts::TAU);
         self.camera.pitch = (self.camera.pitch + pitch).clamp(-1.4, 1.4);
     }
 
+    pub fn apply_input(&mut self, actions: zeph_input::PlayerActions) -> Result<()> {
+        if self.has_duel() {
+            return self.apply_player_inputs([actions, Default::default()]);
+        }
+        if let Some(workshop) = &mut self.input_workshop {
+            workshop.step(actions);
+        }
+        if let Some((character, runtime)) = self.character.as_mut().zip(self.runtime.as_mut()) {
+            character.step(actions, runtime)?;
+        }
+        self.step_navigation(actions)
+    }
+
+    pub fn input_position(&self) -> Option<[f32; 2]> {
+        self.input_workshop
+            .as_ref()
+            .map(crate::input_workshop::Workshop::position)
+            .or_else(|| {
+                let position = self.character.as_ref()?.position();
+                Some([position.x, position.z])
+            })
+    }
+
+    pub fn character_snapshot(&self) -> Option<crate::CharacterSnapshot<'_>> {
+        self.character.as_deref().map(CharacterScene::snapshot)
+    }
+
+    pub fn character_respawns(&self) -> Option<u64> {
+        self.character.as_deref().map(CharacterScene::respawns)
+    }
+
+    pub fn has_character(&self) -> bool {
+        self.character.is_some()
+    }
+
     pub fn zoom(&mut self, step: f32) {
+        if let Some(character) = &mut self.character {
+            character.zoom(step);
+            return;
+        }
         self.camera.distance = (self.camera.distance + step).clamp(3.0, 12.0);
     }
 
@@ -340,19 +394,99 @@ impl SceneRenderer {
         self.collider_debug = !self.collider_debug;
     }
 
+    pub fn set_collider_debug(&mut self, enabled: bool) {
+        self.collider_debug = enabled;
+    }
+
+    pub fn capture_viewport_projection(&mut self, enabled: bool) {
+        if enabled {
+            self.projection_capture.get_or_insert_default();
+        } else {
+            self.projection_capture = None;
+        }
+    }
+
+    pub fn captured_viewport_projection(&self) -> Option<ViewportProjection> {
+        self.projection_capture.as_ref()?.view
+    }
+
+    pub fn indexed_lod_report(&self) -> Option<crate::IndexedLodReport> {
+        let (camera, extent) = self.visibility_view?;
+        let batch = self.mesh_visibility.as_ref()?;
+        let frame =
+            scene_visibility::frame(camera, extent, Some(batch), Default::default()).ok()?;
+        batch.lod_report(frame)
+    }
+
     pub fn pick(&mut self, extent: Extent, cursor: [f64; 2]) -> Option<PickTarget> {
-        let Some((render_extent, mesh_vertices)) = self.pick_geometry else {
+        let Some(frame) = &self.pick_geometry else {
             return self.selected;
         };
-        if extent != render_extent {
+        if extent != frame.extent {
             return self.selected;
         }
-        self.selected = hybrid::pick(&self.vertices, mesh_vertices, extent, cursor);
+        if let Some(clip) = frame.hdr_clip {
+            hybrid_hdr::project_pick_vertices(
+                self.lighting.as_ref().expect("HDR pick frame has lighting"),
+                clip,
+                &mut self.vertices,
+            );
+        }
+        self.selected = hybrid::pick(
+            &self.vertices,
+            frame.mesh_vertices,
+            extent,
+            cursor,
+            frame.blended,
+            self.pick_sprite_texture.as_deref(),
+        );
         self.selected
     }
 
     pub fn invalidate_pick_frame(&mut self) {
+        self.board_projection = None;
         self.pick_geometry = None;
+        self.terrain_pick = None;
+        if let Some(authored) = &mut self.authored_geometry {
+            authored.reset();
+        }
+    }
+
+    pub fn authored_translations(&self) -> impl Iterator<Item = (&str, [f32; 3])> {
+        self.authored_geometry
+            .as_ref()
+            .zip(self.runtime.as_ref())
+            .into_iter()
+            .flat_map(|(authored, runtime)| {
+                authored.entities().filter_map(move |(entity, id)| {
+                    Some((id, runtime.local_translation(entity)?.to_array()))
+                })
+            })
+    }
+
+    /// Borrows authored triangles from the latest extraction at this extent.
+    pub fn authored_pick_frame(&self, extent: Extent) -> Option<AuthoredPickFrame<'_>> {
+        let lighting = self.lighting.as_ref().map(|lighting| {
+            (
+                lighting.vertices.as_slice(),
+                lighting.material_mesh.vertices.as_slice(),
+            )
+        });
+        self.authored_geometry
+            .as_ref()?
+            .frame(extent, &self.vertices, lighting)
+    }
+
+    pub fn terrain_hit(&self, extent: Extent, cursor: [f64; 2]) -> Option<[f32; 3]> {
+        let (projection, range) = self.terrain_pick.as_ref()?;
+        if projection.extent() != extent {
+            return None;
+        }
+        if let Some(lighting) = &self.lighting {
+            projection.pick_lighting_surface(&lighting.vertices[range.clone()], cursor)
+        } else {
+            projection.pick_surface(&self.vertices[range.clone()], cursor)
+        }
     }
 
     pub fn frame<'a>(
@@ -361,7 +495,7 @@ impl SceneRenderer {
         extent: Extent,
         elapsed: Duration,
     ) -> Result<SceneFrame<'a>> {
-        self.frame_sampled(project, extent, elapsed, false)
+        self.frame_sampled::<false>(project, extent, elapsed, false, None, None)
     }
 
     pub fn frame_at_current_pose<'a>(
@@ -370,45 +504,199 @@ impl SceneRenderer {
         extent: Extent,
         elapsed: Duration,
     ) -> Result<SceneFrame<'a>> {
-        self.frame_sampled(project, extent, elapsed, true)
+        self.frame_sampled::<false>(project, extent, elapsed, true, None, None)
     }
 
-    fn frame_sampled<'a>(
+    pub fn frame_with_motion<'a, 'b>(
+        &'a mut self,
+        project: &Project,
+        extent: Extent,
+        elapsed: Duration,
+        history: &'b mut MotionHistory,
+    ) -> Result<(SceneFrame<'a>, Option<MotionFrame<'b>>)> {
+        history.begin_attempt();
+        let frame =
+            self.frame_sampled::<true>(project, extent, elapsed, false, None, Some(history))?;
+        let motion = history.finish(&frame);
+        Ok((frame, motion))
+    }
+
+    pub fn frame_at_current_pose_with_camera<'a>(
+        &'a mut self,
+        project: &Project,
+        extent: Extent,
+        elapsed: Duration,
+        camera: &EditorCamera,
+    ) -> Result<SceneFrame<'a>> {
+        self.frame_sampled::<false>(project, extent, elapsed, true, Some(camera), None)
+    }
+
+    pub fn frame_at_current_pose_with_motion<'a, 'b>(
+        &'a mut self,
+        project: &Project,
+        extent: Extent,
+        elapsed: Duration,
+        camera: Option<&EditorCamera>,
+        history: &'b mut MotionHistory,
+    ) -> Result<(SceneFrame<'a>, Option<MotionFrame<'b>>)> {
+        history.begin_attempt();
+        let frame =
+            self.frame_sampled::<true>(project, extent, elapsed, true, camera, Some(history))?;
+        let motion = history.finish(&frame);
+        Ok((frame, motion))
+    }
+
+    /// Keep surviving authored identities when rebuilding the same view in the same project.
+    pub fn remap_authored_motion_history(&self, replacement: &Self, history: &mut MotionHistory) {
+        if self.scene == replacement.scene
+            && let (Some(previous), Some(next)) =
+                (&self.authored_geometry, &replacement.authored_geometry)
+        {
+            history.remap_authored(
+                previous,
+                next,
+                source_id(&self.motion_source),
+                source_id(&replacement.motion_source),
+                self.hdr_meshes.is_some()
+                    && self
+                        .terrain
+                        .as_ref()
+                        .zip(replacement.terrain.as_ref())
+                        .is_some_and(|(previous, next)| previous.same_lighting_geometry(next)),
+            );
+        } else {
+            history.invalidate();
+        }
+    }
+
+    fn frame_sampled<'a, const MOTION: bool>(
         &'a mut self,
         project: &Project,
         extent: Extent,
         elapsed: Duration,
         current_pose: bool,
+        editor_camera: Option<&EditorCamera>,
+        motion: Option<&mut MotionHistory>,
     ) -> Result<SceneFrame<'a>> {
         zeph_profile::scope!("Scene advance and extraction");
-        let delta = elapsed
-            .checked_sub(self.elapsed)
-            .context("scene frame time went backwards")?;
-        if let Some(runtime) = &mut self.runtime {
-            if current_pose {
-                runtime.advance_current_pose(delta)?;
-            } else {
-                runtime.advance(delta)?;
-            }
+        if let Some(authored) = &mut self.authored_geometry {
+            authored.reset();
         }
-        self.elapsed = elapsed;
+        self.advance_time(elapsed, current_pose)?;
         self.vertices.clear();
+        self.mesh_lod_samples.clear();
+        self.surfaces.frame.clear();
         self.pick_geometry = None;
+        self.terrain_pick = None;
+        self.board_projection = None;
         let scene = project
             .scenes
             .get(self.scene)
             .context("scene index outside project")?;
+        let mut player_camera = self.camera;
+        if let Geometry::MeshVisibility(grid) = &scene.geometry {
+            player_camera.yaw += grid.orbit_at(elapsed);
+        }
+        let player_camera = &player_camera;
+        let board_view = self.board_view.as_deref();
+        let duel = self.duel.as_deref();
+        let resolve_view = || {
+            editor_camera.map_or_else(
+                || {
+                    if let Some(character) = &self.character {
+                        player_camera.follow(extent, scene.style, character.camera())
+                    } else if let Some(board) = board_view.filter(|board| !board.baked_terrain) {
+                        player_camera.board(extent, scene.style, board.bounds)
+                    } else if let Some(duel) = duel {
+                        duel.view(player_camera, extent, scene.style)
+                    } else {
+                        player_camera.projection(extent, scene.style)
+                    }
+                },
+                |camera| camera.view(extent, scene.style),
+            )
+        };
+        let captured = self.projection_capture.as_mut().and_then(|capture| {
+            let view =
+                (extent.has_area() && EditorCamera::supports_scene(scene)).then(resolve_view);
+            capture.view = view.map(|view| ViewportProjection::new(extent, view.clip));
+            view
+        });
+        let view = || captured.unwrap_or_else(resolve_view);
+        let mut authored_view = None;
         if extent.has_area() {
+            if self.hdr_meshes.is_some() {
+                let camera = view();
+                let motion = if MOTION { motion } else { None };
+                if let Geometry::Hybrid(hybrid) = &scene.geometry {
+                    let rotation = editor_camera
+                        .map_or_else(|| player_camera.orientation(), EditorCamera::orientation);
+                    return self.frame_hybrid_hdr(
+                        project,
+                        hybrid,
+                        extent,
+                        (camera, rotation),
+                        elapsed,
+                        motion,
+                    );
+                }
+                return self.frame_entity_hdr(project, extent, camera, elapsed, motion);
+            }
+            if scene.hdr().is_some() && self.skinning.is_some() {
+                let camera = view();
+                let motion = if MOTION { motion } else { None };
+                return self.frame_skinned_hdr(project, extent, camera, elapsed, motion);
+            }
+            let mut motion = if MOTION
+                && self.lighting.is_none()
+                && self.runtime_ui.is_none()
+                && self
+                    .particles
+                    .as_ref()
+                    .is_none_or(|particles| !particles.has_emitters())
+                && scene.texture_id().is_none()
+                && matches!(
+                    scene.geometry,
+                    Geometry::Cube { .. }
+                        | Geometry::Hierarchy { .. }
+                        | Geometry::Mesh { .. }
+                        | Geometry::MaterialSpheres { .. }
+                        | Geometry::Skinned(_)
+                        | Geometry::Entities(_)
+                ) {
+                motion
+            } else {
+                None
+            };
+            if let Some(terrain) = &mut self.terrain {
+                let view = view();
+                terrain.append(view, &mut self.vertices);
+                self.terrain_pick = Some((
+                    ViewportProjection::new(extent, view.clip),
+                    0..self.vertices.len(),
+                ));
+            }
             if let Geometry::SpriteTiles(definition) = &scene.geometry {
                 definition.append_vertices(extent, &mut self.vertices);
+            } else if let Some(workshop) = &self.input_workshop {
+                workshop.append(view().clip, &mut self.vertices);
             } else if let Some(audio) = scene.audio() {
-                audio.append_vertices(
-                    self.camera.projection(extent, scene.style),
-                    elapsed.as_secs_f32(),
-                    &mut self.vertices,
-                );
+                audio.append_vertices(view(), elapsed.as_secs_f32(), &mut self.vertices);
             } else if let Some(runtime) = &mut self.runtime {
-                let view = self.camera.projection(extent, scene.style);
+                let view = view();
+                if MOTION && let Some(history) = &mut motion {
+                    history.begin_view(
+                        extent,
+                        view,
+                        source_id(&self.motion_source),
+                        source_id(&project.motion_source),
+                    );
+                }
+                if matches!(scene.geometry, Geometry::Entities(_))
+                    && self.authored_geometry.is_some()
+                {
+                    authored_view = Some(ViewportProjection::new(extent, view.clip));
+                }
                 if matches!(scene.geometry, Geometry::GameplayReload {}) {
                     scene_gameplay::track(view, &mut self.vertices);
                 }
@@ -420,13 +708,27 @@ impl SceneRenderer {
                 }
                 runtime.with_render_world(|world| -> Result<()> {
                     for instance in world.instances() {
+                        let start = self.vertices.len();
+                        let mut motion_visual = instance.visual;
+                        let corner_start = if MOTION {
+                            motion.as_deref().map_or(0, MotionHistory::corner_count)
+                        } else {
+                            0
+                        };
                         match instance.visual {
                             Visual::Triangle => geometry::triangle(extent, &mut self.vertices),
                             Visual::Quad => {
                                 geometry::quad(view.clip * instance.transform, &mut self.vertices)
                             }
                             Visual::Cube => {
-                                geometry::cube(view.clip * instance.transform, &mut self.vertices)
+                                let clip = view.clip * instance.transform;
+                                if let Some(colors) =
+                                    gameplay_draw::cube_colors(board_view, duel, instance.entity)
+                                {
+                                    geometry::cube_with_colors(clip, colors, &mut self.vertices);
+                                } else {
+                                    geometry::cube(clip, &mut self.vertices);
+                                }
                             }
                             Visual::GameplayActor => materials::ball(
                                 view,
@@ -462,47 +764,62 @@ impl SceneRenderer {
                                     &mut self.vertices,
                                 );
                             }
-                            Visual::Mesh(index) => {
-                                let mesh = project
-                                    .meshes
-                                    .get(index as usize)
-                                    .context("missing cooked mesh")?;
-                                materials::mesh(view, instance.transform, mesh, &mut self.vertices);
-                            }
-                            Visual::Skinned => {
-                                let Geometry::Skinned(definition) = &scene.geometry else {
-                                    anyhow::bail!("skin instance outside an animated scene");
-                                };
-                                let asset = project
-                                    .skins
-                                    .get(&definition.asset)
-                                    .context("missing cooked animation")?;
-                                let skinning = self
-                                    .skinning
-                                    .as_mut()
-                                    .context("missing animation sampler")?;
-                                let deformed =
-                                    skinning.sample(definition, asset, world.sample_seconds())?;
-                                materials::deformed_mesh(
-                                    view,
-                                    instance.transform,
-                                    deformed,
-                                    asset.indices(),
-                                    asset.material(),
-                                    &mut self.vertices,
+                            Visual::Mesh(_) | Visual::MaterialMesh { .. } => {
+                                let rendered = mesh_lod::select(
+                                    project,
+                                    *instance,
+                                    view.clip,
+                                    extent,
+                                    &mut self.mesh_lod_samples,
                                 );
+                                motion_visual = rendered.visual;
+                                self.surfaces.append::<MOTION>(
+                                    project,
+                                    view,
+                                    &rendered,
+                                    (
+                                        &mut self.vertices,
+                                        motion.as_deref_mut().map(MotionHistory::corners),
+                                    ),
+                                )?;
+                            }
+                            Visual::Skinned | Visual::SkinnedEntity(_) => {
+                                let input = skinning::draw_input(
+                                    scene,
+                                    (
+                                        &mut self.skinning,
+                                        &mut self.entity_skins,
+                                        self.avatar.as_ref(),
+                                    ),
+                                    self.character.as_deref(),
+                                    instance,
+                                    world.sample_seconds(),
+                                    elapsed.as_secs_f64(),
+                                )?;
+                                input.draw.append::<MOTION>(
+                                    input.asset,
+                                    input.sample,
+                                    (view, input.model),
+                                    &mut self.surfaces,
+                                    (
+                                        &mut self.vertices,
+                                        motion.as_deref_mut().map(MotionHistory::corners),
+                                    ),
+                                )?;
                             }
                             Visual::Sprite(_) => {}
                             Visual::Collider(index) => match &scene.geometry {
                                 Geometry::Physics2d(definition) => colliders::draw_2d(
-                                    &definition.bodies[index as usize],
+                                    definition,
+                                    index as usize,
                                     instance.transform,
                                     extent,
                                     self.collider_debug,
                                     &mut self.vertices,
                                 ),
                                 Geometry::Physics3d(definition) => colliders::draw_3d(
-                                    &definition.bodies[index as usize],
+                                    definition,
+                                    index as usize,
                                     instance.transform,
                                     view,
                                     extent,
@@ -512,136 +829,201 @@ impl SceneRenderer {
                                 _ => anyhow::bail!("collider instance outside a physics scene"),
                             },
                         }
+                        if let Some(authored) = &mut self.authored_geometry
+                            && start < self.vertices.len()
+                        {
+                            authored.append(instance.entity, start..self.vertices.len());
+                        }
+                        if let Some(decals) = &mut self.decals {
+                            decals.record(zeph_scene::DrawInstance {
+                                visual: motion_visual,
+                                ..*instance
+                            });
+                        }
+                        if MOTION
+                            && let Some(history) = &mut motion
+                            && let Some(source) = MotionSource::from_visual(
+                                motion_visual,
+                                scene,
+                                &self.surfaces.materials,
+                                self.entity_skins
+                                    .motion_asset(instance.visual)
+                                    .or_else(|| self.avatar.as_ref().map(|avatar| &avatar.asset)),
+                            )
+                        {
+                            history.record(
+                                instance.entity,
+                                source,
+                                start,
+                                corner_start,
+                                &self.vertices[start..],
+                            );
+                        }
+                    }
+                    if let Some(decals) = &mut self.decals {
+                        decals.update(
+                            runtime,
+                            project,
+                            self.terrain.as_ref(),
+                            &self.surfaces.materials,
+                        );
+                        decals.append(
+                            view,
+                            false,
+                            (
+                                &mut self.vertices,
+                                &mut self.surfaces.frame.ranges,
+                                &mut self.surfaces.frame.blend_order,
+                            ),
+                        );
                     }
                     if let Geometry::Hybrid(definition) = &scene.geometry {
                         let mesh_vertices = self.vertices.len();
-                        self.pick_geometry = Some((extent, mesh_vertices));
+                        self.pick_geometry = Some(HybridPickFrame {
+                            extent,
+                            mesh_vertices,
+                            blended: definition.blended_sprites(),
+                            hdr_clip: None,
+                        });
+                        if self.selected == Some(PickTarget::Mesh) {
+                            for vertex in &mut self.vertices {
+                                hybrid::highlight_mesh(&mut vertex.color);
+                            }
+                        }
                         hybrid::append_sprites(
                             definition,
                             world.instances(),
-                            view.clip,
-                            self.camera.orientation(),
+                            view,
+                            editor_camera.map_or_else(
+                                || player_camera.orientation(),
+                                EditorCamera::orientation,
+                            ),
                             self.selected,
                             &mut self.vertices,
+                            |range, position| {
+                                self.surfaces
+                                    .frame
+                                    .push(range, position.map(|pos| view.blend_depth(pos)));
+                            },
+                        );
+                    }
+                    if let Some(particles) = &mut self.particles {
+                        particles.append(
+                            (runtime, &self.entity_skins.events),
+                            (world.tick(), world.sample_seconds()),
+                            view,
+                            &mut self.vertices,
+                            &mut self.surfaces.frame.ranges,
+                            &mut self.surfaces.frame.blend_order,
                         );
                     }
                     Ok(())
                 })?;
             }
+            let board_clip = self.navigation.is_some().then(|| view().clip);
+            self.board_projection = board_clip.map(|clip| ViewportProjection::new(extent, clip));
+            gameplay_draw::append_guides(
+                self.character.as_deref(),
+                self.navigation.as_deref(),
+                duel,
+                || board_clip.unwrap_or_else(|| view().clip),
+                &mut self.vertices,
+            );
         }
+        let screen_overlay_start = self.runtime_ui.as_ref().map(|_| self.vertices.len() as u32);
+        let textured_start = if let Some(ui) = &mut self.runtime_ui {
+            if extent.has_area() {
+                gameplay_draw::update_hud(
+                    ui,
+                    scene,
+                    self.character.as_deref(),
+                    self.navigation.as_deref(),
+                    duel,
+                )?;
+            }
+            ui.append(extent, &mut self.vertices)?
+        } else if self.pick_geometry.is_some() {
+            self.vertices.len()
+        } else if scene.texture_id().is_some() {
+            0
+        } else {
+            self.vertices.len()
+        };
         ensure!(
             self.vertices.len() <= zeph_rhi::MAX_VERTICES,
             "scene exceeds the vertex submission limit"
         );
-        Ok(SceneFrame {
-            clear: scene.clear(elapsed.as_secs_f32()),
-            vertices: &self.vertices,
-            textured_start: self.pick_geometry.map_or_else(
-                || {
-                    if scene.texture_id().is_some() {
-                        0
-                    } else {
-                        self.vertices.len() as u32
-                    }
-                },
-                |(_, mesh_vertices)| mesh_vertices as u32,
+        self.surfaces
+            .frame
+            .finish(&mut self.vertices, textured_start);
+        let visibility_camera = (extent.has_area() && scene.is_visibility()).then(view);
+        self.visibility_view = visibility_camera.map(|camera| (camera, extent));
+        if visibility_camera.is_some()
+            && let Some(batch) = &mut self.mesh_visibility
+        {
+            batch.sample(elapsed)?;
+        }
+        let visibility = visibility_camera
+            .map(|camera| {
+                scene_visibility::frame(
+                    camera,
+                    extent,
+                    self.mesh_visibility.as_ref(),
+                    scene.visibility_transparency().unwrap_or_default(),
+                )
+            })
+            .transpose()?;
+        let (lighting, environment_asset) = match (&mut self.lighting, visibility_camera) {
+            (Some(lighting), Some(camera)) => (
+                Some(lighting.frame(camera, elapsed.as_secs_f32())),
+                lighting.environment_asset(),
             ),
-            lighting: self
-                .lighting
+            (Some(lighting), None) if extent.has_area() => {
+                let camera = view();
+                lighting.prepare_mesh(camera);
+                return Ok(SceneFrame::from_lighting(
+                    scene,
+                    lighting,
+                    camera,
+                    elapsed,
+                    &mut self.draws,
+                ));
+            }
+            _ => (None, None),
+        };
+        let surface_data = self
+            .mesh_visibility
+            .as_ref()
+            .filter(|_| visibility.is_some())
+            .and_then(|mesh| mesh.surface_data());
+        let frame = SceneFrame {
+            clear: scene.clear(elapsed.as_secs_f32()),
+            alpha_to_coverage: scene.alpha_to_coverage(),
+            material_anisotropy: scene.material_anisotropy(),
+            vertices: &self.vertices,
+            material_details: &self.surfaces.frame.details,
+            material_uvs: &self.surfaces.frame.uvs,
+            textured_start: textured_start as u32,
+            screen_overlay_start,
+            font_blend: scene.uses_shaped_ui_font(),
+            screen_images: self
+                .runtime_ui
                 .as_ref()
                 .filter(|_| extent.has_area())
-                .map(|scene_lighting| {
-                    scene_lighting.frame(
-                        self.camera.projection(extent, scene.style),
-                        elapsed.as_secs_f32(),
-                    )
-                }),
-            visibility: (extent.has_area() && scene.is_visibility())
-                .then(|| scene_visibility::frame(self.camera.projection(extent, scene.style).clip))
-                .transpose()?,
-        })
-    }
-}
-
-fn spawn_mesh(
-    runtime: &mut Runtime,
-    project: &Project,
-    asset: &zeph_asset::AssetId,
-    rate: f32,
-) -> Result<()> {
-    let mesh = *project
-        .mesh_ids
-        .get(asset)
-        .with_context(|| format!("missing asset {asset}"))?;
-    runtime.spawn(
-        None,
-        LocalTransform::default(),
-        Some(spin(rate)),
-        Some(Visual::Mesh(mesh)),
-    )?;
-    Ok(())
-}
-
-fn spin(rate: f32) -> Spin {
-    let rate = f64::from(rate);
-    Spin {
-        yaw: 0.65,
-        pitch: 0.5,
-        yaw_rate: rate,
-        pitch_rate: rate * 0.75,
-    }
-}
-
-struct Camera {
-    yaw: f32,
-    pitch: f32,
-    distance: f32,
-    projection: Projection,
-}
-
-impl Camera {
-    fn new(projection: Projection) -> Self {
-        let (yaw, pitch) = match projection {
-            Projection::Perspective => (0.0, 0.0),
-            Projection::Isometric => (std::f32::consts::FRAC_PI_4, -(1.0 / 3.0_f32.sqrt()).asin()),
+                .and_then(RuntimeUi::image_draws),
+            guide_end: None,
+            materials: surface_data.map_or(&self.surfaces.materials, |(materials, _)| materials),
+            decal_textures: self.decals.as_deref().map_or(&[], DecalScene::textures),
+            surface_ranges: surface_data.map_or(&self.surfaces.frame.ranges, |(_, ranges)| ranges),
+            blend_order: &self.surfaces.frame.blend_order,
+            draws: &mut self.draws,
+            lighting,
+            environment_asset,
+            visibility,
         };
-        Self {
-            yaw,
-            pitch,
-            distance: 4.7,
-            projection,
+        if let Some(authored) = &mut self.authored_geometry {
+            authored.view = authored_view;
         }
-    }
-
-    fn orientation(&self) -> Quat {
-        Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
-    }
-
-    fn projection(&self, extent: Extent, style: ViewStyle) -> materials::View {
-        let aspect = extent.width as f32 / extent.height as f32;
-        let fov = 2.0 * (0.40_f32.tan() / aspect.min(1.0)).atan();
-        let eye = self.orientation() * Vec3::Z * self.distance;
-        let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-        let projection = match self.projection {
-            Projection::Perspective => Mat4::perspective_infinite_reverse_rh(fov, aspect, 0.1),
-            Projection::Isometric => {
-                let half_height = self.distance * (fov * 0.5).tan();
-                let half_width = half_height * aspect;
-                Mat4::orthographic_rh(
-                    -half_width,
-                    half_width,
-                    -half_height,
-                    half_height,
-                    24.0,
-                    0.1,
-                )
-            }
-        };
-        materials::View {
-            clip: projection * view,
-            eye,
-            style,
-            orthographic: self.projection == Projection::Isometric,
-        }
+        Ok(frame)
     }
 }

@@ -4,3 +4,7 @@
 /.aws/
 /.codex/
 **/.zeph-editor-layout.json
+**/.zeph-editor-keymap.json
+**/.zeph-editor-preferences.json
+**/*.zeph-editor-draft
+**/.zeph-runtime-locations.lock

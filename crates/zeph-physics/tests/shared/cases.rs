@@ -5,6 +5,54 @@ const STEP: f32 = 1.0 / 60.0;
 const FLOOR: u32 = 1;
 const BALL: u32 = 2;
 
+#[test]
+fn capsule_ray_extents_follow_the_local_axis_after_rotation() {
+    let mut world = World::new(Vector::ZERO, STEP).unwrap();
+    let (body, shape) = spawn(
+        &mut world,
+        BodyKind::Static,
+        Vector::ZERO,
+        Shape::Capsule {
+            half_height: 0.75,
+            radius: 0.25,
+        },
+        CollisionLayers::new(BALL, 0),
+    );
+    for (half_height, radius) in [(0.0, 0.25), (0.75, f32::NAN), (f32::MAX, f32::MAX)] {
+        assert_eq!(
+            world.insert_shape(
+                body,
+                Shape::Capsule {
+                    half_height,
+                    radius
+                },
+                CollisionLayers::ALL
+            ),
+            Err(PhysicsError::InvalidShape),
+        );
+    }
+    for (from, support) in [(Vector::Y, 1.0), (Vector::X, 0.25)] {
+        let hit = world
+            .raycast(from * 2.0, -from, 3.0, BALL)
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.body, hit.shape), (body, shape));
+        assert!(hit.position.abs_diff_eq(from * support, 1e-5));
+        assert!(hit.normal.abs_diff_eq(from, 1e-5));
+    }
+    world
+        .set_body_pose(body, Vector::ZERO, quarter_turn())
+        .unwrap();
+    for (from, support) in [(Vector::Y, 0.25), (Vector::X, 1.0)] {
+        let hit = world
+            .raycast(from * 2.0, -from, 3.0, BALL)
+            .unwrap()
+            .unwrap();
+        assert!(hit.position.abs_diff_eq(from * support, 1e-5));
+        assert!(hit.normal.abs_diff_eq(from, 1e-5));
+    }
+}
+
 fn spawn(
     world: &mut World,
     kind: BodyKind,

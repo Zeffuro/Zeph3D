@@ -3,8 +3,9 @@ use std::rc::Rc;
 use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
-    ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS, ENVIRONMENT_WIDTH, LightingFrame,
-    LightingUniforms, LightingVertex, MAX_LIGHTING_VERTICES, environment_bytes,
+    ENVIRONMENT_BRDF_SIZE, ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS,
+    ENVIRONMENT_WIDTH, LightingFrame, LightingUniforms, LightingVertex, MAX_LIGHTING_VERTICES,
+    environment_brdf_bytes, environment_bytes,
 };
 
 use crate::{
@@ -44,36 +45,68 @@ impl Inputs {
     }
 }
 
+pub(super) struct Environment {
+    pub map: Image,
+    brdf: Image,
+}
+
 pub(super) struct EnvironmentUpload {
     staging: StagingBuffer,
     regions: Vec<vk::BufferImageCopy>,
-    range: vk::ImageSubresourceRange,
+    map_range: vk::ImageSubresourceRange,
 }
 
 impl EnvironmentUpload {
-    pub fn new(gpu: Rc<Gpu>) -> Result<(Image, Self)> {
-        let range = subresource(vk::ImageAspectFlags::COLOR)
+    pub fn new(gpu: Rc<Gpu>) -> Result<(Environment, Self)> {
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let brdf_range = subresource(vk::ImageAspectFlags::COLOR);
+        let map_range = brdf_range
             .level_count(ENVIRONMENT_LEVELS)
             .layer_count(ENVIRONMENT_LAYERS);
-        let image = Image::new(
+        let map = Image::new(
             gpu.clone(),
             vk::Extent2D {
                 width: ENVIRONMENT_WIDTH,
                 height: ENVIRONMENT_HEIGHT,
             },
             vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            range,
+            usage,
+            map_range,
         )
         .context("create Vulkan lighting environment image")?;
-        let mut mips = Vec::new();
-        let mut regions = Vec::new();
-        let mut size = 0;
+        let brdf = Image::new(
+            gpu.clone(),
+            vk::Extent2D {
+                width: ENVIRONMENT_BRDF_SIZE,
+                height: ENVIRONMENT_BRDF_SIZE,
+            },
+            vk::Format::R16G16B16A16_SFLOAT,
+            usage,
+            brdf_range,
+        )
+        .context("create Vulkan environment BRDF image")?;
+
+        let brdf_bytes = environment_brdf_bytes();
+        let mut size = brdf_bytes.len();
+        let mut mips = vec![brdf_bytes.to_vec()];
+        let mut regions = vec![
+            vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(brdf_range.aspect_mask)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: ENVIRONMENT_BRDF_SIZE,
+                    height: ENVIRONMENT_BRDF_SIZE,
+                    depth: 1,
+                }),
+        ];
         for layer in 0..ENVIRONMENT_LAYERS {
             for level in 0..ENVIRONMENT_LEVELS {
                 let mip = environment_bytes(layer, level);
                 let subresource = vk::ImageSubresourceLayers::default()
-                    .aspect_mask(range.aspect_mask)
+                    .aspect_mask(map_range.aspect_mask)
                     .base_array_layer(layer)
                     .layer_count(1)
                     .mip_level(level);
@@ -94,23 +127,32 @@ impl EnvironmentUpload {
         let staging = StagingBuffer::new(gpu, size)?;
         staging.write(&regions, &mips)?;
         Ok((
-            image,
+            Environment { map, brdf },
             Self {
                 staging,
                 regions,
-                range,
+                map_range,
             },
         ))
     }
 
-    pub fn record(&self, device: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image) {
+    pub fn record(&self, device: &ash::Device, cmd: vk::CommandBuffer, environment: &Environment) {
+        let (brdf, map) = self.regions.split_at(1);
         record_image_upload(
             device,
             cmd,
             self.staging.buffer,
-            image,
-            self.range,
-            &self.regions,
+            environment.brdf.handle,
+            subresource(self.map_range.aspect_mask),
+            brdf,
+        );
+        record_image_upload(
+            device,
+            cmd,
+            self.staging.buffer,
+            environment.map.handle,
+            self.map_range,
+            map,
         );
     }
 }
@@ -119,27 +161,39 @@ pub(super) struct Bindings {
     pub uniform_layout: vk::DescriptorSetLayout,
     pub shade_layout: vk::DescriptorSetLayout,
     pub resolve_layout: vk::DescriptorSetLayout,
+    pub sampled_layout: vk::DescriptorSetLayout,
     pub uniform: vk::DescriptorSet,
     pub shade: vk::DescriptorSet,
     pub resolve: vk::DescriptorSet,
+    pub bloom: vk::DescriptorSet,
+    pub surface: vk::DescriptorSet,
     pool: vk::DescriptorPool,
     sampler: vk::Sampler,
+    pub environment_view: vk::ImageView,
+    shadow_view: vk::ImageView,
+    local_shadow_view: vk::ImageView,
     gpu: Rc<Gpu>,
 }
 
 impl Bindings {
-    pub fn new(gpu: Rc<Gpu>, inputs: &Inputs, shadow: &Image, env: &Image) -> Result<Self> {
+    pub fn new(gpu: Rc<Gpu>, inputs: &Inputs, env: &Environment) -> Result<Self> {
         use vk::{DescriptorType as Type, ShaderStageFlags as Stage};
 
         let mut result = Self {
             uniform_layout: vk::DescriptorSetLayout::null(),
             shade_layout: vk::DescriptorSetLayout::null(),
             resolve_layout: vk::DescriptorSetLayout::null(),
+            sampled_layout: vk::DescriptorSetLayout::null(),
             uniform: vk::DescriptorSet::null(),
             shade: vk::DescriptorSet::null(),
             resolve: vk::DescriptorSet::null(),
+            bloom: vk::DescriptorSet::null(),
+            surface: vk::DescriptorSet::null(),
             pool: vk::DescriptorPool::null(),
             sampler: vk::Sampler::null(),
+            environment_view: env.map.view,
+            shadow_view: vk::ImageView::null(),
+            local_shadow_view: vk::ImageView::null(),
             gpu,
         };
         let device = &result.gpu.device;
@@ -159,6 +213,8 @@ impl Bindings {
             binding(0, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
             binding(1, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
             binding(2, Type::SAMPLER, Stage::FRAGMENT),
+            binding(3, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
+            binding(4, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
         ];
         let layout = |bindings| {
             let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
@@ -167,6 +223,7 @@ impl Bindings {
         result.uniform_layout = layout(&uniform)?;
         result.shade_layout = layout(&shade)?;
         result.resolve_layout = layout(&shade[..2])?;
+        result.sampled_layout = layout(&shade[..1])?;
         let pool_size = |ty, count| {
             vk::DescriptorPoolSize::default()
                 .ty(ty)
@@ -174,13 +231,13 @@ impl Bindings {
         };
         let sizes = [
             pool_size(Type::UNIFORM_BUFFER, 1),
-            pool_size(Type::SAMPLED_IMAGE, 4),
+            pool_size(Type::SAMPLED_IMAGE, 8),
             pool_size(Type::SAMPLER, 1),
         ];
         result.pool = unsafe {
             device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(3)
+                    .max_sets(5)
                     .pool_sizes(&sizes),
                 None,
             )
@@ -189,6 +246,8 @@ impl Bindings {
             result.uniform_layout,
             result.shade_layout,
             result.resolve_layout,
+            result.sampled_layout,
+            result.sampled_layout,
         ];
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(result.pool)
@@ -197,6 +256,8 @@ impl Bindings {
         result.uniform = sets[0];
         result.shade = sets[1];
         result.resolve = sets[2];
+        result.bloom = sets[3];
+        result.surface = sets[4];
         let sampler = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
@@ -204,29 +265,77 @@ impl Bindings {
             .address_mode_u(vk::SamplerAddressMode::REPEAT)
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .max_lod((ENVIRONMENT_LEVELS - 1) as f32);
+            .max_lod(vk::LOD_CLAMP_NONE);
         result.sampler = unsafe { device.create_sampler(&sampler, None) }?;
         let uniform_info = [vk::DescriptorBufferInfo::default()
             .buffer(inputs.buffer.handle())
             .range(VERTEX_OFFSET)];
-        let shadow_info = [sampled(shadow.view)];
-        let env_info = [sampled(env.view)];
+        let env_info = [sampled(env.map.view)];
+        let brdf_info = [sampled(env.brdf.view)];
         let sampler_info = [vk::DescriptorImageInfo::default().sampler(result.sampler)];
         let writes = [
             descriptor(result.uniform, 0, Type::UNIFORM_BUFFER).buffer_info(&uniform_info),
-            descriptor(result.shade, 0, Type::SAMPLED_IMAGE).image_info(&shadow_info),
             descriptor(result.shade, 1, Type::SAMPLED_IMAGE).image_info(&env_info),
             descriptor(result.shade, 2, Type::SAMPLER).image_info(&sampler_info),
-            descriptor(result.resolve, 1, Type::SAMPLED_IMAGE).image_info(&shadow_info),
+            descriptor(result.shade, 4, Type::SAMPLED_IMAGE).image_info(&brdf_info),
         ];
         unsafe { device.update_descriptor_sets(&writes, &[]) };
         Ok(result)
+    }
+
+    pub fn set_environment(&mut self, view: vk::ImageView) {
+        if self.environment_view == view {
+            return;
+        }
+        let env = [sampled(view)];
+        let writes =
+            [descriptor(self.shade, 1, vk::DescriptorType::SAMPLED_IMAGE).image_info(&env)];
+        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        self.environment_view = view;
+    }
+
+    pub fn set_shadow(&mut self, view: vk::ImageView) {
+        if self.shadow_view == view {
+            return;
+        }
+        let shadow = [sampled(view)];
+        let writes = [
+            descriptor(self.shade, 0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&shadow),
+            descriptor(self.resolve, 1, vk::DescriptorType::SAMPLED_IMAGE).image_info(&shadow),
+        ];
+        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        self.shadow_view = view;
+    }
+
+    pub fn set_local_shadow(&mut self, view: vk::ImageView) {
+        if self.local_shadow_view == view {
+            return;
+        }
+        let shadow = [sampled(view)];
+        let writes =
+            [descriptor(self.shade, 3, vk::DescriptorType::SAMPLED_IMAGE).image_info(&shadow)];
+        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        self.local_shadow_view = view;
     }
 
     pub fn set_hdr(&self, view: vk::ImageView) {
         let hdr = [sampled(view)];
         let writes =
             [descriptor(self.resolve, 0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&hdr)];
+        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    pub fn set_bloom(&self, view: vk::ImageView) {
+        let bloom = [sampled(view)];
+        let writes =
+            [descriptor(self.bloom, 0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&bloom)];
+        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    pub fn set_surface(&self, view: vk::ImageView) {
+        let surface = [sampled(view)];
+        let writes =
+            [descriptor(self.surface, 0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&surface)];
         unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
     }
 }
@@ -237,7 +346,12 @@ impl Drop for Bindings {
         unsafe {
             device.destroy_descriptor_pool(self.pool, None);
             device.destroy_sampler(self.sampler, None);
-            for layout in [self.uniform_layout, self.shade_layout, self.resolve_layout] {
+            for layout in [
+                self.uniform_layout,
+                self.shade_layout,
+                self.resolve_layout,
+                self.sampled_layout,
+            ] {
                 device.destroy_descriptor_set_layout(layout, None);
             }
         }

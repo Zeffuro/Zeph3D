@@ -1,17 +1,24 @@
 #![cfg(any(target_os = "windows", target_os = "linux"))]
 
+mod ascii;
 mod buffer;
 mod buffer_queue;
 mod commands;
 mod context;
+mod draw_descriptors;
+mod fxaa;
 mod image;
 mod lighting;
 mod multisample;
 mod offscreen;
+mod oit;
 mod pipeline;
 mod presentation;
+#[cfg(feature = "render-bench")]
+pub mod render_bench;
 mod target;
 mod texture;
+mod visibility;
 mod wsi;
 
 use std::{
@@ -32,7 +39,7 @@ use commands::Commands;
 use context::{Gpu, submission_retired};
 use lighting::Lighting;
 use presentation::Presentation;
-use texture::{Texture, TextureBindings};
+use texture::{Texture, TextureBindings, environment_view};
 use wsi::WsiSubmission;
 
 pub use buffer_queue::VulkanBufferDevice;
@@ -68,12 +75,33 @@ pub struct VulkanRenderer {
     extent: Extent,
     requested_aa: AntiAliasing,
     anti_aliasing: AntiAliasing,
+    ascii: Option<zeph_rhi::ascii::Source>,
     dirty: bool,
     failed: bool,
 }
 
 impl VulkanRenderer {
     pub fn new(window: Arc<Window>, options: Options) -> Result<Self> {
+        Self::with_ascii(window, options, None)
+    }
+
+    pub fn new_with_ascii(window: Arc<Window>, options: Options) -> Result<Self> {
+        Self::new_with_ascii_source(window, options, zeph_rhi::ascii::Source::Color)
+    }
+
+    pub fn new_with_ascii_source(
+        window: Arc<Window>,
+        options: Options,
+        source: zeph_rhi::ascii::Source,
+    ) -> Result<Self> {
+        Self::with_ascii(window, options, Some(source))
+    }
+
+    fn with_ascii(
+        window: Arc<Window>,
+        options: Options,
+        ascii: Option<zeph_rhi::ascii::Source>,
+    ) -> Result<Self> {
         let size = window.inner_size();
         let extent = Extent {
             width: size.width,
@@ -81,7 +109,7 @@ impl VulkanRenderer {
         };
         let gpu = Rc::new(Gpu::new(window, options)?);
         let anti_aliasing =
-            Presentation::negotiate_anti_aliasing(&gpu, extent, options.anti_aliasing)?;
+            Presentation::negotiate_anti_aliasing(&gpu, extent, options.anti_aliasing, ascii)?;
         let commands = Commands::new(gpu.clone(), options.gpu_timing)?;
         let texture_bindings = TextureBindings::new(gpu.clone())?;
         Ok(Self {
@@ -96,6 +124,7 @@ impl VulkanRenderer {
             extent,
             requested_aa: options.anti_aliasing,
             anti_aliasing,
+            ascii,
             dirty: true,
             failed: false,
         })
@@ -106,6 +135,7 @@ impl VulkanRenderer {
         resources
             .retire()
             .context("retire Vulkan swapchain resources")?;
+        resources.commands.retire_oit();
         let previous = resources
             .presentation
             .as_ref()
@@ -114,8 +144,9 @@ impl VulkanRenderer {
             self.gpu.clone(),
             self.extent,
             previous,
-            resources.texture_bindings.layout,
+            &resources.texture_bindings,
             self.requested_aa,
+            self.ascii,
         ) {
             Ok(Some(replacement)) => {
                 if self.anti_aliasing != replacement.anti_aliasing {
@@ -133,7 +164,11 @@ impl VulkanRenderer {
         }
         Ok(())
     }
-    fn draw_frame(&mut self, frame: Frame<'_>) -> Result<FrameStatus> {
+    fn draw_frame(
+        &mut self,
+        frame: Frame<'_>,
+        environment_view: Option<vk::ImageView>,
+    ) -> Result<FrameStatus> {
         zeph_profile::scope!("ash Vulkan present frame");
         self.gpu.check_validation()?;
         if !self.extent.has_area() {
@@ -151,8 +186,10 @@ impl VulkanRenderer {
             .as_mut()
             .context("missing Vulkan swapchain")?;
         resources.commands.wait()?;
+        let extent = surface.scene_extent();
+        let format = surface.scene_format();
         if let Some(lighting) = &mut resources.lighting {
-            lighting.on_wait(surface.extent, surface.format);
+            lighting.on_wait(extent, format);
         }
         if let Some(frame) = frame.lighting {
             if resources.lighting.is_none() {
@@ -162,7 +199,7 @@ impl VulkanRenderer {
                 .lighting
                 .as_mut()
                 .expect("lighting resources were initialized")
-                .prepare(surface.extent, surface.format, frame)?;
+                .prepare(extent, format, frame, environment_view)?;
         }
         let acquired = unsafe {
             self.gpu.swapchain().acquire_next_image(
@@ -196,6 +233,7 @@ impl VulkanRenderer {
                 surface.target(&surface.images[index as usize]),
                 frame,
                 &resources.textures,
+                &mut resources.texture_bindings,
                 resources.lighting.as_mut(),
             )
             .context("record and submit Vulkan frame")?;
@@ -250,26 +288,39 @@ impl Renderer for VulkanRenderer {
     }
 
     fn upload_texture(&mut self, upload: TextureUpload<'_>) -> Result<TextureHandle> {
+        Ok(self.upload_textures(&[upload])?.remove(0))
+    }
+
+    fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>> {
         ensure!(
             !self.failed,
             "Vulkan renderer must be recreated after a frame error"
         );
-        let texture = self.resources.texture_bindings.upload(upload)?;
-        Ok(self.resources.textures.insert(texture))
+        let textures = self.resources.texture_bindings.upload(uploads)?;
+        Ok(textures
+            .into_iter()
+            .map(|texture| self.resources.textures.insert(texture))
+            .collect())
     }
 
     fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
-        self.resources
+        let array_view = self
+            .resources
             .textures
             .get(texture)
-            .context("invalid Vulkan texture handle")?;
-        self.resources.commands.wait()?;
-        self.resources.textures.remove(texture);
+            .context("invalid Vulkan texture handle")?
+            .array_view;
+        let resources = &mut *self.resources;
+        resources.commands.retire_texture(texture)?;
+        if let Some(lighting) = &mut resources.lighting {
+            lighting.retire_texture(texture, array_view);
+        }
+        resources.textures.remove(texture);
         Ok(())
     }
 
     fn draw(&mut self, frame: Frame<'_>) -> Result<FrameStatus> {
-        if frame.visibility.is_some() {
+        if frame.visibility.is_some_and(|batch| batch.mesh().is_none()) {
             return frame.with_cpu_visibility(|frame| self.draw(frame));
         }
         frame.validate()?;
@@ -277,13 +328,17 @@ impl Renderer for VulkanRenderer {
             !self.failed,
             "Vulkan renderer must be recreated after a frame error"
         );
-        for texture in frame.draws.iter().filter_map(|draw| draw.texture) {
+        for texture in frame.draws.iter().flat_map(zeph_rhi::Draw::textures) {
             self.resources
                 .textures
                 .get(texture)
                 .context("invalid Vulkan texture handle")?;
         }
-        let result = self.draw_frame(frame);
+        let environment_view = environment_view(
+            &self.resources.textures,
+            frame.lighting.and_then(|lighting| lighting.environment),
+        )?;
+        let result = self.draw_frame(frame, environment_view);
         self.failed = result.is_err();
         result
     }

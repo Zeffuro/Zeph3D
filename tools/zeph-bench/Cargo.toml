@@ -6,6 +6,8 @@ publish.workspace = true
 
 [features]
 buffer-bench = ["dep:zeph-rhi", "dep:zeph-rhi-vulkan", "dep:zeph-rhi-wgpu"]
+texture-bench = ["dep:zeph-rhi", "dep:zeph-rhi-vulkan", "dep:zeph-rhi-wgpu"]
+render-bench = ["dep:zeph-rhi", "zeph-rhi-vulkan/render-bench", "zeph-rhi-wgpu/render-bench"]
 
 [dependencies]
 anyhow.workspace = true

@@ -5,22 +5,24 @@ use super::rapier::dynamics::{SoftBodySet, SoftBodyTearEvent};
 use super::rapier::parry::query::RayIntersection;
 use super::rapier::pipeline::PhysicsWorld as Backend;
 use super::rapier::prelude::{
-    ActiveEvents, Collider, ColliderHandle, ColliderSet, CollisionEvent, ContactPair, EventHandler,
-    Group, InteractionGroups, InteractionTestMode, QueryFilter, Ray, RigidBodyBuilder,
-    RigidBodyHandle, RigidBodySet,
+    ActiveEvents, Collider, ColliderBuilder, ColliderHandle, ColliderSet, CollisionEvent,
+    ContactPair, EventHandler, GenericJoint, GenericJointBuilder, Group, ImpulseJointHandle,
+    InteractionGroups, InteractionTestMode, JointAxesMask, JointAxis, QueryFilter, Ray,
+    RigidBodyBuilder, RigidBodyHandle, RigidBodySet,
 };
-use super::{BodyDesc, BodyState, RayHit, Rotation, Shape, VecN};
+use super::{BodyDesc, BodyState, Hinge, RayHit, Rotation, Shape, VecN};
+use crate::constraints::{FixedDesc, JointFrame, SliderDesc};
 use crate::{
-    BodyHandle, BodyKind, CollisionLayers, ContactEvent, ContactKind, Identity, PhysicsError,
-    ShapeHandle, next_world,
+    BodyHandle, BodyKind, CollisionLayers, ContactEvent, ContactKind, Identity, JointHandle,
+    PhysicsError, ShapeHandle, next_world,
 };
 
 /// A fixed-step rigid body simulation. Handles and contact events are local to the world.
 pub struct PhysicsWorld {
     id: u64,
     next_serial: u64,
-    backend: Backend,
-    query_dirty: bool,
+    pub(super) backend: Backend,
+    pub(super) query_dirty: bool,
     collector: EventCollector,
     contacts: BTreeMap<[ShapeHandle; 2], [BodyHandle; 2]>,
     events: Vec<ContactEvent>,
@@ -86,6 +88,15 @@ impl PhysicsWorld {
     ) -> Result<ShapeHandle, PhysicsError> {
         let parent = self.resolve_body(body)?;
         let builder = super::collider(shape)?;
+        Ok(self.attach_shape(parent, builder, layers))
+    }
+
+    pub(super) fn attach_shape(
+        &mut self,
+        parent: RigidBodyHandle,
+        builder: ColliderBuilder,
+        layers: CollisionLayers,
+    ) -> ShapeHandle {
         let serial = self.next_serial();
         let shape = builder
             .user_data(serial.into())
@@ -96,14 +107,14 @@ impl PhysicsWorld {
             .insert_collider(shape, Some(parent))
             .into_raw_parts();
         self.query_dirty = true;
-        Ok(ShapeHandle(Identity {
+        ShapeHandle(Identity {
             world: self.id,
             serial,
             backend,
-        }))
+        })
     }
 
-    /// Remove the body and every shape it owns. Active contacts end immediately.
+    /// Remove the body, its shapes and its joints. Active contacts end immediately.
     pub fn remove_body(&mut self, body: BodyHandle) -> Result<(), PhysicsError> {
         let handle = self.resolve_body(body)?;
         self.backend.remove_body(handle);
@@ -121,6 +132,96 @@ impl PhysicsWorld {
         Ok(())
     }
 
+    /// Constrain two local anchors while preserving rotation about the hinge axis.
+    pub fn insert_hinge(
+        &mut self,
+        bodies: [BodyHandle; 2],
+        desc: Hinge,
+    ) -> Result<JointHandle, PhysicsError> {
+        self.insert_joint(bodies, || super::hinge(desc))
+    }
+
+    /// Lock all relative motion between the two supplied frames.
+    pub fn insert_fixed(
+        &mut self,
+        bodies: [BodyHandle; 2],
+        desc: FixedDesc<VecN, Rotation>,
+    ) -> Result<JointHandle, PhysicsError> {
+        self.insert_joint(bodies, || {
+            Ok(
+                joint_frames(JointAxesMask::LOCKED_FIXED_AXES, desc.local_frames)?
+                    .contacts_enabled(desc.contacts_enabled)
+                    .build(),
+            )
+        })
+    }
+
+    /// Allow movement along the joint frame's local X axis and lock the other axes.
+    pub fn insert_slider(
+        &mut self,
+        bodies: [BodyHandle; 2],
+        desc: SliderDesc<VecN, Rotation>,
+    ) -> Result<JointHandle, PhysicsError> {
+        self.insert_joint(bodies, || {
+            let mut builder =
+                joint_frames(JointAxesMask::LOCKED_PRISMATIC_AXES, desc.local_frames)?
+                    .contacts_enabled(desc.contacts_enabled);
+            if let Some([min, max]) = desc.limits {
+                if !min.is_finite() || !max.is_finite() || min > max {
+                    return Err(PhysicsError::InvalidJoint);
+                }
+                builder = builder.limits(JointAxis::LinX, [min, max]);
+            }
+            Ok(builder.build())
+        })
+    }
+
+    fn insert_joint(
+        &mut self,
+        bodies: [BodyHandle; 2],
+        build: impl FnOnce() -> Result<GenericJoint, PhysicsError>,
+    ) -> Result<JointHandle, PhysicsError> {
+        let first = self.resolve_body(bodies[0])?;
+        let second = self.resolve_body(bodies[1])?;
+        if first == second {
+            return Err(PhysicsError::InvalidJoint);
+        }
+        let mut joint = build()?;
+        let serial = self.next_serial();
+        joint.user_data = serial.into();
+        let backend = self
+            .backend
+            .insert_impulse_joint(first, second, joint)
+            .into_raw_parts();
+        Ok(JointHandle(Identity {
+            world: self.id,
+            serial,
+            backend,
+        }))
+    }
+
+    pub fn remove_joint(&mut self, joint: JointHandle) -> Result<(), PhysicsError> {
+        let JointHandle(Identity {
+            world,
+            serial,
+            backend,
+        }) = joint;
+        if world != self.id {
+            return Err(PhysicsError::ForeignJoint(joint));
+        }
+        let handle = ImpulseJointHandle::from_raw_parts(backend.0, backend.1);
+        if !self
+            .backend
+            .impulse_joints
+            .get(handle)
+            .is_some_and(|value| value.data.user_data == u128::from(serial))
+        {
+            return Err(PhysicsError::StaleJoint(joint));
+        }
+        self.backend.remove_impulse_joint(handle);
+        Ok(())
+    }
+
     pub fn body_state(&self, body: BodyHandle) -> Option<BodyState> {
         let handle = self.resolve_body(body).ok()?;
         Some(super::state(&self.backend.bodies[handle]))
@@ -128,7 +229,7 @@ impl PhysicsWorld {
 
     pub fn shape_body(&self, shape: ShapeHandle) -> Option<BodyHandle> {
         let shape = self.resolve_shape(shape).ok()?;
-        participant(self.id, &self.backend, shape).map(|(_, body)| body)
+        self.query_participant(shape).map(|(_, body)| body)
     }
 
     /// Teleport a body and its shapes. Contact changes are reported on the next step.
@@ -221,20 +322,10 @@ impl PhysicsWorld {
         max_distance: f32,
         mask: u32,
     ) -> Result<Option<RayHit>, PhysicsError> {
-        let scale = direction.abs().max_element();
-        if !origin.is_finite()
-            || !direction.is_finite()
-            || scale == 0.0
-            || !max_distance.is_finite()
-            || max_distance < 0.0
-        {
-            return Err(PhysicsError::InvalidRay);
-        }
-        let direction = (direction / scale).normalize();
+        let direction =
+            query_direction(origin, direction, max_distance).ok_or(PhysicsError::InvalidRay)?;
         let ray = Ray::new(super::to_backend(origin), super::to_backend(direction));
-        let included = |_: ColliderHandle, shape: &Collider| {
-            shape.is_enabled() && shape.collision_groups().memberships.bits() & mask != 0
-        };
+        let included = |_: ColliderHandle, shape: &Collider| in_query_mask(shape, mask);
         let hit = if self.query_dirty {
             // Rapier refreshes its broad phase during the fixed step.
             self.backend
@@ -257,7 +348,7 @@ impl PhysicsWorld {
             )
         };
         Ok(hit.and_then(|(handle, hit): (_, RayIntersection)| {
-            let (shape, body) = participant(self.id, &self.backend, handle)?;
+            let (shape, body) = self.query_participant(handle)?;
             let distance = hit.time_of_impact;
             Some(RayHit {
                 shape,
@@ -269,7 +360,14 @@ impl PhysicsWorld {
         }))
     }
 
-    fn resolve_body(&self, body: BodyHandle) -> Result<RigidBodyHandle, PhysicsError> {
+    pub(super) fn query_participant(
+        &self,
+        shape: ColliderHandle,
+    ) -> Option<(ShapeHandle, BodyHandle)> {
+        participant(self.id, &self.backend, shape)
+    }
+
+    pub(super) fn resolve_body(&self, body: BodyHandle) -> Result<RigidBodyHandle, PhysicsError> {
         let BodyHandle(Identity {
             world,
             serial,
@@ -327,6 +425,32 @@ impl PhysicsWorld {
             }
         });
     }
+}
+
+pub(super) fn query_direction(origin: VecN, direction: VecN, distance: f32) -> Option<VecN> {
+    let scale = direction.abs().max_element();
+    (origin.is_finite()
+        && direction.is_finite()
+        && scale > 0.0
+        && distance.is_finite()
+        && distance >= 0.0)
+        .then(|| (direction / scale).normalize())
+}
+
+pub(super) fn in_query_mask(shape: &Collider, mask: u32) -> bool {
+    shape.is_enabled() && shape.collision_groups().memberships.bits() & mask != 0
+}
+
+fn joint_frames(
+    locks: JointAxesMask,
+    [a, b]: [JointFrame<VecN, Rotation>; 2],
+) -> Result<GenericJointBuilder, PhysicsError> {
+    let frame = |value: JointFrame<VecN, Rotation>| {
+        super::pose(value.anchor, value.orientation).map_err(|_| PhysicsError::InvalidJoint)
+    };
+    Ok(GenericJointBuilder::new(locks)
+        .local_frame1(frame(a)?)
+        .local_frame2(frame(b)?))
 }
 
 fn participant(

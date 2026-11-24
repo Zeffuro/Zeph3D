@@ -1,120 +1,49 @@
-use std::{
-    collections::HashSet,
-    fmt::Write,
-    path::{Component, Path},
-};
+use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use glam::{Mat3, Mat4, Vec3, Vec4};
-use gltf::{buffer::Source, mesh::Mode};
+use gltf::mesh::Mode;
 use zeph_asset::{
-    AssetId, AssetKind, Dependency, DependencyKind, MAX_FILE_BYTES, Mesh, MeshMaterial,
-    MeshPrimitive, MeshVertex, content_hash, encode, read_file,
+    AssetId, AssetKind, MAX_FILE_BYTES, Mesh, MeshPrimitive, MeshSidedness, MeshVertex, encode,
 };
 
+use crate::{
+    gltf_material::{MaterialCooker, PrimitiveMaterial},
+    gltf_source::SourceDocument,
+    gltf_uv::UvSelection,
+};
+
+mod lod;
+#[cfg(test)]
+mod material_tests;
+
 pub fn cook(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
-    let path = path
-        .canonicalize()
-        .with_context(|| format!("find {}", path.display()))?;
-    let root = path.parent().context("glTF source directory is missing")?;
-    let source = read_file(&path)?;
-    let model = gltf::Gltf::from_slice_without_validation(&source).context("parse glTF")?;
-    crate::preflight::validate(model.as_json())?;
-    let mut source_name = String::from("source/");
-    for byte in content_hash(id.as_str().as_bytes()) {
-        write!(&mut source_name, "{byte:02x}")?;
-    }
-    let mut dependencies = vec![Dependency {
-        kind: DependencyKind::Source,
-        id: AssetId::parse(format!("{source_name}/document"))?,
-        hash: content_hash(&source),
-    }];
-    let buffers = load_buffers(&model, root, &source_name, &mut dependencies)?;
-    let mesh = import_scene(&model, &buffers)?;
+    cook_internal(path, id, false)
+}
+
+pub fn cook_with_lods(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
+    cook_internal(path, id, true)
+}
+
+fn cook_internal(path: &Path, id: &AssetId, generate_lods: bool) -> Result<Vec<u8>> {
+    let mut source = crate::gltf_source::load(path, id)?;
+    let mesh = import_scene(&mut source)?;
+    let mesh = if generate_lods {
+        lod::generate(mesh)?
+    } else {
+        mesh
+    };
     encode(
         id,
         AssetKind::Mesh,
-        Mesh::SCHEMA_VERSION,
-        &dependencies,
+        mesh.schema_version(),
+        &source.dependencies,
         &mesh.encode_payload(),
     )
 }
 
-fn load_buffers(
-    model: &gltf::Gltf,
-    root: &Path,
-    source_name: &str,
-    dependencies: &mut Vec<Dependency>,
-) -> Result<Vec<Vec<u8>>> {
-    let mut all_bytes = 0;
-    let mut buffers = Vec::new();
-    for buffer in model.buffers() {
-        ensure!(buffer.index() < 1023, "too many glTF buffers");
-        let mut data = match buffer.source() {
-            Source::Bin => model
-                .blob
-                .as_ref()
-                .context("glTF declares a missing GLB buffer")?
-                .clone(),
-            Source::Uri(uri) if uri.starts_with("data:") => {
-                let (header, bytes) = uri
-                    .split_once(',')
-                    .context("invalid glTF buffer data URI")?;
-                ensure!(
-                    header.ends_with(";base64"),
-                    "glTF data buffers must be base64-encoded"
-                );
-                STANDARD
-                    .decode(bytes)
-                    .context("decode embedded glTF buffer")?
-            }
-            Source::Uri(uri) => {
-                let name = percent_encoding::percent_decode_str(uri)
-                    .decode_utf8()
-                    .context("non-UTF-8 glTF buffer URI")?;
-                let relative = Path::new(name.as_ref());
-                ensure!(
-                    !name.contains(['\\', ':', '#', '?', '\0'])
-                        && relative
-                            .components()
-                            .all(|part| matches!(part, Component::Normal(_))),
-                    "glTF buffer URI must be a relative file inside the source directory"
-                );
-                let path = root
-                    .join(relative)
-                    .canonicalize()
-                    .context("locate glTF buffer")?;
-                ensure!(
-                    path.starts_with(root),
-                    "glTF buffer resolves outside the source directory"
-                );
-                let data = read_file(&path)?;
-                dependencies.push(Dependency {
-                    kind: DependencyKind::Source,
-                    id: AssetId::parse(format!("{source_name}/buffer-{}", buffer.index()))?,
-                    hash: content_hash(&data),
-                });
-                data
-            }
-        };
-        ensure!(
-            data.len() >= buffer.length(),
-            "glTF buffer {} is shorter than declared",
-            buffer.index()
-        );
-        all_bytes += data.len();
-        ensure!(
-            all_bytes <= MAX_FILE_BYTES,
-            "total glTF buffer size exceeds the limit"
-        );
-        data.truncate(buffer.length());
-        buffers.push(data);
-    }
-    Ok(buffers)
-}
-
-fn import_scene(model: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<Mesh> {
+fn import_scene(source: &mut SourceDocument) -> Result<Mesh> {
+    let model = &source.model;
     let scene = model
         .default_scene()
         .or_else(|| model.scenes().next())
@@ -123,7 +52,9 @@ fn import_scene(model: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<Mesh> {
     stack.reverse();
     let mut visited = HashSet::new();
     let mut primitives = Vec::new();
-    let mut total_bytes = 0;
+    let mut materials = MaterialCooker::default();
+    let mut slots = Vec::new();
+    let mut total_bytes = 29;
     while let Some((node, parent)) = stack.pop() {
         ensure!(
             visited.insert(node.index()),
@@ -145,27 +76,60 @@ fn import_scene(model: &gltf::Gltf, buffers: &[Vec<u8>]) -> Result<Mesh> {
         if let Some(mesh) = node.mesh() {
             for primitive in mesh.primitives() {
                 ensure!(primitives.len() < 16_384, "too many mesh primitives");
-                let primitive =
-                    import_primitive(primitive, transform, buffers).with_context(|| {
-                        format!("import glTF mesh {} at node {}", mesh.index(), node.index())
-                    })?;
-                total_bytes += primitive.vertices.len() * size_of::<MeshVertex>()
-                    + primitive.indices.len() * size_of::<u32>();
+                let context = || {
+                    format!(
+                        "import glTF mesh {} primitive {} at node {}",
+                        mesh.index(),
+                        primitive.index(),
+                        node.index()
+                    )
+                };
+                let material = materials
+                    .select(primitive.material(), model.as_json())
+                    .with_context(context)?;
+                let imported = import_primitive(
+                    &primitive,
+                    transform,
+                    &source.buffers,
+                    material,
+                    model.as_json(),
+                )
+                .with_context(context)?;
+                total_bytes += 17
+                    + imported.vertices.len() * size_of::<MeshVertex>()
+                    + imported.indices.len() * size_of::<u32>();
+                if let Some(sets) = &imported.uv_sets {
+                    total_bytes +=
+                        sets.bindings.len() + sets.additional.len() * imported.vertices.len() * 8;
+                }
                 ensure!(
                     total_bytes <= MAX_FILE_BYTES,
                     "imported glTF mesh exceeds the size limit"
                 );
-                primitives.push(primitive);
+                primitives.push(imported);
+                slots.push(material.slot);
             }
         }
     }
-    Mesh::new(primitives)
+    let mesh = Mesh::new(primitives)?;
+    if mesh.has_separate_uvs() {
+        total_bytes += mesh.primitives().len();
+    }
+    if let Some(materials) =
+        materials.finish(slots, source, MAX_FILE_BYTES.saturating_sub(total_bytes))?
+    {
+        mesh.with_materials(materials)
+    } else {
+        Ok(mesh)
+    }
 }
 
 fn import_primitive(
-    primitive: gltf::Primitive<'_>,
+    primitive: &gltf::Primitive<'_>,
     transform: Mat4,
     buffers: &[Vec<u8>],
+    material: PrimitiveMaterial,
+    root: &gltf::json::Root,
 ) -> Result<MeshPrimitive> {
     ensure!(
         primitive.mode() == Mode::Triangles,
@@ -175,31 +139,7 @@ fn import_primitive(
         primitive.morph_targets().len() == 0,
         "morph targets require the animated mesh pipeline"
     );
-    let material = primitive.material();
-    let pbr = material.pbr_metallic_roughness();
-    ensure!(
-        material.alpha_mode() == gltf::material::AlphaMode::Opaque,
-        "this mesh schema requires opaque materials"
-    );
-    ensure!(
-        pbr.base_color_texture().is_none()
-            && pbr.metallic_roughness_texture().is_none()
-            && material.normal_texture().is_none()
-            && material.emissive_texture().is_none()
-            && material.occlusion_texture().is_none(),
-        "textured glTF materials require the texture cooker"
-    );
-    let mesh_material = MeshMaterial {
-        metallic: pbr.metallic_factor(),
-        roughness: pbr.roughness_factor(),
-    };
-    mesh_material.validate()?;
-    let base_color = pbr.base_color_factor();
-    ensure!(
-        base_color.iter().all(|value| (0.0..=1.0).contains(value)),
-        "glTF base color factor outside 0..=1"
-    );
-    let base_color = Vec4::from_array(base_color);
+    let uv_selection = UvSelection::new(material.tex_coords);
     let linear = Mat3::from_mat4(transform);
     let determinant = linear.determinant();
     ensure!(
@@ -217,7 +157,9 @@ fn import_primitive(
         .context("missing glTF position buffer")?;
     let vertex_count = positions.len();
     ensure!(
-        vertex_count > 0 && vertex_count <= MAX_FILE_BYTES / size_of::<MeshVertex>(),
+        vertex_count > 0
+            && vertex_count
+                <= MAX_FILE_BYTES / (size_of::<MeshVertex>() + 8 * uv_selection.additional_count()),
         "invalid glTF vertex count"
     );
     let mut indices = match reader.read_indices() {
@@ -257,7 +199,7 @@ fn import_primitive(
                 .to_array(),
             normal: [0.0; 3],
             uv: [0.0; 2],
-            color: base_color.to_array(),
+            color: material.vertex_color.to_array(),
         })
         .collect();
     if let Some(normals) = reader.read_normals() {
@@ -277,21 +219,12 @@ fn import_primitive(
         );
         generate_normals(&mut vertices, &indices);
     }
-    if let Some(uvs) = reader.read_tex_coords(0) {
-        let uvs = uvs.into_f32();
-        ensure!(
-            uvs.len() == vertex_count,
-            "glTF UVs must match vertex count"
-        );
-        for (vertex, uv) in vertices.iter_mut().zip(uvs) {
-            vertex.uv = uv;
-        }
-    } else {
-        ensure!(
-            primitive.get(&gltf::Semantic::TexCoords(0)).is_none(),
-            "glTF UV buffer is unreadable"
-        );
-    }
+    let uv_sets = uv_selection.read(
+        primitive,
+        root,
+        |set| reader.read_tex_coords(set),
+        vertices.iter_mut().map(|vertex| &mut vertex.uv),
+    )?;
     if let Some(colors) = reader.read_colors(0) {
         let colors = colors.into_rgba_f32();
         ensure!(
@@ -299,7 +232,11 @@ fn import_primitive(
             "glTF colors must match vertex count"
         );
         for (vertex, color) in vertices.iter_mut().zip(colors) {
-            vertex.color = (Vec4::from_array(color) * base_color).to_array();
+            vertex.color = if material.slot.is_none() {
+                (Vec4::from_array(color) * material.vertex_color).to_array()
+            } else {
+                color
+            };
         }
     } else {
         ensure!(
@@ -310,13 +247,42 @@ fn import_primitive(
     let mut optimized = MeshPrimitive {
         vertices,
         indices,
-        material: mesh_material,
+        material: material.factors,
+        uv_sets,
+        sidedness: if primitive.material().double_sided() {
+            MeshSidedness::Double
+        } else {
+            MeshSidedness::Front
+        },
     };
     optimized.validate()?;
     meshopt::optimize_vertex_cache_in_place(&mut optimized.indices, optimized.vertices.len());
-    let vertex_count =
-        meshopt::optimize_vertex_fetch_in_place(&mut optimized.indices, &mut optimized.vertices);
-    optimized.vertices.truncate(vertex_count);
+    if let Some(sets) = &mut optimized.uv_sets {
+        let mut mapped = vec![u32::MAX; optimized.vertices.len()];
+        let mut order = Vec::with_capacity(optimized.vertices.len());
+        for index in &mut optimized.indices {
+            let old = *index as usize;
+            let target = &mut mapped[old];
+            if *target == u32::MAX {
+                *target = order.len() as u32;
+                order.push(old);
+            }
+            *index = *target;
+        }
+        optimized.vertices = order
+            .iter()
+            .map(|&index| optimized.vertices[index])
+            .collect();
+        for channel in &mut sets.additional {
+            *channel = order.iter().map(|&index| channel[index]).collect();
+        }
+    } else {
+        let vertex_count = meshopt::optimize_vertex_fetch_in_place(
+            &mut optimized.indices,
+            &mut optimized.vertices,
+        );
+        optimized.vertices.truncate(vertex_count);
+    }
     Ok(optimized)
 }
 
@@ -341,7 +307,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use zeph_asset::Asset;
+    use zeph_asset::{Asset, MeshMaterial};
 
     const SOURCE: &str = include_str!("../../../projects/showcase/source/beacon.gltf");
     const BUFFER: &[u8] = include_bytes!("../../../projects/showcase/source/beacon.bin");
@@ -358,7 +324,13 @@ mod tests {
         assert_eq!(before, cook(&input, &id)?);
         let asset = Asset::decode(&before)?;
         let mesh = Mesh::decode(&asset)?;
+        assert_eq!(asset.schema_version, Mesh::SIDEDNESS_SCHEMA_VERSION);
         assert_eq!(mesh.primitives().len(), 2);
+        assert!(
+            mesh.primitives()
+                .iter()
+                .all(|primitive| primitive.sidedness == MeshSidedness::Front)
+        );
         assert_eq!(
             mesh.primitives()
                 .iter()
@@ -427,6 +399,7 @@ mod tests {
         let original_mesh = Mesh::decode(&original)?;
         let mut document: serde_json::Value = serde_json::from_str(SOURCE)?;
         document["materials"] = serde_json::json!([{
+            "doubleSided": true,
             "pbrMetallicRoughness": {
                 "metallicFactor": 0.75,
                 "roughnessFactor": 0.25,
@@ -438,10 +411,11 @@ mod tests {
         let cooked = cook(&input, &id)?;
         assert_eq!(cooked, cook(&input, &id)?);
         let cooked = Asset::decode(&cooked)?;
-        assert_eq!(cooked.schema_version, Mesh::SCHEMA_VERSION);
+        assert_eq!(cooked.schema_version, Mesh::SIDEDNESS_SCHEMA_VERSION);
         assert_eq!(cooked.dependencies.len(), original.dependencies.len());
         assert_ne!(cooked.hash, original.hash);
         let mesh = Mesh::decode(&cooked)?;
+        assert!(mesh.imported_materials().is_none());
         assert_eq!(mesh.primitives()[1], original_mesh.primitives()[1]);
         assert_eq!(
             mesh.primitives()[1].material,
@@ -451,6 +425,7 @@ mod tests {
             }
         );
         let primitive = &mesh.primitives()[0];
+        assert_eq!(primitive.sidedness, MeshSidedness::Double);
         assert_eq!(
             primitive.material,
             MeshMaterial {

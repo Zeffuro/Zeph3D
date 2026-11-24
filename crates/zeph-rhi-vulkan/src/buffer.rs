@@ -1,4 +1,4 @@
-use std::{ptr, rc::Rc};
+use std::{ops::Range, ptr, rc::Rc};
 
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -90,41 +90,57 @@ impl HostBuffer {
     }
 
     pub fn write(&self, parts: &[&[u8]]) -> Result<()> {
+        self.write_parts(0, parts)
+    }
+
+    pub fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.write_parts(offset, &[bytes])
+    }
+
+    fn write_parts(&self, offset: usize, parts: &[&[u8]]) -> Result<()> {
         let bytes = parts
             .iter()
-            .try_fold(0usize, |total, part| total.checked_add(part.len()))
+            .try_fold(offset, |total, part| total.checked_add(part.len()))
             .context("Vulkan host buffer write size overflow")?;
         ensure!(
             bytes <= self.size(),
             "Vulkan host buffer write exceeds capacity"
         );
-        if bytes == 0 {
+        if bytes == offset {
             return Ok(());
         }
-        self.map(|mut destination, range| {
+        self.map(|destination, range| {
+            let mut destination = unsafe { destination.add(offset) };
             for part in parts {
                 unsafe {
                     ptr::copy_nonoverlapping(part.as_ptr(), destination, part.len());
                     destination = destination.add(part.len());
                 }
             }
-            if !self.coherent() {
-                unsafe { self.0.gpu.device.flush_mapped_memory_ranges(&[range]) }?;
-            }
-            Ok(())
+            self.flush(range)
         })
     }
 
     pub fn read(&self) -> Result<Vec<u8>> {
+        self.read_range(0..self.size())
+    }
+
+    pub fn read_range(&self, bytes: Range<usize>) -> Result<Vec<u8>> {
+        ensure!(
+            bytes.start <= bytes.end && bytes.end <= self.size(),
+            "Vulkan host buffer read exceeds capacity"
+        );
+        let offset = bytes.start;
+        let size = bytes.len();
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(self.size())
+            .try_reserve_exact(size)
             .context("allocate Vulkan readback bytes")?;
         self.map(|source, range| {
             if !self.coherent() {
                 unsafe { self.0.gpu.device.invalidate_mapped_memory_ranges(&[range]) }?;
             }
-            let mapped = unsafe { std::slice::from_raw_parts(source, self.size()) };
+            let mapped = unsafe { std::slice::from_raw_parts(source.add(offset), size) };
             bytes.extend_from_slice(mapped);
             Ok(bytes)
         })
@@ -136,25 +152,74 @@ impl HostBuffer {
             .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
     }
 
+    fn flush(&self, range: vk::MappedMemoryRange<'_>) -> Result<()> {
+        if !self.coherent() {
+            unsafe { self.0.gpu.device.flush_mapped_memory_ranges(&[range]) }?;
+        }
+        Ok(())
+    }
+
     fn map<T>(
         &self,
         use_mapping: impl FnOnce(*mut u8, vk::MappedMemoryRange<'_>) -> Result<T>,
     ) -> Result<T> {
-        let device = &self.0.gpu.device;
+        let mapped = self.map_memory()?;
+        let result = use_mapping(mapped, self.mapped_range());
+        self.unmap_memory();
+        result
+    }
+
+    fn map_memory(&self) -> Result<*mut u8> {
         // Mapping the whole allocation covers the atom-aligned range for noncoherent memory.
         let mapped = unsafe {
-            device.map_memory(
+            self.0.gpu.device.map_memory(
                 self.0.memory,
                 0,
                 vk::WHOLE_SIZE,
                 vk::MemoryMapFlags::empty(),
             )?
         };
-        let range = vk::MappedMemoryRange::default()
+        Ok(mapped.cast())
+    }
+
+    fn mapped_range(&self) -> vk::MappedMemoryRange<'static> {
+        vk::MappedMemoryRange::default()
             .memory(self.0.memory)
-            .size(vk::WHOLE_SIZE);
-        let result = use_mapping(mapped.cast(), range);
-        unsafe { device.unmap_memory(self.0.memory) };
-        result
+            .size(vk::WHOLE_SIZE)
+    }
+
+    fn unmap_memory(&self) {
+        unsafe { self.0.gpu.device.unmap_memory(self.0.memory) };
+    }
+}
+
+pub(crate) struct MappedHostBuffer {
+    buffer: HostBuffer,
+    mapped: *mut u8,
+}
+
+impl MappedHostBuffer {
+    pub fn new(buffer: HostBuffer) -> Result<Self> {
+        let mapped = buffer.map_memory()?;
+        Ok(Self { buffer, mapped })
+    }
+
+    pub fn handle(&self) -> vk::Buffer {
+        self.buffer.handle()
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        ensure!(
+            data.len() <= self.buffer.size(),
+            "Vulkan host buffer write exceeds capacity"
+        );
+        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.mapped, data.len()) };
+        self.buffer.flush(self.buffer.mapped_range())
+    }
+}
+
+impl Drop for MappedHostBuffer {
+    fn drop(&mut self) {
+        self.buffer.unmap_memory();
     }
 }

@@ -1,3 +1,5 @@
+use std::io::Read;
+
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{AssetId, ContentHash, MAX_FILE_BYTES, Reader};
@@ -14,6 +16,7 @@ pub enum AssetKind {
     Mesh = 1,
     Texture = 2,
     Animation = 3,
+    Environment = 4,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -90,33 +93,8 @@ pub fn encode(
 
 impl<'a> Asset<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self> {
-        ensure!(
-            bytes.len() <= MAX_FILE_BYTES,
-            "asset exceeds the size limit"
-        );
         let mut input = Reader(bytes);
-        ensure!(input.array::<8>()? == MAGIC, "invalid Zeph asset magic");
-        let version = input.u16()?;
-        ensure!(
-            version == CONTAINER_VERSION,
-            "unsupported asset container version {version}"
-        );
-        let kind = match input.u16()? {
-            1 => AssetKind::Mesh,
-            2 => AssetKind::Texture,
-            3 => AssetKind::Animation,
-            other => bail!("unknown asset kind {other}"),
-        };
-        let schema_version = input.u16()?;
-        ensure!(schema_version != 0, "invalid asset schema version");
-        ensure!(input.u16()? == 0, "unsupported asset container flags");
-        ensure!(input.u32()? == ENDIAN_MARKER, "invalid asset endian marker");
-        let body_bytes = input.u32()? as usize;
-        let hash = input.array()?;
-        ensure!(
-            input.0.len() == body_bytes,
-            "asset container length mismatch"
-        );
+        let (kind, schema_version, hash) = read_header(&mut input, bytes.len() as u64)?;
         ensure!(hash == container_hash(bytes), "asset content hash mismatch");
         let id = read_id(&mut input)?;
         let count = usize::from(input.u16()?);
@@ -158,6 +136,50 @@ impl<'a> Asset<'a> {
                 .iter()
                 .all(|known| current.contains(known))
     }
+
+    /// Reads the declared ID from the header. Payload integrity still requires decoding.
+    pub fn read_id(mut input: impl Read, file_bytes: u64) -> Result<AssetId> {
+        let mut header = [0; HEADER_BYTES + 2];
+        input.read_exact(&mut header)?;
+        let mut fields = Reader(&header);
+        read_header(&mut fields, file_bytes)?;
+        let length = usize::from(fields.u16()?);
+        let mut id = [0; 255];
+        let id = id.get_mut(..length).context("asset ID exceeds 255 bytes")?;
+        input.read_exact(id)?;
+        AssetId::parse(std::str::from_utf8(id)?)
+    }
+}
+
+fn read_header(input: &mut Reader<'_>, file_bytes: u64) -> Result<(AssetKind, u16, ContentHash)> {
+    ensure!(
+        file_bytes <= MAX_FILE_BYTES as u64,
+        "asset exceeds the size limit"
+    );
+    ensure!(input.array::<8>()? == MAGIC, "invalid Zeph asset magic");
+    let version = input.u16()?;
+    ensure!(
+        version == CONTAINER_VERSION,
+        "unsupported asset container version {version}"
+    );
+    let kind = match input.u16()? {
+        1 => AssetKind::Mesh,
+        2 => AssetKind::Texture,
+        3 => AssetKind::Animation,
+        4 => AssetKind::Environment,
+        other => bail!("unknown asset kind {other}"),
+    };
+    let schema_version = input.u16()?;
+    ensure!(schema_version != 0, "invalid asset schema version");
+    ensure!(input.u16()? == 0, "unsupported asset container flags");
+    ensure!(input.u32()? == ENDIAN_MARKER, "invalid asset endian marker");
+    let body_bytes = input.u32()? as u64;
+    let hash = input.array()?;
+    ensure!(
+        file_bytes == HEADER_BYTES as u64 + body_bytes,
+        "asset container length mismatch"
+    );
+    Ok((kind, schema_version, hash))
 }
 
 fn key(dependency: &Dependency) -> (DependencyKind, &AssetId) {
@@ -171,12 +193,12 @@ fn container_hash(bytes: &[u8]) -> ContentHash {
     *hasher.finalize().as_bytes()
 }
 
-fn write_id(bytes: &mut Vec<u8>, id: &AssetId) {
+pub(crate) fn write_id(bytes: &mut Vec<u8>, id: &AssetId) {
     bytes.extend((id.as_str().len() as u16).to_le_bytes());
     bytes.extend(id.as_str().as_bytes());
 }
 
-fn read_id(input: &mut Reader<'_>) -> Result<AssetId> {
+pub(crate) fn read_id(input: &mut Reader<'_>) -> Result<AssetId> {
     let len = usize::from(input.u16()?);
     let id = std::str::from_utf8(input.take(len)?).context("invalid UTF-8 in asset ID")?;
     AssetId::parse(id)

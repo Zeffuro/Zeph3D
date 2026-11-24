@@ -3,12 +3,14 @@ use std::{mem::ManuallyDrop, rc::Rc};
 use anyhow::{Context, Result, ensure};
 use ash::vk;
 use zeph_rhi::{
-    AntiAliasing, Extent, Frame, Options, TextureFormat, TextureHandle, TextureSlots, TextureUpload,
+    AntiAliasing, Extent, Frame, LIGHTING_PASSES, Options, TextureFormat, TextureHandle,
+    TextureSlots, TextureUpload,
 };
 
 use crate::{
+    ascii::{AsciiOutput, AsciiPass, CELL_FORMAT, cell_extent},
     buffer::HostBuffer,
-    commands::{Commands, LIGHTING_PASSES},
+    commands::Commands,
     context::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_USAGE, submission_retired},
     image::Image,
     lighting::Lighting,
@@ -16,7 +18,7 @@ use crate::{
     pipeline::BasicPipelines,
     presentation::subresource,
     target::{Destination, DrawTarget},
-    texture::{Texture, TextureBindings},
+    texture::{Texture, TextureBindings, environment_view},
 };
 
 const FORMAT: vk::SurfaceFormatKHR = vk::SurfaceFormatKHR {
@@ -31,6 +33,7 @@ struct Resources {
     textures: TextureSlots<Texture>,
     bindings: TextureBindings,
     color: Image,
+    ascii: Option<AsciiPass>,
     raster: RasterTargets,
     readback: Option<HostBuffer>,
 }
@@ -39,6 +42,8 @@ pub struct VulkanOffscreen {
     resources: ManuallyDrop<Resources>,
     gpu: Rc<Gpu>,
     extent: vk::Extent2D,
+    scene_extent: vk::Extent2D,
+    scene_format: vk::SurfaceFormatKHR,
     anti_aliasing: AntiAliasing,
     last_lighting_timings: Option<[f64; LIGHTING_PASSES]>,
     failed: bool,
@@ -49,6 +54,18 @@ impl VulkanOffscreen {
     pub const MAX_DIMENSION: u32 = 4096;
 
     pub fn new_with_options(extent: Extent, options: Options) -> Result<Self> {
+        Self::open(extent, options, false)
+    }
+
+    pub fn new_with_ascii_depth(extent: Extent, options: Options) -> Result<Self> {
+        ensure!(
+            options.anti_aliasing != AntiAliasing::Taa && !options.gpu_timing,
+            "ASCII depth readback uses spatial anti-aliasing and does not report per-pass timings"
+        );
+        Self::open(extent, options, true)
+    }
+
+    fn open(extent: Extent, options: Options, ascii_depth: bool) -> Result<Self> {
         ensure!(
             extent.has_area(),
             "Vulkan offscreen extent must have nonzero area"
@@ -65,8 +82,37 @@ impl VulkanOffscreen {
             height: extent.height,
         };
         let gpu = Rc::new(Gpu::new_headless(options)?);
-        let anti_aliasing =
-            multisample::negotiate(&gpu, OFFSCREEN_FORMAT, extent, options.anti_aliasing)?;
+        let (scene_extent, scene_format) = if ascii_depth {
+            (cell_extent(extent), CELL_FORMAT)
+        } else {
+            (extent, FORMAT)
+        };
+        let (raster, anti_aliasing) = if ascii_depth {
+            let mode = multisample::negotiate_with_depth_sampling(
+                &gpu,
+                scene_format.format,
+                scene_extent,
+                options.anti_aliasing,
+                true,
+            )?;
+            (
+                RasterTargets::with_depth_sampling(
+                    gpu.clone(),
+                    scene_extent,
+                    scene_format.format,
+                    mode,
+                    true,
+                )?,
+                mode,
+            )
+        } else {
+            let mode =
+                multisample::negotiate(&gpu, OFFSCREEN_FORMAT, extent, options.anti_aliasing)?;
+            (
+                RasterTargets::new(gpu.clone(), extent, OFFSCREEN_FORMAT, mode)?,
+                mode,
+            )
+        };
         let color = Image::new(
             gpu.clone(),
             extent,
@@ -75,19 +121,25 @@ impl VulkanOffscreen {
             subresource(vk::ImageAspectFlags::COLOR),
         )
         .context("create Vulkan offscreen color image")?;
-        let raster = RasterTargets::new(gpu.clone(), extent, OFFSCREEN_FORMAT, anti_aliasing)?;
+        let ascii = ascii_depth
+            .then(|| {
+                AsciiPass::new(
+                    gpu.clone(),
+                    scene_extent,
+                    OFFSCREEN_FORMAT,
+                    Some((raster.depth.view, anti_aliasing)),
+                )
+            })
+            .transpose()?;
         let commands = Commands::new(gpu.clone(), options.gpu_timing)?;
         let bindings = TextureBindings::new(gpu.clone())?;
-        let pipelines = BasicPipelines::new(
-            gpu.clone(),
-            OFFSCREEN_FORMAT,
-            bindings.layout,
-            anti_aliasing,
-        )?;
+        let pipelines =
+            BasicPipelines::new(gpu.clone(), scene_format.format, &bindings, anti_aliasing)?;
         gpu.check_validation()?;
         Ok(Self {
             resources: ManuallyDrop::new(Resources {
                 color,
+                ascii,
                 raster,
                 commands,
                 bindings,
@@ -98,6 +150,8 @@ impl VulkanOffscreen {
             }),
             gpu,
             extent,
+            scene_extent,
+            scene_format,
             anti_aliasing,
             last_lighting_timings: None,
             failed: false,
@@ -122,19 +176,32 @@ impl VulkanOffscreen {
     }
 
     pub fn upload_texture(&mut self, upload: TextureUpload<'_>) -> Result<TextureHandle> {
+        Ok(self.upload_textures(&[upload])?.remove(0))
+    }
+
+    pub fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>> {
         self.check_device()?;
         let resources = &mut *self.resources;
-        let texture = resources.bindings.upload(upload)?;
-        Ok(resources.textures.insert(texture))
+        let textures = resources.bindings.upload(uploads)?;
+        Ok(textures
+            .into_iter()
+            .map(|texture| resources.textures.insert(texture))
+            .collect())
     }
 
     pub fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
-        self.resources
+        let array_view = self
+            .resources
             .textures
             .get(texture)
-            .context("invalid Vulkan texture handle")?;
-        self.resources.commands.wait()?;
-        self.resources.textures.remove(texture);
+            .context("invalid Vulkan texture handle")?
+            .array_view;
+        let resources = &mut *self.resources;
+        resources.commands.retire_texture(texture)?;
+        if let Some(lighting) = &mut resources.lighting {
+            lighting.retire_texture(texture, array_view);
+        }
+        resources.textures.remove(texture);
         Ok(())
     }
 
@@ -172,36 +239,51 @@ impl VulkanOffscreen {
     fn run(&mut self, frame: Frame<'_>, pixels: bool) -> Result<Option<f64>> {
         self.last_lighting_timings = None;
         self.check_device()?;
-        frame.with_cpu_visibility(|frame| {
+        let mut run = |frame: Frame<'_>| {
             frame.validate()?;
-            for texture in frame.draws.iter().filter_map(|draw| draw.texture) {
+            for texture in frame.draws.iter().flat_map(zeph_rhi::Draw::textures) {
                 self.resources
                     .textures
                     .get(texture)
                     .context("invalid Vulkan texture handle")?;
             }
-            let result = self.render(frame, pixels);
+            let environment_view = environment_view(
+                &self.resources.textures,
+                frame.lighting.and_then(|lighting| lighting.environment),
+            )?;
+            let result = self.render(frame, pixels, environment_view);
             self.failed = result.is_err();
             result
-        })
+        };
+        if frame.visibility.is_some_and(|batch| batch.mesh().is_none()) {
+            frame.with_cpu_visibility(run)
+        } else {
+            run(frame)
+        }
     }
 
-    fn render(&mut self, frame: Frame<'_>, pixels: bool) -> Result<Option<f64>> {
+    fn render(
+        &mut self,
+        frame: Frame<'_>,
+        pixels: bool,
+        environment_view: Option<vk::ImageView>,
+    ) -> Result<Option<f64>> {
         zeph_profile::scope!("ash Vulkan offscreen frame");
         let resources = &mut *self.resources;
         resources.commands.wait()?;
         if let Some(lighting) = &mut resources.lighting {
-            lighting.on_wait(self.extent, FORMAT);
+            lighting.on_wait(self.scene_extent, self.scene_format);
         }
         if let Some(frame) = frame.lighting {
             if resources.lighting.is_none() {
                 resources.lighting = Some(Lighting::new(self.gpu.clone(), self.anti_aliasing)?);
             }
-            resources
-                .lighting
-                .as_mut()
-                .unwrap()
-                .prepare(self.extent, FORMAT, frame)?;
+            resources.lighting.as_mut().unwrap().prepare(
+                self.scene_extent,
+                self.scene_format,
+                frame,
+                environment_view,
+            )?;
         }
         let destination = if pixels {
             if resources.readback.is_none() {
@@ -221,9 +303,22 @@ impl VulkanOffscreen {
             Destination::Retain
         };
         let target = DrawTarget {
-            extent: self.extent,
-            color: resources.color.handle,
-            color_view: resources.color.view,
+            ascii: resources.ascii.as_ref().map(|pass| AsciiOutput {
+                image: resources.color.handle,
+                view: resources.color.view,
+                extent: self.extent,
+                pass,
+            }),
+            extent: self.scene_extent,
+            format: self.scene_format,
+            color: resources
+                .ascii
+                .as_ref()
+                .map_or(resources.color.handle, |pass| pass.cells.handle),
+            color_view: resources
+                .ascii
+                .as_ref()
+                .map_or(resources.color.view, |pass| pass.cells.view),
             raster: &resources.raster,
             pipelines: &resources.pipelines,
             destination,
@@ -232,6 +327,7 @@ impl VulkanOffscreen {
             target,
             frame,
             &resources.textures,
+            &mut resources.bindings,
             resources.lighting.as_mut(),
         )?;
         resources.commands.wait()?;

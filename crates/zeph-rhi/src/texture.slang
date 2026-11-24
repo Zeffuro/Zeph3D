@@ -33,3 +33,9 @@ float4 fs_main(RasterVertex vertex) : SV_Target0
         discard;
     return float4(color.rgb, 1.0);
 }
+
+[shader("fragment")]
+float4 fs_blend(RasterVertex vertex) : SV_Target0
+{
+    return vertex.color * albedo_texture.Sample(albedo_sampler, vertex.uv);
+}

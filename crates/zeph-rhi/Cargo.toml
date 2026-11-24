@@ -7,4 +7,8 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
+zeph-profile.workspace = true
 zeph-render-graph.workspace = true
+
+[build-dependencies]
+half.workspace = true

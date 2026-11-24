@@ -1,229 +1,716 @@
-use anyhow::{Result, ensure};
-use wgpu::{BufferUsages as Usage, util::DeviceExt};
-use zeph_rhi::{VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame, VisibilityInstance};
+use anyhow::Result;
+use wgpu::BufferUsages as Usage;
+use zeph_rhi::{
+    AlphaMode, BufferUpdate, Draw, Extent, Frame, IndexedFrameInputs, IndexedTransparency,
+    ResidentVisibilityInstances, VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame,
+    VisibilityGroupRanges, VisibilityInputs, VisibilityInstance, VisibilityLodBins,
+    VisibilityLodRanges, VisibilityLodView, VisibilityMesh, VisibilityView,
+};
 
-use crate::{attachments::DEPTH_FORMAT, timing::Timing};
+use crate::{attachments::DEPTH_FORMAT, gpu_errors, texture::Textures, timing::Timing};
 
-const WORKGROUP_SIZE: u32 = 64;
-pub(super) const DRAW_BYTES: u64 = size_of::<[u32; 5]>() as u64;
-pub(super) const MAX_PROBE_INSTANCES: usize = 1_000_000;
+mod blend;
+mod cull;
+mod indexed_hdr;
+mod lod_cull;
+mod material;
+mod mixed_cull;
+mod mixed_lod_cull;
+mod shadows;
+mod temporal;
+mod translation;
+mod upload;
 
-pub(super) fn supported(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
-    use wgpu::DownlevelFlags as Flags;
+use blend::BlendInstances;
+pub(super) use blend::{IndexedBlendWork, draw_run};
+use cull::InstanceUpdate;
+pub(super) use cull::{Culler, DRAW_BYTES};
+pub(super) use cull::{capacity, supports_draw_count};
+pub(super) use indexed_hdr::{IndexedCamera, IndexedGeometry};
+pub(super) use material::INDEXED_MATERIAL_BUFFERS;
+use material::MaterialPipelines;
+pub(super) use shadows::IndexedShadowWork;
+use shadows::ShadowInstances;
+pub(crate) use temporal::IndexedTemporalPass;
+use upload::MeshBuffers;
 
-    let flags = Flags::COMPUTE_SHADERS | Flags::VERTEX_STORAGE | Flags::INDIRECT_EXECUTION;
-    adapter.get_downlevel_capabilities().flags.contains(flags)
-        && device.limits().max_storage_buffers_per_shader_stage >= 3
-        && device.limits().max_compute_workgroup_size_x >= WORKGROUP_SIZE
-        && device.limits().max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
+pub(super) fn supports_compute_batch(
+    device: &wgpu::Device,
+    batch: VisibilityFrame<'_>,
+    draws: &[Draw],
+) -> bool {
+    let levels = lod_cull::level_count(batch);
+    let supported = match (is_grouped(batch), levels > 1) {
+        (true, true) => mixed_lod_cull::supported(device),
+        (true, false) => mixed_cull::supported(device),
+        (false, true) => lod_cull::supported(device),
+        (false, false) => true,
+    };
+    supported && supports_draw_count(device, draws.len().max(1) * levels) && has_solid_ranges(draws)
 }
 
-pub(super) struct Culler {
-    pipeline: wgpu::ComputePipeline,
-    bindings: wgpu::BindGroup,
-    view: wgpu::Buffer,
-    counts: wgpu::Buffer,
-    instances: wgpu::Buffer,
-    pub(super) visible: wgpu::Buffer,
-    pub(super) indirect: wgpu::Buffer,
-    capacity: usize,
+pub(super) fn temporal_cull_view(view: VisibilityView, extent: Extent) -> Result<VisibilityView> {
+    let mut clip = *view.clip_from_world();
+    let width = extent.width as f32;
+    let height = extent.height as f32;
+    // Keep geometry that can enter any of the half-pixel jitter phases.
+    for column in &mut clip {
+        column[0] *= width / (width + 1.0);
+        column[1] *= height / (height + 1.0);
+    }
+    VisibilityView::with_eye(clip, *view.eye())
 }
 
-impl Culler {
-    pub(super) fn new(device: &wgpu::Device, capacity: usize) -> Result<Self> {
-        ensure!(
-            capacity > 0 && capacity <= MAX_PROBE_INSTANCES,
-            "invalid GPU visibility capacity"
-        );
-        let limits = device.limits();
-        let instance_bytes = (capacity * size_of::<VisibilityInstance>()) as u64;
-        ensure!(
-            instance_bytes <= limits.max_storage_buffer_binding_size
-                && instance_bytes <= limits.max_buffer_size
-                && (capacity as u32).div_ceil(WORKGROUP_SIZE)
-                    <= limits.max_compute_workgroups_per_dimension,
-            "visibility capacity exceeds wgpu buffer or dispatch limits"
-        );
-        let view = buffer(
-            device,
-            "Visibility camera",
-            size_of::<zeph_rhi::VisibilityView>() as u64,
-            Usage::UNIFORM | Usage::COPY_DST,
-        );
-        let counts = buffer(
-            device,
-            "Visibility instance count",
-            16,
-            Usage::UNIFORM | Usage::COPY_DST,
-        );
-        let instances = buffer(
-            device,
-            "Visibility instances",
-            instance_bytes,
-            Usage::STORAGE | Usage::COPY_DST,
-        );
-        let visible = buffer(
-            device,
-            "Visible instance IDs",
-            (capacity * size_of::<u32>()) as u64,
-            Usage::STORAGE | Usage::COPY_SRC,
-        );
-        let indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Visibility indirect draw"),
-            contents: bytemuck::cast_slice(&[VISIBILITY_INDICES.len() as u32, 0, 0, 0, 0]),
-            usage: Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC | Usage::COPY_DST,
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Frustum visibility shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("visibility_cull.wgsl").into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Frustum visibility pass"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("cull"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let bindings = bind(
-            device,
-            &pipeline.get_bind_group_layout(0),
-            [&view, &counts, &instances, &visible, &indirect],
-        );
-        Ok(Self {
-            pipeline,
-            bindings,
-            view,
-            counts,
-            instances,
-            visible,
-            indirect,
-            capacity,
-        })
+type DrawBuffers<'a> = (&'a wgpu::Buffer, Option<[&'a wgpu::Buffer; 2]>);
+
+#[derive(Clone, Copy)]
+pub(super) struct VisibilityRaster {
+    pub target: (wgpu::TextureFormat, u32),
+    pub mode: Option<IndexedTransparency>,
+    pub temporal: bool,
+}
+
+const INDEXED_PLAIN_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<[f32; 4]>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<VisibilityInstance>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4],
+    },
+];
+
+#[derive(Default)]
+pub(super) struct Visibility {
+    frame_inputs: IndexedFrameInputs,
+    culler: Option<Culler>,
+    indirect: [DrawPipelines; 3],
+    direct: Option<CpuBatch>,
+    cube: Option<MeshBuffers>,
+    mesh: Option<(VisibilityMesh, MeshBuffers)>,
+    shadows: ShadowInstances,
+    blend: BlendInstances,
+}
+
+impl Visibility {
+    pub(super) fn frame_inputs(&self) -> IndexedFrameInputs {
+        self.frame_inputs
     }
 
-    pub(super) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    pub(super) fn write(&self, queue: &wgpu::Queue, batch: VisibilityFrame<'_>) {
-        assert!(batch.instances.len() <= self.capacity);
-        queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&batch.view));
-        queue.write_buffer(
-            &self.counts,
-            0,
-            bytemuck::cast_slice(&[batch.instances.len() as u32, 0, 0, 0]),
-        );
-        if !batch.instances.is_empty() {
-            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(batch.instances));
+    pub(super) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: Frame<'_>,
+        raster: VisibilityRaster,
+        textures: &mut Textures,
+        gpu: bool,
+    ) -> Result<()> {
+        self.frame_inputs = IndexedFrameInputs::default();
+        let batch = frame.visibility.unwrap();
+        if let Some(mesh) = batch.mesh() {
+            if self
+                .mesh
+                .as_ref()
+                .is_none_or(|(current, _)| !current.same_allocation(mesh))
+            {
+                let buffers = gpu_errors(device, "uploading indexed visibility mesh", || {
+                    let vertices = mesh.material_vertices().map_or_else(
+                        || bytemuck::cast_slice(mesh.vertices()),
+                        bytemuck::cast_slice,
+                    );
+                    MeshBuffers::new(device, queue, vertices, mesh.all_indices())
+                })??;
+                self.mesh = Some((mesh.clone(), buffers));
+            }
+        } else if self.cube.is_none() {
+            self.cube = Some(gpu_errors(
+                device,
+                "uploading indexed visibility cube",
+                || {
+                    MeshBuffers::new(
+                        device,
+                        queue,
+                        bytemuck::cast_slice(&VISIBILITY_VERTICES),
+                        &VISIBILITY_INDICES,
+                    )
+                },
+            )??);
         }
+
+        if frame.lighting.is_none() {
+            MaterialPipelines::prepare_textures(
+                device,
+                textures,
+                frame.draws,
+                raster.mode.is_some(),
+            )?;
+        }
+        let target = (!raster.temporal && frame.lighting.is_none()).then_some(raster.target);
+        self.frame_inputs.blend = self.blend.prepare(device, queue, frame, raster, textures)?;
+        self.frame_inputs.blend_camera_uploaded = self.frame_inputs.blend != BufferUpdate::None
+            && !raster.temporal
+            && frame.lighting.is_none();
+        if !has_solid_ranges(frame.draws) {
+            if let Some(culler) = self.culler.as_mut() {
+                culler.invalidate_lods();
+            }
+            return Ok(());
+        }
+
+        if gpu {
+            let capacity = batch.instance_count().max(1);
+            let recreated = self
+                .culler
+                .as_ref()
+                .is_none_or(|culler| culler.capacity() < capacity);
+            if recreated {
+                self.culler = Some(gpu_errors(
+                    device,
+                    "creating wgpu visibility culler",
+                    || Culler::new(device, capacity),
+                )??);
+                self.indirect = Default::default();
+            }
+            let culler = self.culler.as_mut().unwrap();
+            let (update, index_count_uploaded) = culler.write(device, queue, batch, true)?;
+            let lod = batch.lod_view().is_some();
+            let ranges = if is_grouped(batch) {
+                culler.prepare_group_draws(device, queue, batch, frame.draws)?
+            } else if lod {
+                culler.prepare_lod_draws(device, queue, batch, frame.draws)?
+            } else {
+                culler.prepare_draws(device, queue, frame.draws)?
+            };
+            if let Some(target) = target {
+                let (view, storage) = culler.draw_buffers();
+                let (_, arguments) = culler.material_indirect(frame.draws.len());
+                self.indirect[arguments.pipeline_index()].prepare(
+                    device,
+                    textures,
+                    (view, Some(storage)),
+                    target,
+                    frame.draws,
+                )?;
+            }
+            let index_count_uploaded = index_count_uploaded || recreated;
+            self.frame_inputs.camera = match update {
+                InstanceUpdate::Dense(instances) => VisibilityInputs::Indirect {
+                    instances,
+                    index_count_uploaded,
+                    ranges,
+                },
+                InstanceUpdate::Translated(source) => VisibilityInputs::TranslatedIndirect {
+                    source,
+                    index_count_uploaded,
+                    ranges,
+                },
+            };
+        } else {
+            if let Some(culler) = self.culler.as_mut() {
+                culler.invalidate_lods();
+            }
+            if self.direct.is_none() {
+                self.direct = Some(gpu_errors(
+                    device,
+                    "creating wgpu CPU visibility resources",
+                    || CpuBatch::new(device),
+                )?);
+            }
+            if let Some(target) = target {
+                let direct = self.direct.as_mut().unwrap();
+                direct.pipelines.prepare(
+                    device,
+                    textures,
+                    (&direct.view, None),
+                    target,
+                    frame.draws,
+                )?;
+            }
+            let direct = self.direct.as_mut().unwrap();
+            let visible = raster.mode.and_then(|_| self.blend.visible_ids());
+            self.frame_inputs.camera = direct.write(device, queue, batch, visible)?;
+        }
+        if let Some(lighting) = frame.lighting {
+            self.frame_inputs.shadows = self.shadows.prepare(
+                device,
+                queue,
+                batch
+                    .resident_instances()
+                    .expect("indexed HDR resident instances"),
+                &lighting,
+                gpu,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        count: usize,
+        frame: Frame<'_>,
         timing: Option<&Timing>,
     ) {
-        // index_count and offsets stay fixed; the compute pass owns instance_count.
-        encoder.clear_buffer(&self.indirect, 4, Some(4));
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Frustum visibility"),
-            timestamp_writes: timing.map(|timing| timing.compute_writes(0)),
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bindings, &[]);
-        if count > 0 {
-            pass.dispatch_workgroups((count as u32).div_ceil(WORKGROUP_SIZE), 1, 1);
+        self.culler
+            .as_ref()
+            .expect("prepared wgpu visibility culler")
+            .encode(
+                encoder,
+                frame.visibility.unwrap().instance_count(),
+                frame.draws.len(),
+                timing.map(|timing| {
+                    timing.compute_writes(
+                        frame
+                            .lighting
+                            .map_or(0, crate::timing::lighting_visibility_index),
+                    )
+                }),
+            );
+    }
+
+    pub(super) fn commit_candidate_fill(&self) {
+        if matches!(
+            self.frame_inputs.camera,
+            VisibilityInputs::TranslatedIndirect { .. }
+        ) {
+            self.culler.as_ref().unwrap().commit_candidate_fill();
+        }
+    }
+
+    pub(super) fn direct_index_count(&self, batch: VisibilityFrame<'_>, draws: &[Draw]) -> usize {
+        if !has_solid_ranges(draws) {
+            return 0;
+        }
+        let direct = self.direct.as_ref().unwrap();
+        if let Some((mesh, ranges)) = batch.mesh().zip(direct.groups.as_ref()) {
+            return draws
+                .iter()
+                .enumerate()
+                .filter(|(_, draw)| draw.alpha != AlphaMode::Blend)
+                .map(|(index, draw)| {
+                    ranges.range(mesh.draw_group(index)).len() * draw.vertex_count as usize
+                })
+                .sum();
+        }
+        if let Some((mesh, ranges)) = batch.mesh().zip(direct.tiers.as_ref()) {
+            let count = |index, base: std::ops::Range<u32>| {
+                ranges
+                    .iter_for_group(mesh.draw_group(index))
+                    .map(|(level, instances)| {
+                        instances.len() * mesh.lod_index_range(level, index, base.clone()).len()
+                    })
+                    .sum::<usize>()
+            };
+            if draws.is_empty() {
+                return count(0, 0..index_count(batch) as u32);
+            }
+            return draws
+                .iter()
+                .enumerate()
+                .filter(|(_, draw)| draw.alpha != AlphaMode::Blend)
+                .map(|(index, draw)| {
+                    count(
+                        index,
+                        draw.first_vertex..draw.first_vertex + draw.vertex_count,
+                    )
+                })
+                .sum();
+        }
+        let indices = if draws.is_empty() {
+            index_count(batch)
+        } else {
+            draws
+                .iter()
+                .filter(|draw| draw.alpha != AlphaMode::Blend)
+                .map(|draw| draw.vertex_count as usize)
+                .sum()
+        };
+        direct.visible.len() * indices
+    }
+
+    pub(super) fn indirect_arguments(&self) -> &wgpu::Buffer {
+        &self
+            .culler
+            .as_ref()
+            .expect("prepared wgpu visibility culler")
+            .indirect
+    }
+
+    pub(super) fn indexed_shadow_work(&self, draws: &[Draw]) -> IndexedShadowWork {
+        if has_solid_ranges(draws) {
+            self.shadows.work()
+        } else {
+            IndexedShadowWork::default()
+        }
+    }
+
+    pub(super) fn indexed_blend_work(&self, draws: &[Draw]) -> IndexedBlendWork {
+        self.blend.work(draws)
+    }
+
+    pub(super) fn has_indexed_blends(&self) -> bool {
+        self.blend.draws().is_some()
+    }
+
+    pub(super) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: Frame<'_>,
+        textures: &Textures,
+        gpu: bool,
+        sorted: bool,
+    ) {
+        self.geometry(frame.visibility.unwrap()).bind(pass);
+        if has_solid_ranges(frame.draws) {
+            self.draw_solid(pass, frame, textures, gpu);
+        }
+        if sorted {
+            self.blend
+                .draw_raster(pass, textures, frame.draws, IndexedTransparency::Sorted);
+        }
+    }
+
+    pub(super) fn draw_blend(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: Frame<'_>,
+        textures: &Textures,
+        mode: IndexedTransparency,
+    ) {
+        self.geometry(frame.visibility.unwrap()).bind(pass);
+        self.blend.draw_raster(pass, textures, frame.draws, mode);
+    }
+
+    pub(super) fn write_blend_view(&self, queue: &wgpu::Queue, view: VisibilityView) {
+        self.blend.write_view(queue, view);
+    }
+
+    fn geometry(&self, batch: VisibilityFrame<'_>) -> &MeshBuffers {
+        if batch.mesh().is_some() {
+            &self.mesh.as_ref().unwrap().1
+        } else {
+            self.cube.as_ref().unwrap()
+        }
+    }
+
+    fn draw_solid(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: Frame<'_>,
+        textures: &Textures,
+        gpu: bool,
+    ) {
+        let camera = self.indexed_camera(frame, gpu);
+        let pipelines = match camera {
+            IndexedCamera::Empty => return,
+            IndexedCamera::Indirect { ranges, .. } => &self.indirect[ranges.pipeline_index()],
+            IndexedCamera::Direct { instances, .. } => {
+                pass.set_vertex_buffer(1, instances.slice(..));
+                &self.direct.as_ref().unwrap().pipelines
+            }
+        };
+        if frame.draws.is_empty() {
+            pipelines.plain.as_ref().unwrap().bind(pass);
+            camera.draw(pass, 0, 0, index_count(frame.visibility.unwrap()) as u32);
+        } else {
+            let material = pipelines.material.as_ref().unwrap();
+            pass.set_bind_group(3, &material.view, &[]);
+            for (range, &draw) in frame.draws.iter().enumerate() {
+                if draw.alpha == AlphaMode::Blend {
+                    continue;
+                }
+                material.bind_material(pass, textures, draw);
+                camera.draw(pass, range, draw.first_vertex, draw.vertex_count);
+            }
         }
     }
 }
 
-pub(super) struct Visibility {
-    pub(super) culler: Culler,
-    pipeline: wgpu::RenderPipeline,
-    bindings: wgpu::BindGroup,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+#[derive(Default)]
+struct DrawPipelines {
+    plain: Option<Pipeline>,
+    material: Option<MaterialPipelines>,
 }
 
-impl Visibility {
-    pub(super) fn new(
+impl DrawPipelines {
+    fn prepare(
+        &mut self,
         device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        capacity: usize,
-        samples: u32,
-    ) -> Result<Self> {
-        let culler = Culler::new(device, capacity)?;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Visibility draw shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("visibility_draw.wgsl").into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Visibility draw pipeline"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: size_of::<[f32; 4]>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4],
-                }],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                ..Default::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let bindings = bind(
-            device,
-            &pipeline.get_bind_group_layout(0),
-            [&culler.view, &culler.instances, &culler.visible],
-        );
-        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Indexed unit cube vertices"),
-            contents: bytemuck::cast_slice(&VISIBILITY_VERTICES),
-            usage: Usage::VERTEX,
-        });
-        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Unit cube indices"),
-            contents: bytemuck::cast_slice(&VISIBILITY_INDICES),
-            usage: Usage::INDEX,
-        });
-        Ok(Self {
-            culler,
-            pipeline,
-            bindings,
-            vertices,
-            indices,
-        })
+        textures: &mut Textures,
+        buffers: DrawBuffers<'_>,
+        target: (wgpu::TextureFormat, u32),
+        draws: &[Draw],
+    ) -> Result<()> {
+        if draws.is_empty() {
+            Pipeline::prepare(&mut self.plain, device, target, buffers)
+        } else {
+            let coverage =
+                target.1 == 4 && draws.iter().any(|draw| draw.alpha == AlphaMode::Coverage);
+            MaterialPipelines::prepare(
+                &mut self.material,
+                device,
+                textures,
+                buffers,
+                target,
+                None,
+                coverage,
+            )
+        }
+    }
+}
+
+struct CpuBatch {
+    pipelines: DrawPipelines,
+    view: wgpu::Buffer,
+    instances: Option<wgpu::Buffer>,
+    visible: Vec<VisibilityInstance>,
+    source_slots: Vec<u32>,
+    resident: Option<(ResidentVisibilityInstances, VisibilityView)>,
+    lod_key: Option<(VisibilityLodView, VisibilityMesh)>,
+    lod_bins: VisibilityLodBins,
+    tiers: Option<VisibilityLodRanges>,
+    groups: Option<VisibilityGroupRanges>,
+}
+
+impl CpuBatch {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            pipelines: DrawPipelines::default(),
+            view: buffer(
+                device,
+                "Indexed visibility camera",
+                size_of::<VisibilityView>() as u64,
+                Usage::UNIFORM | Usage::COPY_DST,
+            ),
+            instances: None,
+            visible: Vec::new(),
+            source_slots: Vec::new(),
+            resident: None,
+            lod_key: None,
+            lod_bins: VisibilityLodBins::default(),
+            tiers: None,
+            groups: None,
+        }
     }
 
-    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: VisibilityFrame<'_>,
+        ids: Option<&[u32]>,
+    ) -> Result<VisibilityInputs> {
+        let resident = batch.resident_instances();
+        let clip = batch.view.clip_from_world();
+        let lod = batch.lod_view().zip(batch.mesh());
+        let same_lod = match (&self.lod_key, lod) {
+            (None, None) => true,
+            (Some((view, mesh)), Some((next_view, next_mesh))) => {
+                *view == next_view && mesh.same_allocation(next_mesh)
+            }
+            _ => false,
+        };
+        if let Some((_, view)) = self.resident.as_mut().filter(|(current, view)| {
+            resident.is_some_and(|incoming| current.same_allocation(incoming))
+                && view.clip_from_world() == clip
+                && same_lod
+        }) {
+            let camera = if view.eye() != batch.view.eye() {
+                queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&batch.view));
+                *view = batch.view;
+                BufferUpdate::Upload
+            } else {
+                BufferUpdate::Resident
+            };
+            let instances = if self.visible.is_empty() {
+                BufferUpdate::None
+            } else {
+                BufferUpdate::Resident
+            };
+            return Ok(VisibilityInputs::Direct { instances, camera });
+        }
+        self.resident = None;
+        self.visible.clear();
+        self.source_slots.clear();
+        let instances = batch.instances();
+        self.lod_key = lod.map(|(view, mesh)| (view, mesh.clone()));
+        self.tiers = None;
+        self.groups = None;
+        if lod.is_some() {
+            self.tiers = Some(self.lod_bins.partition(
+                batch,
+                ids,
+                &mut self.visible,
+                &mut self.source_slots,
+            ));
+        } else if resident.is_some_and(|resident| {
+            resident.has_motion_slots() || !resident.group_ends().is_empty()
+        }) {
+            if let Some(ids) = ids {
+                self.source_slots.extend_from_slice(ids);
+            } else {
+                batch.view.select(instances, &mut self.source_slots);
+            }
+            self.visible
+                .extend(self.source_slots.iter().map(|&id| instances[id as usize]));
+            self.groups =
+                resident.and_then(|resident| resident.group_ranges(Some(&self.source_slots)));
+        } else if let Some(ids) = ids {
+            self.visible
+                .extend(ids.iter().map(|&id| instances[id as usize]));
+        } else {
+            self.visible.extend(
+                instances
+                    .iter()
+                    .copied()
+                    .filter(|instance| batch.view.contains(instance)),
+            );
+        }
+        let bytes = bytemuck::cast_slice(&self.visible);
+        if !bytes.is_empty() {
+            let size = bytes.len() as u64;
+            if self
+                .instances
+                .as_ref()
+                .is_none_or(|instances| instances.size() < size)
+            {
+                self.instances = Some(gpu_errors(
+                    device,
+                    "creating CPU visibility instances",
+                    || {
+                        buffer(
+                            device,
+                            "CPU visibility instances",
+                            size,
+                            Usage::VERTEX | Usage::COPY_DST,
+                        )
+                    },
+                )?);
+            }
+            queue.write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
+        }
+        queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&batch.view));
+        self.resident = resident.cloned().map(|resident| (resident, batch.view));
+        let instances = if bytes.is_empty() {
+            BufferUpdate::None
+        } else {
+            BufferUpdate::Upload
+        };
+        Ok(VisibilityInputs::Direct {
+            instances,
+            camera: BufferUpdate::Upload,
+        })
+    }
+}
+
+struct Pipeline {
+    pipeline: wgpu::RenderPipeline,
+    bindings: wgpu::BindGroup,
+    format: wgpu::TextureFormat,
+    samples: u32,
+}
+
+impl Pipeline {
+    fn prepare(
+        slot: &mut Option<Self>,
+        device: &wgpu::Device,
+        (format, samples): (wgpu::TextureFormat, u32),
+        (view, storage): DrawBuffers<'_>,
+    ) -> Result<()> {
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.format == format && current.samples == samples)
+        {
+            return Ok(());
+        }
+        *slot = Some(gpu_errors(
+            device,
+            "creating wgpu visibility draw pipeline",
+            || {
+                let source = if storage.is_some() {
+                    concat!(
+                        include_str!("visibility_draw.wgsl"),
+                        include_str!("visibility_indirect.wgsl")
+                    )
+                } else {
+                    concat!(
+                        include_str!("visibility_draw.wgsl"),
+                        include_str!("visibility_direct.wgsl")
+                    )
+                };
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Visibility draw shader"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Visibility draw pipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vertex"),
+                        compilation_options: Default::default(),
+                        buffers: &INDEXED_PLAIN_BUFFERS[..if storage.is_some() { 1 } else { 2 }],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Greater),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: samples,
+                        ..Default::default()
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fragment"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(format.into())],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                let layout = pipeline.get_bind_group_layout(0);
+                let bindings = match storage {
+                    Some([instances, visible]) => bind(device, &layout, [view, instances, visible]),
+                    None => bind(device, &layout, [view]),
+                };
+                Self {
+                    pipeline,
+                    bindings,
+                    format,
+                    samples,
+                }
+            },
+        )?);
+        Ok(())
+    }
+
+    fn bind(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed_indirect(&self.culler.indirect, 0);
     }
+}
+
+pub(super) fn index_count(batch: VisibilityFrame<'_>) -> usize {
+    batch
+        .mesh()
+        .map_or(VISIBILITY_INDICES.len(), |mesh| mesh.indices().len())
+}
+
+fn is_grouped(batch: VisibilityFrame<'_>) -> bool {
+    batch
+        .mesh()
+        .is_some_and(|mesh| !mesh.draw_group_ends().is_empty())
+}
+
+pub(super) fn has_solid_ranges(draws: &[Draw]) -> bool {
+    draws.is_empty() || draws.iter().any(|draw| draw.alpha != AlphaMode::Blend)
 }
 
 fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: Usage) -> wgpu::Buffer {

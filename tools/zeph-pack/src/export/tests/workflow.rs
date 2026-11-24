@@ -1,0 +1,469 @@
+use super::*;
+
+impl Fixture {
+    fn run(
+        &self,
+        manifest: &[u8],
+        mode: Mode<'_>,
+        report: impl FnMut(Progress) -> Result<()>,
+    ) -> Result<Receipt> {
+        execute(
+            Request {
+                project_root: &self.project,
+                manifest,
+                player: &self.player,
+                mode,
+            },
+            report,
+        )
+    }
+
+    fn export(&self, verify: bool) -> Mode<'_> {
+        Mode::Export {
+            output: &self.output,
+            verify,
+        }
+    }
+
+    fn replace(&self) -> Mode<'_> {
+        Mode::Replace {
+            output: &self.output,
+            verify: false,
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn explicit_replacement_keeps_the_complete_previous_package() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let original = fixture.run(PROJECT.as_bytes(), fixture.export(false), |_| Ok(()))?;
+    assert_eq!(original.previous_output, None);
+    fs::write(fixture.output.join("saved-setting"), b"user state")?;
+    let next = PROJECT.replace("Export fixture", "Second build");
+    let receipt = fixture.run(next.as_bytes(), fixture.replace(), |event| {
+        if event.phase == Phase::Install {
+            assert_eq!(fs::read(fixture.output.join(MANIFEST))?, PROJECT.as_bytes());
+        }
+        Ok(())
+    })?;
+    assert_eq!(receipt.output, original.output);
+    assert_eq!(receipt.player, original.player);
+    assert_eq!(fs::read(fixture.output.join(MANIFEST))?, next.as_bytes());
+    assert!(!fixture.output.join("saved-setting").exists());
+    let backup = receipt
+        .previous_output
+        .context("missing previous package path")?;
+    assert_eq!(fs::read(backup.join(MANIFEST))?, PROJECT.as_bytes());
+    assert_eq!(fs::read(backup.join("saved-setting"))?, b"user state");
+    assert_eq!(Project::load(&backup)?.title, "Export fixture");
+    assert_eq!(Project::load(&fixture.output)?.title, "Second build");
+    Ok(())
+}
+
+#[test]
+fn replacement_rejection_preserves_the_current_package_and_removes_staging() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    assert!(
+        fixture
+            .run(PROJECT.as_bytes(), fixture.replace(), |_| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("no existing package")
+    );
+    fixture.run(PROJECT.as_bytes(), fixture.export(false), |_| Ok(()))?;
+    let next = PROJECT.replace("Export fixture", "Staged build");
+    let other = PROJECT.replace("Export fixture", "Concurrent build");
+    assert!(
+        fixture
+            .run(next.as_bytes(), fixture.replace(), |progress| {
+                ensure!(
+                    progress.phase != Phase::Install,
+                    "cancel before replacement"
+                );
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("cancel before replacement")
+    );
+    assert_eq!(fs::read(fixture.output.join(MANIFEST))?, PROJECT.as_bytes());
+    assert!(
+        fixture
+            .run(next.as_bytes(), fixture.replace(), |progress| {
+                if progress.phase == Phase::Install {
+                    fs::write(fixture.output.join(MANIFEST), other.as_bytes())?;
+                }
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("changed while staging")
+    );
+    assert_eq!(fs::read(fixture.output.join(MANIFEST))?, other.as_bytes());
+    let parent = fixture.output.parent().unwrap();
+    assert!(
+        fs::read_dir(parent)?
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".zeph-pack-"))
+    );
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn failed_exchange_restores_the_original_directory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let output = root.join("output");
+    let scratch = root.join("spare");
+    fs::create_dir(&output)?;
+    fs::write(output.join("marker"), b"keep")?;
+    assert!(zeph_fs::exchange_directories(&root.join("missing"), &output, &scratch).is_err());
+    assert_eq!(fs::read(output.join("marker"))?, b"keep");
+    assert!(!scratch.exists());
+    Ok(())
+}
+
+#[test]
+fn supplied_manifest_is_validated_staged_and_hashed_as_exact_bytes() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let manifest = PROJECT.replace("Export fixture", "Snapshot fixture");
+    let asset = mesh("mesh/beacon", &[], 1.0)?;
+    fixture.write_asset("mesh/beacon", &asset)?;
+    let mut progress = Vec::new();
+    let receipt = fixture.run(manifest.as_bytes(), fixture.export(false), |event| {
+        if event.phase == Phase::Prepare {
+            fs::write(fixture.project.join(MANIFEST), b"invalid replacement")?;
+        }
+        progress.push(event);
+        Ok(())
+    })?;
+
+    let output = fixture.output.canonicalize()?;
+    assert_eq!(receipt.output.as_deref(), Some(output.as_path()));
+    assert_eq!(
+        receipt.player,
+        Some(output.join(format!("zeph-player{}", std::env::consts::EXE_SUFFIX)))
+    );
+    assert_eq!(receipt.files, 4);
+    assert_eq!(
+        receipt.bytes,
+        (manifest.len() + asset.len() + zeph_render::FONT_NOTICES.len() + 12) as u64
+    );
+    assert_eq!(
+        receipt.manifest_hash,
+        blake3::hash(manifest.as_bytes()).to_hex().as_str()
+    );
+    assert!(!receipt.checked_player);
+    assert_eq!(fs::read(output.join(MANIFEST))?, manifest.as_bytes());
+    assert_eq!(
+        fs::read_to_string(output.join("Font Notices.txt"))?,
+        zeph_render::FONT_NOTICES
+    );
+    assert_eq!(Project::load(&output)?.title, "Snapshot fixture");
+    assert_eq!(
+        fs::read(fixture.project.join(MANIFEST))?,
+        b"invalid replacement"
+    );
+    assert_eq!(progress.first().unwrap().phase, Phase::Prepare);
+    assert_eq!(
+        progress
+            .iter()
+            .filter(|event| event.phase == Phase::Install)
+            .count(),
+        1
+    );
+    assert_eq!(
+        *progress.last().unwrap(),
+        Progress {
+            phase: Phase::Install,
+            completed_files: receipt.files,
+            staged_bytes: receipt.bytes
+        }
+    );
+    assert!(progress.windows(2).all(|pair| {
+        pair[1].completed_files >= pair[0].completed_files
+            && (pair[0].staged_bytes..=pair[0].staged_bytes + COPY_CHUNK as u64)
+                .contains(&pair[1].staged_bytes)
+    }));
+    Ok(())
+}
+
+#[test]
+fn preflight_checks_runtime_closure_without_creating_a_package_or_running_the_player() -> Result<()>
+{
+    let fixture = Fixture::new()?;
+    let helper = mesh("mesh/helper", &[], 1.0)?;
+    let beacon = mesh(
+        "mesh/beacon",
+        &[dependency(&helper, DependencyKind::Asset)?],
+        1.0,
+    )?;
+    fixture.write_asset("mesh/beacon", &beacon)?;
+    let run = || {
+        fixture.run(PROJECT.as_bytes(), Mode::Preflight, |event| {
+            assert!(!matches!(event.phase, Phase::Verify | Phase::Install));
+            Ok(())
+        })
+    };
+
+    let error = run().unwrap_err();
+    assert!(format!("{error:#}").contains("helper.zasset"));
+    fixture.write_asset("mesh/helper", &mesh("mesh/helper", &[], 2.0)?)?;
+    assert!(
+        run()
+            .unwrap_err()
+            .to_string()
+            .contains("stale dependency hash")
+    );
+    fixture.write_asset("mesh/helper", &helper)?;
+    let receipt = run()?;
+    assert_eq!(receipt.output, None);
+    assert_eq!(receipt.player, None);
+    assert!(!receipt.checked_player);
+    assert_eq!(receipt.files, 5);
+    assert_eq!(
+        receipt.bytes,
+        (PROJECT.len() + helper.len() + beacon.len() + zeph_render::FONT_NOTICES.len() + 12) as u64
+    );
+    assert_eq!(
+        fs::read(fixture.project.join(MANIFEST))?,
+        PROJECT.as_bytes()
+    );
+    assert_eq!(
+        fs::read(fixture.project.join("assets/mesh/helper.zasset"))?,
+        helper
+    );
+    fixture.assert_absent()?;
+    let exported = fixture.run(PROJECT.as_bytes(), fixture.export(false), |_| Ok(()))?;
+    assert_eq!(exported.files, receipt.files);
+    assert_eq!(exported.bytes, receipt.bytes);
+    assert_eq!(exported.manifest_hash, receipt.manifest_hash);
+    Ok(())
+}
+
+#[test]
+fn preflight_checks_standalone_scene_constraints_after_staging_dependencies() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "mesh/piece";
+    fixture.write_asset(id, &mesh_with_triangles(id, &[], 1.0, 677)?)?;
+    let error = fixture
+        .run(ENTITY_PROJECT.as_bytes(), Mode::Preflight, |_| Ok(()))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("entity scene exceeds the vertex submission limit"));
+    fixture.assert_absent()
+}
+
+#[test]
+fn cancellation_during_player_copy_or_at_install_removes_the_stage() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let asset = mesh("mesh/beacon", &[], 1.0)?;
+    fixture.write_asset("mesh/beacon", &asset)?;
+    fs::write(&fixture.player, vec![0; 3 * COPY_CHUNK])?;
+    let writable = fs::metadata(&fixture.player)?.permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    let bytes_without_player = (PROJECT.len() + asset.len()) as u64;
+    for stop in [Phase::Stage, Phase::Install] {
+        fs::set_permissions(&fixture.player, read_only.clone())?;
+        let result = fixture.run(PROJECT.as_bytes(), fixture.export(false), |event| {
+            if event.phase == stop && event.staged_bytes > bytes_without_player {
+                if stop == Phase::Stage {
+                    assert_eq!(event.completed_files, 2);
+                    assert!(event.staged_bytes <= bytes_without_player + COPY_CHUNK as u64);
+                }
+                bail!("cancel export");
+            }
+            Ok(())
+        });
+        fs::set_permissions(&fixture.player, writable.clone())?;
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("cancel export"));
+        fixture.assert_absent()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_directory_created_at_the_install_cutoff_survives_the_export_attempt() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let mut installs = 0;
+    let error = fixture
+        .run(PROJECT.as_bytes(), fixture.export(false), |event| {
+            if event.phase == Phase::Install {
+                installs += 1;
+                fs::create_dir(&fixture.output)?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(installs, 1);
+    assert!(error.to_string().contains("install package"));
+    assert!(names(&fixture.output)?.is_empty());
+    assert_eq!(
+        names(fixture.root.path())?,
+        ["player input", "project input", "standalone output"]
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn checked_player_is_run_from_an_independent_directory_and_failed_checks_keep_diagnostics()
+-> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let independent = r#"
+[ "$#" -eq 1 ] && [ "$1" = "--check-project" ] &&
+[ ! -e project.json ] && [ -f "${0%/*}/project.json" ] || exit 29
+"#;
+    fs::write(
+        &fixture.player,
+        format!(
+            "#!/bin/sh\n{independent}\nprintf 'known check failure {} tail' >&2\nexit 31\n",
+            "x".repeat(9000)
+        ),
+    )?;
+    let error = fixture
+        .run(PROJECT.as_bytes(), fixture.export(true), |_| Ok(()))
+        .unwrap_err();
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("31"), "{diagnostic}");
+    assert!(diagnostic.contains("known check failure"));
+    assert!(diagnostic.contains("diagnostics truncated"));
+    assert!(!diagnostic.contains("tail"));
+    fixture.assert_absent()?;
+
+    fs::write(&fixture.player, format!("#!/bin/sh\n{independent}\n"))?;
+    let receipt = fixture.run(PROJECT.as_bytes(), fixture.export(true), |_| Ok(()))?;
+    assert!(receipt.checked_player);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_successful_player_check_cannot_install_changes_to_the_staged_package() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let asset = mesh("mesh/beacon", &[], 1.0)?;
+    fixture.write_asset("mesh/beacon", &asset)?;
+    let player = b"#!/bin/sh\nexit 0\n";
+    fs::write(&fixture.player, player)?;
+    let original = fixture.run(PROJECT.as_bytes(), fixture.export(true), |_| Ok(()))?;
+    let output = fixture.root.path().join("rejected output");
+
+    for (mutation, diagnostic) in [
+        (
+            r#"printf 'extra' > "$root/extra""#,
+            "added package entry extra",
+        ),
+        (r#"mkdir "$root/empty""#, "added package entry empty"),
+        (
+            r#"rm "$root/project.json""#,
+            "removed package entry project.json",
+        ),
+        (
+            r#"printf ' ' | dd of="$root/project.json" bs=1 count=1 conv=notrunc 2>/dev/null"#,
+            "changed package entry project.json",
+        ),
+        (r#"chmod a-x "$0""#, "changed package entry zeph-player"),
+        (
+            r#"rm "$root/project.json"; ln -s assets/mesh/beacon.zasset "$root/project.json""#,
+            "must be a regular file or directory",
+        ),
+    ] {
+        fs::write(
+            &fixture.player,
+            format!("#!/bin/sh\nset -eu\nroot=${{0%/*}}\n{mutation}\nexit 0\n"),
+        )?;
+        let error = fixture
+            .run(
+                PROJECT.as_bytes(),
+                Mode::Export {
+                    output: &output,
+                    verify: true,
+                },
+                |event| {
+                    assert_ne!(event.phase, Phase::Install);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(diagnostic),
+            "{mutation}: {error:#}"
+        );
+        assert_eq!(
+            names(fixture.root.path())?,
+            ["player input", "project input", "standalone output"]
+        );
+        assert_eq!(fs::read(fixture.output.join(MANIFEST))?, PROJECT.as_bytes());
+        assert_eq!(
+            fs::read(fixture.output.join("assets/mesh/beacon.zasset"))?,
+            asset
+        );
+        assert_eq!(fs::read(original.player.as_ref().unwrap())?, player);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_during_verification_stops_and_reaps_the_staged_player() -> Result<()> {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let marker = fixture.root.path().join("verification pid");
+    let quoted = marker
+        .to_str()
+        .context("test marker path must be UTF-8")?
+        .replace('\'', "'\"'\"'");
+    fs::write(
+        &fixture.player,
+        format!("#!/bin/sh\nprintf '%s' \"$$\" > '{quoted}'\nwhile :; do :; done\n"),
+    )?;
+    let started = Instant::now();
+    let mut pid = None;
+    let error = fixture
+        .run(PROJECT.as_bytes(), fixture.export(true), |event| {
+            if event.phase == Phase::Verify {
+                if let Ok(value) = fs::read_to_string(&marker)
+                    && let Ok(value) = value.parse::<u32>()
+                {
+                    pid = Some(value);
+                    bail!("cancel running verification");
+                }
+                ensure!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "staged player did not start"
+                );
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "cancel running verification");
+    let pid = pid.context("staged player did not write its PID")?;
+    assert!(
+        !Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success()
+    );
+    assert_eq!(
+        names(fixture.root.path())?,
+        ["player input", "project input", "verification pid"]
+    );
+    Ok(())
+}

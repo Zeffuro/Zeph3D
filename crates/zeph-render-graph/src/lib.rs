@@ -29,13 +29,16 @@ pub enum ResourceKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Usage {
     ColorAttachment,
+    ResolveDestination,
     DepthAttachment,
+    DepthTest,
     Sampled,
     Vertex,
     Index,
     Uniform,
     StorageRead,
     StorageWrite,
+    Upload,
     Indirect,
     TransferSource,
     TransferDestination,
@@ -47,8 +50,10 @@ impl Usage {
         matches!(
             self,
             Self::ColorAttachment
+                | Self::ResolveDestination
                 | Self::DepthAttachment
                 | Self::TransferDestination
+                | Self::Upload
                 | Self::StorageWrite
         )
     }
@@ -57,14 +62,17 @@ impl Usage {
         use ResourceKind::{Buffer, ColorTexture, DepthTexture, Surface};
 
         match self {
-            Self::ColorAttachment => matches!(kind, Surface | ColorTexture),
-            Self::DepthAttachment => kind == DepthTexture,
+            Self::ColorAttachment | Self::ResolveDestination => {
+                matches!(kind, Surface | ColorTexture)
+            }
+            Self::DepthAttachment | Self::DepthTest => kind == DepthTexture,
             Self::Sampled => matches!(kind, ColorTexture | DepthTexture),
             Self::Vertex
             | Self::Index
             | Self::Uniform
             | Self::StorageRead
             | Self::StorageWrite
+            | Self::Upload
             | Self::Indirect => kind == Buffer,
             Self::TransferSource | Self::TransferDestination => kind != Surface,
             Self::Present => kind == Surface,
@@ -203,6 +211,8 @@ pub struct TransientLifetime {
 pub struct CompiledPass {
     id: PassId,
     name: String,
+    reads: Vec<(ResourceId, Usage)>,
+    writes: Vec<(ResourceId, Usage)>,
     transitions: Vec<Transition>,
 }
 
@@ -215,8 +225,42 @@ impl CompiledPass {
         &self.name
     }
 
+    pub fn reads(&self) -> &[(ResourceId, Usage)] {
+        &self.reads
+    }
+
+    pub fn writes(&self) -> &[(ResourceId, Usage)] {
+        &self.writes
+    }
+
     pub fn transitions(&self) -> &[Transition] {
         &self.transitions
+    }
+}
+
+#[derive(Debug)]
+pub struct CompiledResource {
+    id: ResourceId,
+    name: String,
+    kind: ResourceKind,
+    initial_usage: Option<Usage>,
+}
+
+impl CompiledResource {
+    pub fn id(&self) -> ResourceId {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn kind(&self) -> ResourceKind {
+        self.kind
+    }
+
+    pub fn initial_usage(&self) -> Option<Usage> {
+        self.initial_usage
     }
 }
 
@@ -224,6 +268,7 @@ impl CompiledPass {
 pub struct CompiledGraph {
     output: ResourceId,
     passes: Vec<CompiledPass>,
+    resources: Vec<Option<CompiledResource>>,
     transient_lifetimes: Vec<TransientLifetime>,
 }
 
@@ -234,6 +279,17 @@ impl CompiledGraph {
 
     pub fn passes(&self) -> &[CompiledPass] {
         &self.passes
+    }
+
+    pub fn resources(&self) -> impl Iterator<Item = &CompiledResource> {
+        self.resources.iter().flatten()
+    }
+
+    pub fn resource(&self, id: ResourceId) -> Option<&CompiledResource> {
+        self.resources
+            .get(id.index)?
+            .as_ref()
+            .filter(|resource| resource.id == id)
     }
 
     pub fn transient_lifetimes(&self) -> &[TransientLifetime] {

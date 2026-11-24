@@ -2,32 +2,37 @@ use std::{ffi::OsString, num::NonZeroU32, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use zeph_render::{LightingEnvironment, LightingOverrides, LightingView, Project, SceneRenderer};
-use zeph_rhi::{AntiAliasing, Options};
+use zeph_rhi::{AntiAliasing, Options, ascii};
 
 pub(super) const HELP: &str = "Zeph3D Player
 
-  --project DIR          Directory containing project.json (default projects/showcase)
+  --project PATH         Project directory or manifest (default projects/showcase)
   --list-scenes          List the project's scene IDs and exit
   --check-project        Check all scenes without a window or audio device
+  --animation-events TICKS  Report animation events as JSON after 0 to 36000 fixed updates (requires --scene)
+  --input-replay PATH    Replay physical events or recorded action frames without a window (requires --scene)
+  --record-action-replay PATH  Record interactive play or normalize a physical input trace (requires --scene)
+  --ui-settings PATH    Load and save runtime UI preferences at this path
   --smoke-all            Present all scenes in one window (12 frames per scene by default)
   --capture FILE.png     Render one scene to PNG without opening a window
   --capture-all DIR      Render all scenes to PNGs in a new directory
   --capture-audio FILE.wav  Mix 3 seconds of a scene to a WAV (requires --scene)
   --overview             Include a labeled thumbnail sheet with --capture-all
   --capture-tick N       Capture after N fixed updates (0 to 3600, default 0)
-  --ascii                Apply an ASCII glyph resolve to headless captures
+  --ascii                Render colored ASCII glyphs in live playback or PNG captures
+  --ascii-depth          Choose glyphs by camera depth, using scene color as ink
   --debug-colliders      Start physics scenes with collider outlines
-  --lighting-view MODE   lit|shadow|normals|linear|environment
+  --lighting-view MODE   lit|shadow|normals|linear|environment|local_lights|local_shadows|fog|bloom|ungraded|ao|depth|cascades
   --environment PRESET   studio|courtyard for HDR lighting
   --exposure EV          HDR exposure from -8 to 8
   --scene ID             Select a scene from the project
   --backend vulkan|wgpu  Renderer (offscreen defaults to wgpu, Windows/Linux presentation to Vulkan)
-  --aa off|msaa4x        Anti-aliasing (default off)
+  --aa off|msaa4x|fxaa|taa  Anti-aliasing (default off, taa uses wgpu)
   --paused               Start with animation paused
   --mute                 Disable live audio
   --frames COUNT         Render COUNT frames per scene at fixed steps and exit
   --headless             Time a fixed-step scene without a window or color readback
-  --gpu-timing           Measure GPU frame passes or the three passes of one HDR capture
+  --gpu-timing           Measure GPU frame passes or the passes of one HDR capture
   --timings-json FILE    Save per-frame samples (requires --frames and --gpu-timing)
   --texture-rgba8        Use RGBA8 when uploading Basis textures
   --validation           Enable the backend's graphics validation where available
@@ -36,7 +41,10 @@ pub(super) const HELP: &str = "Zeph3D Player
   Tab cycles scenes. Space pauses animation. Arrows orbit, +/- zoom, and I changes projection.
   D toggles collider outlines. R restarts the scene. Left click selects an object in the hybrid scene.
   In HDR lighting, L cycles views, E switches the environment, and [ / ] adjust exposure.
-  Escape closes the player.";
+  In the input scene, WASD or arrows move and R resets with the default bindings.
+  Drag a finger away from its starting point to move, and lift to stop.
+  In Runtime UI Workshop, Escape opens the pause menu or goes back. Enter selects.
+  Escape closes the player in other scenes.";
 
 #[cfg(all(feature = "gameplay-reload", debug_assertions))]
 pub(super) const GAMEPLAY_HELP: &str = "  --gameplay-module PATH  Load a trusted native module for --scene gameplay-reload.\n  F5 reloads the module during interactive play.";
@@ -72,12 +80,16 @@ pub(super) struct Args {
     pub scene: Option<String>,
     pub list_scenes: bool,
     pub check_project: bool,
+    pub animation_events: Option<u32>,
+    pub input_replay: Option<PathBuf>,
+    pub record_action_replay: Option<PathBuf>,
+    pub ui_settings: Option<PathBuf>,
     pub smoke_all: bool,
     pub headless: bool,
     pub capture: Option<Capture>,
     pub overview: bool,
     pub capture_tick: Option<u32>,
-    pub ascii: bool,
+    pub ascii: Option<ascii::Source>,
     pub collider_debug: bool,
     pub paused: bool,
     pub mute: bool,
@@ -96,6 +108,7 @@ impl Args {
     pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Self>> {
         let mut backend_requested = false;
         let mut aa_requested = false;
+        let mut animation_events_conflict = None;
         let mut options = Self {
             backend: if cfg!(any(target_os = "windows", target_os = "linux")) {
                 Backend::Vulkan
@@ -106,12 +119,16 @@ impl Args {
             scene: None,
             list_scenes: false,
             check_project: false,
+            animation_events: None,
+            input_replay: None,
+            record_action_replay: None,
+            ui_settings: None,
             smoke_all: false,
             headless: false,
             capture: None,
             overview: false,
             capture_tick: None,
-            ascii: false,
+            ascii: None,
             collider_debug: false,
             paused: false,
             mute: false,
@@ -164,6 +181,37 @@ impl Args {
                 }
                 Some("--list-scenes") => options.list_scenes = true,
                 Some("--check-project") => options.check_project = true,
+                Some("--animation-events") => {
+                    ensure!(
+                        options.animation_events.is_none(),
+                        "specify --animation-events once"
+                    );
+                    options.animation_events = Some(
+                        value()?
+                            .to_str()
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .filter(|&v| v <= 36_000)
+                            .context("--animation-events expects an integer from 0 to 36000")?,
+                    );
+                }
+                Some("--input-replay") => {
+                    ensure!(
+                        options.input_replay.is_none(),
+                        "specify --input-replay once"
+                    );
+                    options.input_replay = Some(value()?.into());
+                }
+                Some("--record-action-replay") => {
+                    ensure!(
+                        options.record_action_replay.is_none(),
+                        "specify --record-action-replay once"
+                    );
+                    options.record_action_replay = Some(value()?.into());
+                }
+                Some("--ui-settings") => {
+                    ensure!(options.ui_settings.is_none(), "specify --ui-settings once");
+                    options.ui_settings = Some(value()?.into());
+                }
                 Some("--smoke-all") => options.smoke_all = true,
                 Some("--headless") => options.headless = true,
                 Some("--capture") if options.capture.is_none() => {
@@ -200,7 +248,8 @@ impl Args {
                             .context("--capture-tick expects an integer from 0 to 3600")?,
                     );
                 }
-                Some("--ascii") => options.ascii = true,
+                Some("--ascii") => options.ascii = Some(ascii::Source::Color),
+                Some("--ascii-depth") => options.ascii = Some(ascii::Source::Depth),
                 Some("--debug-colliders") => options.collider_debug = true,
                 Some("--lighting-view") => {
                     options.lighting.view = Some(match value()?.to_str() {
@@ -209,8 +258,16 @@ impl Args {
                         Some("normals") => LightingView::Normals,
                         Some("linear") => LightingView::Linear,
                         Some("environment") => LightingView::Environment,
+                        Some("local_lights") => LightingView::LocalLights,
+                        Some("local_shadows") => LightingView::LocalShadows,
+                        Some("fog") => LightingView::Fog,
+                        Some("bloom") => LightingView::Bloom,
+                        Some("ungraded") => LightingView::Ungraded,
+                        Some("ao") => LightingView::AmbientOcclusion,
+                        Some("depth") => LightingView::LinearDepth,
+                        Some("cascades") => LightingView::ShadowCascades,
                         _ => bail!(
-                            "--lighting-view expects lit, shadow, normals, linear, or environment"
+                            "--lighting-view expects lit, shadow, normals, linear, environment, local_lights, local_shadows, fog, bloom, ungraded, ao, depth, or cascades"
                         ),
                     });
                 }
@@ -246,7 +303,7 @@ impl Args {
                     options.graphics.anti_aliasing = value()?
                         .to_str()
                         .and_then(|mode| mode.parse::<AntiAliasing>().ok())
-                        .context("--aa expects off or msaa4x")?;
+                        .context("--aa expects off, msaa4x, fxaa or taa")?;
                 }
                 Some("--gpu-timing") => options.graphics.gpu_timing = true,
                 Some("--tracy-wait-ms") => {
@@ -269,12 +326,76 @@ impl Args {
                 Some("--help" | "-h") => return Ok(None),
                 _ => bail!("unknown argument {:?}. See --help.", flag),
             }
+            if !matches!(
+                flag.to_str(),
+                Some("--animation-events" | "--project" | "--scene")
+            ) {
+                animation_events_conflict.get_or_insert(flag);
+            }
+        }
+        if options.animation_events.is_some() {
+            ensure!(
+                options.scene.is_some(),
+                "--animation-events requires --scene"
+            );
+            if let Some(flag) = animation_events_conflict {
+                bail!(
+                    "--animation-events cannot be combined with {}",
+                    flag.display()
+                );
+            }
+            return Ok(Some(options));
         }
         ensure!(
             !options.overview || matches!(options.capture, Some(Capture::All(_))),
             "--overview requires --capture-all"
         );
+        if options.record_action_replay.is_some() {
+            ensure!(
+                options.scene.is_some(),
+                "--record-action-replay requires --scene"
+            );
+            ensure!(
+                !options.list_scenes
+                    && !options.check_project
+                    && !options.smoke_all
+                    && !options.headless
+                    && (options.capture.is_none() || options.input_replay.is_some()),
+                "--record-action-replay requires interactive play or a physical input replay"
+            );
+        }
+        if options.input_replay.is_some() {
+            ensure!(options.scene.is_some(), "--input-replay requires --scene");
+            ensure!(
+                !options.list_scenes
+                    && !options.check_project
+                    && !options.smoke_all
+                    && !options.headless
+                    && !options.paused
+                    && options.frames.is_none()
+                    && options.capture_tick.is_none()
+                    && !matches!(options.capture, Some(Capture::All(_) | Capture::Audio(_))),
+                "--input-replay runs its own fixed ticks and supports one optional --capture"
+            );
+            ensure!(
+                options.capture.is_some()
+                    || !(backend_requested
+                        || aa_requested
+                        || options.graphics.gpu_timing
+                        || options.graphics.validation
+                        || options.texture_rgba8
+                        || options.collider_debug
+                        || !options.lighting.is_empty()),
+                "graphics options with --input-replay require --capture"
+            );
+        }
         if let Some(capture) = &options.capture {
+            ensure!(
+                options.graphics.anti_aliasing != AntiAliasing::Taa
+                    || !options.graphics.gpu_timing
+                    || matches!(capture, Capture::Audio(_)),
+                "--aa taa cannot be combined with --gpu-timing for image captures. Use --headless for Temporal AA timing."
+            );
             ensure!(
                 !options.list_scenes
                     && !options.check_project
@@ -294,7 +415,7 @@ impl Args {
                 ensure!(
                     !backend_requested
                         && !aa_requested
-                        && !options.ascii
+                        && options.ascii.is_none()
                         && options.capture_tick.is_none()
                         && !options.graphics.validation
                         && !options.collider_debug
@@ -306,8 +427,30 @@ impl Args {
             }
         } else {
             ensure!(
-                !options.ascii && options.capture_tick.is_none(),
-                "--ascii and --capture-tick require a capture destination"
+                options.capture_tick.is_none(),
+                "--capture-tick requires a capture destination"
+            );
+            if options.ascii.is_some() {
+                ensure!(
+                    !options.check_project
+                        && !options.list_scenes
+                        && !options.headless
+                        && options.input_replay.is_none(),
+                    "ASCII modes require live playback or an image capture"
+                );
+                ensure!(
+                    options.graphics.anti_aliasing != AntiAliasing::Taa,
+                    "live ASCII uses spatial anti-aliasing. Choose --aa off, msaa4x, or fxaa."
+                );
+                if !backend_requested {
+                    options.backend = Backend::Wgpu;
+                }
+            }
+        }
+        if options.ascii == Some(ascii::Source::Depth) && options.capture.is_some() {
+            ensure!(
+                options.graphics.anti_aliasing != AntiAliasing::Taa && !options.graphics.gpu_timing,
+                "--ascii-depth captures use spatial anti-aliasing without per-pass GPU timings"
             );
         }
         ensure!(
@@ -376,11 +519,19 @@ impl Args {
                 options.backend = Backend::Wgpu;
             }
         }
+        if options.graphics.anti_aliasing == AntiAliasing::Taa {
+            ensure!(
+                !backend_requested || matches!(options.backend, Backend::Wgpu),
+                "--aa taa requires --backend wgpu. To use the Vulkan API through wgpu, set WGPU_BACKEND=vulkan."
+            );
+            options.backend = Backend::Wgpu;
+        }
         #[cfg(all(feature = "gameplay-reload", debug_assertions))]
         if options.gameplay_module.is_some() {
             ensure!(
                 options.scene.as_deref() == Some("gameplay-reload")
                     && !options.list_scenes
+                    && options.input_replay.is_none()
                     && !matches!(options.capture, Some(Capture::All(_) | Capture::Audio(_))),
                 "--gameplay-module requires --scene gameplay-reload and interactive play or single-scene image capture"
             );
@@ -394,6 +545,9 @@ impl Args {
 
     pub fn make_scene(&self, project: &Project, index: usize) -> Result<SceneRenderer> {
         let mut scene = SceneRenderer::new(project, index)?;
+        if let Some((menu, path)) = scene.menu_mut().zip(self.ui_settings.as_ref()) {
+            menu.configure(path.clone())?;
+        }
         #[cfg(all(feature = "gameplay-reload", debug_assertions))]
         if let Some(path) = self.gameplay_path(&project.scenes[index].id) {
             // The dev flag is an explicit opt-in to trusted native code.
@@ -435,6 +589,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn animation_events_require_a_scene_and_bounded_tick_count() -> Result<()> {
+        let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+        for (ticks, expected) in [("0", 0), ("36000", 36_000)] {
+            let args = parse(&[
+                "--project",
+                "project.json",
+                "--animation-events",
+                ticks,
+                "--scene",
+                "signal-arm",
+            ])?
+            .unwrap();
+            assert_eq!(args.animation_events, Some(expected));
+            assert_eq!(args.project, PathBuf::from("project.json"));
+            assert_eq!(args.scene.as_deref(), Some("signal-arm"));
+        }
+        assert!(parse(&["--animation-events", "0"]).is_err());
+        assert!(parse(&["--scene", "signal-arm", "--animation-events"]).is_err());
+        for ticks in ["-1", "36001", "1.5"] {
+            assert!(parse(&["--scene", "signal-arm", "--animation-events", ticks]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn animation_events_reject_other_modes_and_their_options() {
+        let flags = ["--scene", "signal-arm", "--animation-events", "4"];
+        for conflict in [
+            &["--list-scenes"][..],
+            &["--check-project"],
+            &["--smoke-all"],
+            &["--headless"],
+            &["--paused"],
+            &["--mute"],
+            &["--frames", "2"],
+            &["--input-replay", "events.json"],
+            &["--ui-settings", "settings.json"],
+            &["--capture", "image.png"],
+            &["--capture-all", "out"],
+            &["--capture-audio", "sound.wav"],
+            &["--capture-tick", "0"],
+            &["--gpu-timing"],
+            &["--timings-json", "timings.json"],
+            &["--backend", "wgpu"],
+            &["--aa", "off"],
+            &["--animation-events", "2"],
+        ] {
+            for arguments in [[flags.as_slice(), conflict], [conflict, flags.as_slice()]] {
+                let result = Args::parse(arguments.into_iter().flatten().map(OsString::from));
+                assert!(result.is_err(), "accepted {}", conflict[0]);
+            }
+        }
+    }
+
+    #[test]
     fn anti_aliasing_requires_a_rendered_scene() -> Result<()> {
         let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
         let capture = parse(&["--capture", "frame.png", "--aa", "msaa4x"])?.unwrap();
@@ -442,9 +651,53 @@ mod tests {
             capture.graphics.anti_aliasing,
             zeph_rhi::AntiAliasing::Msaa4x
         );
+        let capture = parse(&["--capture", "frame.png", "--aa", "fxaa"])?.unwrap();
+        assert_eq!(capture.graphics.anti_aliasing, zeph_rhi::AntiAliasing::Fxaa);
         assert!(parse(&["--aa", "msaa8x"]).is_err());
         assert!(parse(&["--aa", "off", "--aa", "msaa4x"]).is_err());
         assert!(parse(&["--check-project", "--aa", "msaa4x"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_aa_selects_wgpu_and_rejects_incompatible_paths() -> Result<()> {
+        let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+        for flags in [
+            &["--aa", "taa"][..],
+            &["--capture", "frame.png", "--aa", "taa"],
+            &[
+                "--backend",
+                "wgpu",
+                "--aa",
+                "taa",
+                "--frames",
+                "8",
+                "--gpu-timing",
+            ],
+            &[
+                "--headless",
+                "--scene",
+                "hierarchy",
+                "--frames",
+                "8",
+                "--gpu-timing",
+                "--timings-json",
+                "run.json",
+                "--aa",
+                "taa",
+            ],
+        ] {
+            let args = parse(flags)?.unwrap();
+            assert!(matches!(args.backend, Backend::Wgpu));
+            assert_eq!(args.graphics.anti_aliasing, AntiAliasing::Taa);
+        }
+        for flags in [
+            &["--backend", "vulkan", "--aa", "taa"][..],
+            &["--aa", "taa", "--capture", "frame.png", "--gpu-timing"],
+            &["--aa", "taa", "--capture-all", "frames", "--gpu-timing"],
+        ] {
+            assert!(parse(flags).is_err());
+        }
         Ok(())
     }
 
@@ -590,7 +843,7 @@ mod tests {
         assert!(matches!(args.capture, Some(Capture::Scene(_))));
         assert!(matches!(args.backend, Backend::Wgpu));
         assert_eq!(args.capture_tick, Some(45));
-        assert!(args.ascii);
+        assert_eq!(args.ascii, Some(ascii::Source::Color));
         for flags in [
             &["--backend", "vulkan", "--capture", "image.png", "--ascii"][..],
             &["--capture-all", "out", "--overview", "--backend", "vulkan"],
@@ -608,11 +861,68 @@ mod tests {
         }
         assert!(parse(&["--capture", "image.png", "--frames", "2"]).is_err());
         assert!(parse(&["--capture-all", "out", "--scene", "cube"]).is_err());
-        assert!(parse(&["--ascii"]).is_err());
         assert!(parse(&["--overview"]).is_err());
         assert!(parse(&["--capture", "image.png", "--overview"]).is_err());
         let overview = parse(&["--capture-all", "out", "--overview"])?.unwrap();
         assert!(overview.overview && matches!(overview.backend, Backend::Wgpu));
+        Ok(())
+    }
+
+    #[test]
+    fn live_ascii_selects_wgpu_and_accepts_presented_timing() -> Result<()> {
+        let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+        let args = parse(&[
+            "--ascii",
+            "--frames",
+            "8",
+            "--gpu-timing",
+            "--timings-json",
+            "ascii.json",
+        ])?
+        .unwrap();
+        assert!(args.ascii == Some(ascii::Source::Color) && matches!(args.backend, Backend::Wgpu));
+        assert!(args.graphics.gpu_timing);
+        let native = parse(&["--ascii", "--backend", "vulkan"])?.unwrap();
+        assert!(
+            native.ascii == Some(ascii::Source::Color) && matches!(native.backend, Backend::Vulkan)
+        );
+        assert!(parse(&["--ascii", "--aa", "taa"]).is_err());
+        assert!(parse(&["--ascii", "--list-scenes"]).is_err());
+        assert!(parse(&["--ascii", "--check-project"]).is_err());
+        assert!(
+            parse(&[
+                "--ascii",
+                "--scene",
+                "hybrid",
+                "--input-replay",
+                "input.json"
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn depth_ascii_accepts_spatial_playback_and_image_capture() -> Result<()> {
+        let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+        for args in [
+            &["--ascii-depth", "--backend", "vulkan", "--aa", "msaa4x"][..],
+            &["--ascii-depth", "--capture", "depth.png", "--aa", "fxaa"],
+        ] {
+            assert_eq!(parse(args)?.unwrap().ascii, Some(ascii::Source::Depth));
+        }
+        assert!(parse(&["--ascii-depth", "--capture", "depth.png", "--aa", "taa"]).is_err());
+        assert!(parse(&["--ascii-depth", "--capture", "depth.png", "--gpu-timing"]).is_err());
+        assert!(
+            parse(&[
+                "--ascii-depth",
+                "--scene",
+                "spatial-audio",
+                "--capture-audio",
+                "sound.wav"
+            ])
+            .is_err()
+        );
         Ok(())
     }
 

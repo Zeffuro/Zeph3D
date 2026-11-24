@@ -1,0 +1,445 @@
+{
+  "asset": {
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Indexed material panel",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 8,
+            "NORMAL": 0,
+            "TEXCOORD_0": 2
+          },
+          "indices": 1,
+          "material": 0
+        },
+        {
+          "attributes": {
+            "POSITION": 9,
+            "NORMAL": 0,
+            "TEXCOORD_0": 2,
+            "TEXCOORD_1": 3,
+            "TEXCOORD_2": 4,
+            "TEXCOORD_3": 5,
+            "TEXCOORD_4": 6
+          },
+          "indices": 1,
+          "material": 1
+        },
+        {
+          "attributes": {
+            "POSITION": 10,
+            "NORMAL": 0,
+            "TEXCOORD_0": 7,
+            "TEXCOORD_1": 3,
+            "TEXCOORD_2": 4,
+            "TEXCOORD_3": 5,
+            "TEXCOORD_4": 6
+          },
+          "indices": 1,
+          "material": 2
+        },
+        {
+          "attributes": {
+            "POSITION": 11,
+            "NORMAL": 0,
+            "TEXCOORD_0": 2,
+            "TEXCOORD_1": 3,
+            "TEXCOORD_2": 4,
+            "TEXCOORD_3": 5,
+            "TEXCOORD_4": 6
+          },
+          "indices": 1,
+          "material": 3
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "name": "All maps share TEXCOORD_0",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicRoughnessTexture": {
+          "index": 1
+        },
+        "metallicFactor": 0.75,
+        "roughnessFactor": 0.85
+      },
+      "normalTexture": {
+        "index": 2,
+        "scale": 0.8
+      },
+      "occlusionTexture": {
+        "index": 3,
+        "strength": 0.9
+      },
+      "emissiveTexture": {
+        "index": 4
+      },
+      "emissiveFactor": [
+        0.75,
+        0.65,
+        0.45
+      ]
+    },
+    {
+      "name": "Five UV sets",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicRoughnessTexture": {
+          "index": 1,
+          "texCoord": 1
+        },
+        "metallicFactor": 0.75,
+        "roughnessFactor": 0.85
+      },
+      "normalTexture": {
+        "index": 2,
+        "scale": 0.8,
+        "texCoord": 2
+      },
+      "occlusionTexture": {
+        "index": 3,
+        "strength": 0.9,
+        "texCoord": 3
+      },
+      "emissiveTexture": {
+        "index": 4,
+        "texCoord": 4
+      },
+      "emissiveFactor": [
+        0.75,
+        0.65,
+        0.45
+      ]
+    },
+    {
+      "name": "Cutout with separate metallic/roughness UV",
+      "alphaMode": "MASK",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 5
+        },
+        "metallicRoughnessTexture": {
+          "index": 1,
+          "texCoord": 1
+        },
+        "metallicFactor": 0.77,
+        "roughnessFactor": 0.8
+      }
+    },
+    {
+      "name": "Double-sided detail",
+      "pbrMetallicRoughness": {
+        "baseColorTexture": {
+          "index": 0
+        },
+        "metallicRoughnessTexture": {
+          "index": 1,
+          "texCoord": 1
+        },
+        "metallicFactor": 0.75,
+        "roughnessFactor": 0.85,
+        "baseColorFactor": [
+          0.62,
+          0.83,
+          1,
+          1.0
+        ]
+      },
+      "normalTexture": {
+        "index": 2,
+        "scale": 0.8,
+        "texCoord": 2
+      },
+      "occlusionTexture": {
+        "index": 3,
+        "strength": 0.9,
+        "texCoord": 3
+      },
+      "emissiveTexture": {
+        "index": 4,
+        "texCoord": 4
+      },
+      "emissiveFactor": [
+        0.75,
+        0.65,
+        0.45
+      ],
+      "alphaMode": "OPAQUE",
+      "doubleSided": true
+    }
+  ],
+  "samplers": [
+    {
+      "magFilter": 9729,
+      "minFilter": 9987
+    },
+    {
+      "magFilter": 9728,
+      "minFilter": 9984,
+      "wrapS": 33648,
+      "wrapT": 33071
+    }
+  ],
+  "textures": [
+    {
+      "source": 0,
+      "sampler": 0
+    },
+    {
+      "source": 1,
+      "sampler": 0
+    },
+    {
+      "source": 2,
+      "sampler": 1
+    },
+    {
+      "source": 3,
+      "sampler": 0
+    },
+    {
+      "source": 4,
+      "sampler": 0
+    },
+    {
+      "source": 5,
+      "sampler": 1
+    }
+  ],
+  "images": [
+    {
+      "uri": "swatch-base-color.png"
+    },
+    {
+      "uri": "swatch-metallic-roughness.png"
+    },
+    {
+      "uri": "swatch-normal.png"
+    },
+    {
+      "uri": "swatch-occlusion.png"
+    },
+    {
+      "uri": "swatch-emissive.png"
+    },
+    {
+      "uri": "alpha-grille.png"
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5123,
+      "count": 6,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 8,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        -1.39,
+        0.11,
+        0
+      ],
+      "max": [
+        -0.09,
+        1.19,
+        0
+      ]
+    },
+    {
+      "bufferView": 9,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        0.09,
+        0.11,
+        0
+      ],
+      "max": [
+        1.39,
+        1.19,
+        0
+      ]
+    },
+    {
+      "bufferView": 10,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        -1.39,
+        -1.19,
+        0
+      ],
+      "max": [
+        -0.09,
+        -0.11,
+        0
+      ]
+    },
+    {
+      "bufferView": 11,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        0.09,
+        -1.19,
+        0
+      ],
+      "max": [
+        1.39,
+        -0.11,
+        0
+      ]
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 48,
+      "byteLength": 12,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 60,
+      "byteLength": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 92,
+      "byteLength": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 124,
+      "byteLength": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 156,
+      "byteLength": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 188,
+      "byteLength": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 220,
+      "byteLength": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 252,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 300,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 348,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 396,
+      "byteLength": 48,
+      "target": 34962
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 444,
+      "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAABAAIAAAACAAMAAAAAAAAAAEAAAABAAAAAQAAAAEAAAAAAAAAAAAAAAABcj0I+exRuP+xRmD97FG4/7FGYPylcj71cj0I+KVyPvQAAgD8AAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAA4XqUPgAAgD+4HqU/AACAP7gepT8AAAAA4XqUPgAAAADsUTg+zcxMP2ZmZj/NzEw/ZmZmPwrXoz3sUTg+CtejPQAAAAAAAIA/AACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAheuxv65H4T0AAAAA7FG4va5H4T0AAAAA7FG4vexRmD8AAAAAheuxv+xRmD8AAAAA7FG4Pa5H4T0AAAAAheuxP65H4T0AAAAAheuxP+xRmD8AAAAA7FG4PexRmD8AAAAAheuxv+xRmL8AAAAA7FG4vexRmL8AAAAA7FG4va5H4b0AAAAAheuxv65H4b0AAAAA7FG4PexRmL8AAAAAheuxP+xRmL8AAAAAheuxP65H4b0AAAAA7FG4Pa5H4b0AAAAA"
+    }
+  ]
+}

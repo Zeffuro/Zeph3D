@@ -1,30 +1,36 @@
+mod composition;
+mod effects;
+mod materials;
 mod resources;
+mod shadows;
+mod surface;
 
-use std::rc::Rc;
+use std::{ffi::CStr, rc::Rc};
 
 use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
-    AntiAliasing, Frame, LightingFrame, LightingResource, LightingStage, LightingVertex,
-    SHADOW_SIZE, Transition, lighting_resource, lighting_steps,
+    AntiAliasing, Frame, LightingFrame, LightingInputs, LightingPlan, LightingResource,
+    LightingStage, LightingVertex, TextureHandle, Transition, Usage,
 };
 
 use crate::{
     commands::{PassTimer, image_barrier, image_scope},
-    context::{DEPTH_FORMAT, Gpu},
+    context::Gpu,
+    fxaa::Fxaa,
     image::Image,
     multisample::{self, HDR_FORMAT},
-    pipeline::{Graphics, Pipeline},
+    pipeline::{Blend, Graphics, Pipeline},
     presentation::subresource,
-    target::{Destination, DrawTarget},
+    target::{DrawTarget, fullscreen_attachment, needs_srgb_encoding},
 };
 
-use resources::{Bindings, EnvironmentUpload, Inputs, VERTEX_OFFSET};
-
-const SHADOW_EXTENT: vk::Extent2D = vk::Extent2D {
-    width: SHADOW_SIZE,
-    height: SHADOW_SIZE,
-};
+pub(crate) use composition::DrawStreams;
+use effects::{AliasState, BloomTarget};
+use materials::Materials;
+use resources::{Bindings, Environment, EnvironmentUpload, Inputs, VERTEX_OFFSET};
+use shadows::Shadows;
+use surface::SurfacePipelines;
 
 struct Target {
     extent: vk::Extent2D,
@@ -32,16 +38,29 @@ struct Target {
     hdr: Image,
     multisampled_hdr: Option<Image>,
     resolve: Pipeline,
+    bloom: Option<BloomTarget>,
+    ao_position: Option<Image>,
+    ao_depth: Option<Image>,
+    ao_bloom: AliasState,
+    ao_depth_msaa: AliasState,
+    solid_overlay: Option<Pipeline>,
+    glyph_overlay: Option<Pipeline>,
+    image_overlay: Option<Pipeline>,
 }
 
 pub(crate) struct Lighting {
     target: Option<Target>,
-    shadow_pipeline: Pipeline,
+    shadows: Shadows,
     shade_pipeline: Pipeline,
+    sky_pipeline: Option<Pipeline>,
+    surface_pipelines: Option<SurfacePipelines>,
+    world_guide_pipeline: Option<Pipeline>,
+    particle_pipeline: Option<Pipeline>,
+    sprite_pipelines: [Option<Pipeline>; 2],
+    materials: Option<Materials>,
     bindings: Bindings,
     inputs: Inputs,
-    shadow: Image,
-    environment: Image,
+    environment: Environment,
     environment_upload: Option<EnvironmentUpload>,
     environment_submitted: bool,
     gpu: Rc<Gpu>,
@@ -50,29 +69,26 @@ pub(crate) struct Lighting {
 
 impl Lighting {
     pub fn new(gpu: Rc<Gpu>, anti_aliasing: AntiAliasing) -> Result<Self> {
-        let shadow = Image::new(
-            gpu.clone(),
-            SHADOW_EXTENT,
-            DEPTH_FORMAT,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-            subresource(vk::ImageAspectFlags::DEPTH),
-        )
-        .context("create Vulkan lighting shadow map")?;
         let (environment, upload) = EnvironmentUpload::new(gpu.clone())?;
         let inputs = Inputs::new(gpu.clone()).context("allocate Vulkan lighting inputs")?;
-        let bindings = Bindings::new(gpu.clone(), &inputs, &shadow, &environment)
+        let bindings = Bindings::new(gpu.clone(), &inputs, &environment)
             .context("allocate Vulkan lighting descriptor bindings")?;
-        let shadow_pipeline = geometry_pipeline(gpu.clone(), &bindings, true, AntiAliasing::Off)
-            .context("create Vulkan shadow pipeline")?;
-        let shade_pipeline = geometry_pipeline(gpu.clone(), &bindings, false, anti_aliasing)
-            .context("create Vulkan HDR lighting pipeline")?;
+        let shadows = Shadows::new(&gpu, &bindings)?;
+        let shade_pipeline =
+            geometry_pipeline(gpu.clone(), &bindings, GeometryPass::Shade, anti_aliasing)
+                .context("create Vulkan HDR lighting pipeline")?;
         Ok(Self {
             target: None,
-            shadow_pipeline,
+            shadows,
             shade_pipeline,
+            sky_pipeline: None,
+            surface_pipelines: None,
+            world_guide_pipeline: None,
+            particle_pipeline: None,
+            sprite_pipelines: [None, None],
+            materials: None,
             bindings,
             inputs,
-            shadow,
             environment,
             environment_upload: Some(upload),
             environment_submitted: false,
@@ -99,7 +115,31 @@ impl Lighting {
         extent: vk::Extent2D,
         format: vk::SurfaceFormatKHR,
         frame: LightingFrame<'_>,
+        environment_view: Option<vk::ImageView>,
     ) -> Result<()> {
+        self.shadows
+            .prepare(&self.gpu, &mut self.bindings, &frame)?;
+        self.bindings
+            .set_environment(environment_view.unwrap_or(self.environment.map.view));
+        if frame.shows_sky() && self.sky_pipeline.is_none() {
+            self.sky_pipeline = Some(
+                Pipeline::without_depth_access(
+                    self.gpu.clone(),
+                    &[self.bindings.uniform_layout, self.bindings.shade_layout],
+                    Graphics {
+                        shader: include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv")),
+                        vertex: c"vs_sky",
+                        fragment: Some(c"fs_sky"),
+                        input: vk::PipelineVertexInputStateCreateInfo::default(),
+                        colors: &[HDR_FORMAT],
+                        depth: true,
+                        blend: Blend::Replace,
+                        anti_aliasing: self.anti_aliasing,
+                    },
+                )
+                .context("create Vulkan HDR sky pipeline")?,
+            );
+        }
         if self.target.is_none() {
             let hdr = Image::new(
                 self.gpu.clone(),
@@ -109,20 +149,11 @@ impl Lighting {
                 subresource(vk::ImageAspectFlags::COLOR),
             )
             .context("create Vulkan HDR lighting target")?;
-            let multisampled_hdr =
-                multisample::color_image(self.gpu.clone(), extent, HDR_FORMAT, self.anti_aliasing)?;
-            let resolve = Pipeline::new(
+            let resolve = fullscreen_pipeline(
                 self.gpu.clone(),
                 &[self.bindings.uniform_layout, self.bindings.resolve_layout],
-                Graphics {
-                    shader: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.spv")),
-                    vertex: c"vs_resolve",
-                    fragment: Some(c"fs_resolve"),
-                    input: vk::PipelineVertexInputStateCreateInfo::default(),
-                    color: Some(format.format),
-                    depth: false,
-                    anti_aliasing: AntiAliasing::Off,
-                },
+                format.format,
+                c"fs_resolve",
             )
             .context("create Vulkan tone-map resolve pipeline")?;
             self.bindings.set_hdr(hdr.view);
@@ -130,9 +161,43 @@ impl Lighting {
                 extent,
                 format,
                 hdr,
-                multisampled_hdr,
+                multisampled_hdr: None,
                 resolve,
+                bloom: None,
+                ao_position: None,
+                ao_depth: None,
+                ao_bloom: AliasState::Untried,
+                ao_depth_msaa: AliasState::Untried,
+                solid_overlay: None,
+                glyph_overlay: None,
+                image_overlay: None,
             });
+        }
+        Ok(())
+    }
+
+    pub fn prepare_effects(&mut self, frame: LightingFrame<'_>, plan: &LightingPlan) -> Result<()> {
+        if frame.uses_ao() && self.surface_pipelines.is_none() {
+            self.surface_pipelines = Some(SurfacePipelines::new(
+                self.gpu.clone(),
+                &self.bindings,
+                self.anti_aliasing,
+            )?);
+        }
+        self.target
+            .as_mut()
+            .expect("lighting target was prepared")
+            .prepare_effects(&self.gpu, &self.bindings, frame, plan)
+    }
+
+    pub(crate) fn upload_inputs(
+        &self,
+        mut frame: LightingFrame<'_>,
+        format: vk::SurfaceFormatKHR,
+        inputs: LightingInputs,
+    ) -> Result<()> {
+        if !inputs.uploads_flat_vertices() {
+            frame.vertices = &[];
         }
         self.inputs
             .write(frame, needs_srgb_encoding(format))
@@ -143,92 +208,258 @@ impl Lighting {
         self.environment_submitted = true;
     }
 
+    pub fn retire_texture(&mut self, texture: TextureHandle, array_view: Option<vk::ImageView>) {
+        if array_view == Some(self.bindings.environment_view) {
+            self.bindings.set_environment(self.environment.map.view);
+        }
+        if let Some(materials) = &mut self.materials {
+            materials.remove(texture);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cached_material_sets(&self) -> usize {
+        self.materials.as_ref().map_or(0, Materials::cached_sets)
+    }
+
     pub fn record(
         &self,
         cmd: vk::CommandBuffer,
         output: DrawTarget<'_>,
         frame: Frame<'_>,
         timer: PassTimer<'_>,
+        streams: DrawStreams<'_>,
+        fxaa: Option<&Fxaa>,
     ) {
         let device = &self.gpu.device;
         if let Some(upload) = &self.environment_upload {
-            upload.record(device, cmd, self.environment.handle);
+            upload.record(device, cmd, &self.environment);
         }
-        let vertices = frame
-            .lighting
-            .expect("lighting frame was selected")
-            .vertices
-            .len() as u32;
+        let lighting = frame.lighting.expect("lighting frame was selected");
+        let sky = lighting.shows_sky().then(|| {
+            self.sky_pipeline
+                .as_ref()
+                .expect("sky pipeline was prepared")
+        });
+        let vertices = lighting.vertices.len() as u32;
         let target = self.target.as_ref().expect("lighting target was prepared");
-        let offscreen = output.offscreen();
-        for (stage, planned) in lighting_steps(offscreen) {
-            if stage == LightingStage::Readback && matches!(output.destination, Destination::Retain)
-            {
-                continue;
-            }
-            let mut barriers = [vk::ImageMemoryBarrier2::default(); 5];
+        let bloom = lighting
+            .uses_bloom()
+            .then(|| target.bloom.as_ref().expect("bloom target was prepared"));
+        let surface = lighting.uses_ao().then(|| {
+            target
+                .ao_position
+                .as_ref()
+                .expect("SSAO positions were prepared")
+        });
+        let surface_pipelines = surface.map(|_| {
+            self.surface_pipelines
+                .as_ref()
+                .expect("SSAO pipelines were prepared")
+        });
+        let materials = streams.material_streams.map(|buffers| {
+            (
+                self.materials
+                    .as_ref()
+                    .expect("HDR material resources were prepared"),
+                buffers,
+            )
+        });
+        for (stage, planned) in streams.plan.steps() {
+            let mut barriers = [vk::ImageMemoryBarrier2::default(); 7];
             let mut count = 0;
             for transition in planned {
-                if transition.after != zeph_rhi::Usage::TransferDestination {
-                    barriers[count] = self.barrier(transition, output, target);
-                    count += 1;
+                if matches!(
+                    transition.after,
+                    Usage::Upload | Usage::Vertex | Usage::Uniform | Usage::TransferDestination
+                ) {
+                    continue;
                 }
-            }
-            if stage == LightingStage::Shade
-                && let Some(hdr) = &target.multisampled_hdr
-            {
-                barriers[count] = multisample::color_barrier(hdr);
+                let resource = streams
+                    .plan
+                    .resource(transition.resource)
+                    .expect("lighting graph image has a Vulkan binding");
+                barriers[count] = match resource {
+                    LightingResource::FxaaSource => fxaa
+                        .expect("prepared HDR FXAA source")
+                        .transition(transition),
+                    LightingResource::Weighted(kind) => streams
+                        .oit
+                        .expect("prepared weighted HDR targets")
+                        .transition(kind, transition),
+                    _ => self.barrier(transition, resource, output, target, &lighting),
+                };
                 count += 1;
+            }
+            if surface.is_some() {
+                use vk::PipelineStageFlags2 as Stage;
+                let alias_source = match stage {
+                    LightingStage::Shade
+                        if streams.plan.resolves_msaa()
+                            && target.ao_depth_msaa == AliasState::Shared =>
+                    {
+                        Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS
+                    }
+                    LightingStage::Bloom if target.ao_bloom == AliasState::Shared => {
+                        Stage::COLOR_ATTACHMENT_OUTPUT | Stage::FRAGMENT_SHADER
+                    }
+                    _ => Stage::NONE,
+                };
+                if alias_source != Stage::NONE {
+                    effects::synchronize_alias(device, cmd, alias_source);
+                }
             }
             if count > 0 {
                 let info = vk::DependencyInfo::default().image_memory_barriers(&barriers[..count]);
                 unsafe { device.cmd_pipeline_barrier2(cmd, &info) };
             }
             let (index, pipeline, extent, color, depth, sampled) = match stage {
-                LightingStage::Shadow => (
-                    0,
-                    &self.shadow_pipeline,
-                    SHADOW_EXTENT,
-                    None,
-                    Some(multisample::depth_attachment(
-                        self.shadow.view,
-                        vk::AttachmentStoreOp::STORE,
-                    )),
-                    None,
-                ),
+                LightingStage::Upload => continue,
+                LightingStage::Cull => unreachable!("Vulkan uses CPU visibility"),
+                LightingStage::Shadow | LightingStage::LocalShadow => {
+                    self.record_shadow(
+                        cmd,
+                        timer,
+                        &lighting,
+                        materials,
+                        &streams,
+                        stage == LightingStage::LocalShadow,
+                    );
+                    continue;
+                }
+                LightingStage::Surface => {
+                    let surface = surface.expect("SSAO graph requires a surface target");
+                    (
+                        // Keep the query range contiguous when bloom is disabled.
+                        3 + u32::from(bloom.is_some()),
+                        &surface_pipelines
+                            .expect("SSAO graph requires a surface pipeline")
+                            .surface,
+                        output.extent,
+                        Some(multisample::color_attachment(surface.view, None, [0.0; 4])),
+                        Some(multisample::depth_attachment(
+                            target
+                                .ao_depth
+                                .as_ref()
+                                .expect("SSAO depth was prepared")
+                                .view,
+                            vk::AttachmentStoreOp::DONT_CARE,
+                        )),
+                        None,
+                    )
+                }
                 LightingStage::Shade => (
                     1,
-                    &self.shade_pipeline,
+                    surface_pipelines.map_or(&self.shade_pipeline, |pipelines| &pipelines.shade),
                     output.extent,
-                    Some(multisample::color_attachment(
-                        target.hdr.view,
-                        target.multisampled_hdr.as_ref(),
-                        frame.clear,
-                    )),
+                    Some(if let Some(oit) = streams.oit {
+                        oit.opaque_attachment(lighting.shade_clear(frame.clear))
+                    } else {
+                        multisample::color_attachment(
+                            target.hdr.view,
+                            streams.plan.resolves_msaa().then(|| {
+                                target
+                                    .multisampled_hdr
+                                    .as_ref()
+                                    .expect("prepared multisample HDR color")
+                            }),
+                            lighting.shade_clear(frame.clear),
+                        )
+                    }),
                     Some(multisample::depth_attachment(
                         output.raster.depth.view,
-                        vk::AttachmentStoreOp::DONT_CARE,
+                        if streams.oit.is_some() || output.samples_depth() {
+                            vk::AttachmentStoreOp::STORE
+                        } else {
+                            vk::AttachmentStoreOp::DONT_CARE
+                        },
                     )),
                     Some(self.bindings.shade),
                 ),
+                LightingStage::WeightedAccumulation => {
+                    let oit = streams.oit.expect("prepared weighted HDR targets");
+                    let indexed = streams
+                        .indexed
+                        .expect("weighted HDR requires indexed geometry");
+                    let sets = [
+                        self.bindings.uniform,
+                        self.bindings.shade,
+                        self.bindings.surface,
+                    ];
+                    let count = 2 + usize::from(surface.is_some());
+                    oit.accumulate(device, cmd, &output.raster.depth, || {
+                        self.record_indexed_blend(
+                            cmd,
+                            GeometryPass::shade(surface.is_some()),
+                            &sets[..count],
+                            indexed,
+                            true,
+                        );
+                    });
+                    continue;
+                }
+                LightingStage::WeightedResolve => {
+                    streams.oit.expect("prepared weighted HDR targets").resolve(
+                        device,
+                        cmd,
+                        target.hdr.view,
+                    );
+                    timer.end(1);
+                    continue;
+                }
+                LightingStage::Bloom => {
+                    let bloom = bloom.expect("bloom graph requires a filter target");
+                    (
+                        3,
+                        &bloom.filter,
+                        bloom.extent,
+                        Some(fullscreen_attachment(bloom.image.view)),
+                        None,
+                        Some(self.bindings.resolve),
+                    )
+                }
                 LightingStage::ToneMap => (
                     2,
-                    &target.resolve,
+                    bloom.map_or(&target.resolve, |bloom| &bloom.resolve),
                     output.extent,
-                    Some(
-                        vk::RenderingAttachmentInfo::default()
-                            .image_view(output.color_view)
-                            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                            .store_op(vk::AttachmentStoreOp::STORE),
-                    ),
+                    Some(fullscreen_attachment(
+                        fxaa.map_or(output.color_view, |fxaa| fxaa.image.view),
+                    )),
                     None,
                     Some(self.bindings.resolve),
                 ),
+                LightingStage::Fxaa => {
+                    fxaa.expect("prepared HDR FXAA filter").record(
+                        device,
+                        cmd,
+                        output.color_view,
+                        true,
+                        || {
+                            self.record_overlays(cmd, frame.draws, &streams);
+                        },
+                    );
+                    timer.end(2);
+                    continue;
+                }
                 LightingStage::Present => continue,
+                LightingStage::Ascii => {
+                    output
+                        .ascii
+                        .expect("prepared ASCII output")
+                        .record(device, cmd);
+                    continue;
+                }
                 LightingStage::Readback => {
                     output.copy_to_host(device, cmd);
                     continue;
+                }
+                LightingStage::TemporalResolve
+                | LightingStage::TemporalCompose
+                | LightingStage::TemporalDepthCopy
+                | LightingStage::TemporalLayers
+                | LightingStage::MotionReproject
+                | LightingStage::MotionDisplay => {
+                    unreachable!("Vulkan uses the non-temporal lighting graph")
                 }
             };
             let area = vk::Rect2D::default().extent(extent);
@@ -243,71 +474,187 @@ impl Lighting {
             if let Some(depth) = &depth {
                 info = info.depth_attachment(depth);
             }
-            let sets = [self.bindings.uniform, sampled.unwrap_or_default()];
-            let set_count = 1 + usize::from(sampled.is_some());
-            let resolve = matches!(stage, LightingStage::ToneMap);
+            let extra_sampled = match stage {
+                LightingStage::Shade if surface.is_some() => Some(self.bindings.surface),
+                LightingStage::ToneMap if bloom.is_some() => Some(self.bindings.bloom),
+                _ => None,
+            };
+            let sets = [
+                self.bindings.uniform,
+                sampled.unwrap_or_default(),
+                extra_sampled.unwrap_or_default(),
+            ];
+            let set_count =
+                1 + usize::from(sampled.is_some()) + usize::from(extra_sampled.is_some());
+            let fullscreen = matches!(stage, LightingStage::Bloom | LightingStage::ToneMap);
+            let shade = GeometryPass::shade(surface.is_some());
             timer.start(index);
             unsafe {
                 device.cmd_begin_rendering(cmd, &info);
                 device.cmd_set_viewport(cmd, 0, &[viewport]);
                 device.cmd_set_scissor(cmd, 0, &[area]);
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.handle);
-                device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    pipeline.layout,
-                    0,
-                    &sets[..set_count],
-                    &[],
-                );
-                if !resolve {
-                    device.cmd_bind_vertex_buffers(
+                if stage == LightingStage::Shade
+                    && let Some(sky) = sky
+                {
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, sky.handle);
+                    device.cmd_bind_descriptor_sets(
                         cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        sky.layout,
                         0,
-                        &[self.inputs.buffer.handle()],
-                        &[VERTEX_OFFSET],
+                        &sets[..2],
+                        &[],
                     );
+                    device.cmd_draw(cmd, 3, 1, 0, 0);
                 }
-                device.cmd_draw(cmd, if resolve { 3 } else { vertices }, 1, 0, 0);
+                if fullscreen || streams.indexed.is_none() {
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.handle);
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline.layout,
+                        0,
+                        &sets[..set_count],
+                        &[],
+                    );
+                    if !fullscreen {
+                        device.cmd_bind_vertex_buffers(
+                            cmd,
+                            0,
+                            &[self.inputs.buffer.handle()],
+                            &[VERTEX_OFFSET],
+                        );
+                    }
+                    device.cmd_draw(cmd, if fullscreen { 3 } else { vertices }, 1, 0, 0);
+                }
+                let pass = match stage {
+                    LightingStage::Surface => Some(GeometryPass::Surface),
+                    LightingStage::Shade => Some(shade),
+                    _ => None,
+                };
+                if let Some(pass) = pass {
+                    if let Some((materials, buffers)) = materials {
+                        materials.record_batch(cmd, pass, &sets[..set_count], buffers, false, 0);
+                    }
+                    self.record_indexed(cmd, pass, &sets[..set_count], &streams, 0);
+                }
+                if stage == LightingStage::Shade {
+                    self.record_opaque_sprites(cmd, frame.draws, &streams);
+                    self.record_world_guides(cmd, frame.draws, &streams);
+                    if streams.oit.is_none() {
+                        self.record_blended(cmd, shade, frame.draws, &sets[..set_count], &streams);
+                    }
+                }
+                if stage == LightingStage::ToneMap && fxaa.is_none() {
+                    self.record_overlays(cmd, frame.draws, &streams);
+                }
                 device.cmd_end_rendering(cmd);
             }
-            timer.end(index);
+            if !(stage == LightingStage::ToneMap && fxaa.is_some()
+                || stage == LightingStage::Shade && streams.oit.is_some())
+            {
+                timer.end(index);
+            }
         }
     }
 
     fn barrier(
         &self,
         transition: &Transition,
+        resource: LightingResource,
         output: DrawTarget<'_>,
         target: &Target,
+        frame: &LightingFrame<'_>,
     ) -> vk::ImageMemoryBarrier2<'static> {
         use vk::{
             AccessFlags2 as Access, ImageAspectFlags as Aspect, PipelineStageFlags2 as Stage,
         };
 
-        let resource = lighting_resource(output.offscreen(), transition.resource)
-            .expect("lighting graph resource has a Vulkan binding");
         let (image, aspect) = match resource {
-            LightingResource::Shadow => (self.shadow.handle, Aspect::DEPTH),
+            LightingResource::Shadow => {
+                (self.shadows.directional(frame).image.handle, Aspect::DEPTH)
+            }
+            LightingResource::LocalShadow => (self.shadows.local().image.handle, Aspect::DEPTH),
             LightingResource::Hdr => (target.hdr.handle, Aspect::COLOR),
-            LightingResource::Depth => (output.raster.depth.handle, Aspect::DEPTH),
-            LightingResource::Environment => (self.environment.handle, Aspect::COLOR),
+            LightingResource::MultisampledHdr => {
+                return multisample::color_barrier(
+                    target
+                        .multisampled_hdr
+                        .as_ref()
+                        .expect("prepared multisample HDR color"),
+                );
+            }
+            LightingResource::Bloom => (
+                target
+                    .bloom
+                    .as_ref()
+                    .expect("bloom graph requires a filter target")
+                    .image
+                    .handle,
+                Aspect::COLOR,
+            ),
+            LightingResource::Depth => return output.depth_transition(transition),
+            LightingResource::SurfacePosition => (
+                target
+                    .ao_position
+                    .as_ref()
+                    .expect("SSAO graph requires a surface target")
+                    .handle,
+                Aspect::COLOR,
+            ),
+            LightingResource::SurfaceDepth => (
+                target
+                    .ao_depth
+                    .as_ref()
+                    .expect("SSAO graph requires a surface target")
+                    .handle,
+                Aspect::DEPTH,
+            ),
+            LightingResource::Environment => (self.environment.map.handle, Aspect::COLOR),
             LightingResource::Output => return output.image_transition(transition),
             LightingResource::Readback => unreachable!("buffer transition handled by readback"),
+            LightingResource::FxaaSource => unreachable!("FXAA source uses its own transition"),
+            LightingResource::AsciiCells => return output.ascii_transition(transition),
+            LightingResource::Weighted(_) => {
+                unreachable!("weighted images use their own transitions")
+            }
+            LightingResource::TemporalPreviousColor
+            | LightingResource::TemporalPreviousDepth
+            | LightingResource::IndexedMotion
+            | LightingResource::MotionVectors
+            | LightingResource::TemporalCompositionDepth
+            | LightingResource::TemporalColor => {
+                unreachable!("Vulkan uses the non-temporal lighting graph")
+            }
         };
         let (old_layout, mut src_stage, mut src_access) = image_scope(transition.before);
         let (layout, dst_stage, dst_access) = image_scope(Some(transition.after));
         if transition.before.is_none() {
             // These allocations survive the discard at the start of the next lighting frame.
-            if matches!(resource, LightingResource::Shadow | LightingResource::Depth) {
+            if matches!(
+                resource,
+                LightingResource::Shadow
+                    | LightingResource::LocalShadow
+                    | LightingResource::SurfaceDepth
+            ) {
                 src_stage |= Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS;
                 src_access |= Access::DEPTH_STENCIL_ATTACHMENT_WRITE;
             }
-            if matches!(resource, LightingResource::Hdr) {
+            if matches!(
+                resource,
+                LightingResource::Hdr | LightingResource::Bloom | LightingResource::SurfacePosition
+            ) {
                 src_stage |= Stage::COLOR_ATTACHMENT_OUTPUT;
                 src_access |= Access::COLOR_ATTACHMENT_WRITE;
             }
-            if matches!(resource, LightingResource::Shadow | LightingResource::Hdr) {
+            if matches!(
+                resource,
+                LightingResource::Shadow
+                    | LightingResource::LocalShadow
+                    | LightingResource::Hdr
+                    | LightingResource::Bloom
+                    | LightingResource::SurfacePosition
+            ) {
                 src_stage |= Stage::FRAGMENT_SHADER;
                 src_access |= Access::SHADER_SAMPLED_READ;
             }
@@ -330,10 +677,56 @@ impl Lighting {
     }
 }
 
+fn fullscreen_pipeline(
+    gpu: Rc<Gpu>,
+    layouts: &[vk::DescriptorSetLayout],
+    format: vk::Format,
+    fragment: &CStr,
+) -> Result<Pipeline> {
+    Pipeline::new(
+        gpu,
+        layouts,
+        Graphics {
+            shader: include_bytes!(concat!(env!("OUT_DIR"), "/tonemap.spv")),
+            vertex: c"vs_resolve",
+            fragment: Some(fragment),
+            input: vk::PipelineVertexInputStateCreateInfo::default(),
+            colors: &[format],
+            depth: false,
+            blend: Blend::Replace,
+            anti_aliasing: AntiAliasing::Off,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum GeometryPass {
+    Shadow,
+    ShadowFar,
+    LocalShadow,
+    Shade,
+    Surface,
+    ShadeAo,
+}
+
+impl GeometryPass {
+    fn shade(ao: bool) -> Self {
+        if ao { Self::ShadeAo } else { Self::Shade }
+    }
+
+    fn is_shadow(self) -> bool {
+        matches!(self, Self::Shadow | Self::ShadowFar | Self::LocalShadow)
+    }
+
+    fn is_shade(self) -> bool {
+        matches!(self, Self::Shade | Self::ShadeAo)
+    }
+}
+
 fn geometry_pipeline(
     gpu: Rc<Gpu>,
     bindings: &Bindings,
-    shadow: bool,
+    pass: GeometryPass,
     anti_aliasing: AntiAliasing,
 ) -> Result<Pipeline> {
     let vertex = [vk::VertexInputBindingDescription::default()
@@ -366,18 +759,42 @@ fn geometry_pipeline(
             vk::Format::R32_SFLOAT,
             std::mem::offset_of!(LightingVertex, roughness),
         ),
+        attr(
+            4,
+            vk::Format::R32_SFLOAT,
+            std::mem::offset_of!(LightingVertex, emission),
+        ),
     ];
-    let layouts = [bindings.uniform_layout, bindings.shade_layout];
-    let (vertex_name, fragment, color, layout_count, attribute_count) = if shadow {
-        (c"vs_shadow", None, None, 1, 1)
-    } else {
-        (
+    let layouts = [
+        bindings.uniform_layout,
+        bindings.shade_layout,
+        bindings.sampled_layout,
+    ];
+    let (vertex_name, fragment, color, layout_count, attribute_count) = match pass {
+        GeometryPass::Shadow => (c"vs_shadow", None, None, 1, 1),
+        GeometryPass::ShadowFar => (c"vs_shadow_far", None, None, 1, 1),
+        GeometryPass::LocalShadow => (c"vs_local_shadow", None, None, 1, 1),
+        GeometryPass::Shade => (
             c"vs_lit",
             Some(c"fs_lit"),
             Some(HDR_FORMAT),
             2,
             attributes.len(),
-        )
+        ),
+        GeometryPass::Surface => (
+            c"vs_lit",
+            Some(c"fs_surface"),
+            Some(HDR_FORMAT),
+            1,
+            attributes.len(),
+        ),
+        GeometryPass::ShadeAo => (
+            c"vs_lit",
+            Some(c"fs_lit_ao"),
+            Some(HDR_FORMAT),
+            3,
+            attributes.len(),
+        ),
     };
     Pipeline::new(
         gpu,
@@ -389,21 +806,10 @@ fn geometry_pipeline(
             input: vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&vertex)
                 .vertex_attribute_descriptions(&attributes[..attribute_count]),
-            color,
+            colors: color.as_slice(),
             depth: true,
+            blend: Blend::Replace,
             anti_aliasing,
         },
     )
-}
-
-fn needs_srgb_encoding(format: vk::SurfaceFormatKHR) -> bool {
-    format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-        && !matches!(
-            format.format,
-            vk::Format::B8G8R8A8_SRGB
-                | vk::Format::R8G8B8A8_SRGB
-                | vk::Format::A8B8G8R8_SRGB_PACK32
-                | vk::Format::R8G8B8_SRGB
-                | vk::Format::B8G8R8_SRGB
-        )
 }

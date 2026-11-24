@@ -1,0 +1,687 @@
+mod import;
+mod index;
+mod jobs;
+mod picker;
+mod relocation;
+mod runtime_move;
+mod source;
+mod thumbnail;
+mod view;
+mod watch;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod watch_tests;
+
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc::TryRecvError},
+};
+
+use anyhow::{Context, Result, ensure};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use zeph_asset::{AssetId, AssetKind, ContentHash};
+
+pub(super) use import::ImportRequest;
+pub(super) use picker::AssetPicker;
+pub(super) use relocation::MoveRequest;
+
+use index::{DependencyDetail, Index};
+use jobs::{Job, JobKind, JobResult};
+
+const MAX_QUERY: usize = 256;
+const MAX_PAGE: usize = 200;
+const MAX_DETAIL: usize = 64;
+const THUMBNAILS: usize = 24;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BrowserKind {
+    Mesh,
+    Texture,
+    Animation,
+    Environment,
+    Audio,
+    Script,
+    Plugin,
+    RuntimeUi,
+    Source,
+    Cooked,
+}
+
+impl BrowserKind {
+    const ALL: [Self; 10] = [
+        Self::Mesh,
+        Self::Texture,
+        Self::Animation,
+        Self::Environment,
+        Self::Audio,
+        Self::Script,
+        Self::Plugin,
+        Self::RuntimeUi,
+        Self::Source,
+        Self::Cooked,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mesh => "Mesh",
+            Self::Texture => "Texture",
+            Self::Animation => "Animation",
+            Self::Environment => "HDR Environment",
+            Self::Audio => "Audio",
+            Self::Script => "Script",
+            Self::Plugin => "Plugin",
+            Self::RuntimeUi => "Runtime UI",
+            Self::Source => "Other source",
+            Self::Cooked => "Unrecognized cooked asset",
+        }
+    }
+
+    fn is_cooked(self) -> bool {
+        matches!(
+            self,
+            Self::Mesh | Self::Texture | Self::Animation | Self::Environment
+        )
+    }
+
+    fn accepts_import(self, path: &Path) -> bool {
+        matches!(
+            (self, source::extension(path).as_str()),
+            (Self::Mesh, "gltf" | "glb")
+                | (Self::Texture, "ktx2")
+                | (Self::Animation, "json" | "gltf" | "glb")
+                | (Self::Environment, "hdr")
+        )
+    }
+}
+
+impl From<AssetKind> for BrowserKind {
+    fn from(kind: AssetKind) -> Self {
+        match kind {
+            AssetKind::Mesh => Self::Mesh,
+            AssetKind::Texture => Self::Texture,
+            AssetKind::Animation => Self::Animation,
+            AssetKind::Environment => Self::Environment,
+        }
+    }
+}
+
+pub(super) struct AssetBrowser {
+    root: PathBuf,
+    index: Arc<Index>,
+    job: Option<Job>,
+    signal: Option<Arc<watch::Signal>>,
+    watcher: Option<notify::RecommendedWatcher>,
+    watch_warning: Option<String>,
+    scan_generation: u64,
+    import_owner: Option<&'static str>,
+    outcome: Outcome,
+    query: String,
+    kind: Option<BrowserKind>,
+    visible: Vec<usize>,
+    selected: Option<PathBuf>,
+    select_after_scan: Option<PathBuf>,
+    thumbnails: VecDeque<ThumbnailEntry>,
+    attempted_thumbnail: Option<(PathBuf, ContentHash)>,
+    form: view::ImportForm,
+    move_form: Option<(AssetId, String)>,
+    move_warning: Option<String>,
+    #[cfg(test)]
+    drawn_rows: usize,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", content = "message", rename_all = "snake_case")]
+enum Outcome {
+    Ready,
+    Imported(String),
+    Moved(String),
+    Cancelled,
+    Failed(String),
+}
+
+struct ThumbnailEntry {
+    thumbnail: thumbnail::Thumbnail,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl AssetBrowser {
+    #[cfg(test)]
+    pub fn new(root: &Path) -> Self {
+        Self::open(root, None)
+    }
+
+    pub fn watched(root: &Path, repaint: Option<egui::Context>) -> Self {
+        Self::open(root, Some(watch::Signal::new(repaint)))
+    }
+
+    fn open(root: &Path, signal: Option<Arc<watch::Signal>>) -> Self {
+        let mut browser = Self::with_index(root, Index::default());
+        browser.signal = signal;
+        if let Err(error) = browser.refresh() {
+            browser.failure(error);
+        }
+        browser
+    }
+
+    fn with_index(root: &Path, index: Index) -> Self {
+        let mut browser = Self {
+            root: root.into(),
+            index: Arc::new(index),
+            job: None,
+            signal: None,
+            watcher: None,
+            watch_warning: None,
+            scan_generation: 0,
+            import_owner: None,
+            outcome: Outcome::Ready,
+            query: String::new(),
+            kind: None,
+            visible: Vec::new(),
+            selected: None,
+            select_after_scan: None,
+            thumbnails: VecDeque::new(),
+            attempted_thumbnail: None,
+            form: view::ImportForm::default(),
+            move_form: None,
+            move_warning: None,
+            #[cfg(test)]
+            drawn_rows: 0,
+        };
+        browser.rebuild_visible();
+        browser
+    }
+
+    #[cfg(test)]
+    pub(super) fn scale_fixture(count: usize) -> Result<Self> {
+        Ok(Self::with_index(
+            Path::new(""),
+            Index::scale_fixture(count)?,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn scale_stats(&self) -> (usize, usize, usize) {
+        (
+            self.visible.len(),
+            self.drawn_rows,
+            self.index.retained_bytes_estimate,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn scale_selected(&self) -> Option<&Path> {
+        self.selected.as_deref()
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let Some(job) = &self.job else {
+            return self.refresh_if_changed();
+        };
+        let mut result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Asset worker stopped")),
+        };
+        let job = self.job.take().expect("active job");
+        self.import_owner = None;
+        if let Ok(JobResult::Scanned { watcher, .. }) = &mut result
+            && let Some(result) = watcher.take()
+        {
+            match result {
+                Ok(watcher) => {
+                    self.watcher = Some(watcher);
+                    self.watch_warning = None;
+                }
+                Err(error) => {
+                    self.watch_warning = Some(format!("{error:#}"));
+                }
+            }
+        }
+        if job.progress.cancelled() {
+            self.outcome = Outcome::Cancelled;
+            return true;
+        }
+        match result {
+            Ok(JobResult::Scanned {
+                index: Ok(index), ..
+            }) => {
+                self.scan_generation = self.scan_generation.saturating_add(1);
+                let selected_id = self.selected_index().and_then(|row| {
+                    let file = &self.index.files[row];
+                    let id = file.id.as_ref()?;
+                    self.index
+                        .movable(row)
+                        .then_some((id, file.kind.is_cooked()))
+                });
+                let selected = if let Some(path) = self.select_after_scan.take() {
+                    Some(path)
+                } else if let Some((id, cooked)) = selected_id {
+                    index
+                        .move_row(id, cooked)
+                        .map(|row| index.files[row].path.clone())
+                } else {
+                    self.selected.take()
+                };
+                self.selected = selected.filter(|path| index.find(path).is_some());
+                self.index = index;
+                self.rebuild_visible();
+                self.attempted_thumbnail = None;
+                self.queue_selected_thumbnail();
+            }
+            Ok(JobResult::Imported(import)) => match import.install() {
+                Ok(id) => {
+                    self.select_after_scan = Some(Path::new("assets").join(id.relative_path()));
+                    if let Err(error) = self.refresh() {
+                        self.failure(error);
+                    } else {
+                        self.outcome = Outcome::Imported(id.to_string());
+                    }
+                }
+                Err(error) => self.failure(error),
+            },
+            Ok(JobResult::Moved(moved)) => match moved.install() {
+                Ok((id, destination, warning)) => {
+                    self.select_after_scan = Some(destination);
+                    self.move_warning = warning;
+                    if let Err(error) = self.refresh() {
+                        self.failure(error);
+                    } else {
+                        self.outcome = Outcome::Moved(id.to_string());
+                    }
+                }
+                Err(error) => self.failure(error),
+            },
+            Ok(JobResult::Thumbnail(thumbnail)) => {
+                if self.thumbnails.len() == THUMBNAILS {
+                    self.thumbnails.pop_front();
+                }
+                self.thumbnails.push_back(ThumbnailEntry {
+                    thumbnail,
+                    texture: None,
+                });
+                self.queue_selected_thumbnail();
+            }
+            Ok(JobResult::Scanned {
+                index: Err(error), ..
+            })
+            | Err(error) => self.failure(error),
+        }
+        true
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub fn meshes(&self) -> &Arc<[AssetId]> {
+        &self.index.meshes
+    }
+
+    pub fn animations(&self) -> &Arc<[AssetId]> {
+        &self.index.animations
+    }
+
+    pub fn environments(&self) -> &Arc<[AssetId]> {
+        &self.index.environments
+    }
+
+    pub fn textures(&self) -> &Arc<[AssetId]> {
+        &self.index.textures
+    }
+
+    pub fn refresh(&mut self) -> Result<()> {
+        ensure!(self.job.is_none(), "An asset job is already running");
+        let changes = self
+            .signal
+            .as_ref()
+            .and_then(|signal| signal.take(false))
+            .unwrap_or_default();
+        self.start_scan(changes, true)?;
+        self.outcome = Outcome::Ready;
+        Ok(())
+    }
+
+    fn refresh_if_changed(&mut self) -> bool {
+        let Some(changes) = self.signal.as_ref().and_then(|signal| signal.take(true)) else {
+            return false;
+        };
+        if let Err(error) = self.start_scan(changes, false) {
+            self.failure(error);
+        }
+        true
+    }
+
+    fn start_scan(&mut self, changes: watch::Changes, explicit: bool) -> Result<()> {
+        let root = self.root.clone();
+        let previous = self.index.clone();
+        let watch = self
+            .signal
+            .as_ref()
+            .filter(|_| {
+                changes.rearm
+                    || (explicit && (self.watcher.is_none() || self.watch_warning.is_some()))
+            })
+            .cloned();
+        let changes = Arc::new(changes);
+        let worker_changes = changes.clone();
+        let job = Job::start(JobKind::Scan, move |progress| {
+            let watcher = watch.map(|signal| watch::subscribe(&root, signal));
+            let index = index::scan(&root, &previous, &worker_changes, progress).map(Arc::new);
+            Ok(JobResult::Scanned { index, watcher })
+        });
+        self.job = Some(match job {
+            Ok(job) => job,
+            Err(error) => {
+                if let Some(signal) = &self.signal {
+                    signal.queue(Arc::unwrap_or_clone(changes));
+                }
+                return Err(error);
+            }
+        });
+        Ok(())
+    }
+
+    pub fn repaint_context(&self) -> Option<egui::Context> {
+        self.signal.as_ref().and_then(|signal| signal.context())
+    }
+
+    pub fn start_import(&mut self, request: ImportRequest) -> Result<()> {
+        ensure!(self.job.is_none(), "An asset job is already running");
+        request.validate()?;
+        let root = self.root.clone();
+        self.job = Some(Job::start(JobKind::Import, move |progress| {
+            Ok(JobResult::Imported(import::stage(
+                &root, request, progress,
+            )?))
+        })?);
+        self.outcome = Outcome::Ready;
+        Ok(())
+    }
+
+    pub fn start_move(&mut self, request: MoveRequest) -> Result<()> {
+        ensure!(self.job.is_none(), "An asset job is already running");
+        request.validate()?;
+        let cooked = request.is_cooked();
+        let row = self.index.move_row(&request.id, cooked).with_context(|| {
+            format!(
+                "Asset {} has no usable indexed file. Refresh the browser.",
+                request.id
+            )
+        })?;
+        let file = &self.index.files[row];
+        let file = file.clone();
+        let root = self.root.clone();
+        self.job = Some(Job::start(JobKind::Move, move |progress| {
+            let moved = if cooked {
+                let hash = file.hash.context("Cooked asset has no content hash")?;
+                relocation::stage(&root, &file.path, hash, request, progress)?
+            } else {
+                relocation::stage_runtime(&root, &file, request, progress)?
+            };
+            Ok(JobResult::Moved(moved))
+        })?);
+        self.move_warning = None;
+        self.outcome = Outcome::Ready;
+        Ok(())
+    }
+
+    pub fn start_registered_import(
+        &mut self,
+        id: &'static str,
+        request: ImportRequest,
+    ) -> Result<()> {
+        self.start_import(request)?;
+        self.import_owner = Some(id);
+        Ok(())
+    }
+
+    pub fn cancel_unregistered_import(&self, available: impl FnOnce(&str) -> bool) {
+        if self.import_owner.is_some_and(|id| !available(id)) {
+            self.cancel();
+        }
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.job.as_ref().is_some_and(Job::cancel)
+    }
+
+    pub fn set_filter(&mut self, query: String, kind: Option<BrowserKind>) -> Result<()> {
+        ensure!(
+            query.len() <= MAX_QUERY,
+            "Asset search is limited to {MAX_QUERY} bytes"
+        );
+        if self.query != query || self.kind != kind {
+            self.query = query;
+            self.kind = kind;
+            self.rebuild_visible();
+        }
+        Ok(())
+    }
+
+    pub fn select(&mut self, path: Option<PathBuf>) -> Result<()> {
+        if let Some(path) = &path {
+            ensure!(
+                self.index.find(path).is_some(),
+                "Asset {} is outside the current index",
+                path.display()
+            );
+        }
+        self.select_after_scan = None;
+        if self.selected != path {
+            self.selected = path;
+            self.move_form = None;
+            self.attempted_thumbnail = None;
+            self.queue_selected_thumbnail();
+        }
+        Ok(())
+    }
+
+    pub fn inspect(&self, offset: usize, limit: usize) -> impl Serialize + '_ {
+        let selected = self.selected_index().map(|number| {
+            let file = &self.index.files[number];
+            Selected {
+                row: self.row(number),
+                error: file.error.as_deref().or(self.index.identity_error(number)),
+                dependencies: self.index.detail(number).take(MAX_DETAIL).collect(),
+                dependency_count: file.dependencies.len(),
+                thumbnail: self
+                    .thumbnail_key()
+                    .and_then(|(path, hash)| {
+                        self.thumbnails.iter().find(|entry| {
+                            entry.thumbnail.path == path && entry.thumbnail.hash == hash
+                        })
+                    })
+                    .map(|entry| entry.thumbnail.image.size),
+            }
+        });
+        Snapshot {
+            outcome: &self.outcome,
+            move_warning: self.move_warning.as_deref(),
+            job: self.job.as_ref().map(|job| JobSnapshot {
+                kind: job.kind,
+                processed: job.progress.processed(),
+                cancelling: job.progress.cancelled(),
+            }),
+            total: self.index.files.len(),
+            matched: self.visible.len(),
+            reused: self.index.reused,
+            scan_generation: self.scan_generation,
+            watcher: WatchSnapshot {
+                enabled: self.signal.is_some(),
+                active: self.watcher.is_some(),
+                pending: self.signal.as_ref().is_some_and(|signal| signal.pending()),
+                warning: self.watch_warning.as_deref(),
+            },
+            retained_bytes_estimate: self.index.retained_bytes_estimate,
+            query: &self.query,
+            kind: self.kind,
+            rows: self
+                .visible
+                .iter()
+                .skip(offset)
+                .take(limit.min(MAX_PAGE))
+                .map(|&number| self.row(number))
+                .collect(),
+            selected,
+            diagnostics: &self.index.diagnostics,
+            skipped_diagnostics: self.index.skipped_diagnostics,
+        }
+    }
+
+    fn row(&self, index: usize) -> Row<'_> {
+        let file = &self.index.files[index];
+        Row {
+            path: &file.path,
+            id: file.id.as_ref(),
+            kind: file.kind,
+            source: file.source,
+            problems: self.index.problems[index],
+        }
+    }
+
+    fn rebuild_visible(&mut self) {
+        let query = self.query.trim().replace('\\', "/").to_lowercase();
+        self.visible.clear();
+        self.visible.extend(
+            self.index
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| {
+                    self.kind.is_none_or(|kind| file.kind == kind)
+                        && file.searchable.contains(&query)
+                })
+                .map(|(row, _)| row),
+        );
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        self.selected
+            .as_deref()
+            .and_then(|path| self.index.find(path))
+    }
+
+    pub(super) fn selected_animation(&self) -> Option<&AssetId> {
+        let row = self.selected_index()?;
+        let file = &self.index.files[row];
+        if file.source
+            || file.kind != BrowserKind::Animation
+            || file.error.is_some()
+            || self.index.identity_error(row).is_some()
+        {
+            return None;
+        }
+        file.id.as_ref()
+    }
+
+    fn thumbnail_key(&self) -> Option<(&Path, ContentHash)> {
+        let row = self.selected_index()?;
+        let file = &self.index.files[row];
+        if file.source
+            || file.kind != BrowserKind::Texture
+            || file.error.is_some()
+            || self.index.identity_error(row).is_some()
+        {
+            return None;
+        }
+        Some((&file.path, file.hash?))
+    }
+
+    fn queue_selected_thumbnail(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some((path, hash)) = self.thumbnail_key() else {
+            return;
+        };
+        if let Some(slot) = self
+            .thumbnails
+            .iter()
+            .position(|entry| entry.thumbnail.path == path && entry.thumbnail.hash == hash)
+        {
+            let cached = self.thumbnails.remove(slot).expect("existing thumbnail");
+            self.thumbnails.push_back(cached);
+            return;
+        }
+        if self
+            .attempted_thumbnail
+            .as_ref()
+            .is_some_and(|(previous, expected)| previous == path && *expected == hash)
+        {
+            return;
+        }
+        let path = path.to_owned();
+        self.attempted_thumbnail = Some((path.clone(), hash));
+        let root = self.root.clone();
+        match Job::start(JobKind::Thumbnail, move |progress| {
+            Ok(JobResult::Thumbnail(thumbnail::load(
+                &root, path, hash, progress,
+            )?))
+        }) {
+            Ok(job) => self.job = Some(job),
+            Err(error) => self.failure(error),
+        }
+    }
+
+    fn failure(&mut self, error: anyhow::Error) {
+        self.outcome = Outcome::Failed(format!("{error:#}"));
+    }
+}
+
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    outcome: &'a Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    move_warning: Option<&'a str>,
+    job: Option<JobSnapshot>,
+    total: usize,
+    matched: usize,
+    reused: usize,
+    scan_generation: u64,
+    watcher: WatchSnapshot<'a>,
+    retained_bytes_estimate: usize,
+    query: &'a str,
+    kind: Option<BrowserKind>,
+    rows: Vec<Row<'a>>,
+    selected: Option<Selected<'a>>,
+    diagnostics: &'a [String],
+    skipped_diagnostics: usize,
+}
+
+#[derive(Serialize)]
+struct WatchSnapshot<'a> {
+    enabled: bool,
+    active: bool,
+    pending: bool,
+    warning: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct JobSnapshot {
+    kind: JobKind,
+    processed: usize,
+    cancelling: bool,
+}
+
+#[derive(Serialize)]
+struct Row<'a> {
+    path: &'a Path,
+    id: Option<&'a zeph_asset::AssetId>,
+    kind: BrowserKind,
+    source: bool,
+    problems: usize,
+}
+
+#[derive(Serialize)]
+struct Selected<'a> {
+    row: Row<'a>,
+    error: Option<&'a str>,
+    dependencies: Vec<DependencyDetail<'a>>,
+    dependency_count: usize,
+    thumbnail: Option<[usize; 2]>,
+}

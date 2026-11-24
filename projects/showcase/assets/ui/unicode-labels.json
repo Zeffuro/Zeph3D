@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "layer": "hud", "focus": 5 },
+    { "layer": "pause", "focus": 11 },
+    { "layer": "settings", "focus": 23 }
+  ],
+  "nodes": [
+    {
+      "id": 1, "kind": { "type": "panel" }, "style": "container",
+      "layout": { "anchor": ["stretch", "stretch"], "padding": [14, 14, 14, 14] }
+    },
+    {
+      "id": 2, "parent": 1, "kind": { "type": "panel" },
+      "layout": { "flow": "column", "clip": true, "size": [369, 168], "padding": [13, 9, 13, 9], "gap": 6 }
+    },
+    {
+      "id": 3, "parent": 2, "kind": { "type": "shaped_label" }, "style": "title", "text": "Crème brûlée · Καφές · Профиль",
+      "layout": { "anchor": ["stretch", "start"], "size": [343, 22] }
+    },
+    {
+      "id": 4, "parent": 2, "kind": { "type": "shaped_label" }, "text": "office · Café · 🐱",
+      "layout": { "anchor": ["stretch", "start"], "size": [343, 20] }
+    },
+    {
+      "id": 6, "parent": 2, "kind": { "type": "shaped_label", "wrap": true }, "style": "title",
+      "text": "La lumière du phare guide les équipages vers la côte.\nLe port reste ouvert.",
+      "layout": { "size": [207, 87], "clip": true }
+    },
+    {
+      "id": 5, "parent": 1, "kind": { "type": "button", "intent": "pause" }, "text": "PAUSE",
+      "layout": { "anchor": ["end", "start"], "size": [90, 34] }
+    },
+    {
+      "id": 10, "layer": "pause", "kind": { "type": "panel" },
+      "layout": { "anchor": ["center", "center"], "flow": "column", "clip": true, "size": [300, 158], "padding": [12, 12, 12, 12], "gap": 6 }
+    },
+    {
+      "id": 12, "parent": 10, "kind": { "type": "shaped_label" }, "style": "title", "text": "Pause · Παύση · Пауза",
+      "layout": { "anchor": ["stretch", "start"], "size": [276, 24] }
+    },
+    {
+      "id": 11, "parent": 10, "kind": { "type": "button", "intent": "resume" }, "text": "RESUME",
+      "layout": { "anchor": ["stretch", "start"], "size": [276, 40] }
+    },
+    {
+      "id": 13, "parent": 10, "kind": { "type": "button", "intent": "open_settings" }, "text": "SETTINGS",
+      "layout": { "anchor": ["stretch", "start"], "size": [276, 40] }
+    },
+    {
+      "id": 21, "layer": "settings", "kind": { "type": "panel" },
+      "layout": { "anchor": ["center", "center"], "flow": "column", "size": [360, 248], "padding": [16, 16, 16, 16], "gap": 8, "clip": true }
+    },
+    {
+      "id": 22, "parent": 21, "kind": { "type": "shaped_label" }, "text": "Player profile · Профиль", "style": "title",
+      "layout": { "anchor": ["stretch", "start"], "size": [328, 28] }
+    },
+    {
+      "id": 28, "parent": 21, "kind": { "type": "label" }, "text": "SINGLE LINE - 64 UTF-8 BYTES", "style": "hint",
+      "layout": { "anchor": ["stretch", "start"], "size": [328, 16] }
+    },
+    {
+      "id": 23, "parent": 21, "kind": { "type": "text_entry" }, "text": "CLICK OR PRESS ENTER",
+      "layout": { "anchor": ["stretch", "start"], "size": [328, 40] }
+    },
+    {
+      "id": 24, "parent": 21, "kind": { "type": "button", "intent": "accept_settings" }, "text": "APPLY",
+      "layout": { "anchor": ["stretch", "start"], "size": [328, 38] }
+    },
+    {
+      "id": 25, "parent": 21, "kind": { "type": "button", "intent": "cancel_settings" }, "text": "CANCEL",
+      "layout": { "anchor": ["stretch", "start"], "size": [328, 38] }
+    }
+  ]
+}

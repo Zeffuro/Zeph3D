@@ -4,8 +4,8 @@ use std::{
 };
 
 use super::{
-    CompiledGraph, CompiledPass, GraphError, PassId, RenderGraph, ResourceId, ResourceKind,
-    ResourceSource, TransientLifetime, Transition, Usage,
+    CompiledGraph, CompiledPass, CompiledResource, GraphError, PassId, RenderGraph, ResourceId,
+    ResourceKind, ResourceSource, TransientLifetime, Transition, Usage,
 };
 
 #[derive(Default)]
@@ -183,11 +183,14 @@ impl RenderGraph {
             .map(|resource| resource.initial_usage())
             .collect();
         let mut lifetimes: Vec<Option<TransientLifetime>> = vec![None; self.resources.len()];
+        let mut used = vec![false; self.resources.len()];
+        used[output.index] = true;
         let mut passes = Vec::with_capacity(order.len());
         for (pass_index, index) in order.into_iter().enumerate() {
             let pass = &self.passes[index];
             let mut transitions = Vec::new();
             for &(resource, after) in pass.reads.iter().chain(&pass.writes) {
+                used[resource.index] = true;
                 let before = usages[resource.index].replace(after);
                 if before != Some(after) || after.writes() {
                     transitions.push(Transition {
@@ -214,6 +217,8 @@ impl RenderGraph {
                     index,
                 },
                 name: pass.name.clone(),
+                reads: pass.reads.clone(),
+                writes: pass.writes.clone(),
                 transitions,
             });
         }
@@ -223,6 +228,23 @@ impl RenderGraph {
         CompiledGraph {
             output,
             passes,
+            resources: self
+                .resources
+                .iter()
+                .zip(used)
+                .enumerate()
+                .map(|(index, (resource, used))| {
+                    used.then(|| CompiledResource {
+                        id: ResourceId {
+                            graph: self.id,
+                            index,
+                        },
+                        name: resource.name.clone(),
+                        kind: resource.kind,
+                        initial_usage: resource.initial_usage(),
+                    })
+                })
+                .collect(),
             transient_lifetimes: lifetimes.into_iter().flatten().collect(),
         }
     }

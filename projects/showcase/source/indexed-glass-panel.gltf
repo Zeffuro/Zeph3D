@@ -1,0 +1,330 @@
+{
+  "asset": {
+    "version": "2.0"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0
+    }
+  ],
+  "meshes": [
+    {
+      "name": "Layered glass and perforated trim",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 3,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 0,
+          "material": 0
+        },
+        {
+          "attributes": {
+            "POSITION": 4,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 0,
+          "material": 1
+        },
+        {
+          "attributes": {
+            "POSITION": 5,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 0,
+          "material": 2
+        },
+        {
+          "attributes": {
+            "POSITION": 6,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 0,
+          "material": 3
+        },
+        {
+          "attributes": {
+            "POSITION": 7,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 0,
+          "material": 3
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "name": "Opaque slate rail",
+      "doubleSided": true,
+      "alphaMode": "OPAQUE",
+      "emissiveFactor": [
+        0.014,
+        0.02,
+        0.035
+      ],
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.13,
+          0.19,
+          0.28,
+          1
+        ],
+        "metallicFactor": 0.05,
+        "roughnessFactor": 0.55
+      }
+    },
+    {
+      "name": "Perforated trim",
+      "doubleSided": true,
+      "alphaMode": "MASK",
+      "emissiveFactor": [
+        0.025,
+        0.052,
+        0.07
+      ],
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.58,
+          0.87,
+          0.95,
+          1
+        ],
+        "metallicFactor": 0.05,
+        "roughnessFactor": 0.45,
+        "baseColorTexture": {
+          "index": 0
+        }
+      }
+    },
+    {
+      "name": "Cyan glass",
+      "doubleSided": true,
+      "alphaMode": "BLEND",
+      "emissiveFactor": [
+        0.008,
+        0.14,
+        0.27
+      ],
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.035,
+          0.61,
+          0.81,
+          0.58
+        ],
+        "metallicFactor": 0.05,
+        "roughnessFactor": 0.21
+      }
+    },
+    {
+      "name": "Amber glass",
+      "doubleSided": true,
+      "alphaMode": "BLEND",
+      "emissiveFactor": [
+        0.21,
+        0.064,
+        0.012
+      ],
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.84,
+          0.28,
+          0.06,
+          0.5
+        ],
+        "metallicFactor": 0.05,
+        "roughnessFactor": 0.26
+      }
+    }
+  ],
+  "images": [
+    {
+      "uri": "alpha-grille.png"
+    }
+  ],
+  "textures": [
+    {
+      "source": 0,
+      "sampler": 0
+    }
+  ],
+  "samplers": [
+    {
+      "magFilter": 9728,
+      "minFilter": 9984,
+      "wrapS": 33071,
+      "wrapT": 33071
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 332,
+      "uri": "data:application/octet-stream;base64,AAABAAIAAAACAAMAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AACAPwAAgD8AAAAAAAAAAAAAAACkcD2/AAAAv4/C9bykcD0/AAAAv4/C9bykcD0/H4Vrvo/C9bykcD2/H4Vrvo/C9bwAAIC/XI/CPlyPwj4AAIA/XI/CPlyPwj4AAIA/XI9CP1yPwj4AAIC/XI9CP1yPwj4AAIC/mpkZv5qZmb6uRyE/mpkZv5qZmb6uRyE/w/UoP5qZmb4AAIC/w/UoP5qZmb72KBy/H4Urv+F6lD4AAIA/H4Urv+F6lD4AAIA/j8L1PuF6lD72KBy/j8L1PuF6lD7NzMy9cT2KvuxRuL0K12M/cT2KvuxRuL0K12M/9igcP+xRuL3NzMy99igcP+xRuL0="
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 12,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 12,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 60,
+      "byteLength": 32,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 92,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 140,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 188,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 236,
+      "byteLength": 48,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 284,
+      "byteLength": 48,
+      "target": 34962
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5123,
+      "count": 6,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        -0.74,
+        -0.5,
+        -0.03
+      ],
+      "max": [
+        0.74,
+        -0.23,
+        -0.03
+      ]
+    },
+    {
+      "bufferView": 4,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        -1,
+        0.38,
+        0.38
+      ],
+      "max": [
+        1,
+        0.76,
+        0.38
+      ]
+    },
+    {
+      "bufferView": 5,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        -1,
+        -0.6,
+        -0.3
+      ],
+      "max": [
+        0.63,
+        0.66,
+        -0.3
+      ]
+    },
+    {
+      "bufferView": 6,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        -0.61,
+        -0.67,
+        0.29
+      ],
+      "max": [
+        1,
+        0.48,
+        0.29
+      ]
+    },
+    {
+      "bufferView": 7,
+      "componentType": 5126,
+      "count": 4,
+      "type": "VEC3",
+      "min": [
+        -0.1,
+        -0.27,
+        -0.09
+      ],
+      "max": [
+        0.89,
+        0.61,
+        -0.09
+      ]
+    }
+  ]
+}

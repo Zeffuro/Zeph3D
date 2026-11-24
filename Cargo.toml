@@ -8,7 +8,9 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+ab_glyph = "0.2.32"
 anyhow = "1.0.104"
+arboard = { version = "3.7.0", default-features = false }
 ash = "0.38.0"
 ash-window = "0.13.0"
 base64 = "0.22.1"
@@ -19,9 +21,12 @@ cc = "=1.11.3"
 eframe = { version = "=0.35.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 glam = "0.27.0"
 gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
+half = "2.7.1"
+harfrust = "=0.7.0"
 hecs = "0.11.2"
 ktx2 = "0.5.0"
 libloading = "=0.8.9"
+libm = "0.2.16"
 meshopt = "0.6.2"
 mlua = { version = "=0.12.2", default-features = false, features = ["luau", "send"] }
 naga = { version = "29.0.4", features = ["wgsl-in", "spv-out"] }
@@ -40,6 +45,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 tracing-tracy = { version = "=0.12.0", default-features = false, features = ["enable", "ondemand", "only-localhost", "only-ipv4"] }
 wasmtime = { version = "~48.0.10", default-features = false, features = ["anyhow", "cranelift", "runtime", "std"] }
 wgpu = "29.0.4"
+unicode-segmentation = "1.13.3"
 winit = "0.30.13"
 zeph-rhi = { path = "crates/zeph-rhi" }
 zeph-rhi-vulkan = { path = "crates/zeph-rhi-vulkan" }
@@ -50,10 +56,17 @@ zeph-audio = { path = "crates/zeph-audio" }
 zeph-ecs = { path = "crates/zeph-ecs" }
 zeph-fs = { path = "crates/zeph-fs" }
 zeph-gameplay = { path = "crates/zeph-gameplay" }
+zeph-input = { path = "crates/zeph-input" }
+zeph-pack = { path = "tools/zeph-pack" }
 zeph-luau = { path = "crates/zeph-luau" }
 zeph-render-graph = { path = "crates/zeph-render-graph" }
 zeph-physics = { path = "crates/zeph-physics" }
 zeph-profile = { path = "crates/zeph-profile" }
 zeph-scene = { path = "crates/zeph-scene" }
 zeph-schedule = { path = "crates/zeph-schedule" }
+zeph-text = { path = "crates/zeph-text" }
+zeph-ui = { path = "crates/zeph-ui" }
 zeph-wasm = { path = "crates/zeph-wasm" }
+
+[profile.dev]
+debug = 0

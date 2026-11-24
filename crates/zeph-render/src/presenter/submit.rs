@@ -1,0 +1,649 @@
+use std::time::Duration;
+
+use anyhow::{Result, bail, ensure};
+use glam::{Mat4, Vec3, Vec4};
+use zeph_asset::AssetId;
+use zeph_rhi::{
+    AlphaMode, Draw, DrawTexture, Frame, FrameStatus, LightingFrame, MaterialDetailVertex,
+    MaterialUvVertex, Renderer, TextureHandle, Vertex, VisibilityFrame, VisibilityInstance,
+};
+
+use crate::{
+    AuthoredMaterial, Project, Scene, SceneTextureCache, TextureSource, ViewStyle,
+    geometry::QUAD_VERTICES, material_library::SurfaceMaterial, materials::View,
+    runtime_ui::images, scene_lighting::PreparedLighting,
+};
+
+#[cfg(test)]
+mod coverage_tests;
+#[cfg(test)]
+mod sampling_tests;
+
+impl super::SceneRenderer {
+    pub fn prepare_textures(
+        &self,
+        project: &Project,
+        cache: &mut SceneTextureCache,
+        upload: impl FnMut(TextureSource<'_>) -> Result<TextureHandle>,
+    ) -> Result<()> {
+        let (assets, white) = self.texture_requests(project);
+        cache.prepare(project, assets, white, upload)
+    }
+
+    pub fn prepare_textures_batched<'a>(
+        &'a self,
+        project: &'a Project,
+        cache: &mut SceneTextureCache,
+        upload: impl FnMut(&[TextureSource<'a>]) -> Result<Vec<TextureHandle>>,
+    ) -> Result<()> {
+        let (assets, white) = self.texture_requests(project);
+        cache.prepare_batched(project, assets, white, upload)
+    }
+
+    fn texture_requests<'a>(
+        &'a self,
+        project: &'a Project,
+    ) -> (impl Iterator<Item = &'a AssetId>, bool) {
+        let scene = &project.scenes[self.scene];
+        let hdr = self.lighting.as_ref();
+        let indexed = self
+            .mesh_visibility
+            .as_ref()
+            .and_then(|mesh| mesh.surface_data());
+        let complete_materials = hdr.is_some() || indexed.is_some();
+        let surfaces = hdr.map_or(self.surfaces.materials.as_slice(), |lighting| {
+            lighting.material_mesh.materials.as_slice()
+        });
+        let surfaces = indexed.map_or(surfaces, |(materials, _)| materials);
+        let materials = surfaces
+            .iter()
+            .map(|surface| &surface.definition)
+            .filter(move |_| complete_materials || scene.style == ViewStyle::Standard);
+        let needs_white = scene.hdr().is_some()
+            || materials.clone().any(|material| {
+                if complete_materials {
+                    material.needs_complete_white()
+                } else {
+                    material.needs_white()
+                }
+            });
+        let assets = scene
+            .texture_id()
+            .into_iter()
+            .chain(self.runtime_ui.iter().flat_map(|ui| ui.image_textures()))
+            .chain(scene.environment_asset())
+            .chain(self.decals.iter().flat_map(|decals| decals.textures()))
+            .chain(materials.flat_map(AuthoredMaterial::texture_ids));
+        (assets, needs_white)
+    }
+}
+
+pub(crate) struct SurfaceRange {
+    pub start: u32,
+    pub end: u32,
+    pub kind: SurfaceKind,
+    pub separate_uvs: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceKind {
+    Material(usize),
+    Decal(usize),
+    Particle,
+    Sprite(AlphaMode),
+}
+
+impl SurfaceKind {
+    pub(crate) fn material(self) -> usize {
+        let Self::Material(index) = self else {
+            unreachable!("mesh surface requires a material index");
+        };
+        index
+    }
+}
+
+pub struct SceneFrame<'a> {
+    pub clear: [f32; 4],
+    pub(super) alpha_to_coverage: bool,
+    pub(super) material_anisotropy: u16,
+    pub vertices: &'a [Vertex],
+    pub(super) material_details: &'a [MaterialDetailVertex],
+    pub(super) material_uvs: &'a [MaterialUvVertex],
+    pub(super) textured_start: u32,
+    pub(super) screen_overlay_start: Option<u32>,
+    pub(super) font_blend: bool,
+    pub(super) screen_images: Option<images::Draws<'a>>,
+    pub(super) guide_end: Option<u32>,
+    pub(super) materials: &'a [SurfaceMaterial],
+    pub(super) decal_textures: &'a [AssetId],
+    pub(super) surface_ranges: &'a [SurfaceRange],
+    pub(super) blend_order: &'a [(usize, f32)],
+    pub(super) draws: &'a mut Vec<Draw>,
+    pub(super) lighting: Option<LightingFrame<'a>>,
+    pub(super) environment_asset: Option<&'a AssetId>,
+    pub(super) visibility: Option<VisibilityFrame<'a>>,
+}
+
+impl<'a> SceneFrame<'a> {
+    pub(super) fn from_lighting(
+        scene: &Scene,
+        lighting: &'a PreparedLighting,
+        camera: View,
+        elapsed: Duration,
+        draws: &'a mut Vec<Draw>,
+    ) -> Self {
+        let mesh = &lighting.material_mesh;
+        Self {
+            clear: scene.clear(elapsed.as_secs_f32()),
+            alpha_to_coverage: scene.alpha_to_coverage(),
+            material_anisotropy: scene.material_anisotropy(),
+            vertices: &mesh.vertices,
+            material_details: &mesh.details,
+            material_uvs: &mesh.uvs,
+            textured_start: mesh.vertices.len() as u32,
+            screen_overlay_start: None,
+            font_blend: false,
+            screen_images: None,
+            guide_end: None,
+            materials: &mesh.materials,
+            decal_textures: &[],
+            surface_ranges: &mesh.ranges,
+            blend_order: &mesh.blend_order,
+            draws,
+            lighting: Some(lighting.frame(camera, elapsed.as_secs_f32())),
+            environment_asset: lighting.environment_asset(),
+            visibility: None,
+        }
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len() + self.lighting.map_or(0, |lighting| lighting.vertices.len())
+    }
+
+    pub fn visibility_instances(&self) -> Option<&[VisibilityInstance]> {
+        self.visibility.map(|batch| batch.instances())
+    }
+
+    pub fn projected_positions(&self) -> impl Iterator<Item = [f32; 4]> + '_ {
+        let lighting = self.lighting.map(|lighting| {
+            (
+                Mat4::from_cols_array_2d(&lighting.uniforms.camera_matrix),
+                lighting.vertices,
+            )
+        });
+        let camera = lighting.map(|(clip, _)| clip);
+        let material_vertices = self.material_details.len();
+        lighting
+            .into_iter()
+            .flat_map(|(clip, vertices)| {
+                vertices.iter().map(move |vertex| {
+                    (clip * Vec3::from_array(vertex.position).extend(1.0)).to_array()
+                })
+            })
+            .chain(
+                self.vertices
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, vertex)| {
+                        camera
+                            .filter(|_| index < material_vertices)
+                            .map_or(vertex.clip_position, |clip| {
+                                (clip * Vec4::from_array(vertex.clip_position)).to_array()
+                            })
+                    }),
+            )
+    }
+
+    pub fn particle_count(&self) -> usize {
+        self.surface_ranges
+            .iter()
+            .filter(|range| range.kind == SurfaceKind::Particle)
+            .count()
+    }
+
+    pub fn submit(
+        self,
+        renderer: &mut dyn Renderer,
+        texture: Option<TextureHandle>,
+    ) -> Result<FrameStatus> {
+        self.with_frame(texture, |frame| renderer.draw(frame))
+    }
+
+    pub fn with_frame<T>(
+        self,
+        texture: Option<TextureHandle>,
+        use_frame: impl FnOnce(Frame<'_>) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(
+            self.environment_asset.is_none(),
+            "scene environment map was not uploaded"
+        );
+        self.with_draws(
+            texture,
+            |_, _| bail!("scene material textures were not uploaded"),
+            |_| bail!("scene runtime UI image textures were not uploaded"),
+            use_frame,
+        )
+    }
+
+    pub fn with_textures<T>(
+        mut self,
+        cache: &SceneTextureCache,
+        sprite: Option<&AssetId>,
+        use_frame: impl FnOnce(Frame<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let sprite = sprite.map(|asset| cache.resolve(Some(asset))).transpose()?;
+        if let (Some(lighting), Some(asset)) = (&mut self.lighting, self.environment_asset) {
+            lighting.environment = Some(cache.resolve(Some(asset))?);
+            if lighting.shows_sky() && lighting.uniforms.eye[3] == 0.0 {
+                let clip = Mat4::from_cols_array_2d(&lighting.uniforms.camera_matrix);
+                lighting.uniforms.sky_matrix = clip.inverse().to_cols_array_2d();
+            }
+        }
+        let complete_materials = self.lighting.is_some() || self.visibility.is_some();
+        let anisotropy = self.material_anisotropy;
+        self.with_draws(
+            sprite,
+            |surface, separate_uvs| {
+                cache.material(surface, separate_uvs, complete_materials, anisotropy)
+            },
+            |id| cache.resolve(Some(id)),
+            use_frame,
+        )
+    }
+
+    fn with_draws<T>(
+        self,
+        sprite: Option<TextureHandle>,
+        material: impl Fn(&SurfaceMaterial, bool) -> Result<DrawTexture>,
+        image: impl Fn(&AssetId) -> Result<TextureHandle>,
+        use_frame: impl FnOnce(Frame<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let alpha = |mode| {
+            if self.alpha_to_coverage && mode == AlphaMode::Mask {
+                AlphaMode::Coverage
+            } else {
+                mode
+            }
+        };
+        if let Some(visibility) = self.visibility {
+            self.draws.clear();
+            let fixed_ranges = visibility.mesh().is_some_and(|mesh| {
+                !mesh.draw_group_ends().is_empty() || mesh.lod_level_count() > 1
+            });
+            for range in self.surface_ranges {
+                let surface = &self.materials[range.kind.material()];
+                let texture = Some(material(surface, true)?);
+                let alpha = alpha(surface.definition.alpha_mode);
+                if fixed_ranges || alpha == AlphaMode::Blend {
+                    self.draws.push(Draw {
+                        first_vertex: range.start,
+                        vertex_count: range.end - range.start,
+                        texture,
+                        alpha,
+                    });
+                } else {
+                    append(self.draws, range.start, range.end, texture, alpha);
+                }
+            }
+            return use_frame(Frame {
+                clear: self.clear,
+                vertices: &[],
+                material_details: &[],
+                material_uvs: &[],
+                draws: self.draws,
+                lighting: self.lighting,
+                visibility: self.visibility,
+            });
+        }
+        let total = self.vertices.len() as u32;
+        let quad = QUAD_VERTICES as u32;
+        let glyph_end = total
+            - self
+                .screen_images
+                .map_or(0, |images| images.len() as u32 * quad);
+        let hdr = self.lighting.is_some();
+        let world_sprite = if hdr {
+            DrawTexture::WorldSprite
+        } else {
+            DrawTexture::Sprite
+        };
+        ensure!(
+            sprite.is_some()
+                || (self.textured_start == glyph_end
+                    && !self
+                        .surface_ranges
+                        .iter()
+                        .any(|range| matches!(range.kind, SurfaceKind::Sprite(_)))),
+            "scene texture was not uploaded"
+        );
+        self.draws.clear();
+        let mut start = 0;
+        for range in self.surface_ranges {
+            append(self.draws, start, range.start, None, AlphaMode::Opaque);
+            let binding = match range.kind {
+                SurfaceKind::Material(index) => {
+                    let surface = &self.materials[index];
+                    let mode = surface.definition.alpha_mode;
+                    if mode == AlphaMode::Blend {
+                        None
+                    } else {
+                        Some((material(surface, range.separate_uvs)?, alpha(mode)))
+                    }
+                }
+                SurfaceKind::Sprite(AlphaMode::Opaque) => Some((
+                    world_sprite(sprite.expect("sprite was prepared")),
+                    AlphaMode::Opaque,
+                )),
+                SurfaceKind::Particle | SurfaceKind::Sprite(_) | SurfaceKind::Decal(_) => None,
+            };
+            if let Some((texture, mode)) = binding {
+                append(self.draws, range.start, range.end, Some(texture), mode);
+            }
+            start = range.end;
+        }
+        let overlay_start = self.guide_end.unwrap_or(start);
+        let ordered_ui = self.font_blend && glyph_end > self.textured_start
+            || self.screen_images.is_some_and(|images| images.blended);
+        if hdr {
+            append(
+                self.draws,
+                start,
+                overlay_start,
+                Some(DrawTexture::WorldGuide),
+                AlphaMode::Opaque,
+            );
+        }
+        if !hdr {
+            let world_end = self.screen_overlay_start.unwrap_or(self.textured_start);
+            append(self.draws, start, world_end, None, AlphaMode::Opaque);
+            if self.screen_overlay_start.is_some() && !ordered_ui {
+                append(
+                    self.draws,
+                    world_end,
+                    self.textured_start,
+                    Some(DrawTexture::ScreenOverlay(None)),
+                    AlphaMode::Opaque,
+                );
+            }
+        }
+        let append_sprite = |draws: &mut Vec<Draw>| {
+            let texture = if self.screen_overlay_start.is_some() {
+                Some(DrawTexture::ScreenOverlay(sprite))
+            } else {
+                sprite.map(DrawTexture::Sprite)
+            };
+            append(
+                draws,
+                self.textured_start,
+                glyph_end,
+                texture,
+                AlphaMode::Opaque,
+            );
+        };
+        for &(index, _) in self.blend_order {
+            let range = &self.surface_ranges[index];
+            let texture = match range.kind {
+                SurfaceKind::Material(index) => {
+                    Some(material(&self.materials[index], range.separate_uvs)?)
+                }
+                SurfaceKind::Sprite(_) => sprite.map(world_sprite),
+                SurfaceKind::Decal(index) => {
+                    Some(world_sprite(image(&self.decal_textures[index])?))
+                }
+                SurfaceKind::Particle => None,
+            };
+            append(
+                self.draws,
+                range.start,
+                range.end,
+                texture,
+                AlphaMode::Blend,
+            );
+        }
+        if hdr || ordered_ui {
+            append_ordered_ui(
+                self.draws,
+                self.vertices,
+                self.screen_overlay_start.unwrap_or(overlay_start),
+                self.textured_start,
+                (
+                    sprite,
+                    if self.font_blend {
+                        AlphaMode::Blend
+                    } else {
+                        AlphaMode::Opaque
+                    },
+                ),
+                self.screen_images,
+                image,
+            )?;
+        } else {
+            append_sprite(self.draws);
+            if let Some(images) = self.screen_images {
+                for index in 0..images.len() {
+                    let start = glyph_end + index as u32 * quad;
+                    let texture =
+                        DrawTexture::ScreenOverlay(Some(image(&images.image(index).texture)?));
+                    append(
+                        self.draws,
+                        start,
+                        start + quad,
+                        Some(texture),
+                        AlphaMode::Opaque,
+                    );
+                }
+            }
+        }
+        use_frame(Frame {
+            clear: self.clear,
+            vertices: self.vertices,
+            material_details: self.material_details,
+            material_uvs: self.material_uvs,
+            draws: self.draws,
+            lighting: self.lighting,
+            visibility: self.visibility,
+        })
+    }
+}
+
+fn append_ordered_ui(
+    draws: &mut Vec<Draw>,
+    vertices: &[Vertex],
+    mut solid: u32,
+    glyph_start: u32,
+    font: (Option<TextureHandle>, AlphaMode),
+    images: Option<images::Draws<'_>>,
+    resolve: impl Fn(&AssetId) -> Result<TextureHandle>,
+) -> Result<()> {
+    let end = vertices.len() as u32;
+    let quad = QUAD_VERTICES as u32;
+    let glyph_end = end - images.map_or(0, |images| images.len() as u32 * quad);
+    debug_assert!(
+        (glyph_start - solid).is_multiple_of(quad)
+            && (glyph_end - glyph_start).is_multiple_of(quad)
+    );
+    let mut glyph = glyph_start;
+    let mut image = glyph_end;
+    let depth = |start, limit| {
+        if start < limit {
+            vertices[start as usize].clip_position[2]
+        } else {
+            f32::INFINITY
+        }
+    };
+    while solid < glyph_start || glyph < glyph_end || image < end {
+        let solid_depth = depth(solid, glyph_start);
+        let glyph_depth = depth(glyph, glyph_end);
+        let image_depth = depth(image, end);
+        let (start, texture, alpha) = if solid_depth <= glyph_depth && solid_depth <= image_depth {
+            let start = solid;
+            solid += quad;
+            (start, None, AlphaMode::Opaque)
+        } else if glyph_depth <= image_depth {
+            let start = glyph;
+            glyph += quad;
+            (start, font.0, font.1)
+        } else {
+            let index = ((image - glyph_end) / quad) as usize;
+            let images = images.expect("image range is present");
+            let start = image;
+            image += quad;
+            (
+                start,
+                Some(resolve(&images.image(index).texture)?),
+                images.alpha(index),
+            )
+        };
+        append(
+            draws,
+            start,
+            start + quad,
+            Some(DrawTexture::ScreenOverlay(texture)),
+            alpha,
+        );
+    }
+    Ok(())
+}
+
+fn append(
+    draws: &mut Vec<Draw>,
+    start: u32,
+    end: u32,
+    texture: Option<DrawTexture>,
+    alpha: AlphaMode,
+) {
+    debug_assert!(end >= start);
+    if start == end {
+        return;
+    }
+    let count = end - start;
+    if let Some(draw) = draws.last_mut().filter(|draw| {
+        draw.texture == texture
+            && draw.alpha == alpha
+            && draw.first_vertex + draw.vertex_count == start
+    }) {
+        draw.vertex_count += count;
+    } else {
+        draws.push(Draw {
+            first_vertex: start,
+            vertex_count: count,
+            texture,
+            alpha,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_ui_draws_preserve_the_boundary_with_world_geometry() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+        let project = Project::load(&root)?;
+        let id = project.scene_index(Some("runtime-ui"))?;
+        let mut renderer = crate::SceneRenderer::new(&project, id)?;
+        let mut textures = SceneTextureCache::default();
+        let mut slots = zeph_rhi::TextureSlots::default();
+        renderer.prepare_textures(&project, &mut textures, |_| Ok(slots.insert(())))?;
+        let extent = zeph_rhi::Extent {
+            width: 960,
+            height: 600,
+        };
+        renderer
+            .frame(&project, extent, Duration::ZERO)?
+            .with_textures(&textures, project.scenes[id].texture_id(), |frame| {
+                frame.validate()?;
+                assert!(frame.draws.iter().any(|draw| !draw.is_screen_overlay()));
+                let mut overlay = frame.draws.iter().filter(|draw| draw.is_screen_overlay());
+                assert!(
+                    overlay
+                        .next()
+                        .is_some_and(|draw| draw.raster_texture().is_none())
+                );
+                assert!(
+                    overlay
+                        .any(|draw| matches!(draw.raster_texture(), Some(DrawTexture::Sprite(_))))
+                );
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn overlay_painter_order_interleaves_fill_and_glyph_batches() {
+        let mut handles = zeph_rhi::TextureSlots::default();
+        let font = handles.insert(());
+        let mut vertices = Vec::new();
+        for depth in [0.991, 0.994, 0.992, 0.993, 0.995] {
+            vertices.extend(
+                [Vertex {
+                    clip_position: [0.0, 0.0, depth, 1.0],
+                    ..Vertex::default()
+                }; QUAD_VERTICES],
+            );
+        }
+        let mut draws = Vec::new();
+        append_ordered_ui(
+            &mut draws,
+            &vertices,
+            0,
+            12,
+            (Some(font), AlphaMode::Opaque),
+            None,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        let solid = Some(DrawTexture::ScreenOverlay(None));
+        let sprite = Some(DrawTexture::ScreenOverlay(Some(font)));
+        let ranges: Vec<_> = draws
+            .iter()
+            .map(|draw| (draw.first_vertex, draw.vertex_count, draw.texture))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (0, 6, solid),
+                (12, 12, sprite),
+                (6, 6, solid),
+                (24, 6, sprite)
+            ]
+        );
+    }
+
+    #[test]
+    fn blended_runtime_images_follow_ui_painter_order() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+        let project = Project::load(&root)?;
+        let id = project.scene_index(Some("runtime-ui-images"))?;
+        let mut renderer = crate::SceneRenderer::new(&project, id)?;
+        let mut textures = SceneTextureCache::default();
+        let mut slots = zeph_rhi::TextureSlots::default();
+        renderer.prepare_textures(&project, &mut textures, |_| Ok(slots.insert(())))?;
+        let extent = zeph_rhi::Extent {
+            width: 960,
+            height: 600,
+        };
+        renderer
+            .frame(&project, extent, Duration::ZERO)?
+            .with_textures(&textures, project.scenes[id].texture_id(), |frame| {
+                frame.validate()?;
+                let first_ui = frame.draws.iter().position(|draw| draw.is_screen_overlay());
+                let (world, ui) = frame.draws.split_at(first_ui.expect("visible runtime UI"));
+                assert!(!world.is_empty());
+                assert!(ui.iter().all(|draw| draw.is_screen_overlay()));
+                assert_eq!(
+                    ui.iter()
+                        .filter(|draw| draw.alpha == AlphaMode::Blend)
+                        .count(),
+                    1
+                );
+                assert!(ui.windows(2).all(|pair| {
+                    let depth = |vertex: u32| frame.vertices[vertex as usize].clip_position[2];
+                    depth(pair[0].first_vertex + pair[0].vertex_count - 1)
+                        <= depth(pair[1].first_vertex)
+                }));
+                Ok(())
+            })
+    }
+}

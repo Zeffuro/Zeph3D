@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "layer": "hud", "focus": 5 },
+    { "layer": "pause", "focus": 14 },
+    { "layer": "settings", "focus": 23 }
+  ],
+  "nodes": [
+    {
+      "id": 1, "kind": { "type": "panel" }, "style": "container",
+      "layout": { "anchor": ["stretch", "stretch"], "padding": [14, 14, 14, 14] }
+    },
+    {
+      "id": 2, "parent": 1, "kind": { "type": "panel" },
+      "layout": { "flow": "column", "size": [270, 70], "padding": [12, 9, 12, 9] }
+    },
+    {
+      "id": 3, "parent": 2, "kind": { "type": "label" }, "text": "SCROLL PANELS", "style": "title",
+      "layout": { "anchor": ["stretch", "start"], "size": [244, 30] }
+    },
+    {
+      "id": 4, "parent": 2, "kind": { "type": "label" }, "text": "WASD / ARROWS TO MOVE", "style": "hint",
+      "visible_if": "control_hints",
+      "layout": { "anchor": ["stretch", "start"], "size": [244, 22] }
+    },
+    {
+      "id": 5, "parent": 1, "kind": { "type": "button", "intent": "pause" }, "text": "PAUSE",
+      "layout": { "anchor": ["end", "start"], "size": [90, 34] }
+    },
+    {
+      "id": 11, "layer": "pause", "kind": { "type": "panel" },
+      "layout": { "anchor": ["center", "center"], "flow": "column", "size": [280, 164], "padding": [16, 16, 16, 16], "gap": 8, "clip": true }
+    },
+    {
+      "id": 12, "parent": 11, "kind": { "type": "label" }, "text": "PAUSED", "style": "title",
+      "layout": { "anchor": ["stretch", "start"], "size": [248, 28] }
+    },
+    {
+      "id": 14, "parent": 11, "kind": { "type": "button", "intent": "resume" }, "text": "RESUME",
+      "layout": { "anchor": ["stretch", "start"], "size": [248, 38] }
+    },
+    {
+      "id": 15, "parent": 11, "kind": { "type": "button", "intent": "open_settings" }, "text": "SETTINGS",
+      "layout": { "anchor": ["stretch", "start"], "size": [248, 38] }
+    },
+    {
+      "id": 21, "layer": "settings", "kind": { "type": "panel" },
+      "layout": { "anchor": ["center", "center"], "flow": "column", "size": [332, 280], "padding": [16, 16, 16, 16], "gap": 8, "clip": true }
+    },
+    {
+      "id": 22, "parent": 21, "kind": { "type": "label" }, "text": "SETTINGS", "style": "title",
+      "layout": { "anchor": ["stretch", "start"], "size": [300, 28] }
+    },
+    {
+      "id": 28, "parent": 21, "kind": { "type": "panel" }, "style": "container",
+      "layout": { "anchor": ["stretch", "start"], "flow": "column", "size": [300, 156], "gap": 8, "scroll_y": true }
+    },
+    {
+      "id": 23, "parent": 28, "kind": { "type": "slider", "setting": "ui_scale", "min": 0.75, "max": 1.5, "step": 0.125, "value": 1.0 }, "text": "UI SCALE",
+      "layout": { "anchor": ["stretch", "start"], "size": [280, 44] }
+    },
+    {
+      "id": 29, "parent": 28, "kind": { "type": "label" }, "text": "UI SCALE PREVIEWS LIVE", "style": "hint",
+      "layout": { "anchor": ["stretch", "start"], "size": [280, 20] }
+    },
+    {
+      "id": 30, "parent": 28, "kind": { "type": "image" },
+      "image": { "texture": "texture/signal-ring", "fit": "contain" },
+      "layout": { "anchor": ["stretch", "start"], "size": [280, 86] }
+    },
+    {
+      "id": 27, "parent": 28, "kind": { "type": "toggle", "setting": "control_hints" }, "text": "CONTROL HINTS",
+      "layout": { "anchor": ["stretch", "start"], "size": [280, 38] },
+      "navigation": { "down": 24 }
+    },
+    {
+      "id": 26, "parent": 21, "kind": { "type": "panel" }, "style": "container",
+      "layout": { "anchor": ["stretch", "start"], "flow": "row", "size": [300, 38], "gap": 8 }
+    },
+    {
+      "id": 25, "parent": 26, "kind": { "type": "button", "intent": "cancel_settings" }, "text": "CANCEL",
+      "layout": { "anchor": ["stretch", "start"] }, "navigation": { "up": 27, "right": 24 }
+    },
+    {
+      "id": 24, "parent": 26, "kind": { "type": "button", "intent": "accept_settings" }, "text": "APPLY",
+      "layout": { "anchor": ["stretch", "start"] }, "navigation": { "up": 27, "left": 25 }
+    }
+  ]
+}

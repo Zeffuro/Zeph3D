@@ -6,9 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use zeph_render::editing::{EditCommand, EditSession};
+use zeph_render::editing::{ComponentMigration, EditCommand, EditSession};
 
-const HELP: &str = "Usage:\n  zeph-edit inspect <project-dir> [scene-id]\n  zeph-edit apply <project-dir> <commands.json> [--output <manifest.json>]\n\nCommands are a JSON array, for example:\n  [{\"command\":\"set_scene_title\",\"scene\":\"cube\",\"title\":\"Preview\"}, {\"command\":\"undo\"}]\n\nWithout --output, apply prints the resulting project summary. --output creates a new manifest file.";
+const HELP: &str = "Usage:\n  zeph-edit inspect <project-dir-or-manifest> [scene-id]\n  zeph-edit apply <project-dir-or-manifest> <commands.json> [--output <manifest.json>]\n  zeph-edit migrate-components <project-dir-or-manifest> [--output <manifest.json>]\n\nCommands are a JSON array, for example:\n  [{\"command\":\"set_scene_title\",\"scene\":\"cube\",\"title\":\"Preview\"}, {\"command\":\"undo\"}]\n\nWithout --output, apply prints the resulting project summary. --output creates a new manifest file.";
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
@@ -23,7 +23,7 @@ fn main() -> Result<()> {
         Some("inspect") => {
             let id = args.next();
             ensure!(args.next().is_none(), "{HELP}");
-            let session = EditSession::load(&root)?;
+            let session = load_project(&root)?;
             if let Some(id) = id {
                 let id = id.to_str().context("scene ID must be UTF-8")?;
                 serde_json::to_writer_pretty(&mut stdout, &session.inspect_scene(id)?)?;
@@ -44,22 +44,69 @@ fn main() -> Result<()> {
                 .with_context(|| format!("open commands {}", commands.display()))?;
             let commands: Vec<EditCommand> = serde_json::from_reader(BufReader::new(file))
                 .with_context(|| format!("parse commands {}", commands.display()))?;
-            let mut session = EditSession::load(&root)?;
+            let mut session = load_project(&root)?;
             for (index, command) in commands.into_iter().enumerate() {
                 session
                     .execute(command)
                     .with_context(|| format!("command {}", index + 1))?;
             }
             if let Some(output) = output {
+                session.validate_runtime_ui_sources(
+                    output
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new(".")),
+                )?;
                 install_manifest(&output, &session.manifest_json()?)?;
             } else {
                 serde_json::to_writer_pretty(&mut stdout, &session.inspect())?;
                 writeln!(stdout)?;
             }
         }
+        Some("migrate-components") => {
+            let output = match args.next() {
+                Some(flag) if flag == "--output" => Some(PathBuf::from(args.next().context(HELP)?)),
+                None => None,
+                _ => bail!("{HELP}"),
+            };
+            ensure!(args.next().is_none(), "{HELP}");
+            let session = load_project(&root)?;
+            let migration = session.preview_component_migration()?;
+            let output = output
+                .map(|path| -> Result<_> {
+                    let dir = if root.is_file() {
+                        root.parent()
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                    } else {
+                        &root
+                    };
+                    let path = ComponentMigration::output_path(dir, &path)?;
+                    let bytes = migration
+                        .manifest()
+                        .context("there are no component records to upgrade")?;
+                    session.validate_runtime_ui_sources(dir)?;
+                    install_manifest(&path, bytes)?;
+                    Ok(path)
+                })
+                .transpose()?;
+            serde_json::to_writer_pretty(
+                &mut stdout,
+                &serde_json::json!({"output": output, "steps": migration.steps()}),
+            )?;
+            writeln!(stdout)?;
+        }
         _ => bail!("{HELP}"),
     }
     Ok(())
+}
+
+fn load_project(path: &Path) -> Result<EditSession> {
+    if path.is_file() {
+        EditSession::load_manifest(path)
+    } else {
+        EditSession::load(path)
+    }
 }
 
 fn install_manifest(path: &Path, manifest: &[u8]) -> Result<()> {

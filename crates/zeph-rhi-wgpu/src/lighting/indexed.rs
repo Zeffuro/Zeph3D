@@ -1,0 +1,490 @@
+use anyhow::Result;
+use wgpu::util::DeviceExt;
+use zeph_rhi::{
+    AlphaMode, Draw, INDEXED_HDR_WGSL, IndexedTransparency, LIGHTING_SHADER, LightingFrame,
+    LightingUniforms, MAX_LOCAL_SHADOW_FACES,
+};
+
+use super::{
+    HDR_FORMAT, Lighting, MaterialPass, ShadePhase, bind_group, bind_layout,
+    materials::coverage_fragment,
+    pipeline::{geometry_pipeline, geometry_pipeline_targets},
+};
+use crate::{
+    gpu_errors,
+    visibility::{INDEXED_MATERIAL_BUFFERS, IndexedCamera, IndexedGeometry, draw_run},
+    weighted,
+};
+
+type Pipelines = [wgpu::RenderPipeline; 2];
+
+#[derive(Default)]
+pub(super) struct IndexedLighting {
+    shader: Option<wgpu::ShaderModule>,
+    indirect: Option<IndirectScene>,
+    local: Option<LocalScene>,
+    shadows: [Option<Pipelines>; 3],
+    cameras: [CameraPipelines; 2],
+    blends: [[Option<wgpu::RenderPipeline>; 2]; 2],
+}
+
+#[derive(Default)]
+struct CameraPipelines {
+    shades: [Option<Pipelines>; 2],
+    coverage: [Option<wgpu::RenderPipeline>; 2],
+    surface: Option<Pipelines>,
+}
+
+struct IndirectScene {
+    layout: wgpu::BindGroupLayout,
+    group: wgpu::BindGroup,
+    buffers: [wgpu::Buffer; 2],
+}
+
+struct LocalScene {
+    layout: wgpu::BindGroupLayout,
+    group: wgpu::BindGroup,
+    stride: u32,
+}
+
+impl Lighting {
+    pub(crate) fn prepare_indexed(
+        &mut self,
+        device: &wgpu::Device,
+        material_layout: &wgpu::BindGroupLayout,
+        lighting: LightingFrame<'_>,
+        (samples, coverage): (u32, bool),
+        camera: IndexedCamera<'_>,
+        blend: Option<IndexedTransparency>,
+    ) -> Result<()> {
+        let indexed = &mut self.indexed;
+        if indexed.shader.is_none() {
+            indexed.shader = Some(gpu_errors(device, "creating indexed HDR shader", || {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Indexed HDR shader"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        [
+                            LIGHTING_SHADER,
+                            INDEXED_HDR_WGSL,
+                            include_str!("indexed.wgsl"),
+                        ]
+                        .join("\n")
+                        .into(),
+                    ),
+                })
+            })?);
+        }
+        let shader = indexed.shader.as_ref().unwrap();
+        let ao = lighting.uses_ao();
+        let surface = ao.then(|| &self.surface.as_ref().unwrap().layout);
+        let fragment = if ao {
+            "fs_hdr_material_ao"
+        } else {
+            "fs_hdr_material"
+        };
+        if let Some(mode) = blend {
+            let blend = &mut indexed.blends[usize::from(ao)][blend_index(mode)];
+            if blend.is_none() {
+                let layouts = [
+                    Some(&self.scene_layout),
+                    Some(&self.shade_layout),
+                    surface,
+                    Some(material_layout),
+                ];
+                let vertex = ("vs_hdr_indexed_blend", &INDEXED_MATERIAL_BUFFERS[..]);
+                let depth = Some(AlphaMode::Blend);
+                *blend = Some(gpu_errors(
+                    device,
+                    "creating indexed HDR blend pipeline",
+                    || match mode {
+                        IndexedTransparency::Sorted => geometry_pipeline(
+                            device,
+                            shader,
+                            &layouts,
+                            vertex,
+                            Some((fragment, Some(HDR_FORMAT))),
+                            depth,
+                            samples,
+                        ),
+                        IndexedTransparency::Weighted => {
+                            let fragment = if ao {
+                                "fs_hdr_indexed_weighted_ao"
+                            } else {
+                                "fs_hdr_indexed_weighted"
+                            };
+                            geometry_pipeline_targets(
+                                device,
+                                shader,
+                                &layouts,
+                                vertex,
+                                Some((fragment, &weighted::COLOR_TARGETS)),
+                                depth,
+                                samples,
+                            )
+                        }
+                    },
+                )?);
+            }
+        }
+        if lighting.uses_local_shadows() && indexed.local.is_none() {
+            indexed.local = Some(gpu_errors(
+                device,
+                "creating indexed local shadow face bindings",
+                || LocalScene::new(device, &self.uniforms),
+            )?);
+        }
+        let shadow_entries = [
+            ("vs_hdr_indexed_shadow", Some(&self.scene_layout)),
+            (
+                "vs_hdr_indexed_shadow_far",
+                lighting
+                    .uses_cascaded_shadows()
+                    .then_some(&self.scene_layout),
+            ),
+            (
+                "vs_hdr_indexed_local_shadow",
+                indexed.local.as_ref().map(|local| &local.layout),
+            ),
+        ];
+        let buffers = &INDEXED_MATERIAL_BUFFERS;
+        for (slot, (entry, layout)) in indexed.shadows.iter_mut().zip(shadow_entries) {
+            if let Some(layout) = layout
+                && slot.is_none()
+            {
+                *slot = Some(gpu_errors(
+                    device,
+                    "creating indexed HDR shadow pipelines",
+                    || {
+                        ["fs_hdr_shadow", "fs_hdr_indexed_shadow_mask"].map(|fragment| {
+                            geometry_pipeline(
+                                device,
+                                shader,
+                                &[Some(layout), None, None, Some(material_layout)],
+                                (entry, buffers),
+                                Some((fragment, None)),
+                                Some(AlphaMode::Opaque),
+                                1,
+                            )
+                        })
+                    },
+                )?);
+            }
+        }
+
+        let indirect = if let IndexedCamera::Indirect { storage, .. } = camera {
+            let current = &mut indexed.indirect;
+            if current
+                .as_ref()
+                .is_none_or(|scene| scene.buffers.iter().ne(storage))
+            {
+                *current = Some(gpu_errors(
+                    device,
+                    "binding indexed HDR visibility buffers",
+                    || IndirectScene::new(device, &self.uniforms, current.as_ref(), storage),
+                )?);
+            }
+            current.as_ref()
+        } else {
+            None
+        };
+        let camera_pipelines = &mut indexed.cameras[usize::from(indirect.is_some())];
+        let (scene, entries, buffers) = if let Some(indirect) = indirect {
+            (
+                &indirect.layout,
+                ["vs_hdr_indexed_indirect", "vs_hdr_indexed_indirect_mask"],
+                &buffers[..1],
+            )
+        } else {
+            (
+                &self.scene_layout,
+                ["vs_hdr_indexed_material", "vs_hdr_indexed_mask"],
+                &buffers[..],
+            )
+        };
+        let create = |fragment, shade, surface, samples| {
+            entries.map(|vertex| {
+                geometry_pipeline(
+                    device,
+                    shader,
+                    &[Some(scene), shade, surface, Some(material_layout)],
+                    (vertex, buffers),
+                    Some((fragment, Some(HDR_FORMAT))),
+                    Some(AlphaMode::Opaque),
+                    samples,
+                )
+            })
+        };
+        if ao && camera_pipelines.surface.is_none() {
+            camera_pipelines.surface = Some(gpu_errors(
+                device,
+                "creating indexed HDR AO fill pipelines",
+                || create("fs_hdr_surface", None, None, 1),
+            )?);
+        }
+        let shade = &mut camera_pipelines.shades[usize::from(ao)];
+        if shade.is_none() {
+            *shade = Some(gpu_errors(
+                device,
+                "creating indexed HDR shade pipelines",
+                || create(fragment, Some(&self.shade_layout), surface, samples),
+            )?);
+        }
+        let slot = &mut camera_pipelines.coverage[usize::from(ao)];
+        if coverage && slot.is_none() {
+            *slot = Some(gpu_errors(
+                device,
+                "creating indexed HDR coverage pipeline",
+                || {
+                    geometry_pipeline(
+                        device,
+                        shader,
+                        &[
+                            Some(scene),
+                            Some(&self.shade_layout),
+                            surface,
+                            Some(material_layout),
+                        ],
+                        (entries[1], buffers),
+                        Some((coverage_fragment(ao), Some(HDR_FORMAT))),
+                        Some(AlphaMode::Coverage),
+                        samples,
+                    )
+                },
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn draw_indexed_blends(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        geometry: &IndexedGeometry<'_>,
+        draws: &[Draw],
+        ao: bool,
+        mode: IndexedTransparency,
+    ) {
+        let Some(blend) = &geometry.blend else { return };
+        geometry.bind_mesh(pass);
+        pass.set_pipeline(
+            self.indexed.blends[usize::from(ao)][blend_index(mode)]
+                .as_ref()
+                .unwrap(),
+        );
+        pass.set_bind_group(0, &self.scene_group, &[]);
+        pass.set_vertex_buffer(1, blend.instances.slice(..));
+        let mut active = None;
+        for run in blend.runs {
+            let draw = draws[run.draw_index];
+            if active != draw.texture {
+                bind_material(pass, geometry, draw);
+                active = draw.texture;
+            }
+            draw_run(pass, draw, run);
+        }
+    }
+}
+
+fn blend_index(mode: IndexedTransparency) -> usize {
+    usize::from(mode == IndexedTransparency::Weighted)
+}
+
+impl IndexedLighting {
+    pub(super) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        geometry: &IndexedGeometry<'_>,
+        draws: &[Draw],
+        stage: MaterialPass<'_>,
+    ) {
+        let instances = match stage {
+            MaterialPass::Shadow { far } => geometry.shadow(usize::from(far)),
+            MaterialPass::LocalShadow { face } => geometry.shadow(2 + face as usize),
+            MaterialPass::Shade {
+                phase: ShadePhase::Composition,
+                ..
+            } => return,
+            MaterialPass::Surface | MaterialPass::Shade { .. } => geometry.camera,
+        };
+        if matches!(instances, IndexedCamera::Empty) {
+            return;
+        }
+        geometry.bind_mesh(pass);
+        let indirect = matches!(instances, IndexedCamera::Indirect { .. });
+        let camera = &self.cameras[usize::from(indirect)];
+        let pipelines = match stage {
+            MaterialPass::Shadow { far } => &self.shadows[usize::from(far)],
+            MaterialPass::LocalShadow { face } => {
+                let local = self.local.as_ref().unwrap();
+                pass.set_bind_group(0, &local.group, &[face * local.stride]);
+                &self.shadows[2]
+            }
+            MaterialPass::Surface => &camera.surface,
+            MaterialPass::Shade { ao, .. } => &camera.shades[usize::from(ao)],
+        };
+        match instances {
+            IndexedCamera::Indirect { .. } => {
+                pass.set_bind_group(0, &self.indirect.as_ref().unwrap().group, &[]);
+            }
+            IndexedCamera::Direct { instances, .. } => {
+                pass.set_vertex_buffer(1, instances.slice(..));
+            }
+            IndexedCamera::Empty => unreachable!("checked empty indexed geometry"),
+        }
+        let pipelines = pipelines.as_ref().expect("prepared indexed HDR pipelines");
+        let coverage = match stage {
+            MaterialPass::Shade { ao, .. } => camera.coverage[usize::from(ao)].as_ref(),
+            _ => None,
+        };
+        let mut last_pipeline = None;
+        for (range, draw) in draws.iter().copied().enumerate() {
+            if draw.alpha == AlphaMode::Blend {
+                continue;
+            }
+            let masked = &pipelines[usize::from(draw.alpha.is_masked())];
+            let pipeline = if draw.alpha == AlphaMode::Coverage {
+                coverage.unwrap_or(masked)
+            } else {
+                masked
+            };
+            if last_pipeline != Some(pipeline) {
+                pass.set_pipeline(pipeline);
+                last_pipeline = Some(pipeline);
+            }
+            bind_material(pass, geometry, draw);
+            instances.draw(pass, range, draw.first_vertex, draw.vertex_count);
+        }
+    }
+}
+
+pub(super) fn bind_material(
+    pass: &mut wgpu::RenderPass<'_>,
+    geometry: &IndexedGeometry<'_>,
+    draw: Draw,
+) {
+    let bindings = draw
+        .lighting_material_bindings()
+        .expect("indexed HDR material");
+    pass.set_bind_group(3, geometry.textures.lighting_material(bindings), &[]);
+}
+
+impl IndirectScene {
+    fn new(
+        device: &wgpu::Device,
+        uniforms: &wgpu::Buffer,
+        current: Option<&Self>,
+        [instances, visible]: [&wgpu::Buffer; 2],
+    ) -> Self {
+        let layout = current.map_or_else(
+            || {
+                let storage = wgpu::BufferBindingType::Storage { read_only: true };
+                bind_layout(
+                    device,
+                    "Indexed HDR indirect layout",
+                    &[
+                        scene_uniform(),
+                        buffer_binding(1, storage, wgpu::ShaderStages::VERTEX, false, 0),
+                        buffer_binding(2, storage, wgpu::ShaderStages::VERTEX, false, 0),
+                    ],
+                )
+            },
+            |scene| scene.layout.clone(),
+        );
+        let group = bind_group(
+            device,
+            "Indexed HDR indirect scene",
+            &layout,
+            &[
+                uniforms.as_entire_binding(),
+                instances.as_entire_binding(),
+                visible.as_entire_binding(),
+            ],
+        );
+        Self {
+            layout,
+            group,
+            buffers: [instances.clone(), visible.clone()],
+        }
+    }
+}
+
+impl LocalScene {
+    fn new(device: &wgpu::Device, uniforms: &wgpu::Buffer) -> Self {
+        let size = size_of::<[u32; 4]>();
+        let stride = (size as u32).max(device.limits().min_uniform_buffer_offset_alignment);
+        let mut data = vec![0; stride as usize * MAX_LOCAL_SHADOW_FACES];
+        for (face, chunk) in data.chunks_exact_mut(stride as usize).enumerate() {
+            chunk[..size_of::<u32>()].copy_from_slice(bytemuck::bytes_of(&(face as u32)));
+        }
+        let faces = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Indexed HDR local shadow face indices"),
+            contents: &data,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let layout = bind_layout(
+            device,
+            "Indexed HDR local shadow layout",
+            &[
+                scene_uniform(),
+                buffer_binding(
+                    3,
+                    wgpu::BufferBindingType::Uniform,
+                    wgpu::ShaderStages::VERTEX,
+                    true,
+                    size,
+                ),
+            ],
+        );
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Indexed HDR local shadow scene"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &faces,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(size as u64),
+                    }),
+                },
+            ],
+        });
+        Self {
+            layout,
+            group,
+            stride,
+        }
+    }
+}
+
+pub(super) fn scene_uniform() -> wgpu::BindGroupLayoutEntry {
+    buffer_binding(
+        0,
+        wgpu::BufferBindingType::Uniform,
+        wgpu::ShaderStages::VERTEX_FRAGMENT,
+        false,
+        size_of::<LightingUniforms>(),
+    )
+}
+
+fn buffer_binding(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    visibility: wgpu::ShaderStages,
+    has_dynamic_offset: bool,
+    size: usize,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset,
+            min_binding_size: wgpu::BufferSize::new(size as u64),
+        },
+        count: None,
+    }
+}

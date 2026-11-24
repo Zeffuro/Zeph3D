@@ -1,20 +1,29 @@
+#[cfg(test)]
+mod ascii_test;
+mod basic;
+
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
-    Frame, MAX_VERTICES, OffscreenStage, PresentationStage, TEXTURE_SET, TextureSlots, Transition,
-    Usage, Vertex, offscreen_steps, presentation_steps,
+    AlphaMode, AntiAliasing, Frame, IndexedFrameInputs, IndexedTransparency, LIGHTING_PASSES,
+    MAX_VERTICES, RasterAa, TextureHandle, TextureSlots, Usage, Vertex, VertexStream,
+    VertexStreams, lighting_plan_with_visibility, raster_plan_with_visibility,
 };
 
 use crate::{
     buffer::HostBuffer,
     context::{Gpu, submission_retired},
-    lighting::Lighting,
-    multisample,
+    draw_descriptors::DrawDescriptors,
+    fxaa::Fxaa,
+    lighting::{DrawStreams, Lighting},
+    oit::OitCache,
+    pipeline::Blend,
     presentation::subresource,
     target::{Destination, DrawTarget},
-    texture::Texture,
+    texture::{Texture, TextureBindings},
+    visibility::IndexedVisibility,
     wsi::WsiSubmission,
 };
 
@@ -24,8 +33,8 @@ enum Submission {
     Indeterminate,
 }
 
-pub(crate) const LIGHTING_PASSES: usize = 3;
 const TIMESTAMP_COUNT: u32 = (LIGHTING_PASSES * 2) as u32;
+pub(crate) const LOCAL_SHADOW_PASS: u32 = 5;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PassTimer<'a> {
@@ -59,10 +68,20 @@ pub(crate) struct Commands {
     fence: vk::Fence,
     submission: Submission,
     vertices: HostBuffer,
+    material_details: Option<HostBuffer>,
+    material_uvs: Option<HostBuffer>,
+    draw_descriptors: DrawDescriptors,
+    visibility: IndexedVisibility,
+    mesh_staging: Option<HostBuffer>,
+    oit: OitCache,
+    fxaa: Option<Fxaa>,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     timestamps: vk::QueryPool,
     timed_passes: usize,
+    timed_ascii: bool,
+    surface_uses_bloom_slot: bool,
+    local_shadow_timed: bool,
     gpu: Rc<Gpu>,
 }
 
@@ -79,10 +98,20 @@ impl Commands {
                 vk::BufferUsageFlags::VERTEX_BUFFER,
                 vk::MemoryPropertyFlags::HOST_COHERENT,
             )?,
+            material_details: None,
+            material_uvs: None,
+            draw_descriptors: DrawDescriptors::default(),
+            visibility: IndexedVisibility::default(),
+            mesh_staging: None,
+            oit: OitCache::default(),
+            fxaa: None,
             pool: vk::CommandPool::null(),
             command: vk::CommandBuffer::null(),
             timestamps: vk::QueryPool::null(),
             timed_passes: 0,
+            timed_ascii: false,
+            surface_uses_bloom_slot: false,
+            local_shadow_timed: false,
             gpu,
         };
         let device = &frame.gpu.device;
@@ -115,6 +144,33 @@ impl Commands {
             .context("wait for Vulkan render submission")
     }
 
+    pub fn retire_texture(&mut self, texture: TextureHandle) -> Result<()> {
+        self.wait()?;
+        self.draw_descriptors.remove(texture);
+        Ok(())
+    }
+
+    pub fn retire_oit(&mut self) {
+        self.oit = OitCache::default();
+    }
+
+    #[cfg(test)]
+    pub fn cached_detail_sets(&self) -> usize {
+        self.draw_descriptors.detail_count()
+    }
+
+    #[cfg(test)]
+    pub fn cached_sampled_sets(&self) -> usize {
+        self.draw_descriptors.sampled_count()
+    }
+
+    #[cfg(test)]
+    pub fn indexed_shadow_binding(&self, tile: usize) -> Option<(vk::Buffer, u32)> {
+        self.visibility
+            .shadow_geometry(tile)
+            .map(|geometry| geometry.instance_binding())
+    }
+
     pub fn wait_submission(&mut self) -> ash::prelude::VkResult<()> {
         let result = match self.submission {
             Submission::Idle => return Ok(()),
@@ -122,6 +178,7 @@ impl Commands {
             Submission::Indeterminate => self.gpu.recover_submission(self.fence),
         };
         self.submission = if submission_retired(result) {
+            self.mesh_staging = None;
             Submission::Idle
         } else {
             Submission::Indeterminate
@@ -148,34 +205,208 @@ impl Commands {
         target: DrawTarget<'_>,
         frame: Frame<'_>,
         textures: &TextureSlots<Texture>,
+        bindings: &mut TextureBindings,
         lighting: Option<&mut Lighting>,
     ) -> Result<()> {
-        self.timed_passes = if frame.lighting.is_some() {
-            LIGHTING_PASSES
+        debug_assert!(matches!(self.submission, Submission::Idle));
+        if target.pipelines.anti_aliasing() == AntiAliasing::Fxaa {
+            if self.fxaa.as_ref().is_some_and(|fxaa| !fxaa.matches(target)) {
+                self.fxaa = None;
+            }
+            if self.fxaa.is_none() {
+                self.fxaa = Some(Fxaa::new(&self.gpu, target, bindings)?);
+            }
         } else {
-            1
-        };
-        if frame.lighting.is_some() {
+            self.fxaa = None;
+        }
+        let requested = frame
+            .visibility
+            .as_ref()
+            .map_or(IndexedTransparency::Sorted, |batch| batch.transparency());
+        if requested == IndexedTransparency::Sorted {
+            self.oit.release_targets();
+        }
+        let mut indexed_blend = None;
+        let mut visibility_inputs = IndexedFrameInputs::default();
+        if frame.visibility.is_some() {
+            let config = target
+                .pipelines
+                .oit_config(target.extent, frame.lighting.is_some());
+            let mode = if requested == IndexedTransparency::Weighted
+                && frame
+                    .draws
+                    .iter()
+                    .any(|draw| draw.alpha == AlphaMode::Blend)
+            {
+                self.oit.mode(&self.gpu, config)?
+            } else {
+                IndexedTransparency::Sorted
+            };
+            visibility_inputs = self.visibility.prepare(&self.gpu, frame, mode)?;
+            if self.visibility.blend_geometry().is_some() {
+                indexed_blend = Some(match mode {
+                    IndexedTransparency::Sorted => Blend::SourceOver,
+                    IndexedTransparency::Weighted => {
+                        self.oit.prepare(&self.gpu, config)?;
+                        Blend::Additive
+                    }
+                });
+            }
+        }
+        let weighted = indexed_blend == Some(Blend::Additive);
+        let aa = RasterAa::new(target.pipelines.anti_aliasing());
+        visibility_inputs.weighted = weighted;
+        self.timed_ascii = target.ascii.is_some();
+        if let Some(frame_lighting) = frame.lighting {
+            let bloom = frame_lighting.uses_bloom();
+            let ao = frame_lighting.uses_ao();
+            self.timed_passes = if self.timed_ascii {
+                1
+            } else {
+                3 + usize::from(bloom) + usize::from(ao)
+            };
+            self.surface_uses_bloom_slot = !self.timed_ascii && ao && !bloom;
+            self.local_shadow_timed = !self.timed_ascii && frame_lighting.uses_local_shadows();
             let lighting = lighting.context("lighting resources were not prepared")?;
+            let plan = lighting_plan_with_visibility(
+                target.frame_output(),
+                frame,
+                None,
+                visibility_inputs,
+                aa,
+            );
+            lighting.prepare_effects(frame_lighting, plan)?;
+            let kinds = lighting.prepare_draws(frame, textures, bindings, indexed_blend)?;
+            let inputs = plan.inputs();
+            lighting.upload_inputs(frame_lighting, target.format, inputs)?;
+            let vertices = inputs.vertex_streams();
+            debug_assert_eq!(
+                kinds.uses_vertices(),
+                vertices.contains(VertexStream::Vertices)
+            );
+            self.prepare_vertices(frame, vertices)?;
+            let streams = DrawStreams {
+                plan,
+                vertices: self.vertices.handle(),
+                material_streams: kinds.materials.then(|| {
+                    [
+                        self.vertices.handle(),
+                        self.material_details
+                            .as_ref()
+                            .expect("HDR material details were uploaded")
+                            .handle(),
+                        self.material_uvs
+                            .as_ref()
+                            .expect("HDR material UVs were uploaded")
+                            .handle(),
+                    ]
+                }),
+                textures,
+                kinds,
+                indexed: frame.visibility.as_ref().map(|_| &self.visibility),
+                oit: weighted.then(|| self.oit.targets()),
+            };
             self.begin()?;
-            lighting.record(self.command, target, frame, self.timer());
+            lighting.record(
+                self.command,
+                target,
+                frame,
+                self.timer(),
+                streams,
+                self.fxaa.as_ref(),
+            );
             self.submit(target.destination)?;
             lighting.on_submit();
         } else {
-            self.vertices
-                .write(&[bytemuck::cast_slice(frame.vertices)])?;
+            self.draw_descriptors
+                .prepare(&self.gpu, bindings, textures, frame.draws)?;
+            self.timed_passes = 1;
+            self.surface_uses_bloom_slot = false;
+            self.local_shadow_timed = false;
+            let plan =
+                raster_plan_with_visibility(frame, target.frame_output(), visibility_inputs, aa);
+            let indexed = if let Some(batch) = &frame.visibility {
+                self.visibility.draw(
+                    &batch.view,
+                    frame.draws,
+                    target.pipelines,
+                    bindings,
+                    weighted,
+                )?
+            } else {
+                target.pipelines.prepare_draws(frame.draws, bindings)?;
+                self.prepare_vertices(frame, plan.streams())?;
+                None
+            };
             self.begin()?;
-            self.record_basic(target, frame, textures);
+            self.record_basic(
+                target,
+                frame,
+                plan,
+                indexed.as_ref(),
+                weighted.then(|| self.oit.targets()),
+            );
             self.submit(target.destination)?;
         }
         Ok(())
     }
 
+    fn prepare_vertices(&mut self, frame: Frame<'_>, streams: VertexStreams) -> Result<()> {
+        for stream in streams.iter() {
+            match stream {
+                VertexStream::Vertices => self
+                    .vertices
+                    .write(&[bytemuck::cast_slice(frame.vertices)])?,
+                VertexStream::MaterialDetails => Self::write_optional_vertices(
+                    &self.gpu,
+                    &mut self.material_details,
+                    frame.material_details,
+                )?,
+                VertexStream::MaterialUvs => Self::write_optional_vertices(
+                    &self.gpu,
+                    &mut self.material_uvs,
+                    frame.material_uvs,
+                )?,
+                VertexStream::Motion => {
+                    unreachable!("native Vulkan does not use temporal vertex streams")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_optional_vertices<T: bytemuck::Pod>(
+        gpu: &Rc<Gpu>,
+        buffer: &mut Option<HostBuffer>,
+        vertices: &[T],
+    ) -> Result<()> {
+        if buffer.is_none() {
+            *buffer = Some(HostBuffer::new(
+                gpu.clone(),
+                MAX_VERTICES * size_of::<T>(),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?);
+        }
+        buffer
+            .as_ref()
+            .expect("vertex buffer was allocated")
+            .write(&[bytemuck::cast_slice(vertices)])
+    }
+
     fn timer(&self) -> PassTimer<'_> {
+        self.timestamp_timer(if self.timed_ascii {
+            vk::QueryPool::null()
+        } else {
+            self.timestamps
+        })
+    }
+
+    fn timestamp_timer(&self, pool: vk::QueryPool) -> PassTimer<'_> {
         PassTimer {
             device: &self.gpu.device,
             cmd: self.command,
-            pool: self.timestamps,
+            pool,
         }
     }
 
@@ -194,133 +425,18 @@ impl Commands {
                 device.cmd_reset_query_pool(self.command, self.timestamps, 0, TIMESTAMP_COUNT)
             };
         }
+        if self.timed_ascii {
+            self.timestamp_timer(self.timestamps).start(0);
+        }
+        self.visibility.record_mesh_upload(device, self.command);
         Ok(())
-    }
-
-    fn record_basic(
-        &self,
-        target: DrawTarget<'_>,
-        frame: Frame<'_>,
-        textures: &TextureSlots<Texture>,
-    ) {
-        if target.offscreen() {
-            for (stage, transitions) in offscreen_steps(frame.is_textured(), false) {
-                match stage {
-                    OffscreenStage::Draw => {
-                        self.transition(target, transitions);
-                        self.record_draw(target, frame, textures);
-                    }
-                    OffscreenStage::Readback
-                        if matches!(target.destination, Destination::Readback(_)) =>
-                    {
-                        self.transition(target, transitions);
-                        target.copy_to_host(&self.gpu.device, self.command);
-                    }
-                    OffscreenStage::Readback => {}
-                    OffscreenStage::Cull => unreachable!("Vulkan CPU culling has already run"),
-                }
-            }
-        } else {
-            for (stage, transitions) in presentation_steps(frame.is_textured(), false) {
-                self.transition(target, transitions);
-                if stage == PresentationStage::Draw {
-                    self.record_draw(target, frame, textures);
-                }
-            }
-        }
-    }
-
-    fn transition(&self, target: DrawTarget<'_>, transitions: &[Transition]) {
-        let mut barriers = [vk::ImageMemoryBarrier2::default(); 3];
-        let mut count = 0;
-        for transition in transitions {
-            if transition.after != Usage::TransferDestination {
-                barriers[count] = target.image_transition(transition);
-                count += 1;
-                if transition.after == Usage::ColorAttachment
-                    && let Some(color) = &target.raster.multisampled_color
-                {
-                    barriers[count] = multisample::color_barrier(color);
-                    count += 1;
-                }
-            }
-        }
-        unsafe {
-            self.gpu.device.cmd_pipeline_barrier2(
-                self.command,
-                &vk::DependencyInfo::default().image_memory_barriers(&barriers[..count]),
-            );
-        }
-    }
-
-    fn record_draw(
-        &self,
-        target: DrawTarget<'_>,
-        frame: Frame<'_>,
-        textures: &TextureSlots<Texture>,
-    ) {
-        let device = &self.gpu.device;
-        let cmd = self.command;
-        let colors = [multisample::color_attachment(
-            target.color_view,
-            target.raster.multisampled_color.as_ref(),
-            frame.clear,
-        )];
-        let depth = multisample::depth_attachment(
-            target.raster.depth.view,
-            vk::AttachmentStoreOp::DONT_CARE,
-        );
-        let area = vk::Rect2D::default().extent(target.extent);
-        let rendering = vk::RenderingInfo::default()
-            .render_area(area)
-            .layer_count(1)
-            .color_attachments(&colors)
-            .depth_attachment(&depth);
-        let viewport = vk::Viewport::default()
-            .width(target.extent.width as f32)
-            .height(target.extent.height as f32)
-            .max_depth(1.0);
-
-        let timer = self.timer();
-        timer.start(0);
-        unsafe {
-            device.cmd_begin_rendering(cmd, &rendering);
-            if !frame.draws.is_empty() {
-                device.cmd_set_viewport(cmd, 0, &[viewport]);
-                device.cmd_set_scissor(cmd, 0, &[area]);
-                device.cmd_bind_vertex_buffers(cmd, 0, &[self.vertices.handle()], &[0]);
-            }
-            for draw in frame.draws {
-                if let Some(texture) = draw.texture {
-                    let texture = textures
-                        .get(texture)
-                        .expect("draw texture handle was validated");
-                    let pipeline = &target.pipelines.texture;
-                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.handle);
-                    device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.layout,
-                        TEXTURE_SET,
-                        &[texture.descriptors],
-                        &[],
-                    );
-                } else {
-                    device.cmd_bind_pipeline(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        target.pipelines.color.handle,
-                    );
-                }
-                device.cmd_draw(cmd, draw.vertex_count, 1, draw.first_vertex, 0);
-            }
-            device.cmd_end_rendering(cmd);
-        }
-        timer.end(0);
     }
 
     fn submit(&mut self, destination: Destination<'_>) -> Result<()> {
         let device = &self.gpu.device;
+        if self.timed_ascii {
+            self.timestamp_timer(self.timestamps).end(0);
+        }
         unsafe {
             device.end_command_buffer(self.command)?;
             device.reset_fences(&[self.fence])?;
@@ -344,6 +460,7 @@ impl Commands {
             };
             result?;
         }
+        self.mesh_staging = self.visibility.take_mesh_staging();
         Ok(())
     }
 
@@ -369,6 +486,20 @@ impl Commands {
             )
         }
         .context("read Vulkan GPU timestamps")?;
+        if self.local_shadow_timed {
+            unsafe {
+                self.gpu.device.get_query_pool_results(
+                    self.timestamps,
+                    LOCAL_SHADOW_PASS * 2,
+                    &mut ticks[LOCAL_SHADOW_PASS as usize],
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            }
+            .context("read Vulkan local shadow timestamps")?;
+        }
+        if self.surface_uses_bloom_slot {
+            ticks.swap(3, 4);
+        }
         let mask = u64::MAX >> (64 - self.gpu.timestamp_bits);
         Ok(Some(ticks.map(|[start, end]| {
             (end.wrapping_sub(start) & mask) as f64 * self.gpu.timestamp_period
@@ -405,15 +536,20 @@ pub(crate) fn image_scope(
     use vk::{AccessFlags2 as Access, ImageLayout as Layout, PipelineStageFlags2 as Stage};
     match usage {
         None => (Layout::UNDEFINED, Stage::NONE, Access::NONE),
-        Some(Usage::ColorAttachment) => (
+        Some(Usage::ColorAttachment | Usage::ResolveDestination) => (
             Layout::COLOR_ATTACHMENT_OPTIMAL,
             Stage::COLOR_ATTACHMENT_OUTPUT,
-            Access::COLOR_ATTACHMENT_WRITE,
+            Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE,
         ),
         Some(Usage::DepthAttachment) => (
             Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,
             Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        ),
+        Some(Usage::DepthTest) => (
+            Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,
+            Access::DEPTH_STENCIL_ATTACHMENT_READ,
         ),
         Some(Usage::Sampled) => (
             Layout::SHADER_READ_ONLY_OPTIMAL,

@@ -1,7 +1,10 @@
+use std::collections::{HashMap, hash_map::Entry};
+
 use anyhow::{Context, Result, ensure};
 use zeph_rhi::{
-    Extent, SAMPLER_BINDING, TEXTURE_BINDING, TextureFormat, TextureHandle, TextureSlots,
-    TextureUpload,
+    Extent, LightingMaterialBindings, SAMPLER_BINDING, TEXTURE_BINDING, TextureAddressMode,
+    TextureFilter, TextureFormat, TextureHandle, TextureMipFilter, TextureSampler, TextureSlots,
+    TextureUpload, TextureUploadStage, texture_upload_plan,
 };
 
 use crate::gpu_errors;
@@ -9,49 +12,58 @@ use crate::gpu_errors;
 const USAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::COPY_DST);
 
+type DetailBindings = ([TextureHandle; 3], [TextureSampler; 3]);
+
 pub(super) struct Textures {
     layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    bindings: TextureSlots<wgpu::BindGroup>,
+    max_sampler_anisotropy: u16,
+    samplers: HashMap<TextureSampler, wgpu::Sampler>,
+    bindings: TextureSlots<TextureBinding>,
+    variants: HashMap<(TextureHandle, TextureSampler), wgpu::BindGroup>,
+    detail_layout: Option<wgpu::BindGroupLayout>,
+    details: HashMap<DetailBindings, wgpu::BindGroup>,
+    lighting_material_layout: Option<wgpu::BindGroupLayout>,
+    lighting_materials: HashMap<LightingMaterialBindings, wgpu::BindGroup>,
+}
+
+struct TextureBinding {
+    view: wgpu::TextureView,
+    environment_view: Option<wgpu::TextureView>,
+    group: wgpu::BindGroup,
 }
 
 impl Textures {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Showcase texture bindings"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: TEXTURE_BINDING,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: SAMPLER_BINDING,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                image_layout(TEXTURE_BINDING),
+                sampler_layout(SAMPLER_BINDING),
             ],
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Showcase texture sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
+        let default = TextureSampler::default();
+        let sampler = device.create_sampler(&sampler_descriptor(default));
         Self {
             layout,
-            sampler,
+            max_sampler_anisotropy: max_sampler_anisotropy(
+                adapter.get_downlevel_capabilities().flags,
+            ),
+            samplers: HashMap::from([(default, sampler)]),
             bindings: TextureSlots::default(),
+            variants: HashMap::new(),
+            detail_layout: None,
+            details: HashMap::new(),
+            lighting_material_layout: None,
+            lighting_materials: HashMap::new(),
         }
+    }
+
+    pub(super) fn max_sampler_anisotropy(&self) -> u16 {
+        self.max_sampler_anisotropy
+    }
+
+    fn effective_sampler(&self, sampler: TextureSampler) -> TextureSampler {
+        sampler.with_anisotropy(sampler.anisotropy.min(self.max_sampler_anisotropy))
     }
 
     pub(super) fn layout(&self) -> &wgpu::BindGroupLayout {
@@ -61,44 +73,286 @@ impl Textures {
     pub(super) fn get(&self, handle: TextureHandle) -> Result<&wgpu::BindGroup> {
         self.bindings
             .get(handle)
+            .map(|texture| &texture.group)
             .context("invalid wgpu texture handle")
+    }
+
+    pub(super) fn environment_view(&self, handle: TextureHandle) -> Result<&wgpu::TextureView> {
+        self.bindings
+            .get(handle)
+            .context("invalid wgpu environment texture handle")?
+            .environment_view
+            .as_ref()
+            .context("wgpu environment texture must use RGBA16Float")
+    }
+
+    pub(super) fn get_sampled(
+        &self,
+        handle: TextureHandle,
+        sampler: TextureSampler,
+    ) -> Result<&wgpu::BindGroup> {
+        let sampler = self.effective_sampler(sampler);
+        if sampler == TextureSampler::default() {
+            return self.get(handle);
+        }
+        self.variants
+            .get(&(handle, sampler))
+            .context("unprepared wgpu texture bindings")
     }
 
     pub(super) fn unload(&mut self, handle: TextureHandle) -> Result<()> {
         self.bindings
             .remove(handle)
-            .map(drop)
-            .context("invalid wgpu texture handle")
+            .context("invalid wgpu texture handle")?;
+        self.variants.retain(|(texture, _), _| *texture != handle);
+        self.details
+            .retain(|(handles, _), _| !handles.contains(&handle));
+        self.lighting_materials
+            .retain(|(handles, _), _| !handles.contains(&handle));
+        Ok(())
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        handle: TextureHandle,
+        sampler: TextureSampler,
+    ) -> Result<()> {
+        let sampler = self.effective_sampler(sampler);
+        if sampler == TextureSampler::default() {
+            return Ok(());
+        }
+        if let Entry::Vacant(slot) = self.variants.entry((handle, sampler)) {
+            let texture = self
+                .bindings
+                .get(handle)
+                .context("invalid wgpu texture handle")?;
+            let sampler = prepare_sampler(device, &mut self.samplers, sampler)?;
+            let group = gpu_errors(device, "creating wgpu sampled texture bindings", || {
+                texture_group(device, &self.layout, &texture.view, sampler)
+            })?;
+            slot.insert(group);
+        }
+        Ok(())
+    }
+
+    pub(super) fn detail_layout(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<&wgpu::BindGroupLayout> {
+        if self.detail_layout.is_none() {
+            self.detail_layout = Some(gpu_errors(
+                device,
+                "creating wgpu material detail layout",
+                || {
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("Showcase material detail bindings"),
+                        entries: &[
+                            image_layout(0),
+                            sampler_layout(1),
+                            image_layout(2),
+                            image_layout(3),
+                            sampler_layout(4),
+                            sampler_layout(5),
+                        ],
+                    })
+                },
+            )?);
+        }
+        Ok(self
+            .detail_layout
+            .as_ref()
+            .expect("prepared wgpu material detail layout"))
+    }
+
+    pub(super) fn prepare_detail(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: DetailBindings,
+    ) -> Result<()> {
+        let (handles, samplers) = bindings;
+        let bindings = (
+            handles,
+            samplers.map(|sampler| self.effective_sampler(sampler)),
+        );
+        if let Entry::Vacant(slot) = self.details.entry(bindings) {
+            let (handles, samplers) = bindings;
+            let [normal, occlusion, emissive] = handles.map(|handle| {
+                &self
+                    .bindings
+                    .get(handle)
+                    .expect("draw texture handle was validated")
+                    .view
+            });
+            for sampler in samplers {
+                prepare_sampler(device, &mut self.samplers, sampler)?;
+            }
+            let [normal_sampler, occlusion_sampler, emissive_sampler] =
+                samplers.map(|sampler| &self.samplers[&sampler]);
+            let layout = self
+                .detail_layout
+                .as_ref()
+                .expect("prepared wgpu material detail layout");
+            let group = gpu_errors(device, "creating wgpu material detail bindings", || {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Showcase material detail textures"),
+                    layout,
+                    entries: &[
+                        image_binding(0, normal),
+                        sampler_binding(1, normal_sampler),
+                        image_binding(2, occlusion),
+                        image_binding(3, emissive),
+                        sampler_binding(4, occlusion_sampler),
+                        sampler_binding(5, emissive_sampler),
+                    ],
+                })
+            })?;
+            slot.insert(group);
+        }
+        Ok(())
+    }
+
+    pub(super) fn detail(&self, bindings: DetailBindings) -> &wgpu::BindGroup {
+        let (handles, samplers) = bindings;
+        let bindings = (
+            handles,
+            samplers.map(|sampler| self.effective_sampler(sampler)),
+        );
+        self.details
+            .get(&bindings)
+            .expect("prepared wgpu material detail bindings")
+    }
+
+    pub(super) fn lighting_material_layout(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<&wgpu::BindGroupLayout> {
+        if self.lighting_material_layout.is_none() {
+            self.lighting_material_layout = Some(gpu_errors(
+                device,
+                "creating wgpu HDR material layout",
+                || {
+                    let entries: [_; 10] = std::array::from_fn(|binding| {
+                        let binding = binding as u32;
+                        if binding.is_multiple_of(2) {
+                            image_layout(binding)
+                        } else {
+                            sampler_layout(binding)
+                        }
+                    });
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("HDR material bindings"),
+                        entries: &entries,
+                    })
+                },
+            )?);
+        }
+        Ok(self
+            .lighting_material_layout
+            .as_ref()
+            .expect("prepared wgpu HDR material layout"))
+    }
+
+    pub(super) fn prepare_lighting_material(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: LightingMaterialBindings,
+    ) -> Result<()> {
+        let (handles, samplers) = bindings;
+        let bindings = (
+            handles,
+            samplers.map(|sampler| self.effective_sampler(sampler)),
+        );
+        if let Entry::Vacant(slot) = self.lighting_materials.entry(bindings) {
+            let (handles, samplers) = bindings;
+            let views = handles.map(|handle| {
+                &self
+                    .bindings
+                    .get(handle)
+                    .expect("draw texture handle was validated")
+                    .view
+            });
+            for sampler in samplers {
+                prepare_sampler(device, &mut self.samplers, sampler)?;
+            }
+            let layout = self
+                .lighting_material_layout
+                .as_ref()
+                .expect("prepared wgpu HDR material layout");
+            let group = gpu_errors(device, "creating wgpu HDR material bindings", || {
+                let entries: [_; 10] = std::array::from_fn(|binding| {
+                    let role = binding / 2;
+                    if binding.is_multiple_of(2) {
+                        image_binding(binding as u32, views[role])
+                    } else {
+                        sampler_binding(binding as u32, &self.samplers[&samplers[role]])
+                    }
+                });
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("HDR material textures"),
+                    layout,
+                    entries: &entries,
+                })
+            })?;
+            slot.insert(group);
+        }
+        Ok(())
+    }
+
+    pub(super) fn lighting_material(&self, bindings: LightingMaterialBindings) -> &wgpu::BindGroup {
+        let (handles, samplers) = bindings;
+        let bindings = (
+            handles,
+            samplers.map(|sampler| self.effective_sampler(sampler)),
+        );
+        self.lighting_materials
+            .get(&bindings)
+            .expect("prepared wgpu HDR material bindings")
     }
 
     pub(super) fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        upload: TextureUpload<'_>,
-    ) -> Result<TextureHandle> {
-        upload.validate()?;
+        uploads: &[TextureUpload<'_>],
+    ) -> Result<Vec<TextureHandle>> {
+        if uploads.is_empty() {
+            return Ok(Vec::new());
+        }
         let limit = device.limits().max_texture_dimension_2d;
-        let Extent { width, height } = upload.extent;
-        ensure!(
-            width <= limit && height <= limit,
-            "wgpu texture extent {width}x{height} exceeds the device limit of {limit}"
-        );
+        for upload in uploads {
+            upload.validate()?;
+            let Extent { width, height } = upload.extent;
+            ensure!(
+                width <= limit && height <= limit,
+                "wgpu texture extent {width}x{height} exceeds the device limit of {limit}"
+            );
+        }
 
-        let binding = gpu_errors(device, "uploading wgpu texture", || {
-            let binding = self.create_binding(device, queue, upload);
-            queue.submit([]);
-            binding
+        let bindings: Vec<_> = gpu_errors(device, "creating wgpu texture batch", || {
+            uploads
+                .iter()
+                .map(|upload| self.create_binding(device, upload))
+                .collect()
         })?;
-        Ok(self.bindings.insert(binding))
+        gpu_errors(device, "uploading wgpu texture batch", || {
+            queue_sampled_texture_upload(queue, true, || {
+                for ((texture, _), upload) in bindings.iter().zip(uploads) {
+                    write_mips(queue, texture, upload);
+                }
+            });
+        })?;
+        Ok(bindings
+            .into_iter()
+            .map(|(_, binding)| self.bindings.insert(binding))
+            .collect())
     }
 
     fn create_binding(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        upload: TextureUpload<'_>,
-    ) -> wgpu::BindGroup {
+        upload: &TextureUpload<'_>,
+    ) -> (wgpu::Texture, TextureBinding) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Showcase sampled texture"),
             size: extent_2d(upload.extent),
@@ -109,35 +363,167 @@ impl Textures {
             usage: USAGE,
             view_formats: &[],
         });
-        for (level, data) in upload.mips.iter().enumerate() {
-            let (size, layout) = mip_copy(upload.mip_extent(level), upload.format);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                layout,
-                size,
-            );
-        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Showcase sampled texture bindings"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: TEXTURE_BINDING,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: SAMPLER_BINDING,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
+        let environment_view = (upload.format == TextureFormat::Rgba16Float).then(|| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        });
+        let group = texture_group(
+            device,
+            &self.layout,
+            &view,
+            &self.samplers[&TextureSampler::default()],
+        );
+        (
+            texture,
+            TextureBinding {
+                view,
+                environment_view,
+                group,
+            },
+        )
+    }
+}
+
+fn write_mips(queue: &wgpu::Queue, texture: &wgpu::Texture, upload: &TextureUpload<'_>) {
+    for (level, data) in upload.mips.iter().enumerate() {
+        let (size, layout) = mip_copy(upload.mip_extent(level), upload.format);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            layout,
+            size,
+        );
+    }
+}
+
+pub(crate) fn queue_sampled_texture_upload(
+    queue: &wgpu::Queue,
+    submit_now: bool,
+    mut write_mips: impl FnMut(),
+) {
+    for (stage, _) in texture_upload_plan().steps() {
+        match stage {
+            TextureUploadStage::Copy => write_mips(),
+            // Deferred writes run before commands in the first render submission.
+            TextureUploadStage::Sampled if submit_now => {
+                queue.submit([]);
+            }
+            TextureUploadStage::Sampled => {}
+        }
+    }
+}
+
+fn max_sampler_anisotropy(flags: wgpu::DownlevelFlags) -> u16 {
+    if flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING) {
+        16
+    } else {
+        1
+    }
+}
+
+fn prepare_sampler<'a>(
+    device: &wgpu::Device,
+    samplers: &'a mut HashMap<TextureSampler, wgpu::Sampler>,
+    state: TextureSampler,
+) -> Result<&'a wgpu::Sampler> {
+    Ok(match samplers.entry(state) {
+        Entry::Occupied(slot) => slot.into_mut(),
+        Entry::Vacant(slot) => {
+            let sampler = gpu_errors(device, "creating wgpu texture sampler", || {
+                device.create_sampler(&sampler_descriptor(state))
+            })?;
+            slot.insert(sampler)
+        }
+    })
+}
+
+fn sampler_descriptor(state: TextureSampler) -> wgpu::SamplerDescriptor<'static> {
+    let address_mode = |mode| match mode {
+        TextureAddressMode::ClampToEdge => wgpu::AddressMode::ClampToEdge,
+        TextureAddressMode::Repeat => wgpu::AddressMode::Repeat,
+        TextureAddressMode::MirrorRepeat => wgpu::AddressMode::MirrorRepeat,
+    };
+    let filter_mode = |mode| match mode {
+        TextureFilter::Nearest => wgpu::FilterMode::Nearest,
+        TextureFilter::Linear => wgpu::FilterMode::Linear,
+    };
+    let mut descriptor = wgpu::SamplerDescriptor {
+        label: Some("Showcase texture sampler"),
+        address_mode_u: address_mode(state.address_u),
+        address_mode_v: address_mode(state.address_v),
+        mag_filter: filter_mode(state.mag_filter),
+        min_filter: filter_mode(state.min_filter),
+        anisotropy_clamp: state.anisotropy,
+        mipmap_filter: match state.mip_filter {
+            TextureMipFilter::None | TextureMipFilter::Nearest => wgpu::MipmapFilterMode::Nearest,
+            TextureMipFilter::Linear => wgpu::MipmapFilterMode::Linear,
+        },
+        ..Default::default()
+    };
+    if state.mip_filter == TextureMipFilter::None {
+        // A positive clamp preserves minification while nearest mip selection rounds to level zero.
+        descriptor.lod_max_clamp = 0.25;
+    }
+    descriptor
+}
+
+fn texture_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Showcase sampled texture bindings"),
+        layout,
+        entries: &[
+            image_binding(TEXTURE_BINDING, view),
+            sampler_binding(SAMPLER_BINDING, sampler),
+        ],
+    })
+}
+
+fn image_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn image_binding(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(view),
+    }
+}
+
+fn sampler_binding(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Sampler(sampler),
     }
 }
 
@@ -163,6 +549,7 @@ fn native_format(format: TextureFormat) -> wgpu::TextureFormat {
         TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
         TextureFormat::Bc7Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
         TextureFormat::Bc7Unorm => wgpu::TextureFormat::Bc7RgbaUnorm,
+        TextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
     }
 }
 
@@ -191,6 +578,15 @@ fn mip_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anisotropy_limit_follows_downlevel_support() {
+        assert_eq!(max_sampler_anisotropy(wgpu::DownlevelFlags::empty()), 1);
+        assert_eq!(
+            max_sampler_anisotropy(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING),
+            16
+        );
+    }
 
     #[test]
     fn compressed_mips_copy_whole_blocks_with_tight_pitch() {

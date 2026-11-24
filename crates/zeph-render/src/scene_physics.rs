@@ -1,6 +1,7 @@
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use zeph_physics::{HingeDesc2d, HingeDesc3d};
 use zeph_rhi::MAX_VERTICES;
 use zeph_scene::{
     LocalTransform, Runtime, Visual,
@@ -10,10 +11,19 @@ use zeph_scene::{
     },
 };
 
-use crate::{colliders, materials};
-
+mod constraints;
+mod hinges;
+mod shapes;
 #[cfg(test)]
 mod tests;
+
+pub use constraints::{
+    ConstraintMotion, MAX_PHYSICS_JOINTS, PhysicsConstraint, PhysicsConstraints,
+};
+pub use hinges::{MAX_PHYSICS_HINGES, PhysicsHinge, PhysicsHinges};
+pub use shapes::PhysicsCollider;
+
+use shapes::PhysicsCollider as Collider;
 
 pub(super) type Physics2d = Physics<[f32; 2]>;
 pub(super) type Physics3d = Physics<[f32; 3]>;
@@ -26,6 +36,10 @@ pub(super) type Physics3d = Physics<[f32; 3]>;
 pub(super) struct Physics<V> {
     gravity: V,
     pub bodies: Vec<Body<V>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joints: Vec<PhysicsHinge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<PhysicsConstraint>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -61,42 +75,16 @@ impl From<Motion> for BodyKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Collider<V> {
-    Box { half_extents: V },
-    Ball { radius: f32 },
-}
-
 pub(super) fn validate_2d(definition: &Physics2d) -> Result<()> {
-    check(
-        definition,
-        6,
-        colliders::CIRCLE_EDGES * 3,
-        4 * 6,
-        colliders::CIRCLE_EDGES * 6,
-    )
+    check(definition)
 }
 
 pub(super) fn validate_3d(definition: &Physics3d) -> Result<()> {
-    check(
-        definition,
-        36,
-        materials::SPHERE_VERTICES,
-        12 * 6,
-        3 * colliders::SPHERE_EDGES * 6,
-    )
+    check(definition)
 }
 
-fn check<const D: usize>(
-    definition: &Physics<[f32; D]>,
-    box_fill: usize,
-    ball_fill: usize,
-    box_wire: usize,
-    ball_wire: usize,
-) -> Result<()> {
+fn check<const D: usize>(definition: &Physics<[f32; D]>) -> Result<()> {
     let bounded = |v: f32| v.abs() <= 100.0;
-    let dimension = |v: f32| (0.01..=25.0).contains(&v);
     ensure!(
         definition.gravity.into_iter().all(bounded),
         "physics gravity outside the supported range"
@@ -105,6 +93,16 @@ fn check<const D: usize>(
         (1..=64).contains(&definition.bodies.len()),
         "physics scenes require 1 to 64 bodies"
     );
+    ensure!(
+        definition.joints.len() + definition.constraints.len() <= MAX_PHYSICS_JOINTS,
+        "physics scenes support up to {MAX_PHYSICS_JOINTS} joints"
+    );
+    for joint in &definition.joints {
+        joint.validate(definition.bodies.len(), D == 3)?;
+    }
+    for constraint in &definition.constraints {
+        constraint.validate(definition.bodies.len(), D == 3)?;
+    }
     let mut fill = 0;
     let mut wire = 0;
     for body in &definition.bodies {
@@ -119,24 +117,15 @@ fn check<const D: usize>(
                 .all(|value| (0.0..=1.0).contains(&value)),
             "physics body color must be in 0..=1"
         );
-        match body.collider {
-            Collider::Box { half_extents } => {
-                ensure!(
-                    half_extents.into_iter().all(dimension),
-                    "invalid box half extents"
-                );
-                fill += box_fill;
-                wire += box_wire;
-            }
-            Collider::Ball { radius } => {
-                ensure!(dimension(radius), "invalid ball radius");
-                fill += ball_fill;
-                wire += ball_wire;
-            }
-        }
+        let (body_fill, body_wire) = body.collider.validate()?;
+        fill += body_fill;
+        wire += body_wire;
     }
     ensure!(
-        fill.max(wire) <= MAX_VERTICES,
+        fill.max(
+            wire + definition.joints.len() * PhysicsHinge::DEBUG_VERTICES
+                + definition.constraints.len() * PhysicsConstraint::DEBUG_VERTICES
+        ) <= MAX_VERTICES,
         "physics scene exceeds the vertex budget"
     );
     Ok(())
@@ -158,6 +147,14 @@ impl Physics2d {
                     half_extents: Vec2::from_array(half_extents),
                 },
                 Collider::Ball { radius } => Shape2d::Ball { radius },
+                Collider::Capsule {
+                    half_height,
+                    radius,
+                } => Shape2d::Capsule {
+                    half_height,
+                    radius,
+                },
+                Collider::Cylinder { .. } => bail!("cylinders require 3D physics"),
             };
             world.insert_shape(handle, shape, CollisionLayers::ALL)?;
             let entity = runtime.spawn(
@@ -167,6 +164,20 @@ impl Physics2d {
                 Some(Visual::Collider(index as u32)),
             )?;
             bindings.push((entity, handle));
+        }
+        for joint in &self.joints {
+            world.insert_hinge(
+                joint.bodies.map(|index| bindings[index].1),
+                HingeDesc2d {
+                    local_anchors: joint
+                        .local_anchors
+                        .map(|anchor| Vec3::from_array(anchor).truncate()),
+                    contacts_enabled: joint.contacts_enabled,
+                },
+            )?;
+        }
+        for constraint in &self.constraints {
+            constraint.bind_2d(&mut world, constraint.bodies.map(|index| bindings[index].1))?;
         }
         runtime.bind_physics_2d(world, bindings)
     }
@@ -188,6 +199,20 @@ impl Physics3d {
                     half_extents: Vec3::from_array(half_extents),
                 },
                 Collider::Ball { radius } => Shape3d::Ball { radius },
+                Collider::Capsule {
+                    half_height,
+                    radius,
+                } => Shape3d::Capsule {
+                    half_height,
+                    radius,
+                },
+                Collider::Cylinder {
+                    half_height,
+                    radius,
+                } => Shape3d::Cylinder {
+                    half_height,
+                    radius,
+                },
             };
             world.insert_shape(handle, shape, CollisionLayers::ALL)?;
             let entity = runtime.spawn(
@@ -197,6 +222,19 @@ impl Physics3d {
                 Some(Visual::Collider(index as u32)),
             )?;
             bindings.push((entity, handle));
+        }
+        for joint in &self.joints {
+            world.insert_hinge(
+                joint.bodies.map(|index| bindings[index].1),
+                HingeDesc3d {
+                    local_anchors: joint.local_anchors.map(Vec3::from_array),
+                    local_axes: joint.axes().map(Vec3::from_array),
+                    contacts_enabled: joint.contacts_enabled,
+                },
+            )?;
+        }
+        for constraint in &self.constraints {
+            constraint.bind_3d(&mut world, constraint.bodies.map(|index| bindings[index].1))?;
         }
         runtime.bind_physics_3d(world, bindings)
     }

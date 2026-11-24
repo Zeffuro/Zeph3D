@@ -1,24 +1,107 @@
 use std::{io::Read, mem, path::Path};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use zeph_asset::AssetId;
 
 use crate::{
-    Entity, EntityScene, EntityTransform, EntityVisual, Geometry, Project, Projection, Scene,
-    validate_color,
+    AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, Entity,
+    EntityTransform, EntityVisual, FogSettings, Geometry, GradeSettings, HdrSettings,
+    HeightFogSettings, LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge,
+    PrefabDefinition, Project, Projection, Scene, ShadowCascadeSettings, VisibilityTransparency,
+    WorldSprite, recipe::RecipeDefinition, skinned::SkinnedScene, validate_color,
 };
 
+mod changes;
+#[cfg(test)]
+mod clipboard_tests;
+mod component_migration;
+#[cfg(test)]
+mod component_tests;
+mod demo_conversion;
+#[cfg(test)]
+mod duplicate_tests;
 mod entities;
+mod lighting;
+mod prefabs;
+mod properties;
+mod recipe_packages;
+mod recipes;
+mod runtime_ui;
+mod visibility;
+
+use changes::Change;
+pub use component_migration::{ComponentMigration, ComponentMigrationStep};
+pub use demo_conversion::DemoConversionPreview;
+pub use properties::{
+    ENTITY_TRANSFORM_PROPERTIES, EntityAxis, EntityPropertyEdit, EntityTransformField,
+    PropertyType, PropertyUnits, TransformProperty,
+};
+pub use recipes::{
+    RecipeConflict, RecipeMode, RecipePreview, RecipePreviewRow, RecipePreviewSummary,
+    RecipeRefreshRequest, RecipeRequest,
+};
+pub use runtime_ui::RuntimeUiEdit;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReparentMode {
+    #[default]
+    KeepLocal,
+    KeepWorld,
+}
+
+impl ReparentMode {
+    fn is_keep_local(&self) -> bool {
+        *self == Self::KeepLocal
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "crate::EntityEditorState", deny_unknown_fields)]
+struct EditorStateCommand {
+    hidden: bool,
+    locked: bool,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditCommand {
+    EditRuntimeUi {
+        document: AssetId,
+        operation: RuntimeUiEdit,
+    },
+    SetInputMap {
+        map: zeph_input::ActionMap,
+    },
     SetProjectTitle {
         title: String,
     },
     SetDefaultScene {
         scene: String,
+    },
+    CreateScene {
+        id: String,
+        title: String,
+    },
+    ConvertDemoGeometry {
+        scene: String,
+        tick: u32,
+    },
+    CreateSkinnedScene {
+        id: String,
+        title: String,
+        asset: AssetId,
+        #[serde(default)]
+        playback: AnimationPlayback,
+    },
+    SetAnimationPlayback {
+        scene: String,
+        playback: AnimationPlayback,
+    },
+    SetAnimationMarkers {
+        scene: String,
+        markers: Vec<AnimationMarker>,
     },
     SetSceneTitle {
         scene: String,
@@ -32,9 +115,100 @@ pub enum EditCommand {
         scene: String,
         projection: CameraProjection,
     },
+    SetPhysicsHinges {
+        scene: String,
+        joints: Vec<PhysicsHinge>,
+    },
+    SetPhysicsConstraints {
+        scene: String,
+        constraints: Vec<PhysicsConstraint>,
+    },
+    SetPhysicsCollider {
+        scene: String,
+        body: usize,
+        collider: PhysicsCollider,
+    },
+    SetSceneAlphaToCoverage {
+        scene: String,
+        enabled: bool,
+    },
+    SetMaterialAnisotropy {
+        scene: String,
+        anisotropy: u16,
+    },
+    SetVisibilityMaterials {
+        scene: String,
+        cooked_materials: bool,
+    },
+    SetVisibilityTransparency {
+        scene: String,
+        transparency: VisibilityTransparency,
+    },
+    SetHybridSprite {
+        scene: String,
+        index: usize,
+        sprite: WorldSprite,
+    },
+    SetEntityHdr {
+        scene: String,
+        hdr: Option<Box<HdrSettings>>,
+    },
+    SetLocalLights {
+        scene: String,
+        lights: Vec<LocalLight>,
+    },
+    SetFog {
+        scene: String,
+        fog: Option<FogSettings>,
+    },
+    SetHeightFog {
+        scene: String,
+        height_fog: Option<HeightFogSettings>,
+    },
+    SetShadowCascades {
+        scene: String,
+        shadow_cascades: Option<ShadowCascadeSettings>,
+    },
+    SetBloom {
+        scene: String,
+        bloom: Option<BloomSettings>,
+    },
+    SetGrade {
+        scene: String,
+        grade: Option<GradeSettings>,
+    },
+    SetAmbientOcclusion {
+        scene: String,
+        ambient_occlusion: Option<AmbientOcclusionSettings>,
+    },
+    SetCharacter {
+        scene: String,
+        character: Option<Box<crate::CharacterSettings>>,
+    },
+    SetNavigation {
+        scene: String,
+        navigation: Option<Box<crate::NavigationSettings>>,
+    },
+    BakeNavigation {
+        scene: String,
+    },
+    SetDuel {
+        scene: String,
+        duel: Option<Box<crate::DuelSettings>>,
+    },
     CreateEntity {
         scene: String,
         entity: Entity,
+    },
+    DuplicateEntities {
+        scene: String,
+        entities: Vec<String>,
+    },
+    PasteEntities {
+        scene: String,
+        #[serde(default)]
+        parent: Option<String>,
+        clipboard: Box<crate::EntityClipboard>,
     },
     DeleteEntity {
         scene: String,
@@ -45,20 +219,92 @@ pub enum EditCommand {
         entity: String,
         name: String,
     },
+    SetEntityEditorState {
+        scene: String,
+        entity: String,
+        #[serde(with = "EditorStateCommand")]
+        state: crate::EntityEditorState,
+    },
     SetEntityTransform {
         scene: String,
         entity: String,
         transform: EntityTransform,
     },
+    SetParticleEmitter {
+        scene: String,
+        entity: String,
+        emitter: Option<crate::ParticleEmitterSettings>,
+    },
+    SetTerrain {
+        scene: String,
+        terrain: Option<crate::TerrainSettings>,
+    },
+    SculptTerrain {
+        scene: String,
+        brush: crate::TerrainBrush,
+    },
     ReparentEntity {
         scene: String,
         entity: String,
         parent: Option<String>,
+        #[serde(default, skip_serializing_if = "ReparentMode::is_keep_local")]
+        mode: ReparentMode,
     },
     SetEntityVisual {
         scene: String,
         entity: String,
         visual: Option<EntityVisual>,
+    },
+    SetEntityProperty {
+        scene: String,
+        entities: Vec<String>,
+        property: EntityPropertyEdit,
+    },
+    CapturePrefab {
+        scene: String,
+        prefab: String,
+        entities: Vec<String>,
+    },
+    DefinePrefab {
+        prefab: String,
+        definition: PrefabDefinition,
+    },
+    InstantiatePrefab {
+        scene: String,
+        prefab: String,
+        instance: String,
+        parent: Option<String>,
+        #[serde(default)]
+        transform: EntityTransform,
+    },
+    RevertPrefabOverrides {
+        scene: String,
+        instance: String,
+        entity: Option<String>,
+    },
+    ApplyPrefabOverrides {
+        scene: String,
+        instance: String,
+    },
+    DetachPrefab {
+        scene: String,
+        instance: String,
+    },
+    DefineRecipe {
+        recipe: String,
+        definition: RecipeDefinition,
+    },
+    InstallRecipePackage {
+        package: Box<crate::RecipePackage>,
+    },
+    InstallRecipePackages {
+        packages: Vec<crate::RecipePackage>,
+    },
+    ApplyRecipe {
+        request: RecipeRequest,
+    },
+    RefreshRecipe {
+        request: RecipeRefreshRequest,
     },
     Undo {},
     Redo {},
@@ -127,31 +373,49 @@ impl SceneInspection<'_> {
 #[derive(Debug)]
 pub struct EditSession {
     project: Project,
-    undo: Vec<Change>,
-    redo: Vec<Change>,
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    transaction: Option<Vec<Change>>,
+    revision: u64,
+    saved_revision: u64,
+    last_revision: u64,
 }
 
-#[derive(Clone, Debug)]
-enum Change {
-    Command(EditCommand),
-    Entities { scene: usize, snapshot: EntityScene },
+#[derive(Debug)]
+struct HistoryEntry {
+    revision: u64,
+    changes: Vec<Change>,
 }
 
-impl Change {
-    fn apply(self, project: &mut Project) -> Result<Self> {
-        match self {
-            Self::Command(command) => apply(project, command),
-            Self::Entities { scene, snapshot } => entities::replace(project, scene, snapshot),
-        }
-    }
-}
 impl EditSession {
     pub fn load(directory: &Path) -> Result<Self> {
         Ok(Self::new(Project::load(directory)?))
     }
 
+    pub fn load_manifest(path: &Path) -> Result<Self> {
+        Ok(Self::new(Project::load_manifest(path)?))
+    }
+
     pub fn read_manifest(reader: impl Read) -> Result<Self> {
         Ok(Self::new(Project::read_manifest(reader)?))
+    }
+
+    pub fn restore_manifest(&mut self, directory: &Path, contents: impl Read) -> Result<()> {
+        ensure!(
+            self.transaction.is_none() && !self.is_dirty(),
+            "finish or save the current edit before recovering a draft"
+        );
+        let recovered = Project::read_with_assets(directory, contents)?;
+        let revision = self
+            .last_revision
+            .checked_add(1)
+            .context("edit revision limit reached")?;
+        self.project = recovered;
+        self.undo.clear();
+        self.redo.clear();
+        self.last_revision = revision;
+        self.revision = revision;
+        Ok(())
     }
 
     fn new(project: Project) -> Self {
@@ -159,11 +423,34 @@ impl EditSession {
             project,
             undo: Vec::new(),
             redo: Vec::new(),
+            transaction: None,
+            revision: 0,
+            saved_revision: 0,
+            last_revision: 0,
         }
     }
 
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    pub fn validate_runtime_ui_sources(&self, directory: &Path) -> Result<()> {
+        for id in self.project.runtime_ui_source_ids() {
+            let source = crate::runtime_ui::load_document(directory, id)?;
+            let loaded = self
+                .project
+                .runtime_ui(id)
+                .context("Runtime UI source was not loaded")?;
+            ensure!(
+                source.same_authored_values(loaded),
+                "Runtime UI source {id} changed on disk. Reopen the project to load the new source",
+            );
+        }
+        self.project.validate_ui_image_sources(directory)
+    }
+
+    pub fn prefabs(&self) -> &crate::PrefabLibrary {
+        &self.project.prefabs
     }
 
     pub fn inspect(&self) -> ProjectInspection<'_> {
@@ -184,8 +471,8 @@ impl EditSession {
                 })
                 .collect(),
             assets,
-            can_undo: !self.undo.is_empty(),
-            can_redo: !self.redo.is_empty(),
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
         }
     }
 
@@ -193,13 +480,30 @@ impl EditSession {
         let scene = &self.project.scenes[self.project.scene_index(Some(id))?];
         let mut assets: Vec<_> = scene
             .mesh_ids()
+            .chain(scene.entity_skin_ids())
+            .chain(
+                scene
+                    .entities()
+                    .into_iter()
+                    .flat_map(|scene| &scene.entities)
+                    .filter_map(|entity| match &entity.visual {
+                        Some(EntityVisual::Mesh {
+                            material: Some(material),
+                            ..
+                        }) => self.project.materials().get(material),
+                        _ => None,
+                    })
+                    .flat_map(crate::AuthoredMaterial::texture_ids),
+            )
             .chain(
                 [
                     scene.texture_id(),
                     scene.skin_id(),
+                    scene.root_motion_asset(),
                     scene.audio().map(crate::SceneAudio::asset),
                     scene.script_id(),
                     scene.plugin_id(),
+                    scene.runtime_ui_id(),
                 ]
                 .into_iter()
                 .flatten(),
@@ -227,27 +531,203 @@ impl EditSession {
         Ok(bytes)
     }
 
-    pub fn execute(&mut self, command: EditCommand) -> Result<()> {
-        match command {
-            EditCommand::Undo {} => {
-                let command = self.undo.last().context("nothing to undo")?.clone();
-                let inverse = command.apply(&mut self.project)?;
-                self.undo.pop();
-                self.redo.push(inverse);
-            }
-            EditCommand::Redo {} => {
-                let command = self.redo.last().context("nothing to redo")?.clone();
-                let inverse = command.apply(&mut self.project)?;
-                self.redo.pop();
-                self.undo.push(inverse);
-            }
-            command => {
-                let inverse = apply(&mut self.project, command)?;
-                self.undo.push(inverse);
-                self.redo.clear();
+    pub fn can_undo(&self) -> bool {
+        self.transaction.is_none() && !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.transaction.is_none() && !self.redo.is_empty()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn saved_revision(&self) -> u64 {
+        self.saved_revision
+    }
+
+    /// Reports whether the committed revision differs from the saved revision.
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    /// Marks the current committed revision after the caller has saved it.
+    pub fn mark_saved(&mut self) -> Result<()> {
+        ensure!(self.transaction.is_none(), "an edit transaction is active");
+        self.saved_revision = self.revision;
+        Ok(())
+    }
+
+    pub fn has_active_transaction(&self) -> bool {
+        self.transaction.is_some()
+    }
+
+    /// Validates positions together so simultaneous moves can exchange occupied cells.
+    pub fn apply_entity_translations(
+        &mut self,
+        scene: &str,
+        translations: &[(&str, [f32; 3])],
+    ) -> Result<bool> {
+        ensure!(self.transaction.is_none(), "an edit transaction is active");
+        let inverse = entities::set_translations(&mut self.project, scene, translations)?;
+        let changed = inverse.differs(&self.project);
+        if changed {
+            self.record(vec![inverse], true);
+        }
+        Ok(changed)
+    }
+
+    pub fn begin_transaction(&mut self) -> Result<()> {
+        ensure!(self.transaction.is_none(), "an edit transaction is active");
+        self.transaction = Some(Vec::new());
+        Ok(())
+    }
+
+    /// Replaces the preview with commands evaluated from the transaction's starting state.
+    /// A rejected batch leaves the previous preview in place.
+    pub fn preview_transaction(
+        &mut self,
+        commands: impl IntoIterator<Item = EditCommand>,
+    ) -> Result<()> {
+        let prior = self
+            .transaction
+            .as_mut()
+            .context("no active edit transaction")?;
+        changes::reverse(&mut self.project, prior);
+        let mut candidate = Vec::new();
+        for command in commands {
+            let result = if command.is_document_structure() {
+                Err(anyhow::anyhow!(
+                    "scene and prefab operations require a committed edit"
+                ))
+            } else {
+                apply(&mut self.project, command)
+            };
+            match result {
+                Ok(inverse) => candidate.push(inverse),
+                Err(error) => {
+                    changes::reverse(&mut self.project, &mut candidate);
+                    changes::reverse(&mut self.project, prior);
+                    return Err(error);
+                }
             }
         }
+        *prior = candidate;
         Ok(())
+    }
+
+    pub fn commit_transaction(&mut self) -> Result<bool> {
+        let changes = self
+            .transaction
+            .take()
+            .context("no active edit transaction")?;
+        let changes = changes::coalesce(&mut self.project, changes);
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        self.record(changes, true);
+        Ok(true)
+    }
+
+    pub fn cancel_transaction(&mut self) -> Result<()> {
+        let mut changes = self
+            .transaction
+            .take()
+            .context("no active edit transaction")?;
+        changes::reverse(&mut self.project, &mut changes);
+        Ok(())
+    }
+
+    pub fn execute(&mut self, command: EditCommand) -> Result<()> {
+        ensure!(self.transaction.is_none(), "an edit transaction is active");
+        let (source, destination, empty) = match command {
+            EditCommand::Undo {} => (&mut self.undo, &mut self.redo, "nothing to undo"),
+            EditCommand::Redo {} => (&mut self.redo, &mut self.undo, "nothing to redo"),
+            command => {
+                let ignore_noop = command.is_document_structure()
+                    || matches!(
+                        command,
+                        EditCommand::SetEntityProperty { .. }
+                            | EditCommand::SetInputMap { .. }
+                            | EditCommand::EditRuntimeUi { .. }
+                            | EditCommand::SetNavigation { .. }
+                            | EditCommand::BakeNavigation { .. }
+                            | EditCommand::SetDuel { .. }
+                            | EditCommand::SetVisibilityMaterials { .. }
+                            | EditCommand::SetSceneAlphaToCoverage { .. }
+                            | EditCommand::SetMaterialAnisotropy { .. }
+                            | EditCommand::SetVisibilityTransparency { .. }
+                            | EditCommand::SetHybridSprite { .. }
+                            | EditCommand::SetEntityHdr { .. }
+                            | EditCommand::SetLocalLights { .. }
+                            | EditCommand::SetFog { .. }
+                            | EditCommand::SetHeightFog { .. }
+                            | EditCommand::SetShadowCascades { .. }
+                            | EditCommand::SetBloom { .. }
+                            | EditCommand::SetGrade { .. }
+                            | EditCommand::SetAmbientOcclusion { .. }
+                            | EditCommand::SetAnimationPlayback { .. }
+                            | EditCommand::SetAnimationMarkers { .. }
+                            | EditCommand::SetPhysicsHinges { .. }
+                            | EditCommand::SetPhysicsConstraints { .. }
+                            | EditCommand::SetPhysicsCollider { .. }
+                            | EditCommand::SetEntityEditorState { .. }
+                            | EditCommand::ReparentEntity {
+                                mode: ReparentMode::KeepWorld,
+                                ..
+                            }
+                            | EditCommand::SetParticleEmitter { .. }
+                            | EditCommand::SetTerrain { .. }
+                            | EditCommand::SculptTerrain { .. }
+                    );
+                let inverse = apply(&mut self.project, command)?;
+                let changed = inverse.differs(&self.project);
+                if changed || !ignore_noop {
+                    self.record(vec![inverse], changed);
+                }
+                return Ok(());
+            }
+        };
+        let mut entry = source.pop().context(empty)?;
+        changes::reverse(&mut self.project, &mut entry.changes);
+        mem::swap(&mut self.revision, &mut entry.revision);
+        destination.push(entry);
+        Ok(())
+    }
+
+    fn record(&mut self, changes: Vec<Change>, changed: bool) {
+        self.undo.push(HistoryEntry {
+            revision: self.revision,
+            changes,
+        });
+        if changed {
+            self.last_revision += 1;
+            self.revision = self.last_revision;
+        }
+        self.redo.clear();
+    }
+}
+
+impl EditCommand {
+    fn is_document_structure(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateScene { .. }
+                | Self::ConvertDemoGeometry { .. }
+                | Self::CreateSkinnedScene { .. }
+                | Self::CapturePrefab { .. }
+                | Self::DefinePrefab { .. }
+                | Self::InstantiatePrefab { .. }
+                | Self::RevertPrefabOverrides { .. }
+                | Self::ApplyPrefabOverrides { .. }
+                | Self::DetachPrefab { .. }
+                | Self::DefineRecipe { .. }
+                | Self::InstallRecipePackage { .. }
+                | Self::InstallRecipePackages { .. }
+                | Self::ApplyRecipe { .. }
+                | Self::RefreshRecipe { .. }
+        )
     }
 }
 
@@ -261,61 +741,345 @@ fn has_camera(scene: &Scene) -> bool {
     )
 }
 
-fn scene_mut<'a>(project: &'a mut Project, id: &str) -> Result<&'a mut Scene> {
-    let index = project.scene_index(Some(id))?;
-    Ok(&mut project.scenes[index])
+fn append_scene(
+    project: &mut Project,
+    id: String,
+    title: String,
+    geometry: Geometry,
+) -> Result<Change> {
+    crate::validate_scene_id(&id)?;
+    ensure!(
+        !project.scenes.iter().any(|scene| scene.id == id),
+        "duplicate scene ID {id:?}"
+    );
+    let scene = Scene {
+        id,
+        title,
+        background: [0.012, 0.021, 0.033],
+        style: Default::default(),
+        projection: Default::default(),
+        runtime_ui: None,
+        hdr: None,
+        alpha_to_coverage: false,
+        material_anisotropy: 1,
+        geometry,
+    };
+    scene.validate()?;
+    let index = project.scenes.len();
+    project.scenes.push(scene);
+    Ok(Change::AppendedScene(index, None))
 }
 
 fn apply(project: &mut Project, command: EditCommand) -> Result<Change> {
+    let mut inverse = apply_command(project, command)?;
+    if let Err(error) = inverse.validate_light_attachments(project) {
+        changes::reverse(project, std::slice::from_mut(&mut inverse));
+        return Err(error);
+    }
+    Ok(inverse)
+}
+
+fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> {
     let inverse = match command {
+        EditCommand::EditRuntimeUi {
+            document,
+            operation,
+        } => {
+            return runtime_ui::apply(project, document, operation);
+        }
+        EditCommand::SetInputMap { map } => {
+            map.validate().context("validate input bindings")?;
+            let map = (!map.is_default()).then_some(map);
+            Change::InputBindings(mem::replace(&mut project.input_bindings, map))
+        }
         EditCommand::SetProjectTitle { title } => {
             ensure!(!title.trim().is_empty(), "project title is empty");
-            EditCommand::SetProjectTitle {
-                title: mem::replace(&mut project.title, title),
-            }
+            Change::ProjectTitle(mem::replace(&mut project.title, title))
         }
         EditCommand::SetDefaultScene { scene } => {
             project.scene_index(Some(&scene))?;
-            EditCommand::SetDefaultScene {
-                scene: mem::replace(&mut project.default_scene, scene),
+            Change::DefaultScene(mem::replace(&mut project.default_scene, scene))
+        }
+        EditCommand::CreateScene { id, title } => {
+            append_scene(project, id, title, Geometry::Entities(Default::default()))?
+        }
+        EditCommand::ConvertDemoGeometry { scene, tick } => {
+            return demo_conversion::apply(project, &scene, tick);
+        }
+        EditCommand::CreateSkinnedScene {
+            id,
+            title,
+            asset,
+            playback,
+        } => {
+            ensure!(
+                asset.as_str().starts_with("anim/"),
+                "animation asset ID must start with anim/"
+            );
+            let mut scene = SkinnedScene::new(asset, playback);
+            scene.validate()?;
+            let skin = project.load_animation_asset(&scene.asset)?;
+            scene.validate_asset(&skin)?;
+            let materials = crate::skinned::skin_materials(&skin);
+            project.validate_embedded_textures(&scene.asset, materials)?;
+            let asset = scene.asset.clone();
+            scene.loaded = Some(skin.clone());
+            let change = append_scene(project, id, title, Geometry::Skinned(scene))?;
+            project.register_embedded_textures(materials);
+            project.manifest_animation_ids.insert(asset);
+            change
+        }
+        EditCommand::SetAnimationPlayback { scene, playback } => {
+            let index = project.scene_index(Some(&scene))?;
+            let Geometry::Skinned(target) = &mut project.scenes[index].geometry else {
+                bail!("scene {scene:?} has no skinned animation");
+            };
+            let skin = target
+                .loaded
+                .as_deref()
+                .context("missing cooked animation")?;
+            target.validate_playback(playback, skin)?;
+            let before = target.playback();
+            if before != playback {
+                target.replace_playback(playback);
             }
+            Change::AnimationPlayback(index, before)
+        }
+        EditCommand::SetAnimationMarkers { scene, markers } => {
+            let index = project.scene_index(Some(&scene))?;
+            let Geometry::Skinned(target) = &mut project.scenes[index].geometry else {
+                bail!("scene {scene:?} has no skinned animation");
+            };
+            Change::AnimationMarkers(index, target.replace_markers(markers)?)
         }
         EditCommand::SetSceneTitle { scene, title } => {
-            let target = scene_mut(project, &scene)?;
+            let index = project.scene_index(Some(&scene))?;
             ensure!(!title.trim().is_empty(), "scene title is empty");
-            EditCommand::SetSceneTitle {
-                scene,
-                title: mem::replace(&mut target.title, title),
-            }
+            Change::SceneTitle(index, mem::replace(&mut project.scenes[index].title, title))
         }
         EditCommand::SetSceneBackground { scene, color } => {
-            let target = scene_mut(project, &scene)?;
+            let index = project.scene_index(Some(&scene))?;
             validate_color(color)?;
-            EditCommand::SetSceneBackground {
-                scene,
-                color: mem::replace(&mut target.background, color),
-            }
+            Change::Background(
+                index,
+                mem::replace(&mut project.scenes[index].background, color),
+            )
         }
         EditCommand::SetSceneProjection { scene, projection } => {
-            let target = scene_mut(project, &scene)?;
+            let index = project.scene_index(Some(&scene))?;
+            let target = &mut project.scenes[index];
             ensure!(has_camera(target), "scene {scene:?} has no 3D camera");
-            EditCommand::SetSceneProjection {
-                scene,
-                projection: mem::replace(&mut target.projection, projection.into()).into(),
+            Change::Projection(
+                index,
+                mem::replace(&mut target.projection, projection.into()),
+            )
+        }
+        EditCommand::SetPhysicsHinges { scene, joints } => {
+            let index = project.scene_index(Some(&scene))?;
+            Change::PhysicsHinges(index, project.scenes[index].replace_physics_hinges(joints)?)
+        }
+        EditCommand::SetPhysicsConstraints { scene, constraints } => {
+            let index = project.scene_index(Some(&scene))?;
+            Change::PhysicsConstraints(
+                index,
+                project.scenes[index].replace_physics_constraints(constraints)?,
+            )
+        }
+        EditCommand::SetPhysicsCollider {
+            scene,
+            body,
+            collider,
+        } => {
+            let index = project.scene_index(Some(&scene))?;
+            Change::PhysicsCollider(
+                index,
+                body,
+                project.scenes[index].replace_physics_collider(body, collider)?,
+            )
+        }
+        EditCommand::SetSceneAlphaToCoverage { scene, enabled } => {
+            let index = project.scene_index(Some(&scene))?;
+            let target = &mut project.scenes[index];
+            ensure!(
+                target.supports_alpha_to_coverage(),
+                "scene {scene:?} has no supported mesh mask pass"
+            );
+            Change::AlphaToCoverage(index, mem::replace(&mut target.alpha_to_coverage, enabled))
+        }
+        EditCommand::SetMaterialAnisotropy { scene, anisotropy } => {
+            let index = project.scene_index(Some(&scene))?;
+            let target = &mut project.scenes[index];
+            target.validate_material_anisotropy(anisotropy)?;
+            Change::MaterialAnisotropy(
+                index,
+                mem::replace(&mut target.material_anisotropy, anisotropy),
+            )
+        }
+        EditCommand::SetVisibilityMaterials {
+            scene,
+            cooked_materials,
+        } => return visibility::set_materials(project, &scene, cooked_materials),
+        EditCommand::SetVisibilityTransparency {
+            scene,
+            transparency,
+        } => {
+            return visibility::set_transparency(project, &scene, transparency);
+        }
+        EditCommand::SetHybridSprite {
+            scene,
+            index,
+            sprite,
+        } => {
+            let scene_index = project.scene_index(Some(&scene))?;
+            let Geometry::Hybrid(hybrid) = &mut project.scenes[scene_index].geometry else {
+                bail!("scene {scene:?} has no world sprites");
+            };
+            sprite.validate()?;
+            hybrid
+                .pick_texture
+                .as_ref()
+                .context("world sprite texture is not loaded")?
+                .validate_mode(sprite.alpha_mode)?;
+            let current = hybrid
+                .sprites
+                .get_mut(index)
+                .context("world sprite index is out of range")?;
+            Change::HybridSprite(scene_index, index, mem::replace(current, sprite))
+        }
+        command @ (EditCommand::SetEntityHdr { .. }
+        | EditCommand::SetLocalLights { .. }
+        | EditCommand::SetFog { .. }
+        | EditCommand::SetHeightFog { .. }
+        | EditCommand::SetShadowCascades { .. }
+        | EditCommand::SetBloom { .. }
+        | EditCommand::SetGrade { .. }
+        | EditCommand::SetAmbientOcclusion { .. }) => return lighting::apply(project, command),
+        EditCommand::SetEntityTransform {
+            scene,
+            entity,
+            transform,
+        } => {
+            return entities::set_transform(project, &scene, &entity, transform);
+        }
+        EditCommand::SetCharacter { scene, character } => {
+            let (index, source) = prefabs::authored(project, &scene)?;
+            let root_motion_source = character
+                .as_ref()
+                .and_then(|character| character.root_motion.as_ref())
+                .map(|settings| -> Result<_> {
+                    let asset = project.validate_root_motion(settings)?;
+                    Ok((settings.asset.clone(), asset, settings.avatar.is_some()))
+                })
+                .transpose()?;
+            ensure!(
+                character.is_some()
+                    || source.navigation.is_some()
+                    || source.duel.is_some()
+                    || project.scenes[index].runtime_ui_id().is_none(),
+                "remove the scene's runtime UI reference before removing its action input"
+            );
+            let mut draft = source.clone();
+            draft.character = character.map(|value| *value);
+            let avatar = root_motion_source
+                .as_ref()
+                .filter(|(_, _, avatar)| *avatar)
+                .map(|(id, asset, _)| (id, asset.as_ref()));
+            let change = entities::replace_with_avatar(project, index, draft, avatar)?;
+            if let Some((id, asset, avatar)) = root_motion_source {
+                if avatar {
+                    project.register_embedded_textures(crate::skinned::skin_materials(&asset));
+                }
+                project.manifest_animation_ids.insert(id.clone());
+                project.root_motion_sources.insert(id, asset);
             }
+            return Ok(change);
+        }
+        EditCommand::SetNavigation { scene, navigation } => {
+            let (index, source) = prefabs::authored(project, &scene)?;
+            ensure!(
+                navigation.is_some()
+                    || source.character.is_some()
+                    || source.duel.is_some()
+                    || project.scenes[index].runtime_ui_id().is_none(),
+                "remove the scene's runtime UI reference before removing its action input"
+            );
+            let mut draft = source.clone();
+            draft.navigation = navigation;
+            return entities::replace(project, index, draft);
+        }
+        EditCommand::BakeNavigation { scene } => {
+            let (index, source) = prefabs::authored(project, &scene)?;
+            let mut board = source
+                .navigation
+                .clone()
+                .context("scene has no navigation board")?;
+            board.bake_terrain(source)?;
+            let mut draft = source.clone();
+            draft.navigation = Some(board);
+            return entities::replace(project, index, draft);
+        }
+        EditCommand::SetDuel { scene, duel } => {
+            let (index, source) = prefabs::authored(project, &scene)?;
+            ensure!(
+                duel.is_some()
+                    || source.character.is_some()
+                    || source.navigation.is_some()
+                    || project.scenes[index].runtime_ui_id().is_none(),
+                "remove the scene's runtime UI reference before removing its action input"
+            );
+            let mut draft = source.clone();
+            draft.duel = duel;
+            return entities::replace(project, index, draft);
         }
         command @ (EditCommand::CreateEntity { .. }
+        | EditCommand::DuplicateEntities { .. }
+        | EditCommand::PasteEntities { .. }
         | EditCommand::DeleteEntity { .. }
         | EditCommand::RenameEntity { .. }
-        | EditCommand::SetEntityTransform { .. }
         | EditCommand::ReparentEntity { .. }
-        | EditCommand::SetEntityVisual { .. }) => return entities::apply(project, command),
+        | EditCommand::SetEntityEditorState { .. }
+        | EditCommand::SetEntityVisual { .. }
+        | EditCommand::SetParticleEmitter { .. }
+        | EditCommand::SetTerrain { .. }
+        | EditCommand::SculptTerrain { .. }
+        | EditCommand::SetEntityProperty { .. }) => return entities::apply(project, command),
+        command @ (EditCommand::CapturePrefab { .. }
+        | EditCommand::DefinePrefab { .. }
+        | EditCommand::InstantiatePrefab { .. }
+        | EditCommand::RevertPrefabOverrides { .. }
+        | EditCommand::ApplyPrefabOverrides { .. }
+        | EditCommand::DetachPrefab { .. }) => return prefabs::apply(project, command),
+        EditCommand::DefineRecipe { recipe, definition } => {
+            return recipes::define(project, recipe, definition);
+        }
+        EditCommand::InstallRecipePackage { package } => {
+            return recipe_packages::install(project, std::slice::from_ref(package.as_ref()));
+        }
+        EditCommand::InstallRecipePackages { packages } => {
+            return recipe_packages::install(project, &packages);
+        }
+        EditCommand::ApplyRecipe { request } => return recipes::apply(project, &request),
+        EditCommand::RefreshRecipe { request } => return recipes::refresh(project, &request),
         EditCommand::Undo {} | EditCommand::Redo {} => {
-            unreachable!("history stores property edits")
+            bail!("history commands cannot be previewed")
         }
     };
-    Ok(Change::Command(inverse))
+    Ok(inverse)
 }
 
+#[cfg(test)]
+mod editor_state_tests;
+#[cfg(test)]
+mod lighting_tests;
+#[cfg(test)]
+mod prefab_tests;
+#[cfg(test)]
+mod property_tests;
+#[cfg(test)]
+mod recipe_tests;
+#[cfg(test)]
+mod reparent_tests;
+#[cfg(test)]
+mod runtime_ui_tests;
 #[cfg(test)]
 mod tests;

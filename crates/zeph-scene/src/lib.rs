@@ -1,11 +1,9 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use zeph_ecs::World;
-use zeph_schedule::{
-    Access, FIXED_HZ, FrameTiming, Phase, Resources, Schedule, SystemContext, SystemError,
-};
+use zeph_schedule::{Access, FrameTiming, Phase, Resources, Schedule, SystemContext, SystemError};
 
 mod gameplay;
 pub mod physics;
@@ -13,6 +11,7 @@ mod plugin_motion;
 mod scripted_motion;
 
 pub use zeph_ecs::EntityId;
+pub use zeph_schedule::FIXED_HZ;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalTransform {
@@ -50,7 +49,7 @@ pub struct Spin {
 }
 
 impl Spin {
-    fn rotation(self, tick: u64) -> Quat {
+    pub fn rotation(self, tick: u64) -> Quat {
         let seconds = tick as f64 / f64::from(FIXED_HZ);
         let radians = |offset, rate| {
             let angle: f64 = offset + seconds * rate;
@@ -76,7 +75,9 @@ pub enum Visual {
     Sprite(u32),
     Collider(u32),
     Mesh(u32),
+    MaterialMesh { mesh: u32, material: u32 },
     Skinned,
+    SkinnedEntity(u32),
     GameplayActor,
     ScriptedActor(u8),
     PluginActor(u8),
@@ -114,12 +115,16 @@ struct Node {
     entity: EntityId,
     parent: Option<usize>,
     visual: Option<Visual>,
+    visual_offset: Vec3,
     global: Mat4,
+    visible: bool,
+    extracted_visible: bool,
 }
 
 #[derive(Default)]
 struct Extraction {
     nodes: Vec<Node>,
+    indices: HashMap<EntityId, usize>,
     render_world: RenderWorld,
     current_pose: bool,
 }
@@ -176,9 +181,9 @@ impl Runtime {
         let parent = parent
             .map(|id| {
                 extraction
-                    .nodes
-                    .iter()
-                    .position(|node| node.entity == id)
+                    .indices
+                    .get(&id)
+                    .copied()
                     .context("parent is outside this scene")
             })
             .transpose()?;
@@ -201,17 +206,80 @@ impl Runtime {
             Some(spin) => self.world.spawn((pose, spin)),
             None => self.world.spawn((pose,)),
         };
+        let index = extraction.nodes.len();
+        extraction.indices.insert(entity, index);
         extraction.nodes.push(Node {
             entity,
             parent,
             visual,
+            visual_offset: Vec3::ZERO,
             global: Mat4::IDENTITY,
+            visible: true,
+            extracted_visible: false,
         });
         Ok(entity)
     }
 
     pub fn advance(&mut self, elapsed: Duration) -> Result<FrameTiming> {
         self.advance_sampled(elapsed, false)
+    }
+
+    pub fn local_translation(&self, entity: EntityId) -> Option<Vec3> {
+        Some(self.world.get::<Pose>(entity).ok()?.current.translation)
+    }
+
+    pub fn publish_translation(&mut self, entity: EntityId, translation: Vec3) -> Result<()> {
+        ensure!(translation.is_finite(), "invalid external translation");
+        let mut pose = self.world.get_mut::<Pose>(entity)?;
+        pose.current.translation = translation;
+        pose.previous.translation = translation;
+        Ok(())
+    }
+
+    pub fn publish_rigid_pose(
+        &mut self,
+        entity: EntityId,
+        translation: Vec3,
+        rotation: Quat,
+    ) -> Result<()> {
+        ensure!(
+            translation.is_finite() && rotation.is_finite() && rotation.is_normalized(),
+            "invalid external rigid pose"
+        );
+        let mut pose = self.world.get_mut::<Pose>(entity)?;
+        pose.current.translation = translation;
+        pose.current.rotation = rotation;
+        pose.previous.translation = translation;
+        pose.previous.rotation = rotation;
+        Ok(())
+    }
+
+    pub fn set_visual_offset(&mut self, entity: EntityId, offset: Vec3) -> Result<()> {
+        ensure!(offset.is_finite(), "invalid visual offset");
+        let mut extraction = self
+            .resources
+            .get_mut::<Extraction>()
+            .expect("extraction resource");
+        let index = *extraction
+            .indices
+            .get(&entity)
+            .context("visual offset entity is outside this scene")?;
+        extraction.nodes[index].visual_offset = offset;
+        Ok(())
+    }
+
+    /// Hide or restore a subtree at extraction, preserving each descendant's visibility choice.
+    pub fn set_subtree_visible(&mut self, entity: EntityId, visible: bool) -> Result<()> {
+        let mut extraction = self
+            .resources
+            .get_mut::<Extraction>()
+            .expect("extraction resource");
+        let index = *extraction
+            .indices
+            .get(&entity)
+            .context("visibility entity is outside this scene")?;
+        extraction.nodes[index].visible = visible;
+        Ok(())
     }
 
     pub fn advance_current_pose(&mut self, elapsed: Duration) -> Result<FrameTiming> {
@@ -236,6 +304,15 @@ impl Runtime {
             .expect("extraction resource");
         read(&extraction.render_world)
     }
+
+    pub fn extracted_transform(&self, entity: EntityId) -> Option<Mat4> {
+        let extraction = self
+            .resources
+            .get::<Extraction>()
+            .expect("extraction resource");
+        let node = &extraction.nodes[*extraction.indices.get(&entity)?];
+        node.extracted_visible.then_some(node.global)
+    }
 }
 
 fn animate(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
@@ -255,6 +332,7 @@ fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         nodes,
         render_world,
         current_pose,
+        ..
     } = &mut *resource;
     let alpha = if *current_pose {
         1.0
@@ -269,16 +347,27 @@ fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         (time.tick.saturating_sub(1) as f64 + f64::from(alpha)) / f64::from(FIXED_HZ)
     };
     for index in 0..nodes.len() {
-        let parent_global = nodes[index]
+        let (parent_global, parent_visible) = nodes[index]
             .parent
-            .map_or(Mat4::IDENTITY, |parent| nodes[parent].global);
+            .map_or((Mat4::IDENTITY, true), |parent| {
+                (nodes[parent].global, nodes[parent].extracted_visible)
+            });
         let node = &mut nodes[index];
+        node.extracted_visible = node.visible && parent_visible;
+        if !node.extracted_visible {
+            continue;
+        }
         let pose = context.components.get::<Pose>(node.entity)?;
         node.global = parent_global * pose.previous.interpolated_matrix(pose.current, alpha);
         if let Some(visual) = node.visual {
+            let transform = if node.visual_offset == Vec3::ZERO {
+                node.global
+            } else {
+                node.global * Mat4::from_translation(node.visual_offset)
+            };
             render_world.instances.push(DrawInstance {
                 entity: node.entity,
-                transform: node.global,
+                transform,
                 visual,
             });
         }
@@ -379,6 +468,52 @@ mod tests {
                 .spawn(Some(parent), LocalTransform::default(), None, None)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_visibility_preserves_child_choices_and_updates_restored_transforms() -> Result<()> {
+        let mut runtime = Runtime::default();
+        let root = runtime.spawn(None, LocalTransform::default(), None, None)?;
+        let branch = runtime.spawn(
+            Some(root),
+            LocalTransform::default(),
+            None,
+            Some(Visual::Cube),
+        )?;
+        let leaf = runtime.spawn(
+            Some(branch),
+            LocalTransform::default(),
+            None,
+            Some(Visual::Cube),
+        )?;
+        let other = runtime.spawn(None, LocalTransform::default(), None, Some(Visual::Cube))?;
+
+        runtime.set_subtree_visible(leaf, false)?;
+        runtime.set_subtree_visible(root, false)?;
+        runtime.advance_current_pose(Duration::ZERO)?;
+        runtime.with_render_world(|world| {
+            assert_eq!(world.instances().len(), 1);
+            assert_eq!(world.instances()[0].entity, other);
+        });
+
+        runtime.publish_translation(root, Vec3::X)?;
+        runtime.publish_translation(branch, Vec3::Y)?;
+        runtime.set_subtree_visible(root, true)?;
+        runtime.advance_current_pose(Duration::ZERO)?;
+        runtime.with_render_world(|world| {
+            assert_eq!(world.instances().len(), 2);
+            let restored = &world.instances()[0];
+            assert_eq!(restored.entity, branch);
+            assert_eq!(
+                restored.transform.transform_point3(Vec3::ZERO),
+                Vec3::X + Vec3::Y
+            );
+            assert_eq!(world.instances()[1].entity, other);
+        });
+
+        let mut unrelated = Runtime::default();
+        assert!(unrelated.set_subtree_visible(root, false).is_err());
         Ok(())
     }
 

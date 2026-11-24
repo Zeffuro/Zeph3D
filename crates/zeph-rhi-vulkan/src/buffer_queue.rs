@@ -1,9 +1,10 @@
-use std::{mem::ManuallyDrop, rc::Rc};
+use std::{mem::ManuallyDrop, ops::Range, rc::Rc};
 
 use anyhow::{Context, Result, bail, ensure};
 use ash::{prelude::VkResult, vk};
 use zeph_rhi::{
-    BufferCopy, BufferDesc, BufferDevice, BufferHandle, BufferRole, BufferSlots, Options,
+    BufferCopy, BufferCopyBatch, BufferCopyRegion, BufferDesc, BufferDevice, BufferHandle,
+    BufferRole, BufferSlots, BufferSubmission, BufferSubmissions, Options,
 };
 
 use crate::{
@@ -20,6 +21,30 @@ pub struct VulkanBufferDevice {
 struct TransferResources {
     commands: TransferCommands,
     buffers: BufferSlots<TransferBuffer>,
+    submissions: BufferSubmissions<TransferCommands>,
+    recycled: Vec<TransferCommands>,
+}
+
+impl TransferResources {
+    fn retire_through(&mut self, ticket: BufferSubmission) {
+        self.submissions
+            .retire_through(ticket, &mut self.buffers, |mut commands| {
+                commands.unretired = false;
+                self.recycled.push(commands);
+            });
+    }
+
+    fn can_drop(&self) -> bool {
+        submission_retired(self.commands.retire())
+            && self.submissions.last_pending().is_none_or(|last| {
+                let commands = self.submissions.native(last).expect("known upload ticket");
+                commands.is_none_or(|commands| submission_retired(commands.retire()))
+            })
+            && self
+                .recycled
+                .iter()
+                .all(|commands| submission_retired(commands.retire()))
+    }
 }
 
 impl VulkanBufferDevice {
@@ -34,6 +59,8 @@ impl VulkanBufferDevice {
             resources: ManuallyDrop::new(TransferResources {
                 commands,
                 buffers: BufferSlots::default(),
+                submissions: BufferSubmissions::default(),
+                recycled: Vec::new(),
             }),
             gpu,
             failed: false,
@@ -46,6 +73,44 @@ impl VulkanBufferDevice {
             "Vulkan buffer device must be recreated after a transfer error"
         );
         self.gpu.check_validation()
+    }
+
+    fn write_validated(
+        &mut self,
+        handle: BufferHandle,
+        range: Range<usize>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let buffers = &mut self.resources.buffers;
+        let result = buffers.get(handle)?.host()?.write_at(range.start, bytes);
+        self.failed = result.is_err();
+        result.context("write Vulkan upload buffer")?;
+        self.gpu.check_validation()?;
+        buffers.mark_range_written(handle, range);
+        Ok(())
+    }
+
+    fn submit_batch(&mut self, batch: BufferCopyBatch<'_>) -> Result<()> {
+        self.check_ready()?;
+        let resources = &mut *self.resources;
+        resources
+            .buffers
+            .validate_batch_after(batch, resources.submissions.pending_copies())?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let result = resources
+            .commands
+            .submit(&resources.buffers, batch)
+            .and_then(|()| resources.commands.wait());
+        self.failed = result.is_err();
+        result?;
+        self.gpu.check_validation()?;
+        if let Some(previous) = resources.submissions.last_pending() {
+            resources.retire_through(previous);
+        }
+        resources.buffers.mark_batch_copied(batch);
+        Ok(())
     }
 }
 
@@ -68,33 +133,95 @@ impl BufferDevice for VulkanBufferDevice {
 
     fn write_upload(&mut self, handle: BufferHandle, bytes: &[u8]) -> Result<()> {
         self.check_ready()?;
-        let buffers = &mut self.resources.buffers;
-        buffers.validate_write(handle, bytes)?;
-        let result = buffers.get(handle)?.host()?.write(&[bytes]);
-        self.failed = result.is_err();
-        result.context("write Vulkan upload buffer")?;
-        self.gpu.check_validation()?;
-        buffers.mark_written(handle);
-        Ok(())
+        self.resources.submissions.check_idle(handle)?;
+        self.resources.buffers.validate_write(handle, bytes)?;
+        self.write_validated(handle, 0..bytes.len(), bytes)
+    }
+
+    fn write_upload_range(
+        &mut self,
+        handle: BufferHandle,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.check_ready()?;
+        self.resources.submissions.check_idle(handle)?;
+        let range = self
+            .resources
+            .buffers
+            .validate_write_range(handle, offset, bytes)?;
+        self.write_validated(handle, range, bytes)
     }
 
     fn submit_copies(&mut self, copies: &[BufferCopy]) -> Result<()> {
+        self.submit_batch(BufferCopyBatch::Whole(copies))
+    }
+
+    fn submit_copy_regions(&mut self, copies: &[BufferCopyRegion]) -> Result<()> {
+        self.submit_batch(BufferCopyBatch::Regions(copies))
+    }
+
+    fn enqueue_copies(&mut self, batch: BufferCopyBatch<'_>) -> Result<BufferSubmission> {
+        self.check_ready()?;
+        ensure!(
+            !batch.is_empty(),
+            "cannot enqueue an empty buffer copy batch"
+        );
+        let resources = &mut *self.resources;
+        resources.submissions.reserve()?;
+        resources
+            .buffers
+            .validate_batch_after(batch, resources.submissions.pending_copies())?;
+        let copies = resources
+            .buffers
+            .copy_regions(batch)
+            .collect::<Result<Vec<_>>>()?;
+        let mut commands = match resources.recycled.pop() {
+            Some(commands) => commands,
+            None => TransferCommands::new(self.gpu.clone())?,
+        };
+        if let Err(error) = commands.submit(&resources.buffers, BufferCopyBatch::Regions(&copies)) {
+            resources.recycled.push(commands);
+            self.failed = true;
+            return Err(error);
+        }
+        let ticket = resources.submissions.push(commands, copies);
+        self.gpu.check_validation()?;
+        Ok(ticket)
+    }
+
+    fn poll_submission(&mut self, submission: BufferSubmission) -> Result<bool> {
         self.check_ready()?;
         let resources = &mut *self.resources;
-        resources.buffers.validate_copies(copies)?;
-        if copies.is_empty() {
-            return Ok(());
-        }
-        let result = resources.commands.run(&resources.buffers, copies);
+        let Some(commands) = resources.submissions.native(submission)? else {
+            return Ok(true);
+        };
+        let result = commands.completed();
         self.failed = result.is_err();
-        result?;
+        let complete = result.context("poll Vulkan buffer copies")?;
         self.gpu.check_validation()?;
-        resources.buffers.mark_copied(copies);
+        if complete {
+            resources.retire_through(submission);
+        }
+        Ok(complete)
+    }
+
+    fn wait_submission(&mut self, submission: BufferSubmission) -> Result<()> {
+        self.check_ready()?;
+        let resources = &mut *self.resources;
+        if let Some(commands) = resources.submissions.native_mut(submission)? {
+            let result = commands.wait();
+            self.failed = result.is_err();
+            result?;
+            self.gpu.check_validation()?;
+            resources.retire_through(submission);
+        }
         Ok(())
     }
 
     fn read_buffer(&mut self, handle: BufferHandle) -> Result<Vec<u8>> {
         self.check_ready()?;
+        self.resources.submissions.check_idle(handle)?;
         let bytes = self
             .resources
             .buffers
@@ -106,8 +233,28 @@ impl BufferDevice for VulkanBufferDevice {
         Ok(bytes)
     }
 
+    fn read_buffer_range(
+        &mut self,
+        handle: BufferHandle,
+        offset: usize,
+        size: usize,
+    ) -> Result<Vec<u8>> {
+        self.check_ready()?;
+        self.resources.submissions.check_idle(handle)?;
+        let bytes = self
+            .resources
+            .buffers
+            .readable_range(handle, offset, size)?
+            .host()?
+            .read_range(offset..offset + size)
+            .context("read Vulkan readback buffer range")?;
+        self.gpu.check_validation()?;
+        Ok(bytes)
+    }
+
     fn destroy_buffer(&mut self, handle: BufferHandle) -> Result<()> {
         self.check_ready()?;
+        self.resources.submissions.check_idle(handle)?;
         drop(self.resources.buffers.remove(handle)?);
         self.gpu.check_validation()
     }
@@ -116,7 +263,7 @@ impl BufferDevice for VulkanBufferDevice {
 impl Drop for VulkanBufferDevice {
     fn drop(&mut self) {
         // Failed retirement leaves the command pool and buffers in use by the device.
-        if submission_retired(self.resources.commands.retire()) {
+        if self.resources.can_drop() {
             unsafe { ManuallyDrop::drop(&mut self.resources) };
         }
     }
@@ -200,8 +347,12 @@ impl TransferCommands {
         Ok(transfer)
     }
 
-    fn run(&mut self, buffers: &BufferSlots<TransferBuffer>, copies: &[BufferCopy]) -> Result<()> {
-        self.record(buffers, copies)
+    fn submit(
+        &mut self,
+        buffers: &BufferSlots<TransferBuffer>,
+        batch: BufferCopyBatch<'_>,
+    ) -> Result<()> {
+        self.record(buffers, batch)
             .context("record Vulkan buffer copies")?;
         let commands = [self.command];
         let info = vk::SubmitInfo::default().command_buffers(&commands);
@@ -209,7 +360,10 @@ impl TransferCommands {
         unsafe { device.reset_fences(&[self.fence]) }.context("reset Vulkan transfer fence")?;
         let submitted = unsafe { device.queue_submit(self.gpu.queue, &[info], self.fence) };
         let retired = match submitted {
-            Ok(()) => self.gpu.wait_submission(self.fence),
+            Ok(()) => {
+                self.unretired = true;
+                return Ok(());
+            }
             Err(
                 vk::Result::ERROR_DEVICE_LOST
                 | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
@@ -222,7 +376,21 @@ impl TransferCommands {
         submitted.context("submit Vulkan buffer copies")
     }
 
-    fn record(&self, buffers: &BufferSlots<TransferBuffer>, copies: &[BufferCopy]) -> Result<()> {
+    fn wait(&mut self) -> Result<()> {
+        let retired = self.gpu.wait_submission(self.fence);
+        self.unretired = !submission_retired(retired);
+        retired.context("retire Vulkan buffer copies")
+    }
+
+    fn completed(&self) -> VkResult<bool> {
+        unsafe { self.gpu.device.get_fence_status(self.fence) }
+    }
+
+    fn record(
+        &self,
+        buffers: &BufferSlots<TransferBuffer>,
+        batch: BufferCopyBatch<'_>,
+    ) -> Result<()> {
         use vk::{AccessFlags2 as Access, PipelineStageFlags2 as Stage};
 
         let device = &self.gpu.device;
@@ -239,10 +407,14 @@ impl TransferCommands {
             .dst_stage_mask(Stage::COPY)
             .dst_access_mask(Access::TRANSFER_READ | Access::TRANSFER_WRITE)];
         let copy_dependency = vk::DependencyInfo::default().memory_barriers(&between_copies);
-        for copy in copies {
+        for copy in buffers.copy_regions(batch) {
+            let copy = copy?;
             let source = buffers.get(copy.source)?.allocation();
             let destination = buffers.get(copy.destination)?.allocation();
-            let region = vk::BufferCopy::default().size(source.size as u64);
+            let region = vk::BufferCopy::default()
+                .src_offset(copy.source_offset as u64)
+                .dst_offset(copy.destination_offset as u64)
+                .size(copy.size as u64);
             unsafe {
                 device.cmd_pipeline_barrier2(self.command, &copy_dependency);
                 device.cmd_copy_buffer(self.command, source.handle, destination.handle, &[region]);

@@ -1,12 +1,20 @@
 mod animation;
+mod environment;
+mod gltf_image;
+mod gltf_material;
 mod gltf_mesh;
+mod gltf_skin;
+mod gltf_source;
+mod gltf_uv;
 mod preflight;
+mod rgba_ktx;
 mod texture;
+mod ui_font;
 
-use std::{io::Write, path::PathBuf, process::ExitCode};
+use std::{fmt::Write as _, io::Write as _, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, Result, ensure};
-use zeph_asset::AssetId;
+use zeph_asset::{AssetId, Dependency, DependencyKind, content_hash};
 
 fn main() -> ExitCode {
     match run() {
@@ -19,7 +27,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook texture <source.png|source.ktx2> <asset-id> <output.zasset> [--ktx <executable>] [--linear]\n  zeph-cook anim <source.json> <asset-id> <output.zasset>";
+    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods]\n  zeph-cook texture <source.png|source.ktx2> <asset-id> <output.zasset> [--ktx <executable>] [--linear]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook environment <source.hdr> <asset-id> <output.zasset>";
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     if command.is_none() || command.as_deref().is_some_and(|arg| arg == "--help") {
@@ -41,25 +49,36 @@ fn run() -> Result<()> {
     );
 
     let bytes = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("mesh") => {
-            ensure!(args.next().is_none(), "{HELP}");
-            gltf_mesh::cook(&source, &id)?
-        }
+        Some("mesh") => match args.next() {
+            None => gltf_mesh::cook(&source, &id)?,
+            Some(flag) if flag == "--lods" && args.next().is_none() => {
+                gltf_mesh::cook_with_lods(&source, &id)?
+            }
+            _ => anyhow::bail!("{HELP}"),
+        },
         Some("anim") => {
             ensure!(args.next().is_none(), "{HELP}");
             animation::cook(&source, &id)?
         }
-        Some("texture") => {
+        Some("environment") => {
+            ensure!(args.next().is_none(), "{HELP}");
+            environment::cook(&source, &id)?
+        }
+        Some(kind @ ("texture" | "ui-font")) => {
             let mut ktx = None;
             let mut linear = false;
             while let Some(flag) = args.next() {
                 match flag.to_str() {
                     Some("--ktx") if ktx.is_none() => ktx = Some(args.next().context(HELP)?),
-                    Some("--linear") if !linear => linear = true,
+                    Some("--linear") if kind == "texture" && !linear => linear = true,
                     _ => anyhow::bail!("{HELP}"),
                 }
             }
-            texture::cook(&source, &id, ktx.as_deref(), linear)?
+            if kind == "texture" {
+                texture::cook(&source, &id, ktx.as_deref(), linear)?
+            } else {
+                ui_font::cook(&source, &id, ktx.as_deref())?
+            }
         }
         _ => anyhow::bail!("{HELP}"),
     };
@@ -79,4 +98,16 @@ fn run() -> Result<()> {
         bytes.len()
     );
     Ok(())
+}
+
+fn source_dependency(id: &AssetId, bytes: &[u8]) -> Result<Dependency> {
+    let mut origin = String::from("source/");
+    for byte in content_hash(id.as_str().as_bytes()) {
+        write!(&mut origin, "{byte:02x}")?;
+    }
+    Ok(Dependency {
+        kind: DependencyKind::Source,
+        id: AssetId::parse(origin)?,
+        hash: content_hash(bytes),
+    })
 }

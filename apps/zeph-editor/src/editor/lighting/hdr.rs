@@ -1,0 +1,130 @@
+use eframe::egui;
+use zeph_render::{HdrSettings, LightingEnvironment, Scene, editing::EditCommand};
+
+use super::{Editor, number, scene};
+
+pub(in crate::editor) const SET_ENTITY_HDR: &str = "set_entity_hdr";
+
+impl Editor {
+    pub(in crate::editor) fn hdr(&self) -> Option<&HdrSettings> {
+        scene(&self.session, &self.selected)?.hdr()
+    }
+
+    pub(in crate::editor) fn supports_entity_hdr(&self) -> bool {
+        scene(&self.session, &self.selected).is_some_and(Scene::supports_entity_hdr)
+    }
+
+    pub(in crate::editor) fn supports_scene_hdr(&self) -> bool {
+        scene(&self.session, &self.selected).is_some_and(Scene::supports_scene_hdr)
+    }
+
+    pub(in crate::editor) fn scene_hdr_settings(&mut self, ui: &mut egui::Ui) {
+        let Some(scene) = scene(&self.session, &self.selected).filter(|s| s.supports_scene_hdr())
+        else {
+            return;
+        };
+        let current = scene.hdr();
+        let editable = !self.play.active() && !self.session.has_active_transaction();
+        let mut enabled = current.is_some();
+        if ui
+            .add_enabled(editable, egui::Checkbox::new(&mut enabled, "HDR lighting"))
+            .changed()
+        {
+            self.execute(EditCommand::SetEntityHdr {
+                scene: self.selected.clone(),
+                hdr: enabled.then(|| Box::new(HdrSettings::default())),
+            });
+            return;
+        }
+        let Some(current) = current else {
+            return;
+        };
+        let draft = self
+            .hdr_draft
+            .value(&self.selected, self.session.revision(), || current.clone());
+        let apply = ui
+            .add_enabled_ui(editable, |ui| {
+                number(
+                    ui,
+                    "Exposure (EV)",
+                    &mut draft.exposure_ev,
+                    -8.0..=8.0,
+                    0.05,
+                );
+                number(
+                    ui,
+                    "Sun intensity",
+                    &mut draft.sun_intensity,
+                    0.0..=100.0,
+                    0.05,
+                );
+                ui.horizontal(|ui| {
+                    let label = ui.label("Environment");
+                    egui::ComboBox::from_id_salt("hdr-environment")
+                        .selected_text(draft.environment_map.as_ref().map_or_else(
+                            || environment_name(draft.environment),
+                            zeph_asset::AssetId::as_str,
+                        ))
+                        .width(ui.available_width())
+                        .truncate()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show_ui(ui, |ui| {
+                            for environment in
+                                [LightingEnvironment::Studio, LightingEnvironment::Courtyard]
+                            {
+                                let active = draft.environment_map.is_none()
+                                    && draft.environment == environment;
+                                if ui
+                                    .selectable_label(active, environment_name(environment))
+                                    .clicked()
+                                {
+                                    draft.environment = environment;
+                                    draft.environment_map = None;
+                                    ui.close();
+                                    return;
+                                }
+                            }
+                            if let Some(asset) = self.environment_picker.choose(
+                                ui,
+                                self.assets.environments(),
+                                draft.environment_map.as_ref(),
+                                "cooked environments",
+                            ) {
+                                draft.environment_map = Some(asset);
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let changed = draft != current;
+                    let apply = ui
+                        .add_enabled(changed, egui::Button::new("Apply HDR settings"))
+                        .clicked();
+                    if ui
+                        .add_enabled(changed, egui::Button::new("Revert changes"))
+                        .clicked()
+                    {
+                        draft.clone_from(current);
+                    }
+                    apply
+                })
+                .inner
+            })
+            .inner;
+        if apply {
+            let hdr = Some(Box::new(draft.clone()));
+            self.execute(EditCommand::SetEntityHdr {
+                scene: self.selected.clone(),
+                hdr,
+            });
+        }
+    }
+}
+
+fn environment_name(environment: LightingEnvironment) -> &'static str {
+    match environment {
+        LightingEnvironment::Studio => "Studio",
+        LightingEnvironment::Courtyard => "Courtyard",
+    }
+}

@@ -6,6 +6,56 @@ fn error(graph: &RenderGraph, output: ResourceId, expected: &str) {
 }
 
 #[test]
+fn compiled_metadata_keeps_unchanged_reads_with_their_names_and_lifetimes() {
+    let mut graph = RenderGraph::default();
+    let input = graph.import_resource("input", ResourceKind::Buffer, Some(Usage::Uniform));
+    let scratch = graph.transient_resource("scratch", ResourceKind::Buffer);
+    let unused = graph.transient_resource("unused", ResourceKind::Buffer);
+    let output = graph.import_resource("color", ResourceKind::ColorTexture, None);
+    graph.add_pass(
+        "compute",
+        &[(input, Usage::Uniform)],
+        &[(scratch, Usage::StorageWrite)],
+    );
+    graph.add_pass(
+        "draw",
+        &[(input, Usage::Uniform), (scratch, Usage::StorageRead)],
+        &[(output, Usage::ColorAttachment)],
+    );
+    let compiled = graph.compile(output).unwrap();
+    let [first, second] = compiled.passes() else {
+        panic!("expected a compute and draw pass")
+    };
+    assert_eq!(first.reads(), &[(input, Usage::Uniform)]);
+    assert_eq!(
+        second.reads(),
+        &[(input, Usage::Uniform), (scratch, Usage::StorageRead)]
+    );
+    assert!(
+        second
+            .transitions()
+            .iter()
+            .all(|transition| transition.resource != input)
+    );
+    let input = compiled.resource(input).unwrap();
+    assert_eq!(input.name(), "input");
+    assert_eq!(input.kind(), ResourceKind::Buffer);
+    assert_eq!(input.initial_usage(), Some(Usage::Uniform));
+    assert_eq!(compiled.resources().count(), 3);
+    assert!(compiled.resource(unused).is_none());
+    assert_eq!(
+        compiled.transient_lifetimes(),
+        &[TransientLifetime {
+            resource: scratch,
+            first_pass_index: 0,
+            last_pass_index: 1
+        }]
+    );
+    let foreign = RenderGraph::default().transient_resource("foreign", ResourceKind::Buffer);
+    assert!(compiled.resource(foreign).is_none());
+}
+
+#[test]
 fn reversing_any_inferred_hazard_creates_a_cycle() {
     for (first, second) in [
         (Usage::TransferDestination, Usage::Vertex),

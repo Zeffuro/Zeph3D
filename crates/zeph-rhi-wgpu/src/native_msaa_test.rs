@@ -1,7 +1,8 @@
 use anyhow::Result;
 use zeph_rhi::{
-    AntiAliasing, Draw, Extent, Frame, LightingFrame, LightingUniforms, LightingVertex, Options,
-    TextureFormat, TextureUpload, Vertex, VisibilityFrame, VisibilityInstance, VisibilityView,
+    AntiAliasing, Draw, DrawTexture, Extent, Frame, LightingFrame, LightingUniforms,
+    LightingVertex, Options, TextureFormat, TextureUpload, Vertex, VisibilityFrame,
+    VisibilityInstance, VisibilityView,
 };
 
 use crate::{WgpuOffscreen, attachments};
@@ -44,11 +45,14 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
     let draws = [Draw {
         first_vertex: 0,
         vertex_count: 3,
+        alpha: zeph_rhi::AlphaMode::Opaque,
         texture: None,
     }];
     let empty = Frame {
         clear: [0.0, 0.0, 0.0, 1.0],
         vertices: &[],
+        material_details: &[],
+        material_uvs: &[],
         draws: &[],
         lighting: None,
         visibility: None,
@@ -98,7 +102,7 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
         mips: &[vec![255; 4]],
     })?;
     let textured = [Draw {
-        texture: Some(texture),
+        texture: Some(DrawTexture::Sprite(texture)),
         ..draws[0]
     }];
     assert_eq!(
@@ -115,9 +119,11 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
         normal: [0.0, 0.0, 1.0],
         albedo_metallic: [1.0, 1.0, 1.0, 0.0],
         roughness: 0.5,
+        emission: 0.0,
     });
     let hdr = multisample.draw_rgba8(Frame {
         lighting: Some(LightingFrame {
+            environment: None,
             vertices: &geometry,
             uniforms: LightingUniforms {
                 camera_matrix: identity,
@@ -125,6 +131,18 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
                 eye: [0.0, 0.0, 1.0, 1.0],
                 sun: [0.0, 0.0, 1.0, 1.0],
                 settings: [0.0, 0.0, 2.0, 0.0],
+                local_light_count: [0; 4],
+                local_lights: Default::default(),
+                fog: Default::default(),
+                bloom: [0.0; 4],
+                grade: Default::default(),
+                ao: Default::default(),
+                view_depth: [0.0; 4],
+                height_fog: Default::default(),
+                shadow_cascades: Default::default(),
+                local_shadows: Default::default(),
+                sky_matrix: Default::default(),
+                environment_irradiance: Default::default(),
             },
         }),
         ..empty
@@ -144,16 +162,16 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
         }
     }
 
-    let gpu_visibility = multisample.render.supports_visibility();
+    let gpu_visibility = multisample.render.visibility_capacity() > 0;
     let instances = [VisibilityInstance {
         center_half_size: [0.0, 0.0, 0.5, 0.28],
         color: [0.0, 1.0, 0.0, 1.0],
     }];
     let visible = multisample.draw_rgba8(Frame {
-        visibility: Some(VisibilityFrame {
-            view: VisibilityView::new(identity)?,
-            instances: &instances,
-        }),
+        visibility: Some(VisibilityFrame::new(
+            VisibilityView::new(identity)?,
+            &instances,
+        )),
         ..empty
     })?;
     assert!(visible.as_chunks::<4>().0.iter().any(|pixel| pixel[1] > 0));

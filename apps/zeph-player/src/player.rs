@@ -1,26 +1,33 @@
 use std::{
-    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use winit::{
-    application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalSize},
-    event::{ElementState, MouseButton, WindowEvent},
     event_loop::ActiveEventLoop,
     keyboard::{KeyCode, PhysicalKey},
-    window::{Window, WindowId},
+    window::Window,
 };
-use zeph_render::{PickTarget, Project, SceneRenderer};
-use zeph_rhi::{Extent, FrameStatus, Renderer, TextureHandle};
-use zeph_schedule::FIXED_HZ;
+use zeph_render::{
+    PickTarget, Project, SceneRenderer, SceneTextureCache,
+    action_replay::RuntimeInput as RecordedInput,
+};
+use zeph_rhi::{AntiAliasing, Extent, FrameStatus, Renderer};
 
 use crate::args::{Args, Backend};
 use crate::audio::LiveAudio;
-use crate::textures::PreparedTexture;
+use crate::capture::fixed_time;
+use crate::input::LiveInput;
+use crate::temporal::{History, Sample};
 use crate::timings::{Mode, Timings};
+
+mod events;
+mod recording;
+mod ui;
+
+use recording::LiveRecording;
 
 pub(super) struct Player {
     args: Args,
@@ -28,7 +35,11 @@ pub(super) struct Player {
     scene: SceneRenderer,
     output: Option<Output>,
     clock: Animation,
+    input: LiveInput,
+    recording: Option<LiveRecording>,
+    suspended: bool,
     audio: LiveAudio,
+    temporal: Option<History>,
     timings: Option<Timings>,
     presented: u64,
     scene_presented: u32,
@@ -38,18 +49,32 @@ pub(super) struct Player {
 }
 
 struct Output {
+    ime: ui::ImeState,
+    clipboard: ui::Clipboard,
     renderer: Box<dyn Renderer>,
     window: Arc<Window>,
     occluded: bool,
+    focused: bool,
     cursor: Option<[f64; 2]>,
-    textures: Vec<Option<TextureHandle>>,
+    character_orbit: bool,
+    shift_pressed: bool,
+    control_pressed: bool,
+    textures: SceneTextureCache,
 }
 
 impl Player {
-    pub fn new(args: Args, project: Project, scene: usize) -> Result<Self> {
-        let scene = args.make_scene(&project, scene)?;
+    pub fn new(args: Args, project: Project, index: usize) -> Result<Self> {
+        let mut scene = args.make_scene(&project, index)?;
+        ui::configure_default(&args, &mut scene);
         let clock = Animation::new(args.paused);
+        let input = LiveInput::new(project.input_map(), scene.has_duel())?;
+        let recording = args
+            .record_action_replay
+            .as_deref()
+            .map(|path| LiveRecording::new(&project, &mut scene, index, path))
+            .transpose()?;
         let timings = args.timing_output.as_ref().map(|_| Timings::default());
+        let temporal = History::new(args.graphics.anti_aliasing);
         let audio = if args.live_audio() {
             LiveAudio::Idle
         } else {
@@ -60,7 +85,11 @@ impl Player {
             project,
             scene,
             clock,
+            input,
+            recording,
+            suspended: false,
             audio,
+            temporal,
             output: None,
             timings,
             presented: 0,
@@ -72,6 +101,7 @@ impl Player {
     }
 
     pub fn finish(mut self) -> Result<()> {
+        self.collect_recorded_menu();
         self.audio.clear();
         let shutdown = self
             .output
@@ -105,7 +135,12 @@ impl Player {
             if let Some((timings, path)) =
                 self.timings.as_ref().zip(self.args.timing_output.as_ref())
             {
-                timings.write(path, &adapter, driver.as_deref(), Mode::Presented)?;
+                let mode = if self.args.ascii.is_some() {
+                    Mode::PresentedAscii
+                } else {
+                    Mode::Presented
+                };
+                timings.write(path, &adapter, driver.as_deref(), mode)?;
             }
             println!(
                 "{} on {adapter}: {} frame(s) presented (AA {})",
@@ -113,6 +148,9 @@ impl Player {
                 self.presented,
                 anti_aliasing.as_str(),
             );
+            if let Some(samples) = self.temporal.as_ref().and_then(History::samples) {
+                println!("Temporal AA history: {samples} sample(s)");
+            }
         }
         if self.gpu_samples != 0 {
             println!(
@@ -121,15 +159,26 @@ impl Player {
                 self.gpu_samples
             );
         }
+        if let Some((recording, path)) = self
+            .recording
+            .zip(self.args.record_action_replay.as_deref())
+        {
+            recording.finish(path)?;
+        }
         Ok(())
     }
 
     fn title(&self) -> String {
         format!(
-            "{} | {} | {}",
+            "{} | {} | {}{}",
             self.project.title,
             self.project.scenes[self.scene.scene_index()].title,
-            self.args.backend.name()
+            self.args.backend.name(),
+            if self.recording.is_some() {
+                " | Recording"
+            } else {
+                ""
+            }
         )
     }
 
@@ -142,73 +191,175 @@ impl Player {
             )?,
         );
         let options = self.args.graphics;
-        let mut renderer: Box<dyn Renderer> = match self.args.backend {
-            Backend::Wgpu => Box::new(zeph_rhi_wgpu::WgpuRenderer::new(window.clone(), options)?),
-            Backend::Vulkan => {
+        let mut renderer: Box<dyn Renderer> = match (self.args.backend, self.args.ascii) {
+            (Backend::Wgpu, Some(source)) => {
+                Box::new(zeph_rhi_wgpu::WgpuRenderer::new_with_ascii_source(
+                    window.clone(),
+                    options,
+                    source,
+                )?)
+            }
+            (Backend::Wgpu, None) => {
+                Box::new(zeph_rhi_wgpu::WgpuRenderer::new(window.clone(), options)?)
+            }
+            (Backend::Vulkan, _) => {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
-                    Box::new(zeph_rhi_vulkan::VulkanRenderer::new(
-                        window.clone(),
-                        options,
-                    )?)
+                    use zeph_rhi_vulkan::VulkanRenderer;
+                    Box::new(match self.args.ascii {
+                        Some(source) => {
+                            VulkanRenderer::new_with_ascii_source(window.clone(), options, source)?
+                        }
+                        None => VulkanRenderer::new(window.clone(), options)?,
+                    })
                 }
                 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 anyhow::bail!("native Vulkan is unavailable on this platform. Try --backend wgpu.");
             }
         };
-        let anti_aliasing = renderer.anti_aliasing();
-        crate::offscreen::report_anti_aliasing(options.anti_aliasing, anti_aliasing);
+        let effective = renderer.anti_aliasing();
+        let aa = if options.anti_aliasing == AntiAliasing::Taa {
+            "taa requested"
+        } else {
+            crate::offscreen::report_anti_aliasing(options.anti_aliasing, effective);
+            effective.as_str()
+        };
         let textures = self.upload_textures(renderer.as_mut())?;
         println!(
-            "{} on {} | {} | AA {}",
+            "{} on {} | {} | AA {aa}",
             self.args.backend.name(),
             renderer.adapter_name(),
             self.project.scenes[self.scene.scene_index()].id,
-            anti_aliasing.as_str(),
         );
+        let focused = window.has_focus();
         window.request_redraw();
         Ok(Output {
+            ime: ui::ImeState::default(),
+            clipboard: ui::Clipboard::default(),
             renderer,
             window,
             occluded: false,
+            focused,
             cursor: None,
+            character_orbit: false,
+            shift_pressed: false,
+            control_pressed: false,
             textures,
         })
     }
 
     fn redraw(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if self.suspended {
+            return Ok(());
+        }
         let output = self.output.as_mut().context("window has no renderer")?;
         if output.occluded || output.window.is_minimized().unwrap_or(false) {
+            if let Some(history) = &mut self.temporal {
+                history.invalidate();
+            }
             self.audio.pause();
+            self.input.set_active(false, self.clock.elapsed());
             output.renderer.resize(Extent::default());
             self.scene.invalidate_pick_frame();
+            ui::clear_pointers(&mut self.scene);
             return Ok(());
         }
         let extent = as_extent(output.window.inner_size());
         output.renderer.resize(extent);
         if !extent.has_area() {
+            if let Some(history) = &mut self.temporal {
+                history.invalidate();
+            }
             self.audio.pause();
+            self.input.set_active(false, self.clock.elapsed());
+            ui::clear_pointers(&mut self.scene);
             return Ok(());
         }
-        let time = if self.args.frames.is_some() && self.clock.started.is_some() {
-            let nanos =
-                (u64::from(self.scene_presented) * 1_000_000_000).div_ceil(u64::from(FIXED_HZ));
-            Duration::from_nanos(nanos)
+        let has_input = self.project.scenes[self.scene.scene_index()].uses_action_input();
+        if let Some(menu) = self.scene.menu_mut() {
+            menu.set_pixel_scale(output.window.scale_factor() as f32);
+            if self.recording.is_some() {
+                menu.layout([extent.width as f32, extent.height as f32], [0.0; 4])?;
+            }
+        }
+        let consumed = has_input
+            && match self.input.route_menu(&mut self.scene) {
+                Ok(consumed) => consumed,
+                Err(error) => {
+                    ui::report_error(&output.window, error);
+                    true
+                }
+            };
+        let menu_paused = self.scene.menu().is_some_and(|menu| menu.is_paused());
+        self.clock.set_menu_paused(menu_paused);
+        let mut time = if self.args.frames.is_some() && self.clock.started.is_some() {
+            fixed_time(u64::from(self.scene_presented))
         } else {
             self.clock.elapsed()
         };
         let scene = self.scene.scene_index();
+        let fixed_pose = self.recording.is_some();
+        if let Some(recording) = &mut self.recording {
+            recording.collect_menu(&mut self.scene, extent, output.window.scale_factor() as f32);
+            let menu_captures = self
+                .scene
+                .menu()
+                .is_some_and(zeph_ui::menu::Menu::captures_gameplay);
+            time = recording.advance(
+                &mut self.input,
+                &mut self.scene,
+                time,
+                self.clock.started.is_none() || (consumed && !menu_captures),
+            )?;
+        }
         self.audio.update(
             &self.project.scenes[scene],
             time,
             self.clock.started.is_some(),
         );
         let started = self.timings.as_ref().map(|_| Instant::now());
-        let texture = output.textures[scene];
-        let frame = self.scene.frame(&self.project, extent, time)?;
-        if let FrameStatus::Presented { gpu_ns } =
-            frame.submit(output.renderer.as_mut(), texture)?
-        {
+        if has_input && !fixed_pose {
+            self.input
+                .advance(&mut self.scene, time, consumed || menu_paused)?;
+        }
+        let status = if let Some(history) = &mut self.temporal {
+            history.draw(
+                &mut self.scene,
+                &self.project,
+                &output.textures,
+                Sample {
+                    extent,
+                    time,
+                    fixed_pose,
+                },
+                |frame, input, continuous| {
+                    output.renderer.draw_with_temporal(frame, input, continuous)
+                },
+            )?
+        } else {
+            let sprite = self.project.scenes[scene].texture_id();
+            let frame = if fixed_pose {
+                self.scene
+                    .frame_at_current_pose(&self.project, extent, time)?
+            } else {
+                self.scene.frame(&self.project, extent, time)?
+            };
+            frame.with_textures(&output.textures, sprite, |frame| {
+                output.renderer.draw(frame)
+            })?
+        };
+        output.ime.sync(
+            &output.window,
+            self.scene.menu(),
+            has_input && !self.project.scenes[scene].uses_shaped_ui_font(),
+        );
+        if let FrameStatus::Presented { gpu_ns } = status {
+            if self.temporal.is_some() && self.scene_presented == 0 {
+                crate::offscreen::report_anti_aliasing(
+                    self.args.graphics.anti_aliasing,
+                    output.renderer.anti_aliasing(),
+                );
+            }
             if let Some((timings, started)) = self.timings.as_mut().zip(started) {
                 timings.record(
                     extent,
@@ -261,11 +412,17 @@ impl Player {
             eprintln!("Scene switch canceled: {error:#}");
             return Ok(());
         }
-        self.scene = next?;
+        let next = next?;
+        let input = LiveInput::new(self.project.input_map(), next.has_duel())?;
+        self.scene = next;
+        self.invalidate_temporal();
+        self.input = input;
+        ui::configure_default(&self.args, &mut self.scene);
         self.scene_presented = 0;
         self.audio
             .select(&self.project, &self.project.scenes[index]);
-        self.clock = Animation::new(self.clock.started.is_none());
+        self.clock = Animation::new(self.clock.manually_paused);
+        self.refresh_input();
         let title = self.title();
         if let Some(output) = &self.output {
             output.window.set_title(&title);
@@ -274,36 +431,55 @@ impl Player {
         Ok(())
     }
 
-    fn upload_textures(&self, renderer: &mut dyn Renderer) -> Result<Vec<Option<TextureHandle>>> {
-        let mut uploaded = HashMap::new();
-        for (id, texture) in self.project.texture_assets() {
-            let prepared = PreparedTexture::new(texture, self.args.texture_rgba8, |format| {
-                renderer.supports_texture_format(format)
-            })
-            .with_context(|| format!("transcode texture {id}"))?;
-            let upload = prepared.upload();
-            let (format, levels) = (upload.format, upload.mips.len());
-            let handle = renderer
-                .upload_texture(upload)
-                .with_context(|| format!("upload texture {id}"))?;
-            println!("Texture {id} uploaded as {format:?} ({levels} mip levels)");
-            uploaded.insert(id, handle);
+    fn uses_action_input(&self) -> bool {
+        self.project.scenes[self.scene.scene_index()].uses_action_input()
+    }
+
+    fn collect_recorded_menu(&mut self) {
+        if let Some((recording, output)) = self.recording.as_mut().zip(self.output.as_ref()) {
+            recording.collect_menu(
+                &mut self.scene,
+                as_extent(output.window.inner_size()),
+                output.window.scale_factor() as f32,
+            );
         }
-        self.project
-            .scenes
-            .iter()
-            .map(|scene| {
-                scene
-                    .texture_id()
-                    .map(|id| {
-                        uploaded
-                            .get(id)
-                            .copied()
-                            .with_context(|| format!("missing texture {id}"))
-                    })
-                    .transpose()
-            })
-            .collect()
+    }
+
+    fn record_event(&mut self, input: RecordedInput) {
+        if let Some(recording) = &mut self.recording {
+            recording.event(input);
+        }
+    }
+
+    fn invalidate_temporal(&mut self) {
+        if let Some(history) = &mut self.temporal {
+            history.invalidate();
+        }
+    }
+
+    fn refresh_input(&mut self) {
+        let active = self.uses_action_input()
+            && self.args.frames.is_none()
+            && !self.suspended
+            && (self.clock.started.is_some() || self.scene.menu().is_some())
+            && self.output.as_ref().is_some_and(|output| {
+                output.focused
+                    && !output.occluded
+                    && !output.window.is_minimized().unwrap_or(false)
+                    && as_extent(output.window.inner_size()).has_area()
+            });
+        self.input.set_active(active, self.clock.elapsed());
+        if !active {
+            ui::clear_pointers(&mut self.scene);
+        }
+    }
+
+    fn upload_textures(&self, renderer: &mut dyn Renderer) -> Result<SceneTextureCache> {
+        let mut cache = SceneTextureCache::default();
+        cache.prepare_project_batched(&self.project, |sources| {
+            crate::textures::upload_window(renderer, sources, self.args.texture_rgba8)
+        })?;
+        Ok(cache)
     }
 
     fn handle_key(&mut self, events: &ActiveEventLoop, key: PhysicalKey) {
@@ -312,7 +488,7 @@ impl Player {
         }
         match key {
             PhysicalKey::Code(KeyCode::Escape) => events.exit(),
-            PhysicalKey::Code(KeyCode::Tab) => {
+            PhysicalKey::Code(KeyCode::Tab) if self.recording.is_none() => {
                 let next = (self.scene.scene_index() + 1) % self.project.scenes.len();
                 if let Err(error) = self.switch_scene(next) {
                     self.fail(events, error);
@@ -320,6 +496,7 @@ impl Player {
             }
             PhysicalKey::Code(KeyCode::Space) => {
                 self.clock.toggle();
+                self.refresh_input();
                 if self.clock.started.is_none() {
                     self.audio.pause();
                 }
@@ -327,25 +504,48 @@ impl Player {
                     output.window.request_redraw();
                 }
             }
-            PhysicalKey::Code(KeyCode::KeyD) => self.scene.toggle_collider_debug(),
-            PhysicalKey::Code(KeyCode::KeyL) => self.scene.cycle_lighting_view(),
-            PhysicalKey::Code(KeyCode::KeyE) => self.scene.cycle_environment(),
+            PhysicalKey::Code(KeyCode::KeyD) => {
+                self.scene.toggle_collider_debug();
+                self.invalidate_temporal();
+            }
+            PhysicalKey::Code(KeyCode::KeyL) => {
+                self.scene.cycle_lighting_view();
+                self.invalidate_temporal();
+            }
+            PhysicalKey::Code(KeyCode::KeyE) => {
+                self.scene.cycle_environment();
+                self.invalidate_temporal();
+            }
             PhysicalKey::Code(KeyCode::BracketLeft) => self.scene.adjust_exposure(-0.5),
             PhysicalKey::Code(KeyCode::BracketRight) => self.scene.adjust_exposure(0.5),
-            PhysicalKey::Code(KeyCode::KeyR) => {
+            PhysicalKey::Code(KeyCode::KeyR) if self.recording.is_none() => {
                 if let Err(error) = self.switch_scene(self.scene.scene_index()) {
                     self.fail(events, error);
                 }
             }
             #[cfg(all(feature = "gameplay-reload", debug_assertions))]
             PhysicalKey::Code(KeyCode::F5) => self.reload_gameplay(),
-            PhysicalKey::Code(KeyCode::KeyI) => self.scene.toggle_projection(),
+            PhysicalKey::Code(KeyCode::KeyI) => {
+                self.scene.toggle_projection();
+                self.record_event(RecordedInput::ToggleProjection);
+                self.invalidate_temporal();
+            }
             PhysicalKey::Code(KeyCode::ArrowLeft) => self.scene.orbit(-0.15, 0.0),
             PhysicalKey::Code(KeyCode::ArrowRight) => self.scene.orbit(0.15, 0.0),
             PhysicalKey::Code(KeyCode::ArrowUp) => self.scene.orbit(0.0, -0.15),
             PhysicalKey::Code(KeyCode::ArrowDown) => self.scene.orbit(0.0, 0.15),
-            PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => self.scene.zoom(-0.35),
-            PhysicalKey::Code(KeyCode::Minus | KeyCode::NumpadSubtract) => self.scene.zoom(0.35),
+            PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => {
+                self.scene.zoom(-0.35);
+                self.record_event(RecordedInput::Zoom {
+                    distance_delta: -0.35,
+                });
+            }
+            PhysicalKey::Code(KeyCode::Minus | KeyCode::NumpadSubtract) => {
+                self.scene.zoom(0.35);
+                self.record_event(RecordedInput::Zoom {
+                    distance_delta: 0.35,
+                });
+            }
             _ => {}
         }
     }
@@ -366,7 +566,10 @@ impl Player {
             self.clock.toggle();
         }
         match result {
-            Ok(tick) => println!("Gameplay module {} reloaded at tick {tick}", path.display()),
+            Ok(tick) => {
+                println!("Gameplay module {} reloaded at tick {tick}", path.display());
+                self.invalidate_temporal();
+            }
             Err(error) => eprintln!(
                 "Gameplay module {} rejected; active gameplay retained: {error:#}",
                 path.display()
@@ -402,85 +605,11 @@ impl Player {
     }
 }
 
-impl ApplicationHandler for Player {
-    fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.output.is_none() {
-            match self.open_window(events) {
-                Ok(output) => {
-                    let scene = &self.project.scenes[self.scene.scene_index()];
-                    self.audio.select(&self.project, scene);
-                    if scene.audio().is_some() {
-                        self.clock = Animation::new(self.clock.started.is_none());
-                    }
-                    self.output = Some(output);
-                }
-                Err(error) => self.fail(events, error),
-            }
-        } else if let Some(output) = &self.output {
-            output.window.request_redraw();
-        }
-    }
-
-    fn suspended(&mut self, _events: &ActiveEventLoop) {
-        self.audio.pause();
-    }
-
-    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(output) = self
-            .output
-            .as_mut()
-            .filter(|output| output.window.id() == id)
-        else {
-            return;
-        };
-        match event {
-            WindowEvent::CloseRequested => events.exit(),
-            WindowEvent::Resized(size) => {
-                self.scene.invalidate_pick_frame();
-                let extent = as_extent(size);
-                if !extent.has_area() || output.window.is_minimized().unwrap_or(false) {
-                    self.audio.pause();
-                }
-                output.renderer.resize(extent);
-                output.window.request_redraw();
-            }
-            WindowEvent::Occluded(hidden) => {
-                output.occluded = hidden;
-                if hidden {
-                    self.audio.pause();
-                    self.scene.invalidate_pick_frame();
-                    output.renderer.resize(Extent::default());
-                } else {
-                    output.window.request_redraw();
-                }
-            }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
-                self.handle_key(events, event.physical_key);
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                output.cursor = Some([position.x, position.y])
-            }
-            WindowEvent::CursorLeft { .. } => output.cursor = None,
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } if self.args.frames.is_none() => self.select_at_cursor(),
-            WindowEvent::RedrawRequested => {
-                if let Err(error) = self.redraw(events) {
-                    self.fail(events, error);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 struct Animation {
     started: Option<Instant>,
     elapsed: Duration,
+    manually_paused: bool,
+    menu_paused: bool,
 }
 
 impl Animation {
@@ -488,6 +617,8 @@ impl Animation {
         Self {
             started: (!paused).then(Instant::now),
             elapsed: Duration::ZERO,
+            manually_paused: paused,
+            menu_paused: false,
         }
     }
 
@@ -496,6 +627,22 @@ impl Animation {
     }
 
     fn toggle(&mut self) {
+        self.manually_paused = !self.manually_paused;
+        self.sync();
+    }
+
+    fn set_menu_paused(&mut self, paused: bool) {
+        if self.menu_paused != paused {
+            self.menu_paused = paused;
+            self.sync();
+        }
+    }
+
+    fn sync(&mut self) {
+        let running = !self.manually_paused && !self.menu_paused;
+        if running == self.started.is_some() {
+            return;
+        }
         if let Some(start) = self.started.take() {
             self.elapsed += start.elapsed();
         } else {

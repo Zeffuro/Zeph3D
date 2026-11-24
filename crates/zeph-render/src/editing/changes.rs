@@ -1,0 +1,499 @@
+use std::{collections::HashSet, mem};
+
+use anyhow::Result;
+use zeph_asset::AssetId;
+use zeph_ui::Document;
+
+use crate::{
+    AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, EntityScene,
+    EntityTransform, FogSettings, Geometry, GradeSettings, HdrSettings, HeightFogSettings,
+    LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge, PrefabLibrary, Project,
+    Projection, Scene, VisibilityTransparency, WorldSprite, recipe::RecipeLibrary,
+};
+
+#[derive(Debug)]
+pub(super) enum Change {
+    RuntimeUi(AssetId, Option<Document>),
+    InputBindings(Option<zeph_input::ActionMap>),
+    ProjectTitle(String),
+    DefaultScene(String),
+    SceneTitle(usize, String),
+    Background(usize, [f32; 3]),
+    Projection(usize, Projection),
+    PhysicsHinges(usize, Vec<PhysicsHinge>),
+    PhysicsConstraints(usize, Vec<PhysicsConstraint>),
+    PhysicsCollider(usize, usize, PhysicsCollider),
+    AlphaToCoverage(usize, bool),
+    MaterialAnisotropy(usize, u16),
+    VisibilityMaterials(usize, bool),
+    VisibilityTransparency(usize, VisibilityTransparency),
+    HybridSprite(usize, usize, WorldSprite),
+    AnimationPlayback(usize, AnimationPlayback),
+    AnimationMarkers(usize, Vec<AnimationMarker>),
+    LightingSettings(usize, Option<Box<HdrSettings>>),
+    Entities(usize, Box<EntityScene>),
+    Transform(usize, usize, EntityTransform),
+    AppendedScene(usize, Option<Box<Scene>>),
+    ConvertedScene(usize, Box<Scene>),
+    Prefabs(PrefabLibrary, Vec<(usize, EntityScene)>),
+    Recipes(RecipeLibrary),
+    RecipePackages(Box<super::recipe_packages::PackageChange>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Target<'a> {
+    RuntimeUi(&'a AssetId),
+    InputBindings,
+    ProjectTitle,
+    DefaultScene,
+    SceneTitle(usize),
+    Background(usize),
+    Projection(usize),
+    PhysicsHinges(usize),
+    PhysicsConstraints(usize),
+    PhysicsCollider(usize, usize),
+    AlphaToCoverage(usize),
+    MaterialAnisotropy(usize),
+    VisibilityMaterials(usize),
+    VisibilityTransparency(usize),
+    HybridSprite(usize, usize),
+    AnimationPlayback(usize),
+    AnimationMarkers(usize),
+    LightingSettings(usize),
+    Entities(usize),
+    Transform(usize, usize),
+}
+
+impl Change {
+    pub(super) fn validate_light_attachments(&self, project: &Project) -> Result<()> {
+        match self {
+            Self::Entities(scene, _)
+            | Self::LightingSettings(scene, _)
+            | Self::ConvertedScene(scene, _) => project.scenes[*scene].validate_light_attachments(),
+            Self::Prefabs(_, scenes) => scenes
+                .iter()
+                .try_for_each(|(scene, _)| project.scenes[*scene].validate_light_attachments()),
+            Self::RecipePackages(_) => project
+                .scenes
+                .iter()
+                .try_for_each(Scene::validate_light_attachments),
+            _ => Ok(()),
+        }
+    }
+
+    fn target(&self) -> Target<'_> {
+        match *self {
+            Self::RuntimeUi(ref id, _) => Target::RuntimeUi(id),
+            Self::InputBindings(_) => Target::InputBindings,
+            Self::ProjectTitle(_) => Target::ProjectTitle,
+            Self::DefaultScene(_) => Target::DefaultScene,
+            Self::SceneTitle(scene, _) => Target::SceneTitle(scene),
+            Self::Background(scene, _) => Target::Background(scene),
+            Self::Projection(scene, _) => Target::Projection(scene),
+            Self::PhysicsHinges(scene, _) => Target::PhysicsHinges(scene),
+            Self::PhysicsConstraints(scene, _) => Target::PhysicsConstraints(scene),
+            Self::PhysicsCollider(scene, body, _) => Target::PhysicsCollider(scene, body),
+            Self::AlphaToCoverage(scene, _) => Target::AlphaToCoverage(scene),
+            Self::MaterialAnisotropy(scene, _) => Target::MaterialAnisotropy(scene),
+            Self::VisibilityMaterials(scene, _) => Target::VisibilityMaterials(scene),
+            Self::VisibilityTransparency(scene, _) => Target::VisibilityTransparency(scene),
+            Self::HybridSprite(scene, index, _) => Target::HybridSprite(scene, index),
+            Self::AnimationPlayback(scene, _) => Target::AnimationPlayback(scene),
+            Self::AnimationMarkers(scene, _) => Target::AnimationMarkers(scene),
+            Self::LightingSettings(scene, _) => Target::LightingSettings(scene),
+            Self::Entities(scene, _) => Target::Entities(scene),
+            Self::Transform(scene, entity, _) => Target::Transform(scene, entity),
+            Self::AppendedScene(..)
+            | Self::ConvertedScene(..)
+            | Self::Prefabs(..)
+            | Self::Recipes(..)
+            | Self::RecipePackages(..) => {
+                unreachable!("document structure edits cannot be previewed")
+            }
+        }
+    }
+
+    fn swap(&mut self, project: &mut Project) {
+        match self {
+            Self::RuntimeUi(id, value) => {
+                *value = match value.take() {
+                    Some(document) => project.runtime_ui_overrides.insert(id.clone(), document),
+                    None => project.runtime_ui_overrides.remove(id),
+                };
+            }
+            Self::InputBindings(map) => mem::swap(&mut project.input_bindings, map),
+            Self::ProjectTitle(value) => mem::swap(&mut project.title, value),
+            Self::DefaultScene(value) => mem::swap(&mut project.default_scene, value),
+            Self::SceneTitle(scene, value) => mem::swap(&mut project.scenes[*scene].title, value),
+            Self::Background(scene, value) => {
+                mem::swap(&mut project.scenes[*scene].background, value)
+            }
+            Self::Projection(scene, value) => {
+                mem::swap(&mut project.scenes[*scene].projection, value)
+            }
+            Self::PhysicsHinges(scene, value) => mem::swap(
+                project.scenes[*scene]
+                    .physics_hinges_mut()
+                    .expect("change targets a physics scene"),
+                value,
+            ),
+            Self::PhysicsConstraints(scene, value) => mem::swap(
+                project.scenes[*scene]
+                    .physics_constraints_mut()
+                    .expect("change targets a physics scene"),
+                value,
+            ),
+            Self::PhysicsCollider(scene, body, collider) => {
+                *collider = project.scenes[*scene]
+                    .swap_physics_collider(*body, *collider)
+                    .expect("change targets an existing physics body");
+            }
+            Self::AlphaToCoverage(scene, value) => {
+                mem::swap(&mut project.scenes[*scene].alpha_to_coverage, value)
+            }
+            Self::MaterialAnisotropy(scene, value) => {
+                mem::swap(&mut project.scenes[*scene].material_anisotropy, value)
+            }
+            Self::VisibilityMaterials(scene, value) => {
+                let Geometry::MeshVisibility(target) = &mut project.scenes[*scene].geometry else {
+                    unreachable!("visibility scene changed geometry during the edit");
+                };
+                mem::swap(&mut target.cooked_materials, value);
+            }
+            Self::VisibilityTransparency(scene, value) => {
+                let Geometry::MeshVisibility(target) = &mut project.scenes[*scene].geometry else {
+                    unreachable!("visibility scene changed geometry during the edit");
+                };
+                mem::swap(&mut target.transparency, value);
+            }
+            Self::HybridSprite(scene, index, value) => {
+                let Geometry::Hybrid(target) = &mut project.scenes[*scene].geometry else {
+                    unreachable!("sprite scene changed geometry during the edit");
+                };
+                mem::swap(&mut target.sprites[*index], value);
+            }
+            Self::AnimationPlayback(scene, value) => {
+                let Geometry::Skinned(target) = &mut project.scenes[*scene].geometry else {
+                    unreachable!("skinned scene changed geometry during the edit");
+                };
+                *value = target.replace_playback(*value);
+            }
+            Self::AnimationMarkers(scene, value) => {
+                let Geometry::Skinned(target) = &mut project.scenes[*scene].geometry else {
+                    unreachable!("skinned scene changed geometry during the edit");
+                };
+                mem::swap(&mut target.markers, value);
+            }
+            Self::LightingSettings(scene, value) => {
+                let scene = &mut project.scenes[*scene];
+                if let Geometry::HdrLighting(legacy) = &mut scene.geometry {
+                    mem::swap(
+                        &mut legacy.settings,
+                        value.as_deref_mut().expect("legacy lighting is required"),
+                    );
+                } else {
+                    mem::swap(&mut scene.hdr, value);
+                }
+            }
+            Self::Entities(scene, value) => {
+                mem::swap(entity_scene_mut(project, *scene), value.as_mut())
+            }
+            Self::Transform(scene, entity, value) => mem::swap(
+                &mut entity_scene_mut(project, *scene).entities[*entity].transform,
+                value,
+            ),
+            Self::AppendedScene(index, saved) => {
+                if let Some(scene) = saved.take() {
+                    debug_assert_eq!(project.scenes.len(), *index);
+                    project.scenes.push(*scene);
+                } else {
+                    debug_assert_eq!(project.scenes.len(), *index + 1);
+                    *saved = project.scenes.pop().map(Box::new);
+                }
+            }
+            Self::ConvertedScene(index, scene) => {
+                mem::swap(&mut project.scenes[*index], scene.as_mut());
+            }
+            Self::Prefabs(library, scenes) => {
+                mem::swap(&mut project.prefabs, library);
+                for (scene, value) in scenes {
+                    mem::swap(entity_scene_mut(project, *scene), value);
+                }
+            }
+            Self::Recipes(library) => mem::swap(&mut project.recipes, library),
+            Self::RecipePackages(change) => change.swap(project),
+        }
+    }
+
+    pub(super) fn differs(&self, project: &Project) -> bool {
+        match self {
+            Self::RuntimeUi(id, value) => !super::runtime_ui::same_document(
+                project.runtime_ui_overrides.get(id),
+                value.as_ref(),
+            ),
+            Self::InputBindings(map) => &project.input_bindings != map,
+            Self::ProjectTitle(value) => &project.title != value,
+            Self::DefaultScene(value) => &project.default_scene != value,
+            Self::SceneTitle(scene, value) => &project.scenes[*scene].title != value,
+            Self::Background(scene, value) => {
+                !same_vector(project.scenes[*scene].background, *value)
+            }
+            Self::Projection(scene, value) => project.scenes[*scene].projection != *value,
+            Self::PhysicsHinges(scene, value) => {
+                project.scenes[*scene]
+                    .physics_hinges()
+                    .map(|view| view.joints)
+                    != Some(value.as_slice())
+            }
+            Self::PhysicsConstraints(scene, value) => {
+                project.scenes[*scene]
+                    .physics_constraints()
+                    .map(|view| view.constraints)
+                    != Some(value.as_slice())
+            }
+            Self::PhysicsCollider(scene, body, collider) => {
+                project.scenes[*scene].physics_collider(*body) != Some(*collider)
+            }
+            Self::AlphaToCoverage(scene, value) => {
+                project.scenes[*scene].alpha_to_coverage != *value
+            }
+            Self::MaterialAnisotropy(scene, value) => {
+                project.scenes[*scene].material_anisotropy != *value
+            }
+            Self::VisibilityMaterials(scene, value) => {
+                project.scenes[*scene].visibility_materials() != Some(*value)
+            }
+            Self::VisibilityTransparency(scene, value) => {
+                project.scenes[*scene].visibility_transparency() != Some(*value)
+            }
+            Self::HybridSprite(scene, index, value) => {
+                project.scenes[*scene]
+                    .hybrid_sprites()
+                    .map(|sprites| sprites[*index])
+                    != Some(*value)
+            }
+            Self::AnimationPlayback(scene, value) => {
+                project.scenes[*scene].animation_playback() != Some(*value)
+            }
+            Self::AnimationMarkers(scene, value) => {
+                project.scenes[*scene].animation_markers() != Some(value.as_slice())
+            }
+            Self::LightingSettings(scene, value) => !same_optional(
+                project.scenes[*scene].lighting_settings(),
+                value.as_deref(),
+                same_hdr,
+            ),
+            Self::Entities(scene, value) => {
+                let current = entity_scene(project, *scene);
+                current != value.as_ref()
+                    || current
+                        .entities
+                        .iter()
+                        .zip(&value.entities)
+                        .any(|(a, b)| !same_transform(a.transform, b.transform))
+            }
+            Self::Transform(scene, entity, value) => !same_transform(
+                entity_scene(project, *scene).entities[*entity].transform,
+                *value,
+            ),
+            Self::AppendedScene(..) | Self::ConvertedScene(..) => true,
+            Self::Prefabs(library, scenes) => {
+                &project.prefabs != library
+                    || scenes
+                        .iter()
+                        .any(|(index, before)| entity_scene(project, *index) != before)
+            }
+            Self::Recipes(library) => &project.recipes != library,
+            Self::RecipePackages(change) => change.differs(project),
+        }
+    }
+}
+
+impl Target<'_> {
+    fn capture(self, project: &Project) -> Change {
+        match self {
+            Self::RuntimeUi(id) => {
+                Change::RuntimeUi(id.clone(), project.runtime_ui_overrides.get(id).cloned())
+            }
+            Self::InputBindings => Change::InputBindings(project.input_bindings.clone()),
+            Self::ProjectTitle => Change::ProjectTitle(project.title.clone()),
+            Self::DefaultScene => Change::DefaultScene(project.default_scene.clone()),
+            Self::SceneTitle(scene) => {
+                Change::SceneTitle(scene, project.scenes[scene].title.clone())
+            }
+            Self::Background(scene) => Change::Background(scene, project.scenes[scene].background),
+            Self::Projection(scene) => Change::Projection(scene, project.scenes[scene].projection),
+            Self::PhysicsHinges(scene) => Change::PhysicsHinges(
+                scene,
+                project.scenes[scene]
+                    .physics_hinges()
+                    .expect("change targets a physics scene")
+                    .joints
+                    .to_vec(),
+            ),
+            Self::PhysicsConstraints(scene) => Change::PhysicsConstraints(
+                scene,
+                project.scenes[scene]
+                    .physics_constraints()
+                    .expect("change targets a physics scene")
+                    .constraints
+                    .to_vec(),
+            ),
+            Self::PhysicsCollider(scene, body) => Change::PhysicsCollider(
+                scene,
+                body,
+                project.scenes[scene]
+                    .physics_collider(body)
+                    .expect("change targets an existing physics body"),
+            ),
+            Self::AlphaToCoverage(scene) => {
+                Change::AlphaToCoverage(scene, project.scenes[scene].alpha_to_coverage)
+            }
+            Self::MaterialAnisotropy(scene) => {
+                Change::MaterialAnisotropy(scene, project.scenes[scene].material_anisotropy)
+            }
+            Self::VisibilityMaterials(scene) => Change::VisibilityMaterials(
+                scene,
+                project.scenes[scene]
+                    .visibility_materials()
+                    .expect("change targets an indexed mesh"),
+            ),
+            Self::VisibilityTransparency(scene) => Change::VisibilityTransparency(
+                scene,
+                project.scenes[scene]
+                    .visibility_transparency()
+                    .expect("change targets an indexed mesh"),
+            ),
+            Self::HybridSprite(scene, index) => Change::HybridSprite(
+                scene,
+                index,
+                project.scenes[scene]
+                    .hybrid_sprites()
+                    .expect("change targets a sprite scene")[index],
+            ),
+            Self::AnimationPlayback(scene) => Change::AnimationPlayback(
+                scene,
+                project.scenes[scene]
+                    .animation_playback()
+                    .expect("change targets a skinned scene"),
+            ),
+            Self::AnimationMarkers(scene) => Change::AnimationMarkers(
+                scene,
+                project.scenes[scene]
+                    .animation_markers()
+                    .expect("change targets a skinned scene")
+                    .to_vec(),
+            ),
+            Self::LightingSettings(scene) => Change::LightingSettings(
+                scene,
+                project.scenes[scene]
+                    .lighting_settings()
+                    .cloned()
+                    .map(Box::new),
+            ),
+            Self::Entities(scene) => {
+                Change::Entities(scene, Box::new(entity_scene(project, scene).clone()))
+            }
+            Self::Transform(scene, entity) => Change::Transform(
+                scene,
+                entity,
+                entity_scene(project, scene).entities[entity].transform,
+            ),
+        }
+    }
+}
+
+fn same_local_lights(a: &[LocalLight], b: &[LocalLight]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_authored_value(b))
+}
+
+fn same_optional<T>(a: Option<T>, b: Option<T>, matches: impl FnOnce(T, T) -> bool) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => matches(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_hdr(a: &HdrSettings, b: &HdrSettings) -> bool {
+    a.exposure_ev.to_bits() == b.exposure_ev.to_bits()
+        && a.environment == b.environment
+        && a.environment_map == b.environment_map
+        && a.sun_intensity.to_bits() == b.sun_intensity.to_bits()
+        && same_local_lights(&a.local_lights, &b.local_lights)
+        && same_optional(a.fog, b.fog, FogSettings::same_authored_value)
+        && same_optional(
+            a.height_fog,
+            b.height_fog,
+            HeightFogSettings::same_authored_value,
+        )
+        && a.shadow_cascades == b.shadow_cascades
+        && same_optional(a.bloom, b.bloom, BloomSettings::same_authored_value)
+        && same_optional(a.grade, b.grade, GradeSettings::same_authored_value)
+        && same_optional(
+            a.ambient_occlusion,
+            b.ambient_occlusion,
+            AmbientOcclusionSettings::same_authored_value,
+        )
+}
+
+fn entity_scene(project: &Project, scene: usize) -> &EntityScene {
+    project.scenes[scene]
+        .entities()
+        .expect("change targets an authored entity scene")
+}
+
+pub(super) fn entity_scene_mut(project: &mut Project, scene: usize) -> &mut EntityScene {
+    let Geometry::Entities(target) = &mut project.scenes[scene].geometry else {
+        unreachable!("change targets an authored entity scene");
+    };
+    target
+}
+
+fn same_vector(a: [f32; 3], b: [f32; 3]) -> bool {
+    a.map(f32::to_bits) == b.map(f32::to_bits)
+}
+
+fn same_transform(a: EntityTransform, b: EntityTransform) -> bool {
+    same_vector(a.translation, b.translation)
+        && same_vector(a.rotation_degrees, b.rotation_degrees)
+        && same_vector(a.scale, b.scale)
+}
+
+pub(super) fn reverse(project: &mut Project, changes: &mut [Change]) {
+    for change in changes.iter_mut().rev() {
+        change.swap(project);
+    }
+    changes.reverse();
+}
+
+pub(super) fn coalesce(project: &mut Project, mut changes: Vec<Change>) -> Vec<Change> {
+    if changes.len() <= 1 {
+        changes.retain(|change| change.differs(project));
+        return changes;
+    }
+
+    let replaced_scenes: HashSet<_> = changes
+        .iter()
+        .filter_map(|change| match change {
+            Change::Entities(scene, _) => Some(*scene),
+            _ => None,
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut final_values: Vec<_> = changes
+        .iter()
+        .map(Change::target)
+        .filter(|target| match *target {
+            Target::Transform(scene, _) => !replaced_scenes.contains(&scene),
+            _ => true,
+        })
+        .filter(|target| seen.insert(*target))
+        .map(|target| target.capture(project))
+        .collect();
+
+    reverse(project, &mut changes);
+    final_values.retain(|change| change.differs(project));
+    reverse(project, &mut final_values);
+    final_values
+}

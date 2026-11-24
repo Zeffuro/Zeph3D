@@ -1,0 +1,327 @@
+use ash::vk;
+use zeph_rhi::{Draw, DrawTexture, Frame, RasterPlan, RasterStage, TEXTURE_SET, Transition, Usage};
+
+use crate::{
+    multisample,
+    oit::OitTargets,
+    pipeline::MATERIAL_UV_BINDING,
+    target::{Destination, DrawTarget},
+    visibility::IndexedDraw,
+};
+
+use super::Commands;
+
+impl Commands {
+    pub(super) fn record_basic(
+        &self,
+        target: DrawTarget<'_>,
+        frame: Frame<'_>,
+        plan: &RasterPlan,
+        indexed: Option<&IndexedDraw<'_>>,
+        oit: Option<&OitTargets>,
+    ) {
+        for (stage, transitions) in plan.steps() {
+            match stage {
+                RasterStage::Upload => {} // Host writes finish before queue submission.
+                RasterStage::Cull => unreachable!("Vulkan CPU culling has already run"),
+                RasterStage::Draw => {
+                    self.transition(target, plan, transitions, oit);
+                    self.record_draw(target, frame, indexed, oit, plan);
+                }
+                RasterStage::WeightedAccumulation => {
+                    self.transition(target, plan, transitions, oit);
+                    let device = &self.gpu.device;
+                    let indexed = indexed.expect("weighted transparency requires indexed geometry");
+                    oit.expect("prepared weighted targets").accumulate(
+                        device,
+                        self.command,
+                        &target.raster.depth,
+                        || {
+                            indexed.record_blend(
+                                device,
+                                self.command,
+                                self.draw_descriptors.prepared_sets(),
+                            );
+                        },
+                    );
+                }
+                RasterStage::WeightedResolve => {
+                    self.transition(target, plan, transitions, oit);
+                    let color = self
+                        .fxaa
+                        .as_ref()
+                        .map_or(target.color_view, |fxaa| fxaa.image.view);
+                    oit.expect("prepared weighted targets").resolve(
+                        &self.gpu.device,
+                        self.command,
+                        color,
+                    );
+                    if self.fxaa.is_none() {
+                        self.timer().end(0);
+                    }
+                }
+                RasterStage::Fxaa => {
+                    self.transition(target, plan, transitions, oit);
+                    let fxaa = self.fxaa.as_ref().expect("prepared FXAA filter");
+                    fxaa.record(
+                        &self.gpu.device,
+                        self.command,
+                        target.color_view,
+                        false,
+                        || {},
+                    );
+                    if !plan.has_overlay() {
+                        self.timer().end(0);
+                    }
+                }
+                RasterStage::Overlay => {
+                    self.transition(target, plan, transitions, oit);
+                    self.record_screen_overlays(target, frame);
+                    self.timer().end(0);
+                }
+                RasterStage::Ascii => {
+                    self.transition(target, plan, transitions, oit);
+                    target
+                        .ascii
+                        .expect("prepared ASCII output")
+                        .record(&self.gpu.device, self.command);
+                }
+                RasterStage::Premultiply => unreachable!("viewport output uses wgpu"),
+                RasterStage::Output => {
+                    self.transition(target, plan, transitions, oit);
+                    if matches!(target.destination, Destination::Readback(_)) {
+                        target.copy_to_host(&self.gpu.device, self.command);
+                    }
+                }
+            }
+        }
+    }
+
+    fn transition(
+        &self,
+        target: DrawTarget<'_>,
+        plan: &RasterPlan,
+        transitions: &[Transition],
+        oit: Option<&OitTargets>,
+    ) {
+        let mut barriers = [vk::ImageMemoryBarrier2::default(); 4];
+        let mut count = 0;
+        for transition in transitions {
+            if Some(transition.resource) == plan.fxaa_source() {
+                barriers[count] = self
+                    .fxaa
+                    .as_ref()
+                    .expect("prepared FXAA source")
+                    .transition(transition);
+                count += 1;
+            } else if Some(transition.resource) == plan.multisampled_color() {
+                barriers[count] = multisample::color_barrier(
+                    target
+                        .raster
+                        .multisampled_color
+                        .as_ref()
+                        .expect("prepared multisample color"),
+                );
+                count += 1;
+            } else if let Some(resource) = plan.weighted_resource(transition.resource) {
+                barriers[count] = oit
+                    .expect("prepared weighted targets")
+                    .transition(resource, transition);
+                count += 1;
+            } else if Some(transition.resource) == plan.ascii_cells() {
+                barriers[count] = target.ascii_transition(transition);
+                count += 1;
+            } else if Some(transition.resource) == plan.ascii_depth() {
+                barriers[count] = target.depth_transition(transition);
+                count += 1;
+            } else if matches!(
+                transition.after,
+                Usage::ColorAttachment
+                    | Usage::ResolveDestination
+                    | Usage::DepthAttachment
+                    | Usage::DepthTest
+                    | Usage::TransferSource
+                    | Usage::Present
+            ) {
+                barriers[count] = target.image_transition(transition);
+                count += 1;
+            }
+        }
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier2(
+                self.command,
+                &vk::DependencyInfo::default().image_memory_barriers(&barriers[..count]),
+            );
+        }
+    }
+
+    fn record_draw(
+        &self,
+        target: DrawTarget<'_>,
+        frame: Frame<'_>,
+        indexed: Option<&IndexedDraw<'_>>,
+        oit: Option<&OitTargets>,
+        plan: &RasterPlan,
+    ) {
+        let device = &self.gpu.device;
+        let cmd = self.command;
+        let timer = self.timer();
+        timer.start(0);
+        let fxaa = self.fxaa.as_ref();
+        let overlays = plan.has_overlay();
+        let color_view = fxaa.map_or(target.color_view, |fxaa| fxaa.image.view);
+        let colors = [if let Some(oit) = oit {
+            oit.opaque_attachment(frame.clear)
+        } else {
+            multisample::color_attachment(
+                color_view,
+                plan.multisampled_color().map(|_| {
+                    target
+                        .raster
+                        .multisampled_color
+                        .as_ref()
+                        .expect("prepared multisample color")
+                }),
+                frame.clear,
+            )
+        }];
+        let depth = multisample::depth_attachment(
+            target.raster.depth.view,
+            if oit.is_some() || overlays || target.samples_depth() {
+                vk::AttachmentStoreOp::STORE
+            } else {
+                vk::AttachmentStoreOp::DONT_CARE
+            },
+        );
+        let area = vk::Rect2D::default().extent(target.extent);
+        let rendering = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&colors)
+            .depth_attachment(&depth);
+        let viewport = vk::Viewport::default()
+            .width(target.extent.width as f32)
+            .height(target.extent.height as f32)
+            .max_depth(1.0);
+
+        let descriptors = self.draw_descriptors.prepared_sets();
+        unsafe {
+            device.cmd_begin_rendering(cmd, &rendering);
+            if indexed.is_some() || (frame.visibility.is_none() && !frame.draws.is_empty()) {
+                device.cmd_set_viewport(cmd, 0, &[viewport]);
+                device.cmd_set_scissor(cmd, 0, &[area]);
+            }
+            if let Some(indexed) = indexed {
+                indexed.record_solid(device, cmd, descriptors);
+                if oit.is_none() {
+                    indexed.record_blend(device, cmd, descriptors);
+                }
+            } else if frame.visibility.is_none() {
+                self.record_vertices(target, frame, |draw| !overlays || !draw.is_screen_overlay());
+            }
+            device.cmd_end_rendering(cmd);
+        }
+        if fxaa.is_none() && oit.is_none() {
+            timer.end(0);
+        }
+    }
+
+    fn record_screen_overlays(&self, target: DrawTarget<'_>, frame: Frame<'_>) {
+        let device = &self.gpu.device;
+        let cmd = self.command;
+        let colors = [
+            multisample::color_attachment(target.color_view, None, [0.0; 4])
+                .load_op(vk::AttachmentLoadOp::LOAD),
+        ];
+        let depth = multisample::depth_attachment(
+            target.raster.depth.view,
+            if target.samples_depth() {
+                vk::AttachmentStoreOp::STORE
+            } else {
+                vk::AttachmentStoreOp::DONT_CARE
+            },
+        )
+        .load_op(vk::AttachmentLoadOp::LOAD);
+        let area = vk::Rect2D::default().extent(target.extent);
+        let rendering = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&colors)
+            .depth_attachment(&depth);
+        unsafe { device.cmd_begin_rendering(cmd, &rendering) };
+        self.record_vertices(target, frame, Draw::is_screen_overlay);
+        unsafe { device.cmd_end_rendering(cmd) };
+    }
+
+    fn record_vertices(
+        &self,
+        target: DrawTarget<'_>,
+        frame: Frame<'_>,
+        includes: impl Fn(Draw) -> bool,
+    ) {
+        let device = &self.gpu.device;
+        let cmd = self.command;
+        unsafe {
+            if !frame.draws.is_empty() {
+                device.cmd_bind_vertex_buffers(cmd, 0, &[self.vertices.handle()], &[0]);
+                if !frame.material_details.is_empty() {
+                    let buffer = self
+                        .material_details
+                        .as_ref()
+                        .expect("material detail buffer was prepared");
+                    device.cmd_bind_vertex_buffers(cmd, 1, &[buffer.handle()], &[0]);
+                }
+                if !frame.material_uvs.is_empty() {
+                    let buffer = self
+                        .material_uvs
+                        .as_ref()
+                        .expect("material UV buffer was prepared");
+                    device.cmd_bind_vertex_buffers(
+                        cmd,
+                        MATERIAL_UV_BINDING,
+                        &[buffer.handle()],
+                        &[0],
+                    );
+                }
+            }
+            let mut prepared = self.draw_descriptors.prepared();
+            for &draw in frame.draws {
+                let (pipeline, count) = match draw.raster_texture() {
+                    None if draw.is_particle() => (target.pipelines.particle(), 0),
+                    None => (&target.pipelines.color, 0),
+                    Some(DrawTexture::WorldGuide | DrawTexture::WorldSprite(_)) => {
+                        unreachable!("HDR world draws require an HDR frame")
+                    }
+                    Some(DrawTexture::ScreenOverlay(_)) => {
+                        unreachable!("screen overlay raster texture")
+                    }
+                    Some(DrawTexture::Sprite(_)) => (target.pipelines.sprite(draw.alpha), 1),
+                    Some(DrawTexture::Material { separate_uvs, .. }) => (
+                        target.pipelines.material(draw.alpha, false, separate_uvs),
+                        2,
+                    ),
+                    Some(DrawTexture::DetailedMaterial { separate_uvs, .. }) => {
+                        (target.pipelines.material(draw.alpha, true, separate_uvs), 3)
+                    }
+                };
+                let descriptors =
+                    (count != 0).then(|| prepared.next().expect("draw descriptors were prepared"));
+                if !includes(draw) {
+                    continue;
+                }
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.handle);
+                if let Some(descriptors) = descriptors {
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline.layout,
+                        TEXTURE_SET,
+                        &descriptors[..count],
+                        &[],
+                    );
+                }
+                device.cmd_draw(cmd, draw.vertex_count, 1, draw.first_vertex, 0);
+            }
+        }
+    }
+}

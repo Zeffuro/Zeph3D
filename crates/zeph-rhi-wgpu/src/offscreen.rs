@@ -1,13 +1,20 @@
 use std::{sync::mpsc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use zeph_rhi::{AntiAliasing, Extent, Frame, Options, TextureFormat, TextureHandle, TextureUpload};
-
-use crate::{
-    gpu_errors, new_instance, render::RenderDevice, request_adapter, timing::LIGHTING_PASSES,
+use zeph_rhi::{
+    AntiAliasing, Extent, Frame, FrameOutput, LIGHTING_PASSES, Options, TemporalInput,
+    TextureFormat, TextureHandle, TextureUpload,
 };
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+use crate::{
+    ascii::AsciiPass,
+    gpu_errors, new_instance,
+    render::{FrameTarget, RenderDevice},
+    request_adapter,
+    temporal_target::TemporalTarget,
+};
+
+pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const COLOR_USAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::COPY_SRC);
 
@@ -15,12 +22,18 @@ pub struct WgpuOffscreen {
     pub(super) render: RenderDevice,
     output: wgpu::Texture,
     view: wgpu::TextureView,
-    depth: wgpu::TextureView,
+    raster: RasterTarget,
     staging: wgpu::Buffer,
     size: wgpu::Extent3d,
     row_bytes: u32,
     row_pitch: u32,
     last_lighting_timings: Option<[f64; LIGHTING_PASSES]>,
+    temporal: TemporalTarget,
+}
+
+enum RasterTarget {
+    Scene(wgpu::TextureView),
+    Ascii(AsciiPass),
 }
 
 impl WgpuOffscreen {
@@ -37,6 +50,18 @@ impl WgpuOffscreen {
     }
 
     pub fn new_with_options(extent: Extent, options: Options) -> Result<Self> {
+        Self::open(extent, options, false)
+    }
+
+    pub fn new_with_ascii_depth(extent: Extent, options: Options) -> Result<Self> {
+        ensure!(
+            options.anti_aliasing != AntiAliasing::Taa && !options.gpu_timing,
+            "ASCII depth readback uses spatial anti-aliasing and does not report per-pass timings"
+        );
+        Self::open(extent, options, true)
+    }
+
+    fn open(extent: Extent, options: Options, ascii_depth: bool) -> Result<Self> {
         let Extent { width, height } = extent;
         ensure!(
             extent.has_area(),
@@ -60,8 +85,26 @@ impl WgpuOffscreen {
                 .contains(COLOR_USAGE),
             "wgpu headless adapter must support a copyable sRGB RGBA8 render target"
         );
-        let render = RenderDevice::new(adapter, FORMAT, options)?;
+        let render = RenderDevice::new(adapter, FORMAT, options, false)?;
+        if ascii_depth {
+            let ascii = AsciiPass::new(&render, zeph_rhi::ascii::Source::Depth)?;
+            Self::with_target(extent, render, RasterTarget::Ascii(ascii))
+        } else {
+            Self::from_render(extent, render)
+        }
+    }
+
+    pub(super) fn from_render(extent: Extent, render: RenderDevice) -> Result<Self> {
         render.check_extent(extent, "offscreen")?;
+        let depth = gpu_errors(&render.device, "creating wgpu offscreen depth", || {
+            render.create_depth(extent)
+        })?;
+        Self::with_target(extent, render, RasterTarget::Scene(depth))
+    }
+
+    fn with_target(extent: Extent, render: RenderDevice, raster: RasterTarget) -> Result<Self> {
+        render.check_extent(extent, "offscreen")?;
+        let Extent { width, height } = extent;
         let size = wgpu::Extent3d {
             width,
             height,
@@ -74,7 +117,7 @@ impl WgpuOffscreen {
             staging_size <= render.device.limits().max_buffer_size,
             "wgpu offscreen readback requires {staging_size} bytes and exceeds the device buffer limit"
         );
-        let (output, view, depth, staging) =
+        let (output, view, staging) =
             gpu_errors(&render.device, "creating wgpu offscreen targets", || {
                 let output = render.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("Offscreen color"),
@@ -87,25 +130,25 @@ impl WgpuOffscreen {
                     view_formats: &[],
                 });
                 let view = output.create_view(&Default::default());
-                let depth = render.create_depth(extent);
                 let staging = render.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Offscreen readback"),
                     size: staging_size,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 });
-                (output, view, depth, staging)
+                (output, view, staging)
             })?;
         Ok(Self {
             render,
             output,
             view,
-            depth,
+            raster,
             staging,
             size,
             row_bytes,
             row_pitch,
             last_lighting_timings: None,
+            temporal: TemporalTarget::default(),
         })
     }
 
@@ -114,7 +157,7 @@ impl WgpuOffscreen {
     }
 
     pub fn anti_aliasing(&self) -> AntiAliasing {
-        self.render.anti_aliasing
+        self.temporal.anti_aliasing(&self.render)
     }
 
     pub fn driver_info(&self) -> Option<&str> {
@@ -129,36 +172,53 @@ impl WgpuOffscreen {
         self.render.upload_texture(upload)
     }
 
+    pub fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>> {
+        self.render.upload_textures(uploads)
+    }
+
+    /// Waits for queued submissions, including the texture uploads returned to the caller.
+    pub fn wait_for_uploads(&self) -> Result<()> {
+        self.render.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(30)),
+        })?;
+        self.render.check_device()
+    }
+
     pub fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
         self.render.unload_texture(texture)
     }
 
-    /// Shadow, shade, and tone-map times in nanoseconds.
+    /// Directional shadow, shade, tone map, bloom, AO and local shadow times in nanoseconds.
     pub fn last_lighting_timings(&self) -> Option<[f64; LIGHTING_PASSES]> {
         self.last_lighting_timings
     }
 
     /// Returns tightly packed sRGB RGBA8 pixels in row order from the top left.
     pub fn draw_rgba8(&mut self, frame: Frame<'_>) -> Result<Vec<u8>> {
-        if frame.visibility.is_some() && !self.render.supports_visibility() {
+        self.temporal.invalidate();
+        if self.render.needs_expanded_cube(frame) {
             return frame.with_cpu_visibility(|frame| self.draw_rgba8(frame));
         }
         self.last_lighting_timings = None;
-        let submission = self.submit_frame(frame, true)?;
+        let submission = self.submit_frame(frame, true, true)?;
         let pixels = self.read_pixels(submission.clone())?;
-        if let Some(timing) = self
-            .render
-            .timing
-            .as_ref()
-            .filter(|_| frame.lighting.is_some())
+        if let Some(timing) = &self.render.timing
+            && let Some(lighting) = frame.lighting
         {
-            self.last_lighting_timings = Some(timing.read(&self.render.device, submission)?);
+            let gpu_visibility = self.render.uses_visibility_compute(frame);
+            self.last_lighting_timings = Some(
+                timing
+                    .read_lighting(&self.render.device, submission, lighting, gpu_visibility)?
+                    .0,
+            );
         }
         Ok(pixels)
     }
 
     pub fn timed_frame(&mut self, frame: Frame<'_>) -> Result<f64> {
-        if frame.visibility.is_some() && !self.render.supports_visibility() {
+        self.temporal.invalidate();
+        if self.render.needs_expanded_cube(frame) {
             return frame.with_cpu_visibility(|frame| self.timed_frame(frame));
         }
         self.last_lighting_timings = None;
@@ -166,14 +226,16 @@ impl WgpuOffscreen {
             self.render.timing.is_some(),
             "offscreen frame timing requires GPU timestamps"
         );
-        let submission = self.submit_frame(frame, false)?;
+        let submission = self.submit_frame(frame, false, true)?;
         let timing = self.render.timing.as_ref().unwrap();
         let device = &self.render.device;
-        if frame.lighting.is_some() {
-            let passes = timing.read::<LIGHTING_PASSES>(device, submission)?;
+        if let Some(lighting) = frame.lighting {
+            let gpu_visibility = self.render.uses_visibility_compute(frame);
+            let (passes, visibility) =
+                timing.read_lighting(device, submission, lighting, gpu_visibility)?;
             self.last_lighting_timings = Some(passes);
-            Ok(passes.into_iter().sum())
-        } else if frame.visibility.is_some() {
+            Ok(passes.into_iter().sum::<f64>() + visibility)
+        } else if self.render.uses_visibility_compute(frame) {
             let [compute, draw] = timing.read::<2>(device, submission)?;
             Ok(compute + draw)
         } else {
@@ -182,16 +244,134 @@ impl WgpuOffscreen {
         }
     }
 
-    fn submit_frame(&mut self, frame: Frame<'_>, pixels: bool) -> Result<wgpu::SubmissionIndex> {
-        zeph_profile::scope!("wgpu offscreen encode and submit");
-        self.render.prepare_offscreen(
-            Extent {
+    /// Returns pixels when requested and the history length when temporal AA ran.
+    pub fn draw_with_temporal(
+        &mut self,
+        frame: Frame<'_>,
+        input: Option<TemporalInput<'_>>,
+        continuous: bool,
+        read_pixels: bool,
+    ) -> Result<(Option<Vec<u8>>, Option<u8>)> {
+        let Some((submission, samples)) =
+            self.submit_temporal(frame, input, continuous, read_pixels, false)?
+        else {
+            let pixels = if read_pixels {
+                Some(self.draw_rgba8(frame)?)
+            } else {
+                self.submit_without_readback(frame)?;
+                None
+            };
+            return Ok((pixels, None));
+        };
+        let pixels = read_pixels
+            .then(|| self.read_pixels(submission))
+            .transpose();
+        if pixels.is_err() {
+            self.temporal.invalidate();
+        }
+        Ok((pixels?, Some(samples)))
+    }
+
+    pub fn timed_frame_with_temporal(
+        &mut self,
+        frame: Frame<'_>,
+        input: Option<TemporalInput<'_>>,
+        continuous: bool,
+    ) -> Result<(f64, Option<u8>)> {
+        let Some((submission, samples)) =
+            self.submit_temporal(frame, input, continuous, false, true)?
+        else {
+            return Ok((self.timed_frame(frame)?, None));
+        };
+        let timing = self.render.timing.as_ref().unwrap();
+        let duration = timing.read::<1>(&self.render.device, submission);
+        if duration.is_err() {
+            self.temporal.invalidate();
+        }
+        let [gpu_ns] = duration?;
+        Ok((gpu_ns, Some(samples)))
+    }
+
+    fn submit_temporal(
+        &mut self,
+        frame: Frame<'_>,
+        input: Option<TemporalInput<'_>>,
+        continuous: bool,
+        pixels: bool,
+        timed: bool,
+    ) -> Result<Option<(wgpu::SubmissionIndex, u8)>> {
+        self.last_lighting_timings = None;
+        let result = (|| {
+            ensure!(
+                !timed || self.render.timing.is_some(),
+                "offscreen frame timing requires GPU timestamps"
+            );
+            let Some(request) = TemporalTarget::request(&self.render, frame, input, continuous)
+            else {
+                return Ok(None);
+            };
+            let extent = Extent {
                 width: self.size.width,
                 height: self.size.height,
-            },
-            frame,
-        )?;
-        gpu_errors(
+            };
+            let Some(prepared) = self.temporal.prepare(&mut self.render, extent, request)? else {
+                return Ok(None);
+            };
+            zeph_profile::scope!("wgpu offscreen temporal encode and submit");
+            let (temporal, render) = (&mut self.temporal, &self.render);
+            gpu_errors(
+                &render.device,
+                "submitting wgpu offscreen temporal draw",
+                || {
+                    let mut encoder = render.device.create_command_encoder(&Default::default());
+                    let samples =
+                        temporal.encode(prepared, render, &mut encoder, &self.view, timed)?;
+                    if pixels {
+                        Self::copy_to_staging(
+                            &mut encoder,
+                            &self.output,
+                            &self.staging,
+                            self.row_pitch,
+                            self.size,
+                        );
+                    }
+                    Ok(Some((render.queue.submit([encoder.finish()]), samples)))
+                },
+            )?
+        })();
+        if result.as_ref().is_ok_and(Option::is_some) {
+            self.render.commit_visibility(frame);
+            self.temporal.commit();
+        } else {
+            self.temporal.invalidate();
+        }
+        result
+    }
+
+    fn submit_without_readback(&mut self, frame: Frame<'_>) -> Result<()> {
+        if self.render.needs_expanded_cube(frame) {
+            return frame.with_cpu_visibility(|frame| self.submit_without_readback(frame));
+        }
+        self.submit_frame(frame, false, false)?;
+        Ok(())
+    }
+
+    fn submit_frame(
+        &mut self,
+        frame: Frame<'_>,
+        pixels: bool,
+        timed: bool,
+    ) -> Result<wgpu::SubmissionIndex> {
+        zeph_profile::scope!("wgpu offscreen encode and submit");
+        let extent = Extent {
+            width: self.size.width,
+            height: self.size.height,
+        };
+        match &mut self.raster {
+            RasterTarget::Scene(_) => self.render.prepare_offscreen(extent, frame)?,
+            RasterTarget::Ascii(pass) => pass.prepare(&mut self.render, extent, frame)?,
+        }
+        let submission = gpu_errors(
             &self.render.device,
             "submitting wgpu offscreen draw",
             || {
@@ -199,13 +379,30 @@ impl WgpuOffscreen {
                     .render
                     .device
                     .create_command_encoder(&Default::default());
-                self.render
-                    .encode_offscreen(&mut encoder, &self.view, &self.depth, frame)?;
-                if let Some(timing) = &self.render.timing {
-                    if frame.lighting.is_some() {
-                        timing.resolve::<LIGHTING_PASSES>(&mut encoder);
+                match &self.raster {
+                    RasterTarget::Scene(depth) => self.render.encode_target(
+                        &mut encoder,
+                        FrameTarget::new(&self.view, depth, FrameOutput::Readback),
+                        frame,
+                        None,
+                    )?,
+                    RasterTarget::Ascii(pass) => pass.encode(
+                        &self.render,
+                        &mut encoder,
+                        &self.view,
+                        frame,
+                        FrameOutput::Readback,
+                    )?,
+                };
+                if let Some(timing) = self.render.timing.as_ref().filter(|_| timed) {
+                    if let Some(lighting) = frame.lighting {
+                        timing.resolve_lighting(
+                            &mut encoder,
+                            lighting,
+                            self.render.uses_visibility_compute(frame),
+                        );
                     } else if !pixels {
-                        if frame.visibility.is_some() {
+                        if self.render.uses_visibility_compute(frame) {
                             timing.resolve::<2>(&mut encoder);
                         } else {
                             timing.resolve::<1>(&mut encoder);
@@ -213,25 +410,39 @@ impl WgpuOffscreen {
                     }
                 }
                 if pixels {
-                    self.copy_to_staging(&mut encoder);
+                    Self::copy_to_staging(
+                        &mut encoder,
+                        &self.output,
+                        &self.staging,
+                        self.row_pitch,
+                        self.size,
+                    );
                 }
                 Ok::<_, anyhow::Error>(self.render.queue.submit([encoder.finish()]))
             },
-        )?
+        )??;
+        self.render.commit_visibility(frame);
+        Ok(submission)
     }
 
-    fn copy_to_staging(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn copy_to_staging(
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::Texture,
+        staging: &wgpu::Buffer,
+        row_pitch: u32,
+        size: wgpu::Extent3d,
+    ) {
         encoder.copy_texture_to_buffer(
-            self.output.as_image_copy(),
+            output.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.staging,
+                buffer: staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(self.row_pitch),
+                    bytes_per_row: Some(row_pitch),
                     rows_per_image: None,
                 },
             },
-            self.size,
+            size,
         );
     }
 
@@ -275,7 +486,7 @@ impl WgpuOffscreen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeph_rhi::{Draw, LightingFrame, LightingUniforms, LightingVertex, Vertex};
+    use zeph_rhi::{Draw, DrawTexture, LightingFrame, LightingUniforms, LightingVertex, Vertex};
 
     #[test]
     fn invalid_offscreen_extent_is_rejected_before_selecting_an_adapter() {
@@ -352,15 +563,18 @@ mod tests {
             quad([-1.0, 1.0], 0.4, [0.0, 0.0, 1.0, 1.0]),
         ]
         .concat();
-        let bindings = [None, Some(texture), None, None];
+        let bindings = [None, Some(DrawTexture::Sprite(texture)), None, None];
         let draws = std::array::from_fn::<_, 4, _>(|index| Draw {
             first_vertex: (index * 6) as u32,
             vertex_count: 6,
+            alpha: zeph_rhi::AlphaMode::Opaque,
             texture: bindings[index],
         });
         let frame = Frame {
             clear: [0.0, 0.0, 0.25, 0.5],
             vertices: &vertices,
+            material_details: &[],
+            material_uvs: &[],
             draws: &draws,
             lighting: None,
             visibility: None,
@@ -397,9 +611,38 @@ mod tests {
                 .contains("invalid wgpu texture handle")
         );
 
+        let base_color = target.upload_texture(TextureUpload {
+            extent: Extent {
+                width: 1,
+                height: 1,
+            },
+            format: TextureFormat::Rgba8Srgb,
+            mips: &[vec![255; 4]],
+        })?;
+        let mut material_draws = draws;
+        material_draws[1].texture = Some(DrawTexture::Material {
+            base_color,
+            metallic_roughness: texture,
+            samplers: Default::default(),
+            separate_uvs: false,
+        });
+        assert!(
+            target
+                .draw_rgba8(Frame {
+                    draws: &material_draws,
+                    ..frame
+                })
+                .unwrap_err()
+                .to_string()
+                .contains("invalid wgpu texture handle")
+        );
+        target.unload_texture(base_color)?;
+
         let pixels = target.draw_rgba8(Frame {
             clear: [1.0, 0.0, 1.0, 1.0],
             vertices: &[],
+            material_details: &[],
+            material_uvs: &[],
             draws: &[],
             lighting: None,
             visibility: None,
@@ -436,6 +679,7 @@ mod tests {
                 normal,
                 albedo_metallic: [0.6, 0.6, 0.6, 0.0],
                 roughness: 0.5,
+                emission: 0.0,
             })
         };
         let vertices = [
@@ -451,17 +695,32 @@ mod tests {
             eye: [0.0, 0.0, 1.0, 1.0],
             sun: [-0.6, 0.0, 0.8, 8.0],
             settings: [-1.0, 0.0, 0.0, 0.0],
+            local_light_count: [0; 4],
+            local_lights: Default::default(),
+            fog: Default::default(),
+            bloom: [0.0; 4],
+            grade: Default::default(),
+            ao: Default::default(),
+            view_depth: [0.0; 4],
+            height_fog: Default::default(),
+            shadow_cascades: Default::default(),
+            local_shadows: Default::default(),
+            sky_matrix: Default::default(),
+            environment_irradiance: Default::default(),
         };
         uniforms.light_matrix[2][0] = 1.0;
         let frame = Frame {
             clear: [0.0, 0.0, 0.0, 1.0],
             vertices: &[],
+            material_details: &[],
+            material_uvs: &[],
             draws: &[],
             lighting: None,
             visibility: None,
         };
         let lit_frame = |uniforms| Frame {
             lighting: Some(LightingFrame {
+                environment: None,
                 vertices: &vertices,
                 uniforms,
             }),
@@ -515,6 +774,66 @@ mod tests {
         let environment_b = render(&mut target, uniforms)?;
         assert_ne!(pixel(&environment_a, 67, 32), pixel(&environment_b, 67, 32));
 
+        let upload = |target: &mut WgpuOffscreen, format, bytes| {
+            target.upload_texture(TextureUpload {
+                extent: Extent {
+                    width: 1,
+                    height: 1,
+                },
+                format,
+                mips: &[bytes],
+            })
+        };
+        let half_pixel = |words: [u16; 4]| words.into_iter().flat_map(u16::to_le_bytes).collect();
+        let red = upload(
+            &mut target,
+            TextureFormat::Rgba16Float,
+            half_pixel([0x4400, 0, 0, 0x3c00]),
+        )?;
+        let blue = upload(
+            &mut target,
+            TextureFormat::Rgba16Float,
+            half_pixel([0, 0, 0x4400, 0x3c00]),
+        )?;
+        let wrong = upload(&mut target, TextureFormat::Rgba8Unorm, vec![255; 4])?;
+        let imported = |handle| Frame {
+            lighting: Some(LightingFrame {
+                environment: Some(handle),
+                vertices: &vertices,
+                uniforms: LightingUniforms {
+                    settings: [0.0, 2.0, 0.0, 0.0],
+                    ..uniforms
+                },
+            }),
+            ..frame
+        };
+        let red_frame = target.draw_rgba8(imported(red))?;
+        let blue_frame = target.draw_rgba8(imported(blue))?;
+        assert!(matches!(pixel(&red_frame, 0, 0), [240..=255, 0, 0, 255]));
+        assert!(matches!(pixel(&blue_frame, 0, 0), [0, 0, 240..=255, 255]));
+        assert!(target.draw_rgba8(imported(wrong)).is_err());
+        target.unload_texture(blue)?;
+        assert!(target.draw_rgba8(imported(blue)).is_err());
+        assert_eq!(target.draw_rgba8(imported(red))?, red_frame);
+        assert_eq!(render(&mut target, uniforms)?, environment_b);
+
+        let rough_metal = quad(0.9, 0.8, 0.35, [0.0, 0.0, 1.0]).map(|mut vertex| {
+            vertex.albedo_metallic = [0.5, 0.5, 0.5, 1.0];
+            vertex.roughness = 1.0;
+            vertex
+        });
+        let mut filtered = imported(red);
+        let mut light = filtered.lighting.unwrap();
+        light.vertices = &rough_metal;
+        light.uniforms.settings = [0.0, 3.0, 3.0, 0.0];
+        light.uniforms.sun[3] = 0.0;
+        filtered.lighting = Some(light);
+        let filtered_pixels = target.draw_rgba8(filtered)?;
+        assert!(matches!(
+            pixel(&filtered_pixels, 48, 32),
+            [203..=208, 0, 0, 255]
+        ));
+
         let pole_quad = quad(0.9, 0.8, 0.35, [0.0, 1.0, 0.0]).map(|mut vertex| {
             vertex.albedo_metallic = [1.0; 4];
             vertex.roughness = 1.0;
@@ -522,6 +841,7 @@ mod tests {
         });
         let pole = target.draw_rgba8(Frame {
             lighting: Some(LightingFrame {
+                environment: None,
                 vertices: &pole_quad,
                 uniforms: LightingUniforms {
                     eye: [0.0, 1.0, 0.0, 1.0],
@@ -599,6 +919,7 @@ mod tests {
         });
         let highlight = target.draw_rgba8(Frame {
             lighting: Some(LightingFrame {
+                environment: None,
                 vertices: &mirror,
                 uniforms: LightingUniforms {
                     light_matrix: identity,

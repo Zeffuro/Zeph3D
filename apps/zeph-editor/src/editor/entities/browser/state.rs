@@ -1,0 +1,125 @@
+use eframe::egui::{self, Pos2, Stroke, Vec2, pos2, vec2};
+use zeph_render::EntityEditorState;
+
+const CONTROL_WIDTH: f32 = 22.0;
+
+pub(super) fn row_controls_width(ui: &egui::Ui) -> f32 {
+    2.0 * (CONTROL_WIDTH + ui.spacing().item_spacing.x)
+}
+
+pub(super) fn visibility_status(hidden: bool, inherited: bool) -> Option<&'static str> {
+    match (hidden, inherited) {
+        (true, true) => Some("Hidden here and by a parent"),
+        (true, false) => Some("Hidden in the editor viewport"),
+        (false, true) => Some("Hidden by a parent"),
+        (false, false) => None,
+    }
+}
+
+pub(super) fn row_controls(
+    ui: &mut egui::Ui,
+    height: f32,
+    mut state: EntityEditorState,
+    inherited: bool,
+) -> Option<EntityEditorState> {
+    let visibility = if state.hidden { "Show" } else { "Hide" };
+    let visibility_tip = match (state.hidden, inherited) {
+        (true, true) => "Show when the parent is visible",
+        (true, false) => "Show in the editor viewport",
+        (false, true) => "Hidden by a parent. Hide this entity too",
+        (false, false) => "Hide in the editor viewport",
+    };
+    let show_hide = control(ui, height, "visibility", visibility, visibility_tip);
+    if ui.is_rect_visible(show_hide.rect) {
+        let mut color = ui.style().interact(&show_hide).fg_stroke.color;
+        if inherited && !state.hidden {
+            color = color.gamma_multiply(0.55);
+        }
+        paint_eye(
+            ui.painter(),
+            show_hide.rect.center(),
+            Stroke::new(1.25, color),
+            state.hidden || inherited,
+        );
+    }
+
+    let lock = if state.locked { "Unlock" } else { "Lock" };
+    let lock_row = control(
+        ui,
+        height,
+        "lock",
+        lock,
+        if state.locked {
+            "Unlock for selection"
+        } else {
+            "Lock against selection"
+        },
+    );
+    if ui.is_rect_visible(lock_row.rect) {
+        let color = ui.style().interact(&lock_row).fg_stroke.color;
+        paint_lock(
+            ui.painter(),
+            lock_row.rect.center(),
+            Stroke::new(1.25, color),
+            state.locked,
+        );
+    }
+    if show_hide.clicked() {
+        state.hidden = !state.hidden;
+        Some(state)
+    } else if lock_row.clicked() {
+        state.locked = !state.locked;
+        Some(state)
+    } else {
+        None
+    }
+}
+
+fn control(ui: &mut egui::Ui, height: f32, id: &str, label: &str, tooltip: &str) -> egui::Response {
+    let (_, rect) = ui.allocate_space(vec2(CONTROL_WIDTH, height));
+    let response = ui.interact(rect, ui.id().with(id), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    if ui.is_rect_visible(rect)
+        && (response.hovered() || response.has_focus() || response.is_pointer_button_down_on())
+    {
+        let visuals = ui.style().interact(&response);
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.on_hover_text(tooltip)
+}
+
+fn paint_eye(painter: &egui::Painter, center: Pos2, stroke: Stroke, hidden: bool) {
+    painter.add(egui::Shape::ellipse_stroke(center, vec2(6.5, 3.75), stroke));
+    if hidden {
+        let slash = vec2(6.0, -6.0);
+        painter.line_segment([center - slash, center + slash], stroke);
+    } else {
+        painter.circle_filled(center, 1.65, stroke.color);
+    }
+}
+
+fn paint_lock(painter: &egui::Painter, center: Pos2, stroke: Stroke, locked: bool) {
+    let at = |x, y| pos2(center.x + x, center.y + y);
+    let shackle = -3.0 - if locked { 0.0 } else { 2.0 };
+    let right = shackle + 6.0;
+    painter.line_segment([at(shackle, 0.0), at(shackle, -4.5)], stroke);
+    painter.line_segment([at(shackle, -4.5), at(right, -4.5)], stroke);
+    painter.line_segment(
+        [at(right, -4.5), at(right, if locked { 0.0 } else { -2.0 })],
+        stroke,
+    );
+    let body = egui::Rect::from_center_size(center + vec2(0.0, 3.0), Vec2::new(10.0, 6.0));
+    if locked {
+        painter.rect_filled(body, 1, stroke.color);
+    } else {
+        painter.rect_stroke(body, 1, stroke, egui::StrokeKind::Inside);
+    }
+}

@@ -2,18 +2,59 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use zeph_rhi::{
-    AntiAliasing, Extent, Frame, MAX_VERTICES, OffscreenStage, Options, SHADER, TEXTURE_SET,
-    TEXTURE_SHADER, TextureFormat, TextureHandle, TextureUpload, Vertex, offscreen_steps,
+    AlphaMode, AntiAliasing, Draw, Extent, Frame, FrameOutput, IndexedFrameInputs,
+    IndexedTransparency, MAX_VERTICES, MaterialDetailVertex, MaterialUvVertex, Options, RasterAa,
+    RasterStage, TextureFormat, TextureHandle, TextureUpload, Vertex, VertexStream, VertexStreams,
+    graph::CompiledGraph, lighting_motion_plan, lighting_plan_with_visibility,
+    premultiplied_viewport_plan, raster_plan_with_visibility,
 };
 
 use crate::{
-    attachments::{self, DEPTH_FORMAT},
+    ascii::AsciiResolve,
+    attachments::{self, DEPTH_FORMAT, HDR_FORMAT},
+    fxaa::{Fxaa, hdr_encodes_srgb},
     gpu_errors,
-    lighting::Lighting,
+    lighting::{DrawGeometry, FrameGeometry, HdrTemporalPass, Lighting, LightingOutput},
     texture::{self, Textures},
     timing::Timing,
-    visibility::{self, Visibility},
+    viewport::premultiply,
+    visibility::{self, IndexedShadowWork, Visibility, VisibilityRaster},
+    weighted::{self, WeightedPasses},
 };
+
+mod hdr_velocity;
+mod indexed_hdr_motion;
+mod pipelines;
+mod raster;
+mod temporal_instances;
+pub(super) use pipelines::{
+    MATERIAL_VERTEX_BUFFERS, Pipelines, VERTEX_ATTRIBUTES, coverage_color_writes, vertex_layout,
+};
+pub(super) use raster::MaterialMaps;
+pub(crate) use temporal_instances::temporal_pose_capacity;
+
+#[derive(Clone, Copy)]
+pub(super) struct FrameTarget<'a> {
+    pub color: &'a wgpu::TextureView,
+    pub depth: &'a wgpu::TextureView,
+    pub destination: FrameOutput,
+    pub ascii: Option<AsciiResolve<'a>>,
+}
+
+impl<'a> FrameTarget<'a> {
+    pub fn new(
+        color: &'a wgpu::TextureView,
+        depth: &'a wgpu::TextureView,
+        destination: FrameOutput,
+    ) -> Self {
+        Self {
+            color,
+            depth,
+            destination,
+            ascii: None,
+        }
+    }
+}
 
 pub(super) struct RenderDevice {
     pub(super) adapter: wgpu::Adapter,
@@ -24,15 +65,21 @@ pub(super) struct RenderDevice {
     pub(super) timing: Option<Timing>,
     device_lost: Option<Arc<OnceLock<String>>>,
     pipelines: Pipelines,
-    color_format: wgpu::TextureFormat,
-    requested_aa: AntiAliasing,
+    pub(super) color_format: wgpu::TextureFormat,
+    pub(super) requested_aa: AntiAliasing,
     pub(super) anti_aliasing: AntiAliasing,
     multisampled_color: Option<(Extent, wgpu::TextureView)>,
-    lighting: Option<Lighting>,
-    visibility: Option<Visibility>,
-    visibility_supported: bool,
-    textures: Textures,
+    fxaa: Option<Fxaa>,
+    weighted_support: [bool; 2],
+    weighted_temporal_ldr_supported: bool,
+    weighted: WeightedPasses,
+    lighting: [Option<Lighting>; 2],
+    visibility: Visibility,
+    visibility_capacity: usize,
+    pub(super) textures: Textures,
     vertices: wgpu::Buffer,
+    detail_vertices: Option<wgpu::Buffer>,
+    material_uvs: Option<wgpu::Buffer>,
 }
 
 impl RenderDevice {
@@ -40,13 +87,18 @@ impl RenderDevice {
         adapter: wgpu::Adapter,
         color_format: wgpu::TextureFormat,
         options: Options,
+        interval_timing: bool,
     ) -> Result<Self> {
         let info = adapter.get_info();
         let adapter_name = format!("{} ({})", info.name, info.backend.to_str());
         let available_features = adapter.features();
-        let mut required_features = available_features & wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let mut required_features = available_features
+            & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::INDIRECT_FIRST_INSTANCE);
         if options.gpu_timing {
-            let feature = wgpu::Features::TIMESTAMP_QUERY;
+            let mut feature = wgpu::Features::TIMESTAMP_QUERY;
+            if interval_timing || options.anti_aliasing == AntiAliasing::Taa {
+                feature |= wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+            }
             ensure!(
                 available_features.contains(feature),
                 "GPU timing requested, but {adapter_name} does not support wgpu timestamp queries"
@@ -113,7 +165,7 @@ impl RenderDevice {
         let samples = attachments::sample_count(anti_aliasing);
         let (textures, pipelines, vertices, timing) =
             gpu_errors(&device, "creating wgpu render resources", || {
-                let textures = Textures::new(&device);
+                let textures = Textures::new(&adapter, &device);
                 let pipelines = Pipelines::new(&device, color_format, textures.layout(), samples);
                 let vertices = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Showcase vertices"),
@@ -125,7 +177,14 @@ impl RenderDevice {
                 (textures, pipelines, vertices, timing)
             })?;
 
-        let visibility_supported = visibility::supported(&adapter, &device);
+        let visibility_capacity = visibility::capacity(&adapter, &device);
+        let weighted_support = [color_format, HDR_FORMAT]
+            .map(|format| weighted::supported(&adapter, &device, format, samples));
+        let weighted_temporal_ldr_supported = if samples == 1 {
+            weighted_support[0]
+        } else {
+            weighted::supported(&adapter, &device, color_format, 1)
+        };
         Ok(Self {
             adapter,
             adapter_name,
@@ -139,11 +198,17 @@ impl RenderDevice {
             requested_aa,
             anti_aliasing,
             multisampled_color: None,
-            lighting: None,
-            visibility: None,
-            visibility_supported,
+            fxaa: None,
+            weighted_support,
+            weighted_temporal_ldr_supported,
+            weighted: WeightedPasses::default(),
+            lighting: [None, None],
+            visibility: Visibility::default(),
+            visibility_capacity,
             textures,
             vertices,
+            detail_vertices: None,
+            material_uvs: None,
         })
     }
 
@@ -158,13 +223,21 @@ impl RenderDevice {
     }
 
     pub(super) fn create_depth(&self, extent: Extent) -> wgpu::TextureView {
+        self.create_depth_target(extent, false)
+    }
+
+    pub(super) fn create_depth_target(&self, extent: Extent, sampled: bool) -> wgpu::TextureView {
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if sampled {
+            usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        }
         attachments::attachment(
             &self.device,
             "Showcase depth",
             extent,
             DEPTH_FORMAT,
             attachments::sample_count(self.anti_aliasing),
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
         )
     }
 
@@ -182,17 +255,32 @@ impl RenderDevice {
         self.color_format = format;
         self.anti_aliasing = anti_aliasing;
         self.multisampled_color = None;
-        self.lighting = None;
-        self.visibility = None;
+        self.fxaa = None;
+        let samples = attachments::sample_count(anti_aliasing);
+        self.weighted_support = [format, HDR_FORMAT]
+            .map(|format| weighted::supported(&self.adapter, &self.device, format, samples));
+        self.weighted_temporal_ldr_supported = if samples == 1 {
+            self.weighted_support[0]
+        } else {
+            weighted::supported(&self.adapter, &self.device, format, 1)
+        };
+        self.weighted = WeightedPasses::default();
+        self.lighting = [None, None];
         Ok(())
     }
 
-    fn prepare_lighting(&mut self, extent: Extent) -> Result<()> {
-        let samples = attachments::sample_count(self.anti_aliasing);
-        if let Some(lighting) = &mut self.lighting {
-            lighting.resize(&self.device, extent, samples)?;
-        } else {
-            self.lighting = Some(Lighting::new(
+    fn prepare_lighting(
+        &mut self,
+        extent: Extent,
+        frame: Frame<'_>,
+        mode: IndexedTransparency,
+        samples: u32,
+        composition_depth: bool,
+    ) -> Result<()> {
+        let scene = frame.lighting.context("missing wgpu lighting frame")?;
+        let slot = usize::from(samples > 1);
+        if self.lighting[slot].is_none() {
+            self.lighting[slot] = Some(Lighting::new(
                 &self.device,
                 &self.queue,
                 extent,
@@ -200,34 +288,186 @@ impl RenderDevice {
                 samples,
             )?);
         }
-        Ok(())
+        let has_materials = !frame.material_details.is_empty();
+        let indexed = frame.visibility.is_some();
+        let gpu = self.uses_visibility_compute(frame);
+        if has_materials {
+            self.prepare_material_buffers(frame)?;
+        }
+        let lighting = self.lighting[slot]
+            .as_mut()
+            .expect("lighting resources were prepared");
+        let sorted_samples = if self.weighted.targets().is_some() {
+            1
+        } else {
+            samples
+        };
+        lighting.prepare_targets(&self.device, extent, sorted_samples)?;
+        if scene.uses_cascaded_shadows() {
+            lighting.prepare_shadow_atlas(&self.device)?;
+        }
+        if scene.uses_local_shadows() {
+            lighting.prepare_local_shadows(&self.device, scene.uses_cascaded_shadows())?;
+        }
+        if let Some(handle) = scene.environment {
+            lighting.prepare_environment(
+                &self.device,
+                &scene,
+                handle,
+                self.textures.environment_view(handle)?,
+            )?;
+            if scene.shows_sky() {
+                lighting.prepare_sky(&self.device, samples, false)?;
+            }
+        }
+        if scene.uses_bloom() {
+            lighting.prepare_bloom(&self.device, self.color_format)?;
+        }
+        if scene.uses_ao() {
+            lighting.prepare_surface(&self.device, samples)?;
+        }
+        if has_materials || indexed {
+            let coverage = samples == 4
+                && frame
+                    .draws
+                    .iter()
+                    .any(|draw| draw.alpha == AlphaMode::Coverage);
+            let layout = self.textures.lighting_material_layout(&self.device)?;
+            if indexed {
+                let camera = self.visibility.indexed_camera(frame, gpu);
+                lighting.prepare_indexed(
+                    &self.device,
+                    layout,
+                    scene,
+                    (samples, coverage),
+                    camera,
+                    self.visibility.has_indexed_blends().then_some(mode),
+                )?;
+            } else {
+                lighting.prepare_materials(&self.device, layout, scene, (samples, coverage))?;
+            }
+            for bindings in frame
+                .draws
+                .iter()
+                .filter_map(|draw| draw.lighting_material_bindings())
+            {
+                self.textures
+                    .prepare_lighting_material(&self.device, bindings)?;
+            }
+        }
+        lighting.prepare_composition(
+            &self.device,
+            self.textures.layout(),
+            scene,
+            (self.color_format, samples),
+            frame.draws,
+            composition_depth,
+        )
+    }
+
+    pub(super) fn prepare_temporal_lighting(
+        &mut self,
+        extent: Extent,
+        frame: Frame<'_>,
+        visualize_motion: bool,
+    ) -> Result<IndexedTransparency> {
+        let mode = if frame
+            .visibility
+            .is_some_and(|batch| batch.transparency() == IndexedTransparency::Weighted)
+            && weighted::supported(&self.adapter, &self.device, HDR_FORMAT, 1)
+        {
+            IndexedTransparency::Weighted
+        } else {
+            IndexedTransparency::Sorted
+        };
+        self.prepare_visibility(frame, mode, 1)?;
+        self.weighted.prepare(
+            &self.device,
+            extent,
+            HDR_FORMAT,
+            1,
+            mode == IndexedTransparency::Weighted && self.visibility.has_indexed_blends(),
+        )?;
+        self.prepare_lighting(extent, frame, mode, 1, !visualize_motion)?;
+        Ok(mode)
+    }
+
+    pub(super) fn temporal_hdr_color(&self) -> &wgpu::TextureView {
+        self.lighting[0]
+            .as_ref()
+            .expect("prepared temporal lighting")
+            .hdr_color()
     }
 
     pub(super) fn encode_lighting(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
+        target: FrameTarget<'_>,
         frame: Frame<'_>,
-        offscreen: bool,
-    ) -> Result<()> {
-        let lighting = self
-            .lighting
+        temporal: Option<&HdrTemporalPass<'_>>,
+    ) -> Result<Option<&'static CompiledGraph>> {
+        let multisampled = temporal.is_none() && self.anti_aliasing == AntiAliasing::Msaa4x;
+        let lighting = self.lighting[usize::from(multisampled)]
             .as_ref()
             .context("missing wgpu lighting resources")?;
         let mut scene = frame.lighting.context("missing wgpu lighting frame")?;
-        scene.uniforms.settings[3] = f32::from(u8::from(matches!(
-            self.color_format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
-        )));
-        lighting.write(&self.queue, scene);
+        scene.uniforms.settings[3] = f32::from(u8::from(hdr_encodes_srgb(self.color_format)));
+        let fxaa = self.fxaa.as_ref().filter(|_| temporal.is_none());
+        let aa = if temporal.is_some() {
+            RasterAa::Off
+        } else {
+            RasterAa::new(self.anti_aliasing)
+        };
+        let visibility = self.visibility_inputs(frame);
+        let plan = if let Some(pass) = temporal.filter(|pass| pass.visualize_motion) {
+            lighting_motion_plan(frame, pass.inputs, visibility)
+        } else {
+            lighting_plan_with_visibility(
+                target.destination,
+                frame,
+                temporal.map(|pass| pass.inputs),
+                visibility,
+                aa,
+            )
+        };
+        let inputs = plan.inputs();
+        lighting.write(&self.queue, scene, inputs.uploads_flat_vertices());
+        let streams = inputs.vertex_streams();
+        let has_materials = streams.contains(VertexStream::MaterialDetails);
+        let gpu = self.uses_visibility_compute(frame);
+        let geometry = if frame.visibility.is_some() {
+            Some(FrameGeometry::Indexed(self.visibility.indexed_geometry(
+                frame,
+                &self.textures,
+                gpu,
+            )))
+        } else {
+            streams.contains(VertexStream::Vertices).then(|| {
+                self.write_vertices(frame, streams);
+                FrameGeometry::Stream(DrawGeometry {
+                    vertices: &self.vertices,
+                    material_buffers: has_materials
+                        .then(|| [self.detail_buffer(), self.material_uv_buffer()]),
+                    textures: &self.textures,
+                })
+            })
+        };
         lighting.encode(
             encoder,
-            output,
-            depth,
+            LightingOutput {
+                output: target.color,
+                depth: target.depth,
+                ascii: target.ascii,
+                sample_depth: target.destination.samples_ascii_depth(),
+                weighted: self.weighted.targets(),
+                fxaa,
+                temporal,
+                cull: gpu.then_some(&self.visibility),
+            },
             frame,
+            geometry,
             self.timing.as_ref(),
-            offscreen,
+            plan,
         )
     }
 
@@ -242,27 +482,47 @@ impl RenderDevice {
         texture::supported(&self.adapter, &self.device, format)
     }
 
+    pub(super) fn max_sampler_anisotropy(&self) -> u16 {
+        self.textures.max_sampler_anisotropy()
+    }
+
     pub(super) fn upload_texture(&mut self, upload: TextureUpload<'_>) -> Result<TextureHandle> {
-        zeph_profile::scope!("wgpu texture upload");
+        Ok(self.upload_textures(&[upload])?.remove(0))
+    }
+
+    pub(super) fn upload_textures(
+        &mut self,
+        uploads: &[TextureUpload<'_>],
+    ) -> Result<Vec<TextureHandle>> {
+        zeph_profile::scope!("wgpu texture upload batch");
         self.check_device()?;
-        ensure!(
-            self.supports_texture_format(upload.format),
-            "wgpu adapter {} cannot sample {:?} textures",
-            self.adapter_name,
-            upload.format
-        );
-        self.textures.upload(&self.device, &self.queue, upload)
+        for upload in uploads {
+            ensure!(
+                self.supports_texture_format(upload.format),
+                "wgpu adapter {} cannot sample {:?} textures",
+                self.adapter_name,
+                upload.format
+            );
+        }
+        self.textures.upload(&self.device, &self.queue, uploads)
     }
 
     pub(super) fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
-        self.textures.unload(texture)
+        self.textures.unload(texture)?;
+        for lighting in self.lighting.iter_mut().flatten() {
+            lighting.forget_environment(texture);
+        }
+        Ok(())
     }
 
     pub(super) fn validate_frame(&self, frame: Frame<'_>) -> Result<()> {
         frame.validate()?;
         self.check_device()?;
-        for texture in frame.draws.iter().filter_map(|draw| draw.texture) {
+        for texture in frame.draws.iter().flat_map(Draw::textures) {
             self.textures.get(texture)?;
+        }
+        if let Some(environment) = frame.lighting.and_then(|scene| scene.environment) {
+            self.textures.environment_view(environment)?;
         }
         Ok(())
     }
@@ -273,10 +533,39 @@ impl RenderDevice {
     }
 
     pub(super) fn prepare_passes(&mut self, extent: Extent, frame: Frame<'_>) -> Result<()> {
-        if frame.lighting.is_some() {
-            return self.prepare_lighting(extent);
+        if self.anti_aliasing == AntiAliasing::Fxaa {
+            if self.fxaa.is_none() {
+                self.fxaa = Some(Fxaa::new(&self.device, self.color_format)?);
+            }
+            self.fxaa.as_mut().unwrap().prepare(&self.device, extent)?;
         }
-        if self.anti_aliasing == AntiAliasing::Msaa4x
+        let mode = self.indexed_transparency(frame);
+        let samples = attachments::sample_count(self.anti_aliasing);
+        self.prepare_visibility(frame, mode, samples)?;
+        let hdr = frame.lighting.is_some();
+        let weighted =
+            mode == IndexedTransparency::Weighted && self.visibility.has_indexed_blends();
+        self.weighted.prepare(
+            &self.device,
+            extent,
+            if hdr { HDR_FORMAT } else { self.color_format },
+            samples,
+            weighted,
+        )?;
+        if weighted {
+            self.multisampled_color = None;
+        }
+        if hdr {
+            return self.prepare_lighting(extent, frame, mode, samples, false);
+        }
+        if weighted && let Some(lighting) = &mut self.lighting[usize::from(samples > 1)] {
+            lighting.discard_multisampled_color();
+        }
+        if frame.visibility.is_none() {
+            self.prepare_raster_draws(frame)?;
+        }
+        if !weighted
+            && self.anti_aliasing == AntiAliasing::Msaa4x
             && self
                 .multisampled_color
                 .as_ref()
@@ -288,236 +577,286 @@ impl RenderDevice {
                     "Showcase multisampled color",
                     extent,
                     self.color_format,
-                    attachments::sample_count(self.anti_aliasing),
+                    samples,
                     wgpu::TextureUsages::RENDER_ATTACHMENT,
                 )
             })?;
             self.multisampled_color = Some((extent, view));
         }
-        self.prepare_visibility(frame)
+        Ok(())
     }
 
-    pub(super) fn encode_offscreen(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        frame: Frame<'_>,
-    ) -> Result<()> {
-        if frame.lighting.is_some() {
-            return self.encode_lighting(encoder, output, depth, frame, true);
+    pub(super) fn prepare_material_buffers(&mut self, frame: Frame<'_>) -> Result<()> {
+        if self.detail_vertices.is_none() && !frame.material_details.is_empty() {
+            self.detail_vertices = Some(material_vertex_buffer::<MaterialDetailVertex>(
+                &self.device,
+                "Showcase detail vertices",
+            )?);
         }
-        self.write_vertices(frame);
-        for (stage, _) in offscreen_steps(frame.is_textured(), frame.visibility.is_some()) {
-            match stage {
-                OffscreenStage::Cull => self.encode_visibility(encoder, frame),
-                OffscreenStage::Draw => self.encode_pass(encoder, output, depth, frame),
-                OffscreenStage::Readback => break,
-            }
+        if self.material_uvs.is_none() && !frame.material_uvs.is_empty() {
+            self.material_uvs = Some(material_vertex_buffer::<MaterialUvVertex>(
+                &self.device,
+                "Showcase material UVs",
+            )?);
         }
         Ok(())
     }
 
-    pub(super) fn write_vertices(&self, frame: Frame<'_>) {
-        if !frame.vertices.is_empty() {
+    pub(super) fn encode_target(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: FrameTarget<'_>,
+        frame: Frame<'_>,
+        premultiply: Option<&premultiply::Pass<'_>>,
+    ) -> Result<Option<&'static CompiledGraph>> {
+        if frame.lighting.is_some() {
+            debug_assert!(premultiply.is_none());
+            return self.encode_lighting(encoder, target, frame, None);
+        }
+        Ok(Some(self.encode_raster(
+            encoder,
+            target,
+            frame,
+            premultiply,
+        )))
+    }
+
+    pub(super) fn encode_raster(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: FrameTarget<'_>,
+        frame: Frame<'_>,
+        premultiply: Option<&premultiply::Pass<'_>>,
+    ) -> &'static CompiledGraph {
+        let indexed = self.visibility_inputs(frame);
+        let aa = RasterAa::new(self.anti_aliasing);
+        let (plan, output) = if let Some(pass) = premultiply {
+            debug_assert!(target.ascii.is_none());
+            (
+                premultiplied_viewport_plan(frame, indexed, aa),
+                pass.render_input(),
+            )
+        } else {
+            (
+                raster_plan_with_visibility(frame, target.destination, indexed, aa),
+                target.color,
+            )
+        };
+        for (stage, _) in plan.steps() {
+            match stage {
+                RasterStage::Upload => self.write_vertices(frame, plan.streams()),
+                RasterStage::Cull => self.encode_visibility(encoder, frame),
+                RasterStage::Draw => {
+                    self.encode_raster_draw(encoder, output, target.depth, frame, plan)
+                }
+                RasterStage::WeightedAccumulation => self.encode_weighted_accumulation(
+                    encoder,
+                    target.depth,
+                    frame,
+                    plan.ascii_depth().is_some(),
+                ),
+                RasterStage::WeightedResolve => {
+                    self.encode_raster_weighted_resolve(encoder, output, frame)
+                }
+                RasterStage::Fxaa => {
+                    self.encode_raster_fxaa(encoder, output, frame, plan.has_overlay())
+                }
+                RasterStage::Overlay => self.encode_raster_overlays(
+                    encoder,
+                    output,
+                    target.depth,
+                    frame,
+                    plan.ascii_depth().is_some(),
+                ),
+                RasterStage::Premultiply => premultiply
+                    .expect("prepared viewport input")
+                    .encode(encoder),
+                RasterStage::Ascii => target
+                    .ascii
+                    .expect("prepared ASCII resolve")
+                    .encode(encoder),
+                RasterStage::Output => break,
+            }
+        }
+        plan.graph()
+    }
+
+    pub(super) fn write_vertices(&self, frame: Frame<'_>, streams: VertexStreams) {
+        if streams.contains(VertexStream::Vertices) {
             self.queue
                 .write_buffer(&self.vertices, 0, bytemuck::cast_slice(frame.vertices));
         }
+        self.write_material_vertices(frame, streams);
     }
 
-    pub(super) fn supports_visibility(&self) -> bool {
-        self.visibility_supported
+    pub(super) fn write_material_vertices(&self, frame: Frame<'_>, streams: VertexStreams) {
+        if streams.contains(VertexStream::MaterialDetails) {
+            self.queue.write_buffer(
+                self.detail_buffer(),
+                0,
+                bytemuck::cast_slice(frame.material_details),
+            );
+        }
+        if streams.contains(VertexStream::MaterialUvs) {
+            self.queue.write_buffer(
+                self.material_uv_buffer(),
+                0,
+                bytemuck::cast_slice(frame.material_uvs),
+            );
+        }
     }
 
-    fn prepare_visibility(&mut self, frame: Frame<'_>) -> Result<()> {
-        if let Some(batch) = frame.visibility {
-            let capacity = batch.instances.len().max(1);
-            if self
-                .visibility
-                .as_ref()
-                .is_none_or(|pass| pass.culler.capacity() < capacity)
-            {
-                self.visibility = Some(gpu_errors(
-                    &self.device,
-                    "creating wgpu visibility resources",
-                    || {
-                        Visibility::new(
-                            &self.device,
-                            self.color_format,
-                            capacity,
-                            attachments::sample_count(self.anti_aliasing),
-                        )
-                    },
-                )??);
+    pub(crate) fn visibility_inputs(&self, frame: Frame<'_>) -> IndexedFrameInputs {
+        if frame.visibility.is_some() {
+            IndexedFrameInputs {
+                weighted: self.weighted.targets().is_some(),
+                ..self.visibility.frame_inputs()
             }
-            self.visibility
-                .as_ref()
-                .unwrap()
-                .culler
-                .write(&self.queue, batch);
+        } else {
+            IndexedFrameInputs::default()
+        }
+    }
+
+    pub(crate) fn weighted_targets(&self) -> Option<&weighted::Targets> {
+        self.weighted.targets()
+    }
+
+    pub(super) fn uses_visibility_compute(&self, frame: Frame<'_>) -> bool {
+        self.visibility_capacity > 0
+            && frame.visibility.is_some_and(|batch| {
+                batch.instance_count() <= self.visibility_capacity
+                    && visibility::supports_compute_batch(&self.device, batch, frame.draws)
+            })
+    }
+
+    pub(super) fn visibility_capacity(&self) -> usize {
+        self.visibility_capacity
+    }
+
+    pub(super) fn needs_expanded_cube(&self, frame: Frame<'_>) -> bool {
+        frame.visibility.is_some_and(|batch| batch.mesh().is_none())
+            && !self.uses_visibility_compute(frame)
+    }
+
+    pub(super) fn direct_visibility_index_count(&self, frame: Frame<'_>) -> Option<usize> {
+        frame
+            .visibility
+            .filter(|_| !self.uses_visibility_compute(frame))
+            .map(|batch| self.visibility.direct_index_count(batch, frame.draws))
+    }
+
+    pub(super) fn visibility_indirect_arguments(&self, frame: Frame<'_>) -> Option<&wgpu::Buffer> {
+        self.uses_visibility_compute(frame)
+            .then(|| self.visibility.indirect_arguments())
+    }
+
+    pub(super) fn indexed_shadow_work(&self, frame: Frame<'_>) -> Option<IndexedShadowWork> {
+        (frame.visibility.is_some() && frame.lighting.is_some())
+            .then(|| self.visibility.indexed_shadow_work(frame.draws))
+    }
+
+    pub(super) fn indexed_blend_work(
+        &self,
+        frame: Frame<'_>,
+    ) -> Option<visibility::IndexedBlendWork> {
+        self.indexed_blend_work_for_mode(frame, self.indexed_transparency(frame))
+    }
+
+    pub(super) fn indexed_blend_work_for_mode(
+        &self,
+        frame: Frame<'_>,
+        mode: IndexedTransparency,
+    ) -> Option<visibility::IndexedBlendWork> {
+        frame.visibility.map(|_| {
+            let mut work = self.visibility.indexed_blend_work(frame.draws);
+            work.transparency = frame
+                .draws
+                .iter()
+                .any(|draw| draw.alpha == AlphaMode::Blend)
+                .then_some(mode);
+            work.weighted_attachment_bytes =
+                self.weighted.targets().map_or(0, |targets| targets.bytes());
+            work
+        })
+    }
+
+    fn indexed_transparency(&self, frame: Frame<'_>) -> IndexedTransparency {
+        let supported = self.weighted_support[usize::from(frame.lighting.is_some())];
+        if supported {
+            frame
+                .visibility
+                .map_or(IndexedTransparency::Sorted, |batch| batch.transparency())
+        } else {
+            IndexedTransparency::Sorted
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_weighted_transparency(&mut self) {
+        self.weighted_support = [false; 2];
+        self.weighted_temporal_ldr_supported = false;
+    }
+
+    fn prepare_visibility(
+        &mut self,
+        frame: Frame<'_>,
+        mode: IndexedTransparency,
+        samples: u32,
+    ) -> Result<()> {
+        if frame.visibility.is_some() {
+            let gpu = self.uses_visibility_compute(frame);
+            self.visibility.prepare(
+                &self.device,
+                &self.queue,
+                frame,
+                VisibilityRaster {
+                    target: (self.color_format, samples),
+                    mode: Some(mode),
+                    temporal: false,
+                },
+                &mut self.textures,
+                gpu,
+            )?;
         }
         Ok(())
+    }
+
+    pub(super) fn indexed_geometry(&self, frame: Frame<'_>) -> visibility::IndexedGeometry<'_> {
+        self.visibility
+            .indexed_geometry(frame, &self.textures, self.uses_visibility_compute(frame))
     }
 
     pub(super) fn encode_visibility(&self, encoder: &mut wgpu::CommandEncoder, frame: Frame<'_>) {
         zeph_profile::scope!("wgpu encode visibility compute");
-        let batch = frame
-            .visibility
-            .expect("visibility stage must have instances");
-        self.visibility
+        self.visibility.encode(encoder, frame, self.timing.as_ref());
+    }
+
+    pub(super) fn commit_visibility(&self, frame: Frame<'_>) {
+        if frame.visibility.is_some() {
+            self.visibility.commit_candidate_fill();
+        }
+    }
+
+    pub(super) fn detail_buffer(&self) -> &wgpu::Buffer {
+        self.detail_vertices
             .as_ref()
-            .expect("prepared wgpu visibility pass")
-            .culler
-            .encode(encoder, batch.instances.len(), self.timing.as_ref());
+            .expect("prepared wgpu material detail buffers")
     }
 
-    pub(super) fn encode_pass(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        output: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        frame: Frame<'_>,
-    ) {
-        zeph_profile::scope!("wgpu encode draw pass");
-        let visibility = frame.visibility.map(|_| {
-            self.visibility
-                .as_ref()
-                .expect("prepared wgpu visibility pass")
-        });
-        let [r, g, b, a] = frame.clear.map(f64::from);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Showcase pass"),
-            color_attachments: &[Some(attachments::color_attachment(
-                output,
-                self.multisampled_color.as_ref().map(|(_, view)| view),
-                wgpu::Color { r, g, b, a },
-            ))],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: self
-                .timing
-                .as_ref()
-                .map(|timing| timing.pass_writes(u32::from(visibility.is_some()))),
-            ..Default::default()
-        });
-        if let Some(visibility) = visibility {
-            visibility.draw(&mut pass);
-            return;
-        }
-        if !frame.draws.is_empty() {
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-        }
-        for draw in frame.draws {
-            if let Some(texture) = draw.texture {
-                let texture = self
-                    .textures
-                    .get(texture)
-                    .expect("draw texture handle was validated");
-                pass.set_pipeline(&self.pipelines.textured);
-                pass.set_bind_group(TEXTURE_SET, texture, &[]);
-            } else {
-                pass.set_pipeline(&self.pipelines.colored);
-            }
-            pass.draw(
-                draw.first_vertex..draw.first_vertex + draw.vertex_count,
-                0..1,
-            );
-        }
+    pub(super) fn material_uv_buffer(&self) -> &wgpu::Buffer {
+        self.material_uvs
+            .as_ref()
+            .expect("prepared wgpu material UV buffer")
     }
 }
 
-pub(super) struct Pipelines {
-    colored: wgpu::RenderPipeline,
-    pub(super) textured: wgpu::RenderPipeline,
-}
-
-impl Pipelines {
-    pub(super) fn new(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        texture_layout: &wgpu::BindGroupLayout,
-        samples: u32,
-    ) -> Self {
-        let attributes = wgpu::vertex_attr_array![
-            0 => Float32x4, 1 => Float32x4, 2 => Float32x2, 3 => Float32x4, 4 => Float32x4
-        ];
-        let color_attributes = [attributes[0], attributes[1], attributes[3], attributes[4]];
-        let mut bind_group_layouts = [None; TEXTURE_SET as usize + 1];
-        bind_group_layouts[TEXTURE_SET as usize] = Some(texture_layout);
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Showcase textured pipeline layout"),
-            bind_group_layouts: &bind_group_layouts,
-            immediate_size: 0,
-        });
-        Self {
-            colored: create_pipeline(device, format, SHADER, None, &color_attributes, samples),
-            textured: create_pipeline(
-                device,
-                format,
-                TEXTURE_SHADER,
-                Some(&layout),
-                &attributes[..3],
-                samples,
-            ),
-        }
-    }
-}
-
-fn create_pipeline(
-    device: &wgpu::Device,
-    color_format: wgpu::TextureFormat,
-    source: &str,
-    layout: Option<&wgpu::PipelineLayout>,
-    attributes: &[wgpu::VertexAttribute],
-    samples: u32,
-) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Showcase shader"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Showcase pipeline"),
-        layout,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride: size_of::<Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes,
-            }],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: samples,
-            ..Default::default()
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
+fn material_vertex_buffer<T>(device: &wgpu::Device, label: &str) -> Result<wgpu::Buffer> {
+    gpu_errors(device, "creating wgpu material auxiliary vertices", || {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (MAX_VERTICES * size_of::<T>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
     })
 }

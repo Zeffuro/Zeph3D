@@ -1,13 +1,30 @@
+pub mod action_replay;
 pub mod ascii;
+mod camera;
+mod character;
 mod colliders;
+pub mod components;
+mod demo_pose;
+mod duel;
 pub mod editing;
 mod entity_runtime;
 mod entity_scene;
 mod geometry;
 mod hybrid;
+mod input_workshop;
+mod light_attachments;
+mod material_detail;
+mod material_library;
 mod materials;
+mod navigation;
+mod particles;
+mod picking;
+mod prefab;
 mod presenter;
 mod project_meshes;
+mod recipe;
+mod recipe_package;
+mod runtime_ui;
 mod scene_2d;
 mod scene_audio;
 mod scene_gameplay;
@@ -17,9 +34,11 @@ mod scene_plugin;
 mod scene_scripted;
 mod scene_visibility;
 mod skinned;
+mod terrain;
+mod trial_view;
 
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
@@ -27,15 +46,77 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use zeph_asset::{AssetId, Mesh, SkinAsset, Texture, load_audio_path, load_skin, load_texture};
+use zeph_asset::{AssetId, CookedAssetDir, EnvironmentMap, Mesh, RuntimeAssetDir, Texture};
 
-pub use entity_scene::{Entity, EntityScene, EntityTransform, EntityVisual};
-pub use hybrid::PickTarget;
+pub use camera::{EditorAxisView, EditorCamera, EditorProjection};
+pub use character::{
+    CharacterCollider, CharacterSettings, CharacterSnapshot, CheckpointTarget, PlatformMotion,
+    ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot, TrialContactSettings,
+    TrialDelivery, TrialSettings, TrialSnapshot, TrialSummary, TrialTargetSettings,
+    TrialTargetSnapshot,
+};
+pub use duel::{DuelBox, DuelInputFrame, DuelRules, DuelSettings, DuelSnapshot, DuelStrike};
+pub use entity_scene::{
+    Entity, EntityEditorState, EntityScene, EntityTransform, EntityVisual, EntityWorldTransforms,
+    MAX_SCENE_ENTITIES,
+};
+pub use hybrid::{PickTarget, SpriteAlphaMode, WorldSprite};
+pub use material_library::{
+    AuthoredMaterial, MATERIAL_ANISOTROPY_LEVELS, MaterialLibrary, PreparedTexture,
+    PreparedTextureBatch, SceneTextureCache, TextureSource,
+};
 use materials::MaterialSphere;
-pub use presenter::{SceneFrame, SceneRenderer};
+pub use navigation::{
+    NavigationBakeData, NavigationBakeSettings, NavigationBakeStatus, NavigationCell,
+    NavigationCommand, NavigationCrowdSnapshot, NavigationGridSettings, NavigationOrderSnapshot,
+    NavigationSettings, NavigationSnapshot, NavigationUnitSnapshot,
+};
+pub use particles::ParticleEmitterSettings;
+pub use particles::{AnimationBurstSnapshot, AnimationParticleBurst};
+pub use picking::{AuthoredPickFrame, ViewportProjection};
+pub use prefab::{
+    EntityClipboard, EntityOverride, MAX_ENTITY_CLIPBOARD_BYTES, PREFAB_VERSION, PrefabDefinition,
+    PrefabInstance, PrefabLibrary, PrefabMember, PrefabPlacement, RecipeProvenance,
+    TransformOverride, validate_prefab_library,
+};
+pub use presenter::{
+    DecalReport, DuelReport, MeshLodReport, MotionFrame, MotionHistory, NavigationPointer,
+    SceneFrame, SceneRenderer,
+};
+pub use recipe::{
+    RECIPE_VERSION, RecipeDefinition, RecipeExpansion, RecipeInspection, RecipeLibrary,
+    RecipeNumberTarget, RecipeParameter, RecipeTextTarget, RecipeValue, RecipeValues,
+    validate_recipe_library,
+};
+pub use recipe_package::{
+    MAX_RECIPE_PACKAGES, PackagePlan, RecipePackage, RecipePackagePin, RecipePackagePins,
+};
+use runtime_ui::UiRoot;
+pub use runtime_ui::{read_runtime_ui_asset, read_runtime_ui_asset_in, runtime_ui_relative_path};
 use scene_2d::Scene2d;
 pub use scene_audio::SceneAudio;
-pub use scene_lighting::{LightingEnvironment, LightingOverrides, LightingView};
+pub use scene_lighting::{
+    AmbientOcclusionSettings, BloomSettings, FogSettings, GradeSettings, HdrSettings,
+    HeightFogSettings, LightingEnvironment, LightingOverrides, LightingView, LocalLight,
+    ShadowCascadeSettings, SpotCone,
+};
+pub use scene_physics::{
+    ConstraintMotion, MAX_PHYSICS_HINGES, MAX_PHYSICS_JOINTS, PhysicsCollider, PhysicsConstraint,
+    PhysicsConstraints, PhysicsHinge, PhysicsHinges,
+};
+pub use scene_visibility::{IndexedLodReport, VisibilityTransparency};
+pub use skinned::{
+    AnimationEvent, AnimationEventSnapshot, AnimationMarker, AnimationPlayback,
+    EntityAnimationEventSnapshot, EntityAnimationTrackSnapshot, MAX_ANIMATION_MARKERS,
+};
+pub use terrain::{TerrainBrush, TerrainSettings};
+pub use zeph_gameplay::ability::{AbilityConfig, Targeting};
+pub use zeph_gameplay::{
+    ability::{AbilityConfig as LaneAbilityConfig, Targeting as LaneTargeting},
+    lane::{LanePhase, LaneSettings, LaneSnapshot, LaneSummary, LaneUnitSettings},
+};
+pub use zeph_rhi::{MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES};
+pub use zeph_text::FONT_NOTICES;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,16 +125,56 @@ pub struct Project {
     pub title: String,
     default_scene: String,
     pub scenes: Vec<Scene>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_bindings: Option<zeph_input::ActionMap>,
+    #[serde(default, skip_serializing_if = "PrefabLibrary::is_empty")]
+    prefabs: PrefabLibrary,
+    #[serde(
+        default,
+        deserialize_with = "recipe::deserialize_unique_map",
+        skip_serializing_if = "RecipeLibrary::is_empty"
+    )]
+    recipes: RecipeLibrary,
+    #[serde(
+        default,
+        deserialize_with = "recipe::deserialize_unique_map",
+        skip_serializing_if = "RecipePackagePins::is_empty"
+    )]
+    recipe_packages: RecipePackagePins,
+    #[serde(
+        default,
+        deserialize_with = "recipe::deserialize_unique_map",
+        skip_serializing_if = "MaterialLibrary::is_empty"
+    )]
+    materials: MaterialLibrary,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    runtime_ui_overrides: BTreeMap<AssetId, zeph_ui::Document>,
     #[serde(skip)]
     meshes: Vec<Mesh>,
     #[serde(skip)]
+    mesh_tangents: Vec<material_detail::Tangents>,
+    #[serde(skip)]
+    mesh_lods: Vec<presenter::MeshLods>,
+    #[serde(skip)]
     mesh_ids: HashMap<AssetId, u32>,
+    #[serde(skip)]
+    motion_source: std::sync::OnceLock<u64>,
+    #[serde(skip)]
+    cooked_asset_root: Option<PathBuf>,
+    #[serde(skip)]
+    root_motion_sources: HashMap<AssetId, std::sync::Arc<zeph_asset::SkinAsset>>,
+    #[serde(skip)]
+    entity_skins: HashMap<AssetId, std::sync::Arc<zeph_asset::SkinAsset>>,
+    #[serde(skip)]
+    manifest_animation_ids: HashSet<AssetId>,
     #[serde(skip)]
     manifest_mesh_ids: HashSet<AssetId>,
     #[serde(skip)]
     textures: HashMap<AssetId, Texture>,
     #[serde(skip)]
-    skins: HashMap<AssetId, SkinAsset>,
+    environments: HashMap<AssetId, std::sync::Arc<EnvironmentMap>>,
+    #[serde(skip)]
+    ui_documents: HashMap<AssetId, zeph_ui::Document>,
     #[serde(skip)]
     audio_paths: HashMap<AssetId, PathBuf>,
     #[cfg(feature = "luau")]
@@ -74,6 +195,17 @@ pub struct Scene {
     style: ViewStyle,
     #[serde(default)]
     projection: Projection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_ui: Option<UiRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hdr: Option<Box<HdrSettings>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alpha_to_coverage: bool,
+    #[serde(
+        default = "isotropic_sampling",
+        skip_serializing_if = "is_isotropic_sampling"
+    )]
+    material_anisotropy: u16,
     geometry: Geometry,
 }
 
@@ -126,6 +258,7 @@ enum Geometry {
     Skinned(skinned::SkinnedScene),
     SpatialAudio(SceneAudio),
     GameplayReload {},
+    InputWorkshop {},
     HdrLighting(scene_lighting::LightingScene),
     ScriptedMotion {
         script: AssetId,
@@ -134,22 +267,52 @@ enum Geometry {
         plugin: AssetId,
     },
     VisibilityGrid {},
+    MeshVisibility(scene_visibility::MeshGrid),
 }
 
 impl Project {
     pub fn load(directory: &Path) -> Result<Self> {
-        let path = directory.join("project.json");
-        let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-        let mut project = Self::read_manifest(BufReader::new(file))
-            .with_context(|| format!("load {}", path.display()))?;
-        let mut opaque_textures = HashSet::new();
+        Self::load_manifest(&directory.join("project.json"))
+    }
+
+    pub fn load_manifest(path: &Path) -> Result<Self> {
+        let directory = path
+            .parent()
+            .context("project manifest has no parent directory")?;
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        Self::read_with_assets(directory, BufReader::new(file))
+            .with_context(|| format!("load {}", path.display()))
+    }
+
+    pub(crate) fn read_with_assets(directory: &Path, reader: impl std::io::Read) -> Result<Self> {
+        let mut project = Self::read_manifest(reader)?;
+        let directory = directory.join("assets");
+        let assets = CookedAssetDir::open(&directory)?;
+        let runtime_assets = RuntimeAssetDir::open(&directory)?;
+        project.load_cooked_textures(&assets)?;
+        let decals = project.read_decal_textures(&assets, project.decal_texture_ids())?;
+        project.textures.extend(decals);
+        project.load_runtime_ui_sources(&runtime_assets)?;
+        let images = project.read_ui_image_textures(&assets, project.ui_image_textures())?;
+        project.textures.extend(images);
         for scene in &project.scenes {
+            if let Some(id) = scene.environment_asset()
+                && let Entry::Vacant(slot) = project.environments.entry(id.clone())
+            {
+                slot.insert(
+                    assets
+                        .load_environment(id)
+                        .with_context(|| format!("scene {}", scene.id))?
+                        .into(),
+                );
+            }
             #[cfg(feature = "luau")]
             if let Some(script) = scene.script_id()
                 && let Entry::Vacant(slot) = project.scripts.entry(script.clone())
             {
                 slot.insert(
-                    zeph_asset::load_script(directory, script)
+                    runtime_assets
+                        .load_script(script)
                         .with_context(|| format!("scene {}", scene.id))?,
                 );
             }
@@ -158,7 +321,8 @@ impl Project {
                 && let Entry::Vacant(slot) = project.plugins.entry(plugin.clone())
             {
                 slot.insert(
-                    zeph_asset::load_wasm_plugin(directory, plugin)
+                    runtime_assets
+                        .load_wasm_plugin(plugin)
                         .with_context(|| format!("scene {}", scene.id))?,
                 );
             }
@@ -166,41 +330,21 @@ impl Project {
                 && let Entry::Vacant(slot) = project.audio_paths.entry(audio.asset().clone())
             {
                 slot.insert(
-                    load_audio_path(directory, audio.asset())
+                    runtime_assets
+                        .load_audio_path(audio.asset())
                         .with_context(|| format!("scene {}", scene.id))?,
                 );
             }
-            if let Geometry::Skinned(skin) = &scene.geometry {
-                let asset = match project.skins.entry(skin.asset.clone()) {
-                    Entry::Occupied(slot) => slot.into_mut(),
-                    Entry::Vacant(slot) => slot.insert(
-                        load_skin(&directory.join("assets"), &skin.asset)
-                            .with_context(|| format!("scene {}", scene.id))?,
-                    ),
-                };
-                skin.validate_asset(asset)
-                    .with_context(|| format!("scene {}", scene.id))?;
-            }
-            if let Some(asset) = scene.texture_id() {
-                let texture = match project.textures.entry(asset.clone()) {
-                    Entry::Occupied(slot) => slot.into_mut(),
-                    Entry::Vacant(slot) => slot.insert(
-                        load_texture(&directory.join("assets"), asset)
-                            .with_context(|| format!("scene {}", scene.id))?,
-                    ),
-                };
-                if let Geometry::SpriteTiles(definition) = &scene.geometry {
-                    definition
-                        .validate_texture(texture.dimensions())
-                        .with_context(|| format!("scene {}", scene.id))?;
-                }
-                if matches!(scene.geometry, Geometry::Hybrid(_)) && opaque_textures.insert(asset) {
-                    hybrid::validate_texture(texture)
-                        .with_context(|| format!("scene {}", scene.id))?;
-                }
-            }
         }
-        project.load_scene_meshes(&directory.join("assets"))?;
+        project.load_scene_skins(&assets)?;
+        project.load_scene_meshes(&assets)?;
+        project.cooked_asset_root = Some(assets.directory().to_owned());
+        project.load_entity_skins(&assets)?;
+        project.load_root_motion_sources()?;
+        project.validate_entity_scene_assets()?;
+        for (id, document) in &project.ui_documents {
+            project.validate_scene_ui(id, document)?;
+        }
         Ok(project)
     }
 
@@ -212,22 +356,31 @@ impl Project {
             project.version
         );
         ensure!(!project.title.trim().is_empty(), "project title is empty");
+        if let Some(map) = &project.input_bindings {
+            map.validate().context("validate project input bindings")?;
+        }
+        validate_recipe_library(&project.recipes)?;
+        material_library::validate_library(&project.materials)?;
+        project.validate_prefab_materials(&project.prefabs)?;
+        recipe_package::validate_pins(
+            &project.recipe_packages,
+            &project.prefabs,
+            &project.recipes,
+        )?;
+        let library = prefab::ResolvedPrefabLibrary::new(&project.prefabs)?;
         let mut scene_ids = HashSet::new();
-        for scene in &project.scenes {
+        for scene in &mut project.scenes {
+            validate_scene_id(&scene.id)?;
             ensure!(
-                !scene.id.is_empty()
-                    && scene
-                        .id
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
-                "invalid scene ID {:?}",
-                scene.id
-            );
-            ensure!(
-                scene_ids.insert(scene.id.as_str()),
+                scene_ids.insert(scene.id.clone()),
                 "duplicate scene ID {:?}",
                 scene.id
             );
+            if let Geometry::Entities(definition) = &mut scene.geometry {
+                definition
+                    .resolve_prefabs_with(&library)
+                    .with_context(|| format!("scene {:?}", scene.id))?;
+            }
             scene
                 .validate()
                 .with_context(|| format!("scene {:?}", scene.id))?;
@@ -237,8 +390,24 @@ impl Project {
             .scenes
             .iter()
             .flat_map(Scene::mesh_ids)
+            .chain(project.prefab_mesh_ids())
             .cloned()
             .collect();
+        project.manifest_animation_ids = project
+            .entity_skin_ids()
+            .chain(project.scenes.iter().filter_map(Scene::skin_id))
+            .chain(project.scenes.iter().filter_map(Scene::root_motion_asset))
+            .cloned()
+            .collect();
+        let ui_ids: HashSet<_> = project.runtime_ui_asset_ids().collect();
+        for (id, document) in &project.runtime_ui_overrides {
+            ensure!(
+                ui_ids.contains(id),
+                "runtime UI override {id} is not referenced by any scene"
+            );
+            runtime_ui::validate_document(id, document)?;
+            project.validate_scene_ui(id, document)?;
+        }
         project.validate_entity_scene_assets()?;
         Ok(project)
     }
@@ -251,20 +420,65 @@ impl Project {
             .with_context(|| format!("unknown scene {id:?}"))
     }
 
+    pub fn input_map(&self) -> &zeph_input::ActionMap {
+        static DEFAULT: std::sync::LazyLock<zeph_input::ActionMap> =
+            std::sync::LazyLock::new(zeph_input::ActionMap::default);
+        self.input_bindings.as_ref().unwrap_or(&DEFAULT)
+    }
+
     pub fn asset_ids(&self) -> impl Iterator<Item = &AssetId> {
         self.cooked_asset_ids()
             .chain(self.audio_asset_ids())
             .chain(self.script_asset_ids())
             .chain(self.plugin_asset_ids())
+            .chain(self.runtime_ui_asset_ids())
     }
 
     pub fn cooked_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
-        self.scenes.iter().flat_map(|scene| {
-            scene
-                .mesh_ids()
-                .chain(scene.texture_id())
-                .chain(scene.skin_id())
-        })
+        self.scenes
+            .iter()
+            .flat_map(|scene| {
+                scene
+                    .mesh_ids()
+                    .chain(scene.texture_id())
+                    .chain(scene.skin_id())
+                    .chain(scene.root_motion_asset())
+                    .chain(scene.environment_asset())
+            })
+            .chain(self.prefab_mesh_ids())
+            .chain(self.entity_skin_ids())
+            .chain(self.ui_image_textures())
+            .chain(self.decal_texture_ids())
+            .chain(
+                self.materials
+                    .values()
+                    .flat_map(AuthoredMaterial::texture_ids),
+            )
+    }
+
+    fn prefab_mesh_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.prefabs
+            .values()
+            .flat_map(|definition| &definition.entities)
+            .flat_map(Entity::mesh_ids)
+    }
+
+    fn decal_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.scenes
+            .iter()
+            .filter_map(Scene::entities)
+            .flat_map(|scene| &scene.entities)
+            .chain(self.prefabs.values().flat_map(|prefab| &prefab.entities))
+            .filter_map(Entity::decal_texture)
+    }
+
+    fn entity_skin_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.scenes.iter().flat_map(Scene::entity_skin_ids).chain(
+            self.prefabs
+                .values()
+                .flat_map(|definition| &definition.entities)
+                .filter_map(Entity::skin_id),
+        )
     }
 
     pub fn audio_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
@@ -295,15 +509,129 @@ impl Project {
             .filter(move |id| seen.insert(*id))
     }
 
-    pub fn texture_assets(&self) -> impl Iterator<Item = (&AssetId, &Texture)> {
-        self.textures.iter()
+    pub fn runtime_ui_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
+        let mut seen = HashSet::new();
+        self.scenes
+            .iter()
+            .filter_map(Scene::runtime_ui_id)
+            .filter(move |id| seen.insert(*id))
+    }
+
+    pub fn runtime_ui_source_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.runtime_ui_asset_ids()
+            .filter(|id| !self.runtime_ui_overrides.contains_key(*id))
+    }
+
+    pub fn runtime_ui(&self, id: &AssetId) -> Option<&zeph_ui::Document> {
+        self.runtime_ui_overrides
+            .get(id)
+            .or_else(|| self.ui_documents.get(id))
+    }
+
+    pub(crate) fn validate_scene_ui(
+        &self,
+        id: &AssetId,
+        document: &zeph_ui::Document,
+    ) -> Result<()> {
+        for scene in &self.scenes {
+            let Some(ui) = scene.runtime_ui.as_ref().filter(|ui| ui.document() == id) else {
+                continue;
+            };
+            ensure!(
+                ui.shaped_font()
+                    || document
+                        .nodes
+                        .iter()
+                        .all(|node| !matches!(node.kind, zeph_ui::Widget::ShapedLabel { .. })),
+                "scene {:?} needs a shaped font atlas for Unicode labels",
+                scene.id
+            );
+            if let Some((hud, kind)) = ui.combat_hud() {
+                hud.validate(document, kind)
+                    .with_context(|| format!("scene {:?}", scene.id))?;
+            }
+            if let Some(entities) = scene.entities() {
+                let world = self.entity_vertex_count(entities)?;
+                let bound = ui.bound_hud(entities);
+                runtime_ui::validate_world_budget(document, world, bound)
+                    .with_context(|| format!("scene {:?}", scene.id))?;
+            }
+        }
+        Ok(())
     }
 }
 
+fn validate_scene_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+        "invalid scene ID {id:?}"
+    );
+    Ok(())
+}
+
 impl Scene {
+    pub fn supports_material_anisotropy(&self) -> bool {
+        self.style == ViewStyle::Standard
+            && matches!(
+                &self.geometry,
+                Geometry::Mesh { .. }
+                    | Geometry::Entities(_)
+                    | Geometry::Hybrid(_)
+                    | Geometry::Skinned(_)
+                    | Geometry::HdrLighting(_)
+                    | Geometry::MeshVisibility(_)
+            )
+    }
+
+    pub fn material_anisotropy(&self) -> u16 {
+        self.material_anisotropy
+    }
+
+    fn validate_material_anisotropy(&self, value: u16) -> Result<()> {
+        ensure!(
+            MATERIAL_ANISOTROPY_LEVELS.contains(&value),
+            "material anisotropy must be 1, 2, 4, 8 or 16"
+        );
+        ensure!(
+            value == 1 || self.supports_material_anisotropy(),
+            "scene has no material sampler path"
+        );
+        Ok(())
+    }
+
+    pub fn supports_alpha_to_coverage(&self) -> bool {
+        self.style == ViewStyle::Standard
+            && matches!(
+                self.geometry,
+                Geometry::Mesh { .. }
+                    | Geometry::Entities(_)
+                    | Geometry::Skinned(_)
+                    | Geometry::MeshVisibility(_)
+            )
+    }
+
+    pub fn alpha_to_coverage(&self) -> bool {
+        self.alpha_to_coverage
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(!self.title.trim().is_empty(), "scene title is empty");
+        self.validate_material_anisotropy(self.material_anisotropy)?;
         validate_color(self.background)?;
+        if let Some(hdr) = self.hdr() {
+            self.validate_scene_hdr_compatibility()?;
+            hdr.validate()?;
+        }
+        if let Some(ui) = &self.runtime_ui {
+            ui.validate()?;
+            ensure!(
+                self.uses_action_input(),
+                "runtime UI requires a scene that uses action input"
+            );
+        }
         if self.style == ViewStyle::WorldNormals {
             ensure!(
                 matches!(
@@ -336,7 +664,9 @@ impl Scene {
             Geometry::Triangle {}
             | Geometry::TexturedQuad { .. }
             | Geometry::GameplayReload {}
+            | Geometry::InputWorkshop {}
             | Geometry::VisibilityGrid {} => {}
+            Geometry::MeshVisibility(definition) => definition.validate()?,
             Geometry::SpriteTiles(definition) => definition.validate()?,
             Geometry::Hybrid(definition) => definition.validate()?,
             Geometry::Physics2d(definition) => scene_physics::validate_2d(definition)?,
@@ -351,7 +681,7 @@ impl Scene {
                 plugin.plugin_relative_path()?;
             }
         }
-        Ok(())
+        self.validate_light_attachments()
     }
 
     pub fn audio(&self) -> Option<&SceneAudio> {
@@ -361,12 +691,51 @@ impl Scene {
         }
     }
 
-    pub fn is_lighting(&self) -> bool {
-        matches!(self.geometry, Geometry::HdrLighting(_))
+    pub fn is_visibility(&self) -> bool {
+        matches!(
+            self.geometry,
+            Geometry::VisibilityGrid {} | Geometry::MeshVisibility(_)
+        )
     }
 
-    pub fn is_visibility(&self) -> bool {
-        matches!(self.geometry, Geometry::VisibilityGrid {})
+    pub fn visibility_materials(&self) -> Option<bool> {
+        match &self.geometry {
+            Geometry::MeshVisibility(grid) => Some(grid.cooked_materials),
+            _ => None,
+        }
+    }
+
+    pub fn visibility_transparency(&self) -> Option<VisibilityTransparency> {
+        match &self.geometry {
+            Geometry::MeshVisibility(grid) => Some(grid.transparency),
+            _ => None,
+        }
+    }
+
+    pub fn is_physics(&self) -> bool {
+        matches!(
+            self.geometry,
+            Geometry::Physics2d(_) | Geometry::Physics3d(_)
+        )
+    }
+
+    pub fn uses_action_input(&self) -> bool {
+        matches!(self.geometry, Geometry::InputWorkshop {})
+            || self.character().is_some()
+            || self.navigation().is_some()
+            || self.duel().is_some()
+    }
+
+    pub fn navigation(&self) -> Option<&NavigationSettings> {
+        self.entities()?.navigation.as_deref()
+    }
+
+    pub fn duel(&self) -> Option<&DuelSettings> {
+        self.entities()?.duel.as_deref()
+    }
+
+    pub fn character(&self) -> Option<&CharacterSettings> {
+        self.entities()?.character.as_ref()
     }
 
     pub fn texture_id(&self) -> Option<&AssetId> {
@@ -374,8 +743,32 @@ impl Scene {
             Geometry::TexturedQuad { asset } => Some(asset),
             Geometry::SpriteTiles(definition) => Some(&definition.atlas.asset),
             Geometry::Hybrid(definition) => Some(&definition.texture),
+            _ => self.runtime_ui.as_ref().map(UiRoot::font),
+        }
+    }
+
+    pub fn has_runtime_ui(&self) -> bool {
+        self.runtime_ui.is_some()
+    }
+
+    pub fn uses_shaped_ui_font(&self) -> bool {
+        self.runtime_ui.as_ref().is_some_and(UiRoot::shaped_font)
+    }
+
+    pub fn hybrid_sprites(&self) -> Option<&[WorldSprite]> {
+        match &self.geometry {
+            Geometry::Hybrid(hybrid) => Some(&hybrid.sprites),
             _ => None,
         }
+    }
+
+    pub fn supports_opaque_sprites(&self) -> bool {
+        matches!(&self.geometry, Geometry::Hybrid(hybrid)
+            if hybrid.pick_texture.as_ref().is_some_and(|texture| texture.opaque))
+    }
+
+    pub fn runtime_ui_id(&self) -> Option<&AssetId> {
+        self.runtime_ui.as_ref().map(UiRoot::document)
     }
 
     pub fn entities(&self) -> Option<&EntityScene> {
@@ -386,25 +779,35 @@ impl Scene {
     }
 
     pub fn mesh_ids(&self) -> impl Iterator<Item = &AssetId> {
+        let additional = match &self.geometry {
+            Geometry::MeshVisibility(grid) => grid.additional_meshes.as_slice(),
+            _ => &[],
+        };
         self.mesh_id()
             .into_iter()
+            .chain(additional)
             .chain(self.entities().into_iter().flat_map(EntityScene::mesh_ids))
     }
 
     fn mesh_id(&self) -> Option<&AssetId> {
         match &self.geometry {
             Geometry::Mesh { asset, .. } => Some(asset),
+            Geometry::MeshVisibility(definition) => Some(&definition.mesh),
             Geometry::Hybrid(definition) => Some(&definition.mesh),
             Geometry::HdrLighting(definition) => Some(&definition.asset),
             _ => None,
         }
     }
 
-    fn skin_id(&self) -> Option<&AssetId> {
+    pub fn skin_id(&self) -> Option<&AssetId> {
         match &self.geometry {
             Geometry::Skinned(definition) => Some(&definition.asset),
             _ => None,
         }
+    }
+
+    pub(crate) fn entity_skin_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.entities().into_iter().flat_map(EntityScene::skin_ids)
     }
 
     fn script_id(&self) -> Option<&AssetId> {
@@ -433,6 +836,14 @@ impl Scene {
     }
 }
 
+fn isotropic_sampling() -> u16 {
+    1
+}
+
+fn is_isotropic_sampling(value: &u16) -> bool {
+    *value == isotropic_sampling()
+}
+
 fn validate_color(color: [f32; 3]) -> Result<()> {
     ensure!(
         color.iter().all(|value| (0.0..=1.0).contains(value)),
@@ -445,7 +856,7 @@ fn validate_color(color: [f32; 3]) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use zeph_rhi::Extent;
+    use zeph_rhi::{Extent, TextureSlots};
 
     const SHOWCASE: &str = include_str!("../../../projects/showcase/project.json");
 
@@ -454,7 +865,7 @@ mod tests {
         let project =
             Project::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase"))?;
         assert_eq!(project.scenes[project.scene_index(None)?].id, "cube");
-        for (id, count) in [
+        let fixtures = [
             ("clear", 0),
             ("triangle", 3),
             ("cube", 36),
@@ -475,9 +886,23 @@ mod tests {
             ("scripted-motion", 3708),
             ("plugin-motion", 1116),
             ("visibility-grid", 0),
-        ] {
+        ];
+        let fixtures_with_counts = fixtures.iter().map(|&(id, count)| (id, Some(count)));
+        let other_lighting_scenes = project.scenes.iter().filter_map(|scene| {
+            let id = scene.id.as_str();
+            (scene.is_lighting() && !fixtures.iter().any(|&(known, _)| id == known))
+                .then_some((id, None))
+        });
+        let mut handles = TextureSlots::default();
+        let mut textures = SceneTextureCache::default();
+        for (id, expected_count) in fixtures_with_counts.chain(other_lighting_scenes) {
             let index = project.scene_index(Some(id))?;
+            let definition = &project.scenes[index];
             let mut scene = SceneRenderer::new(&project, index)?;
+            let validate_frame = definition.is_lighting() || definition.is_visibility();
+            if validate_frame {
+                scene.prepare_textures(&project, &mut textures, |_| Ok(handles.insert(())))?;
+            }
             let frame = scene.frame(
                 &project,
                 Extent {
@@ -486,9 +911,16 @@ mod tests {
                 },
                 Duration::from_millis(100),
             )?;
-            assert_eq!(frame.vertex_count(), count);
-            if project.scenes[index].is_lighting() || project.scenes[index].is_visibility() {
-                frame.with_frame(None, |frame| frame.validate())?;
+            if let Some(count) = expected_count {
+                assert_eq!(frame.vertex_count(), count, "scene {id}");
+            }
+            if validate_frame {
+                frame
+                    .with_textures(&textures, definition.texture_id(), |frame| {
+                        assert_eq!(frame.lighting.is_some(), definition.is_lighting(), "{id}");
+                        frame.validate()
+                    })
+                    .with_context(|| format!("validate showcase frame {id:?}"))?;
                 continue;
             }
             assert!(
@@ -640,15 +1072,17 @@ mod tests {
         for y in (135..425).step_by(7) {
             for x in (275..735).step_by(7) {
                 let cursor = [f64::from(x), f64::from(y)];
-                let on_mesh = hybrid::pick(&frame.vertices[..72], 72, extent, cursor).is_some();
+                let on_mesh =
+                    hybrid::pick(&frame.vertices[..72], 72, extent, cursor, 0, None).is_some();
                 if on_mesh
-                    && hybrid::pick(&frame.vertices[72..78], 0, extent, cursor).is_some()
-                    && hybrid::pick(frame.vertices, 72, extent, cursor) == Some(PickTarget::Mesh)
+                    && hybrid::pick(&frame.vertices[72..78], 0, extent, cursor, 0, None).is_some()
+                    && hybrid::pick(frame.vertices, 72, extent, cursor, 0, None)
+                        == Some(PickTarget::Mesh)
                 {
                     covered_back = Some(cursor);
                 }
                 if on_mesh
-                    && hybrid::pick(frame.vertices, 72, extent, cursor)
+                    && hybrid::pick(frame.vertices, 72, extent, cursor, 0, None)
                         == Some(PickTarget::Sprite(1))
                 {
                     front_sprite = Some(cursor);

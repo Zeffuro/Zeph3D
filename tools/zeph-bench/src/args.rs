@@ -10,13 +10,15 @@ pub(crate) const HELP: &str = "Zeph3D Scene Benchmark
   zeph-bench scene --player PATH --project DIR --scene ID --backend vulkan|wgpu --output FILE
   zeph-bench compare --baseline FILE --candidate FILE
   zeph-bench buffers --backend vulkan|wgpu --output FILE (with the buffer-bench feature)
+  zeph-bench textures --backend vulkan|wgpu --output FILE (with the texture-bench feature)
+  zeph-bench render --backend vulkan|wgpu --output FILE (with the render-bench feature)
 
   --player PATH          Absolute path to a built zeph-player executable
   --project DIR          Directory containing project.json
   --scene ID             Project scene ID
   --backend vulkan|wgpu  Renderer to measure
   --headless             Measure offscreen frames without a window or color readback
-  --aa off|msaa4x        Anti-aliasing (default off)
+  --aa off|msaa4x|fxaa|taa   Anti-aliasing (default off, taa requires wgpu)
   --warmup COUNT         Frames to discard (default 30)
   --frames COUNT         Frames to measure (default 120)
   --output FILE          New JSON receipt file
@@ -29,6 +31,20 @@ Buffers options
   --warmup COUNT         Uploads to discard (default 30)
   --samples COUNT        Uploads to measure (default 120)
   --validation           Enable API validation during the buffer check
+
+Textures options
+  --width N --height N   Base extent (default 257x129)
+  --textures N          Images per sample, 1 to 16 (default 16)
+  --strategy batch|single  Complete all images together or wait after each (default batch)
+  --warmup COUNT         Upload sets to discard (default 30)
+  --samples COUNT        Upload sets to measure (default 120)
+  --validation           Enable API validation during the texture check
+
+Render options
+  --draws COUNT          Draws and uniform bindings per sample, 1 to 100000 (default 1000)
+  --warmup COUNT         Samples to discard (default 12)
+  --samples COUNT        Samples to measure (default 40)
+  --validation           Enable API validation
 
 Compare flags increases of at least 5% and exits with code 2 at 8% or more.
 Invalid or incompatible receipts exit with code 1.";
@@ -78,6 +94,10 @@ pub(crate) enum Action {
     Scene(Config),
     #[cfg(feature = "buffer-bench")]
     Buffers(crate::buffers::Config),
+    #[cfg(feature = "texture-bench")]
+    Textures(crate::textures::Config),
+    #[cfg(feature = "render-bench")]
+    Render(crate::render::Config),
     Compare {
         baseline: PathBuf,
         candidate: PathBuf,
@@ -91,6 +111,8 @@ pub(crate) enum AntiAliasing {
     Off,
     #[serde(rename = "msaa4x")]
     Msaa4x,
+    Fxaa,
+    Taa,
 }
 
 impl AntiAliasing {
@@ -98,7 +120,9 @@ impl AntiAliasing {
         match value.to_str() {
             Some("off") => Ok(Self::Off),
             Some("msaa4x") => Ok(Self::Msaa4x),
-            _ => bail!("--aa expects off or msaa4x"),
+            Some("fxaa") => Ok(Self::Fxaa),
+            Some("taa") => Ok(Self::Taa),
+            _ => bail!("--aa expects off, msaa4x, fxaa or taa"),
         }
     }
 
@@ -106,6 +130,8 @@ impl AntiAliasing {
         match self {
             Self::Off => "off",
             Self::Msaa4x => "msaa4x",
+            Self::Fxaa => "fxaa",
+            Self::Taa => "taa",
         }
     }
 }
@@ -124,7 +150,15 @@ impl Action {
             Some("buffers") => Ok(crate::buffers::Config::parse(args)?.map(Self::Buffers)),
             #[cfg(not(feature = "buffer-bench"))]
             Some("buffers") => bail!("the buffers command requires the buffer-bench feature"),
-            _ => bail!("expected scene, buffers or compare. See --help."),
+            #[cfg(feature = "texture-bench")]
+            Some("textures") => Ok(crate::textures::Config::parse(args)?.map(Self::Textures)),
+            #[cfg(not(feature = "texture-bench"))]
+            Some("textures") => bail!("the textures command requires the texture-bench feature"),
+            #[cfg(feature = "render-bench")]
+            Some("render") => Ok(crate::render::Config::parse(args)?.map(Self::Render)),
+            #[cfg(not(feature = "render-bench"))]
+            Some("render") => bail!("the render command requires the render-bench feature"),
+            _ => bail!("expected scene, buffers, textures, render or compare. See --help."),
         }
     }
 
@@ -219,6 +253,11 @@ impl Config {
         let player = player.context("--player is required")?;
         ensure!(player.is_absolute(), "--player must be an absolute path");
         let backend = backend.context("--backend is required")?;
+        let anti_aliasing = anti_aliasing.unwrap_or_default();
+        ensure!(
+            anti_aliasing != AntiAliasing::Taa || backend == Backend::Wgpu,
+            "--aa taa requires --backend wgpu"
+        );
         let total_frames = warmup_frames
             .checked_add(sample_frames.get())
             .context("warmup and measured frame counts exceed the player limit")?;
@@ -229,7 +268,7 @@ impl Config {
             scene: scene.context("--scene is required")?,
             backend,
             mode,
-            anti_aliasing: anti_aliasing.unwrap_or_default(),
+            anti_aliasing,
             warmup_frames,
             sample_frames,
             total_frames,

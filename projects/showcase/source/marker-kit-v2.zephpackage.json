@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "api": 1,
+  "id": "marker-kit",
+  "version": 2,
+  "capabilities": ["recipes", "prefabs"],
+  "prefabs": {
+    "marker-kit-display": {
+      "version": 1,
+      "entities": [
+        {
+          "id": "footing",
+          "name": "Marker footing",
+          "transform": { "translation": [0, -0.5, 0], "scale": [0.55, 0.14, 0.55] },
+          "visual": { "type": "cube" }
+        },
+        {
+          "id": "head",
+          "name": "Marker head",
+          "transform": { "translation": [0, 0.62, 0], "scale": [0.38, 0.38, 0.38] },
+          "visual": { "type": "cube" }
+        }
+      ]
+    }
+  },
+  "recipes": {
+    "marker-kit-display": {
+      "version": 1,
+      "revision": 2,
+      "title": "Marker Kit Display",
+      "prefab": "marker-kit-display",
+      "requires": ["engine.entities", "engine.prefabs"],
+      "parameters": {
+        "label": {
+          "type": "text",
+          "default": "Signal Marker",
+          "targets": [{ "field": "name", "member": "footing" }]
+        }
+      }
+    }
+  }
+}

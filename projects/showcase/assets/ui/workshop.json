@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "layers": [
+    { "layer": "hud", "focus": 5 },
+    { "layer": "pause", "focus": 14 },
+    { "layer": "settings", "focus": 23 },
+    { "layer": "confirm", "focus": 34 }
+  ],
+  "nodes": [
+    {
+      "id": 1, "kind": { "type": "panel" }, "style": "container",
+      "layout": { "anchor": ["stretch", "stretch"], "padding": [14, 14, 14, 14] }
+    },
+    {
+      "id": 2, "parent": 1, "kind": { "type": "panel" },
+      "layout": { "flow": "column", "size": [260, 74], "padding": [12, 9, 12, 9], "gap": 2, "clip": true }
+    },
+    {
+      "id": 3, "parent": 2, "kind": { "type": "label" }, "text": "INPUT LAB", "style": "title",
+      "layout": { "anchor": ["stretch", "start"], "size": [236, 26] }
+    },
+    {
+      "id": 4, "parent": 2, "kind": { "type": "label" }, "text": "WASD / ARROWS TO MOVE", "style": "hint",
+      "visible_if": "control_hints",
+      "layout": { "anchor": ["stretch", "start"], "size": [236, 20] }
+    },
+    {
+      "id": 5, "parent": 1, "kind": { "type": "button", "intent": "pause" }, "text": "PAUSE",
+      "layout": { "anchor": ["end", "start"], "size": [90, 34] }
+    },
+    {
+      "id": 11, "layer": "pause", "kind": { "type": "panel" },
+      "layout": { "anchor": ["center", "center"], "flow": "column", "size": [280, 200], "padding": [16, 16, 16, 16], "gap": 8, "clip": true }
+    },
+    {
+      "id": 12, "parent": 11, "kind": { "type": "label" }, "text": "PAUSED", "style": "title",
+      "layout": { "anchor": ["stretch", "start"], "size": [248, 28] }
+    },
+    {
+      "id": 13, "parent": 11, "kind": { "type": "label" }, "text": "SIMULATION ON HOLD", "style": "hint",
+      "layout": { "anchor": ["stretch", "start"], "size": [248, 20] }
+    },
+    {
+      "id": 14, "parent": 11, "kind": { "type": "button", "intent": "resume" }, "text": "RESUME",
+      "layout": { "anchor": ["stretch", "start"], "size": [248, 38] }
+    },
+    {
+      "id": 15, "parent": 11, "kind": { "type": "button", "intent": "open_settings" }, "text": "SETTINGS",
+      "layout": { "anchor": ["stretch", "start"], "size": [248, 38] }
+    },
+    {
+      "id": 21, "layer": "settings", "kind": { "type": "panel" },
+      "layout": { "anchor": ["center", "center"], "flow": "column", "size": [310, 300], "padding": [16, 16, 16, 16], "gap": 8, "clip": true }
+    },
+    {
+      "id": 22, "parent": 21, "kind": { "type": "label" }, "text": "SETTINGS", "style": "title",
+      "layout": { "anchor": ["stretch", "start"], "size": [278, 28] }
+    },
+    {
+      "id": 23, "parent": 21,
+      "kind": { "type": "slider", "setting": "ui_scale", "min": 0.75, "max": 1.5, "step": 0.125, "value": 1.0 }, "text": "UI SCALE",
+      "layout": { "anchor": ["stretch", "start"], "size": [278, 44] }
+    },
+    {
+      "id": 24, "parent": 21, "kind": { "type": "button", "intent": "accept_settings" }, "text": "APPLY",
+      "layout": { "anchor": ["stretch", "start"], "size": [278, 38] }
+    },
+    {
+      "id": 25, "parent": 21, "kind": { "type": "button", "intent": "cancel_settings" }, "text": "CANCEL",
+      "layout": { "anchor": ["stretch", "start"], "size": [278, 38] }
+    },
+    {
+      "id": 26, "parent": 21, "kind": { "type": "button", "intent": "open_confirm" }, "text": "RESET SCALE",
+      "layout": { "anchor": ["stretch", "start"], "size": [278, 38] }
+    },
+    {
+      "id": 27, "parent": 21, "kind": { "type": "toggle", "setting": "control_hints" }, "text": "CONTROL HINTS",
+      "layout": { "anchor": ["stretch", "start"], "size": [278, 38] }
+    },
+    {
+      "id": 31, "layer": "confirm", "kind": { "type": "panel" },
+      "layout": { "anchor": ["center", "center"], "flow": "column", "size": [328, 194], "padding": [16, 16, 16, 16], "gap": 8, "clip": true }
+    },
+    {
+      "id": 32, "parent": 31, "kind": { "type": "label" }, "text": "RESET UI SCALE?", "style": "title",
+      "layout": { "anchor": ["stretch", "start"], "size": [296, 28] }
+    },
+    {
+      "id": 33, "parent": 31, "kind": { "type": "label" }, "text": "PREVIEW THE DEFAULT SCALE", "style": "hint",
+      "layout": { "anchor": ["stretch", "start"], "size": [296, 20] }
+    },
+    {
+      "id": 34, "parent": 31, "kind": { "type": "button", "intent": "confirm" }, "text": "RESET",
+      "layout": { "anchor": ["stretch", "start"], "size": [296, 38] }
+    },
+    {
+      "id": 35, "parent": 31, "kind": { "type": "button", "intent": "cancel_confirm" }, "text": "BACK",
+      "layout": { "anchor": ["stretch", "start"], "size": [296, 38] }
+    }
+  ]
+}

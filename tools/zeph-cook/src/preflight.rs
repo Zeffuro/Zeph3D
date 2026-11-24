@@ -39,13 +39,13 @@ pub fn validate(root: &Root) -> Result<()> {
                     .context("unknown glTF attribute accessor")?;
                 match semantic {
                     Checked::Valid(Semantic::Positions | Semantic::Normals) => {
-                        bounds(root, accessor, Attribute::Vector3)?
+                        bounds(root, accessor, AccessorKind::Float(Type::Vec3))?
                     }
                     Checked::Valid(Semantic::TexCoords(0)) => {
-                        bounds(root, accessor, Attribute::TexCoord)?
+                        bounds(root, accessor, AccessorKind::TexCoord)?
                     }
                     Checked::Valid(Semantic::Colors(0)) => {
-                        bounds(root, accessor, Attribute::Color)?
+                        bounds(root, accessor, AccessorKind::Color)?
                     }
                     _ => {}
                 }
@@ -55,7 +55,7 @@ pub fn validate(root: &Root) -> Result<()> {
                     .accessors
                     .get(index.value())
                     .context("unknown glTF index accessor")?;
-                bounds(root, accessor, Attribute::Index)?;
+                bounds(root, accessor, AccessorKind::Index)?;
             }
         }
     }
@@ -71,15 +71,18 @@ pub fn validate(root: &Root) -> Result<()> {
     Ok(())
 }
 
-enum Attribute {
-    Vector3,
+pub enum AccessorKind {
+    Float(Type),
     TexCoord,
     Color,
     Index,
+    Joints,
+    Weights,
+    Rotation,
 }
 
-fn bounds(root: &Root, accessor: &Accessor, attribute: Attribute) -> Result<()> {
-    use ComponentType::{F32, U8, U16, U32};
+pub fn bounds(root: &Root, accessor: &Accessor, kind: AccessorKind) -> Result<()> {
+    use ComponentType::{F32, I8, I16, U8, U16, U32};
     use Type::{Scalar, Vec2, Vec3, Vec4};
     let (Checked::Valid(component), Checked::Valid(shape)) =
         (accessor.component_type, accessor.type_)
@@ -87,25 +90,40 @@ fn bounds(root: &Root, accessor: &Accessor, attribute: Attribute) -> Result<()> 
         bail!("invalid glTF accessor encoding");
     };
     let component = component.0;
-    let encoding_ok = match attribute {
-        Attribute::Vector3 => shape == Vec3 && component == F32 && !accessor.normalized,
-        Attribute::Index => {
+    let encoding_ok = match kind {
+        AccessorKind::Float(expected) => {
+            shape == expected && component == F32 && !accessor.normalized
+        }
+        AccessorKind::Index => {
             shape == Scalar && matches!(component, U8 | U16 | U32) && !accessor.normalized
         }
-        Attribute::Color => {
+        AccessorKind::Color => {
             matches!(shape, Vec3 | Vec4) && normalized_or_float(component, accessor.normalized)
         }
-        Attribute::TexCoord => shape == Vec2 && normalized_or_float(component, accessor.normalized),
+        AccessorKind::TexCoord => {
+            shape == Vec2 && normalized_or_float(component, accessor.normalized)
+        }
+        AccessorKind::Joints => {
+            shape == Vec4 && matches!(component, U8 | U16) && !accessor.normalized
+        }
+        AccessorKind::Weights => {
+            shape == Vec4 && normalized_or_float(component, accessor.normalized)
+        }
+        AccessorKind::Rotation => {
+            shape == Vec4
+                && (normalized_or_float(component, accessor.normalized)
+                    || matches!(component, I8 | I16) && accessor.normalized)
+        }
     };
-    ensure!(encoding_ok, "unexpected encoding for a glTF mesh attribute");
+    ensure!(encoding_ok, "unexpected encoding for a glTF accessor");
     ensure!(
         accessor.sparse.is_none(),
-        "sparse glTF mesh accessors are not supported"
+        "sparse glTF accessors are not supported"
     );
     let view = accessor
         .buffer_view
         .and_then(|view| root.buffer_views.get(view.value()))
-        .context("missing glTF mesh accessor view")?;
+        .context("missing glTF accessor view")?;
     let element = (component.size() * shape.multiplicity()) as u64;
     let stride = view.byte_stride.map_or(element, |stride| stride.0 as u64);
     ensure!(

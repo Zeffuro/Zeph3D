@@ -1,4 +1,5 @@
 mod ffi;
+mod playback;
 
 use std::{
     ffi::CStr,
@@ -9,6 +10,7 @@ use std::{
 };
 
 use ffi::*;
+pub use playback::{Playback, PlaybackStats};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;

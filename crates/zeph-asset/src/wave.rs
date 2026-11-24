@@ -6,24 +6,21 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::AssetId;
+use crate::{AssetId, RuntimeAssetDir};
 
 const PCM_MONO_48KHZ: [u8; 16] = [1, 0, 1, 0, 0x80, 0xbb, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0];
 
 pub fn load_audio_path(project: &Path, id: &AssetId) -> Result<PathBuf> {
-    let root = project
-        .canonicalize()
-        .with_context(|| format!("find project directory {}", project.display()))?;
-    let path = root.join("assets").join(id.audio_relative_path()?);
-    let resolved = path
-        .canonicalize()
-        .with_context(|| format!("find audio asset {id}"))?;
-    ensure!(
-        resolved == path,
-        "audio asset {id} resolves to a different path"
-    );
-    open_wave(&path)?;
-    Ok(path)
+    RuntimeAssetDir::open(&project.join("assets"))?.load_audio_path(id)
+}
+
+impl RuntimeAssetDir {
+    pub fn load_audio_path(&self, id: &AssetId) -> Result<PathBuf> {
+        id.audio_relative_path()?;
+        let path = self.require(id)?;
+        open_wave(&path)?;
+        Ok(path)
+    }
 }
 
 pub fn open_wave(path: &Path) -> Result<(File, u64)> {

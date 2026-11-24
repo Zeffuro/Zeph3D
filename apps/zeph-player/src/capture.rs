@@ -1,8 +1,8 @@
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use zeph_render::{Project, ascii};
-use zeph_rhi::{Extent, Frame};
+use zeph_render::{Project, SceneRenderer, SceneTextureCache, ascii};
+use zeph_rhi::{Extent, Frame, HdrMotion, MotionVertex, TEMPORAL_SAMPLES, TemporalInput};
 use zeph_schedule::FIXED_HZ;
 
 use crate::{
@@ -10,6 +10,8 @@ use crate::{
     audio,
     offscreen::Offscreen,
     overview::{OVERVIEW_NAME, Overview},
+    replay::Playback,
+    temporal::{History, Sample},
     textures::upload_offscreen,
 };
 
@@ -18,7 +20,7 @@ pub(super) const CANVAS: Extent = Extent {
     height: 600,
 };
 
-pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
+pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>) -> Result<()> {
     let capture = args
         .capture
         .as_ref()
@@ -58,7 +60,8 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
         );
     }
 
-    let render_size = if args.ascii {
+    let color_ascii = args.ascii == Some(zeph_rhi::ascii::Source::Color);
+    let render_size = if color_ascii {
         Extent {
             width: CANVAS.width / ascii::CELL_WIDTH,
             height: CANVAS.height / ascii::CELL_HEIGHT,
@@ -66,18 +69,14 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     } else {
         CANVAS
     };
-    let mut output = Offscreen::new(args.backend, render_size, args.graphics)?;
-    let mut compiled_textures = HashMap::new();
-    for (id, texture) in project.texture_assets() {
-        if targets
-            .iter()
-            .any(|(index, _)| project.scenes[*index].texture_id() == Some(id))
-        {
-            let handle = upload_offscreen(&mut output, texture, args.texture_rgba8)
-                .with_context(|| format!("upload capture texture {id}"))?;
-            compiled_textures.insert(id, handle);
-        }
-    }
+    let mut output = if args.ascii == Some(zeph_rhi::ascii::Source::Depth) {
+        Offscreen::new_with_ascii_depth(args.backend, render_size, args.graphics)?
+    } else {
+        Offscreen::new(args.backend, render_size, args.graphics)?
+    };
+    let mut textures = SceneTextureCache::default();
+    let mut temporal = History::new(args.graphics.anti_aliasing);
+    let mut temporal_results = Vec::new();
     let staging = if let Capture::All(directory) = capture {
         Some(
             tempfile::Builder::new()
@@ -87,13 +86,21 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     } else {
         None
     };
+    let aa = if temporal.is_some() {
+        "taa requested"
+    } else {
+        output.anti_aliasing().as_str()
+    };
     println!(
-        "Headless {} on {} (AA {})",
+        "Headless {} on {} (AA {aa})",
         args.backend.name(),
-        output.adapter_name(),
-        output.anti_aliasing().as_str(),
+        output.adapter_name()
     );
-    let tick = u64::from(args.capture_tick.unwrap_or(0));
+    let tick = u64::from(
+        playback
+            .as_ref()
+            .map_or_else(|| args.capture_tick.unwrap_or(0), |playback| playback.ticks),
+    );
     let mut overview = staging
         .as_ref()
         .filter(|_| args.overview)
@@ -102,24 +109,40 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     for (index, path) in &targets {
         let index = *index;
         let id = &project.scenes[index].id;
-        let mut scene = args.make_scene(project, index)?;
-        for step in 0..tick {
-            scene.frame(project, CANVAS, fixed_time(step))?;
-        }
-        let scene_frame = scene.frame_at_current_pose(project, CANVAS, fixed_time(tick))?;
-        let texture = project.scenes[index]
-            .texture_id()
-            .and_then(|id| compiled_textures.get(id).copied());
-        let pixels = scene_frame
-            .with_frame(texture, |frame| {
+        let mut scene = if let Some(playback) = playback.take() {
+            playback.scene
+        } else {
+            let mut scene = args.make_scene(project, index)?;
+            for step in 0..tick {
+                scene.frame(project, CANVAS, fixed_time(step))?;
+                if scene.has_fixed_actor_input() {
+                    scene.apply_input(Default::default())?;
+                }
+            }
+            scene
+        };
+        scene.prepare_textures_batched(project, &mut textures, |sources| {
+            upload_offscreen(&mut output, sources, args.texture_rgba8)
+        })?;
+        let time = fixed_time(tick);
+        let pixels = if let Some(history) = &mut temporal {
+            history.invalidate();
+            let pixels =
+                temporal_capture(&mut output, history, &mut scene, project, &textures, time);
+            temporal_results.push((output.anti_aliasing(), history.samples()));
+            pixels
+        } else {
+            let scene_frame = scene.frame_at_current_pose(project, CANVAS, time)?;
+            scene_frame.with_textures(&textures, project.scenes[index].texture_id(), |frame| {
                 if args.graphics.gpu_timing {
                     timed_lighting_capture(&mut output, frame)
                 } else {
                     output.draw_rgba8(frame)
                 }
             })
-            .with_context(|| format!("capture scene {id}"))?;
-        let (size, pixels) = if args.ascii {
+        }
+        .with_context(|| format!("capture scene {id}"))?;
+        let (size, pixels) = if color_ascii {
             ascii::resolve(render_size, &pixels)?
         } else {
             (CANVAS, pixels)
@@ -153,9 +176,16 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
             println!("Overview -> {}", directory.join(OVERVIEW_NAME).display());
         }
     }
-    for (index, path) in targets {
+    for (slot, (index, path)) in targets.into_iter().enumerate() {
+        let aa = match temporal_results.get(slot) {
+            Some((mode, Some(samples))) => {
+                format!(" (AA {}, {samples} temporal samples)", mode.as_str())
+            }
+            Some((mode, None)) => format!(" (AA {})", mode.as_str()),
+            None => String::new(),
+        };
         println!(
-            "{} at tick {tick} -> {}",
+            "{} at tick {tick} -> {}{aa}",
             project.scenes[index].id,
             path.display()
         );
@@ -163,10 +193,73 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     Ok(())
 }
 
+fn temporal_capture(
+    output: &mut Offscreen,
+    history: &mut History,
+    scene: &mut SceneRenderer,
+    project: &Project,
+    textures: &SceneTextureCache,
+    time: Duration,
+) -> Result<Vec<u8>> {
+    history.draw(
+        scene,
+        project,
+        textures,
+        Sample {
+            extent: CANVAS,
+            time,
+            fixed_pose: true,
+        },
+        |frame, input, _| {
+            // A zero-duration scene sample can still process pending fixed updates.
+            let (flat, materials) = match input {
+                Some(TemporalInput::Hdr(motion)) => (
+                    stationary_motion(motion.flat),
+                    stationary_motion(motion.materials),
+                ),
+                Some(TemporalInput::Clip(vertices)) => (stationary_motion(vertices), Vec::new()),
+                None => (Vec::new(), Vec::new()),
+            };
+            let stationary = input.map(|input| match input {
+                TemporalInput::Hdr(_) => TemporalInput::Hdr(HdrMotion {
+                    flat: &flat,
+                    materials: &materials,
+                }),
+                TemporalInput::Clip(_) => TemporalInput::Clip(&flat),
+            });
+            for sample in 1..=TEMPORAL_SAMPLES {
+                let continuous = sample > 1;
+                let read = sample == TEMPORAL_SAMPLES || input.is_none();
+                let motion = if continuous { stationary } else { input };
+                let (pixels, samples) =
+                    output.draw_with_temporal(frame, motion, continuous, read)?;
+                if let Some(pixels) = pixels {
+                    return Ok((pixels, samples));
+                }
+                if samples.is_none() {
+                    return Ok((output.draw_rgba8(frame)?, None));
+                }
+            }
+            anyhow::bail!("missing Temporal AA capture readback")
+        },
+    )
+}
+
+fn stationary_motion(vertices: &[MotionVertex]) -> Vec<MotionVertex> {
+    vertices
+        .iter()
+        .map(|vertex| MotionVertex {
+            current_clip: vertex.current_clip,
+            previous_clip: vertex.current_clip,
+            history_valid: 1,
+        })
+        .collect()
+}
+
 fn timed_lighting_capture(output: &mut Offscreen, frame: Frame<'_>) -> Result<Vec<u8>> {
     const WARMUP: usize = 12;
     const SAMPLES: usize = 48;
-    let mut times = [[0.0; SAMPLES]; 3];
+    let mut times = [[0.0; SAMPLES]; zeph_rhi::LIGHTING_PASSES];
     let mut pixels = Vec::new();
     for pass in 0..WARMUP + SAMPLES {
         pixels = output.draw_rgba8(frame)?;
@@ -180,7 +273,28 @@ fn timed_lighting_capture(output: &mut Offscreen, frame: Frame<'_>) -> Result<Ve
         }
     }
     println!("HDR GPU timings after {WARMUP} warmup frames and {SAMPLES} measured fixed frames");
-    for (name, mut series) in ["Shadow", "Shade", "Tone map"].into_iter().zip(times) {
+    let bloom = frame.lighting.is_some_and(|lighting| lighting.uses_bloom());
+    let ao = frame.lighting.is_some_and(|lighting| lighting.uses_ao());
+    let local_shadows = frame
+        .lighting
+        .is_some_and(|lighting| lighting.uses_local_shadows());
+    for (name, mut series) in [
+        "Shadow",
+        "Shade",
+        "Tone map",
+        "Bloom",
+        "AO geometry",
+        "Local shadow",
+    ]
+    .into_iter()
+    .zip(times)
+    {
+        if (name == "Bloom" && !bloom)
+            || (name == "AO geometry" && !ao)
+            || (name == "Local shadow" && !local_shadows)
+        {
+            continue;
+        }
         series.sort_unstable_by(f64::total_cmp);
         let percentile = |p: usize| series[(p * SAMPLES).div_ceil(100) - 1];
         println!(

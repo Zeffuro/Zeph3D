@@ -14,6 +14,7 @@ struct Sample {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Mode {
     Presented,
+    PresentedAscii,
     Headless,
 }
 
@@ -75,6 +76,13 @@ impl Timings {
             height: u32,
             samples: &'a [Sample],
         }
+        let gpu_scope = if matches!(mode, Mode::PresentedAscii) {
+            "GPU interval across ASCII frame commands"
+        } else if anti_aliasing == AntiAliasing::Taa {
+            "GPU interval across temporal frame commands"
+        } else {
+            "Sum of recorded GPU frame pass intervals"
+        };
         let receipt = Receipt {
             version: 1,
             adapter,
@@ -86,7 +94,7 @@ impl Timings {
             },
             mode,
             anti_aliasing: anti_aliasing.as_str(),
-            gpu_scope: "Sum of recorded GPU frame pass intervals",
+            gpu_scope,
             width: extent.width,
             height: extent.height,
             samples: &self.samples,

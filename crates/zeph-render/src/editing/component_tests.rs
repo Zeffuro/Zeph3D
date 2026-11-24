@@ -1,0 +1,499 @@
+use serde_json::{Value, json};
+
+use super::*;
+use crate::{
+    SceneRenderer,
+    components::{ComponentValue, SHARED_VISUAL_ID, VISUAL_OFFSET_ID},
+};
+
+#[test]
+fn component_migration_preserves_ids_and_owned_package_records() -> Result<()> {
+    let legacy = json!({"type": SHARED_VISUAL_ID, "version": 1, "fields": {"entity": "source"}, "required": false});
+    let unknown = json!({"type": SHARED_VISUAL_ID, "version": 9, "fields": {"options": [1, null]}, "required": false});
+    let generated = json!({"type": SHARED_VISUAL_ID, "version": 1, "fields": {"mesh": null}});
+    let mut raw = project(json!([
+        {"id":"source", "name":"Cube", "visual":{"type":"cube"}},
+        {"id":"receiver", "name":"Receiver", "components":[legacy]},
+        {"id":"unknown", "name":"Unknown", "components":[unknown.clone()]},
+        {"id":"placed", "name":"Placed"}
+    ]));
+    raw["prefabs"] = json!({
+        "kit": {"version":1,"entities":[{"id":"part","name":"Part","components":[generated]}]},
+        "sample-kit": {"version":1,"entities":[{"id":"part","name":"Part","components":[generated]}]}
+    });
+    raw["recipes"] =
+        json!({"sample-recipe":{"version":1,"revision":1,"title":"Sample","prefab":"sample-kit"}});
+    let hash = "0".repeat(64);
+    raw["recipe_packages"] = json!({"sample":{
+        "version":1,"fingerprint":hash,"prefabs":{"sample-kit":hash},"recipes":{"sample-recipe":hash}
+    }});
+    raw["scenes"][0]["geometry"]["prefab_instances"] = json!([{
+        "anchor":"placed", "prefab":"sample-kit", "overrides":{"part":{"components":{(SHARED_VISUAL_ID):legacy}}},
+        "recipe":{"recipe":"sample-recipe","version":1,"revision":1,"parameters":{},"generated":{"part":{"components":{(SHARED_VISUAL_ID):generated}}}}
+    }]);
+    let mut editor = session(&raw)?;
+    let initial = editor.manifest_json()?;
+    let migration = editor.preview_component_migration()?;
+    assert_eq!(migration.steps().len(), 1);
+    let step = &migration.steps()[0];
+    assert_eq!((step.from_version, step.to_version), (1, 2));
+    assert_eq!(
+        (
+            step.scene_entities,
+            step.prefab_entities,
+            step.instance_overrides,
+            step.recipe_overrides,
+            step.package_entities_preserved
+        ),
+        (1, 1, 1, 1, 1)
+    );
+    assert_eq!(
+        editor.preview_component_migration()?.manifest(),
+        migration.manifest()
+    );
+    assert_eq!(editor.manifest_json()?, initial);
+    assert!(!editor.is_dirty());
+
+    let bytes = migration.manifest().context("missing migrated document")?;
+    let migrated = EditSession::read_manifest(bytes)?;
+    let before_scene = editor.inspect_scene("workshop")?.scene.entities().unwrap();
+    let after_scene = migrated
+        .inspect_scene("workshop")?
+        .scene
+        .entities()
+        .unwrap();
+    assert_eq!(before_scene.entities.len(), after_scene.entities.len());
+    for (before, after) in before_scene.entities.iter().zip(&after_scene.entities) {
+        assert_eq!(before.id, after.id);
+        assert_eq!(
+            before.components.shared_visual_source(),
+            after.components.shared_visual_source()
+        );
+    }
+    let linked = after_scene
+        .entities
+        .iter()
+        .find(|entity| after_scene.prefab_member(&entity.id).is_some())
+        .unwrap();
+    assert_eq!(linked.components.shared_visual_source(), Some("source"));
+    assert_eq!(
+        linked.components.get(SHARED_VISUAL_ID).unwrap().version(),
+        2
+    );
+    let manifest: Value = serde_json::from_slice(bytes)?;
+    let before: Value = serde_json::from_slice(&initial)?;
+    assert_eq!(
+        manifest["prefabs"]["sample-kit"],
+        before["prefabs"]["sample-kit"]
+    );
+    assert_eq!(manifest["recipe_packages"], before["recipe_packages"]);
+    let geometry = &manifest["scenes"][0]["geometry"];
+    assert_eq!(
+        geometry["entities"][1]["components"][0]["fields"],
+        json!({"source_entity": "source"})
+    );
+    assert_eq!(geometry["entities"][2]["components"][0], unknown);
+    assert_eq!(
+        geometry["prefab_instances"][0]["recipe"]["generated"]["part"]["components"]
+            [SHARED_VISUAL_ID]["fields"],
+        json!({"mesh_asset":null})
+    );
+    assert!(migrated.preview_component_migration()?.manifest().is_none());
+    assert_via_export(&migrated)?;
+
+    editor.begin_transaction()?;
+    assert!(editor.preview_component_migration().is_err());
+    editor.cancel_transaction()?;
+    assert_eq!(editor.manifest_json()?, initial);
+    Ok(())
+}
+
+fn shared_source(source: Option<&str>) -> EntityPropertyEdit {
+    EntityPropertyEdit::Component {
+        component: SHARED_VISUAL_ID.into(),
+        property: "entity".into(),
+        value: source.map(|id| ComponentValue::Reference(id.into())),
+    }
+}
+
+fn project(entities: Value) -> Value {
+    json!({
+        "version": 1, "title": "Components", "default_scene": "workshop",
+        "scenes": [{
+            "id": "workshop", "title": "Workshop", "background": [0, 0, 0],
+            "geometry": {"type": "entities", "entities": entities}
+        }]
+    })
+}
+
+fn session(document: &Value) -> Result<EditSession> {
+    EditSession::read_manifest(serde_json::to_vec(document)?.as_slice())
+}
+
+fn property(entities: &[&str], property: EntityPropertyEdit) -> EditCommand {
+    EditCommand::SetEntityProperty {
+        scene: "workshop".into(),
+        entities: entities.iter().map(|id| (*id).into()).collect(),
+        property,
+    }
+}
+
+fn offset_field(field: &str, value: Option<ComponentValue>) -> EntityPropertyEdit {
+    EntityPropertyEdit::Component {
+        component: VISUAL_OFFSET_ID.into(),
+        property: field.into(),
+        value,
+    }
+}
+
+#[test]
+fn grouped_component_fields_validate_every_target_and_undo_together() -> Result<()> {
+    let document = project(json!([
+        {"id":"a","name":"A","components":[{"type":VISUAL_OFFSET_ID,"version":1,"fields":{"x":2}}]},
+        {"id":"b","name":"B","components":[{"type":VISUAL_OFFSET_ID,"version":1,"fields":{"enabled":false,"z":3}}]},
+        {"id":"c","name":"C"}
+    ]));
+    let mut editor = session(&document)?;
+    let initial = editor.manifest_json()?;
+    let edit = |ids: &[&str], y| {
+        property(
+            ids,
+            EntityPropertyEdit::ComponentFields {
+                component: VISUAL_OFFSET_ID.into(),
+                fields: [
+                    ("x".into(), None),
+                    ("y".into(), Some(ComponentValue::Number(y))),
+                ]
+                .into(),
+            },
+        )
+    };
+    assert!(editor.execute(edit(&["a", "b"], 65.0)).is_err());
+    assert!(editor.execute(edit(&["a", "c"], 4.0)).is_err());
+    assert_eq!(editor.manifest_json()?, initial);
+    assert!(!editor.can_undo());
+    editor.execute(edit(&["a", "b"], 4.0))?;
+    let current = editor.manifest_json()?;
+    let data: Value = serde_json::from_slice(&current)?;
+    let entities = &data["scenes"][0]["geometry"]["entities"];
+    assert_eq!(entities[0]["components"][0]["fields"], json!({"y":4.0}));
+    assert_eq!(
+        entities[1]["components"][0]["fields"],
+        json!({"enabled":false,"y":4.0,"z":3})
+    );
+    editor.execute(edit(&["a", "b"], 4.0))?;
+    editor.execute(EditCommand::Undo {})?;
+    assert_eq!(editor.manifest_json()?, initial);
+    assert!(!editor.can_undo());
+    editor.execute(EditCommand::Redo {})?;
+    assert_eq!(editor.manifest_json()?, current);
+    Ok(())
+}
+
+#[test]
+fn component_multi_edit_is_atomic_and_undoable() -> Result<()> {
+    let document = project(json!([
+        {"id":"a","name":"A","components":[{"type":VISUAL_OFFSET_ID,"version":1,"fields":{"y":2}}]},
+        {"id":"b","name":"B"}
+    ]));
+    let mut editor = session(&document)?;
+    let start = editor.manifest_json()?;
+    let both = ["a", "b"];
+    let edit = || property(&both, offset_field("x", Some(ComponentValue::Number(1.25))));
+    assert!(editor.execute(edit()).is_err());
+    assert_eq!(editor.manifest_json()?, start);
+    assert!(!editor.can_undo());
+
+    editor.execute(property(
+        &both,
+        EntityPropertyEdit::ComponentPresence {
+            component: VISUAL_OFFSET_ID.into(),
+            present: true,
+        },
+    ))?;
+    let attached = editor.manifest_json()?;
+    editor.execute(edit())?;
+    let edited = editor.manifest_json()?;
+    let entities = &editor.project().scenes[0].entities().unwrap().entities;
+    assert_eq!(entities[0].components.visual_offset(), [1.25, 2.0, 0.0]);
+    assert_eq!(entities[1].components.visual_offset(), [1.25, 0.0, 0.0]);
+    assert!(
+        editor
+            .execute(property(
+                &both,
+                offset_field("x", Some(ComponentValue::Bool(true)))
+            ))
+            .is_err()
+    );
+    assert_eq!(editor.manifest_json()?, edited);
+    editor.execute(EditCommand::Undo {})?;
+    assert_eq!(editor.manifest_json()?, attached);
+    editor.execute(EditCommand::Redo {})?;
+    assert_eq!(editor.manifest_json()?, edited);
+    editor.execute(property(&both, offset_field("x", None)))?;
+    assert_eq!(editor.manifest_json()?, attached);
+    Ok(())
+}
+
+#[test]
+fn unknown_required_components_survive_authoring_and_block_runtime() -> Result<()> {
+    let opaque = json!({
+        "type":"vendor/fluid","version":4,"required":true,
+        "fields":{"shape":{"channels":[true, 23, "future", null]}}
+    });
+    let document = project(json!([{"id":"a","name":"A","components":[opaque.clone()]}]));
+    let mut editor = session(&document)?;
+    editor.execute(property(
+        &["a"],
+        EntityPropertyEdit::Name {
+            value: "Edited".into(),
+        },
+    ))?;
+    let saved = editor.manifest_json()?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved)?["scenes"][0]["geometry"]["entities"][0]["components"]
+            [0],
+        opaque
+    );
+    let mut saved = Project::read_manifest(saved.as_slice())?;
+    SceneRenderer::authored(&saved, 0)?;
+    let error = SceneRenderer::new(&saved, 0)
+        .err()
+        .context("unexpected runtime success")?;
+    assert!(format!("{error:#}").contains("vendor/fluid"));
+    let error = saved.export_manifest().unwrap_err();
+    assert!(format!("{error:#}").contains("schema version 4 is unavailable"));
+
+    editor.execute(property(
+        &["a"],
+        EntityPropertyEdit::ComponentPresence {
+            component: "vendor/fluid".into(),
+            present: false,
+        },
+    ))?;
+    SceneRenderer::new(editor.project(), 0)?;
+    editor.execute(EditCommand::Undo {})?;
+    assert!(SceneRenderer::new(editor.project(), 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn linked_component_overrides_roundtrip_promote_and_detach() -> Result<()> {
+    let mut document = project(json!([{"id":"kit-instance","name":"Kit"}]));
+    document["prefabs"] = json!({
+        "kit":{"version":1,"entities":[
+            {"id":"part","name":"Part","visual":{"type":"cube"},
+             "components":[{"type":VISUAL_OFFSET_ID,"version":1,"fields":{"z":-1}}]}
+        ]}
+    });
+    document["scenes"][0]["geometry"]["prefab_instances"] =
+        json!([{"anchor":"kit-instance","prefab":"kit"}]);
+    let mut editor = session(&document)?;
+    let member =
+        |editor: &EditSession| editor.project().scenes[0].entities().unwrap().entities[1].clone();
+    let part = member(&editor).id;
+    editor.execute(property(
+        &[&part],
+        offset_field("x", Some(ComponentValue::Number(2.0))),
+    ))?;
+    let edited = editor.manifest_json()?;
+    let reopened = EditSession::read_manifest(edited.as_slice())?;
+    assert_eq!(
+        member(&reopened).components.visual_offset(),
+        [2.0, 0.0, -1.0]
+    );
+    assert_via_export(&reopened)?;
+    editor.execute(EditCommand::ApplyPrefabOverrides {
+        scene: "workshop".into(),
+        instance: "kit-instance".into(),
+    })?;
+    editor.execute(EditCommand::DetachPrefab {
+        scene: "workshop".into(),
+        instance: "kit-instance".into(),
+    })?;
+    assert_eq!(member(&editor).components.visual_offset(), [2.0, 0.0, -1.0]);
+    assert_via_export(&editor)
+}
+
+fn assert_via_export(editor: &EditSession) -> Result<()> {
+    let mut project = Project::read_manifest(editor.manifest_json()?.as_slice())?;
+    project.export_manifest()?;
+    SceneRenderer::new(&project, 0)?;
+    Ok(())
+}
+
+#[test]
+fn shared_visual_edits_and_branch_copies_preserve_scene_references() -> Result<()> {
+    let mut editor = session(&project(json!([
+        {"id":"a","name":"A","components":[{"type":SHARED_VISUAL_ID,"version":1}]},
+        {"id":"b","name":"B","visual":{"type":"cube"},
+         "components":[{"type":SHARED_VISUAL_ID,"version":1}]}
+    ])))?;
+    let start = editor.manifest_json()?;
+    for edit in [
+        property(&["a"], shared_source(Some("missing"))),
+        property(&["a", "b"], shared_source(Some("b"))),
+    ] {
+        assert!(editor.execute(edit).is_err());
+        assert_eq!(editor.manifest_json()?, start);
+        assert!(!editor.can_undo());
+    }
+    editor.execute(property(&["a"], shared_source(Some("b"))))?;
+    let linked = editor.manifest_json()?;
+    let delete_source = || EditCommand::DeleteEntity {
+        scene: "workshop".into(),
+        entity: "b".into(),
+    };
+    assert!(editor.execute(delete_source()).is_err());
+    assert!(editor.copy_entities("workshop", &["a".into()]).is_err());
+    let capture = |entities| EditCommand::CapturePrefab {
+        scene: "workshop".into(),
+        prefab: "pair".into(),
+        entities,
+    };
+    assert!(editor.execute(capture(vec!["a".into()])).is_err());
+    assert_eq!(editor.manifest_json()?, linked);
+    let both = vec!["a".into(), "b".into()];
+    let clipboard = editor.copy_entities("workshop", &both)?;
+    for (edit, expected) in [
+        (
+            EditCommand::DuplicateEntities {
+                scene: "workshop".into(),
+                entities: vec!["a".into()],
+            },
+            "b",
+        ),
+        (
+            EditCommand::DuplicateEntities {
+                scene: "workshop".into(),
+                entities: both.clone(),
+            },
+            "b-copy",
+        ),
+        (
+            EditCommand::PasteEntities {
+                scene: "workshop".into(),
+                parent: None,
+                clipboard: Box::new(clipboard),
+            },
+            "b-copy",
+        ),
+    ] {
+        editor.execute(edit)?;
+        let scene = editor.project().scenes[0].entities().unwrap();
+        let copy = scene
+            .entities
+            .iter()
+            .find(|row| row.id == "a-copy")
+            .unwrap();
+        assert_eq!(copy.components.shared_visual_source(), Some(expected));
+        assert_eq!(
+            scene.visual_resolver()(copy),
+            Some(&crate::EntityVisual::Cube)
+        );
+        editor.execute(EditCommand::Undo {})?;
+        assert_eq!(editor.manifest_json()?, linked);
+    }
+    editor.execute(capture(both))?;
+    assert_eq!(
+        editor.project().prefabs["pair"].entities[0]
+            .components
+            .shared_visual_source(),
+        Some("b")
+    );
+    editor.execute(property(&["a"], shared_source(None)))?;
+    editor.execute(delete_source())?;
+    assert_via_export(&editor)
+}
+
+#[test]
+fn shared_visual_nested_prefab_paths_and_local_override_promotion_round_trip() -> Result<()> {
+    let mut document = project(json!([
+        {"id":"outer-instance","name":"Outer"},
+        {"id":"external","name":"Outside source","visual":{"type":"cube"}}
+    ]));
+    document["prefabs"] = json!({
+        "inner":{"version":1,"entities":[
+            {"id":"source","name":"Nested source","visual":{"type":"cube"}},
+            {"id":"copy","name":"Nested consumer",
+             "components":[{"type":SHARED_VISUAL_ID,"version":1,"fields":{"entity":"source"}}]}
+        ]},
+        "outer":{"version":1,"entities":[
+            {"id":"nested","name":"Nested"},
+            {"id":"receiver","name":"Receiver","components":[{"type":SHARED_VISUAL_ID,"version":1}]}
+        ],"instances":[{"anchor":"nested","prefab":"inner"}]}
+    });
+    document["scenes"][0]["geometry"]["prefab_instances"] =
+        json!([{"anchor":"outer-instance","prefab":"outer"}]);
+    let mut editor = session(&document)?;
+    let entity = |editor: &EditSession, name: &str| {
+        editor.project().scenes[0]
+            .entities()
+            .unwrap()
+            .entities
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .clone()
+    };
+    let receiver = entity(&editor, "Receiver").id;
+    let source = entity(&editor, "Nested source").id;
+    assert_eq!(
+        entity(&editor, "Nested consumer")
+            .components
+            .shared_visual_source(),
+        Some(source.as_str())
+    );
+    let apply = || EditCommand::ApplyPrefabOverrides {
+        scene: "workshop".into(),
+        instance: "outer-instance".into(),
+    };
+    editor.execute(property(&[&receiver], shared_source(Some("external"))))?;
+    let state = editor.manifest_json()?;
+    let error = editor.execute(apply()).unwrap_err();
+    assert!(format!("{error:#}").contains("outside instance"));
+    assert_eq!(editor.manifest_json()?, state);
+    editor.execute(property(&[&receiver], shared_source(Some(&source))))?;
+    let clipboard = editor.copy_entities("workshop", &["outer-instance".into()])?;
+    editor.execute(EditCommand::PasteEntities {
+        scene: "workshop".into(),
+        parent: None,
+        clipboard: Box::new(clipboard),
+    })?;
+    let scene = editor.project().scenes[0].entities().unwrap();
+    let copied = |path: &str| {
+        scene
+            .entities
+            .iter()
+            .find(|row| {
+                scene.prefab_member(&row.id).is_some_and(|member| {
+                    member.anchor == "outer-instance-copy" && member.source == path
+                })
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        copied("receiver").components.shared_visual_source(),
+        Some(copied("nested/source").id.as_str())
+    );
+    editor.execute(EditCommand::Undo {})?;
+    editor.execute(apply())?;
+    assert_eq!(
+        editor.project().prefabs["outer"].entities[1]
+            .components
+            .shared_visual_source(),
+        Some("nested/source")
+    );
+    let mut reopened = EditSession::read_manifest(editor.manifest_json()?.as_slice())?;
+    reopened.execute(EditCommand::DetachPrefab {
+        scene: "workshop".into(),
+        instance: "outer-instance".into(),
+    })?;
+    assert_eq!(
+        entity(&reopened, "Receiver")
+            .components
+            .shared_visual_source(),
+        Some(source.as_str())
+    );
+    assert_via_export(&reopened)
+}

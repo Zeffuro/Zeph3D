@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, ensure};
+use glam::DMat4;
 
 use super::{
-    AnimationClip, JointKeyframe, JointTransform, MAX_CLIPS, MAX_JOINTS, SkeletonJoint, SkinAsset,
-    SkinVertex,
+    AnimationClip, ImportedBindings, JointKeyframe, JointTransform, MAX_CLIPS, MAX_JOINTS,
+    SkeletonJoint, SkinAsset, SkinSurfaces, SkinVertex,
 };
 use crate::{
     Asset, AssetKind, ContentHash, MAX_FILE_BYTES, MeshMaterial, MeshVertex, Reader, content_hash,
@@ -10,6 +11,7 @@ use crate::{
 
 const HEADER_BYTES: usize = 24;
 const JOINT_BYTES: usize = 42;
+const BIND_BYTES: usize = 64;
 const KEY_BYTES: usize = 44;
 const VERTEX_BYTES: usize = 72;
 const NO_PARENT: u16 = u16::MAX;
@@ -17,8 +19,14 @@ const NO_PARENT: u16 = u16::MAX;
 impl SkinAsset {
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(
-            encoded_size(&self.joints, &self.clips, &self.vertices, &self.indices)
-                .expect("validated skin size"),
+            encoded_size(
+                &self.joints,
+                &self.clips,
+                &self.vertices,
+                &self.indices,
+                self.clip_names.as_deref(),
+            )
+            .expect("validated skin size"),
         );
         for count in [
             self.joints.len(),
@@ -34,6 +42,16 @@ impl SkinAsset {
         );
         for joint in &self.joints {
             write_joint(&mut bytes, joint);
+        }
+        if let Some(names) = &self.clip_names {
+            write_bindings(&mut bytes, &self.inverse_bind);
+            for name in names {
+                bytes.push(name.len() as u8);
+                bytes.extend_from_slice(name.as_bytes());
+            }
+        }
+        if let Some(surfaces) = &self.surfaces {
+            surfaces.write(&mut bytes);
         }
         for clip in &self.clips {
             write_floats(&mut bytes, [clip.duration]);
@@ -68,7 +86,12 @@ impl SkinAsset {
             asset.id
         );
         ensure!(
-            asset.schema_version == Self::SCHEMA_VERSION,
+            matches!(
+                asset.schema_version,
+                Self::SCHEMA_VERSION
+                    | Self::IMPORTED_SCHEMA_VERSION
+                    | Self::SURFACES_SCHEMA_VERSION
+            ),
             "unsupported animation schema version {}",
             asset.schema_version
         );
@@ -98,8 +121,27 @@ impl SkinAsset {
         let joints = (0..joint_count)
             .map(|_| read_joint(&mut input))
             .collect::<Result<_>>()?;
+        let imported = (asset.schema_version >= Self::IMPORTED_SCHEMA_VERSION)
+            .then(|| read_bindings(&mut input, joint_count, clip_count))
+            .transpose()?;
         let mesh_bytes =
             mesh_size(vertex_count, index_count).context("skin mesh exceeds the size limit")?;
+        let surfaces = if asset.schema_version == Self::SURFACES_SCHEMA_VERSION {
+            let section_bytes = input.u32()? as usize;
+            let required_tail = mesh_bytes
+                .checked_add(clip_count * (joint_count + 1) * size_of::<u32>())
+                .context("animation payload exceeds the size limit")?;
+            ensure!(
+                section_bytes <= input.0.len().saturating_sub(required_tail),
+                "invalid animation surfaces size"
+            );
+            Some(SkinSurfaces::read(
+                Reader(input.take(section_bytes)?),
+                vertex_count,
+            )?)
+        } else {
+            None
+        };
         let clip_bytes = input
             .0
             .len()
@@ -119,7 +161,11 @@ impl SkinAsset {
         let indices = (0..index_count)
             .map(|_| input.u32())
             .collect::<Result<_>>()?;
-        Self::new(joints, clips, vertices, indices, material)
+        let skin = Self::with_bindings(joints, clips, vertices, indices, material, imported)?;
+        match surfaces {
+            Some(surfaces) => skin.with_surfaces(surfaces),
+            None => Ok(skin),
+        }
     }
 }
 
@@ -128,10 +174,17 @@ pub(super) fn encoded_size(
     clips: &[AnimationClip],
     vertices: &[SkinVertex],
     indices: &[u32],
+    clip_names: Option<&[String]>,
 ) -> Result<usize> {
     let size = || {
         let mut size = (HEADER_BYTES + joints.len() * JOINT_BYTES)
             .checked_add(mesh_size(vertices.len(), indices.len())?)?;
+        if let Some(names) = clip_names {
+            size = size.checked_add(joints.len() * BIND_BYTES)?;
+            for name in names {
+                size = size.checked_add(1 + name.len())?;
+            }
+        }
         for clip in clips {
             size = size.checked_add(4 + clip.tracks.len().checked_mul(4)?)?;
             for track in &clip.tracks {
@@ -151,19 +204,57 @@ fn mesh_size(vertices: usize, indices: usize) -> Option<usize> {
         .checked_add(indices.checked_mul(4)?)
 }
 
-pub(super) fn skeleton_hash(joints: &[SkeletonJoint]) -> ContentHash {
-    let mut bytes = Vec::with_capacity(joints.len() * JOINT_BYTES);
+pub(super) fn skeleton_hash(joints: &[SkeletonJoint], bindings: Option<&[DMat4]>) -> ContentHash {
+    let mut bytes = Vec::with_capacity(
+        joints.len() * JOINT_BYTES + bindings.map_or(0, |matrices| matrices.len() * BIND_BYTES),
+    );
     for joint in joints {
         write_joint(&mut bytes, joint);
+    }
+    if let Some(bindings) = bindings {
+        write_bindings(&mut bytes, bindings);
     }
     content_hash(&bytes)
 }
 
-fn write_count(bytes: &mut Vec<u8>, count: usize) {
+fn write_bindings(bytes: &mut Vec<u8>, bindings: &[DMat4]) {
+    for matrix in bindings {
+        write_floats(bytes, matrix.as_mat4().to_cols_array());
+    }
+}
+
+fn read_bindings(
+    input: &mut Reader<'_>,
+    joint_count: usize,
+    clip_count: usize,
+) -> Result<ImportedBindings> {
+    let inverse_bind = (0..joint_count)
+        .map(|_| {
+            Ok([
+                input.floats()?,
+                input.floats()?,
+                input.floats()?,
+                input.floats()?,
+            ])
+        })
+        .collect::<Result<_>>()?;
+    let clip_names = (0..clip_count)
+        .map(|_| {
+            let len = usize::from(input.take(1)?[0]);
+            Ok(std::str::from_utf8(input.take(len)?)?.to_owned())
+        })
+        .collect::<Result<_>>()?;
+    Ok(ImportedBindings {
+        inverse_bind,
+        clip_names,
+    })
+}
+
+pub(super) fn write_count(bytes: &mut Vec<u8>, count: usize) {
     bytes.extend((count as u32).to_le_bytes());
 }
 
-fn write_floats<const N: usize>(bytes: &mut Vec<u8>, floats: [f32; N]) {
+pub(super) fn write_floats<const N: usize>(bytes: &mut Vec<u8>, floats: [f32; N]) {
     for value in floats {
         bytes.extend(value.to_le_bytes());
     }

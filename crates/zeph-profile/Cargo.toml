@@ -5,7 +5,8 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-tracy = ["dep:anyhow", "dep:tracing", "dep:tracing-subscriber", "dep:tracing-tracy"]
+scopes = ["dep:tracing"]
+tracy = ["scopes", "dep:anyhow", "dep:tracing-subscriber", "dep:tracing-tracy"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
