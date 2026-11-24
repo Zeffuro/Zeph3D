@@ -75,6 +75,7 @@ fn native_ascii_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
                 vk::MemoryPropertyFlags::HOST_CACHED,
             )?;
             let target = DrawTarget {
+                overlay: None,
                 extent: grid,
                 format: CELL_FORMAT,
                 color: glyphs.cells.handle,

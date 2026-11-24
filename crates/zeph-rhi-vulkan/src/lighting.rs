@@ -271,6 +271,9 @@ impl Lighting {
             )
         });
         for (stage, planned) in streams.plan.steps() {
+            if stage == LightingStage::Present {
+                output.record_overlay(device, cmd);
+            }
             let mut barriers = [vk::ImageMemoryBarrier2::default(); 7];
             let mut count = 0;
             for transition in planned {
@@ -453,6 +456,7 @@ impl Lighting {
                         .ascii
                         .expect("prepared ASCII output")
                         .record(device, cmd);
+                    timer.end_ascii();
                     continue;
                 }
                 LightingStage::Readback => {

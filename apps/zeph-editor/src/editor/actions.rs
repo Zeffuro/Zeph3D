@@ -84,6 +84,8 @@ pub(super) const PLAY_START: &str = "play";
 pub(super) const PLAY_PAUSE: &str = "pause_or_resume";
 pub(super) const PLAY_STEP: &str = "step_play";
 pub(super) const PLAY_STOP: &str = "stop_play";
+pub(super) const RUN_CURRENT_SCENE: &str = "run_current_scene";
+pub(super) const RUN_SPECIFIC_SCENE: &str = "run_specific_scene";
 pub(super) const PLAY_MUTE_AUDIO: &str = "toggle_play_audio_mute";
 pub(super) const APPLY_PLAY_POSITIONS: &str = "apply_play_positions";
 pub(super) const TEST_UI: &str = "test_runtime_ui";
@@ -123,6 +125,20 @@ const ACTIONS: &[Action] = &[
     action(PLAY_PAUSE, "Pause or resume", "Scene", Document, ""),
     action(PLAY_STEP, "Step play", "Scene", Document, ""),
     action(PLAY_STOP, "Stop play", "Scene", Document, ""),
+    action(
+        RUN_CURRENT_SCENE,
+        "Run current scene externally",
+        "Scene",
+        Document,
+        "",
+    ),
+    action(
+        RUN_SPECIFIC_SCENE,
+        "Run specific scene externally…",
+        "Scene",
+        Document,
+        "",
+    ),
     action(
         PLAY_MUTE_AUDIO,
         "Toggle Play Audio Mute",
@@ -644,6 +660,12 @@ impl Editor {
         use super::play::Mode;
         let mode = self.play.mode();
         match action.id {
+            RUN_CURRENT_SCENE | RUN_SPECIFIC_SCENE => {
+                return self
+                    .document
+                    .is_none()
+                    .then_some("Open a project manifest first");
+            }
             PLAY_START => return (mode == Mode::Playing).then_some("Play is already running"),
             PLAY_PAUSE | PLAY_STOP => return (mode == Mode::Editing).then_some("Start play first"),
             PLAY_STEP => return (mode != Mode::Paused).then_some("Pause play before stepping"),
@@ -979,6 +1001,14 @@ impl Editor {
         );
         if id == FIND {
             self.open_palette();
+            return Ok(());
+        }
+        if matches!(id, RUN_CURRENT_SCENE | RUN_SPECIFIC_SCENE) {
+            self.scene_run_action = Some(if id == RUN_CURRENT_SCENE {
+                super::workspace::SceneRunAction::Current
+            } else {
+                super::workspace::SceneRunAction::Choose
+            });
             return Ok(());
         }
         if id == FRAME_SELECTION {

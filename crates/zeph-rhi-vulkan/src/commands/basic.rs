@@ -85,9 +85,11 @@ impl Commands {
                         .ascii
                         .expect("prepared ASCII output")
                         .record(&self.gpu.device, self.command);
+                    self.timer().end_ascii();
                 }
                 RasterStage::Premultiply => unreachable!("viewport output uses wgpu"),
                 RasterStage::Output => {
+                    target.record_overlay(&self.gpu.device, self.command);
                     self.transition(target, plan, transitions, oit);
                     if matches!(target.destination, Destination::Readback(_)) {
                         target.copy_to_host(&self.gpu.device, self.command);

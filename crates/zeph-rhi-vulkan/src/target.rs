@@ -7,6 +7,7 @@ use crate::{
     commands::{image_barrier, image_scope},
     multisample::RasterTargets,
     pipeline::BasicPipelines,
+    screen_overlay::Overlay,
 };
 
 #[derive(Clone, Copy)]
@@ -26,6 +27,7 @@ pub(crate) struct DrawTarget<'a> {
     pub pipelines: &'a BasicPipelines,
     pub destination: Destination<'a>,
     pub ascii: Option<AsciiOutput<'a>>,
+    pub overlay: Option<&'a Overlay>,
 }
 
 pub(crate) fn fullscreen_attachment(view: vk::ImageView) -> vk::RenderingAttachmentInfo<'static> {
@@ -52,6 +54,17 @@ pub(crate) fn is_srgb(format: vk::Format) -> bool {
 }
 
 impl DrawTarget<'_> {
+    pub fn record_overlay(self, device: &ash::Device, cmd: vk::CommandBuffer) {
+        if let Some(overlay) = self.overlay {
+            let (image, view, extent) = self
+                .ascii
+                .map_or((self.color, self.color_view, self.extent), |ascii| {
+                    (ascii.image, ascii.view, ascii.extent)
+                });
+            overlay.record(device, cmd, image, view, extent);
+        }
+    }
+
     pub fn frame_output(self) -> FrameOutput {
         let output = match self.destination {
             Destination::Present(_) => FrameOutput::Surface,

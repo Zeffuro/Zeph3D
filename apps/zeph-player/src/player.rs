@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use winit::{
-    dpi::{LogicalSize, PhysicalSize},
+    dpi::{LogicalSize, PhysicalSize, Size},
     event_loop::ActiveEventLoop,
     keyboard::{KeyCode, PhysicalKey},
     window::Window,
@@ -25,6 +25,7 @@ use crate::timings::{Mode, Timings};
 
 mod events;
 mod recording;
+mod stats;
 mod ui;
 
 use recording::LiveRecording;
@@ -41,6 +42,7 @@ pub(super) struct Player {
     audio: LiveAudio,
     temporal: Option<History>,
     timings: Option<Timings>,
+    stats: stats::Stats,
     presented: u64,
     scene_presented: u32,
     gpu_samples: u64,
@@ -75,6 +77,7 @@ impl Player {
             .transpose()?;
         let timings = args.timing_output.as_ref().map(|_| Timings::default());
         let temporal = History::new(args.graphics.anti_aliasing);
+        let stats = stats::Stats::new(args.stats);
         let audio = if args.live_audio() {
             LiveAudio::Idle
         } else {
@@ -92,6 +95,7 @@ impl Player {
             temporal,
             output: None,
             timings,
+            stats,
             presented: 0,
             scene_presented: 0,
             gpu_samples: 0,
@@ -183,11 +187,15 @@ impl Player {
     }
 
     fn open_window(&self, events: &ActiveEventLoop) -> Result<Output> {
+        let size = self.args.render_size.map_or_else(
+            || Size::Logical(LogicalSize::new(960.0, 600.0)),
+            |extent| Size::Physical(PhysicalSize::new(extent.width, extent.height)),
+        );
         let window = Arc::new(
             events.create_window(
                 Window::default_attributes()
                     .with_title(self.title())
-                    .with_inner_size(LogicalSize::new(960, 600)),
+                    .with_inner_size(size),
             )?,
         );
         let options = self.args.graphics;
@@ -275,6 +283,14 @@ impl Player {
             ui::clear_pointers(&mut self.scene);
             return Ok(());
         }
+        self.stats.sync(
+            output.renderer.as_mut(),
+            extent,
+            output.window.scale_factor(),
+            self.temporal.as_ref().and_then(History::samples),
+            self.args.graphics.gpu_timing,
+            self.args.backend,
+        )?;
         let has_input = self.project.scenes[self.scene.scene_index()].uses_action_input();
         if let Some(menu) = self.scene.menu_mut() {
             menu.set_pixel_scale(output.window.scale_factor() as f32);
@@ -317,7 +333,8 @@ impl Player {
             time,
             self.clock.started.is_some(),
         );
-        let started = self.timings.as_ref().map(|_| Instant::now());
+        let started = (self.timings.is_some() || self.stats.enabled).then(Instant::now);
+        let mut prep = Duration::ZERO;
         if has_input && !fixed_pose {
             self.input
                 .advance(&mut self.scene, time, consumed || menu_paused)?;
@@ -334,6 +351,9 @@ impl Player {
                     camera: None,
                 },
                 |frame, input, continuous| {
+                    if self.stats.enabled {
+                        prep = started.unwrap().elapsed();
+                    }
                     output.renderer.draw_with_temporal(frame, input, continuous)
                 },
             )?
@@ -346,6 +366,9 @@ impl Player {
                 self.scene.frame(&self.project, extent, time)?
             };
             frame.with_textures(&output.textures, sprite, |frame| {
+                if self.stats.enabled {
+                    prep = started.unwrap().elapsed();
+                }
                 output.renderer.draw(frame)
             })?
         };
@@ -355,6 +378,9 @@ impl Player {
             has_input && !self.project.scenes[scene].uses_shaped_ui_font(),
         );
         if let FrameStatus::Presented { gpu_ns } = status {
+            if self.stats.enabled {
+                self.stats.record(Instant::now(), prep, gpu_ns);
+            }
             if self.temporal.is_some() && self.scene_presented == 0 {
                 crate::offscreen::report_anti_aliasing(
                     self.args.graphics.anti_aliasing,
@@ -420,6 +446,7 @@ impl Player {
         self.input = input;
         ui::configure_default(&self.args, &mut self.scene);
         self.scene_presented = 0;
+        self.stats.reset();
         self.audio
             .select(&self.project, &self.project.scenes[index]);
         self.clock = Animation::new(self.clock.manually_paused);

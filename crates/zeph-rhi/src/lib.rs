@@ -611,6 +611,16 @@ pub enum FrameStatus {
     Presented { gpu_ns: Option<f64> },
 }
 
+pub const SCREEN_OVERLAY_SHADER: &str = include_str!("screen_overlay.wgsl");
+pub const MAX_SCREEN_OVERLAY_VERTICES: usize = 49_152;
+
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct ScreenVertex {
+    pub clip: [f32; 2],
+    pub color: [f32; 4],
+}
+
 #[derive(Clone, Copy)]
 pub enum TemporalInput<'a> {
     Clip(&'a [MotionVertex]),
@@ -637,6 +647,11 @@ pub trait Renderer {
         }
     }
     fn unload_texture(&mut self, texture: TextureHandle) -> Result<()>;
+    /// Replaces the diagnostic triangles drawn after scene composition.
+    fn set_screen_overlay(&mut self, vertices: &[ScreenVertex]) -> Result<()> {
+        anyhow::ensure!(vertices.is_empty(), "renderer has no screen overlay");
+        Ok(())
+    }
     fn draw(&mut self, frame: Frame<'_>) -> Result<FrameStatus>;
     /// Returns the temporal history length when this frame used temporal AA.
     fn draw_with_temporal(

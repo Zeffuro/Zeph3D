@@ -520,6 +520,14 @@ impl Controller {
                     self.live || action != super::actions::FIND,
                     "Find Action requires a window"
                 );
+                ensure!(
+                    self.live
+                        || !matches!(
+                            action.as_str(),
+                            super::actions::RUN_CURRENT_SCENE | super::actions::RUN_SPECIFIC_SCENE
+                        ),
+                    "Running a standalone scene requires an editor window"
+                );
                 editor.invoke_action(&action, edit)?;
             }
             Command::CopyEntities { scene, entities } => {

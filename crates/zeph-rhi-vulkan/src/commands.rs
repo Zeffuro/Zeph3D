@@ -41,15 +41,26 @@ pub(crate) struct PassTimer<'a> {
     device: &'a ash::Device,
     cmd: vk::CommandBuffer,
     pool: vk::QueryPool,
+    ascii: bool,
 }
 
 impl PassTimer<'_> {
     pub fn start(self, pass: u32) {
-        self.mark(vk::PipelineStageFlags2::TOP_OF_PIPE, pass * 2);
+        if !self.ascii {
+            self.mark(vk::PipelineStageFlags2::TOP_OF_PIPE, pass * 2);
+        }
     }
 
     pub fn end(self, pass: u32) {
-        self.mark(vk::PipelineStageFlags2::BOTTOM_OF_PIPE, pass * 2 + 1);
+        if !self.ascii {
+            self.mark(vk::PipelineStageFlags2::BOTTOM_OF_PIPE, pass * 2 + 1);
+        }
+    }
+
+    pub fn end_ascii(self) {
+        if self.ascii {
+            self.mark(vk::PipelineStageFlags2::BOTTOM_OF_PIPE, 1);
+        }
     }
 
     fn mark(self, stage: vk::PipelineStageFlags2, query: u32) {
@@ -409,18 +420,11 @@ impl Commands {
     }
 
     fn timer(&self) -> PassTimer<'_> {
-        self.timestamp_timer(if self.timed_ascii {
-            vk::QueryPool::null()
-        } else {
-            self.timestamps
-        })
-    }
-
-    fn timestamp_timer(&self, pool: vk::QueryPool) -> PassTimer<'_> {
         PassTimer {
             device: &self.gpu.device,
             cmd: self.command,
-            pool,
+            pool: self.timestamps,
+            ascii: self.timed_ascii,
         }
     }
 
@@ -440,7 +444,7 @@ impl Commands {
             };
         }
         if self.timed_ascii {
-            self.timestamp_timer(self.timestamps).start(0);
+            self.timer().mark(vk::PipelineStageFlags2::TOP_OF_PIPE, 0);
         }
         self.visibility.record_mesh_upload(device, self.command);
         Ok(())
@@ -448,9 +452,6 @@ impl Commands {
 
     fn submit(&mut self, destination: Destination<'_>) -> Result<()> {
         let device = &self.gpu.device;
-        if self.timed_ascii {
-            self.timestamp_timer(self.timestamps).end(0);
-        }
         unsafe {
             device.end_command_buffer(self.command)?;
             device.reset_fences(&[self.fence])?;

@@ -100,6 +100,7 @@ pub(super) struct Editor {
     inspector_drag: bool,
     navigation: navigation::Navigation,
     play: play::Play,
+    scene_run_action: Option<workspace::SceneRunAction>,
     assets: assets::AssetBrowser,
     prefab_browser: prefabs::Browser,
     recipe_packages: packages::Browser,
@@ -244,6 +245,7 @@ impl Editor {
             inspector_drag: false,
             navigation: navigation::Navigation::default(),
             play: play::Play::default(),
+            scene_run_action: None,
             assets,
             prefab_browser: prefabs::Browser::default(),
             recipe_packages: packages::Browser::default(),
@@ -731,49 +733,46 @@ impl Editor {
     }
 
     fn project_header(&self, ui: &mut egui::Ui, viewport_focused: bool) -> bool {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Zeph3D")
-                    .size(theme::BRAND_SIZE)
-                    .strong()
-                    .color(ACCENT),
-            );
-            ui.separator();
-            let title = &self.session.project().title;
-            ui.add(
-                egui::Label::new(
-                    RichText::new(title)
-                        .size(theme::PROJECT_TITLE_SIZE)
-                        .strong(),
-                )
-                .truncate(),
+        ui.label(
+            RichText::new("Zeph3D")
+                .size(theme::BRAND_SIZE)
+                .strong()
+                .color(ACCENT),
+        );
+        ui.separator();
+        let title = &self.session.project().title;
+        ui.add(
+            egui::Label::new(
+                RichText::new(title)
+                    .size(theme::PROJECT_TITLE_SIZE)
+                    .strong(),
             )
-            .on_hover_text(title);
-            if self.session.is_dirty() {
-                ui.colored_label(theme::UNSAVED, "Unsaved");
+            .truncate(),
+        )
+        .on_hover_text(title);
+        if self.session.is_dirty() {
+            ui.colored_label(theme::UNSAVED, "Unsaved");
+        }
+        if self.session.has_active_transaction() {
+            ui.colored_label(theme::EDITING, "Editing");
+        }
+        match self.play.mode() {
+            play::Mode::Playing => {
+                ui.colored_label(theme::PLAY, "Playing");
             }
-            if self.session.has_active_transaction() {
-                ui.colored_label(theme::EDITING, "Editing");
+            play::Mode::Paused => {
+                ui.colored_label(theme::PLAY, "Play paused");
             }
-            match self.play.mode() {
-                play::Mode::Playing => {
-                    ui.colored_label(theme::PLAY, "Playing");
-                }
-                play::Mode::Paused => {
-                    ui.colored_label(theme::PLAY, "Play paused");
-                }
-                play::Mode::Editing => {}
-            }
-            if viewport_focused || self.navigation.focused(ui.ctx()) {
-                ui.colored_label(theme::FOCUS, "Focused viewport");
-            }
-            self.error.as_deref().is_some_and(|error| {
-                ui.small_button(RichText::new("Error").color(ERROR))
-                    .on_hover_text(error)
-                    .clicked()
-            })
+            play::Mode::Editing => {}
+        }
+        if viewport_focused || self.navigation.focused(ui.ctx()) {
+            ui.colored_label(theme::FOCUS, "Focused viewport");
+        }
+        self.error.as_deref().is_some_and(|error| {
+            ui.small_button(RichText::new("Error").color(ERROR))
+                .on_hover_text(error)
+                .clicked()
         })
-        .inner
     }
 
     fn hierarchy(&mut self, ui: &mut egui::Ui) {

@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("fxaa", zeph_rhi::FXAA_SHADER),
         ("ascii", zeph_rhi::ascii::SHADER),
         ("particle", zeph_rhi::PARTICLE_SHADER),
+        ("screen_overlay", zeph_rhi::SCREEN_OVERLAY_SHADER),
         ("hdr_overlay", zeph_rhi::HDR_OVERLAY_SHADER),
         ("hdr_world_guide", zeph_rhi::HDR_WORLD_GUIDE_SHADER),
         ("hdr_world_sprite", zeph_rhi::HDR_WORLD_SPRITE_SHADER),

@@ -13,20 +13,23 @@ use super::{
     ERROR, Editor,
     actions::{
         CLOSE_ACTIVE_SCENE_TAB, CREATE_SCENE, DUPLICATE, FIND, FRAME_SELECTION, NEXT_SCENE_TAB,
-        PLAY_PAUSE, PLAY_START, PLAY_STEP, PLAY_STOP, PREVIOUS_SCENE_TAB, REDO, RENAME, SAVE,
-        SAVE_COPY, TOOL_MOVE, TOOL_ROTATE, TOOL_SCALE, TOOL_SELECT, UNDO, action_label,
+        PLAY_PAUSE, PLAY_START, PLAY_STEP, PLAY_STOP, PREVIOUS_SCENE_TAB, REDO, RENAME,
+        RUN_CURRENT_SCENE, RUN_SPECIFIC_SCENE, SAVE, SAVE_COPY, TOOL_MOVE, TOOL_ROTATE, TOOL_SCALE,
+        TOOL_SELECT, UNDO, action_label,
     },
 };
 
 const FILE: &str = ".zeph-editor-keymap.json";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 8192;
-const DEFAULTS: [(&str, &str); 20] = [
+const DEFAULTS: [(&str, &str); 22] = [
     (FIND, "Command+Shift+A"),
     (PLAY_START, "F5"),
     (PLAY_STOP, "Shift+F5"),
     (PLAY_PAUSE, "F6"),
     (PLAY_STEP, "F7"),
+    (RUN_CURRENT_SCENE, "Shift+F6"),
+    (RUN_SPECIFIC_SCENE, "Ctrl+Shift+F5"),
     (FRAME_SELECTION, "F"),
     (UNDO, "Command+Z"),
     (REDO, "Command+Shift+Z"),
@@ -163,6 +166,8 @@ impl Keymap {
                         | PREVIOUS_SCENE_TAB
                         | CLOSE_ACTIVE_SCENE_TAB
                         | PLAY_STEP
+                        | RUN_CURRENT_SCENE
+                        | RUN_SPECIFIC_SCENE
                 ) && !current.bindings.contains_key(action)
                 {
                     let shortcut = parse_chord(chord)?;
@@ -365,6 +370,29 @@ mod tests {
         assert!(error.is_none());
         assert_eq!(keymap.shortcut(DUPLICATE), None);
         assert_eq!(keymap.shortcut(RENAME), Some(parse_chord("Command+D")?));
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_shortcuts_preserve_play_and_custom_bindings() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(FILE);
+        let mut shortcuts = Shortcuts::default();
+        shortcuts.bindings.remove(RUN_CURRENT_SCENE);
+        shortcuts.bindings.remove(RUN_SPECIFIC_SCENE);
+        shortcuts.bindings.insert(RENAME.into(), "Shift+F6".into());
+        shortcuts.write(&path)?;
+
+        let (keymap, error) = Keymap::load(directory.path());
+        assert!(error.is_none());
+        assert_eq!(keymap.shortcut(RUN_CURRENT_SCENE), None);
+        assert_eq!(keymap.shortcut(RENAME), Some(parse_chord("Shift+F6")?));
+        assert_eq!(keymap.shortcut(PLAY_PAUSE), Some(parse_chord("F6")?));
+        assert_eq!(keymap.shortcut(PLAY_STOP), Some(parse_chord("Shift+F5")?));
+        assert_eq!(
+            keymap.shortcut(RUN_SPECIFIC_SCENE),
+            Some(parse_chord("Ctrl+Shift+F5")?)
+        );
         Ok(())
     }
 

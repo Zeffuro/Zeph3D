@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use zeph_pack::Receipt;
 
-use super::LaunchRequest;
+use super::{LaunchRequest, adjacent_player};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,6 +26,8 @@ pub(super) struct PlayerInspection {
     pub state: State,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -44,19 +46,6 @@ impl Player {
     }
 
     pub fn launch(&mut self, receipt: Option<&Receipt>, request: LaunchRequest) -> Result<()> {
-        self.poll();
-        ensure!(
-            self.child.is_none(),
-            "A standalone player is already running"
-        );
-        ensure!(
-            request
-                .scene
-                .as_ref()
-                .is_none_or(|scene| !scene.trim().is_empty()),
-            "Scene ID must not be blank"
-        );
-        ensure!(request.frames != Some(0), "Frame count must be positive");
         let receipt = receipt.context("Export a standalone package first")?;
         let path = receipt
             .player
@@ -74,12 +63,72 @@ impl Player {
 
         let editor = std::env::current_exe().context("Locate editor executable")?;
         let working_dir = editor.parent().context("Editor has no working directory")?;
+        self.spawn(path, working_dir, None, request)
+    }
+
+    pub fn source_executable() -> Result<PathBuf> {
+        let editor = std::env::current_exe().context("Locate editor executable")?;
+        let path = adjacent_player(&editor);
+        ensure!(
+            path.is_file(),
+            "Standalone player is missing at {}",
+            path.display()
+        );
+        Ok(path)
+    }
+
+    pub fn launch_source(&mut self, project: &Path, scene: String) -> Result<()> {
+        let path = Self::source_executable()?;
+        let working_dir = project
+            .parent()
+            .context("Project has no working directory")?;
+        self.spawn(
+            &path,
+            working_dir,
+            Some(project),
+            LaunchRequest {
+                scene: Some(scene),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn spawn(
+        &mut self,
+        path: &Path,
+        working_dir: &Path,
+        project: Option<&Path>,
+        request: LaunchRequest,
+    ) -> Result<()> {
+        self.poll();
+        ensure!(
+            self.child.is_none(),
+            "A standalone player is already running"
+        );
+        ensure!(
+            request
+                .scene
+                .as_ref()
+                .is_none_or(|scene| !scene.trim().is_empty()),
+            "Scene ID must not be blank"
+        );
+        ensure!(request.frames != Some(0), "Frame count must be positive");
         let mut command = Command::new(path);
         command
             .current_dir(working_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(project) = project {
+            command.arg("--project").arg(project);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+        }
         if let Some(scene) = request.scene {
             command.args(["--scene", &scene]);
         }
@@ -93,11 +142,12 @@ impl Player {
             .spawn()
             .with_context(|| format!("Launch standalone player {}", path.display()))?;
         self.last = Some(PlayerInspection {
-            path: path.clone(),
+            path: path.to_path_buf(),
             pid: child.id(),
             state: State::Running,
             exit_code: None,
             error: None,
+            project: project.map(Path::to_path_buf),
         });
         self.child = Some(child);
         Ok(())

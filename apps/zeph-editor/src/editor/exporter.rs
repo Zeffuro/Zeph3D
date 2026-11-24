@@ -175,6 +175,25 @@ impl Exporter {
         self.player.stop()
     }
 
+    pub fn check_source_player(&self) -> Result<()> {
+        ensure!(
+            !self.player_running(),
+            "A standalone player is already running"
+        );
+        Player::source_executable()?;
+        Ok(())
+    }
+
+    pub fn launch_source(&mut self, project: &Path, scene: String) -> Result<()> {
+        self.player.launch_source(project, scene)
+    }
+
+    pub fn source_player_error(&self) -> Option<&str> {
+        let player = self.player.inspect()?;
+        player.project.as_ref()?;
+        player.error.as_deref()
+    }
+
     pub fn player_running(&self) -> bool {
         self.player.is_running()
     }

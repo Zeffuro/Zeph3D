@@ -2,6 +2,7 @@ use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::ActiveEventLoop,
+    keyboard::{KeyCode, PhysicalKey},
     window::WindowId,
 };
 use zeph_render::NavigationPointer;
@@ -36,6 +37,7 @@ impl ApplicationHandler for Player {
     fn suspended(&mut self, _events: &ActiveEventLoop) {
         self.audio.pause();
         self.suspended = true;
+        self.stats.reset();
         self.invalidate_temporal();
         self.refresh_input();
     }
@@ -65,6 +67,19 @@ impl ApplicationHandler for Player {
         else {
             return;
         };
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } = &event
+            && event.physical_key == PhysicalKey::Code(KeyCode::F3)
+            && !event.repeat
+            && event.state.is_pressed()
+        {
+            self.stats.enabled = !self.stats.enabled;
+            self.stats.reset();
+            output.window.request_redraw();
+        }
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Focused(focused) => {
@@ -77,6 +92,7 @@ impl ApplicationHandler for Player {
                 self.refresh_input();
             }
             WindowEvent::Resized(size) => {
+                self.stats.reset();
                 if let Some(history) = &mut self.temporal {
                     history.invalidate();
                 }
@@ -92,6 +108,7 @@ impl ApplicationHandler for Player {
             WindowEvent::Occluded(hidden) => {
                 output.occluded = hidden;
                 if hidden {
+                    self.stats.reset();
                     if let Some(history) = &mut self.temporal {
                         history.invalidate();
                     }

@@ -34,7 +34,15 @@ impl EditorApp {
     }
 
     pub(super) fn poll_export(&mut self, ctx: &egui::Context) {
+        let player_was_running = self.exporter.player_running();
         self.exporter.poll();
+        if player_was_running
+            && !self.exporter.player_running()
+            && let Some(error) = self.exporter.source_player_error()
+        {
+            self.editor.error = Some(error.to_owned());
+            ctx.request_repaint();
+        }
         if self.exporter.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if std::mem::take(&mut self.close_after_export) {

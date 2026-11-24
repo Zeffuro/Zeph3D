@@ -37,8 +37,9 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
             path.frame_count()
         );
     }
+    let extent = args.render_size.unwrap_or(CANVAS);
     let mut scene = args.make_scene(project, index)?;
-    let mut target = Offscreen::for_args(args, CANVAS)?;
+    let mut target = Offscreen::for_args(args, extent)?;
     let mut textures = SceneTextureCache::default();
     scene.prepare_textures_batched(project, &mut textures, |sources| {
         upload_offscreen(&mut target, sources, args.texture_rgba8)
@@ -64,7 +65,7 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
                     project,
                     &textures,
                     Sample {
-                        extent: CANVAS,
+                        extent,
                         time,
                         fixed_pose: camera.is_some(),
                         camera,
@@ -75,16 +76,16 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
                 )?
             } else {
                 let frame = if let Some(camera) = camera {
-                    scene.frame_at_current_pose_with_camera(project, CANVAS, time, camera)?
+                    scene.frame_at_current_pose_with_camera(project, extent, time, camera)?
                 } else {
-                    scene.frame(project, CANVAS, time)?
+                    scene.frame(project, extent, time)?
                 };
                 frame.with_textures(&textures, sprite, |frame| target.timed_frame(frame))?
             };
             (start.elapsed(), gpu)
         };
         zeph_profile::frame_mark(Some(gpu));
-        timings.record(CANVAS, target.anti_aliasing(), cpu, Some(gpu))?;
+        timings.record(extent, target.anti_aliasing(), cpu, Some(gpu))?;
     }
     timings.write(
         path,

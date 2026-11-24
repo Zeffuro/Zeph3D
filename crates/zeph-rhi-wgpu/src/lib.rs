@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail, ensure};
 use winit::window::Window;
 use zeph_rhi::ascii::Source as AsciiSource;
 use zeph_rhi::{
-    AntiAliasing, Extent, Frame, FrameOutput, FrameStatus, Options, Renderer, TemporalInput,
-    TextureFormat, TextureHandle, TextureUpload,
+    AntiAliasing, Extent, Frame, FrameOutput, FrameStatus, Options, Renderer, ScreenVertex,
+    TemporalInput, TextureFormat, TextureHandle, TextureUpload,
 };
 
 mod ascii;
@@ -18,6 +18,7 @@ mod offscreen;
 mod render;
 #[cfg(feature = "render-bench")]
 pub mod render_bench;
+mod screen_overlay;
 mod temporal_target;
 mod texture;
 mod timing;
@@ -72,6 +73,7 @@ pub struct WgpuRenderer {
     extent: Extent,
     surface_configured: bool,
     depth: Option<(Extent, wgpu::TextureView)>,
+    overlay: Option<screen_overlay::Overlay>,
     temporal: TemporalTarget,
     ascii: Option<ascii::AsciiPass>,
 }
@@ -126,6 +128,7 @@ impl WgpuRenderer {
             },
             surface_configured: false,
             depth: None,
+            overlay: None,
             temporal: TemporalTarget::default(),
             ascii,
         })
@@ -160,6 +163,9 @@ impl WgpuRenderer {
         let config = surface_config(&surface, &self.render.adapter)?;
         if config.format != self.config.format {
             self.render.rebuild_pipelines(config.format)?;
+            if let Some(overlay) = &mut self.overlay {
+                overlay.reformat(&self.render.device, config.format)?;
+            }
             self.depth = None;
             if let Some(ascii) = &self.ascii {
                 self.ascii = Some(ascii::AsciiPass::new(&self.render, ascii.source())?);
@@ -253,6 +259,7 @@ impl WgpuRenderer {
                 }
             }
         }
+        Self::encode_overlay(self.overlay.as_ref(), &mut encoder, &view);
         let submission = self.render.submit_target(encoder, frame, false)?;
         self.present(output, suboptimal);
         let gpu_ns = self
@@ -295,6 +302,7 @@ impl WgpuRenderer {
             self.temporal.invalidate();
             return Ok((self.draw_normal(frame, Some((output, suboptimal)))?, None));
         };
+        let overlay = self.overlay.as_ref();
         let (submission, samples) = gpu_errors(
             &self.render.device,
             "submitting wgpu surface temporal draw",
@@ -309,6 +317,7 @@ impl WgpuRenderer {
                 let samples =
                     self.temporal
                         .encode(prepared, &self.render, &mut encoder, &view, true)?;
+                Self::encode_overlay(overlay, &mut encoder, &view);
                 Ok::<_, anyhow::Error>((self.render.queue.submit([encoder.finish()]), samples))
             },
         )??;
@@ -364,6 +373,10 @@ impl Renderer for WgpuRenderer {
 
     fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
         self.render.unload_texture(texture)
+    }
+
+    fn set_screen_overlay(&mut self, vertices: &[ScreenVertex]) -> Result<()> {
+        self.update_overlay(vertices)
     }
 
     fn draw(&mut self, frame: Frame<'_>) -> Result<FrameStatus> {

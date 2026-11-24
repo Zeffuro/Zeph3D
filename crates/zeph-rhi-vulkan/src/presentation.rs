@@ -60,6 +60,7 @@ impl Presentation {
             raster: &self.raster,
             pipelines: &self.pipelines,
             destination: Destination::Present(image.rendered),
+            overlay: None,
             ascii: self.ascii.as_ref().map(|pass| AsciiOutput {
                 image: image.image,
                 view: image.view,

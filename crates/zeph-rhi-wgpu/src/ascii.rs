@@ -274,7 +274,8 @@ impl WgpuRenderer {
         if let Some(timing) = &render.timing {
             timing.end_interval(&mut encoder);
         }
-        let submission = render.queue.submit([encoder.finish()]);
+        Self::encode_overlay(self.overlay.as_ref(), &mut encoder, &view);
+        let submission = self.render.queue.submit([encoder.finish()]);
         self.present(output, suboptimal);
         let gpu_ns = self
             .render

@@ -230,6 +230,7 @@ impl EditorApp {
         self.close_tool_windows();
         self.layout = layout;
         self.editor = editor;
+        self.scene_run_dialog = None;
         self.sync_extension_panels();
         self.viewport_focused = false;
         self.record_recent_project();
@@ -244,6 +245,7 @@ impl EditorApp {
             .as_mut()
             .context("No document is open")?;
         document.save_as(&mut self.editor.session, path)?;
+        self.scene_run_dialog = None;
         self.editor.status = format!("Saved {}", document.path().display());
         self.editor.error = None;
         self.record_recent_project();

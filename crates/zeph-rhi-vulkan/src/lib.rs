@@ -16,6 +16,7 @@ mod pipeline;
 mod presentation;
 #[cfg(feature = "render-bench")]
 pub mod render_bench;
+mod screen_overlay;
 mod target;
 mod texture;
 mod visibility;
@@ -31,8 +32,8 @@ use anyhow::{Context, Result, ensure};
 use ash::vk;
 use winit::window::Window;
 use zeph_rhi::{
-    AntiAliasing, Extent, Frame, FrameStatus, Options, Renderer, TextureFormat, TextureHandle,
-    TextureSlots, TextureUpload,
+    AntiAliasing, Extent, Frame, FrameStatus, Options, Renderer, ScreenVertex, TextureFormat,
+    TextureHandle, TextureSlots, TextureUpload,
 };
 
 use commands::Commands;
@@ -51,6 +52,7 @@ struct RenderResources {
     commands: Commands,
     textures: TextureSlots<Texture>,
     texture_bindings: TextureBindings,
+    overlay: Option<screen_overlay::Overlay>,
 }
 
 impl RenderResources {
@@ -78,6 +80,8 @@ pub struct VulkanRenderer {
     ascii: Option<zeph_rhi::ascii::Source>,
     dirty: bool,
     failed: bool,
+    overlay_vertices: Vec<ScreenVertex>,
+    overlay_dirty: bool,
 }
 
 impl VulkanRenderer {
@@ -119,6 +123,7 @@ impl VulkanRenderer {
                 commands,
                 textures: TextureSlots::default(),
                 texture_bindings,
+                overlay: None,
             }),
             gpu,
             extent,
@@ -127,6 +132,8 @@ impl VulkanRenderer {
             ascii,
             dirty: true,
             failed: false,
+            overlay_vertices: Vec::new(),
+            overlay_dirty: false,
         })
     }
 
@@ -186,6 +193,24 @@ impl VulkanRenderer {
             .as_mut()
             .context("missing Vulkan swapchain")?;
         resources.commands.wait()?;
+        if !self.overlay_vertices.is_empty()
+            && resources
+                .overlay
+                .as_ref()
+                .is_none_or(|overlay| overlay.format != surface.format.format)
+        {
+            resources.overlay = Some(screen_overlay::Overlay::new(
+                self.gpu.clone(),
+                surface.format.format,
+            )?);
+            self.overlay_dirty = true;
+        }
+        if self.overlay_dirty
+            && let Some(overlay) = &mut resources.overlay
+        {
+            overlay.write(&self.overlay_vertices)?;
+            self.overlay_dirty = false;
+        }
         let extent = surface.scene_extent();
         let format = surface.scene_format();
         if let Some(lighting) = &mut resources.lighting {
@@ -227,10 +252,15 @@ impl VulkanRenderer {
         };
         let target = &mut surface.images[index as usize];
         target.prepare_present(&self.gpu)?;
+        let mut target = surface.target(&surface.images[index as usize]);
+        target.overlay = resources
+            .overlay
+            .as_ref()
+            .filter(|overlay| overlay.visible());
         resources
             .commands
             .render(
-                surface.target(&surface.images[index as usize]),
+                target,
                 frame,
                 &resources.textures,
                 &mut resources.texture_bindings,
@@ -266,6 +296,18 @@ impl VulkanRenderer {
 }
 
 impl Renderer for VulkanRenderer {
+    fn set_screen_overlay(&mut self, vertices: &[ScreenVertex]) -> Result<()> {
+        ensure!(
+            vertices.len() <= zeph_rhi::MAX_SCREEN_OVERLAY_VERTICES
+                && vertices.len().is_multiple_of(3),
+            "invalid screen overlay vertex count"
+        );
+        self.overlay_vertices.clear();
+        self.overlay_vertices.extend_from_slice(vertices);
+        self.overlay_dirty = true;
+        Ok(())
+    }
+
     fn adapter_name(&self) -> &str {
         &self.gpu.name
     }

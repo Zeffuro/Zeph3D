@@ -15,6 +15,9 @@ The player opens the depth-tested cube by default. Press **Tab** to cycle throug
 
 Native Vulkan is the default for windowed playback on Windows and Linux. Presentation requires Vulkan 1.3 and swapchain maintenance1 so the player can wait for presentation during resizing and shutdown. Choose `--backend wgpu` for Direct3D 12 on Windows, Vulkan on Linux, or Metal on macOS.
 
+Press **F3** to toggle FPS, frame time, p95, CPU preparation time, and render settings. Start with `--stats` to show the overlay immediately. Add `--gpu-timing` for GPU time. Timestamp readback can affect live FPS, so use a separate headless run for repeatable comparisons.
+Use `--size 1920x1080` to request a window size in physical pixels or set the exact size of a headless benchmark.
+
 ## Add a showcase scene
 
 The player loads `projects/showcase/project.json` from disk. Add a scene with a unique ID, a title, a linear RGB background, and a geometry configuration. The existing entries show the version 1 schema. Pair each new visible engine feature with a showcase scene or interaction so it can be exercised from the player.
@@ -367,6 +370,8 @@ After a mesh import finishes, select one or more entities and open **Inspector �
 Select an asset in **Assets** and choose **Move or rename…**. Enter an unused path under `assets/` with the same extension. Cooked assets, WAV, Luau, Wasm, and runtime UI JSON keep their logical IDs. The move takes effect immediately and leaves the scene revision unchanged. For WAV, Luau, Wasm, and runtime UI JSON, use the editor to move the file and share `assets/.zeph-runtime-locations.json` with the project. Cooked files carry their own IDs and can also be moved outside the editor. When a cooked file is absent from its standard path, Zeph3D looks for a unique file with the same ID. Export writes assets to their standard paths.
 
 Open **View → Profiler** to capture the visible viewport. Drag the dock divider for more room. CPU viewport update time includes scene extraction, preparation and submission. GPU viewport time covers the encoded viewport commands. These scopes exclude egui composition, presentation and input latency. The panel shows pass order, submitted work and cached textures. **Collider view** switches supported physics scenes to outlines. Capture pauses when the Profiler or viewport is hidden, and the Console keeps a bounded message history.
+
+Use **Scene → Run Current Scene** (**Shift+F6**) or **Run Specific Scene** (**Ctrl+Shift+F5**) to launch the project in the standalone player beside the editor. Save pending changes when prompted. Use **Stop Standalone Player** to end that session.
 
 Open **File → Export project…** to validate or export the current committed revision, including unsaved edits. Choose a player executable and an unused output directory whose parent exists. The **Standalone** profile checks the project and its runtime assets. The **Checked** profile also runs the packaged player's project check before installation. The Export dock reports progress and records the last successful package. Use **Run** to launch that package.
 

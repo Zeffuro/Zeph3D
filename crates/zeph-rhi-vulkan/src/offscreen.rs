@@ -303,6 +303,7 @@ impl VulkanOffscreen {
             Destination::Retain
         };
         let target = DrawTarget {
+            overlay: None,
             ascii: resources.ascii.as_ref().map(|pass| AsciiOutput {
                 image: resources.color.handle,
                 view: resources.color.view,

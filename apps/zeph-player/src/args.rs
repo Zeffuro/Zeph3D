@@ -22,6 +22,7 @@ pub(super) const HELP: &str = "Zeph3D Player
   --overview             Include a labeled thumbnail sheet with --capture-all
   --capture-tick N       Capture after N fixed updates (0 to 3600, default 0)
   --capture-size WxH     Image capture size (default 960x600, maximum 4096 per side)
+  --size WxH             Window or headless benchmark size in pixels
   --ascii                Render colored ASCII glyphs in live playback or PNG captures
   --ascii-depth          Choose glyphs by camera depth, using scene color as ink
   --debug-colliders      Start physics scenes with collider outlines
@@ -37,6 +38,7 @@ pub(super) const HELP: &str = "Zeph3D Player
   --frames COUNT         Render COUNT frames per scene at fixed steps and exit
   --headless             Time a fixed-step scene without a window or color readback
   --gpu-timing           Measure GPU frame passes or the passes of one HDR capture
+  --stats                Show live performance statistics on startup (F3 toggles)
   --timings-json FILE    Save per-frame samples (requires --frames and --gpu-timing)
   --texture-rgba8        Use RGBA8 when uploading Basis textures
   --validation           Enable the backend's graphics validation where available
@@ -96,6 +98,7 @@ pub(super) struct Args {
     pub overview: bool,
     pub capture_tick: Option<u32>,
     pub capture_size: Option<Extent>,
+    pub render_size: Option<Extent>,
     pub ascii: Option<ascii::Source>,
     pub collider_debug: bool,
     pub paused: bool,
@@ -103,6 +106,7 @@ pub(super) struct Args {
     pub frames: Option<NonZeroU32>,
     pub graphics: Options,
     pub ray_shadows: bool,
+    pub stats: bool,
     pub timing_output: Option<PathBuf>,
     pub texture_rgba8: bool,
     pub lighting: LightingOverrides,
@@ -138,6 +142,7 @@ impl Args {
             overview: false,
             capture_tick: None,
             capture_size: None,
+            render_size: None,
             ascii: None,
             collider_debug: false,
             paused: false,
@@ -145,6 +150,7 @@ impl Args {
             frames: None,
             graphics: Options::default(),
             ray_shadows: false,
+            stats: false,
             timing_output: None,
             texture_rgba8: false,
             lighting: LightingOverrides::default(),
@@ -266,15 +272,22 @@ impl Args {
                             .context("--capture-tick expects an integer from 0 to 3600")?,
                     );
                 }
-                Some("--capture-size") => {
+                Some(flag_name @ ("--capture-size" | "--size")) => {
                     let size = value()?;
                     let dimensions = size.to_str().and_then(|size| size.split_once('x'));
                     let parse =
                         |value: &str| value.parse::<u32>().ok().filter(|v| (1..=4096).contains(v));
                     let (width, height) = dimensions
                         .and_then(|(width, height)| Some((parse(width)?, parse(height)?)))
-                        .context("--capture-size expects WxH with dimensions from 1 to 4096")?;
-                    options.capture_size = Some(Extent { width, height });
+                        .with_context(|| {
+                            format!("{flag_name} expects WxH with dimensions from 1 to 4096")
+                        })?;
+                    let size = Some(Extent { width, height });
+                    if flag_name == "--size" {
+                        options.render_size = size;
+                    } else {
+                        options.capture_size = size;
+                    }
                 }
                 Some("--ascii") => options.ascii = Some(ascii::Source::Color),
                 Some("--ascii-depth") => options.ascii = Some(ascii::Source::Depth),
@@ -335,6 +348,7 @@ impl Args {
                 }
                 Some("--gpu-timing") => options.graphics.gpu_timing = true,
                 Some("--ray-shadows") => options.ray_shadows = true,
+                Some("--stats") => options.stats = true,
                 Some("--tracy-wait-ms") => {
                     #[cfg(feature = "tracy")]
                     {
@@ -593,6 +607,19 @@ impl Args {
                 "--ray-shadows requires --aa taa and an offscreen scene capture, sequence, or benchmark"
             );
         }
+        let render = !options.list_scenes
+            && !options.check_project
+            && options.capture.is_none()
+            && options.animation_events.is_none()
+            && options.input_replay.is_none();
+        ensure!(
+            !options.stats || (render && !options.headless),
+            "--stats requires a player window"
+        );
+        ensure!(
+            options.render_size.is_none() || render,
+            "--size requires a player window or headless benchmark"
+        );
         #[cfg(all(feature = "gameplay-reload", debug_assertions))]
         if options.gameplay_module.is_some() {
             ensure!(
@@ -654,6 +681,39 @@ fn default_project() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_size_is_available_for_windows_and_headless_timing() -> Result<()> {
+        let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+        let expected = Some(Extent {
+            width: 2560,
+            height: 1377,
+        });
+        assert_eq!(
+            parse(&["--size", "2560x1377"])?.unwrap().render_size,
+            expected
+        );
+        assert_eq!(
+            parse(&[
+                "--headless",
+                "--scene",
+                "cube",
+                "--frames",
+                "1",
+                "--gpu-timing",
+                "--timings-json",
+                "timing.json",
+                "--size",
+                "2560x1377"
+            ])?
+            .unwrap()
+            .render_size,
+            expected,
+        );
+        assert!(parse(&["--capture", "frame.png", "--size", "2560x1377"]).is_err());
+        assert!(parse(&["--size", "4097x600"]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn animation_events_require_a_scene_and_bounded_tick_count() -> Result<()> {

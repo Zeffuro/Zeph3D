@@ -24,8 +24,11 @@ use super::{
 pub(super) mod documents;
 mod exports;
 mod recents;
+mod scene_run;
 pub(in crate::editor) mod tool_windows;
 pub(crate) use recents::default_state_directory;
+pub(super) use scene_run::SceneRunAction;
+use scene_run::SceneRunDialog;
 use tool_windows::{Operation as WindowOperation, ToolWindows};
 
 pub(crate) struct EditorApp {
@@ -40,6 +43,7 @@ pub(crate) struct EditorApp {
     document_dialog: Option<documents::Dialog>,
     recent_projects: recents::RecentProjects,
     close_after_export: bool,
+    scene_run_dialog: Option<SceneRunDialog>,
 }
 
 impl EditorApp {
@@ -78,6 +82,7 @@ impl EditorApp {
             document_dialog: None,
             recent_projects: recents::RecentProjects::load(state_directory),
             close_after_export: false,
+            scene_run_dialog: None,
         };
         app.record_recent_project();
         app.sync_extension_panels();
@@ -187,7 +192,13 @@ impl eframe::App for EditorApp {
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ui, |ui| {
-                self.editor.project_header(ui, self.viewport_focused)
+                ui.horizontal_wrapped(|ui| {
+                    let show_error = self.editor.project_header(ui, self.viewport_focused);
+                    ui.separator();
+                    ui.menu_button("External Run", |ui| self.scene_run_menu(ui));
+                    show_error
+                })
+                .inner
             })
             .inner;
         if show_error {
@@ -312,9 +323,13 @@ impl eframe::App for EditorApp {
         if self.editor.show_component_migration(ui.ctx()) {
             return;
         }
+        if self.show_scene_run_dialog(ui.ctx()) {
+            return;
+        }
         self.editor.handle_shortcut(ui.ctx());
         self.editor.action_palette(ui);
         self.editor.keymap.show(ui.ctx());
+        self.dispatch_scene_run_action(ui.ctx());
     }
 
     fn on_exit(&mut self) {
@@ -455,6 +470,8 @@ impl EditorApp {
                         self.editor.action_button(ui, action);
                     }
                 });
+                ui.separator();
+                self.scene_run_menu(ui);
             });
             main_menu(ui, "Tools", |ui| {
                 self.editor.action_button(ui, FIND);
