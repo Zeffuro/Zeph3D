@@ -208,10 +208,7 @@ impl Geometry {
                 "glTF colors must match the vertex count"
             );
             for (vertex, color) in vertices.iter_mut().zip(colors) {
-                ensure!(
-                    color.iter().all(|value| (0.0..=1.0).contains(value)),
-                    "glTF vertex color outside 0..=1"
-                );
+                let color = crate::gltf_color::clamp_vertex_color(color)?;
                 vertex.vertex.color = if material.slot.is_some() {
                     color
                 } else {

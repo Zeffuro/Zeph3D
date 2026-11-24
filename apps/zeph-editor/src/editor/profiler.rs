@@ -3,12 +3,15 @@ use std::{
     cell::OnceCell,
     collections::{VecDeque, hash_map::RandomState},
     hash::BuildHasher,
+    time::Instant,
 };
 
 use serde::Serialize;
 use zeph_rhi::graph::CompiledGraph;
 
+mod console;
 mod memory;
+mod overview;
 mod render_graph;
 mod view;
 
@@ -93,6 +96,8 @@ struct Log {
     truncated: bool,
     #[serde(skip)]
     overflow_hash: Option<u64>,
+    #[serde(skip)]
+    recorded: Instant,
 }
 
 #[derive(Serialize)]
@@ -151,10 +156,12 @@ struct PreviousMessage {
 pub(super) struct Profiler {
     enabled: bool,
     active: bool,
+    page: view::Page,
     next_id: u64,
     samples: VecDeque<Sample>,
     summary: OnceCell<TimingSummary>,
     logs: VecDeque<Log>,
+    console: console::Console,
     previous_status: Option<PreviousMessage>,
     previous_error: Option<PreviousMessage>,
     log_hasher: RandomState,
@@ -166,10 +173,12 @@ impl Default for Profiler {
         Self {
             enabled: true,
             active: false,
+            page: view::Page::Overview,
             next_id: 0,
             samples: VecDeque::new(),
             summary: OnceCell::new(),
             logs: VecDeque::new(),
+            console: console::Console::default(),
             previous_status: None,
             previous_error: None,
             log_hasher: RandomState::new(),
@@ -361,6 +370,7 @@ fn push_log(logs: &mut VecDeque<Log>, level: LogLevel, prefix: &str, overflow_ha
             message: prefix.to_owned(),
             truncated: overflow_hash.is_some(),
             overflow_hash,
+            recorded: Instant::now(),
         },
     );
 }

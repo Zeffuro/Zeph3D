@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 
-use super::Editor;
+use super::{Editor, actions::CREATE_SCENE, theme};
+use zeph_render::editing::EditCommand;
 
 pub(super) struct SceneTabs {
     ids: Vec<String>,
     reveal_active: bool,
+    new_scene: Option<NewScene>,
 }
 
 impl SceneTabs {
@@ -13,6 +15,7 @@ impl SceneTabs {
         Self {
             ids: vec![initial.to_owned()],
             reveal_active: true,
+            new_scene: None,
         }
     }
 
@@ -24,36 +27,159 @@ impl SceneTabs {
     }
 }
 
+#[derive(Default)]
+struct NewScene {
+    name: String,
+    focus: bool,
+    error: Option<String>,
+}
+
+struct DraggedScene(String);
+
+enum TabAction {
+    Activate(String),
+    Close(String),
+    Move { id: String, index: usize },
+}
+
 impl Editor {
+    pub(super) fn open_new_scene_dialog(&mut self) -> Result<()> {
+        self.ensure_scene_navigation()?;
+        self.scene_tabs.new_scene.get_or_insert_with(|| NewScene {
+            focus: true,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    pub(super) fn show_new_scene_dialog(&mut self, ctx: &egui::Context) -> Option<bool> {
+        let mut draft = self.scene_tabs.new_scene.take()?;
+        let modal = egui::Modal::new(egui::Id::new("new-scene")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.heading("New scene");
+            let label = ui.label("Name");
+            let name = ui
+                .add(
+                    egui::TextEdit::singleline(&mut draft.name)
+                        .hint_text("Untitled scene")
+                        .desired_width(ui.available_width())
+                        .char_limit(120),
+                )
+                .labelled_by(label.id);
+            if std::mem::take(&mut draft.focus) {
+                name.request_focus();
+            }
+            if let Some(error) = &draft.error {
+                ui.colored_label(theme::ERROR, error);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                    return false;
+                }
+                ui.button("Create scene").clicked()
+                    || (name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+            })
+            .inner
+        });
+        if modal.inner {
+            let name = draft.name.trim();
+            let title = if name.is_empty() {
+                "Untitled Scene"
+            } else {
+                name
+            }
+            .to_owned();
+            let project = self.session.project();
+            let id = available_id(&title, "scene", |id| {
+                project.scenes.iter().any(|scene| scene.id == id)
+            });
+            match self.invoke_action(CREATE_SCENE, Some(EditCommand::CreateScene { id, title })) {
+                Ok(()) => return Some(true),
+                Err(error) => draft.error = Some(format!("{error:#}")),
+            }
+        }
+        if !modal.should_close() {
+            self.scene_tabs.new_scene = Some(draft);
+        }
+        Some(false)
+    }
+
     pub(super) fn open_scene_tabs(&self) -> &[String] {
         &self.scene_tabs.ids
     }
 
     pub(super) fn reconcile_scene_tabs(&mut self) {
+        self.scene_browser.sync(&self.session);
+        let catalog = &self.scene_browser;
         let project = self.session.project();
-        self.scene_tabs
-            .ids
-            .retain(|id| project.scene_index(Some(id)).is_ok());
-        if project.scene_index(Some(&self.selected)).is_err() {
+        self.scene_tabs.ids.retain(|id| catalog.index(id).is_some());
+        if catalog.index(&self.selected).is_none() {
             let next = self.scene_tabs.ids.first().map_or_else(
-                || self.session.inspect().default_scene.to_owned(),
+                || {
+                    project.scenes[project.scene_index(None).expect("validated default scene")]
+                        .id
+                        .clone()
+                },
                 String::clone,
             );
             self.select(next);
         }
     }
 
-    pub(super) fn close_scene_tab(&mut self, scene: &str) -> Result<()> {
+    pub(super) fn scene_navigation_enabled(&self) -> bool {
+        !self.play.active() && !self.session.has_active_transaction()
+    }
+
+    fn ensure_scene_navigation(&self) -> Result<()> {
         self.ensure_editing()?;
         ensure!(
             !self.session.has_active_transaction(),
             "Finish or cancel the current edit first"
         );
-        let index = self
-            .open_scene_tabs()
+        Ok(())
+    }
+
+    pub(super) fn activate_scene_tab(&mut self, scene: String) -> Result<()> {
+        self.ensure_scene_navigation()?;
+        self.session.project().scene_index(Some(&scene))?;
+        self.select(scene);
+        Ok(())
+    }
+
+    pub(super) fn cycle_scene_tab(&mut self, forward: bool) -> Result<()> {
+        let current = self.open_tab_index(&self.selected)?;
+        let count = self.open_scene_tabs().len();
+        let step = if forward { 1 } else { count - 1 };
+        let target = self.open_scene_tabs()[(current + step) % count].clone();
+        self.activate_scene_tab(target)
+    }
+
+    fn open_tab_index(&self, scene: &str) -> Result<usize> {
+        self.open_scene_tabs()
             .iter()
             .position(|id| id == scene)
-            .with_context(|| format!("Scene tab {scene:?} is not open"))?;
+            .with_context(|| format!("Scene tab {scene:?} is not open"))
+    }
+
+    pub(super) fn move_scene_tab(&mut self, scene: &str, index: usize) -> Result<()> {
+        self.ensure_scene_navigation()?;
+        let from = self.open_tab_index(scene)?;
+        ensure!(
+            index < self.open_scene_tabs().len(),
+            "Scene tab index is out of range"
+        );
+        if from != index {
+            let id = self.scene_tabs.ids.remove(from);
+            self.scene_tabs.ids.insert(index, id);
+            self.scene_tabs.reveal_active |= scene == self.selected;
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_scene_tab(&mut self, scene: &str) -> Result<()> {
+        self.ensure_scene_navigation()?;
+        let index = self.open_tab_index(scene)?;
         ensure!(self.open_scene_tabs().len() > 1, "Keep one scene tab open");
         if scene == self.selected {
             let tabs = self.open_scene_tabs();
@@ -68,57 +194,213 @@ impl Editor {
     }
 
     pub(super) fn scene_tab_bar(&mut self, ui: &mut egui::Ui) {
+        self.scene_browser.sync(&self.session);
         let reveal_active = std::mem::take(&mut self.scene_tabs.reveal_active);
-        let enabled = !self.play.active() && !self.session.has_active_transaction();
+        let enabled = self.scene_navigation_enabled();
         let can_close = enabled && self.open_scene_tabs().len() > 1;
-        let project = self.session.project();
-        let mut select = None;
-        let mut close = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("scene-tabs")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for id in self.open_scene_tabs() {
-                        let Ok(index) = project.scene_index(Some(id)) else {
-                            continue;
-                        };
-                        let title = project.scenes[index].title.as_str();
-                        let active = id == &self.selected;
-                        let tab = ui.push_id(id, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let response = ui
-                                    .add_enabled(enabled, egui::Button::new(title).selected(active))
-                                    .on_hover_text(id);
-                                if !active && response.clicked() {
-                                    select = Some(id.clone());
-                                }
+        let scenes = &self.session.project().scenes;
+        let tabs = self.open_scene_tabs();
+        let mut new_scene = false;
+        let mut action = None;
+        ui.horizontal(|ui| {
+            new_scene = ui
+                .add_enabled(enabled, egui::Button::new("+").frame(false))
+                .on_hover_text("New scene")
+                .clicked();
+            ui.add_enabled_ui(enabled && tabs.len() > 1, |ui| {
+                ui.menu_button("…", |ui| {
+                    ui.set_max_width(260.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for id in tabs {
+                                let Some(index) = self.scene_browser.index(id) else {
+                                    continue;
+                                };
+                                let title = &scenes[index].title;
+                                let active = id == &self.selected;
                                 if ui
-                                    .add_enabled(can_close, egui::Button::new("×").small())
-                                    .on_hover_ui(|ui| {
-                                        ui.label(format!("Close {title}"));
-                                    })
+                                    .add(egui::Button::selectable(active, title).truncate())
+                                    .on_hover_text(id)
                                     .clicked()
                                 {
-                                    close = Some(id.clone());
+                                    if !active {
+                                        action = Some(TabAction::Activate(id.clone()));
+                                    }
+                                    ui.close();
                                 }
-                            });
+                            }
                         });
-                        if active && reveal_active {
-                            tab.response.scroll_to_me(None);
-                        }
-                    }
-                });
+                })
+                .response
+                .on_hover_text("All open scene tabs. Scroll over the tab strip to see more.");
             });
-        if let Some(id) = close {
-            if let Err(error) = self.close_scene_tab(&id) {
-                self.error = Some(format!("{error:#}"));
-            }
-        } else if let Some(id) = select {
-            self.select(id);
+            ui.style_mut().always_scroll_the_only_direction = true;
+            egui::ScrollArea::horizontal()
+                .id_salt("scene-tabs")
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        for (position, id) in tabs.iter().enumerate() {
+                            let Some(index) = self.scene_browser.index(id) else {
+                                continue;
+                            };
+                            let title = &scenes[index].title;
+                            let active = id == &self.selected;
+                            let tab = ui.push_id(id, |ui| {
+                                egui::Frame::new()
+                                    .fill(if active {
+                                        ui.visuals().panel_fill
+                                    } else {
+                                        theme::chrome(ui)
+                                    })
+                                    .inner_margin(egui::Margin::symmetric(5, 2))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let response = ui
+                                                .scope(|ui| {
+                                                    ui.set_max_width(190.0);
+                                                    ui.add_enabled(
+                                                        enabled,
+                                                        egui::Button::new(title)
+                                                            .frame(false)
+                                                            .truncate()
+                                                            .sense(egui::Sense::click_and_drag()),
+                                                    )
+                                                    .on_hover_ui(|ui| {
+                                                        ui.strong(title);
+                                                        ui.weak(format!("Scene ID · {id}"));
+                                                    })
+                                                })
+                                                .inner;
+                                            if !active && response.clicked() {
+                                                action = Some(TabAction::Activate(id.clone()));
+                                            }
+                                            if can_close {
+                                                if response.drag_started() {
+                                                    response.dnd_set_drag_payload(DraggedScene(
+                                                        id.clone(),
+                                                    ));
+                                                }
+                                                if response.middle_clicked() {
+                                                    action = Some(TabAction::Close(id.clone()));
+                                                }
+                                                response.context_menu(|ui| {
+                                                    for (label, destination) in [
+                                                        ("Move left", position.checked_sub(1)),
+                                                        (
+                                                            "Move right",
+                                                            (position + 1 < tabs.len())
+                                                                .then_some(position + 1),
+                                                        ),
+                                                    ] {
+                                                        if ui
+                                                            .add_enabled(
+                                                                destination.is_some(),
+                                                                egui::Button::new(label),
+                                                            )
+                                                            .clicked()
+                                                            && let Some(index) = destination
+                                                        {
+                                                            action = Some(TabAction::Move {
+                                                                id: id.clone(),
+                                                                index,
+                                                            });
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new("×").frame(false).small(),
+                                                    )
+                                                    .on_hover_text(format!("Close {title}"))
+                                                    .clicked()
+                                                {
+                                                    action = Some(TabAction::Close(id.clone()));
+                                                }
+                                            }
+                                        })
+                                        .response
+                                    })
+                            });
+                            let rect = tab.response.rect;
+                            if ui.is_rect_visible(rect) {
+                                let stroke = if active {
+                                    egui::Stroke::new(2.0, theme::ACCENT)
+                                } else {
+                                    ui.visuals().widgets.noninteractive.bg_stroke
+                                };
+                                ui.painter().line_segment(
+                                    [rect.left_bottom(), rect.right_bottom()],
+                                    stroke,
+                                );
+                            }
+                            if enabled
+                                && let Some(pointer) = ui.ctx().pointer_hover_pos()
+                                && let Some(payload) =
+                                    tab.inner.response.dnd_hover_payload::<DraggedScene>()
+                                && payload.0 != *id
+                            {
+                                let after = pointer.x > rect.center().x;
+                                let edge = if after { rect.right() } else { rect.left() };
+                                ui.painter().vline(
+                                    edge,
+                                    rect.y_range(),
+                                    egui::Stroke::new(2.0, theme::ACCENT),
+                                );
+                                if let Some(payload) =
+                                    tab.inner.response.dnd_release_payload::<DraggedScene>()
+                                    && let Some(from) = tabs.iter().position(|id| id == &payload.0)
+                                {
+                                    let insertion = position + usize::from(after);
+                                    let index = insertion - usize::from(from < insertion);
+                                    action = Some(TabAction::Move {
+                                        id: payload.0.clone(),
+                                        index,
+                                    });
+                                }
+                            }
+                            if active && reveal_active {
+                                tab.response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        }
+                    });
+                });
+        });
+        if new_scene && let Err(error) = self.open_new_scene_dialog() {
+            self.error = Some(format!("{error:#}"));
+        }
+        let result = match action {
+            Some(TabAction::Activate(id)) => self.activate_scene_tab(id),
+            Some(TabAction::Close(id)) => self.close_scene_tab(&id),
+            Some(TabAction::Move { id, index }) => self.move_scene_tab(&id, index),
+            None => Ok(()),
+        };
+        if let Err(error) = result {
+            self.error = Some(format!("{error:#}"));
         }
     }
+}
+
+pub(super) fn available_id(title: &str, fallback: &str, exists: impl Fn(&str) -> bool) -> String {
+    let stem = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    let stem = if stem.is_empty() { fallback } else { &stem };
+    if !exists(stem) {
+        return stem.to_owned();
+    }
+    (2..)
+        .map(|number| format!("{stem}-{number}"))
+        .find(|id| !exists(id))
+        .expect("a project has finitely many IDs")
 }
 
 #[cfg(test)]
@@ -188,6 +470,40 @@ mod tests {
         editor.close_scene_tab("first")?;
         assert_eq!(editor.selected, "second");
         assert_eq!(editor.open_scene_tabs(), ["second"]);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_tabs_preserves_the_active_dirty_document_and_close_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut editor = editor(root.path())?;
+        editor.activate_scene_tab("second".into())?;
+        editor.activate_scene_tab("third".into())?;
+        editor.apply_edit(EditCommand::SetSceneTitle {
+            scene: "third".into(),
+            title: "Unsaved".into(),
+        })?;
+        let revision = editor.session.revision();
+
+        editor.move_scene_tab("third", 0)?;
+        assert_eq!(editor.open_scene_tabs(), ["third", "first", "second"]);
+        assert_eq!(editor.selected, "third");
+        editor.cycle_scene_tab(false)?;
+        assert_eq!(editor.selected, "second");
+        editor.cycle_scene_tab(true)?;
+        assert_eq!(editor.selected, "third");
+        assert!(editor.move_scene_tab("third", 3).is_err());
+        assert!(editor.move_scene_tab("missing", 0).is_err());
+        editor.session.begin_transaction()?;
+        assert!(editor.move_scene_tab("third", 1).is_err());
+        editor.session.cancel_transaction()?;
+        editor.close_scene_tab("third")?;
+        assert_eq!(editor.selected, "first");
+        assert_eq!(editor.session.revision(), revision);
+        assert!(editor.session.is_dirty());
+        assert!(editor.session.can_undo());
+        editor.activate_scene_tab("third".into())?;
+        assert_eq!(editor.title, "Unsaved");
         Ok(())
     }
 

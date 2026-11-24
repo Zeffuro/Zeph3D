@@ -9,7 +9,7 @@ use crate::{
     ascii::AsciiResolve,
     attachments::color_attachment,
     fxaa::Fxaa,
-    timing::{Timing, lighting_query_indices},
+    timing::Timing,
     visibility::{IndexedGeometry, Visibility},
     weighted,
 };
@@ -39,6 +39,7 @@ pub(crate) struct LightingOutput<'a> {
     pub fxaa: Option<&'a Fxaa>,
     pub temporal: Option<&'a HdrTemporalPass<'a>>,
     pub cull: Option<&'a Visibility>,
+    pub ray_shadows: bool,
 }
 
 impl Lighting {
@@ -54,6 +55,7 @@ impl Lighting {
             fxaa,
             temporal,
             cull,
+            ray_shadows,
         }: LightingOutput<'_>,
         frame: Frame<'_>,
         geometry: Option<FrameGeometry<'_>>,
@@ -107,7 +109,7 @@ impl Lighting {
         } else {
             local.map_or(shade_group, |local| local.shade_group(atlas.is_some()))
         };
-        let timing = frame_timing.map(|timing| (timing, lighting_query_indices(lighting)));
+        let timing = frame_timing.map(|timing| (timing, timing.lighting_query_indices(lighting)));
         let shade_weighted = weighted.filter(|_| temporal.is_none());
         let world_guides = self
             .world_guides
@@ -329,9 +331,20 @@ impl Lighting {
                             None,
                             wgpu::Color::TRANSPARENT,
                         )),
-                        Some(depth_attachment(&surface.depth, wgpu::StoreOp::Discard)),
+                        Some(depth_attachment(
+                            &surface.depth,
+                            if ray_shadows {
+                                wgpu::StoreOp::Store
+                            } else {
+                                wgpu::StoreOp::Discard
+                            },
+                        )),
                         None,
                     )
+                }
+                LightingStage::RayShadowMask => {
+                    self.encode_ray_shadows(encoder);
+                    continue;
                 }
                 LightingStage::Ascii => {
                     ascii.expect("prepared ASCII resolve").encode(encoder);

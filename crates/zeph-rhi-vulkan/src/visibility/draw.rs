@@ -92,13 +92,7 @@ impl IndexedDraw<'_> {
                 let geometry = self.geometry.as_ref().expect("plain indexed geometry");
                 geometry.bind(device, cmd);
                 bind_view(device, cmd, pipeline, self.view.clip_from_world());
-                geometry.draw(
-                    device,
-                    cmd,
-                    0,
-                    0,
-                    geometry.mesh.source.indices().len() as u32,
-                );
+                geometry.draw(device, cmd, 0, 0, geometry.mesh.source.index_count() as u32);
             }
             IndexedStyle::Material {
                 draws,

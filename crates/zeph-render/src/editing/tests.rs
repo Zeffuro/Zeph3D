@@ -60,6 +60,10 @@ fn undo_and_redo_preserve_exact_values_and_edit_runtime() -> Result<()> {
             scene: "beacon".into(),
             title: "Edited Beacon".into(),
         },
+        EditCommand::SetSceneFolder {
+            scene: "beacon".into(),
+            folder: Some("Worlds/City".into()),
+        },
         EditCommand::SetSceneBackground {
             scene: "beacon".into(),
             color: [0.2, 0.3, -0.0],

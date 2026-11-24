@@ -17,12 +17,14 @@ use zeph_render::editing::{EditCommand, EntityPropertyEdit};
 use super::number_drag::{self, DragSample, NumberDrag, NumberField};
 use super::{InspectorAssets, InspectorEdit, InspectorMode, MIXED, SelectionView, section};
 
+mod picker;
 mod references;
 
 use references::{ReferencePicker, ReferenceSource};
 
 #[derive(Default)]
 pub(super) struct ComponentInspector {
+    add_query: String,
     invalid: Option<(FieldKey, NumberError)>,
     references: ReferencePicker,
 }
@@ -97,7 +99,6 @@ impl ComponentInspector {
             mesh_assets: assets.meshes,
         };
         let mut command = None;
-        let mut available = Vec::new();
         for descriptor in descriptors() {
             let show_all = matches_type(filter, descriptor) || matches_name(filter, "component");
             let widget = assets
@@ -112,8 +113,7 @@ impl ComponentInspector {
                 || field_match
                 || widget.is_some()
                 || matches_name(filter, "remove component");
-            let show_available = show_all || field_match || matches_name(filter, "add component");
-            if !show_attached && !show_available {
+            if !show_attached {
                 continue;
             }
 
@@ -129,45 +129,22 @@ impl ComponentInspector {
                 }
             }
             if attached.is_empty() {
-                if show_available && !blocked {
-                    available.push(descriptor);
-                }
                 continue;
             }
-            if show_attached || (show_available && attached.len() != selection.entities.len()) {
-                let component = AttachedComponent {
-                    descriptor,
-                    records: attached,
-                    blocked,
-                    show_all,
-                    widget,
-                };
-                let edit = ui
-                    .push_id(descriptor.id, |ui| {
-                        section(ui, descriptor.label, |ui| {
-                            self.attached(ui, filter, selection, component, &mut controls)
-                        })
+            let component = AttachedComponent {
+                descriptor,
+                records: attached,
+                blocked,
+                show_all,
+                widget,
+            };
+            let edit = ui
+                .push_id(descriptor.id, |ui| {
+                    section(ui, descriptor.label, |ui| {
+                        self.attached(ui, filter, selection, component, &mut controls)
                     })
-                    .inner;
-                command = edit.or(command);
-            }
-        }
-        if !available.is_empty() {
-            let edit = section(ui, "Add Component", |ui| {
-                for descriptor in available {
-                    if ui
-                        .add_enabled(controls.idle(), egui::Button::new(descriptor.label))
-                        .clicked()
-                    {
-                        return Some(InspectorEdit::Apply(presence_edit(
-                            selection,
-                            descriptor.id,
-                            true,
-                        )));
-                    }
-                }
-                None
-            });
+                })
+                .inner;
             command = edit.or(command);
         }
         unavailable(ui, filter, selection, !controls.idle())

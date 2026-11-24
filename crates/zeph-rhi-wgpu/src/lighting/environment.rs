@@ -86,6 +86,7 @@ impl Lighting {
                 view,
                 &self.environment_sampler,
                 &self.environment_brdf,
+                self.ray_mask(),
             )
         })?;
         if let Some(environment) = &mut self.imported_environment

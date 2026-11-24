@@ -1,0 +1,65 @@
+use glam::{DVec3, Vec3};
+use zeph_rhi::Extent;
+use zeph_scene::EntityId;
+
+use crate::{
+    materials::View,
+    picking::{cursor_ndc, depth_at, unproject},
+};
+
+use super::AuthoredIndexed;
+
+impl AuthoredIndexed {
+    pub(crate) fn pick(&self, camera: View, extent: Extent, cursor: [f64; 2]) -> Option<EntityId> {
+        let ndc = cursor_ndc(extent, cursor)?;
+        let inverse = camera.clip.as_dmat4().inverse();
+        let origin = unproject(inverse, ndc, 1.0)?;
+        let direction = unproject(inverse, ndc, 0.5)? - origin;
+        let indices = self.mesh.wide_indices()?;
+        let vertices = self.mesh.material_vertices()?;
+        let mut best = 0.0;
+        let mut entity = None;
+        for pick in &self.picks {
+            let [x, y, z, half] = pick.instance.center_half_size;
+            let center = Vec3::new(x, y, z);
+            if !hits_box(origin, direction, center.as_dvec3(), f64::from(half)) {
+                continue;
+            }
+            for triangle in indices[pick.indices.clone()].as_chunks::<3>().0 {
+                let points = triangle.map(|index| {
+                    center + Vec3::from_array(vertices[index as usize].position) * half
+                });
+                if vertices[triangle[0] as usize].surface[3] == 1.0 && !camera.front_face(points) {
+                    continue;
+                }
+                if let Some(depth) =
+                    depth_at(points.map(|point| camera.clip * point.extend(1.0)), ndc)
+                    && depth > best
+                {
+                    best = depth;
+                    entity = Some(pick.entity);
+                }
+            }
+        }
+        entity
+    }
+}
+
+fn hits_box(origin: DVec3, direction: DVec3, center: DVec3, half: f64) -> bool {
+    let mut entry = 0.0_f64;
+    let mut exit = f64::INFINITY;
+    let delta = (center - origin).to_array();
+    for (delta, speed) in delta.into_iter().zip(direction.to_array()) {
+        if speed == 0.0 {
+            if delta.abs() > half {
+                return false;
+            }
+        } else {
+            let a = (delta - half) / speed;
+            let b = (delta + half) / speed;
+            entry = entry.max(a.min(b));
+            exit = exit.min(a.max(b));
+        }
+    }
+    entry <= exit
+}

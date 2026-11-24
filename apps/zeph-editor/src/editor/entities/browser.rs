@@ -5,6 +5,7 @@ use zeph_render::{EntityEditorState, EntityScene};
 use super::{ACCENT, EntityEditor, MUTED};
 
 mod pointer;
+mod row;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -15,7 +16,11 @@ pub(super) use pointer::RowDrag;
 enum RowAction {
     Select(String),
     Toggle(usize),
+    AddChild(String),
     BeginRename(String),
+    Duplicate(String),
+    Copy(String),
+    Delete(String),
     EndRename,
     Rename {
         entity: String,
@@ -30,6 +35,18 @@ enum RowAction {
         parent: Option<String>,
         mode: ReparentMode,
     },
+}
+
+pub enum HierarchyAction {
+    Edit(Box<EditCommand>),
+    Copy(String),
+    PasteAtRoot,
+}
+
+impl HierarchyAction {
+    fn edit(command: EditCommand) -> Self {
+        Self::Edit(Box::new(command))
+    }
 }
 
 pub(super) struct InlineRename {
@@ -130,7 +147,7 @@ impl EntityEditor {
         ui: &mut egui::Ui,
         scene_id: &str,
         scene: &EntityScene,
-    ) -> Option<EditCommand> {
+    ) -> Option<HierarchyAction> {
         #[cfg(test)]
         {
             self.rows_drawn = 0..0;
@@ -138,20 +155,29 @@ impl EntityEditor {
         self.hierarchy_focus = None;
         self.ensure_scene(scene_id, scene);
         let mut pointer = PointerFrame::read(ui, self.hierarchy_drag.take(), &self.tree.drag_scope);
-        let root = ui
-            .heading("Entities")
-            .on_hover_text("Drop here to move an entity to the root and Keep World. Hold Alt when dropping to Keep Local.");
-        if let Some(frame) = &mut pointer {
-            frame.row(
-                root.rect.intersect(ui.clip_rect()),
-                None,
-                &self.tree.drag_scope,
-                false,
-            );
-        }
-        let add = ui
+        let mut paste_at_root = false;
+        let (add_root, add_child) = ui
             .horizontal_wrapped(|ui| {
-                let root = ui.button("Add root").clicked();
+                let root = ui
+                    .push_id(("hierarchy-root", scene_id), |ui| ui.button("Add root"))
+                    .inner
+                    .on_hover_text(
+                        "Add a root entity. Drop here to move an entity to the scene root and Keep World. Hold Alt to Keep Local.",
+                    );
+                root.context_menu(|ui| {
+                    if ui.button("Paste at scene root").clicked() {
+                        paste_at_root = true;
+                        ui.close();
+                    }
+                });
+                if let Some(frame) = &mut pointer {
+                    frame.row(
+                        root.rect.intersect(ui.clip_rect()),
+                        None,
+                        &self.tree.drag_scope,
+                        false,
+                    );
+                }
                 let selected = self.selected();
                 let child = ui
                     .add_enabled(selected.is_some(), egui::Button::new("Add child"))
@@ -169,15 +195,18 @@ impl EntityEditor {
                     self.select_entity(scene_id, scene, None, false);
                     ui.ctx().request_repaint();
                 }
-                (root, child)
+                (root.clicked(), child)
             })
             .inner;
-        if add.0 || add.1 {
-            let parent = self.selected().filter(|_| add.1).map(str::to_owned);
-            return Some(EditCommand::CreateEntity {
+        if paste_at_root {
+            return Some(HierarchyAction::PasteAtRoot);
+        }
+        if add_root || add_child {
+            let parent = self.selected().filter(|_| add_child).map(str::to_owned);
+            return Some(HierarchyAction::edit(EditCommand::CreateEntity {
                 scene: scene_id.to_owned(),
                 entity: self.new_entity(parent),
-            });
+            }));
         }
         let notice = ui.make_persistent_id(("hierarchy-drop-error", scene_id));
         if let Some(message) = ui.data(|data| data.get_temp::<String>(notice)) {
@@ -221,6 +250,8 @@ impl EntityEditor {
         let reveal = self.reveal.take().and_then(|id| self.tree.row_index(&id));
         let row_height = ui.spacing().interact_size.y.max(22.0);
         let mut rename = self.rename.take().filter(|_| ui.is_enabled());
+        // Keep the scrollbar hit area clear of the row controls.
+        ui.spacing_mut().scroll.floating = false;
         let output = egui::ScrollArea::vertical()
             .id_salt(("entity-tree", scene_id))
             .animated(false)
@@ -240,7 +271,7 @@ impl EntityEditor {
                 let mut action = None;
                 for row in &self.tree.rows()[visible] {
                     if let Some(event) =
-                        self.show_row(ui, *row, row_height, &mut rename, pointer.as_mut())
+                        self.show_row(ui, scene, *row, row_height, &mut rename, pointer.as_mut())
                     {
                         action = Some(event);
                     }
@@ -274,24 +305,43 @@ impl EntityEditor {
                     self.select_row(scene, &id, modifiers.command, modifiers.shift);
                 }
                 RowAction::Toggle(node) => self.tree.toggle(node),
+                RowAction::AddChild(parent) => {
+                    return Some(HierarchyAction::edit(EditCommand::CreateEntity {
+                        scene: scene_id.to_owned(),
+                        entity: self.new_entity(Some(parent)),
+                    }));
+                }
                 RowAction::EndRename => {}
                 RowAction::BeginRename(id) => {
                     self.select_row(scene, &id, false, false);
                     self.begin_rename(id);
                 }
                 RowAction::Rename { entity, name } => {
-                    return Some(EditCommand::RenameEntity {
+                    return Some(HierarchyAction::edit(EditCommand::RenameEntity {
                         scene: scene_id.to_owned(),
                         entity,
                         name,
-                    });
+                    }));
+                }
+                RowAction::Duplicate(entity) => {
+                    return Some(HierarchyAction::edit(EditCommand::DuplicateEntities {
+                        scene: scene_id.to_owned(),
+                        entities: vec![entity],
+                    }));
+                }
+                RowAction::Copy(entity) => return Some(HierarchyAction::Copy(entity)),
+                RowAction::Delete(entity) => {
+                    return Some(HierarchyAction::edit(EditCommand::DeleteEntity {
+                        scene: scene_id.to_owned(),
+                        entity,
+                    }));
                 }
                 RowAction::SetEditorState { entity, state } => {
-                    return Some(EditCommand::SetEntityEditorState {
+                    return Some(HierarchyAction::edit(EditCommand::SetEntityEditorState {
                         scene: scene_id.to_owned(),
                         entity,
                         state,
-                    });
+                    }));
                 }
                 RowAction::Reparent {
                     entity,
@@ -299,139 +349,17 @@ impl EntityEditor {
                     mode,
                 } => {
                     ui.data_mut(|data| data.remove::<String>(notice));
-                    return Some(EditCommand::ReparentEntity {
+                    return Some(HierarchyAction::edit(EditCommand::ReparentEntity {
                         scene: scene_id.to_owned(),
                         entity,
                         parent,
                         mode,
-                    });
+                    }));
                 }
             }
             ui.ctx().request_repaint();
         }
         None
-    }
-
-    fn show_row(
-        &self,
-        ui: &mut egui::Ui,
-        row: super::tree::Row,
-        height: f32,
-        rename: &mut Option<InlineRename>,
-        pointer: Option<&mut PointerFrame>,
-    ) -> Option<RowAction> {
-        let id = self.tree.id(row.node);
-        let name = self.tree.name(row.node);
-        let active = self.selected() == Some(id);
-        let selected = self.active_selection().is_some_and(|set| set.contains(id));
-        let state = self.tree.editor_state(row.node);
-        let inherited = self.tree.inherited_hidden(row.node);
-        let hidden = state.hidden || inherited;
-        ui.push_id(id, |ui| {
-            ui.horizontal(|ui| {
-                let buttons = state::row_controls_width(ui);
-                let indent = (ui.available_width() - buttons - 70.0).max(0.0);
-                ui.add_space((14.0 * row.depth as f32).min(indent));
-                if self.tree.has_children(row.node) && !self.tree.filtered() {
-                    let collapsed = self.tree.is_collapsed(row.node);
-                    if ui
-                        .add_sized(
-                            [20.0, height],
-                            egui::Button::new(if collapsed { "+" } else { "−" }),
-                        )
-                        .on_hover_text(if collapsed { "Expand" } else { "Collapse" })
-                        .clicked()
-                    {
-                        return Some(RowAction::Toggle(row.node));
-                    }
-                } else {
-                    ui.add_space(20.0 + ui.spacing().item_spacing.x);
-                }
-                if let Some(draft) = rename.as_mut().filter(|draft| draft.entity == id) {
-                    return draft.show(ui, height).and_then(|end| {
-                        let draft = rename.take().unwrap();
-                        match end {
-                            RenameEnd::Confirm if draft.name != draft.original => {
-                                Some(RowAction::Rename {
-                                    entity: draft.entity,
-                                    name: draft.name,
-                                })
-                            }
-                            RenameEnd::Confirm | RenameEnd::Cancel => Some(RowAction::EndRename),
-                            RenameEnd::Blur => None,
-                        }
-                    });
-                }
-                let mut label = RichText::new(name);
-                if active || hidden || state.locked {
-                    let mut color = if active { ACCENT } else { ui.visuals().text_color() };
-                    if hidden || state.locked {
-                        color = color.gamma_multiply(0.62);
-                    }
-                    label = label.color(color);
-                }
-                if active {
-                    label = label.strong();
-                }
-                let response = ui
-                    .add_sized(
-                        [(ui.available_width() - buttons).max(0.0), height],
-                        egui::Button::new(label)
-                            .truncate()
-                            .selected(selected)
-                            .sense(if state.locked {
-                                egui::Sense::hover()
-                            } else {
-                                egui::Sense::click_and_drag()
-                            }),
-                    )
-                    .on_hover_ui(|ui| {
-                        ui.label(name);
-                        ui.monospace(id);
-                        if let Some(visibility) = state::visibility_status(state.hidden, inherited) {
-                            ui.label(visibility);
-                        }
-                        if state.locked {
-                            ui.label("Locked for selection");
-                        } else {
-                            ui.label(
-                                "Drop to parent and Keep World. Hold Alt when dropping to Keep Local.",
-                            );
-                        }
-                    });
-                if let Some(frame) = pointer {
-                    frame.row(
-                        response.rect.intersect(ui.clip_rect()),
-                        Some(row.node),
-                        &self.tree.drag_scope,
-                        !state.locked,
-                    );
-                }
-                if let Some(state) = state::row_controls(ui, height, state, inherited) {
-                    return Some(RowAction::SetEditorState {
-                        entity: id.to_owned(),
-                        state,
-                    });
-                }
-                if state.locked {
-                    return None;
-                }
-                let mut begin_rename = false;
-                response.context_menu(|ui| {
-                    if ui.button("Rename").clicked() {
-                        begin_rename = true;
-                        ui.close();
-                    }
-                });
-                if begin_rename {
-                    Some(RowAction::BeginRename(id.to_owned()))
-                } else {
-                    response.clicked().then(|| RowAction::Select(id.to_owned()))
-                }
-            })
-            .inner
-        })
-        .inner
     }
 
     fn navigate(&mut self, ui: &mut egui::Ui, focus: &egui::Response, scene: &EntityScene) {

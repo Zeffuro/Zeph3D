@@ -5,12 +5,16 @@ use anyhow::{Result, ensure};
 use crate::MAX_VERTICES;
 
 use super::{
-    MAX_RESIDENT_VISIBILITY_INSTANCES, MeshVertices, ResidentVisibilityInstances,
-    VisibilityInstance, VisibilityMesh,
+    MAX_RESIDENT_VISIBILITY_INSTANCES, MeshData, MeshVertices, ResidentVisibilityInstances,
+    VisibilityInstance, VisibilityMaterialVertex, VisibilityMesh,
     lod::{LEVELS, MeshLodLayout},
 };
 
 pub const MAX_VISIBILITY_MESH_GROUPS: usize = 32;
+pub const MAX_AUTHORED_GROUPS: usize = 10_000;
+pub const MAX_AUTHORED_DRAW_COUNT: usize = 65_536;
+pub const MAX_AUTHORED_INDEX_COUNT: usize = 8_000_000;
+pub const MAX_AUTHORED_VERTEX_BYTES: usize = 224 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(super) struct MeshGroups {
@@ -22,6 +26,67 @@ pub(super) struct MeshGroups {
 }
 
 impl VisibilityMesh {
+    pub fn new_authored(
+        vertices: Vec<VisibilityMaterialVertex>,
+        indices: Vec<u32>,
+        draw_groups: Vec<Vec<u32>>,
+    ) -> Result<Self> {
+        validate_authored_group_count(draw_groups.len())?;
+        ensure!(
+            !vertices.is_empty()
+                && vertices.len()
+                    <= MAX_AUTHORED_VERTEX_BYTES / size_of::<VisibilityMaterialVertex>(),
+            "authored indexed vertices exceed the {MAX_AUTHORED_VERTEX_BYTES}-byte limit"
+        );
+        ensure!(
+            !indices.is_empty() && indices.len() <= MAX_AUTHORED_INDEX_COUNT,
+            "authored geometry requires at most {MAX_AUTHORED_INDEX_COUNT} indices"
+        );
+        let draws = draw_groups.iter().map(Vec::len).sum::<usize>();
+        ensure!(
+            draws <= MAX_AUTHORED_DRAW_COUNT,
+            "too many authored indexed draws"
+        );
+        let mut draw_ends = Vec::with_capacity(draw_groups.len());
+        let mut draw_counts = Vec::with_capacity(draws);
+        for counts in draw_groups {
+            ensure!(
+                !counts.is_empty()
+                    && counts
+                        .iter()
+                        .all(|count| *count > 0 && count.is_multiple_of(3)),
+                "each authored geometry group requires triangle draws"
+            );
+            draw_counts.extend(counts);
+            draw_ends.push(draw_counts.len() as u32);
+        }
+        ensure!(
+            draw_counts.iter().copied().map(u64::from).sum::<u64>() == indices.len() as u64,
+            "authored indexed draws must cover the mesh"
+        );
+        ensure!(
+            indices
+                .iter()
+                .all(|&index| (index as usize) < vertices.len()),
+            "authored mesh index is outside the vertex stream"
+        );
+        Self::validate_material_vertices(&vertices)?;
+        let base_index_count = indices.len();
+        Ok(Self(Arc::new(MeshData {
+            vertices: MeshVertices::Material(vertices),
+            indices: Vec::new(),
+            authored_indices: Some(indices),
+            lods: MeshLodLayout::default(),
+            groups: Some(MeshGroups {
+                draw_ends: draw_ends.into(),
+                draw_counts: draw_counts.into(),
+                base_index_count,
+                lods: Box::default(),
+                levels: 1,
+            }),
+        })))
+    }
+
     pub fn new_grouped(parts: Vec<(Self, Vec<u32>)>) -> Result<Self> {
         validate_group_count(parts.len())?;
         let base_index_count = parts
@@ -119,6 +184,15 @@ impl VisibilityMesh {
 impl ResidentVisibilityInstances {
     pub fn new_grouped(groups: Vec<Vec<VisibilityInstance>>, moving: bool) -> Result<Self> {
         validate_group_count(groups.len())?;
+        Self::pack_groups(groups, moving)
+    }
+
+    pub fn new_authored_groups(groups: Vec<Vec<VisibilityInstance>>) -> Result<Self> {
+        validate_authored_group_count(groups.len())?;
+        Self::pack_groups(groups, false)
+    }
+
+    fn pack_groups(groups: Vec<Vec<VisibilityInstance>>, moving: bool) -> Result<Self> {
         let count = groups.iter().map(Vec::len).sum();
         ensure!(
             count <= MAX_RESIDENT_VISIBILITY_INSTANCES,
@@ -151,24 +225,50 @@ impl ResidentVisibilityInstances {
     /// Without a list, return ranges in the original resident buffer.
     pub fn group_ranges(&self, ids: Option<&[u32]>) -> Option<VisibilityGroupRanges> {
         let group_ends = self.group_ends.as_ref()?;
+        let compact_end = |end| ids.map_or(end, |ids| ids.partition_point(|&id| id < end) as u32);
+        if group_ends.len() > MAX_VISIBILITY_MESH_GROUPS {
+            return Some(VisibilityGroupRanges {
+                ends: GroupEnds::Wide(group_ends.iter().copied().map(compact_end).collect()),
+            });
+        }
         let mut ends = [0; MAX_VISIBILITY_MESH_GROUPS];
         for (slot, &end) in ends.iter_mut().zip(group_ends.iter()) {
-            *slot = ids.map_or(end, |ids| ids.partition_point(|&id| id < end) as u32);
+            *slot = compact_end(end);
         }
-        Some(VisibilityGroupRanges { ends })
+        Some(VisibilityGroupRanges {
+            ends: GroupEnds::Narrow(ends),
+        })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisibilityGroupRanges {
-    ends: [u32; MAX_VISIBILITY_MESH_GROUPS],
+    ends: GroupEnds,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GroupEnds {
+    Narrow([u32; MAX_VISIBILITY_MESH_GROUPS]),
+    Wide(Box<[u32]>),
 }
 
 impl VisibilityGroupRanges {
     pub fn range(&self, group: usize) -> Range<u32> {
-        let start = if group == 0 { 0 } else { self.ends[group - 1] };
-        start..self.ends[group]
+        let ends: &[u32] = match &self.ends {
+            GroupEnds::Narrow(ends) => ends,
+            GroupEnds::Wide(ends) => ends,
+        };
+        let start = if group == 0 { 0 } else { ends[group - 1] };
+        start..ends[group]
     }
+}
+
+fn validate_authored_group_count(count: usize) -> Result<()> {
+    ensure!(
+        (1..=MAX_AUTHORED_GROUPS).contains(&count),
+        "authored indexed visibility requires 1..={MAX_AUTHORED_GROUPS} groups"
+    );
+    Ok(())
 }
 
 fn validate_group_count(count: usize) -> Result<()> {

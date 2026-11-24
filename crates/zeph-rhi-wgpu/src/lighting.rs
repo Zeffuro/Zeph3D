@@ -1,8 +1,8 @@
 use anyhow::Result;
 use zeph_rhi::{
     Draw, ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS, ENVIRONMENT_WIDTH, Extent,
-    LIGHTING_SHADER, LightingFrame, LightingUniforms, LightingVertex, MAX_LIGHTING_VERTICES,
-    SHADOW_SIZE, TONEMAP_SHADER, environment_bytes,
+    LightingFrame, LightingUniforms, LightingVertex, MAX_LIGHTING_VERTICES, SHADOW_SIZE,
+    TONEMAP_SHADER, environment_bytes,
 };
 
 mod bloom;
@@ -14,6 +14,7 @@ mod indexed_motion;
 mod local_shadows;
 mod materials;
 mod pipeline;
+mod ray_shadows;
 mod surface;
 mod velocity;
 use bloom::Bloom;
@@ -27,6 +28,7 @@ use local_shadows::LocalShadows;
 pub(super) use materials::DrawGeometry;
 use materials::{MaterialPass, MaterialPipelines, ShadePhase};
 use pipeline::pipeline;
+use ray_shadows::{RayShadows, lighting_source};
 use surface::Surface;
 use velocity::HdrVelocity;
 pub(super) use velocity::opaque_material;
@@ -63,6 +65,7 @@ pub(super) struct Lighting {
     shadow: wgpu::RenderPipeline,
     shadow_atlas: Option<ShadowAtlas>,
     local_shadows: Option<LocalShadows>,
+    ray_shadows: Option<RayShadows>,
     shade: wgpu::RenderPipeline,
     sky: [Option<wgpu::RenderPipeline>; 2],
     resolve: wgpu::RenderPipeline,
@@ -103,6 +106,7 @@ impl Lighting {
         extent: Extent,
         color_format: wgpu::TextureFormat,
         samples: u32,
+        ray_shadows: bool,
     ) -> Result<Self> {
         gpu_errors(device, "creating wgpu lighting resources", || {
             let scene_layout = bind_layout(device, "Lighting scene layout", &[scene_uniform()]);
@@ -136,30 +140,35 @@ impl Lighting {
                 SAMPLED_ATTACHMENT,
             );
             let depth = wgpu::TextureSampleType::Depth;
-            let shade_layout = bind_layout(
-                device,
-                "Lighting shade layout",
-                &[
-                    texture_binding(0, depth, wgpu::TextureViewDimension::D2),
-                    texture_binding(
-                        1,
-                        wgpu::TextureSampleType::Float { filterable: true },
-                        wgpu::TextureViewDimension::D2Array,
-                    ),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    texture_binding(3, depth, wgpu::TextureViewDimension::D2),
-                    texture_binding(
-                        4,
-                        wgpu::TextureSampleType::Float { filterable: true },
-                        wgpu::TextureViewDimension::D2,
-                    ),
-                ],
-            );
+            let ray_shadows = ray_shadows.then(|| RayShadows::new(device, extent));
+            let mut shade_entries = vec![
+                texture_binding(0, depth, wgpu::TextureViewDimension::D2),
+                texture_binding(
+                    1,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D2Array,
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                texture_binding(3, depth, wgpu::TextureViewDimension::D2),
+                texture_binding(
+                    4,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D2,
+                ),
+            ];
+            if ray_shadows.is_some() {
+                shade_entries.push(texture_binding(
+                    5,
+                    wgpu::TextureSampleType::Uint,
+                    wgpu::TextureViewDimension::D2,
+                ));
+            }
+            let shade_layout = bind_layout(device, "Lighting shade layout", &shade_entries);
             let environment = upload_environment(device, queue);
             let environment_brdf = upload_environment_brdf(device, queue);
             let environment_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -178,6 +187,7 @@ impl Lighting {
                 &environment,
                 &environment_sampler,
                 &environment_brdf,
+                ray_shadows.as_ref().map(|shadows| &shadows.mask),
             );
             let resolve_layout = bind_layout(
                 device,
@@ -194,7 +204,7 @@ impl Lighting {
             let targets = Targets::new(device, extent, &shadow_map, &resolve_layout);
             let geometry = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Lighting geometry shader"),
-                source: wgpu::ShaderSource::Wgsl(LIGHTING_SHADER.into()),
+                source: wgpu::ShaderSource::Wgsl(lighting_source(ray_shadows.is_some())),
             });
             let tonemap = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Lighting tone-map shader"),
@@ -244,6 +254,7 @@ impl Lighting {
                 shadow,
                 shadow_atlas: None,
                 local_shadows: None,
+                ray_shadows,
                 shade,
                 sky: [None, None],
                 resolve,
@@ -345,6 +356,7 @@ impl Lighting {
                         &self.environment,
                         &self.environment_sampler,
                         &self.environment_brdf,
+                        self.ray_mask(),
                     );
                     let resolve_group =
                         resolve_textures(device, &self.resolve_layout, &self.targets.hdr, &view);
@@ -410,6 +422,7 @@ impl Lighting {
                 &self.geometry,
                 &self.scene_layout,
                 &self.shade_layout,
+                self.ray_shadows.is_some(),
             )
         })?);
         Ok(())
@@ -541,19 +554,19 @@ fn shade_textures(
     environment: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     brdf: &wgpu::TextureView,
+    ray_mask: Option<&wgpu::TextureView>,
 ) -> wgpu::BindGroup {
-    bind_group(
-        device,
-        "Lighting shade textures",
-        layout,
-        &[
-            wgpu::BindingResource::TextureView(shadow),
-            wgpu::BindingResource::TextureView(environment),
-            wgpu::BindingResource::Sampler(sampler),
-            wgpu::BindingResource::TextureView(local),
-            wgpu::BindingResource::TextureView(brdf),
-        ],
-    )
+    let mut resources = vec![
+        wgpu::BindingResource::TextureView(shadow),
+        wgpu::BindingResource::TextureView(environment),
+        wgpu::BindingResource::Sampler(sampler),
+        wgpu::BindingResource::TextureView(local),
+        wgpu::BindingResource::TextureView(brdf),
+    ];
+    if let Some(view) = ray_mask {
+        resources.push(wgpu::BindingResource::TextureView(view));
+    }
+    bind_group(device, "Lighting shade textures", layout, &resources)
 }
 
 fn resolve_textures(

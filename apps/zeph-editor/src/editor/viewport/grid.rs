@@ -55,7 +55,7 @@ impl Editor {
     pub(in super::super) fn construction_grid_requested(&self) -> bool {
         self.extensions.current().construction_grid
             && !self.play.active()
-            && self.ascii_source.is_none()
+            && self.viewport_ascii_source().is_none()
             && !self.motion_vectors
             && self.runtime_ui_preview().is_none()
     }

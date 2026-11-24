@@ -331,6 +331,7 @@ impl Player {
                     extent,
                     time,
                     fixed_pose,
+                    camera: None,
                 },
                 |frame, input, continuous| {
                     output.renderer.draw_with_temporal(frame, input, continuous)

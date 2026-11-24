@@ -1,4 +1,7 @@
-use std::sync::OnceLock;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 
 use zeph_render_graph::{
     CompiledGraph, PassId, RenderGraph, ResourceId, ResourceKind, Transition, Usage,
@@ -38,6 +41,7 @@ pub enum LightingStage {
     Readback,
     Bloom,
     Surface,
+    RayShadowMask,
     TemporalResolve,
     TemporalCompose,
     TemporalDepthCopy,
@@ -62,6 +66,7 @@ pub enum LightingResource {
     Bloom,
     SurfacePosition,
     SurfaceDepth,
+    RayShadowMask,
     TemporalPreviousColor,
     TemporalPreviousDepth,
     TemporalColor,
@@ -308,10 +313,11 @@ pub fn lighting_plan_with_visibility(
     destination: FrameOutput,
     frame: Frame<'_>,
     temporal: Option<HdrTemporalInputs>,
-    indexed: IndexedFrameInputs,
+    mut indexed: IndexedFrameInputs,
     aa: RasterAa,
 ) -> &'static LightingPlan {
     let lighting = frame.lighting.expect("HDR graph requires a lighting frame");
+    indexed.ray_shadows &= frame.visibility.is_some();
     let mode = match temporal {
         None => LightingTemporal::Off,
         Some(HdrTemporalInputs::Indexed { .. }) => LightingTemporal::IndexedMotion,
@@ -366,11 +372,11 @@ fn cached_plan(
     (bloom, ao, local_shadows): (bool, bool, bool),
     mode: LightingTemporal,
     inputs: LightingInputs,
-    indexed: IndexedFrameInputs,
+    mut indexed: IndexedFrameInputs,
     aa: RasterAa,
     layers: Layers,
 ) -> &'static LightingPlan {
-    const DESTINATIONS: usize = 8 * FrameOutput::VARIANTS;
+    const DESTINATIONS: usize = 12 * FrameOutput::VARIANTS;
     const BASE: usize = 12 * DESTINATIONS;
     const STREAM_VARIANTS: usize = BASE * LightingInputs::VARIANTS;
     const INDEXED: usize = BASE * 2 * VisibilityInputs::VARIANTS;
@@ -379,8 +385,11 @@ fn cached_plan(
     static STREAM_PLANS: [Slot; STREAM_VARIANTS] = [const { OnceLock::new() }; STREAM_VARIANTS];
     static INDEXED_PLANS: [Slot; INDEXED] = [const { OnceLock::new() }; INDEXED];
     static EXTRA_PLANS: [OnceLock<Box<[Slot]>>; INDEXED] = [const { OnceLock::new() }; INDEXED];
+    static RAY_PLANS: OnceLock<Mutex<HashMap<(usize, usize), &'static LightingPlan>>> =
+        OnceLock::new();
     let temporal = mode != LightingTemporal::Off;
     debug_assert!(aa == RasterAa::Off || !temporal);
+    indexed.ray_shadows &= ao && local_shadows && !mode.displays_motion() && aa != RasterAa::Msaa4x;
     let fxaa = aa == RasterAa::Fxaa;
     let resolves_msaa = aa == RasterAa::Msaa4x && !indexed.weighted;
     let indexed_motion = mode.indexed();
@@ -390,26 +399,15 @@ fn cached_plan(
         Layers::ReadOnly => 8 + 2 * usize::from(indexed_motion),
         Layers::CopyDepth => 9 + 2 * usize::from(indexed_motion),
     };
+    let reuse_local_atlas = local_shadows && indexed.shadows.reuse_local_atlas;
     let base = DESTINATIONS * variant
-        + 8 * destination as usize
-        + 4 * usize::from(bloom)
-        + 2 * usize::from(ao)
-        + usize::from(local_shadows);
+        + 12 * destination as usize
+        + 6 * usize::from(bloom)
+        + 3 * usize::from(ao)
+        + usize::from(local_shadows)
+        + usize::from(reuse_local_atlas);
     debug_assert!(!indexed.blend_camera_uploaded);
-    let slot = if indexed == IndexedFrameInputs::default() {
-        &STREAM_PLANS[base + BASE * inputs.index()]
-    } else {
-        let camera_key = BASE * (2 * indexed.camera.index() + inputs.indexed_key()) + base;
-        let extra = indexed.shadows.key() * 6 + indexed.blend_key();
-        if extra == 0 {
-            &INDEXED_PLANS[camera_key]
-        } else {
-            let row = EXTRA_PLANS[camera_key]
-                .get_or_init(|| std::iter::repeat_with(OnceLock::new).take(EXTRA).collect());
-            &row[extra]
-        }
-    };
-    slot.get_or_init(|| {
+    let build = || {
         let mut graph = RenderGraph::default();
         let shadow = graph.transient_resource("sun shadow map", ResourceKind::DepthTexture);
         let hdr = graph.transient_resource("linear HDR", ResourceKind::ColorTexture);
@@ -457,13 +455,23 @@ fn cached_plan(
         ];
         let mut shade_inputs = vec![(shadow, Usage::Sampled), (environment, Usage::Sampled)];
         if local_shadows {
-            let atlas = graph.transient_resource("local shadow atlas", ResourceKind::DepthTexture);
-            let pass = graph.add_pass(
-                "render local shadows",
-                &buffers.reads(LightingStage::LocalShadow, mode),
-                &[(atlas, Usage::DepthAttachment)],
-            );
-            passes.push((pass, LightingStage::LocalShadow));
+            let atlas = if reuse_local_atlas {
+                graph.import_resource(
+                    "cached local shadow atlas",
+                    ResourceKind::DepthTexture,
+                    Some(Usage::Sampled),
+                )
+            } else {
+                let atlas =
+                    graph.transient_resource("local shadow atlas", ResourceKind::DepthTexture);
+                let pass = graph.add_pass(
+                    "render local shadows",
+                    &buffers.reads(LightingStage::LocalShadow, mode),
+                    &[(atlas, Usage::DepthAttachment)],
+                );
+                passes.push((pass, LightingStage::LocalShadow));
+                atlas
+            };
             resources.push((atlas, LightingResource::LocalShadow));
             shade_inputs.push((atlas, Usage::Sampled));
         }
@@ -484,6 +492,18 @@ fn cached_plan(
                 (surface_depth, LightingResource::SurfaceDepth),
             ]);
             shade_inputs.push((positions, Usage::Sampled));
+            if indexed.ray_shadows {
+                let mask =
+                    graph.transient_resource("local ray shadow mask", ResourceKind::ColorTexture);
+                let pass = graph.add_pass(
+                    "trace local ray shadow mask",
+                    &[(surface_depth, Usage::Sampled)],
+                    &[(mask, Usage::StorageWrite)],
+                );
+                passes.push((pass, LightingStage::RayShadowMask));
+                resources.push((mask, LightingResource::RayShadowMask));
+                shade_inputs.push((mask, Usage::Sampled));
+            }
         }
         let previous_depth = temporal.then(|| {
             graph.import_resource(
@@ -671,9 +691,32 @@ fn cached_plan(
             can_alias_ao_bloom,
             can_alias_ao_depth_msaa,
         })
-    })
+    };
+    if indexed == IndexedFrameInputs::default() {
+        return STREAM_PLANS[base + BASE * inputs.index()].get_or_init(build);
+    }
+    let camera_key = BASE * (2 * indexed.camera.index() + inputs.indexed_key()) + base;
+    let extra = indexed.shadows.key() * 6 + indexed.blend_key();
+    if indexed.ray_shadows {
+        return RAY_PLANS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .entry((camera_key, extra))
+            .or_insert_with(|| Box::leak(build()));
+    }
+    let slot = if extra == 0 {
+        &INDEXED_PLANS[camera_key]
+    } else {
+        let row = EXTRA_PLANS[camera_key]
+            .get_or_init(|| std::iter::repeat_with(OnceLock::new).take(EXTRA).collect());
+        &row[extra]
+    };
+    slot.get_or_init(build)
 }
 
+#[cfg(test)]
+mod ray_shadow_tests;
 #[cfg(test)]
 mod tests {
     use bytemuck::Zeroable;
@@ -891,5 +934,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cached_local_shadow_atlas_is_imported_only_for_sampling() -> anyhow::Result<()> {
+        use crate::{LightingFrame, LightingUniforms, VisibilityFrame, VisibilityView};
+
+        let identity = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j)));
+        let mut uniforms = LightingUniforms::zeroed();
+        uniforms.local_shadows.counts[0] = 1;
+        let frame = Frame {
+            clear: [0.; 4],
+            vertices: &[],
+            material_details: &[],
+            material_uvs: &[],
+            draws: &[],
+            lighting: Some(LightingFrame {
+                uniforms,
+                vertices: &[],
+                environment: None,
+            }),
+            visibility: Some(VisibilityFrame::new(VisibilityView::new(identity)?, &[])),
+        };
+        let mut indexed = IndexedFrameInputs::default();
+        indexed.shadows.reuse_local_atlas();
+        let plan = lighting_plan_with_visibility(
+            FrameOutput::Readback,
+            frame,
+            None,
+            indexed,
+            RasterAa::Off,
+        );
+        assert!(
+            !plan
+                .steps()
+                .any(|(stage, _)| stage == LightingStage::LocalShadow)
+        );
+        let atlas = plan
+            .graph()
+            .resources()
+            .find(|resource| plan.resource(resource.id()) == Some(LightingResource::LocalShadow))
+            .unwrap();
+        assert_eq!(atlas.initial_usage(), Some(Usage::Sampled));
+        assert!(
+            plan.steps()
+                .flat_map(|(_, transitions)| transitions)
+                .all(|transition| transition.resource != atlas.id())
+        );
+        Ok(())
     }
 }

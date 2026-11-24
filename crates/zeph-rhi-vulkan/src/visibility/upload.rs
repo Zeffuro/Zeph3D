@@ -24,7 +24,7 @@ impl MeshBuffer {
             Some(material) => bytemuck::cast_slice(material),
             None => bytemuck::cast_slice(source.vertices()),
         };
-        let indices = bytemuck::cast_slice(source.all_indices());
+        let indices = source.index_bytes();
         let layout = MeshUploadLayout::new(vertices.len(), indices.len())?;
         let size = layout.allocation_bytes();
         let staging = HostBuffer::new(

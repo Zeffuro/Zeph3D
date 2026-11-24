@@ -204,8 +204,13 @@ impl Lighting {
             .context("upload Vulkan lighting uniforms and geometry")
     }
 
+    pub fn reuse_local_shadow_atlas(&mut self, frame: Frame<'_>) -> bool {
+        self.shadows.local_cache.begin_frame(frame)
+    }
+
     pub fn on_submit(&mut self) {
         self.environment_submitted = true;
+        self.shadows.local_cache.commit();
     }
 
     pub fn retire_texture(&mut self, texture: TextureHandle, array_view: Option<vk::ImageView>) {
@@ -316,6 +321,7 @@ impl Lighting {
             let (index, pipeline, extent, color, depth, sampled) = match stage {
                 LightingStage::Upload => continue,
                 LightingStage::Cull => unreachable!("Vulkan uses CPU visibility"),
+                LightingStage::RayShadowMask => unreachable!("native Vulkan has no ray mask"),
                 LightingStage::Shadow | LightingStage::LocalShadow => {
                     self.record_shadow(
                         cmd,
@@ -575,6 +581,7 @@ impl Lighting {
                 (self.shadows.directional(frame).image.handle, Aspect::DEPTH)
             }
             LightingResource::LocalShadow => (self.shadows.local().image.handle, Aspect::DEPTH),
+            LightingResource::RayShadowMask => unreachable!("native Vulkan has no ray mask"),
             LightingResource::Hdr => (target.hdr.handle, Aspect::COLOR),
             LightingResource::MultisampledHdr => {
                 return multisample::color_barrier(

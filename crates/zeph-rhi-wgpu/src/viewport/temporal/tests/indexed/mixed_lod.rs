@@ -1,5 +1,8 @@
 use bytemuck::Zeroable;
-use zeph_rhi::{LightingFrame, LightingUniforms, ResidentVisibilityInstances, VisibilityLod};
+use zeph_rhi::{
+    BufferUpdate, LightingFrame, LightingUniforms, ResidentVisibilityInstances, VisibilityInputs,
+    VisibilityLod, VisibilityTranslationSource,
+};
 
 use super::{lod::check_visible, *};
 
@@ -208,5 +211,106 @@ fn verify(viewport: &mut WgpuViewport, gpu: bool, hdr: bool) -> Result<Vec<u8>> 
         assert_eq!(pixel(&current, EXTENT, [19, 27]) == BLACK, lod);
         assert_eq!(pixel(&current, EXTENT, [40, 29]) == BLACK, lod);
     }
+    if gpu && !hdr {
+        verify_upload_boundary(viewport, &mesh, &draws, [left, right])?;
+    }
     Ok(image)
+}
+
+fn verify_upload_boundary(
+    viewport: &mut WgpuViewport,
+    mesh: &VisibilityMesh,
+    draws: &[Draw],
+    [left, right]: [VisibilityInstance; 2],
+) -> Result<()> {
+    let view = VisibilityView::with_eye(IDENTITY, [0.0, 0.0, 1.0, 1.0])?;
+    for (count, uses_fill) in [(256, false), (257, true)] {
+        let hidden = VisibilityInstance {
+            center_half_size: [5.0, 0.0, 0.5, 0.18],
+            ..left
+        };
+        let mut group = vec![hidden; count - 1];
+        group[0] = left;
+        let base =
+            ResidentVisibilityInstances::new_grouped(vec![group, vec![], vec![right]], true)?;
+        let source = VisibilityTranslationSource::new(&base, (0..count).map(|id| id % 2 != 0))?;
+        let still = source.translated([0.0; 3])?;
+        let moved = source.translated([0.0625, 0.0, 0.0])?;
+        let paused = source.translated([0.0625, 0.0, 0.0])?;
+        for (step, snapshot) in [&still, &moved, &paused].into_iter().enumerate() {
+            let batch = VisibilityFrame::with_mesh(view, mesh, snapshot).with_lod_extent(EXTENT);
+            let frame = indexed(batch, draws);
+            assert!(viewport.draw_with_diagnostics(frame, 1)?.gpu_visibility);
+            let update = viewport.render.visibility_inputs(frame).camera;
+            match (uses_fill, step) {
+                (_, 2) => assert!(matches!(
+                    update,
+                    VisibilityInputs::Indirect {
+                        instances: BufferUpdate::Resident,
+                        ..
+                    }
+                )),
+                (true, _) => assert!(
+                    matches!(update, VisibilityInputs::TranslatedIndirect { source, .. }
+                    if source == if step == 0 { BufferUpdate::Upload } else { BufferUpdate::Resident })
+                ),
+                (false, _) => assert!(matches!(
+                    update,
+                    VisibilityInputs::Indirect {
+                        instances: BufferUpdate::Upload,
+                        ..
+                    }
+                )),
+            }
+            check_visible(viewport, 2)?;
+        }
+
+        let dense_still = base.with_moved_instances(still.as_slice().to_vec())?;
+        let dense_moved = base.with_moved_instances(moved.as_slice().to_vec())?;
+        let dense_paused = base.with_moved_instances(paused.as_slice().to_vec())?;
+        let translated = resolved_history(viewport, mesh, draws, view, [&still, &moved, &paused])?;
+        let dense = resolved_history(
+            viewport,
+            mesh,
+            draws,
+            view,
+            [&dense_still, &dense_moved, &dense_paused],
+        )?;
+        for (plane, translated, dense) in [
+            ("resolve", &translated.0, &dense.0),
+            ("history", &translated.1, &dense.1),
+        ] {
+            assert_eq!(translated.len(), dense.len());
+            let first = translated.iter().zip(dense).position(|(a, b)| a != b);
+            assert!(
+                first.is_none(),
+                "mixed LOD {plane} differs at byte {first:?} with {count} candidates"
+            );
+        }
+        println!(
+            "{count} mixed LOD candidates: exact animated resolve and history, paused upload reused"
+        );
+    }
+    Ok(())
+}
+
+fn resolved_history(
+    viewport: &mut WgpuViewport,
+    mesh: &VisibilityMesh,
+    draws: &[Draw],
+    view: VisibilityView,
+    poses: [&ResidentVisibilityInstances; 3],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    viewport.clear_temporal();
+    let empty = ResidentVisibilityInstances::new_grouped(vec![vec![], vec![], vec![]], true)?;
+    let batch = VisibilityFrame::with_mesh(view, mesh, &empty).with_lod_extent(EXTENT);
+    viewport.draw(indexed(batch, draws))?;
+    for (step, snapshot) in poses.into_iter().enumerate() {
+        let batch = VisibilityFrame::with_mesh(view, mesh, snapshot).with_lod_extent(EXTENT);
+        let report = submit(viewport, indexed(batch, draws), step != 0)?;
+        assert_eq!(usize::from(report.samples), step + 1);
+    }
+    let state = viewport.temporal.as_ref().unwrap();
+    let history = readback(viewport, &state.history[state.write ^ 1].color, 8)?;
+    Ok((display(viewport)?, history))
 }

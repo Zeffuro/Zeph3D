@@ -33,6 +33,7 @@ fn component_reference_pickers_filter_targets_and_issue_typed_edits() -> anyhow:
                 ..Default::default()
             },
             |ui| {
+                editor.inspector_header(ui, "workshop", &scene, mode, true);
                 edit = editor.inspector(
                     ui,
                     "workshop",
@@ -87,7 +88,7 @@ fn component_reference_pickers_filter_targets_and_issue_typed_edits() -> anyhow:
     };
 
     let (_, shapes) = draw(vec![], idle);
-    let filter = position(&shapes, "Filter components").unwrap();
+    let filter = position(&shapes, "Search properties").unwrap();
     assert!(draw(click(filter), idle).0.is_none());
     let (_, shapes) = draw(vec![egui::Event::Text("shared visual".to_owned())], idle);
     let mesh = position(&shapes, "Mixed values").expect("mixed mesh field");

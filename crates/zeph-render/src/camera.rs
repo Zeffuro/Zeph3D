@@ -12,6 +12,8 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+mod views;
+pub use views::{CameraDisplay, CameraPose, SceneCamera, SceneCameras};
 
 const NEAR: f32 = 0.1;
 const DEFAULT_ORTHOGRAPHIC_FAR: f32 = 24.0;
@@ -69,6 +71,9 @@ pub struct EditorCamera {
 
 impl EditorCamera {
     pub fn for_scene(scene: &Scene) -> Self {
+        if let Some(camera) = scene.play_camera() {
+            return camera;
+        }
         let camera = Camera::for_scene(scene);
         Self {
             target: camera.target,
@@ -134,7 +139,7 @@ impl EditorCamera {
             delta.iter().all(|value| value.is_finite()),
             "camera pan must be finite"
         );
-        let (_, vertical) = tangents(extent)?;
+        let (_, vertical) = self.camera.tangents(extent)?;
         let units_per_pixel = 2.0 * self.distance() * vertical / extent.height as f32;
         let [x, y] = delta;
         let mut next = *self;
@@ -197,7 +202,7 @@ impl EditorCamera {
         ids: &[String],
         extent: Extent,
     ) -> Result<()> {
-        let (tan_x, tan_y) = tangents(extent)?;
+        let (tan_x, tan_y) = self.camera.tangents(extent)?;
         let bounds = selection_bounds(project, scene, ids)?;
         let mut next = *self;
         next.target = ((bounds.min + bounds.max) * 0.5).as_vec3();
@@ -268,6 +273,7 @@ pub(super) struct Camera {
     pub(super) projection: Projection,
     target: Vec3,
     framing_radius: f32,
+    fov_y_degrees: Option<f32>,
 }
 
 impl Camera {
@@ -284,6 +290,7 @@ impl Camera {
             projection,
             target: Vec3::ZERO,
             framing_radius: 0.0,
+            fov_y_degrees: None,
         };
         match scene.geometry {
             Geometry::Entities(ref entities) if let Some(duel) = &entities.duel => {
@@ -450,7 +457,7 @@ impl Camera {
         stable_narrow_aspect: bool,
     ) -> materials::View {
         let aspect = extent.width as f32 / extent.height as f32;
-        let tan_half_fov = 0.40_f32.tan() / aspect.min(1.0);
+        let tan_half_fov = self.vertical_tangent(aspect);
         let fov = 2.0 * tan_half_fov.atan();
         let orientation = self.orientation();
         let back = orientation * Vec3::Z;
@@ -504,13 +511,20 @@ impl Camera {
             orthographic,
         }
     }
-}
 
-fn tangents(extent: Extent) -> Result<(f32, f32)> {
-    ensure!(extent.has_area(), "camera requires a nonempty viewport");
-    let aspect = extent.width as f32 / extent.height as f32;
-    let vertical = 0.40_f32.tan() / aspect.min(1.0);
-    Ok((vertical * aspect, vertical))
+    fn tangents(&self, extent: Extent) -> Result<(f32, f32)> {
+        ensure!(extent.has_area(), "camera requires a nonempty viewport");
+        let aspect = extent.width as f32 / extent.height as f32;
+        let vertical = self.vertical_tangent(aspect);
+        Ok((vertical * aspect, vertical))
+    }
+
+    fn vertical_tangent(&self, aspect: f32) -> f32 {
+        self.fov_y_degrees.map_or_else(
+            || 0.40_f32.tan() / aspect.min(1.0),
+            |fov| (0.5 * fov.to_radians()).tan(),
+        )
+    }
 }
 
 struct Bounds {
@@ -532,10 +546,12 @@ impl Bounds {
 }
 
 fn selection_bounds(project: &Project, scene: usize, ids: &[String]) -> Result<Bounds> {
-    let scene = project
+    let definition = project
         .scenes
         .get(scene)
-        .and_then(Scene::entities)
+        .context("scene index outside project")?;
+    let scene = definition
+        .entities()
         .context("scene has no authored entities")?;
     let mut bounds = Bounds {
         min: DVec3::splat(f64::INFINITY),
@@ -555,7 +571,11 @@ fn selection_bounds(project: &Project, scene: usize, ids: &[String]) -> Result<B
                     .get(asset)
                     .and_then(|&index| project.meshes.get(index as usize))
                     .with_context(|| format!("missing cooked mesh {asset}"))?;
-                let (center, scale) = materials::mesh_normalization(mesh);
+                let (center, scale) = if definition.source_mesh_coordinates {
+                    (Vec3::ZERO, 1.0)
+                } else {
+                    materials::mesh_normalization(mesh)
+                };
                 for primitive in mesh.primitives() {
                     for &index in &primitive.indices {
                         let position =

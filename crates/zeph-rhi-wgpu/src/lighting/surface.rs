@@ -15,6 +15,7 @@ pub(super) struct Surface {
     pub(super) shade: wgpu::RenderPipeline,
     pub(super) layout: wgpu::BindGroupLayout,
     extent: Extent,
+    sampled_depth: bool,
 }
 
 impl Surface {
@@ -25,6 +26,7 @@ impl Surface {
         shader: &wgpu::ShaderModule,
         scene_layout: &wgpu::BindGroupLayout,
         shade_layout: &wgpu::BindGroupLayout,
+        sampled_depth: bool,
     ) -> Self {
         let layout = bind_layout(
             device,
@@ -53,7 +55,7 @@ impl Surface {
             true,
             samples,
         );
-        let (position, depth, group) = targets(device, extent, &layout);
+        let (position, depth, group) = targets(device, extent, &layout, sampled_depth);
         Self {
             position,
             depth,
@@ -62,6 +64,7 @@ impl Surface {
             shade,
             layout,
             extent,
+            sampled_depth,
         }
     }
 
@@ -69,7 +72,7 @@ impl Surface {
         if self.extent != extent {
             (self.position, self.depth, self.group) =
                 gpu_errors(device, "resizing wgpu AO targets", || {
-                    targets(device, extent, &self.layout)
+                    targets(device, extent, &self.layout, self.sampled_depth)
                 })?;
             self.extent = extent;
         }
@@ -81,6 +84,7 @@ fn targets(
     device: &wgpu::Device,
     extent: Extent,
     layout: &wgpu::BindGroupLayout,
+    sampled_depth: bool,
 ) -> (wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup) {
     let position = attachment(
         device,
@@ -96,7 +100,11 @@ fn targets(
         extent,
         DEPTH_FORMAT,
         1,
-        wgpu::TextureUsages::RENDER_ATTACHMENT,
+        if sampled_depth {
+            SAMPLED_ATTACHMENT
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        },
     );
     let group = bind_group(
         device,

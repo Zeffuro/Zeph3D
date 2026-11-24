@@ -207,7 +207,7 @@ fn measure_panel(mut harness: Harness, count: usize) -> Result<()> {
     let first_label = if panel == "hierarchy" {
         "Workshop 0"
     } else {
-        "audio/g00000"
+        "g00000"
     };
     let initial = harness.frame(Vec::new());
     assert_eq!(harness.panel.stats().0, count);
@@ -343,10 +343,7 @@ fn measure_panel(mut harness: Harness, count: usize) -> Result<()> {
 fn measure_asset_selection(harness: &mut Harness, count: usize) -> Result<()> {
     use std::cell::Cell;
 
-    let labels = [
-        "mesh/inspection-marker-00000",
-        "mesh/inspection-marker-00010",
-    ];
+    let labels = ["inspection-marker-00000", "inspection-marker-00010"];
     let paths = [
         Path::new("assets/mesh/inspection-marker-00000.zasset"),
         Path::new("assets/mesh/inspection-marker-00010.zasset"),

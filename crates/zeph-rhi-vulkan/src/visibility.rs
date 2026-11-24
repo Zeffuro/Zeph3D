@@ -240,6 +240,7 @@ impl IndexedVisibility {
             shadows,
             blend_camera_uploaded: false,
             weighted: false,
+            ray_shadows: false,
         })
     }
 
@@ -511,6 +512,11 @@ pub(crate) struct IndexedGeometry<'a> {
 }
 
 impl IndexedGeometry<'_> {
+    pub fn has_instances(&self, draw: usize) -> bool {
+        self.groups
+            .is_none_or(|groups| !groups.range(self.mesh.source.draw_group(draw)).is_empty())
+    }
+
     #[cfg(test)]
     pub fn instance_binding(&self) -> (vk::Buffer, u32) {
         (self.instances, self.count)
@@ -529,7 +535,12 @@ impl IndexedGeometry<'_> {
                 Some(&[vertex_bytes, instance_bytes]),
                 None,
             );
-            device.cmd_bind_index_buffer(cmd, mesh, vertex_bytes, vk::IndexType::UINT16);
+            let index_type = if self.mesh.source.wide_indices().is_some() {
+                vk::IndexType::UINT32
+            } else {
+                vk::IndexType::UINT16
+            };
+            device.cmd_bind_index_buffer(cmd, mesh, vertex_bytes, index_type);
         }
     }
 

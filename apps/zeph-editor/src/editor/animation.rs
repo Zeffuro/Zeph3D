@@ -75,25 +75,19 @@ impl Editor {
         Ok((id, format!("Animation {number}"), asset))
     }
 
-    pub(super) fn animation_asset_action(&mut self, ui: &mut egui::Ui) {
-        let Some(asset) = self.assets.selected_animation() else {
+    pub(super) fn assets_panel(&mut self, ui: &mut egui::Ui) {
+        let editable = self.scene_navigation_enabled();
+        if !self.assets.show_with_scene_creation(ui, editable) {
             return;
-        };
-        let editable = !self.play.active() && !self.session.has_active_transaction();
-        if ui
-            .add_enabled(editable, egui::Button::new("Create skinned scene"))
-            .on_hover_text(format!("Create a preview scene for {asset}"))
-            .clicked()
-        {
-            match self.skinned_scene_defaults() {
-                Ok((id, title, asset)) => self.execute(EditCommand::CreateSkinnedScene {
-                    id,
-                    title,
-                    asset: asset.clone(),
-                    playback: AnimationPlayback::default(),
-                }),
-                Err(error) => self.error = Some(format!("{error:#}")),
-            }
+        }
+        match self.skinned_scene_defaults() {
+            Ok((id, title, asset)) => self.execute(EditCommand::CreateSkinnedScene {
+                id,
+                title,
+                asset: asset.clone(),
+                playback: AnimationPlayback::default(),
+            }),
+            Err(error) => self.error = Some(format!("{error:#}")),
         }
     }
 

@@ -7,6 +7,7 @@ fn changed() -> Values {
         viewport_resolution: ResolutionMode::Adaptive,
         construction_grid: true,
         enabled_extensions: BTreeMap::from([("example.extension".to_owned(), false)]),
+        ..Values::default()
     }
 }
 

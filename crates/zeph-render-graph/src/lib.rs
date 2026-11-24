@@ -67,11 +67,11 @@ impl Usage {
             }
             Self::DepthAttachment | Self::DepthTest => kind == DepthTexture,
             Self::Sampled => matches!(kind, ColorTexture | DepthTexture),
+            Self::StorageWrite => matches!(kind, Buffer | ColorTexture),
             Self::Vertex
             | Self::Index
             | Self::Uniform
             | Self::StorageRead
-            | Self::StorageWrite
             | Self::Upload
             | Self::Indirect => kind == Buffer,
             Self::TransferSource | Self::TransferDestination => kind != Surface,

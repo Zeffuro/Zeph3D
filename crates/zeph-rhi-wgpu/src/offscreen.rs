@@ -29,6 +29,7 @@ pub struct WgpuOffscreen {
     row_pitch: u32,
     last_lighting_timings: Option<[f64; LIGHTING_PASSES]>,
     temporal: TemporalTarget,
+    ray_shadows_active: bool,
 }
 
 enum RasterTarget {
@@ -50,7 +51,7 @@ impl WgpuOffscreen {
     }
 
     pub fn new_with_options(extent: Extent, options: Options) -> Result<Self> {
-        Self::open(extent, options, false)
+        Self::open(extent, options, false, false)
     }
 
     pub fn new_with_ascii_depth(extent: Extent, options: Options) -> Result<Self> {
@@ -58,10 +59,27 @@ impl WgpuOffscreen {
             options.anti_aliasing != AntiAliasing::Taa && !options.gpu_timing,
             "ASCII depth readback uses spatial anti-aliasing and does not report per-pass timings"
         );
-        Self::open(extent, options, true)
+        Self::open(extent, options, true, false)
     }
 
-    fn open(extent: Extent, options: Options, ascii_depth: bool) -> Result<Self> {
+    pub fn new_with_ray_shadows(extent: Extent, options: Options) -> Result<Self> {
+        ensure!(
+            options.anti_aliasing == AntiAliasing::Taa,
+            "ray shadows require Temporal AA"
+        );
+        Self::open(extent, options, false, true)
+    }
+
+    pub fn ray_shadows_active(&self) -> bool {
+        self.ray_shadows_active
+    }
+
+    fn open(
+        extent: Extent,
+        options: Options,
+        ascii_depth: bool,
+        ray_shadows: bool,
+    ) -> Result<Self> {
         let Extent { width, height } = extent;
         ensure!(
             extent.has_area(),
@@ -85,7 +103,11 @@ impl WgpuOffscreen {
                 .contains(COLOR_USAGE),
             "wgpu headless adapter must support a copyable sRGB RGBA8 render target"
         );
-        let render = RenderDevice::new(adapter, FORMAT, options, false)?;
+        let render = if ray_shadows {
+            RenderDevice::new_with_ray_shadows(adapter, FORMAT, options)?
+        } else {
+            RenderDevice::new(adapter, FORMAT, options, false)?
+        };
         if ascii_depth {
             let ascii = AsciiPass::new(&render, zeph_rhi::ascii::Source::Depth)?;
             Self::with_target(extent, render, RasterTarget::Ascii(ascii))
@@ -149,6 +171,7 @@ impl WgpuOffscreen {
             row_pitch,
             last_lighting_timings: None,
             temporal: TemporalTarget::default(),
+            ray_shadows_active: false,
         })
     }
 
@@ -301,6 +324,7 @@ impl WgpuOffscreen {
         timed: bool,
     ) -> Result<Option<(wgpu::SubmissionIndex, u8)>> {
         self.last_lighting_timings = None;
+        self.ray_shadows_active = false;
         let result = (|| {
             ensure!(
                 !timed || self.render.timing.is_some(),
@@ -340,8 +364,9 @@ impl WgpuOffscreen {
             )?
         })();
         if result.as_ref().is_ok_and(Option::is_some) {
-            self.render.commit_visibility(frame);
+            self.render.commit_frame(frame, true);
             self.temporal.commit();
+            self.ray_shadows_active = frame.lighting.is_some() && self.render.ray_shadows_active();
         } else {
             self.temporal.invalidate();
         }
@@ -362,6 +387,7 @@ impl WgpuOffscreen {
         pixels: bool,
         timed: bool,
     ) -> Result<wgpu::SubmissionIndex> {
+        self.ray_shadows_active = false;
         zeph_profile::scope!("wgpu offscreen encode and submit");
         let extent = Extent {
             width: self.size.width,
@@ -421,7 +447,7 @@ impl WgpuOffscreen {
                 Ok::<_, anyhow::Error>(self.render.queue.submit([encoder.finish()]))
             },
         )??;
-        self.render.commit_visibility(frame);
+        self.render.commit_frame(frame, false);
         Ok(submission)
     }
 

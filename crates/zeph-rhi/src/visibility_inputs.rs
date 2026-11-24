@@ -14,6 +14,7 @@ pub struct IndexedFrameInputs {
     pub blend: BufferUpdate,
     pub blend_camera_uploaded: bool,
     pub weighted: bool,
+    pub ray_shadows: bool,
     pub shadows: IndexedShadowInputs,
 }
 
@@ -66,6 +67,7 @@ pub enum FullShadowBuffer {
 pub struct IndexedShadowInputs {
     sun: u8,
     local: u8,
+    pub(crate) reuse_local_atlas: bool,
     pub full: FullShadowBuffer,
 }
 
@@ -89,6 +91,14 @@ impl IndexedShadowInputs {
 
     pub fn uses_full(self) -> bool {
         (self.sun | self.local) & Self::FULL != 0
+    }
+
+    pub fn reuse_local_atlas(&mut self) {
+        self.reuse_local_atlas = true;
+        self.local = 0;
+        if !self.uses_full() {
+            self.full = FullShadowBuffer::None;
+        }
     }
 
     fn group(&mut self, tile: usize) -> &mut u8 {

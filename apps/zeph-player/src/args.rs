@@ -2,7 +2,7 @@ use std::{ffi::OsString, num::NonZeroU32, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use zeph_render::{LightingEnvironment, LightingOverrides, LightingView, Project, SceneRenderer};
-use zeph_rhi::{AntiAliasing, Options, ascii};
+use zeph_rhi::{AntiAliasing, Extent, Options, ascii};
 
 pub(super) const HELP: &str = "Zeph3D Player
 
@@ -16,9 +16,12 @@ pub(super) const HELP: &str = "Zeph3D Player
   --smoke-all            Present all scenes in one window (12 frames per scene by default)
   --capture FILE.png     Render one scene to PNG without opening a window
   --capture-all DIR      Render all scenes to PNGs in a new directory
+  --capture-sequence DIR Render a --camera-path to numbered PNGs at 60 FPS
+  --camera-path FILE     Use a JSON camera path for sequence capture or headless timing
   --capture-audio FILE.wav  Mix 3 seconds of a scene to a WAV (requires --scene)
   --overview             Include a labeled thumbnail sheet with --capture-all
   --capture-tick N       Capture after N fixed updates (0 to 3600, default 0)
+  --capture-size WxH     Image capture size (default 960x600, maximum 4096 per side)
   --ascii                Render colored ASCII glyphs in live playback or PNG captures
   --ascii-depth          Choose glyphs by camera depth, using scene color as ink
   --debug-colliders      Start physics scenes with collider outlines
@@ -28,6 +31,7 @@ pub(super) const HELP: &str = "Zeph3D Player
   --scene ID             Select a scene from the project
   --backend vulkan|wgpu  Renderer (offscreen defaults to wgpu, Windows/Linux presentation to Vulkan)
   --aa off|msaa4x|fxaa|taa  Anti-aliasing (default off, taa uses wgpu)
+  --ray-shadows          Try hybrid spot shadows in offscreen Temporal AA
   --paused               Start with animation paused
   --mute                 Disable live audio
   --frames COUNT         Render COUNT frames per scene at fixed steps and exit
@@ -62,6 +66,7 @@ pub(super) enum Backend {
 pub(super) enum Capture {
     Scene(PathBuf),
     All(PathBuf),
+    Sequence(PathBuf),
     Audio(PathBuf),
 }
 
@@ -87,14 +92,17 @@ pub(super) struct Args {
     pub smoke_all: bool,
     pub headless: bool,
     pub capture: Option<Capture>,
+    pub camera_path: Option<PathBuf>,
     pub overview: bool,
     pub capture_tick: Option<u32>,
+    pub capture_size: Option<Extent>,
     pub ascii: Option<ascii::Source>,
     pub collider_debug: bool,
     pub paused: bool,
     pub mute: bool,
     pub frames: Option<NonZeroU32>,
     pub graphics: Options,
+    pub ray_shadows: bool,
     pub timing_output: Option<PathBuf>,
     pub texture_rgba8: bool,
     pub lighting: LightingOverrides,
@@ -126,14 +134,17 @@ impl Args {
             smoke_all: false,
             headless: false,
             capture: None,
+            camera_path: None,
             overview: false,
             capture_tick: None,
+            capture_size: None,
             ascii: None,
             collider_debug: false,
             paused: false,
             mute: false,
             frames: None,
             graphics: Options::default(),
+            ray_shadows: false,
             timing_output: None,
             texture_rgba8: false,
             lighting: LightingOverrides::default(),
@@ -226,6 +237,9 @@ impl Args {
                 Some("--capture-all") if options.capture.is_none() => {
                     options.capture = Some(Capture::All(value()?.into()))
                 }
+                Some("--capture-sequence") if options.capture.is_none() => {
+                    options.capture = Some(Capture::Sequence(value()?.into()))
+                }
                 Some("--capture-audio") if options.capture.is_none() => {
                     let path = PathBuf::from(value()?);
                     ensure!(
@@ -235,8 +249,12 @@ impl Args {
                     );
                     options.capture = Some(Capture::Audio(path));
                 }
-                Some("--capture" | "--capture-all" | "--capture-audio") => {
+                Some("--capture" | "--capture-all" | "--capture-sequence" | "--capture-audio") => {
                     bail!("select one capture destination")
+                }
+                Some("--camera-path") => {
+                    ensure!(options.camera_path.is_none(), "specify --camera-path once");
+                    options.camera_path = Some(value()?.into());
                 }
                 Some("--overview") => options.overview = true,
                 Some("--capture-tick") => {
@@ -247,6 +265,16 @@ impl Args {
                             .filter(|&v| v <= 3600)
                             .context("--capture-tick expects an integer from 0 to 3600")?,
                     );
+                }
+                Some("--capture-size") => {
+                    let size = value()?;
+                    let dimensions = size.to_str().and_then(|size| size.split_once('x'));
+                    let parse =
+                        |value: &str| value.parse::<u32>().ok().filter(|v| (1..=4096).contains(v));
+                    let (width, height) = dimensions
+                        .and_then(|(width, height)| Some((parse(width)?, parse(height)?)))
+                        .context("--capture-size expects WxH with dimensions from 1 to 4096")?;
+                    options.capture_size = Some(Extent { width, height });
                 }
                 Some("--ascii") => options.ascii = Some(ascii::Source::Color),
                 Some("--ascii-depth") => options.ascii = Some(ascii::Source::Depth),
@@ -306,6 +334,7 @@ impl Args {
                         .context("--aa expects off, msaa4x, fxaa or taa")?;
                 }
                 Some("--gpu-timing") => options.graphics.gpu_timing = true,
+                Some("--ray-shadows") => options.ray_shadows = true,
                 Some("--tracy-wait-ms") => {
                     #[cfg(feature = "tracy")]
                     {
@@ -350,6 +379,22 @@ impl Args {
             !options.overview || matches!(options.capture, Some(Capture::All(_))),
             "--overview requires --capture-all"
         );
+        if matches!(options.capture, Some(Capture::Sequence(_))) {
+            ensure!(
+                options.camera_path.is_some()
+                    && options.capture_tick.is_none()
+                    && options.ascii.is_none()
+                    && options.input_replay.is_none()
+                    && options.record_action_replay.is_none()
+                    && !options.headless,
+                "--capture-sequence requires --camera-path and uses its own ticks and graphics output"
+            );
+        } else {
+            ensure!(
+                options.camera_path.is_none() || options.headless,
+                "--camera-path requires --capture-sequence or --headless"
+            );
+        }
         if options.record_action_replay.is_some() {
             ensure!(
                 options.scene.is_some(),
@@ -417,6 +462,7 @@ impl Args {
                         && !aa_requested
                         && options.ascii.is_none()
                         && options.capture_tick.is_none()
+                        && options.capture_size.is_none()
                         && !options.graphics.validation
                         && !options.collider_debug
                         && !options.texture_rgba8,
@@ -427,8 +473,8 @@ impl Args {
             }
         } else {
             ensure!(
-                options.capture_tick.is_none(),
-                "--capture-tick requires a capture destination"
+                options.capture_tick.is_none() && options.capture_size.is_none(),
+                "--capture-tick and --capture-size require a capture destination"
             );
             if options.ascii.is_some() {
                 ensure!(
@@ -446,6 +492,15 @@ impl Args {
                     options.backend = Backend::Wgpu;
                 }
             }
+        }
+        if options.ascii == Some(ascii::Source::Color)
+            && let Some(size) = options.capture_size
+        {
+            ensure!(
+                size.width.is_multiple_of(ascii::CELL_WIDTH)
+                    && size.height.is_multiple_of(ascii::CELL_HEIGHT),
+                "ASCII color captures require whole glyph cells (8x10 pixels)"
+            );
         }
         if options.ascii == Some(ascii::Source::Depth) && options.capture.is_some() {
             ensure!(
@@ -525,6 +580,18 @@ impl Args {
                 "--aa taa requires --backend wgpu. To use the Vulkan API through wgpu, set WGPU_BACKEND=vulkan."
             );
             options.backend = Backend::Wgpu;
+        }
+        if options.ray_shadows {
+            ensure!(
+                options.graphics.anti_aliasing == AntiAliasing::Taa
+                    && options.ascii.is_none()
+                    && (options.headless
+                        || matches!(
+                            options.capture,
+                            Some(Capture::Scene(_) | Capture::Sequence(_))
+                        )),
+                "--ray-shadows requires --aa taa and an offscreen scene capture, sequence, or benchmark"
+            );
         }
         #[cfg(all(feature = "gameplay-reload", debug_assertions))]
         if options.gameplay_module.is_some() {
@@ -955,6 +1022,32 @@ mod tests {
         ] {
             assert!(!parse(disabled)?.unwrap().live_audio());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn image_capture_accepts_explicit_dimensions_with_bounded_ascii_cells() -> Result<()> {
+        let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+        let args = parse(&["--capture", "frame.png", "--capture-size", "1920x1080"])?.unwrap();
+        assert_eq!(
+            args.capture_size,
+            Some(Extent {
+                width: 1920,
+                height: 1080
+            })
+        );
+        assert!(parse(&["--capture-size", "1920x1080"]).is_err());
+        assert!(parse(&["--capture", "frame.png", "--capture-size", "4097x1080"]).is_err());
+        assert!(
+            parse(&[
+                "--capture",
+                "frame.png",
+                "--ascii",
+                "--capture-size",
+                "7x10"
+            ])
+            .is_err()
+        );
         Ok(())
     }
 }

@@ -203,11 +203,15 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
             );
             let (buffer, count) = binding(&target, tile).unwrap();
             assert_eq!(count, 2, "{case} must exclude the distant caster");
+            if tile >= 2 {
+                assert!(target.last_lighting_timings().unwrap()[5] > 0.0);
+            }
             assert_eq!(
                 target.draw_rgba8(frame(&with_excluded, &masked, mode))?,
                 cutout
             );
             assert_eq!(binding(&target, tile), Some((buffer, 2)));
+            assert_eq!(target.last_lighting_timings().unwrap()[5], 0.0);
 
             let mut narrowed = mode;
             let set_projection = |uniforms: &mut LightingUniforms, matrix| match tile {

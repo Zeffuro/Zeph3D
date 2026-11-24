@@ -62,55 +62,53 @@ impl Profiler {
     }
 
     pub(super) fn show_render_graph(&self, ui: &mut egui::Ui) {
-        ui.collapsing("Render Graph", |ui| {
-            let Some(sample) = self.samples.back() else {
-                ui.weak("Capture a viewport frame to inspect its graph.");
-                return;
-            };
-            let Some(graph) = sample.graph else {
-                ui.weak("Render graph unavailable for this sample.");
-                return;
-            };
-            ui.label(format!(
-                "{} · Tick {} · Sample {}",
-                sample.scene, sample.tick, sample.id
-            ));
-            if let Some(output) = graph.resource(graph.output()) {
-                ui.label(format!("Graph output  {}", output.name()));
-            }
-            for (index, pass) in graph.passes().iter().enumerate() {
-                egui::CollapsingHeader::new(format!("{index} · {}", pass.name()))
-                    .id_salt(("graph-pass", index, pass.name()))
-                    .show(ui, |ui| {
-                        access_rows(ui, graph, "Reads", pass.reads());
-                        access_rows(ui, graph, "Writes", pass.writes());
-                        if !pass.transitions().is_empty() {
-                            ui.strong("Transitions");
-                            for transition in pass.transitions() {
-                                let before = transition.before.map_or("undefined", usage_name);
-                                ui.monospace(format!(
-                                    "{}  {} → {}",
-                                    resource_name(graph, transition.resource),
-                                    before,
-                                    usage_name(transition.after)
-                                ));
-                            }
+        let Some(sample) = self.samples.back() else {
+            ui.weak("Capture a viewport frame to inspect its graph.");
+            return;
+        };
+        let Some(graph) = sample.graph else {
+            ui.weak("Render graph unavailable for this sample.");
+            return;
+        };
+        ui.label(format!(
+            "{} · Tick {} · Sample {}",
+            sample.scene, sample.tick, sample.id
+        ));
+        if let Some(output) = graph.resource(graph.output()) {
+            ui.label(format!("Graph output  {}", output.name()));
+        }
+        for (index, pass) in graph.passes().iter().enumerate() {
+            egui::CollapsingHeader::new(format!("{index} · {}", pass.name()))
+                .id_salt(("graph-pass", index, pass.name()))
+                .show(ui, |ui| {
+                    access_rows(ui, graph, "Reads", pass.reads());
+                    access_rows(ui, graph, "Writes", pass.writes());
+                    if !pass.transitions().is_empty() {
+                        ui.strong("Transitions");
+                        for transition in pass.transitions() {
+                            let before = transition.before.map_or("undefined", usage_name);
+                            ui.monospace(format!(
+                                "{}  {} → {}",
+                                resource_name(graph, transition.resource),
+                                before,
+                                usage_name(transition.after)
+                            ));
                         }
-                    });
+                    }
+                });
+        }
+        ui.collapsing("Resource lifetimes", |ui| {
+            for resource in graph.resources() {
+                let lifetime = graph
+                    .transient_lifetimes()
+                    .iter()
+                    .find(|life| life.resource == resource.id());
+                let detail = lifetime.map_or_else(
+                    || "external".to_owned(),
+                    |life| format!("passes {}–{}", life.first_pass_index, life.last_pass_index),
+                );
+                ui.label(format!("{} · {detail}", resource.name()));
             }
-            ui.collapsing("Resource lifetimes", |ui| {
-                for resource in graph.resources() {
-                    let lifetime = graph
-                        .transient_lifetimes()
-                        .iter()
-                        .find(|life| life.resource == resource.id());
-                    let detail = lifetime.map_or_else(
-                        || "external".to_owned(),
-                        |life| format!("passes {}–{}", life.first_pass_index, life.last_pass_index),
-                    );
-                    ui.label(format!("{} · {detail}", resource.name()));
-                }
-            });
         });
     }
 }

@@ -41,7 +41,11 @@ impl Harness {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    command = self.browser.browser(ui, SCENE, scene);
+                    command = match self.browser.browser(ui, SCENE, scene) {
+                        Some(HierarchyAction::Edit(edit)) => Some(*edit),
+                        Some(_) => panic!("unexpected clipboard action"),
+                        None => None,
+                    };
                 });
             },
         );
@@ -481,10 +485,10 @@ fn default_row_and_root_drops_keep_world_pose_and_commit_one_edit_each() -> Resu
     gui.browser.refresh(SCENE, Some(scene), None);
     let (_, output) = gui.draw(scene, vec![]);
     let beacon = location(&output, "Beacon");
-    let root = location(&output, "Entities");
+    let root = location(&output, "Add root");
     session.execute(
         gui.drag(scene, beacon, root)
-            .expect("drop onto heading must unparent"),
+            .expect("drop onto the root toolbar button must unparent"),
     )?;
     let root = session.manifest_json()?;
     let scene = entity_scene(&session);

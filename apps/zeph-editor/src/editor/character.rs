@@ -2,8 +2,8 @@ use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_render::{
     AbilityConfig, CharacterCollider, CharacterSettings, CheckpointTarget, EntityScene,
-    PlatformMotion, Project, RootMotionSettings, Targeting, TrialContactSettings, TrialDelivery,
-    TrialSettings, TrialTargetSettings, editing::EditCommand,
+    MovementBasis, PlatformMotion, Project, RootMotionSettings, Targeting, TrialContactSettings,
+    TrialDelivery, TrialSettings, TrialTargetSettings, editing::EditCommand,
 };
 
 use super::{Editor, scene_entities};
@@ -29,6 +29,7 @@ impl Editor {
             actor: actor.id.clone(),
             motor: Default::default(),
             camera: Default::default(),
+            movement_basis: None,
             interaction: Default::default(),
             respawn: Default::default(),
             colliders: Vec::new(),
@@ -81,16 +82,13 @@ impl Editor {
                 edit_settings(ui, scene, project, selected_animation, draft);
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(
-                            draft != current,
-                            egui::Button::new("Apply character settings"),
-                        )
+                        .add_enabled(draft != current, egui::Button::new("Apply character"))
                         .clicked()
                     {
                         apply = Some(draft.clone());
                     }
                     if ui
-                        .add_enabled(draft != current, egui::Button::new("Revert changes"))
+                        .add_enabled(draft != current, egui::Button::new("Revert"))
                         .clicked()
                     {
                         draft.clone_from(current);
@@ -119,6 +117,30 @@ fn edit_settings(
     {
         motion.avatar = None;
     }
+    let selected = match draft.movement_basis {
+        Some(basis) => egui::WidgetText::from(movement_basis_name(basis)),
+        None => egui::WidgetText::from(format!(
+            "Scene default ({})",
+            movement_basis_name(draft.resolved_movement_basis())
+        )),
+    };
+    ui.label("Movement basis");
+    egui::ComboBox::from_id_salt("character-movement-basis")
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut draft.movement_basis, None, "Scene default");
+            for basis in [
+                MovementBasis::World,
+                MovementBasis::ActorHeading,
+                MovementBasis::CameraYaw,
+            ] {
+                ui.selectable_value(
+                    &mut draft.movement_basis,
+                    Some(basis),
+                    movement_basis_name(basis),
+                );
+            }
+        });
     ui.collapsing("Motor", |ui| {
         let motor = &mut draft.motor;
         for (label, field) in [
@@ -424,6 +446,14 @@ fn integer(ui: &mut egui::Ui, label: &str, value: &mut impl egui::emath::Numeric
         ui.label(label);
         ui.add(egui::DragValue::new(value));
     });
+}
+
+fn movement_basis_name(basis: MovementBasis) -> &'static str {
+    match basis {
+        MovementBasis::World => "World",
+        MovementBasis::ActorHeading => "Actor heading",
+        MovementBasis::CameraYaw => "Camera yaw",
+    }
 }
 
 fn number(ui: &mut egui::Ui, label: &str, value: &mut f32) {

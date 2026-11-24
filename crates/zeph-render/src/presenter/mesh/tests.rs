@@ -9,9 +9,9 @@ use std::{
 use anyhow::Result;
 use serde_json::{Value, json};
 use zeph_asset::{
-    AssetId, AssetKind, CookedAssetDir, ImportedAlphaMode, ImportedMagFilter, ImportedMaterial,
-    ImportedMinFilter, ImportedSampler, ImportedWrap, Mesh, MeshMaterials, MeshPrimitive,
-    MeshVertex, Texture, embedded_texture_id, encode,
+    Asset, AssetId, AssetKind, CookedAssetDir, Dependency, DependencyKind, ImportedAlphaMode,
+    ImportedMagFilter, ImportedMaterial, ImportedMinFilter, ImportedSampler, ImportedWrap, Mesh,
+    MeshMaterials, MeshPrimitive, MeshVertex, Texture, embedded_texture_id, encode,
 };
 use zeph_rhi::{
     AlphaMode, DrawTexture, Extent, TextureAddressMode, TextureFilter, TextureMipFilter,
@@ -285,6 +285,129 @@ fn scene(id: &str, geometry: Value) -> Value {
     json!({"id":id, "title":id, "background":[0.0, 0.0, 0.0], "geometry":geometry})
 }
 
+#[test]
+fn shared_mesh_texture_edits_validate_before_registering_and_load_once() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.manifest(
+        json!({}),
+        vec![scene(
+            "entity",
+            json!({"type":"entities", "entities":[{"id":"one", "name":"One"}, {"id":"two", "name":"Two"}]}),
+        )],
+    )?;
+    let texture = source_texture("texture/swatch-normal")?;
+    let container = encode(
+        &fixture.normal,
+        AssetKind::Texture,
+        Texture::SCHEMA_VERSION,
+        &[],
+        texture.ktx2(),
+    )?;
+    let dependency = Dependency {
+        kind: DependencyKind::Asset,
+        id: fixture.normal.clone(),
+        hash: Asset::decode(&container)?.hash,
+    };
+    let write_mesh = |id: &AssetId, dependency: &Dependency, wrong_transfer| -> Result<()> {
+        let mut material = imported(ImportedAlphaMode::Opaque, Some(dependency.id.clone()));
+        if wrong_transfer {
+            material.base_color_texture = material.normal_texture.take();
+            material.samplers = [None; 5];
+        }
+        let dependencies = std::slice::from_ref(dependency);
+        let mesh = Mesh::new(vec![triangle(0.0, 1.0)])?.with_material_dependencies(
+            MeshMaterials {
+                primitive_materials: vec![Some(0)],
+                materials: vec![material],
+                textures: BTreeMap::new(),
+            },
+            dependencies,
+        )?;
+        fixture.write_asset(
+            id,
+            &encode(
+                id,
+                AssetKind::Mesh,
+                mesh.schema_version(),
+                dependencies,
+                &mesh.encode_payload(),
+            )?,
+        )
+    };
+    let one = AssetId::parse("mesh/one")?;
+    let two = AssetId::parse("mesh/two")?;
+    let assign = |entity: &str, asset: &AssetId| EditCommand::SetEntityVisual {
+        scene: "entity".into(),
+        entity: entity.into(),
+        visual: Some(EntityVisual::Mesh {
+            asset: asset.clone(),
+            material: None,
+        }),
+    };
+    let mut session = EditSession::load(&fixture.directory)?;
+    let before = session.manifest_json()?;
+    let revision = session.revision();
+    write_mesh(&one, &dependency, false)?;
+    let missing = session.execute(assign("one", &one)).unwrap_err();
+    assert!(format!("{missing:#}").contains("is missing"));
+    fixture.write_asset(&fixture.normal, &container)?;
+    write_mesh(&one, &dependency, true)?;
+    let transfer = session.execute(assign("one", &one)).unwrap_err();
+    assert!(format!("{transfer:#}").contains("must be sRGB"));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.manifest_json()?, before);
+    assert!(!session.can_undo());
+    assert!(session.project().texture_assets().next().is_none());
+
+    write_mesh(&one, &dependency, false)?;
+    session.execute(assign("one", &one))?;
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, before);
+    session.execute(EditCommand::Redo {})?;
+    let mut stale = dependency.clone();
+    stale.hash = [0; 32];
+    write_mesh(&two, &stale, false)?;
+    let existing = session.revision();
+    let conflict = session.execute(assign("two", &two)).unwrap_err();
+    assert!(format!("{conflict:#}").contains("stale dependency hash"));
+    assert_eq!(session.revision(), existing);
+    write_mesh(&two, &dependency, false)?;
+    session.execute(assign("two", &two))?;
+    assert_eq!(
+        session.project().texture_assets().collect::<Vec<_>>(),
+        [(&fixture.normal, &texture)]
+    );
+    fs::write(
+        fixture.directory.join("project.json"),
+        session.manifest_json()?,
+    )?;
+
+    let project = Project::load(&fixture.directory)?;
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    let mut textures = SceneTextureCache::default();
+    let mut handles = TextureSlots::default();
+    let mut uploads = Vec::new();
+    scene.prepare_textures(&project, &mut textures, |source| {
+        if let TextureSource::Cooked(id, loaded) = source {
+            assert_eq!(loaded, &texture);
+            uploads.push(id.clone());
+        }
+        Ok(handles.insert(()))
+    })?;
+    assert_eq!(uploads.as_slice(), std::slice::from_ref(&fixture.normal));
+    let frame = scene.frame(&project, EXTENT, Duration::ZERO)?;
+    frame.with_textures(&textures, None, |frame| {
+        frame.validate()?;
+        assert_eq!(frame.draws.len(), 1);
+        assert_eq!(frame.draws[0].vertex_count, 6);
+        assert!(matches!(
+            frame.draws[0].texture,
+            Some(DrawTexture::DetailedMaterial { .. })
+        ));
+        Ok(())
+    })
+}
+
 fn source_texture(id: &str) -> Result<Texture> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase/assets");
     CookedAssetDir::open(&directory)?.load_texture(&AssetId::parse(id)?)
@@ -347,9 +470,13 @@ impl Fixture {
     }
 
     fn asset(&self, id: &AssetId, kind: AssetKind, version: u16, bytes: &[u8]) -> Result<()> {
+        self.write_asset(id, &encode(id, kind, version, &[], bytes)?)
+    }
+
+    fn write_asset(&self, id: &AssetId, bytes: &[u8]) -> Result<()> {
         let path = self.directory.join("assets").join(id.relative_path());
         fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, encode(id, kind, version, &[], bytes)?)?;
+        fs::write(path, bytes)?;
         Ok(())
     }
 

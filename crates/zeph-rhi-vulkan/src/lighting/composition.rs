@@ -18,6 +18,7 @@ use super::{GeometryPass, Lighting, Materials};
 #[derive(Default)]
 pub(crate) struct DrawKinds {
     pub materials: bool,
+    pub filtered_overlays: bool,
     world_guides: bool,
     particles: bool,
     sprites: [bool; 2],
@@ -45,6 +46,7 @@ pub(crate) struct DrawStreams<'a> {
     pub vertices: vk::Buffer,
     pub material_streams: Option<[vk::Buffer; 3]>,
     pub textures: &'a TextureSlots<Texture>,
+    pub filtered_overlays: &'a [[vk::DescriptorSet; 3]],
     pub indexed: Option<&'a IndexedVisibility>,
     pub oit: Option<&'a OitTargets>,
 }
@@ -87,6 +89,7 @@ impl Lighting {
             } else if !draw.is_hdr_overlay() {
                 kinds.materials = true;
             } else if lighting.shows_overlay() {
+                kinds.filtered_overlays |= draw.filtered_overlay_texture().is_some();
                 match (draw.raster_texture(), draw.alpha) {
                     (None, _) => kinds.solid_overlay = true,
                     (Some(_), AlphaMode::Blend) => kinds.image_overlay = true,
@@ -350,6 +353,7 @@ impl Lighting {
         let device = &self.gpu.device;
         let bind_point = vk::PipelineBindPoint::GRAPHICS;
         let mut active_pipeline = vk::Pipeline::null();
+        let mut filtered = streams.filtered_overlays.iter();
         unsafe {
             device.cmd_bind_vertex_buffers(cmd, 0, &[streams.vertices], &[0]);
             for draw in draws.iter().filter(|draw| draw.is_hdr_overlay()) {
@@ -374,11 +378,15 @@ impl Lighting {
                     active_pipeline = pipeline.handle;
                 }
                 if let Some(DrawTexture::Sprite(handle)) = texture {
-                    let descriptor = streams
-                        .textures
-                        .get(handle)
-                        .expect("overlay texture handle was validated")
-                        .descriptor();
+                    let descriptor = if draw.filtered_overlay_texture().is_some() {
+                        filtered.next().expect("prepared filtered overlay")[0]
+                    } else {
+                        streams
+                            .textures
+                            .get(handle)
+                            .expect("overlay texture handle was validated")
+                            .descriptor()
+                    };
                     device.cmd_bind_descriptor_sets(
                         cmd,
                         bind_point,

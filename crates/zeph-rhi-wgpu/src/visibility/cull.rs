@@ -16,12 +16,14 @@ use super::{
     lod_cull::{LodCull, level_count},
     mixed_cull::MixedCull,
     mixed_lod_cull::MixedLodCull,
+    stable::StableCull,
     translation::TranslationFill,
 };
 
 pub(super) const WORKGROUP_SIZE: u32 = 64;
 pub(crate) const DRAW_BYTES: u64 = size_of::<[u32; 5]>() as u64;
 pub(crate) const MAX_PROBE_INSTANCES: usize = 1_000_000;
+const SMALL_MIXED_LOD_UPLOAD_BYTES: usize = 8 * 1024;
 
 pub(crate) fn capacity(adapter: &wgpu::Adapter, device: &wgpu::Device) -> usize {
     use wgpu::DownlevelFlags as Flags;
@@ -80,6 +82,8 @@ pub(crate) struct Culler {
     mixed: Option<MixedCull>,
     mixed_lods: Option<Box<MixedLodCull>>,
     mixed_active: bool,
+    stable: Option<StableCull>,
+    stable_active: bool,
     translation: Option<TranslationFill>,
     translation_pending: AtomicBool,
 }
@@ -165,6 +169,8 @@ impl Culler {
             mixed: None,
             mixed_lods: None,
             mixed_active: false,
+            stable: None,
+            stable_active: false,
             translation: None,
             translation_pending: AtomicBool::new(false),
         })
@@ -391,8 +397,38 @@ impl Culler {
             );
         }
         let resident = batch.resident_instances();
-        let instances_update =
-            self.write_instances(device, queue, batch, resident, classify_draws)?;
+        self.stable_active = classify_draws
+            && levels == 1
+            && !mixed
+            && resident.is_some_and(ResidentVisibilityInstances::has_motion_slots);
+        if self.stable_active && self.stable.is_none() {
+            self.stable = Some(gpu_errors(
+                device,
+                "creating stable visibility cull",
+                || {
+                    StableCull::new(
+                        device,
+                        self.capacity,
+                        &self.view,
+                        &self.counts,
+                        &self.instances,
+                        &self.visible,
+                        &self.indirect,
+                    )
+                },
+            )?);
+        }
+        // A small mixed LOD upload costs less than dispatching a separate fill.
+        let small_mixed_lods = mixed
+            && levels > 1
+            && count * size_of::<VisibilityInstance>() <= SMALL_MIXED_LOD_UPLOAD_BYTES;
+        let instances_update = self.write_instances(
+            device,
+            queue,
+            batch,
+            resident,
+            classify_draws && !small_mixed_lods,
+        )?;
         let index_count = index_count(batch) as u32;
         let index_count_uploaded = self.index_count != index_count;
         if index_count_uploaded {
@@ -463,7 +499,21 @@ impl Culler {
         draw_count: usize,
         mut timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
-        if self.translation_pending.load(Ordering::Relaxed) {
+        let translation = self
+            .translation
+            .as_ref()
+            .filter(|_| self.translation_pending.load(Ordering::Relaxed));
+        if self.mixed_active && self.levels > 1 {
+            self.mixed_lods.as_ref().unwrap().encode(
+                encoder,
+                count,
+                self.reset_tiers,
+                translation,
+                timestamp_writes,
+            );
+            return;
+        }
+        if let Some(translation) = translation {
             let beginning =
                 timestamp_writes
                     .as_mut()
@@ -472,19 +522,7 @@ impl Culler {
                         beginning_of_pass_write_index: writes.beginning_of_pass_write_index.take(),
                         end_of_pass_write_index: None,
                     });
-            self.translation
-                .as_ref()
-                .unwrap()
-                .encode(encoder, count, beginning);
-        }
-        if self.mixed_active && self.levels > 1 {
-            self.mixed_lods.as_ref().unwrap().encode(
-                encoder,
-                count,
-                self.reset_tiers,
-                timestamp_writes,
-            );
-            return;
+            translation.encode(encoder, count, beginning);
         }
         if self.mixed_active {
             self.mixed
@@ -506,10 +544,15 @@ impl Culler {
             label: Some("Frustum visibility"),
             timestamp_writes,
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bindings, &[]);
         if count > 0 {
-            pass.dispatch_workgroups((count as u32).div_ceil(WORKGROUP_SIZE), 1, 1);
+            let blocks = (count as u32).div_ceil(WORKGROUP_SIZE);
+            if let Some(stable) = self.stable.as_ref().filter(|_| self.stable_active) {
+                stable.encode(&mut pass, blocks);
+            } else {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bindings, &[]);
+                pass.dispatch_workgroups(blocks, 1, 1);
+            }
         }
         if draw_count > 1 {
             pass.set_pipeline(self.material_pipeline.as_ref().unwrap());

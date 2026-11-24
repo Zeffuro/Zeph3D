@@ -5,6 +5,7 @@ use zeph_render::{Project, SceneTextureCache};
 
 use crate::{
     args::Args,
+    camera_path::CameraPath,
     capture::{CANVAS, fixed_time},
     offscreen::{Offscreen, report_anti_aliasing},
     temporal::{History, Sample},
@@ -24,8 +25,20 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     );
     let count = args.frames.context("missing headless frame count")?;
     let index = project.scene_index(args.scene.as_deref())?;
+    let camera_path = args
+        .camera_path
+        .as_deref()
+        .map(|path| CameraPath::load(path, &project.scenes[index]))
+        .transpose()?;
+    if let Some(path) = &camera_path {
+        ensure!(
+            count.get() == path.frame_count(),
+            "--frames must match the camera path's {} frames",
+            path.frame_count()
+        );
+    }
     let mut scene = args.make_scene(project, index)?;
-    let mut target = Offscreen::new(args.backend, CANVAS, args.graphics)?;
+    let mut target = Offscreen::for_args(args, CANVAS)?;
     let mut textures = SceneTextureCache::default();
     scene.prepare_textures_batched(project, &mut textures, |sources| {
         upload_offscreen(&mut target, sources, args.texture_rgba8)
@@ -41,6 +54,10 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
                 scene.apply_input(Default::default())?;
             }
             let time = fixed_time(u64::from(frame_index));
+            let camera = camera_path.as_ref().map(|path| path.pose(frame_index));
+            if camera.is_some() {
+                scene.advance_simulation(time)?;
+            }
             let gpu = if let Some(history) = &mut temporal {
                 history.draw(
                     &mut scene,
@@ -49,14 +66,19 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
                     Sample {
                         extent: CANVAS,
                         time,
-                        fixed_pose: false,
+                        fixed_pose: camera.is_some(),
+                        camera,
                     },
                     |frame, input, continuous| {
                         target.timed_frame_with_temporal(frame, input, continuous)
                     },
                 )?
             } else {
-                let frame = scene.frame(project, CANVAS, time)?;
+                let frame = if let Some(camera) = camera {
+                    scene.frame_at_current_pose_with_camera(project, CANVAS, time, camera)?
+                } else {
+                    scene.frame(project, CANVAS, time)?
+                };
                 frame.with_textures(&textures, sprite, |frame| target.timed_frame(frame))?
             };
             (start.elapsed(), gpu)
@@ -83,5 +105,6 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     if let Some(samples) = temporal.as_ref().and_then(History::samples) {
         println!("Temporal AA history: {samples} sample(s)");
     }
+    target.report_ray_shadows(args);
     Ok(())
 }

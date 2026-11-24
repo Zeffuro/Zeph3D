@@ -155,12 +155,16 @@ impl Materials {
         let bind_point = vk::PipelineBindPoint::GRAPHICS;
         geometry.bind(device, cmd);
         let mut active = vk::Pipeline::null();
+        let mut material = None;
         for (index, draw) in self
             .draws
             .iter()
             .enumerate()
             .filter(|(_, draw)| draw.alpha != AlphaMode::Blend)
         {
+            if !geometry.has_instances(index) {
+                continue;
+            }
             let alpha = if pass.is_shade() {
                 draw.alpha
             } else {
@@ -181,9 +185,13 @@ impl Materials {
                         );
                     }
                     active = pipeline.handle;
+                    material = None;
                 }
             }
-            self.bind_indexed_material(cmd, pipeline, draw);
+            if material != Some(draw.set) {
+                self.bind_indexed_material(cmd, pipeline, draw);
+                material = Some(draw.set);
+            }
             geometry.draw(device, cmd, index, draw.first_vertex, draw.vertex_count);
         }
     }

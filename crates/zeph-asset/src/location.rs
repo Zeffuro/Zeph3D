@@ -2,13 +2,16 @@ use std::{
     cell::OnceCell,
     collections::{HashMap, hash_map::Entry},
     fs::{self, File},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{Asset, AssetId, EnvironmentMap, Mesh, SkinAsset, Texture, read_file};
+use crate::{
+    Asset, AssetId, Dependency, DependencyKind, EnvironmentMap, Mesh, SkinAsset, Texture,
+    embedded_texture_id, read_file,
+};
 
 const MAX_VISITED: usize = 250_000;
 const MAX_DEPTH: usize = 32;
@@ -100,6 +103,41 @@ impl CookedAssetDir {
         self.load(id, Texture::decode)
     }
 
+    pub fn load_shared_texture(&self, dependency: &Dependency) -> Result<Texture> {
+        self.load(&dependency.id, |asset| shared_texture(asset, dependency))
+    }
+
+    pub fn install_shared_texture(&self, dependency: &Dependency, bytes: &[u8]) -> Result<()> {
+        shared_texture(&Asset::decode(bytes)?, dependency)?;
+        if self.find(&dependency.id)?.is_some() {
+            self.load_shared_texture(dependency)?;
+            return Ok(());
+        }
+        let relative = dependency.id.relative_path();
+        let mut parent = self.root.clone();
+        create_directory(&parent)?;
+        for component in relative
+            .parent()
+            .context("shared texture has no directory")?
+            .components()
+        {
+            parent.push(component);
+            create_directory(&parent)?;
+        }
+        let output = self.root.join(relative);
+        let mut file = tempfile::NamedTempFile::new_in(&parent)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        match file.persist_noclobber(&output) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                self.load_shared_texture(dependency)?;
+                Ok(())
+            }
+            Err(error) => Err(error).with_context(|| format!("install {}", output.display())),
+        }
+    }
+
     pub fn load_skin(&self, id: &AssetId) -> Result<SkinAsset> {
         self.load(id, SkinAsset::decode)
     }
@@ -120,6 +158,37 @@ impl CookedAssetDir {
         );
         decode(&asset).with_context(|| format!("read asset {id}"))
     }
+}
+
+fn shared_texture(asset: &Asset<'_>, dependency: &Dependency) -> Result<Texture> {
+    ensure!(
+        asset.id == dependency.id
+            && dependency.kind == DependencyKind::Asset
+            && asset.hash == dependency.hash,
+        "shared texture {} has a stale dependency hash",
+        dependency.id
+    );
+    let texture = Texture::decode(asset)?;
+    ensure!(
+        embedded_texture_id(texture.ktx2()) == dependency.id,
+        "shared texture {} has the wrong content ID",
+        dependency.id
+    );
+    Ok(texture)
+}
+
+fn create_directory(path: &Path) -> Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).with_context(|| format!("create {}", path.display())),
+    }
+    ensure!(
+        path.symlink_metadata()?.is_dir() && same_path(&path.canonicalize()?, path),
+        "{} must be an ordinary cooked asset directory",
+        path.display()
+    );
+    Ok(())
 }
 
 fn checked_file(path: &Path) -> Result<PathBuf> {

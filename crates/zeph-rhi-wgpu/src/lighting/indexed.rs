@@ -1,12 +1,12 @@
 use anyhow::Result;
 use wgpu::util::DeviceExt;
 use zeph_rhi::{
-    AlphaMode, Draw, INDEXED_HDR_WGSL, IndexedTransparency, LIGHTING_SHADER, LightingFrame,
-    LightingUniforms, MAX_LOCAL_SHADOW_FACES,
+    AlphaMode, Draw, INDEXED_HDR_WGSL, IndexedTransparency, LightingFrame, LightingUniforms,
+    MAX_LOCAL_SHADOW_FACES,
 };
 
 use super::{
-    HDR_FORMAT, Lighting, MaterialPass, ShadePhase, bind_group, bind_layout,
+    HDR_FORMAT, Lighting, MaterialPass, ShadePhase, bind_group, bind_layout, lighting_source,
     materials::coverage_fragment,
     pipeline::{geometry_pipeline, geometry_pipeline_targets},
 };
@@ -64,7 +64,7 @@ impl Lighting {
                     label: Some("Indexed HDR shader"),
                     source: wgpu::ShaderSource::Wgsl(
                         [
-                            LIGHTING_SHADER,
+                            lighting_source(self.ray_shadows.is_some()).as_ref(),
                             INDEXED_HDR_WGSL,
                             include_str!("indexed.wgsl"),
                         ]
@@ -336,8 +336,9 @@ impl IndexedLighting {
             _ => None,
         };
         let mut last_pipeline = None;
+        let mut last_material = None;
         for (range, draw) in draws.iter().copied().enumerate() {
-            if draw.alpha == AlphaMode::Blend {
+            if draw.alpha == AlphaMode::Blend || !instances.has_instances(range) {
                 continue;
             }
             let masked = &pipelines[usize::from(draw.alpha.is_masked())];
@@ -349,8 +350,15 @@ impl IndexedLighting {
             if last_pipeline != Some(pipeline) {
                 pass.set_pipeline(pipeline);
                 last_pipeline = Some(pipeline);
+                last_material = None;
             }
-            bind_material(pass, geometry, draw);
+            let material = draw
+                .lighting_material_bindings()
+                .expect("indexed HDR material");
+            if last_material != Some(material) {
+                pass.set_bind_group(3, geometry.textures.lighting_material(material), &[]);
+                last_material = Some(material);
+            }
             instances.draw(pass, range, draw.first_vertex, draw.vertex_count);
         }
     }

@@ -1,0 +1,174 @@
+use std::path::Path;
+
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
+use zeph_render::components::{PROJECTED_DECAL_ID, VISUAL_OFFSET_ID};
+use zeph_render::editing::{EditCommand, EditSession};
+
+use crate::editor::{Editor, scene_entities};
+
+const SCENE: &str = "workshop";
+const MANIFEST: &[u8] = br#"{
+    "version":1,"title":"Project","default_scene":"workshop",
+    "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+        "geometry":{"type":"entities","entities":[
+            {"id":"cube","name":"Cube","visual":{"type":"cube"}},
+            {"id":"peer","name":"Peer","components":[{"type":"zeph/projected-decal","version":99}]}
+        ]}}]
+}"#;
+
+struct Replay {
+    editor: Editor,
+    context: egui::Context,
+    width: f32,
+}
+
+impl Replay {
+    fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            editor: Editor::from_session(
+                EditSession::read_manifest(MANIFEST)?,
+                Path::new("."),
+                None,
+            ),
+            context: egui::Context::default(),
+            width: 400.0,
+        })
+    }
+
+    fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        self.context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 1300.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                self.editor.inspector_header(ui);
+                self.editor.inspector(ui);
+            },
+        )
+    }
+
+    fn click(&mut self, label: &str) {
+        let pos = position(&self.draw(vec![]), label).expect(label);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.draw(vec![Event::PointerMoved(pos), button(true), button(false)]);
+    }
+
+    fn press(&mut self, key: Key) {
+        self.draw(
+            [true, false]
+                .into_iter()
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect(),
+        );
+    }
+}
+
+fn position(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+    fn find(shape: &Shape, label: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+            _ => None,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| find(&shape.shape, label))
+}
+
+#[test]
+fn transform_axes_share_a_row_and_stack_when_the_inspector_is_narrow() -> anyhow::Result<()> {
+    let mut replay = Replay::new()?;
+    let axes =
+        |output: &egui::FullOutput| ["X", "Y", "Z"].map(|axis| position(output, axis).unwrap());
+    let [x, y, z] = axes(&replay.draw(vec![]));
+    assert!(x.x < y.x && y.x < z.x);
+    assert!((x.y - y.y).abs() < 2.0 && (y.y - z.y).abs() < 2.0);
+    replay.width = 185.0;
+    let [x, y, z] = axes(&replay.draw(vec![]));
+    assert!((x.x - y.x).abs() < 2.0 && (y.x - z.x).abs() < 2.0);
+    assert!(x.y < y.y && y.y < z.y);
+    Ok(())
+}
+
+#[test]
+fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Result<()> {
+    let mut replay = Replay::new()?;
+    let original = replay.editor.session.manifest_json()?;
+    let revision = replay.editor.session.revision();
+    assert!(position(&replay.draw(vec![]), "Search components").is_none());
+    replay.click("Add Component");
+    assert!(position(&replay.draw(vec![]), "Visual Offset").is_some());
+    let empty = replay.draw(vec![Event::Text("missing-component".to_owned())]);
+    assert!(position(&empty, "No matching components").is_some());
+    replay.press(Key::Escape);
+    assert!(position(&replay.draw(vec![]), "Search components").is_none());
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+
+    replay.click("Add Component");
+    replay.draw(vec![]);
+    let filtered = replay.draw(vec![Event::Text("ZePh/ViSuAl-OfFsEt".to_owned())]);
+    assert!(position(&filtered, "Visual Offset").is_some());
+    assert!(position(&filtered, "Shared Visual").is_none());
+    replay.press(Key::Enter);
+    let scene = scene_entities(&replay.editor.session, SCENE).unwrap();
+    assert!(scene.entities[0].components.get(VISUAL_OFFSET_ID).is_some());
+    assert_eq!(replay.editor.session.revision(), revision + 1);
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+
+    replay.click("Add Component");
+    replay.click("Particle Emitter");
+    assert!(replay.editor.selected_particle_emitter().is_some());
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+
+    let scene = scene_entities(&replay.editor.session, SCENE)
+        .unwrap()
+        .clone();
+    assert!(
+        replay
+            .editor
+            .entities
+            .select_entity(SCENE, &scene, Some("peer"), true)
+    );
+    replay.click("Add Component");
+    let multiple = replay.draw(vec![]);
+    assert!(position(&multiple, "Projected Decal").is_none());
+    assert!(position(&multiple, "Particle Emitter").is_none());
+    replay.click("Visual Offset");
+    let scene = scene_entities(&replay.editor.session, SCENE).unwrap();
+    assert!(
+        scene
+            .entities
+            .iter()
+            .all(|entity| entity.components.get(VISUAL_OFFSET_ID).is_some())
+    );
+    assert_eq!(
+        scene.entities[1]
+            .components
+            .get(PROJECTED_DECAL_ID)
+            .unwrap()
+            .version(),
+        99
+    );
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+    Ok(())
+}

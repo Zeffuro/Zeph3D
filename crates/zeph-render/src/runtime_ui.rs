@@ -20,6 +20,11 @@ mod paint;
 const FONT_GRID: [u32; 2] = [16, 8];
 const FONT_CELL: u32 = 8;
 
+pub(super) fn is_shaped_glyph(v: f32) -> bool {
+    // The shaped atlas stores the legacy bitmap font above the outline glyphs.
+    v >= (FONT_GRID[1] * FONT_CELL) as f32 / zeph_text::ATLAS_SIZE[1] as f32
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UiRoot {

@@ -18,6 +18,7 @@ use crate::{
     terrain::TerrainMesh,
 };
 
+pub(crate) mod authored_indexed;
 mod decals;
 mod duel;
 mod entity_hdr;
@@ -86,6 +87,7 @@ pub struct SceneRenderer {
     animation_events: Option<Box<crate::skinned::EventTrack>>,
     lighting: Option<PreparedLighting>,
     hdr_meshes: Option<HdrMeshes>,
+    authored_indexed: Option<authored_indexed::AuthoredIndexed>,
     mesh_visibility: Option<scene_visibility::MeshBatch>,
     visibility_view: Option<(materials::View, Extent)>,
     input_workshop: Option<crate::input_workshop::Workshop>,
@@ -134,7 +136,7 @@ impl SceneRenderer {
             "entity previews require an authored scene"
         );
         let WorldParts {
-            runtime,
+            mut runtime,
             authored: authored_geometry,
             hidden,
             character,
@@ -211,11 +213,33 @@ impl SceneRenderer {
         } else {
             None
         };
+        let authored_indexed = if let Some(entities) = entities.or_else(|| definition.entities())
+            && project.uses_authored_indexed(scene, entities)?
+            && let Some(runtime) = &mut runtime
+        {
+            runtime.advance_current_pose(Duration::ZERO)?;
+            runtime.with_render_world(|world| {
+                (!world.instances().is_empty())
+                    .then(|| {
+                        authored_indexed::AuthoredIndexed::new(
+                            project,
+                            &surfaces.materials,
+                            world.instances(),
+                            definition.source_mesh_coordinates,
+                        )
+                    })
+                    .transpose()
+            })?
+        } else {
+            None
+        };
         let mut lighting = if let Geometry::HdrLighting(scene) = geometry {
             Some(PreparedLighting::new(project, scene, definition.style)?)
         } else {
             definition.hdr().map(|settings| {
                 if let Some(batch) = &mesh_visibility {
+                    PreparedLighting::for_indexed(settings, definition.style, batch.caster_bounds())
+                } else if let Some(batch) = &authored_indexed {
                     PreparedLighting::for_indexed(settings, definition.style, batch.caster_bounds())
                 } else {
                     PreparedLighting::for_geometry(
@@ -262,9 +286,11 @@ impl SceneRenderer {
             avatar,
             animation_events,
             lighting,
-            hdr_meshes: (definition.hdr().is_some()
+            hdr_meshes: (authored_indexed.is_none()
+                && definition.hdr().is_some()
                 && (definition.entities().is_some() || matches!(geometry, Geometry::Hybrid(_))))
             .then(HdrMeshes::default),
+            authored_indexed,
             mesh_visibility,
             visibility_view: None,
             input_workshop: matches!(geometry, Geometry::InputWorkshop {}).then(Default::default),
@@ -466,15 +492,17 @@ impl SceneRenderer {
 
     /// Borrows authored triangles from the latest extraction at this extent.
     pub fn authored_pick_frame(&self, extent: Extent) -> Option<AuthoredPickFrame<'_>> {
+        let authored = self.authored_geometry.as_ref()?;
+        if let Some(batch) = &self.authored_indexed {
+            return authored.indexed_frame(extent, batch);
+        }
         let lighting = self.lighting.as_ref().map(|lighting| {
             (
                 lighting.vertices.as_slice(),
                 lighting.material_mesh.vertices.as_slice(),
             )
         });
-        self.authored_geometry
-            .as_ref()?
-            .frame(extent, &self.vertices, lighting)
+        authored.frame(extent, &self.vertices, lighting)
     }
 
     pub fn terrain_hit(&self, extent: Extent, cursor: [f64; 2]) -> Option<[f32; 3]> {
@@ -549,6 +577,8 @@ impl SceneRenderer {
     /// Keep surviving authored identities when rebuilding the same view in the same project.
     pub fn remap_authored_motion_history(&self, replacement: &Self, history: &mut MotionHistory) {
         if self.scene == replacement.scene
+            && self.authored_indexed.is_none()
+            && replacement.authored_indexed.is_none()
             && let (Some(previous), Some(next)) =
                 (&self.authored_geometry, &replacement.authored_geometry)
         {
@@ -593,6 +623,12 @@ impl SceneRenderer {
             .scenes
             .get(self.scene)
             .context("scene index outside project")?;
+        let play_camera = if editor_camera.is_none() {
+            scene.play_camera()
+        } else {
+            None
+        };
+        let editor_camera = editor_camera.or(play_camera.as_ref());
         let mut player_camera = self.camera;
         if let Geometry::MeshVisibility(grid) = &scene.geometry {
             player_camera.yaw += grid.orbit_at(elapsed);
@@ -625,6 +661,10 @@ impl SceneRenderer {
         let view = || captured.unwrap_or_else(resolve_view);
         let mut authored_view = None;
         if extent.has_area() {
+            if self.authored_indexed.is_some() {
+                let camera = view();
+                return self.frame_authored_indexed(scene, extent, camera, elapsed);
+            }
             if self.hdr_meshes.is_some() {
                 let camera = view();
                 let motion = if MOTION { motion } else { None };

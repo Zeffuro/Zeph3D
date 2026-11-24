@@ -1,4 +1,4 @@
-use std::{sync::mpsc, time::Duration};
+use std::{cell::Cell, sync::mpsc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use zeph_rhi::{LIGHTING_PASSES, LightingFrame};
@@ -13,6 +13,7 @@ pub(crate) struct Timing {
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
     ns_per_tick: f64,
+    local_atlas_reused: Cell<bool>,
 }
 
 impl Timing {
@@ -44,6 +45,7 @@ impl Timing {
             resolve,
             readback,
             ns_per_tick,
+            local_atlas_reused: Cell::new(false),
         })
     }
 
@@ -103,7 +105,8 @@ impl Timing {
         lighting: LightingFrame<'_>,
         gpu_visibility: bool,
     ) {
-        let passes = lighting_visibility_index(lighting) as usize + usize::from(gpu_visibility);
+        let passes =
+            self.lighting_visibility_index(lighting) as usize + usize::from(gpu_visibility);
         self.resolve_passes(encoder, passes);
     }
 
@@ -114,7 +117,7 @@ impl Timing {
         lighting: LightingFrame<'_>,
         gpu_visibility: bool,
     ) -> Result<([f64; LIGHTING_PASSES], f64)> {
-        let indices = lighting_query_indices(lighting);
+        let indices = self.lighting_query_indices(lighting);
         let visibility = indices.into_iter().flatten().count();
         let passes = visibility + usize::from(gpu_visibility);
         let durations = self.read_passes::<MAX_TIMED_PASSES>(device, submission, passes)?;
@@ -122,6 +125,39 @@ impl Timing {
             indices.map(|index| index.map_or(0.0, |index| durations[index as usize])),
             durations[visibility],
         ))
+    }
+
+    pub(crate) fn set_local_atlas_reused(&self, reused: bool) {
+        self.local_atlas_reused.set(reused);
+    }
+
+    pub(crate) fn lighting_visibility_index(&self, lighting: LightingFrame<'_>) -> u32 {
+        self.lighting_query_indices(lighting)
+            .into_iter()
+            .flatten()
+            .count() as u32
+    }
+
+    pub(crate) fn lighting_query_indices(
+        &self,
+        lighting: LightingFrame<'_>,
+    ) -> [Option<u32>; LIGHTING_PASSES] {
+        let active = [
+            true,
+            true,
+            true,
+            lighting.uses_bloom(),
+            lighting.uses_ao(),
+            lighting.uses_local_shadows() && !self.local_atlas_reused.get(),
+        ];
+        let mut next = 0;
+        active.map(|active| {
+            active.then(|| {
+                let index = next;
+                next += 1;
+                index
+            })
+        })
     }
 
     pub(crate) fn read<const N: usize>(
@@ -170,34 +206,6 @@ impl Timing {
         self.readback.unmap();
         result
     }
-}
-
-pub(crate) fn lighting_query_indices(
-    lighting: LightingFrame<'_>,
-) -> [Option<u32>; LIGHTING_PASSES] {
-    let active = [
-        true,
-        true,
-        true,
-        lighting.uses_bloom(),
-        lighting.uses_ao(),
-        lighting.uses_local_shadows(),
-    ];
-    let mut next = 0;
-    active.map(|active| {
-        active.then(|| {
-            let index = next;
-            next += 1;
-            index
-        })
-    })
-}
-
-pub(crate) fn lighting_visibility_index(lighting: LightingFrame<'_>) -> u32 {
-    lighting_query_indices(lighting)
-        .into_iter()
-        .flatten()
-        .count() as u32
 }
 
 const fn query_bytes(passes: usize) -> u64 {

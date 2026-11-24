@@ -25,6 +25,8 @@ pub(super) struct Values {
     pub viewport_anti_aliasing: String,
     pub viewport_resolution: ResolutionMode,
     pub construction_grid: bool,
+    #[serde(skip_serializing_if = "super::appearance::Settings::is_default")]
+    pub appearance: super::appearance::Settings,
     #[serde(deserialize_with = "unique_map")]
     pub enabled_extensions: BTreeMap<String, bool>,
 }
@@ -35,6 +37,7 @@ impl Default for Values {
             viewport_anti_aliasing: "off".to_owned(),
             viewport_resolution: ResolutionMode::default(),
             construction_grid: false,
+            appearance: Default::default(),
             enabled_extensions: BTreeMap::new(),
         }
     }

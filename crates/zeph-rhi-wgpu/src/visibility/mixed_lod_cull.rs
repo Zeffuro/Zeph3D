@@ -10,6 +10,7 @@ use super::{
     buffer,
     cull::WORKGROUP_SIZE,
     lod_cull::{LodProjection, bind_cull_buffers},
+    translation::TranslationFill,
 };
 use crate::gpu_errors;
 
@@ -283,6 +284,7 @@ impl MixedLodCull {
         encoder: &mut wgpu::CommandEncoder,
         candidates: usize,
         reset_tiers: bool,
+        translation: Option<&TranslationFill>,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let draws = self.draws.as_ref().unwrap();
@@ -295,6 +297,9 @@ impl MixedLodCull {
             timestamp_writes,
         });
         if candidates > 0 {
+            if let Some(translation) = translation {
+                translation.dispatch(&mut pass, candidates);
+            }
             pass.set_pipeline(&self.cull);
             pass.set_bind_group(0, &self.cull_bindings, &[]);
             pass.dispatch_workgroups((candidates as u32).div_ceil(WORKGROUP_SIZE), 1, 1);

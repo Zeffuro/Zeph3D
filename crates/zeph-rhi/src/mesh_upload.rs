@@ -18,7 +18,7 @@ impl MeshUploadLayout {
         );
         ensure!(
             index_bytes != 0 && index_bytes.is_multiple_of(2),
-            "invalid u16 index upload size"
+            "invalid index upload size"
         );
         let allocation_bytes = vertex_bytes
             .checked_add(index_bytes)

@@ -18,11 +18,13 @@ mod environment;
 mod graph;
 mod inputs;
 mod local_shadow;
+mod local_shadow_cache;
 pub use cascades::ShadowCascadeUniform;
 pub use environment::*;
 pub use graph::*;
 pub use inputs::LightingInputs;
 pub use local_shadow::*;
+pub use local_shadow_cache::LocalShadowCache;
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]

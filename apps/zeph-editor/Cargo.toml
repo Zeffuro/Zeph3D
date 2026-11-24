@@ -11,6 +11,7 @@ wasm = ["zeph-render/wasm"]
 profile-spans = ["zeph-profile/scopes"]
 
 [dependencies]
+ab_glyph.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 eframe.workspace = true

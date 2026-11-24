@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use wgpu::{BindingResource, BufferUsages as Usage, ShaderStages as Stage};
-use zeph_rhi::{AlphaMode, Draw, INDEXED_HDR_WGSL, LIGHTING_SHADER};
+use zeph_rhi::{AlphaMode, Draw, INDEXED_HDR_WGSL};
 
 use super::{
     HDR_FORMAT, Lighting, bind_layout, indexed::bind_material, pipeline::geometry_pipeline_targets,
@@ -64,7 +64,7 @@ impl Lighting {
             self.indexed_motion = Some(gpu_errors(
                 device,
                 "creating indexed HDR motion resources",
-                || IndexedMotion::new(device, capacity),
+                || IndexedMotion::new(device, capacity, self.ray_shadows.is_some()),
             )?);
         }
         let motion = self.indexed_motion.as_mut().unwrap();
@@ -212,12 +212,12 @@ impl Lighting {
 }
 
 impl IndexedMotion {
-    fn new(device: &wgpu::Device, capacity: u64) -> Self {
+    fn new(device: &wgpu::Device, capacity: u64, ray_shadows: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Indexed HDR motion shader"),
             source: wgpu::ShaderSource::Wgsl(
                 [
-                    LIGHTING_SHADER,
+                    super::lighting_source(ray_shadows).as_ref(),
                     INDEXED_HDR_WGSL,
                     concat!(
                         include_str!("../viewport/reprojection.wgsl"),

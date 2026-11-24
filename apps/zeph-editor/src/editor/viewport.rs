@@ -6,9 +6,11 @@ use zeph_rhi::AntiAliasing;
 use super::{Editor, MUTED, PreviewRestart, entities::EntityEditor, scene_entities};
 use crate::preview::{MotionMode, Preview, SIZE};
 
+mod asset_drop;
 mod gizmo;
 mod grid;
 mod resolution;
+mod tool_icons;
 mod transform;
 
 pub(super) use resolution::{AdaptiveResolution, ResolutionMode};
@@ -84,6 +86,14 @@ impl Editor {
         Ok(())
     }
 
+    pub(super) fn transform_tools_enabled(&self) -> bool {
+        !self.play.active()
+            && !self.session.has_active_transaction()
+            && !self.terrain_tools.enabled
+            && !self.showing_recipe_preview()
+            && scene_entities(&self.session, &self.selected).is_some()
+    }
+
     pub(super) fn apply_selection_transform(
         &mut self,
         operation: TransformOperation,
@@ -147,15 +157,8 @@ impl Editor {
         }
     }
 
-    pub(super) fn set_ascii_source(&mut self, source: Option<zeph_rhi::ascii::Source>) {
-        if self.ascii_source != source {
-            self.ascii_source = source;
-            self.update_motion_mode();
-        }
-    }
-
     pub(super) fn preview_motion_mode(&self) -> Option<MotionMode> {
-        if self.ascii_source.is_some() {
+        if self.viewport_ascii_source().is_some() {
             None
         } else if self.motion_vectors {
             Some(MotionMode::Vectors)
@@ -178,7 +181,7 @@ impl Editor {
             .flat_map(zeph_render::SceneRenderer::mesh_lod_reports)
     }
 
-    fn update_motion_mode(&mut self) {
+    pub(super) fn update_motion_mode(&mut self) {
         let mode = self.preview_motion_mode();
         if let Some(preview) = &mut self.preview {
             preview.set_motion_mode(mode);
@@ -188,7 +191,7 @@ impl Editor {
     }
 
     fn motion_status(&self) -> Option<&'static str> {
-        if let Some(source) = self.ascii_source {
+        if let Some(source) = self.viewport_ascii_source() {
             return Some(match source {
                 zeph_rhi::ascii::Source::Color => "ASCII color",
                 zeph_rhi::ascii::Source::Depth => "ASCII depth",
@@ -273,7 +276,7 @@ impl Editor {
                 ui.label(
                     RichText::new(format!("Play tick {}", session.tick))
                         .monospace()
-                        .color(MUTED),
+                        .color(super::theme::PLAY),
                 );
                 let paused = self.play.mode() == super::play::Mode::Paused;
                 self.tool_action(
@@ -284,6 +287,7 @@ impl Editor {
                 self.tool_action(ui, super::actions::PLAY_STEP, Some("Step"));
                 self.tool_action(ui, super::actions::PLAY_STOP, Some("Stop"));
                 self.play_audio_toolbar(ui);
+                self.viewport_display_control(ui);
                 if paused {
                     self.tool_action(
                         ui,
@@ -312,8 +316,8 @@ impl Editor {
                 return;
             }
             let editing = self.session.has_active_transaction();
-            let authored = scene_entities(&self.session, &self.selected).is_some();
-            ui.add_enabled_ui(authored && !editing && !self.terrain_tools.enabled, |ui| {
+            ui.add_enabled_ui(!editing, |ui| self.viewport_camera_controls(ui));
+            ui.add_enabled_ui(self.transform_tools_enabled(), |ui| {
                 self.transform_controls(ui);
             });
             self.terrain_brush_toggle(ui);
@@ -336,7 +340,7 @@ impl Editor {
             let mut temporal = self.temporal_aa;
             ui.add_enabled_ui(!editing, |ui| {
                 egui::ComboBox::from_id_salt("viewport-anti-aliasing")
-                    .selected_text(if temporal && self.ascii_source.is_some() {
+                    .selected_text(if temporal && self.viewport_ascii_source().is_some() {
                         "TAA (paused)"
                     } else if temporal {
                         "TAA"
@@ -384,24 +388,38 @@ impl Editor {
     fn transform_controls(&mut self, ui: &mut egui::Ui) {
         let current = self.transform_settings();
         let mut settings = current;
-        for (tool, hint) in [
-            (TransformTool::Select, "Select an entity in the viewport"),
-            (
-                TransformTool::Move,
-                "Drag an axis, plane or the center handle",
-            ),
-            (TransformTool::Rotate, "Drag a rotation ring"),
-            (
-                TransformTool::Scale,
-                "Drag an axis or move the center handle up and right to enlarge",
-            ),
+        for tool in [
+            TransformTool::Select,
+            TransformTool::Move,
+            TransformTool::Rotate,
+            TransformTool::Scale,
         ] {
-            ui.selectable_value(&mut settings.tool, tool, tool.label())
-                .on_hover_text(hint);
+            let shortcut = self.keymap.shortcut(tool.action());
+            if tool_icons::button(ui, tool, settings.tool == tool, shortcut).clicked() {
+                settings.tool = tool;
+            }
         }
         if settings.tool != TransformTool::Select {
             ui.selectable_value(&mut settings.space, TransformSpace::World, "World");
             ui.selectable_value(&mut settings.space, TransformSpace::Local, "Local");
+            if settings.tool == TransformTool::Scale
+                && settings.space == TransformSpace::World
+                && self
+                    .viewport_tools
+                    .gesture
+                    .as_ref()
+                    .map(|gesture| &gesture.target)
+                    .or(self.viewport_tools.target.as_ref())
+                    .is_some_and(|target| {
+                        target.scene == self.selected
+                            && target.settings == settings
+                            && target.matches(&self.entities)
+                            && target.authored.uses_local_scale_gizmo()
+                    })
+            {
+                ui.label("Local scale axes")
+                    .on_hover_text("Scaling on world axes would shear the selected object");
+            }
             egui::ComboBox::from_id_salt("transform-pivot")
                 .selected_text(match settings.pivot {
                     TransformPivot::Active => "Active pivot",
@@ -461,7 +479,7 @@ impl Editor {
             }
             return Ok(());
         }
-        if self.interact_navigation(ui, response)? {
+        if self.interact_asset_drop(ui, response)? || self.interact_navigation(ui, response)? {
             return Ok(());
         }
         let view = self
@@ -475,7 +493,7 @@ impl Editor {
                 if let Some(gesture) = &self.viewport_tools.gesture {
                     if let Some(overlay) = view.overlay(
                         gesture.drag.display_pivot(),
-                        gesture.target.authored.basis,
+                        gesture.target.authored.gizmo_basis(),
                         gesture.target.settings.tool,
                     ) {
                         overlay.draw(
@@ -552,7 +570,7 @@ impl Editor {
             .context("No transform target")?;
         let tool = target.settings.tool;
         let pivot = target.authored.pivot;
-        let basis = target.authored.basis;
+        let basis = target.authored.gizmo_basis();
         let Some(overlay) = view.overlay(pivot, basis, tool) else {
             return Ok(false);
         };
@@ -679,7 +697,7 @@ impl Editor {
             let edit = gesture
                 .target
                 .authored
-                .prepare(operation, gesture.target.settings.snap)?;
+                .prepare_gizmo(operation, gesture.target.settings.snap)?;
             if gesture
                 .drag
                 .edit

@@ -1,3 +1,5 @@
+mod context;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -396,6 +398,91 @@ fn selected_texture_thumbnail_uses_cooked_data_and_snapshot_bounds() -> Result<(
 }
 
 #[test]
+fn grid_loads_visible_texture_previews_without_selecting_an_asset() -> Result<()> {
+    let (_fixture, root) = asset_fixture()?;
+    let texture = include_bytes!("../../../../../projects/showcase/assets/texture/checker.zasset");
+    put(root.path(), "assets/texture/checker.zasset", texture)?;
+    let mut browser = AssetBrowser::new(root.path());
+    settle(&mut browser);
+    browser.layout = super::view::Layout::Grid;
+    let context = egui::Context::default();
+    let _ = draw_asset_frame(&mut browser, &context);
+    assert!(browser.job.is_none() && browser.selected.is_none());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while browser.thumbnails.is_empty() {
+        browser.poll();
+        assert!(
+            Instant::now() < deadline,
+            "visible texture preview did not complete"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(browser.thumbnails[0].thumbnail.image.size, [96, 96]);
+    let _ = draw_asset_frame(&mut browser, &context);
+    assert!(browser.thumbnails[0].texture.is_some());
+    assert!(browser.selected.is_none());
+    Ok(())
+}
+
+#[test]
+fn asset_details_are_explicit_and_never_shift_list_rows() -> Result<()> {
+    let mut browser = AssetBrowser::scale_fixture(10_000)?;
+    browser.set_filter("g00001".into(), Some(BrowserKind::Mesh))?;
+    let context = egui::Context::default();
+    context.all_styles_mut(|style| style.animation_time = 0.0);
+    let row_position = |frame: &egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "g00001" => Some(text.pos),
+                _ => None,
+            })
+            .expect("asset row was painted")
+    };
+    let before = row_position(&draw_asset_frame(&mut browser, &context));
+    let selected = browser.index.files[browser.displayed()[0]].path.clone();
+    browser.select(Some(selected))?;
+    assert!(!browser.details_open);
+    let after = row_position(&draw_asset_frame(&mut browser, &context));
+    assert_eq!(before, after);
+    browser.details_open = true;
+    let _ = draw_asset_frame(&mut browser, &context);
+    let _ = draw_asset_frame(&mut browser, &context);
+    let detailed = draw_asset_frame(&mut browser, &context);
+    assert_eq!(row_position(&detailed), before);
+    fn title_visible(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Text(text) => text.galley.text() == "Asset details",
+            egui::Shape::Vec(children) => children.iter().any(title_visible),
+            _ => false,
+        }
+    }
+    assert!(
+        detailed
+            .shapes
+            .iter()
+            .any(|shape| title_visible(&shape.shape))
+    );
+    Ok(())
+}
+
+fn draw_asset_frame(browser: &mut AssetBrowser, context: &egui::Context) -> egui::FullOutput {
+    context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 320.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| browser.show(ui));
+        },
+    )
+}
+
+#[test]
 fn asset_search_rejects_oversized_ui_input_and_keeps_editing() {
     let mut browser = AssetBrowser::with_index(Path::new(""), Default::default());
     let context = egui::Context::default();
@@ -608,6 +695,79 @@ fn scale_10k_incremental_index_and_virtual_rows() -> Result<()> {
         frame.shapes.len(),
         data["retained_bytes_estimate"]
     );
+    Ok(())
+}
+
+#[test]
+fn asset_grid_virtualizes_and_drags_a_filtered_cooked_asset() -> Result<()> {
+    let mut browser = AssetBrowser::scale_fixture(10_000)?;
+    browser.layout = super::view::Layout::Grid;
+    browser.root = PathBuf::from("test-project");
+    let context = egui::Context::default();
+    let draw = |browser: &mut AssetBrowser, events| {
+        context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| browser.show(ui));
+            },
+        )
+    };
+    draw(&mut browser, vec![]);
+    assert!(
+        (1..=16).contains(&browser.drawn_rows),
+        "{}",
+        browser.drawn_rows
+    );
+    assert!(browser.job.is_none() && browser.thumbnails.is_empty());
+
+    browser.folder = "assets/mesh".to_owned();
+    browser.rebuild_folder();
+    assert_eq!(browser.displayed().len(), 1_000);
+    assert_eq!(inspect(&browser)["matched"], 10_000);
+
+    browser.set_filter("g00001".into(), Some(BrowserKind::Mesh))?;
+    assert_eq!(browser.displayed().len(), 1);
+    let number = browser.displayed()[0];
+    assert!(browser.index.movable(number));
+    assert!(browser.asset_sense(number).senses_drag());
+    let frame = draw(&mut browser, vec![]);
+    let origin = frame
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "g00001" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("visible cooked mesh card");
+    let press = egui::Event::PointerButton {
+        pos: origin,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(&mut browser, vec![egui::Event::PointerMoved(origin)]);
+    draw(&mut browser, vec![press]);
+    draw(
+        &mut browser,
+        vec![egui::Event::PointerMoved(origin + egui::vec2(45.0, 0.0))],
+    );
+    let asset = egui::DragAndDrop::payload::<super::DraggedAsset>(&context)
+        .unwrap_or_else(|| panic!("card drag at {origin}, widget {:?}", context.dragged_id()));
+    assert_eq!(asset.id.as_str(), "mesh/g00001");
+    assert_eq!(asset.kind, BrowserKind::Mesh);
+    assert_eq!(asset.project_root, browser.root);
+    assert!(browser.selected.is_none());
+    assert!(browser.job.is_none() && browser.thumbnails.is_empty());
     Ok(())
 }
 

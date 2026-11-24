@@ -194,13 +194,15 @@ fn motion(ui: &mut egui::Ui, label: &str, values: &mut [f32; 3]) {
 pub(super) fn rgba(ui: &mut egui::Ui, label: &str, values: &mut [f32; 4]) {
     ui.label(label);
     ui.horizontal_wrapped(|ui| {
-        for (channel, value) in ["R ", "G ", "B ", "A "].into_iter().zip(values) {
-            ui.add(
-                egui::DragValue::new(value)
-                    .prefix(channel)
-                    .range(0.0..=1.0)
-                    .speed(0.01),
-            );
+        let colors = super::theme::RGB_CHANNELS
+            .into_iter()
+            .chain([ui.visuals().text_color()]);
+        for ((channel, value), color) in ["R", "G", "B", "A"].into_iter().zip(values).zip(colors) {
+            ui.horizontal(|ui| {
+                let label = ui.colored_label(color, channel);
+                ui.add(egui::DragValue::new(value).range(0.0..=1.0).speed(0.01))
+                    .labelled_by(label.id);
+            });
         }
     });
 }

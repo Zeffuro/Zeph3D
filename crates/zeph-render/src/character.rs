@@ -30,6 +30,14 @@ pub use trial::{
 
 const TERRAIN: u32 = 1;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MovementBasis {
+    World,
+    ActorHeading,
+    CameraYaw,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CharacterSettings {
@@ -38,6 +46,8 @@ pub struct CharacterSettings {
     pub motor: MotorConfig3d,
     #[serde(default)]
     pub camera: CameraRigConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movement_basis: Option<MovementBasis>,
     #[serde(default)]
     pub interaction: InteractionConfig,
     #[serde(default)]
@@ -75,6 +85,22 @@ pub struct CheckpointTarget {
 }
 
 impl CharacterSettings {
+    pub fn resolved_movement_basis(&self) -> MovementBasis {
+        self.movement_basis.unwrap_or_else(|| {
+            if self.extracts_root_yaw() {
+                MovementBasis::ActorHeading
+            } else {
+                MovementBasis::World
+            }
+        })
+    }
+
+    fn extracts_root_yaw(&self) -> bool {
+        self.root_motion
+            .as_ref()
+            .is_some_and(|root| root.extract_yaw)
+    }
+
     pub(crate) fn validate(&self, scene: &EntityScene) -> Result<()> {
         self.motor.validate()?;
         self.camera.validate()?;
@@ -91,17 +117,14 @@ impl CharacterSettings {
             }
         }
         let actor = root(scene, &self.actor)?;
-        if self
-            .root_motion
-            .as_ref()
-            .is_some_and(|root| root.extract_yaw)
+        if self.extracts_root_yaw() || self.resolved_movement_basis() == MovementBasis::ActorHeading
         {
             ensure!(
                 (actor.transform.local().rotation * Vec3::NEG_Z)
                     .with_y(0.0)
                     .length_squared()
                     > 1e-8,
-                "root yaw requires a character with a horizontal heading"
+                "root yaw and actor-relative movement require a horizontal actor heading"
             );
         }
         Respawn::new(self.respawn, feet(actor))?;
@@ -212,6 +235,7 @@ pub(super) struct CharacterScene {
     motor: CharacterMotor3d,
     motor_config: MotorConfig3d,
     camera: CameraRig,
+    movement_basis: MovementBasis,
     interaction: Interaction,
     respawn: Respawn,
     original_spawn: Vec3,
@@ -350,6 +374,7 @@ impl CharacterScene {
             motor,
             motor_config: settings.motor,
             camera,
+            movement_basis: settings.resolved_movement_basis(),
             interaction: Interaction::new(settings.interaction)?,
             respawn: Respawn::new(settings.respawn, state.feet)?,
             original_spawn: state.feet,
@@ -426,7 +451,11 @@ impl CharacterScene {
             .root_motion
             .as_ref()
             .is_some_and(|root| root.extract_yaw);
-        if !extract_yaw && let Some(facing) = movement.try_normalize() {
+        let heading = self.movement_heading(extract_yaw);
+        let world_movement = heading.map_or(movement, |forward| {
+            Vec3::new(-forward.z, 0.0, forward.x) * movement.x - forward * movement.z
+        });
+        if !extract_yaw && let Some(facing) = world_movement.try_normalize() {
             self.facing = facing;
         }
         let jump = active && actions.pressed(Action::Jump);
@@ -436,15 +465,20 @@ impl CharacterScene {
             } else {
                 Vec2::new(movement.x, movement.z)
             };
-            let heading = extract_yaw.then(|| Vec2::new(self.facing.x, self.facing.z));
+            let heading = heading.map(|forward| Vec2::new(forward.x, forward.z));
             root.request(input, heading)
         });
         let mut state = if let Some(step) = &root_step {
             self.motor
                 .step_root_motion(&self.world, step.displacement(), jump)?
         } else {
-            self.motor
-                .step(&self.world, MotorIntent3d { movement, jump })?
+            self.motor.step(
+                &self.world,
+                MotorIntent3d {
+                    movement: world_movement,
+                    jump,
+                },
+            )?
         };
         let mut rotation = if extract_yaw {
             let yaw = root_step
@@ -532,6 +566,16 @@ impl CharacterScene {
         }
         self.tick = tick;
         Ok(())
+    }
+
+    fn movement_heading(&self, extract_yaw: bool) -> Option<Vec3> {
+        match self.movement_basis {
+            MovementBasis::World => None,
+            MovementBasis::ActorHeading if extract_yaw => Some(self.facing),
+            MovementBasis::ActorHeading => Some(heading_direction(self.authored_rotation)),
+            // Use the accepted camera orientation at the start of the fixed tick.
+            MovementBasis::CameraYaw => Some(self.camera.facing()),
+        }
     }
 
     fn interact(&mut self, pressed: bool, feet: Vec3) -> Result<()> {

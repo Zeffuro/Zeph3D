@@ -17,6 +17,22 @@ pub(in crate::editor) enum TransformTool {
 }
 
 impl TransformTool {
+    pub fn action(self) -> &'static str {
+        use crate::editor::actions::{TOOL_MOVE, TOOL_ROTATE, TOOL_SCALE, TOOL_SELECT};
+        match self {
+            Self::Select => TOOL_SELECT,
+            Self::Move => TOOL_MOVE,
+            Self::Rotate => TOOL_ROTATE,
+            Self::Scale => TOOL_SCALE,
+        }
+    }
+
+    pub fn from_action(id: &str) -> Option<Self> {
+        [Self::Select, Self::Move, Self::Rotate, Self::Scale]
+            .into_iter()
+            .find(|tool| tool.action() == id)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Select => "Select",
@@ -108,7 +124,9 @@ impl TransformOperation {
 
 pub(super) struct Target {
     pub pivot: DVec3,
-    pub basis: DMat3,
+    basis: DMat3,
+    local_scale: bool,
+    scale_gizmo_basis: Option<DMat3>,
     roots: Vec<Root>,
 }
 
@@ -193,14 +211,55 @@ impl Target {
                 roots.iter().map(|root| root.world_position).sum::<DVec3>() / roots.len() as f64
             }
         };
+        let mut local_scale = false;
+        let mut scale_gizmo_basis = None;
+        if let [root] = roots.as_slice() {
+            local_scale = settings.space == TransformSpace::Local && root.id == active;
+            if settings.tool == TransformTool::Scale {
+                let world_axes = root.parent * local_rotation(root.initial.rotation_degrees);
+                let axes = DMat3::from_cols(
+                    world_axes.x_axis.normalize(),
+                    world_axes.y_axis.normalize(),
+                    world_axes.z_axis.normalize(),
+                );
+                if local_scale
+                    || (settings.space == TransformSpace::World && !scale_axes_align(basis, axes))
+                {
+                    scale_gizmo_basis = Some(axes);
+                }
+            }
+        }
         Ok(Self {
             pivot,
             basis,
+            local_scale,
+            scale_gizmo_basis,
             roots,
         })
     }
 
+    pub fn gizmo_basis(&self) -> DMat3 {
+        self.scale_gizmo_basis.unwrap_or(self.basis)
+    }
+
+    pub fn uses_local_scale_gizmo(&self) -> bool {
+        self.scale_gizmo_basis.is_some()
+    }
+
     pub fn prepare(&self, operation: TransformOperation, snap: SnapSettings) -> Result<Edit> {
+        self.prepare_with_local_scale(operation, snap, self.local_scale)
+    }
+
+    pub fn prepare_gizmo(&self, operation: TransformOperation, snap: SnapSettings) -> Result<Edit> {
+        self.prepare_with_local_scale(operation, snap, self.uses_local_scale_gizmo())
+    }
+
+    fn prepare_with_local_scale(
+        &self,
+        operation: TransformOperation,
+        snap: SnapSettings,
+        local_scale: bool,
+    ) -> Result<Edit> {
         match operation {
             TransformOperation::Translate { delta } => {
                 let delta = snapped_vector(delta, 0.0, snap.enabled, snap.translation);
@@ -229,6 +288,9 @@ impl Target {
                     "Snapped scale factors must be finite and positive"
                 );
                 let uniform = factors.x == factors.y && factors.x == factors.z;
+                if local_scale && !uniform {
+                    return Ok(Edit::LocalScale(factors));
+                }
                 let diagonal = DMat3::from_diagonal(factors);
                 Ok(Edit::Deform {
                     linear: if uniform {
@@ -263,6 +325,7 @@ impl Target {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Edit {
     Move(DVec3),
+    LocalScale(DVec3),
     Deform {
         linear: DMat3,
         uniform_scale: Option<f64>,
@@ -273,6 +336,7 @@ impl Edit {
     pub fn is_identity(self) -> bool {
         match self {
             Self::Move(delta) => delta == DVec3::ZERO,
+            Self::LocalScale(factors) => factors == DVec3::ONE,
             Self::Deform { linear, .. } => linear == DMat3::IDENTITY,
         }
     }
@@ -281,8 +345,15 @@ impl Edit {
 impl Root {
     fn apply(&self, pivot: DVec3, edit: Edit) -> Result<EntityTransform> {
         let mut result = self.initial;
-        let world_delta = match edit {
-            Edit::Move(delta) => delta,
+        let mut scale_factors = DVec3::ONE;
+        let local_delta = match edit {
+            Edit::Move(delta) => self.inverse_parent * delta,
+            Edit::LocalScale(factors) => {
+                scale_factors = factors;
+                let offset = self.inverse_parent * (self.world_position - pivot);
+                let rotation = local_rotation(result.rotation_degrees);
+                rotation * ((factors - DVec3::ONE) * (rotation.inverse() * offset))
+            }
             Edit::Deform {
                 linear,
                 uniform_scale,
@@ -291,9 +362,7 @@ impl Root {
                     return Ok(result);
                 }
                 if let Some(scale) = uniform_scale {
-                    result.scale = (Vec3::from_array(result.scale).as_dvec3() * scale)
-                        .as_vec3()
-                        .to_array();
+                    scale_factors = DVec3::splat(scale);
                 } else {
                     let initial_rotation = local_rotation(result.rotation_degrees);
                     let initial_linear = initial_rotation
@@ -301,12 +370,16 @@ impl Root {
                     let local = self.inverse_parent * linear * self.parent * initial_linear;
                     result = result.with_local_linear(local)?;
                 }
-                (linear - DMat3::IDENTITY) * (self.world_position - pivot)
+                self.inverse_parent * ((linear - DMat3::IDENTITY) * (self.world_position - pivot))
             }
         };
-        if world_delta != DVec3::ZERO {
-            result.translation = (Vec3::from_array(result.translation).as_dvec3()
-                + self.inverse_parent * world_delta)
+        if scale_factors != DVec3::ONE {
+            result.scale = (Vec3::from_array(result.scale).as_dvec3() * scale_factors)
+                .as_vec3()
+                .to_array();
+        }
+        if local_delta != DVec3::ZERO {
+            result.translation = (Vec3::from_array(result.translation).as_dvec3() + local_delta)
                 .as_vec3()
                 .to_array();
         }
@@ -320,6 +393,20 @@ impl Root {
         );
         Ok(result)
     }
+}
+
+fn scale_axes_align(basis: DMat3, local_axes: DMat3) -> bool {
+    // Independent world-axis scaling preserves local TRS only for aligned axes.
+    const ALIGNMENT_TOLERANCE: f64 = 1.0e-6;
+    (0..3).all(|axis| {
+        (0..3).any(|local| {
+            basis
+                .col(axis)
+                .cross(local_axes.col(local))
+                .length_squared()
+                <= ALIGNMENT_TOLERANCE * ALIGNMENT_TOLERANCE
+        })
+    })
 }
 
 fn world_transforms(scene: &EntityScene, entity: &str) -> Result<EntityWorldTransforms> {

@@ -6,6 +6,7 @@ use zeph_render::editing::{EditCommand, EditSession};
 
 use super::*;
 
+mod axis_scale;
 mod indexed_motion_bench;
 mod scale_bench;
 
@@ -461,17 +462,26 @@ fn drive_tool(
     context: &egui::Context,
     events: Vec<egui::Event>,
 ) -> Result<Pos2> {
+    drive_tool_with_clip(editor, context, events, Mat4::IDENTITY).map(|rect| rect.center())
+}
+
+fn drive_tool_with_clip(
+    editor: &mut Editor,
+    context: &egui::Context,
+    events: Vec<egui::Event>,
+    clip: Mat4,
+) -> Result<Rect> {
     let input = egui::RawInput {
         focused: true,
         events,
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(240.0, 240.0))),
         ..Default::default()
     };
-    let mut result = Ok(Pos2::ZERO);
+    let mut result = Ok(Rect::NOTHING);
     let _ = context.run_ui(input, |ui| {
         let response =
             ui.allocate_response(egui::vec2(200.0, 200.0), egui::Sense::click_and_drag());
-        let view = gizmo::View::new(response.rect, Mat4::IDENTITY.to_cols_array_2d());
+        let view = gizmo::View::new(response.rect, clip.to_cols_array_2d());
         let interaction = if editor.has_gesture() {
             editor.update_gesture(ui, &response, view)
         } else {
@@ -483,7 +493,7 @@ fn drive_tool(
         if interaction.is_err() {
             editor.cancel_gesture();
         }
-        result = interaction.map(|()| response.rect.center());
+        result = interaction.map(|()| response.rect);
     });
     result
 }

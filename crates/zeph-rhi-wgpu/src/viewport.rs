@@ -250,8 +250,7 @@ impl WgpuViewport {
         }
         {
             zeph_profile::scope!("wgpu viewport queue submit");
-            render.queue.submit([encoder.finish()]);
-            render.commit_visibility(frame);
+            render.submit_target(encoder, frame, true)?;
         }
         temporal.commit();
         if let Some(motion) = &mut self.motion {
@@ -479,8 +478,7 @@ impl WgpuViewport {
         }
         {
             zeph_profile::scope!("wgpu viewport queue submit");
-            self.render.queue.submit([encoder.finish()]);
-            self.render.commit_visibility(frame);
+            self.render.submit_target(encoder, frame, false)?;
         }
         if let Some(motion) = &mut self.motion {
             motion.invalidate();

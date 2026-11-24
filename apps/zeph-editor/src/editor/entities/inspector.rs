@@ -1,20 +1,23 @@
-use std::{cell::Cell, sync::Arc};
+use std::sync::Arc;
 
 use eframe::egui::{self, RichText};
 use zeph_asset::AssetId;
 use zeph_editor::extensions::Registry;
-use zeph_render::editing::{
-    EditCommand, EntityAxis, EntityPropertyEdit, EntityTransformField, PropertyUnits, ReparentMode,
-};
-use zeph_render::{Entity, EntityScene, EntityTransform, MaterialLibrary, Project};
+use zeph_render::editing::{EditCommand, EntityPropertyEdit, ReparentMode};
+use zeph_render::{Entity, EntityScene, MaterialLibrary, Project};
 
 use super::{ACCENT, DragUpdate, EntityEditor, InspectorEdit, InspectorMode, Tree};
+use crate::editor::theme;
 
 mod components;
 mod number_drag;
+#[cfg(test)]
+mod tests;
+mod transform;
 mod visual;
 
-use number_drag::{NumberDrag, NumberField};
+use number_drag::NumberDrag;
+use transform::AxisField;
 
 const MIXED: &str = "—";
 
@@ -42,12 +45,6 @@ pub(in crate::editor) struct AnimationAssets<'a> {
     pub revision: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct AxisField {
-    property: EntityTransformField,
-    axis: EntityAxis,
-}
-
 struct SelectionView<'a> {
     scene: &'a str,
     authored: &'a EntityScene,
@@ -57,6 +54,25 @@ struct SelectionView<'a> {
 }
 
 impl<'a> SelectionView<'a> {
+    fn new(
+        scene: &'a str,
+        authored: &'a EntityScene,
+        active: &'a Entity,
+        tree: &Tree,
+        selected: &[String],
+    ) -> Option<Self> {
+        Some(Self {
+            scene,
+            authored,
+            active,
+            entities: selected
+                .iter()
+                .map(|id| tree.entity(authored, id))
+                .collect::<Option<_>>()?,
+            linked: authored.prefab_member(&active.id).is_some(),
+        })
+    }
+
     fn edit(&self, property: EntityPropertyEdit) -> EditCommand {
         EditCommand::SetEntityProperty {
             scene: self.scene.to_owned(),
@@ -76,6 +92,81 @@ impl<'a> SelectionView<'a> {
 }
 
 impl EntityEditor {
+    pub fn inspector_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        scene_id: &str,
+        scene: &EntityScene,
+        mode: InspectorMode,
+        editable: bool,
+    ) -> (bool, Option<EditCommand>) {
+        self.ensure_scene(scene_id, scene);
+        let Some(active) = self.selected().and_then(|id| self.tree.entity(scene, id)) else {
+            return (false, None);
+        };
+        let name = &active.name;
+        ui.add(egui::Label::new(RichText::new(name).heading()).truncate())
+            .on_hover_text(name);
+        ui.horizontal(|ui| {
+            let count = self.selection_count();
+            if count > 1 {
+                ui.weak(format!("{count} entities selected"))
+                    .on_hover_text(&active.id);
+            } else {
+                ui.add(
+                    egui::Label::new(RichText::new(&active.id).monospace().color(ACCENT))
+                        .truncate(),
+                )
+                .on_hover_text(&active.id);
+            }
+            if mode != InspectorMode::Idle {
+                ui.colored_label(theme::EDITING, "Preview");
+            }
+        });
+        let editable = editable && mode == InspectorMode::Idle;
+        let selected = self
+            .draft
+            .as_ref()
+            .map_or(&[][..], |draft| draft.selection.as_slice());
+        let available = ui.available_width();
+        let mut bounds = ui.available_rect_before_wrap();
+        let layout = if available >= 240.0 {
+            bounds.set_height(ui.spacing().interact_size.y);
+            egui::Layout::left_to_right(egui::Align::Center)
+        } else {
+            egui::Layout::top_down(egui::Align::Min)
+        };
+        let search_width = if layout.is_horizontal() {
+            available - 116.0
+        } else {
+            available
+        };
+        let edit = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt(("inspector-header", scene_id))
+                    .max_rect(bounds)
+                    .layout(layout),
+                |ui| {
+                    ui.add_enabled(
+                        editable,
+                        egui::TextEdit::singleline(&mut self.inspector.filter)
+                            .id_salt("inspector-search")
+                            .hint_text("Search properties")
+                            .desired_width(search_width),
+                    );
+                    ui.push_id((&active.id, selected), |ui| {
+                        self.inspector.components.picker(ui, editable, || {
+                            SelectionView::new(scene_id, scene, active, &self.tree, selected)
+                        })
+                    })
+                    .inner
+                },
+            )
+            .inner;
+        (true, edit)
+    }
+
     pub fn shows_particle_emitter(&self) -> bool {
         matches_filter(
             &self.inspector.filter.trim().to_ascii_lowercase(),
@@ -140,36 +231,20 @@ impl EntityEditor {
         let previewing = mode != InspectorMode::Idle;
         let active = self.tree.entity(scene, self.selected()?)?;
         let draft = self.draft.as_mut()?;
-        let entities = draft
-            .selection
-            .iter()
-            .map(|id| self.tree.entity(scene, id))
-            .collect::<Option<_>>()?;
-        let selection = SelectionView {
-            scene: scene_id,
-            authored: scene,
-            active,
-            entities,
-            linked: scene.prefab_member(&active.id).is_some(),
-        };
+        let selection = SelectionView::new(scene_id, scene, active, &self.tree, &draft.selection)?;
         let event = ui
             .push_id((scene_id, &active.id, &draft.selection), |ui| {
                 let mut command = None;
-                if selection.entities.len() == 1 {
-                    ui.label(RichText::new(&active.id).monospace().color(ACCENT));
-                } else {
-                    ui.label(format!("{} entities selected", selection.entities.len()))
-                        .on_hover_text(&active.id);
-                }
-                ui.add_enabled(
-                    !previewing,
-                    egui::TextEdit::singleline(&mut self.inspector.filter)
-                        .hint_text("Filter components"),
-                );
                 let filter = self.inspector.filter.trim().to_ascii_lowercase();
 
+                if matches_filter(&filter, &["transform", "translation", "rotation", "scale"]) {
+                    command = section(ui, "Transform", |ui| {
+                        self.inspector
+                            .transform(ui, &filter, &selection, &draft.transform, mode)
+                    });
+                }
                 if matches_filter(&filter, &["entity", "name", "parent", "delete"]) {
-                    command = section(ui, "Entity", |ui| {
+                    let identity = section(ui, "Entity", |ui| {
                         ui.add_enabled_ui(!previewing, |ui| {
                             identity(
                                 ui,
@@ -183,6 +258,7 @@ impl EntityEditor {
                         .inner
                         .map(InspectorEdit::Apply)
                     });
+                    command = identity.or(command);
                 }
                 if matches_filter(
                     &filter,
@@ -211,13 +287,6 @@ impl EntityEditor {
                         .inner
                     });
                     command = visual.or(command);
-                }
-                if matches_filter(&filter, &["transform", "translation", "rotation", "scale"]) {
-                    let transform = section(ui, "Transform", |ui| {
-                        self.inspector
-                            .transform(ui, &filter, &selection, &draft.transform, mode)
-                    });
-                    command = transform.or(command);
                 }
                 self.inspector
                     .components
@@ -255,173 +324,6 @@ impl Inspector {
 
     pub(super) fn cancel_drag(&mut self) {
         self.block_drag_until_release |= self.drag.take().is_some();
-    }
-
-    fn transform(
-        &mut self,
-        ui: &mut egui::Ui,
-        filter: &str,
-        selection: &SelectionView<'_>,
-        draft: &EntityTransform,
-        mode: InspectorMode,
-    ) -> Option<InspectorEdit> {
-        let mut command = None;
-        for property in EntityTransformField::ALL {
-            let metadata = property.metadata();
-            if !matches_filter(filter, &["transform", &metadata.label.to_ascii_lowercase()]) {
-                continue;
-            }
-            let speed = match metadata.units {
-                PropertyUnits::SceneUnits => 0.05,
-                PropertyUnits::Degrees => 1.0,
-                PropertyUnits::Multiplier => 0.01,
-            };
-            if metadata.units == PropertyUnits::Degrees {
-                ui.label(format!("{} (degrees)", metadata.label));
-            } else {
-                ui.label(metadata.label);
-            }
-            for axis in EntityAxis::ALL {
-                let field = AxisField { property, axis };
-                let edit = ui
-                    .push_id((metadata.id, axis.label()), |ui| {
-                        self.number(ui, field, speed, selection, draft, mode)
-                    })
-                    .inner;
-                command = edit.or(command);
-            }
-        }
-        command
-    }
-
-    fn number(
-        &mut self,
-        ui: &mut egui::Ui,
-        field: AxisField,
-        speed: f64,
-        selection: &SelectionView<'_>,
-        draft: &EntityTransform,
-        mode: InspectorMode,
-    ) -> Option<InspectorEdit> {
-        let current = field.value(&selection.active.transform);
-        let mixed = selection.is_mixed(|entity| field.value(&entity.transform).to_bits());
-        if mode == InspectorMode::ExternalPreview {
-            ui.horizontal(|ui| {
-                ui.label(field.axis.label());
-                if mixed {
-                    ui.label(MIXED)
-                        .on_hover_text(format!("Mixed values · active entity {current}"));
-                } else {
-                    let value = ui
-                        .style()
-                        .number_formatter
-                        .format(f64::from(current), 0..=6);
-                    ui.label(value);
-                }
-            });
-            return None;
-        }
-        let key = NumberField::Transform(field);
-        let editing = self.drag.filter(|drag| drag.field == key);
-        let original = field.value(draft);
-        let idle = mode == InspectorMode::Idle && self.drag.is_none();
-        let mut value = editing.map_or(if idle { original } else { current }, |drag| drag.value);
-        let parsed = Cell::new(None);
-        let default = field.value(&EntityTransform::default());
-        let show_mixed = mixed && editing.is_none() && original.to_bits() == current.to_bits();
-        let formatter = ui.style().number_formatter.clone();
-        let (response, reset) = ui
-            .horizontal(|ui| {
-                ui.label(field.axis.label());
-                let response = ui.add_enabled(
-                    idle || editing.is_some(),
-                    egui::DragValue::new(&mut value)
-                        .speed(speed)
-                        .update_while_editing(false)
-                        .custom_formatter(|value, precision| {
-                            if show_mixed && value as f32 == current {
-                                MIXED.to_owned()
-                            } else {
-                                formatter.format(value, precision)
-                            }
-                        })
-                        .custom_parser(|text| {
-                            let text = text.trim();
-                            if text == MIXED {
-                                return None;
-                            }
-                            let number = text.parse::<f32>().ok().filter(|value| value.is_finite());
-                            parsed.set(Some(number));
-                            number.map(f64::from)
-                        }),
-                );
-                let response = if show_mixed {
-                    response.on_hover_text(format!("Mixed values · active entity {current}"))
-                } else {
-                    response
-                };
-                let reset = ui
-                    .add_enabled(
-                        idle && (mixed || original.to_bits() != default.to_bits()),
-                        egui::Button::new("Default").small(),
-                    )
-                    .on_hover_text(format!("Reset {} to {default}", field.axis.label()))
-                    .clicked();
-                (response, reset)
-            })
-            .inner;
-
-        let property = |value| EntityPropertyEdit::Transform {
-            property: field.property,
-            axis: field.axis,
-            value,
-        };
-        if let Some(sample) = number_drag::sample(
-            &mut self.drag,
-            key,
-            original,
-            ui,
-            &response,
-            speed,
-            -f32::MAX..=f32::MAX,
-        ) {
-            if self.invalid_number == Some(field) {
-                self.invalid_number = None;
-            }
-            return Some(sample.edit(property));
-        }
-        if !idle || response.dragged() || response.drag_stopped() {
-            return None;
-        }
-
-        let submit = ui.input(|input| {
-            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Tab)
-        });
-        let new_value = if reset {
-            Some(default)
-        } else if submit && response.lost_focus() {
-            if parsed.get() == Some(None) {
-                self.invalid_number = Some(field);
-            }
-            parsed.get().flatten()
-        } else if parsed.get().is_none() && value.to_bits() != original.to_bits() {
-            Some(value)
-        } else {
-            None
-        };
-        if new_value.is_some() && self.invalid_number == Some(field) {
-            self.invalid_number = None;
-        }
-        if self.invalid_number == Some(field) {
-            ui.colored_label(ui.visuals().error_fg_color, "Enter a finite number");
-        }
-        new_value.map(|value| InspectorEdit::Apply(selection.edit(property(value))))
-    }
-}
-
-impl AxisField {
-    fn value(self, transform: &EntityTransform) -> f32 {
-        self.property.values(transform)[self.axis.index()]
     }
 }
 

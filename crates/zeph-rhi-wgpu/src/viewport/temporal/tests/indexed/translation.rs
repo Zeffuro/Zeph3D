@@ -33,12 +33,12 @@ fn native_indexed_translation_matches_dense_upload_and_preserves_history() -> Re
             break;
         }
         let mut viewport = WgpuViewport::new(&adapter, &device, &queue, EXTENT)?;
-        let images = verify_translation(&mut viewport, compute)?;
+        let mut dense = compute
+            .then(|| WgpuViewport::new(&adapter, &device, &queue, EXTENT))
+            .transpose()?;
+        let images = verify_translation(&mut viewport, dense.as_mut())?;
         if let Some(expected) = &fallback {
-            assert!(
-                expected == &images,
-                "translated camera images or history differ"
-            );
+            assert_translation_outputs("direct vs indirect", expected, &images);
         } else {
             fallback = Some(images);
         }
@@ -49,10 +49,65 @@ fn native_indexed_translation_matches_dense_upload_and_preserves_history() -> Re
             if compute { "indirect" } else { "direct" }
         );
     }
+    let (limited_device, _) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_bindings_per_bind_group: 6,
+                ..Default::default()
+            },
+            ..Default::default()
+        }))?;
+    let mesh = VisibilityMesh::new(
+        QUAD.map(|[x, y]| [x, y, 0.0, 1.0]).to_vec(),
+        INDICES.to_vec(),
+    )?;
+    let view = VisibilityView::new(IDENTITY)?;
+    let still = ResidentVisibilityInstances::new(Vec::new())?;
+    let moving = ResidentVisibilityInstances::new_moving(Vec::new())?;
+    let supported = |batch| {
+        crate::visibility::supports_compute_batch(
+            &limited_device,
+            VisibilityFrame::with_mesh(view, &mesh, batch),
+            &[],
+        )
+    };
+    assert!(supported(&still) && !supported(&moving));
     Ok(())
 }
 
-fn verify_translation(viewport: &mut WgpuViewport, compute: bool) -> Result<[Vec<u8>; 3]> {
+fn assert_translation_outputs(label: &str, expected: &[Vec<u8>; 3], actual: &[Vec<u8>; 3]) {
+    let mut differences = Vec::new();
+    for (plane, bytes_per_pixel, baseline, candidate) in [
+        ("camera", 4, &expected[0], &actual[0]),
+        ("resolved Temporal AA", 4, &expected[1], &actual[1]),
+        ("Temporal AA history", 8, &expected[2], &actual[2]),
+    ] {
+        assert_eq!(baseline.len(), candidate.len());
+        let changed = baseline
+            .chunks_exact(bytes_per_pixel)
+            .zip(candidate.chunks_exact(bytes_per_pixel))
+            .enumerate()
+            .filter(|(_, (a, b))| a != b);
+        let count = changed.clone().count();
+        if count != 0 {
+            let first = changed.take(4).collect::<Vec<_>>();
+            differences.push(format!(
+                "{plane}: {count} differing pixels, first {first:?}"
+            ));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{label}: {}",
+        differences.join("; ")
+    );
+}
+
+fn verify_translation(
+    viewport: &mut WgpuViewport,
+    dense_viewport: Option<&mut WgpuViewport>,
+) -> Result<[Vec<u8>; 3]> {
+    let compute = dense_viewport.is_some();
     let instance = |x, color| VisibilityInstance {
         center_half_size: [x, -0.0, 0.5, 0.18],
         color,
@@ -173,15 +228,76 @@ fn verify_translation(viewport: &mut WgpuViewport, compute: bool) -> Result<[Vec
         moved
     );
 
-    assert_eq!(submit(viewport, frame(&identity), false)?.samples, 1);
+    let [temporal, history] =
+        temporal_outputs(viewport, compute, frame(&identity), frame(&displaced))?;
+    if let Some(dense_viewport) = dense_viewport {
+        let dense_identity = base.with_moved_instances(identity.as_slice().to_vec())?;
+        let dense_displaced = base.with_moved_instances(displaced.as_slice().to_vec())?;
+        let dense_camera = render_update(
+            dense_viewport,
+            frame(&dense_displaced),
+            None,
+            BufferUpdate::Upload,
+        )?;
+        let [dense_temporal, dense_history] = temporal_outputs(
+            dense_viewport,
+            compute,
+            frame(&dense_identity),
+            frame(&dense_displaced),
+        )?;
+        let translated = [moved, temporal, history];
+        assert_translation_outputs(
+            "indirect dense vs translated",
+            &[dense_camera, dense_temporal, dense_history],
+            &translated,
+        );
+
+        for count in [4096, 4163] {
+            if viewport.render.visibility_capacity() < count {
+                continue;
+            }
+            let slots = [0u32, 31, 32, 63, 64, 129, 4095, 4096, 4162];
+            let slots = &slots[..slots.partition_point(|&slot| (slot as usize) < count)];
+            let mut candidates = vec![instance(5.0, RED); count];
+            for &slot in slots {
+                candidates[slot as usize] = instance(0.0, BLUE);
+            }
+            let multi_block = ResidentVisibilityInstances::new_moving(candidates)?;
+            let frame = indexed(VisibilityFrame::with_mesh(view, &mesh, &multi_block), &[]);
+            assert!(viewport.draw_with_diagnostics(frame, 1)?.gpu_visibility);
+            check_visible(viewport, slots.len() as u32)?;
+            check_indirect_buffer(
+                viewport,
+                frame,
+                1,
+                bytemuck::cast_slice(slots),
+                "survivors must be in source order across workgroups",
+            )?;
+            println!(
+                "{count} slots: all {} survivors retained source order",
+                slots.len()
+            );
+        }
+        return Ok(translated);
+    }
+    Ok([moved, temporal, history])
+}
+
+fn temporal_outputs(
+    viewport: &mut WgpuViewport,
+    compute: bool,
+    identity: Frame<'_>,
+    displaced: Frame<'_>,
+) -> Result<[Vec<u8>; 2]> {
+    assert_eq!(submit(viewport, identity, false)?.samples, 1);
     if compute {
         check_visible(viewport, 3)?;
     }
-    assert_eq!(submit(viewport, frame(&identity), true)?.samples, 2);
+    assert_eq!(submit(viewport, identity, true)?.samples, 2);
     if compute {
         check_visible(viewport, 3)?;
     }
-    assert_eq!(submit(viewport, frame(&displaced), true)?.samples, 3);
+    assert_eq!(submit(viewport, displaced, true)?.samples, 3);
     if compute {
         check_visible(viewport, 3)?;
     }
@@ -195,7 +311,7 @@ fn verify_translation(viewport: &mut WgpuViewport, compute: bool) -> Result<[Vec
         );
     }
     let temporal = display(viewport)?;
-    Ok([moved, temporal, history])
+    Ok([temporal, history])
 }
 
 fn check_candidates(
@@ -203,19 +319,34 @@ fn check_candidates(
     frame: Frame<'_>,
     expected: &[VisibilityInstance],
 ) -> Result<()> {
+    check_indirect_buffer(
+        viewport,
+        frame,
+        0,
+        bytemuck::cast_slice(expected),
+        "translated candidate bytes differ",
+    )
+}
+
+fn check_indirect_buffer(
+    viewport: &WgpuViewport,
+    frame: Frame<'_>,
+    buffer: usize,
+    bytes: &[u8],
+    message: &str,
+) -> Result<()> {
     let render = &viewport.render;
     let IndexedCamera::Indirect { storage, .. } = render.indexed_geometry(frame).camera else {
         panic!("expected translated indirect candidates");
     };
-    let bytes: &[u8] = bytemuck::cast_slice(expected);
     let staging = render.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Translated candidates readback"),
+        label: Some("Indexed visibility readback"),
         size: bytes.len() as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut commands = render.device.create_command_encoder(&Default::default());
-    commands.copy_buffer_to_buffer(storage[0], 0, &staging, 0, bytes.len() as u64);
+    commands.copy_buffer_to_buffer(storage[buffer], 0, &staging, 0, bytes.len() as u64);
     let submission = render.queue.submit([commands.finish()]);
     let slice = staging.slice(..);
     let (sender, receiver) = mpsc::channel();
@@ -227,10 +358,7 @@ fn check_candidates(
         timeout: Some(Duration::from_secs(5)),
     })?;
     receiver.try_recv()??;
-    assert!(
-        slice.get_mapped_range().as_ref() == bytes,
-        "translated candidate bytes differ"
-    );
+    assert!(slice.get_mapped_range().as_ref() == bytes, "{message}");
     staging.unmap();
     Ok(())
 }

@@ -17,6 +17,7 @@ mod material;
 mod mixed_cull;
 mod mixed_lod_cull;
 mod shadows;
+mod stable;
 mod temporal;
 mod translation;
 mod upload;
@@ -33,18 +34,30 @@ pub(super) use shadows::IndexedShadowWork;
 use shadows::ShadowInstances;
 pub(crate) use temporal::IndexedTemporalPass;
 use upload::MeshBuffers;
+pub(crate) use upload::RayMesh;
 
 pub(super) fn supports_compute_batch(
     device: &wgpu::Device,
     batch: VisibilityFrame<'_>,
     draws: &[Draw],
 ) -> bool {
+    if batch
+        .mesh()
+        .is_some_and(|mesh| mesh.wide_indices().is_some())
+    {
+        return false;
+    }
     let levels = lod_cull::level_count(batch);
     let supported = match (is_grouped(batch), levels > 1) {
         (true, true) => mixed_lod_cull::supported(device),
         (true, false) => mixed_cull::supported(device),
         (false, true) => lod_cull::supported(device),
-        (false, false) => true,
+        (false, false) => {
+            !batch
+                .resident_instances()
+                .is_some_and(ResidentVisibilityInstances::has_motion_slots)
+                || stable::supported(device)
+        }
     };
     supported && supports_draw_count(device, draws.len().max(1) * levels) && has_solid_ranges(draws)
 }
@@ -85,6 +98,7 @@ const INDEXED_PLAIN_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
 
 #[derive(Default)]
 pub(super) struct Visibility {
+    ray_shadows: bool,
     frame_inputs: IndexedFrameInputs,
     culler: Option<Culler>,
     indirect: [DrawPipelines; 3],
@@ -96,6 +110,13 @@ pub(super) struct Visibility {
 }
 
 impl Visibility {
+    pub(super) fn new(ray_shadows: bool) -> Self {
+        Self {
+            ray_shadows,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn frame_inputs(&self) -> IndexedFrameInputs {
         self.frame_inputs
     }
@@ -122,7 +143,19 @@ impl Visibility {
                         || bytemuck::cast_slice(mesh.vertices()),
                         bytemuck::cast_slice,
                     );
-                    MeshBuffers::new(device, queue, vertices, mesh.all_indices())
+                    let format = if mesh.wide_indices().is_some() {
+                        wgpu::IndexFormat::Uint32
+                    } else {
+                        wgpu::IndexFormat::Uint16
+                    };
+                    MeshBuffers::new(
+                        device,
+                        queue,
+                        vertices,
+                        mesh.index_bytes(),
+                        format,
+                        self.ray_shadows,
+                    )
                 })??;
                 self.mesh = Some((mesh.clone(), buffers));
             }
@@ -135,7 +168,9 @@ impl Visibility {
                         device,
                         queue,
                         bytemuck::cast_slice(&VISIBILITY_VERTICES),
-                        &VISIBILITY_INDICES,
+                        bytemuck::cast_slice(&VISIBILITY_INDICES),
+                        wgpu::IndexFormat::Uint16,
+                        false,
                     )
                 },
             )??);
@@ -265,7 +300,7 @@ impl Visibility {
                     timing.compute_writes(
                         frame
                             .lighting
-                            .map_or(0, crate::timing::lighting_visibility_index),
+                            .map_or(0, |lighting| timing.lighting_visibility_index(lighting)),
                     )
                 }),
             );
@@ -394,6 +429,10 @@ impl Visibility {
         } else {
             self.cube.as_ref().unwrap()
         }
+    }
+
+    pub(crate) fn ray_mesh(&self) -> Option<RayMesh<'_>> {
+        self.mesh.as_ref()?.1.ray_mesh()
     }
 
     fn draw_solid(
@@ -700,7 +739,7 @@ impl Pipeline {
 pub(super) fn index_count(batch: VisibilityFrame<'_>) -> usize {
     batch
         .mesh()
-        .map_or(VISIBILITY_INDICES.len(), |mesh| mesh.indices().len())
+        .map_or(VISIBILITY_INDICES.len(), VisibilityMesh::index_count)
 }
 
 fn is_grouped(batch: VisibilityFrame<'_>) -> bool {

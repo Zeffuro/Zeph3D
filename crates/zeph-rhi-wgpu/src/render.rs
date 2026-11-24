@@ -74,6 +74,7 @@ pub(super) struct RenderDevice {
     weighted_temporal_ldr_supported: bool,
     weighted: WeightedPasses,
     lighting: [Option<Lighting>; 2],
+    ray_shadows: bool,
     visibility: Visibility,
     visibility_capacity: usize,
     pub(super) textures: Textures,
@@ -88,6 +89,24 @@ impl RenderDevice {
         color_format: wgpu::TextureFormat,
         options: Options,
         interval_timing: bool,
+    ) -> Result<Self> {
+        Self::open(adapter, color_format, options, interval_timing, false)
+    }
+
+    pub(super) fn new_with_ray_shadows(
+        adapter: wgpu::Adapter,
+        color_format: wgpu::TextureFormat,
+        options: Options,
+    ) -> Result<Self> {
+        Self::open(adapter, color_format, options, false, true)
+    }
+
+    fn open(
+        adapter: wgpu::Adapter,
+        color_format: wgpu::TextureFormat,
+        options: Options,
+        interval_timing: bool,
+        ray_shadows: bool,
     ) -> Result<Self> {
         let info = adapter.get_info();
         let adapter_name = format!("{} ({})", info.name, info.backend.to_str());
@@ -105,10 +124,24 @@ impl RenderDevice {
             );
             required_features |= feature;
         }
+        let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        let experimental = if ray_shadows {
+            let feature = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+            ensure!(
+                available_features.contains(feature),
+                "{adapter_name} does not support ray queries"
+            );
+            required_features |= feature;
+            limits = limits.using_minimum_supported_acceleration_structure_values();
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("Zeph3D wgpu device"),
             required_features,
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: limits,
+            experimental_features: experimental,
             ..Default::default()
         }))
         .with_context(|| format!("requesting wgpu device for {adapter_name}"))?;
@@ -123,9 +156,9 @@ impl RenderDevice {
             device,
             queue,
             color_format,
-            options.gpu_timing,
-            options.anti_aliasing,
+            options,
             Some(device_lost),
+            ray_shadows,
         )
     }
 
@@ -141,9 +174,12 @@ impl RenderDevice {
             device.clone(),
             queue.clone(),
             color_format,
-            false,
-            requested_aa,
+            Options {
+                anti_aliasing: requested_aa,
+                ..Default::default()
+            },
             None,
+            false,
         )
     }
 
@@ -152,15 +188,16 @@ impl RenderDevice {
         device: wgpu::Device,
         queue: wgpu::Queue,
         color_format: wgpu::TextureFormat,
-        gpu_timing: bool,
-        requested_aa: AntiAliasing,
+        options: Options,
         device_lost: Option<Arc<OnceLock<String>>>,
+        ray_shadows: bool,
     ) -> Result<Self> {
         let info = adapter.get_info();
         let adapter_name = format!("{} ({})", info.name, info.backend.to_str());
         let driver = format!("{} {}", info.driver, info.driver_info);
         let driver = driver.trim();
         let driver_info = (!driver.is_empty()).then(|| driver.to_owned());
+        let requested_aa = options.anti_aliasing;
         let anti_aliasing = attachments::negotiate(requested_aa, &adapter, &device, color_format);
         let samples = attachments::sample_count(anti_aliasing);
         let (textures, pipelines, vertices, timing) =
@@ -173,7 +210,10 @@ impl RenderDevice {
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let timing = gpu_timing.then(|| Timing::new(&device, &queue)).transpose();
+                let timing = options
+                    .gpu_timing
+                    .then(|| Timing::new(&device, &queue))
+                    .transpose();
                 (textures, pipelines, vertices, timing)
             })?;
 
@@ -203,7 +243,8 @@ impl RenderDevice {
             weighted_temporal_ldr_supported,
             weighted: WeightedPasses::default(),
             lighting: [None, None],
-            visibility: Visibility::default(),
+            ray_shadows,
+            visibility: Visibility::new(ray_shadows),
             visibility_capacity,
             textures,
             vertices,
@@ -286,6 +327,7 @@ impl RenderDevice {
                 extent,
                 self.color_format,
                 samples,
+                self.ray_shadows,
             )?);
         }
         let has_materials = !frame.material_details.is_empty();
@@ -355,6 +397,14 @@ impl RenderDevice {
                     .prepare_lighting_material(&self.device, bindings)?;
             }
         }
+        if !indexed && scene.shows_overlay() {
+            for draw in frame.draws {
+                if let Some(texture) = draw.filtered_overlay_texture() {
+                    self.textures
+                        .prepare(&self.device, texture, draw.sprite_sampler())?;
+                }
+            }
+        }
         lighting.prepare_composition(
             &self.device,
             self.textures.layout(),
@@ -389,6 +439,17 @@ impl RenderDevice {
             mode == IndexedTransparency::Weighted && self.visibility.has_indexed_blends(),
         )?;
         self.prepare_lighting(extent, frame, mode, 1, !visualize_motion)?;
+        if self.ray_shadows && !visualize_motion {
+            self.lighting[0]
+                .as_mut()
+                .expect("prepared temporal lighting")
+                .prepare_ray_shadows(
+                    &self.device,
+                    &self.queue,
+                    frame,
+                    self.visibility.ray_mesh(),
+                )?;
+        }
         Ok(mode)
     }
 
@@ -418,7 +479,21 @@ impl RenderDevice {
         } else {
             RasterAa::new(self.anti_aliasing)
         };
-        let visibility = self.visibility_inputs(frame);
+        let mut visibility = self.visibility_inputs(frame);
+        let ray_shadows =
+            temporal.is_some_and(|pass| !pass.visualize_motion) && lighting.ray_shadows_active();
+        visibility.ray_shadows = ray_shadows;
+        if ray_shadows {
+            lighting.write_ray_shadows(&self.queue, scene);
+            scene.uniforms.local_shadows.counts[3] = 1;
+        }
+        let reuse_local_atlas = lighting.reuse_local_shadow_atlas(frame);
+        if reuse_local_atlas {
+            visibility.shadows.reuse_local_atlas();
+        }
+        if let Some(timing) = &self.timing {
+            timing.set_local_atlas_reused(reuse_local_atlas);
+        }
         let plan = if let Some(pass) = temporal.filter(|pass| pass.visualize_motion) {
             lighting_motion_plan(frame, pass.inputs, visibility)
         } else {
@@ -463,6 +538,7 @@ impl RenderDevice {
                 fxaa,
                 temporal,
                 cull: gpu.then_some(&self.visibility),
+                ray_shadows,
             },
             frame,
             geometry,
@@ -476,6 +552,12 @@ impl RenderDevice {
             bail!("wgpu device lost: {reason}");
         }
         Ok(())
+    }
+
+    pub(super) fn ray_shadows_active(&self) -> bool {
+        self.lighting[0]
+            .as_ref()
+            .is_some_and(Lighting::ray_shadows_active)
     }
 
     pub(super) fn supports_texture_format(&self, format: TextureFormat) -> bool {
@@ -831,10 +913,38 @@ impl RenderDevice {
         self.visibility.encode(encoder, frame, self.timing.as_ref());
     }
 
-    pub(super) fn commit_visibility(&self, frame: Frame<'_>) {
+    pub(super) fn commit_frame(&self, frame: Frame<'_>, temporal: bool) {
         if frame.visibility.is_some() {
             self.visibility.commit_candidate_fill();
         }
+        if let Some(lighting) = self.frame_lighting(frame, temporal) {
+            lighting.commit_local_shadow_atlas();
+        }
+    }
+
+    pub(super) fn submit_target(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        frame: Frame<'_>,
+        temporal: bool,
+    ) -> Result<wgpu::SubmissionIndex> {
+        let submit = || self.queue.submit([encoder.finish()]);
+        let submission = if self
+            .frame_lighting(frame, temporal)
+            .is_some_and(Lighting::has_pending_local_shadow_atlas)
+        {
+            gpu_errors(&self.device, "submitting wgpu local shadow atlas", submit)?
+        } else {
+            submit()
+        };
+        self.commit_frame(frame, temporal);
+        Ok(submission)
+    }
+
+    fn frame_lighting(&self, frame: Frame<'_>, temporal: bool) -> Option<&Lighting> {
+        frame.lighting?;
+        let multisampled = !temporal && self.anti_aliasing == AntiAliasing::Msaa4x;
+        self.lighting[usize::from(multisampled)].as_ref()
     }
 
     pub(super) fn detail_buffer(&self) -> &wgpu::Buffer {

@@ -6,20 +6,61 @@ use zeph_asset::AssetId;
 use zeph_rhi::{
     AlphaMode, Draw, DrawTexture, Frame, FrameStatus, LightingFrame, MaterialDetailVertex,
     MaterialUvVertex, Renderer, TextureHandle, Vertex, VisibilityFrame, VisibilityInstance,
+    VisibilityView,
 };
 
 use crate::{
     AuthoredMaterial, Project, Scene, SceneTextureCache, TextureSource, ViewStyle,
-    geometry::QUAD_VERTICES, material_library::SurfaceMaterial, materials::View,
-    runtime_ui::images, scene_lighting::PreparedLighting,
+    geometry::QUAD_VERTICES,
+    material_library::SurfaceMaterial,
+    materials::View,
+    runtime_ui::{images, is_shaped_glyph},
+    scene_lighting::PreparedLighting,
 };
 
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
+mod indexed_entities_tests;
+#[cfg(test)]
 mod sampling_tests;
 
 impl super::SceneRenderer {
+    pub(super) fn frame_authored_indexed(
+        &mut self,
+        scene: &Scene,
+        extent: zeph_rhi::Extent,
+        camera: View,
+        elapsed: Duration,
+    ) -> Result<SceneFrame<'_>> {
+        let batch = self
+            .authored_indexed
+            .as_ref()
+            .expect("prepared indexed entities");
+        let lighting = self.lighting.as_ref().expect("indexed entity lighting");
+        if let Some(authored) = &mut self.authored_geometry {
+            authored.view = Some(crate::picking::ViewportProjection::new(extent, camera.clip));
+            authored.hdr_view = Some(camera);
+        }
+        let view = VisibilityView::with_eye(
+            camera.clip.to_cols_array_2d(),
+            camera
+                .eye
+                .extend(if camera.orthographic { 0.0 } else { 1.0 })
+                .to_array(),
+        )?;
+        let mut frame =
+            SceneFrame::from_lighting(scene, lighting, camera, elapsed, &mut self.draws);
+        frame.materials = &batch.materials;
+        frame.surface_ranges = &batch.ranges;
+        frame.visibility = Some(VisibilityFrame::with_mesh(
+            view,
+            &batch.mesh,
+            &batch.instances,
+        ));
+        Ok(frame)
+    }
+
     pub fn prepare_textures(
         &self,
         project: &Project,
@@ -47,9 +88,14 @@ impl super::SceneRenderer {
         let scene = &project.scenes[self.scene];
         let hdr = self.lighting.as_ref();
         let indexed = self
-            .mesh_visibility
+            .authored_indexed
             .as_ref()
-            .and_then(|mesh| mesh.surface_data());
+            .map(|batch| (batch.materials.as_slice(), batch.ranges.as_slice()))
+            .or_else(|| {
+                self.mesh_visibility
+                    .as_ref()
+                    .and_then(|mesh| mesh.surface_data())
+            });
         let complete_materials = hdr.is_some() || indexed.is_some();
         let surfaces = hdr.map_or(self.surfaces.materials.as_slice(), |lighting| {
             lighting.material_mesh.materials.as_slice()
@@ -479,11 +525,17 @@ fn append_ordered_ui(
         let (start, texture, alpha) = if solid_depth <= glyph_depth && solid_depth <= image_depth {
             let start = solid;
             solid += quad;
-            (start, None, AlphaMode::Opaque)
+            (start, DrawTexture::ScreenOverlay(None), AlphaMode::Opaque)
         } else if glyph_depth <= image_depth {
             let start = glyph;
             glyph += quad;
-            (start, font.0, font.1)
+            let texture =
+                if font.1 == AlphaMode::Blend && is_shaped_glyph(vertices[start as usize].uv[1]) {
+                    DrawTexture::FilteredScreenOverlay(font.0.expect("shaped UI font was prepared"))
+                } else {
+                    DrawTexture::ScreenOverlay(font.0)
+                };
+            (start, texture, font.1)
         } else {
             let index = ((image - glyph_end) / quad) as usize;
             let images = images.expect("image range is present");
@@ -491,17 +543,11 @@ fn append_ordered_ui(
             image += quad;
             (
                 start,
-                Some(resolve(&images.image(index).texture)?),
+                DrawTexture::ScreenOverlay(Some(resolve(&images.image(index).texture)?)),
                 images.alpha(index),
             )
         };
-        append(
-            draws,
-            start,
-            start + quad,
-            Some(DrawTexture::ScreenOverlay(texture)),
-            alpha,
-        );
+        append(draws, start, start + quad, Some(texture), alpha);
     }
     Ok(())
 }
@@ -609,6 +655,54 @@ mod tests {
                 (24, 6, sprite)
             ]
         );
+    }
+
+    #[test]
+    fn shaped_runtime_ui_filters_outline_glyphs_only() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+        let project = Project::load(&root)?;
+        let id = project.scene_index(Some("runtime-ui-shaped-text"))?;
+        let extent = zeph_rhi::Extent {
+            width: 960,
+            height: 600,
+        };
+        let mut renderer = crate::SceneRenderer::new(&project, id)?;
+        let mut textures = SceneTextureCache::default();
+        let mut slots = zeph_rhi::TextureSlots::default();
+        renderer.prepare_textures(&project, &mut textures, |_| Ok(slots.insert(())))?;
+        renderer
+            .frame(&project, extent, Duration::ZERO)?
+            .with_textures(&textures, project.scenes[id].texture_id(), |frame| {
+                frame.validate()?;
+                let mut bitmap = 0;
+                let mut outlined = 0;
+                let mut last_depth = 0.0;
+                for draw in frame.draws.iter().filter(|draw| draw.is_screen_overlay()) {
+                    let start = draw.first_vertex as usize;
+                    let end = start + draw.vertex_count as usize;
+                    let vertices = &frame.vertices[start..end];
+                    assert!(last_depth <= vertices[0].clip_position[2]);
+                    last_depth = vertices.last().unwrap().clip_position[2];
+                    if draw.raster_texture().is_none() {
+                        continue;
+                    }
+                    let filtered = draw.filtered_overlay_texture().is_some();
+                    assert!(
+                        vertices
+                            .iter()
+                            .all(|vertex| is_shaped_glyph(vertex.uv[1]) == filtered)
+                    );
+                    assert_eq!(draw.alpha, AlphaMode::Blend);
+                    if filtered {
+                        outlined += vertices.len();
+                    } else {
+                        bitmap += vertices.len();
+                    }
+                }
+                assert!(outlined > QUAD_VERTICES);
+                assert_eq!(bitmap, "PAUSE".len() * QUAD_VERTICES);
+                Ok(())
+            })
     }
 
     #[test]

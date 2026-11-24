@@ -70,6 +70,39 @@ fn png(pixel: [u8; 4]) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn vertex_color_clamps_exporter_rounding_before_skinned_material_multiply() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let id = AssetId::parse("animation/vertex-color-rounding")?;
+    let mut fixture = Fixture::new();
+    fixture.document["materials"][0]["doubleSided"] = true.into();
+    let color_start = fixture.buffer.len();
+    let accessor = fixture.document["accessors"].as_array().unwrap().len();
+    fixture.floats(
+        3,
+        "VEC4",
+        [1.000_167_8, -0.000125, 0.75, 1.000_167_8].repeat(3),
+    );
+    fixture.document["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = accessor.into();
+    fixture.document["buffers"][0]["byteLength"] = fixture.buffer.len().into();
+    let source = fixture.write_gltf(directory.path())?;
+
+    let cooked = animation::cook(&source, &id)?;
+    let asset = Asset::decode(&cooked)?;
+    let skin = SkinAsset::decode(&asset)?;
+    for vertex in skin.vertices() {
+        assert_eq!(vertex.vertex.color, [0.5, 0.0, 0.5625, 0.2]);
+    }
+
+    for invalid in [1.001_f32, -0.001, f32::NAN, f32::INFINITY] {
+        fixture.buffer[color_start..][..4].copy_from_slice(&invalid.to_le_bytes());
+        let source = fixture.write_gltf(directory.path())?;
+        let error = animation::cook(&source, &id).unwrap_err();
+        assert!(format!("{error:#}").contains("glTF vertex color outside 0..=1"));
+    }
+    Ok(())
+}
+
+#[test]
 fn textured_skin_keeps_primitive_ranges_and_every_uv_after_flat_expansion() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let image = png([64, 128, 192, 32])?;

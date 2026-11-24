@@ -111,6 +111,10 @@ impl RenderDevice {
         self.prepare_material_buffers(frame)?;
         let samples = attachments::sample_count(self.anti_aliasing);
         for draw in frame.draws {
+            if let Some(texture) = draw.filtered_overlay_texture() {
+                self.textures
+                    .prepare(&self.device, texture, draw.sprite_sampler())?;
+            }
             let maps = match draw.raster_texture() {
                 None if draw.is_particle() && self.pipelines.particle.is_none() => {
                     self.pipelines.particle = Some(gpu_errors(
@@ -371,7 +375,9 @@ impl RenderDevice {
                 Some(DrawTexture::WorldGuide | DrawTexture::WorldSprite(_)) => {
                     unreachable!("HDR world draws require HDR lighting")
                 }
-                Some(DrawTexture::ScreenOverlay(_)) => unreachable!("normalized overlay texture"),
+                Some(DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_)) => {
+                    unreachable!("normalized overlay texture")
+                }
                 Some(DrawTexture::Sprite(texture)) => {
                     let pipeline = if alpha == AlphaMode::Blend {
                         self.pipelines
@@ -384,7 +390,7 @@ impl RenderDevice {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(
                         TEXTURE_SET,
-                        self.draw_texture(texture, TextureSampler::default()),
+                        self.draw_texture(texture, draw.sprite_sampler()),
                         &[],
                     );
                 }

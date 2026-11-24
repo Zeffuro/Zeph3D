@@ -7,6 +7,7 @@ use zeph_asset::{Dependency, MeshMaterial, MeshPrimitive, MeshVertex, encode, lo
 
 mod runtime_locations;
 mod runtime_ui;
+mod shared_textures;
 mod workflow;
 
 const PROJECT: &str = r#"{

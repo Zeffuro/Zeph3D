@@ -63,6 +63,17 @@ pub(crate) struct IndexedGeometry<'a> {
 }
 
 impl IndexedCamera<'_> {
+    pub(crate) fn has_instances(self, draw: usize) -> bool {
+        match self {
+            Self::Direct {
+                ranges: IndexedInstanceRanges::Groups(mesh, groups),
+                ..
+            } => !groups.range(mesh.draw_group(draw)).is_empty(),
+            Self::Empty => false,
+            _ => true,
+        }
+    }
+
     pub(crate) fn draw(
         self,
         pass: &mut wgpu::RenderPass<'_>,

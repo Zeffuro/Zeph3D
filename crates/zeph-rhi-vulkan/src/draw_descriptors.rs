@@ -62,14 +62,44 @@ impl DrawDescriptors {
         slots: &TextureSlots<Texture>,
         draws: &[Draw],
     ) -> Result<()> {
+        self.prepare_draws(gpu, bindings, slots, draws.iter().copied())
+    }
+
+    pub fn prepare_filtered_overlays(
+        &mut self,
+        gpu: &Rc<Gpu>,
+        bindings: &mut TextureBindings,
+        slots: &TextureSlots<Texture>,
+        draws: &[Draw],
+    ) -> Result<()> {
+        let overlays = draws
+            .iter()
+            .copied()
+            .filter(|draw| draw.is_hdr_overlay() && draw.filtered_overlay_texture().is_some());
+        self.prepare_draws(gpu, bindings, slots, overlays)
+    }
+
+    fn prepare_draws(
+        &mut self,
+        gpu: &Rc<Gpu>,
+        bindings: &mut TextureBindings,
+        slots: &TextureSlots<Texture>,
+        draws: impl Iterator<Item = Draw>,
+    ) -> Result<()> {
         self.frame = self.frame.wrapping_add(1);
         self.prepared.clear();
         let empty = vk::DescriptorSet::null();
-        for texture in draws.iter().copied().filter_map(Draw::raster_texture) {
+        for (draw, texture) in draws.filter_map(|draw| draw.raster_texture().map(|t| (draw, t))) {
             let descriptors = match texture {
                 DrawTexture::WorldGuide | DrawTexture::WorldSprite(_) => continue,
-                DrawTexture::ScreenOverlay(_) => unreachable!("screen overlay raster texture"),
-                DrawTexture::Sprite(handle) => [uploaded(slots, handle).descriptor(), empty, empty],
+                DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_) => {
+                    unreachable!("screen overlay raster texture")
+                }
+                DrawTexture::Sprite(handle) => [
+                    self.sampled_set(gpu, bindings, slots, (handle, draw.sprite_sampler()))?,
+                    empty,
+                    empty,
+                ],
                 DrawTexture::Material {
                     base_color,
                     metallic_roughness,

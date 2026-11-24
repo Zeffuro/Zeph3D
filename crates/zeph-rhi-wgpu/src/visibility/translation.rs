@@ -112,6 +112,10 @@ impl TranslationFill {
             label: Some("Translate indexed visibility candidates"),
             timestamp_writes,
         });
+        self.dispatch(&mut pass, count);
+    }
+
+    pub(super) fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, count: usize) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);
         pass.dispatch_workgroups((count as u32).div_ceil(WORKGROUP_SIZE), 1, 1);

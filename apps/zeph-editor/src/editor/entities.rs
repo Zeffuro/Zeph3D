@@ -13,6 +13,7 @@ mod selection;
 mod tests;
 mod tree;
 
+pub(super) use browser::HierarchyAction;
 pub(super) use inspector::{AnimationAssets, InspectorAssets};
 use selection::Selection;
 use tree::Tree;

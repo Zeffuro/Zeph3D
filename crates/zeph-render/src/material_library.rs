@@ -17,7 +17,9 @@ use zeph_rhi::{
 
 use crate::{EntityVisual, Geometry, PrefabLibrary, Project, entity_scene::validate_entity_id};
 
+mod shared_mesh_textures;
 mod texture_batch;
+pub(super) use shared_mesh_textures::PendingMeshTextures;
 pub use texture_batch::PreparedTextureBatch;
 
 pub type MaterialLibrary = BTreeMap<String, AuthoredMaterial>;
@@ -380,10 +382,6 @@ impl Project {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn validate_mesh_textures(&self, asset: &AssetId, mesh: &Mesh) -> Result<()> {
-        self.validate_embedded_textures(asset, mesh.imported_materials())
     }
 
     pub(super) fn validate_embedded_textures(

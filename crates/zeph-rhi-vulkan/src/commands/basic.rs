@@ -292,7 +292,7 @@ impl Commands {
                     Some(DrawTexture::WorldGuide | DrawTexture::WorldSprite(_)) => {
                         unreachable!("HDR world draws require an HDR frame")
                     }
-                    Some(DrawTexture::ScreenOverlay(_)) => {
+                    Some(DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_)) => {
                         unreachable!("screen overlay raster texture")
                     }
                     Some(DrawTexture::Sprite(_)) => (target.pipelines.sprite(draw.alpha), 1),

@@ -18,6 +18,7 @@ use super::{
     Document, Editor, EditorApp, PreviewRestart,
     assets::{BrowserKind, ImportRequest, MoveRequest},
     exporter::{LaunchRequest, Request as ExportRequest},
+    input::InputPreset,
     layout::Panel,
     navigation::CameraCommand,
     packages::INSTALL_RECIPE_PACKAGES,
@@ -78,6 +79,10 @@ enum Command {
     },
     CloseSceneTab {
         scene: String,
+    },
+    MoveSceneTab {
+        scene: String,
+        index: usize,
     },
     InspectPrefabs {
         prefab: Option<String>,
@@ -194,6 +199,9 @@ enum Command {
         intent: zeph_render::NavigationPointer,
     },
     InspectGameInput,
+    ApplyInputPreset {
+        preset: InputPreset,
+    },
     InspectRuntimeUi,
     InspectUiAuthoring,
     SelectUiWidget {
@@ -268,6 +276,9 @@ enum Command {
     SetConstructionGrid {
         enabled: bool,
     },
+    SetEditorAppearance {
+        appearance: super::appearance::Settings,
+    },
     SetLocalLightingPreview {
         enabled: bool,
     },
@@ -305,6 +316,10 @@ enum Command {
     },
     ActivatePanel {
         panel: Panel,
+    },
+    ToolWindow {
+        panel: Panel,
+        operation: super::workspace::tool_windows::Operation,
     },
     FocusViewport {
         focused: bool,
@@ -415,8 +430,8 @@ impl Controller {
                     "temporal_aa_samples": editor.preview.as_ref().and_then(Preview::temporal_samples),
                     "temporal_refinement_remaining": editor.temporal_refinement,
                     "motion_vectors_requested": editor.motion_vectors,
-                    "ascii_view": editor.ascii_source.is_some(),
-                    "ascii_source": editor.ascii_source.map(|source| match source {
+                    "ascii_view": editor.viewport_ascii_source().is_some(),
+                    "ascii_source": editor.viewport_ascii_source().map(|source| match source {
                         zeph_rhi::ascii::Source::Color => "color",
                         zeph_rhi::ascii::Source::Depth => "depth",
                     }),
@@ -457,13 +472,18 @@ impl Controller {
                     "editing": editor.session.has_active_transaction(),
                     "play": editor.play.state(),
                     "viewport": viewport,
+                    "editor_appearance": editor.extensions.current().appearance,
                     "panels": Panel::ALL.into_iter()
-                        .map(|panel| json!({
-                            "panel": panel,
-                            "visible": app.layout.panel_visible(panel),
-                            "active": if app.viewport_focused { panel == Panel::Viewport }
-                                else { app.layout.panel_active(panel) },
-                        }))
+                        .map(|panel| {
+                            let window = app.tool_windows.contains(panel);
+                            json!({
+                                "panel": panel,
+                                "visible": window || app.layout.panel_visible(panel),
+                                "window": window,
+                                "active": window || if app.viewport_focused { panel == Panel::Viewport }
+                                    else { app.layout.panel_active(panel) },
+                            })
+                        })
                         .collect::<Vec<_>>(),
                 }));
             }
@@ -507,16 +527,9 @@ impl Controller {
                     editor.copy_entities(scene.as_deref(), entities.as_deref())?,
                 )?);
             }
-            Command::SelectScene { scene } => {
-                editor.ensure_editing()?;
-                editor.session.project().scene_index(Some(&scene))?;
-                ensure!(
-                    !editor.session.has_active_transaction(),
-                    "Finish or cancel the current edit first"
-                );
-                editor.select(scene);
-            }
+            Command::SelectScene { scene } => editor.activate_scene_tab(scene)?,
             Command::CloseSceneTab { scene } => editor.close_scene_tab(&scene)?,
+            Command::MoveSceneTab { scene, index } => editor.move_scene_tab(&scene, index)?,
             Command::InspectPrefabs { prefab } => return editor.inspect_prefabs(prefab.as_deref()),
             Command::SelectPrefab { prefab } => editor.select_prefab(prefab)?,
             Command::InspectRecipes { recipe } => return editor.inspect_recipes(recipe.as_deref()),
@@ -644,7 +657,16 @@ impl Controller {
                     !editor.has_gesture(),
                     "A pointer gesture owns the active transaction"
                 );
+                let includes_metadata = edits.iter().any(|edit| {
+                    matches!(
+                        edit,
+                        EditCommand::SetSceneTitle { .. } | EditCommand::SetSceneFolder { .. }
+                    )
+                });
                 editor.session.preview_transaction(edits)?;
+                editor
+                    .scene_browser
+                    .replace_metadata_preview(includes_metadata);
                 refresh_preview(editor);
             }
             Command::CommitEdit => {
@@ -706,6 +728,7 @@ impl Controller {
                 editor.navigation_pointer(position, intent)?
             }
             Command::InspectGameInput => return Ok(editor.inspect_game_input()),
+            Command::ApplyInputPreset { preset } => editor.apply_input_preset(preset)?,
             Command::InspectRuntimeUi => return editor.inspect_runtime_ui(),
             Command::InspectUiAuthoring => return editor.inspect_ui_authoring(),
             Command::SelectUiWidget { selection } => editor.select_ui_widget(selection)?,
@@ -767,6 +790,9 @@ impl Controller {
             Command::SetConstructionGrid { enabled } => {
                 editor.set_workspace_construction_grid(enabled)?;
             }
+            Command::SetEditorAppearance { appearance } => {
+                editor.set_editor_appearance(appearance)?;
+            }
             Command::InspectPreferences => return Ok(json!(editor.extensions.current())),
             Command::ResetPreferences => {
                 editor.reset_workspace_preferences()?;
@@ -786,19 +812,18 @@ impl Controller {
                 request,
             } => editor.import_extension_asset(&contribution, request)?,
             Command::SetPanel { panel, visible } => {
-                if visible {
-                    app.ensure_panel_available(panel)?;
-                }
-                app.layout.set_panel_visible(panel, visible);
-                app.viewport_focused = false;
+                app.set_panel_visible(panel, visible)?;
             }
             Command::ActivatePanel { panel } => {
-                app.ensure_panel_available(panel)?;
-                app.layout.activate_panel(panel)?;
-                app.viewport_focused = false;
+                app.activate_panel(panel)?;
+            }
+            Command::ToolWindow { panel, operation } => {
+                ensure!(self.live, "Separate tool windows require a running editor");
+                app.tool_window(panel, operation)?;
             }
             Command::FocusViewport { focused } => app.viewport_focused = focused,
             Command::ResetLayout => {
+                app.close_tool_windows();
                 app.layout.reset();
                 app.viewport_focused = false;
             }
@@ -808,6 +833,7 @@ impl Controller {
                 app.layout.apply_snapshot(layout)?;
                 app.viewport_focused = false;
                 editor.sync_profiler_visibility(false);
+                app.close_tool_windows();
                 app.sync_extension_panels();
             }
             Command::SetShortcut { action, chord } => editor.keymap.set_binding(action, chord)?,
@@ -821,7 +847,7 @@ impl Controller {
                     AsciiSource::Color => zeph_rhi::ascii::Source::Color,
                     AsciiSource::Depth => zeph_rhi::ascii::Source::Depth,
                 };
-                editor.set_ascii_source(enabled.then_some(source));
+                editor.set_ascii_source(enabled.then_some(source))?;
             }
             Command::TransformSelection { operation } => {
                 let changed = editor.apply_selection_transform(operation)?;

@@ -266,8 +266,13 @@ impl Commands {
                 3 + usize::from(bloom) + usize::from(ao)
             };
             self.surface_uses_bloom_slot = !self.timed_ascii && ao && !bloom;
-            self.local_shadow_timed = !self.timed_ascii && frame_lighting.uses_local_shadows();
             let lighting = lighting.context("lighting resources were not prepared")?;
+            let reuse_local_atlas = lighting.reuse_local_shadow_atlas(frame);
+            self.local_shadow_timed =
+                !self.timed_ascii && frame_lighting.uses_local_shadows() && !reuse_local_atlas;
+            if reuse_local_atlas {
+                visibility_inputs.shadows.reuse_local_atlas();
+            }
             let plan = lighting_plan_with_visibility(
                 target.frame_output(),
                 frame,
@@ -277,6 +282,14 @@ impl Commands {
             );
             lighting.prepare_effects(frame_lighting, plan)?;
             let kinds = lighting.prepare_draws(frame, textures, bindings, indexed_blend)?;
+            if kinds.filtered_overlays {
+                self.draw_descriptors.prepare_filtered_overlays(
+                    &self.gpu,
+                    bindings,
+                    textures,
+                    frame.draws,
+                )?;
+            }
             let inputs = plan.inputs();
             lighting.upload_inputs(frame_lighting, target.format, inputs)?;
             let vertices = inputs.vertex_streams();
@@ -302,6 +315,7 @@ impl Commands {
                     ]
                 }),
                 textures,
+                filtered_overlays: self.draw_descriptors.prepared_sets(),
                 kinds,
                 indexed: frame.visibility.as_ref().map(|_| &self.visibility),
                 oit: weighted.then(|| self.oit.targets()),

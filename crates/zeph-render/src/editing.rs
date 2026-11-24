@@ -107,6 +107,14 @@ pub enum EditCommand {
         scene: String,
         title: String,
     },
+    SetSceneFolder {
+        scene: String,
+        folder: Option<String>,
+    },
+    SetSceneCameras {
+        scene: String,
+        cameras: crate::SceneCameras,
+    },
     SetSceneBackground {
         scene: String,
         color: [f32; 3],
@@ -755,6 +763,9 @@ fn append_scene(
     let scene = Scene {
         id,
         title,
+        editor_folder: None,
+        cameras: Default::default(),
+        source_mesh_coordinates: false,
         background: [0.012, 0.021, 0.033],
         style: Default::default(),
         projection: Default::default(),
@@ -772,7 +783,7 @@ fn append_scene(
 
 fn apply(project: &mut Project, command: EditCommand) -> Result<Change> {
     let mut inverse = apply_command(project, command)?;
-    if let Err(error) = inverse.validate_light_attachments(project) {
+    if let Err(error) = inverse.validate_scene_dependencies(project) {
         changes::reverse(project, std::slice::from_mut(&mut inverse));
         return Err(error);
     }
@@ -856,6 +867,20 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
             let index = project.scene_index(Some(&scene))?;
             ensure!(!title.trim().is_empty(), "scene title is empty");
             Change::SceneTitle(index, mem::replace(&mut project.scenes[index].title, title))
+        }
+        EditCommand::SetSceneFolder { scene, folder } => {
+            let index = project.scene_index(Some(&scene))?;
+            crate::validate_scene_folder(folder.as_deref())?;
+            Change::SceneFolder(
+                index,
+                mem::replace(&mut project.scenes[index].editor_folder, folder),
+            )
+        }
+        EditCommand::SetSceneCameras { scene, cameras } => {
+            let index = project.scene_index(Some(&scene))?;
+            let scene = &mut project.scenes[index];
+            cameras.validate(scene)?;
+            Change::SceneCameras(index, mem::replace(&mut scene.cameras, cameras))
         }
         EditCommand::SetSceneBackground { scene, color } => {
             let index = project.scene_index(Some(&scene))?;

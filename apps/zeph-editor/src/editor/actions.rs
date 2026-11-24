@@ -67,6 +67,14 @@ pub(super) const COPY: &str = "copy_entities";
 pub(super) const PASTE: &str = "paste_entities";
 pub(super) const DUPLICATE: &str = "duplicate_entities";
 pub(super) const FIND: &str = "find_action";
+pub(super) const CREATE_SCENE: &str = "create_scene";
+pub(super) const NEXT_SCENE_TAB: &str = "next_scene_tab";
+pub(super) const PREVIOUS_SCENE_TAB: &str = "previous_scene_tab";
+pub(super) const CLOSE_ACTIVE_SCENE_TAB: &str = "close_active_scene_tab";
+pub(super) const TOOL_SELECT: &str = "tool_select";
+pub(super) const TOOL_MOVE: &str = "tool_move";
+pub(super) const TOOL_ROTATE: &str = "tool_rotate";
+pub(super) const TOOL_SCALE: &str = "tool_scale";
 pub(super) const FRAME_SELECTION: &str = "frame_selection";
 pub(super) const CONVERT_DEMO_GEOMETRY: &str = "convert_demo_geometry";
 pub(super) const MIGRATE_COMPONENTS: &str = "migrate_component_schemas";
@@ -88,7 +96,7 @@ const ACTIONS: &[Action] = &[
     action(COPY, "Copy", "Edit", ActiveEntity, ""),
     action(PASTE, "Paste", "Edit", EntityScene, ""),
     action(DUPLICATE, "Duplicate", "Edit", EntityScene, ""),
-    action(SAVE_COPY, "Save copy", "File", Document, ""),
+    action(SAVE_COPY, "Save copy…", "File", Document, ""),
     action(SAVE, "Save", "File", Document, ""),
     action(
         MIGRATE_COMPONENTS,
@@ -107,6 +115,10 @@ const ACTIONS: &[Action] = &[
     ),
     action(FIND, "Find Action", "Edit", Document, ""),
     action(FRAME_SELECTION, "Frame selection", "View", ActiveEntity, ""),
+    action(TOOL_SELECT, "Select tool", "View", Document, ""),
+    action(TOOL_MOVE, "Move tool", "View", Document, ""),
+    action(TOOL_ROTATE, "Rotate tool", "View", Document, ""),
+    action(TOOL_SCALE, "Scale tool", "View", Document, ""),
     action(PLAY_START, "Play", "Scene", Document, ""),
     action(PLAY_PAUSE, "Pause or resume", "Scene", Document, ""),
     action(PLAY_STEP, "Step play", "Scene", Document, ""),
@@ -132,7 +144,22 @@ const ACTIONS: &[Action] = &[
         Document,
         "",
     ),
-    action("create_scene", "New scene", "Scene", Document, "id, title"),
+    action(CREATE_SCENE, "New scene…", "Scene", Document, "id, title"),
+    action(NEXT_SCENE_TAB, "Next scene tab", "Scene", Document, ""),
+    action(
+        PREVIOUS_SCENE_TAB,
+        "Previous scene tab",
+        "Scene",
+        Document,
+        "",
+    ),
+    action(
+        CLOSE_ACTIVE_SCENE_TAB,
+        "Close scene tab",
+        "Scene",
+        Document,
+        "",
+    ),
     action(
         CONVERT_DEMO_GEOMETRY,
         "Convert Demo Geometry…",
@@ -355,6 +382,20 @@ const ACTIONS: &[Action] = &[
         "title",
     ),
     action(
+        "set_scene_folder",
+        "Set scene folder",
+        "Scene",
+        Scene,
+        "folder",
+    ),
+    action(
+        super::scene_cameras::SET_SCENE_CAMERAS,
+        "Set scene cameras",
+        "Scene",
+        Scene,
+        "cameras",
+    ),
+    action(
         "set_scene_background",
         "Set scene background",
         "Scene",
@@ -488,7 +529,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::DeleteEntity { .. } => "delete_entity",
         EditCommand::SetProjectTitle { .. } => "set_project_title",
         EditCommand::SetDefaultScene { .. } => "set_default_scene",
-        EditCommand::CreateScene { .. } => "create_scene",
+        EditCommand::CreateScene { .. } => CREATE_SCENE,
         EditCommand::ConvertDemoGeometry { .. } => CONVERT_DEMO_GEOMETRY,
         EditCommand::CreateSkinnedScene { .. } => CREATE_SKINNED_SCENE,
         EditCommand::SetAnimationPlayback { .. } => SET_ANIMATION_PLAYBACK,
@@ -497,6 +538,8 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetTerrain { .. } => SET_TERRAIN,
         EditCommand::SculptTerrain { .. } => SCULPT_TERRAIN,
         EditCommand::SetSceneTitle { .. } => "set_scene_title",
+        EditCommand::SetSceneFolder { .. } => "set_scene_folder",
+        EditCommand::SetSceneCameras { .. } => super::scene_cameras::SET_SCENE_CAMERAS,
         EditCommand::SetSceneBackground { .. } => "set_scene_background",
         EditCommand::SetSceneProjection { .. } => "set_scene_projection",
         EditCommand::SetPhysicsHinges { .. } => SET_PHYSICS_HINGES,
@@ -605,6 +648,11 @@ impl Editor {
             PLAY_PAUSE | PLAY_STOP => return (mode == Mode::Editing).then_some("Start play first"),
             PLAY_STEP => return (mode != Mode::Paused).then_some("Pause play before stepping"),
             PLAY_MUTE_AUDIO => return None,
+            NEXT_SCENE_TAB | PREVIOUS_SCENE_TAB | CLOSE_ACTIVE_SCENE_TAB
+                if mode == Mode::Editing && self.open_scene_tabs().len() < 2 =>
+            {
+                return Some("Open another scene tab first");
+            }
             APPLY_PLAY_POSITIONS => return self.play_positions_unavailable(),
             FIND | SAVE | SAVE_COPY | WRITE_DRAFT => {}
             _ if mode != Mode::Editing => {
@@ -639,9 +687,6 @@ impl Editor {
             }
             UNDO if !self.session.can_undo() => return Some("There is no edit to undo"),
             REDO if !self.session.can_redo() => return Some("There is no edit to redo"),
-            SAVE_COPY if self.save_path.trim().is_empty() => {
-                return Some("Choose a destination first");
-            }
             SAVE if self.document.is_none() => return Some("No document is open"),
             SAVE if !self.session.is_dirty() => return Some("All changes are saved"),
             WRITE_DRAFT if self.document.is_none() || !self.session.is_dirty() => {
@@ -825,18 +870,6 @@ impl Editor {
                 args["operation"] = json!(operation);
             }
             "set_input_map" => args["map"] = json!(self.session.project().input_map()),
-            "create_scene" => {
-                let scenes = &self.session.project().scenes;
-                let number = (1..=scenes.len() + 1)
-                    .find(|number| {
-                        scenes
-                            .iter()
-                            .all(|scene| scene.id != format!("scene-{number}"))
-                    })
-                    .context("No unused scene ID")?;
-                args["id"] = json!(format!("scene-{number}"));
-                args["title"] = json!(format!("Scene {number}"));
-            }
             "create_entity" => {
                 let scene = scene_entities(&self.session, &self.selected)
                     .context("This scene has no editable entities")?;
@@ -866,6 +899,17 @@ impl Editor {
             "set_entity_visual" => args["visual"] = json!(selected()?.visual),
             "set_project_title" => args["title"] = json!(self.session.project().title),
             "set_scene_title" => args["title"] = json!(self.title),
+            "set_scene_folder" => {
+                args["folder"] = json!(
+                    self.session
+                        .inspect_scene(&self.selected)?
+                        .scene
+                        .editor_folder
+                )
+            }
+            super::scene_cameras::SET_SCENE_CAMERAS => {
+                args["cameras"] = json!(self.camera_scene().map(|scene| &scene.cameras))
+            }
             "set_scene_background" => args["color"] = json!(self.background),
             "set_scene_projection" => args["projection"] = json!(self.projection()),
             SET_PHYSICS_HINGES => {
@@ -940,6 +984,18 @@ impl Editor {
         if id == FRAME_SELECTION {
             return self.navigate(super::navigation::CameraCommand::FrameSelection);
         }
+        if matches!(id, NEXT_SCENE_TAB | PREVIOUS_SCENE_TAB) {
+            return self.cycle_scene_tab(id == NEXT_SCENE_TAB);
+        }
+        if id == CLOSE_ACTIVE_SCENE_TAB {
+            return self.close_scene_tab(&self.selected.clone());
+        }
+        if let Some(tool) = super::viewport::TransformTool::from_action(id) {
+            return self.set_transform_settings(super::viewport::TransformSettings {
+                tool,
+                ..self.transform_settings()
+            });
+        }
         if id == CONVERT_DEMO_GEOMETRY {
             return self.open_demo_conversion();
         }
@@ -1001,6 +1057,10 @@ impl Editor {
             return Ok(());
         }
         if id == SAVE_COPY {
+            ensure!(
+                !self.save_path.trim().is_empty(),
+                "Choose a destination first"
+            );
             let path = Path::new(&self.save_path);
             save_manifest(&self.session, path).context("Save copy")?;
             self.status = format!("Saved {}", path.display());
@@ -1066,6 +1126,11 @@ impl Editor {
         }
         match id {
             COPY => return self.copy_to_clipboard(ctx),
+            SAVE_COPY => {
+                self.open_save_copy_dialog();
+                return Ok(());
+            }
+            CREATE_SCENE => return self.open_new_scene_dialog(),
             CONVERT_DEMO_GEOMETRY => return self.invoke_action(id, None),
             APPLY_PLAY_POSITIONS => return self.open_play_position_dialog(),
             PASTE => {
@@ -1144,7 +1209,9 @@ impl Editor {
                             if !self.action_row(ui, action, &label).clicked() {
                                 continue;
                             }
-                            if action.arguments.is_empty() || action.id == CONVERT_DEMO_GEOMETRY {
+                            if action.arguments.is_empty()
+                                || matches!(action.id, CONVERT_DEMO_GEOMETRY | CREATE_SCENE)
+                            {
                                 match self.start_action(action.id, ui.ctx()) {
                                     Ok(()) => state.open = false,
                                     Err(error) => state.error = Some(format!("{error:#}")),

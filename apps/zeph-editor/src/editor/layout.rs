@@ -28,11 +28,13 @@ pub(super) enum Panel {
     Console,
     Profiler,
     Preferences,
+    ProjectSettings,
+    SceneSettings,
     ExtensionTools,
 }
 
 impl Panel {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Viewport,
         Self::Hierarchy,
         Self::Project,
@@ -44,6 +46,8 @@ impl Panel {
         Self::Inspector,
         Self::Console,
         Self::Profiler,
+        Self::ProjectSettings,
+        Self::SceneSettings,
         Self::Preferences,
         Self::ExtensionTools,
     ];
@@ -61,7 +65,9 @@ impl Panel {
             Self::Inspector => "Inspector",
             Self::Console => "Console",
             Self::Profiler => "Profiler",
-            Self::Preferences => "Preferences",
+            Self::Preferences => "Editor Preferences",
+            Self::ProjectSettings => "Project Settings",
+            Self::SceneSettings => "Scene Settings",
             Self::ExtensionTools => "Extension panels",
         }
     }
@@ -130,10 +136,21 @@ impl Layout {
                 self.docks.remove_tab(path);
             }
             (None, true) => {
-                if panel == Panel::RuntimeUi
-                    && let Some(inspector) = self.docks.find_tab(&Panel::Inspector)
-                {
-                    self.docks[inspector.node_path()].append_tab(panel);
+                let beside = match panel {
+                    Panel::RuntimeUi | Panel::SceneSettings => {
+                        self.docks.find_tab(&Panel::Inspector)
+                    }
+                    Panel::ProjectSettings | Panel::Preferences => {
+                        self.docks.find_tab(&Panel::Viewport)
+                    }
+                    Panel::Project => self
+                        .docks
+                        .find_tab(&Panel::Assets)
+                        .or_else(|| self.docks.find_tab(&Panel::Hierarchy)),
+                    _ => None,
+                };
+                if let Some(beside) = beside {
+                    self.docks[beside.node_path()].append_tab(panel);
                 } else {
                     self.docks.push_to_focused_leaf(panel);
                 }
@@ -189,19 +206,14 @@ fn default_docks() -> DockState<Panel> {
     let [work, _] = tree.split_right(
         work,
         0.78,
-        vec![
-            Panel::Inspector,
-            Panel::Export,
-            Panel::Input,
-            Panel::RuntimeUi,
-        ],
+        vec![Panel::Inspector, Panel::Export, Panel::RuntimeUi],
     );
-    let [_, sidebar] = tree.split_left(
-        work,
-        0.24,
-        vec![Panel::Project, Panel::Assets, Panel::Prefabs],
+    let [_, sidebar] = tree.split_left(work, 0.24, vec![Panel::Hierarchy]);
+    tree.split_below(
+        sidebar,
+        0.58,
+        vec![Panel::Assets, Panel::Project, Panel::Prefabs],
     );
-    tree.split_below(sidebar, 0.58, vec![Panel::Hierarchy]);
     docks
 }
 
@@ -390,6 +402,10 @@ mod tests {
         assert!(
             matches!(&tree[work.left().right()], Node::Leaf(leaf) if leaf.tabs == [Panel::Viewport])
         );
+        assert!(matches!(
+            &tree[work.left().left().left()],
+            Node::Leaf(leaf) if leaf.tabs == [Panel::Hierarchy]
+        ));
     }
 
     #[test]

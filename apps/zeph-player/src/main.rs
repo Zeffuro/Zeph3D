@@ -1,6 +1,7 @@
 mod args;
 mod audio;
 mod benchmark;
+mod camera_path;
 mod capture;
 mod input;
 mod offscreen;
@@ -148,7 +149,7 @@ fn check_project(project: &Project) -> Result<()> {
             }
             let frame = renderer.frame(project, extent, Duration::from_millis(17))?;
             let count = frame.vertex_count();
-            if scene.is_visibility() {
+            if frame.visibility_instances().is_some() {
                 return frame.with_textures(&textures, scene.texture_id(), |frame| {
                     frame.validate()?;
                     let batch = frame

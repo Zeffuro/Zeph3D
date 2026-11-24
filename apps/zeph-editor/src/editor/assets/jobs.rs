@@ -25,6 +25,7 @@ pub(super) enum JobKind {
     Import,
     Move,
     Thumbnail,
+    Folder,
 }
 
 impl JobKind {
@@ -34,6 +35,7 @@ impl JobKind {
             Self::Import => "Cooking asset",
             Self::Move => "Preparing asset move",
             Self::Thumbnail => "Loading thumbnail",
+            Self::Folder => "Reading folder",
         }
     }
 }
@@ -46,6 +48,7 @@ pub(super) enum JobResult {
     Imported(StagedImport),
     Moved(StagedMove),
     Thumbnail(Thumbnail),
+    Folder(super::files::Folder),
 }
 
 #[derive(Default)]

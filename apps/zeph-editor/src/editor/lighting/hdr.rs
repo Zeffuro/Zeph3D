@@ -58,6 +58,17 @@ impl Editor {
                     0.0..=100.0,
                     0.05,
                 );
+                let mut fixed_sun = draft.sun_direction.is_some();
+                if ui.checkbox(&mut fixed_sun, "Set sun direction").changed() {
+                    draft.sun_direction = fixed_sun.then_some([-0.5, 0.75, -0.43]);
+                }
+                if let Some(direction) = &mut draft.sun_direction {
+                    ui.horizontal_wrapped(|ui| {
+                        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(direction) {
+                            number(ui, axis, value, -1.0..=1.0, 0.01);
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     let label = ui.label("Environment");
                     egui::ComboBox::from_id_salt("hdr-environment")

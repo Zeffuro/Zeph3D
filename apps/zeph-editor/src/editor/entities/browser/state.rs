@@ -1,5 +1,7 @@
-use eframe::egui::{self, Pos2, Stroke, Vec2, pos2, vec2};
+use eframe::egui::{self, Pos2, Stroke, vec2};
 use zeph_render::EntityEditorState;
+
+use crate::editor::theme;
 
 const CONTROL_WIDTH: f32 = 22.0;
 
@@ -31,10 +33,11 @@ pub(super) fn row_controls(
     };
     let show_hide = control(ui, height, "visibility", visibility, visibility_tip);
     if ui.is_rect_visible(show_hide.rect) {
-        let mut color = ui.style().interact(&show_hide).fg_stroke.color;
-        if inherited && !state.hidden {
-            color = color.gamma_multiply(0.55);
-        }
+        let color = if state.hidden || inherited {
+            theme::HIDDEN
+        } else {
+            ui.style().interact(&show_hide).fg_stroke.color
+        };
         paint_eye(
             ui.painter(),
             show_hide.rect.center(),
@@ -56,7 +59,11 @@ pub(super) fn row_controls(
         },
     );
     if ui.is_rect_visible(lock_row.rect) {
-        let color = ui.style().interact(&lock_row).fg_stroke.color;
+        let color = if state.locked {
+            theme::LOCKED
+        } else {
+            ui.style().interact(&lock_row).fg_stroke.color
+        };
         paint_lock(
             ui.painter(),
             lock_row.rect.center(),
@@ -99,7 +106,7 @@ fn control(ui: &mut egui::Ui, height: f32, id: &str, label: &str, tooltip: &str)
 fn paint_eye(painter: &egui::Painter, center: Pos2, stroke: Stroke, hidden: bool) {
     painter.add(egui::Shape::ellipse_stroke(center, vec2(6.5, 3.75), stroke));
     if hidden {
-        let slash = vec2(6.0, -6.0);
+        let slash = vec2(5.5, -5.0);
         painter.line_segment([center - slash, center + slash], stroke);
     } else {
         painter.circle_filled(center, 1.65, stroke.color);
@@ -107,19 +114,22 @@ fn paint_eye(painter: &egui::Painter, center: Pos2, stroke: Stroke, hidden: bool
 }
 
 fn paint_lock(painter: &egui::Painter, center: Pos2, stroke: Stroke, locked: bool) {
-    let at = |x, y| pos2(center.x + x, center.y + y);
-    let shackle = -3.0 - if locked { 0.0 } else { 2.0 };
-    let right = shackle + 6.0;
-    painter.line_segment([at(shackle, 0.0), at(shackle, -4.5)], stroke);
-    painter.line_segment([at(shackle, -4.5), at(right, -4.5)], stroke);
-    painter.line_segment(
-        [at(right, -4.5), at(right, if locked { 0.0 } else { -2.0 })],
-        stroke,
-    );
-    let body = egui::Rect::from_center_size(center + vec2(0.0, 3.0), Vec2::new(10.0, 6.0));
+    let at = |x, y| center + vec2(x, y);
+    let body_top = -0.5;
+    let mut shackle = vec![
+        at(-3.0, body_top),
+        at(-3.0, -3.0),
+        at(-2.5, -4.5),
+        at(-1.3, -5.5),
+        at(1.3, -5.5),
+        at(2.5, -4.5),
+        at(3.0, -3.0),
+    ];
     if locked {
-        painter.rect_filled(body, 1, stroke.color);
-    } else {
-        painter.rect_stroke(body, 1, stroke, egui::StrokeKind::Inside);
+        shackle.push(at(3.0, body_top));
     }
+    painter.add(egui::Shape::line(shackle, stroke));
+    let body = egui::Rect::from_min_size(at(-5.0, body_top), vec2(10.0, 6.0));
+    painter.rect_stroke(body, 1, stroke, egui::StrokeKind::Inside);
+    painter.circle_filled(body.center(), 0.85, stroke.color);
 }

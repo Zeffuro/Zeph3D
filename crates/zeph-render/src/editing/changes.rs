@@ -18,6 +18,8 @@ pub(super) enum Change {
     ProjectTitle(String),
     DefaultScene(String),
     SceneTitle(usize, String),
+    SceneFolder(usize, Option<String>),
+    SceneCameras(usize, crate::SceneCameras),
     Background(usize, [f32; 3]),
     Projection(usize, Projection),
     PhysicsHinges(usize, Vec<PhysicsHinge>),
@@ -47,6 +49,8 @@ enum Target<'a> {
     ProjectTitle,
     DefaultScene,
     SceneTitle(usize),
+    SceneFolder(usize),
+    SceneCameras(usize),
     Background(usize),
     Projection(usize),
     PhysicsHinges(usize),
@@ -65,11 +69,15 @@ enum Target<'a> {
 }
 
 impl Change {
-    pub(super) fn validate_light_attachments(&self, project: &Project) -> Result<()> {
+    pub(super) fn validate_scene_dependencies(&self, project: &Project) -> Result<()> {
         match self {
             Self::Entities(scene, _)
             | Self::LightingSettings(scene, _)
-            | Self::ConvertedScene(scene, _) => project.scenes[*scene].validate_light_attachments(),
+            | Self::ConvertedScene(scene, _) => {
+                let scene = &project.scenes[*scene];
+                scene.validate_light_attachments()?;
+                scene.cameras.validate(scene)
+            }
             Self::Prefabs(_, scenes) => scenes
                 .iter()
                 .try_for_each(|(scene, _)| project.scenes[*scene].validate_light_attachments()),
@@ -88,6 +96,8 @@ impl Change {
             Self::ProjectTitle(_) => Target::ProjectTitle,
             Self::DefaultScene(_) => Target::DefaultScene,
             Self::SceneTitle(scene, _) => Target::SceneTitle(scene),
+            Self::SceneFolder(scene, _) => Target::SceneFolder(scene),
+            Self::SceneCameras(scene, _) => Target::SceneCameras(scene),
             Self::Background(scene, _) => Target::Background(scene),
             Self::Projection(scene, _) => Target::Projection(scene),
             Self::PhysicsHinges(scene, _) => Target::PhysicsHinges(scene),
@@ -125,6 +135,12 @@ impl Change {
             Self::ProjectTitle(value) => mem::swap(&mut project.title, value),
             Self::DefaultScene(value) => mem::swap(&mut project.default_scene, value),
             Self::SceneTitle(scene, value) => mem::swap(&mut project.scenes[*scene].title, value),
+            Self::SceneFolder(scene, value) => {
+                mem::swap(&mut project.scenes[*scene].editor_folder, value)
+            }
+            Self::SceneCameras(scene, value) => {
+                mem::swap(&mut project.scenes[*scene].cameras, value)
+            }
             Self::Background(scene, value) => {
                 mem::swap(&mut project.scenes[*scene].background, value)
             }
@@ -235,6 +251,8 @@ impl Change {
             Self::ProjectTitle(value) => &project.title != value,
             Self::DefaultScene(value) => &project.default_scene != value,
             Self::SceneTitle(scene, value) => &project.scenes[*scene].title != value,
+            Self::SceneFolder(scene, value) => &project.scenes[*scene].editor_folder != value,
+            Self::SceneCameras(scene, value) => &project.scenes[*scene].cameras != value,
             Self::Background(scene, value) => {
                 !same_vector(project.scenes[*scene].background, *value)
             }
@@ -320,6 +338,12 @@ impl Target<'_> {
             Self::DefaultScene => Change::DefaultScene(project.default_scene.clone()),
             Self::SceneTitle(scene) => {
                 Change::SceneTitle(scene, project.scenes[scene].title.clone())
+            }
+            Self::SceneFolder(scene) => {
+                Change::SceneFolder(scene, project.scenes[scene].editor_folder.clone())
+            }
+            Self::SceneCameras(scene) => {
+                Change::SceneCameras(scene, project.scenes[scene].cameras.clone())
             }
             Self::Background(scene) => Change::Background(scene, project.scenes[scene].background),
             Self::Projection(scene) => Change::Projection(scene, project.scenes[scene].projection),

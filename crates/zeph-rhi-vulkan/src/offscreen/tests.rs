@@ -645,6 +645,7 @@ fn native_material_detail_cache_keeps_large_frames_and_retires_old_combinations(
 }
 
 fn resize_output(target: &mut VulkanOffscreen, extent: vk::Extent2D) -> Result<()> {
+    assert!(target.resources.ascii.is_none());
     target.resources.commands.wait()?;
     target.resources.color = Image::new(
         target.gpu.clone(),
@@ -661,6 +662,7 @@ fn resize_output(target: &mut VulkanOffscreen, extent: vk::Extent2D) -> Result<(
     )?;
     target.resources.readback = None;
     target.extent = extent;
+    target.scene_extent = extent;
     Ok(())
 }
 

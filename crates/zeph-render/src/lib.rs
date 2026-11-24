@@ -46,14 +46,19 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use zeph_asset::{AssetId, CookedAssetDir, EnvironmentMap, Mesh, RuntimeAssetDir, Texture};
+use zeph_asset::{
+    AssetId, ContentHash, CookedAssetDir, EnvironmentMap, Mesh, RuntimeAssetDir, Texture,
+};
 
-pub use camera::{EditorAxisView, EditorCamera, EditorProjection};
+pub use camera::{
+    CameraDisplay, CameraPose, EditorAxisView, EditorCamera, EditorProjection, SceneCamera,
+    SceneCameras,
+};
 pub use character::{
-    CharacterCollider, CharacterSettings, CharacterSnapshot, CheckpointTarget, PlatformMotion,
-    ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot, TrialContactSettings,
-    TrialDelivery, TrialSettings, TrialSnapshot, TrialSummary, TrialTargetSettings,
-    TrialTargetSnapshot,
+    CharacterCollider, CharacterSettings, CharacterSnapshot, CheckpointTarget, MovementBasis,
+    PlatformMotion, ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot,
+    TrialContactSettings, TrialDelivery, TrialSettings, TrialSnapshot, TrialSummary,
+    TrialTargetSettings, TrialTargetSnapshot,
 };
 pub use duel::{DuelBox, DuelInputFrame, DuelRules, DuelSettings, DuelSnapshot, DuelStrike};
 pub use entity_scene::{
@@ -172,6 +177,8 @@ pub struct Project {
     #[serde(skip)]
     textures: HashMap<AssetId, Texture>,
     #[serde(skip)]
+    shared_texture_hashes: HashMap<AssetId, ContentHash>,
+    #[serde(skip)]
     environments: HashMap<AssetId, std::sync::Arc<EnvironmentMap>>,
     #[serde(skip)]
     ui_documents: HashMap<AssetId, zeph_ui::Document>,
@@ -190,6 +197,12 @@ pub struct Project {
 pub struct Scene {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "SceneCameras::is_empty")]
+    pub cameras: SceneCameras,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    source_mesh_coordinates: bool,
     background: [f32; 3],
     #[serde(default)]
     style: ViewStyle,
@@ -572,6 +585,25 @@ fn validate_scene_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_scene_folder(folder: Option<&str>) -> Result<()> {
+    if let Some(folder) = folder {
+        ensure!(
+            folder.len() <= 192 && folder.split('/').count() <= 8,
+            "Scene folder paths are limited to 192 bytes and eight levels"
+        );
+        ensure!(
+            folder
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | "..")
+                    && part == part.trim()
+                    && !part.contains(['\\', ':'])
+                    && !part.chars().any(char::is_control)),
+            "Use nonempty folder names separated by /"
+        );
+    }
+    Ok(())
+}
+
 impl Scene {
     pub fn supports_material_anisotropy(&self) -> bool {
         self.style == ViewStyle::Standard
@@ -619,6 +651,12 @@ impl Scene {
 
     fn validate(&self) -> Result<()> {
         ensure!(!self.title.trim().is_empty(), "scene title is empty");
+        validate_scene_folder(self.editor_folder.as_deref())?;
+        self.cameras.validate(self)?;
+        ensure!(
+            !self.source_mesh_coordinates || matches!(self.geometry, Geometry::Entities(_)),
+            "source mesh coordinates require an authored entity scene"
+        );
         self.validate_material_anisotropy(self.material_anisotropy)?;
         validate_color(self.background)?;
         if let Some(hdr) = self.hdr() {

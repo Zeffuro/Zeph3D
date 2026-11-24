@@ -4,7 +4,8 @@ use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use gltf::mesh::Mode;
 use zeph_asset::{
-    AssetId, AssetKind, MAX_FILE_BYTES, Mesh, MeshPrimitive, MeshSidedness, MeshVertex, encode,
+    AssetId, AssetKind, CookedAssetDir, MAX_FILE_BYTES, Mesh, MeshPrimitive, MeshSidedness,
+    MeshVertex, encode,
 };
 
 use crate::{
@@ -18,16 +19,26 @@ mod lod;
 mod material_tests;
 
 pub fn cook(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
-    cook_internal(path, id, false)
+    cook_internal(path, id, false, None)
 }
 
 pub fn cook_with_lods(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
-    cook_internal(path, id, true)
+    cook_internal(path, id, true, None)
 }
 
-fn cook_internal(path: &Path, id: &AssetId, generate_lods: bool) -> Result<Vec<u8>> {
+pub fn cook_shared(path: &Path, id: &AssetId, generate_lods: bool, root: &Path) -> Result<Vec<u8>> {
+    let shared = CookedAssetDir::open(root)?;
+    cook_internal(path, id, generate_lods, Some(&shared))
+}
+
+fn cook_internal(
+    path: &Path,
+    id: &AssetId,
+    generate_lods: bool,
+    shared: Option<&CookedAssetDir>,
+) -> Result<Vec<u8>> {
     let mut source = crate::gltf_source::load(path, id)?;
-    let mesh = import_scene(&mut source)?;
+    let mesh = import_scene(&mut source, shared)?;
     let mesh = if generate_lods {
         lod::generate(mesh)?
     } else {
@@ -42,7 +53,7 @@ fn cook_internal(path: &Path, id: &AssetId, generate_lods: bool) -> Result<Vec<u
     )
 }
 
-fn import_scene(source: &mut SourceDocument) -> Result<Mesh> {
+fn import_scene(source: &mut SourceDocument, shared: Option<&CookedAssetDir>) -> Result<Mesh> {
     let model = &source.model;
     let scene = model
         .default_scene()
@@ -115,10 +126,13 @@ fn import_scene(source: &mut SourceDocument) -> Result<Mesh> {
     if mesh.has_separate_uvs() {
         total_bytes += mesh.primitives().len();
     }
-    if let Some(materials) =
-        materials.finish(slots, source, MAX_FILE_BYTES.saturating_sub(total_bytes))?
-    {
-        mesh.with_materials(materials)
+    if let Some(materials) = materials.finish_with_shared_textures(
+        slots,
+        source,
+        MAX_FILE_BYTES.saturating_sub(total_bytes),
+        shared,
+    )? {
+        mesh.with_material_dependencies(materials, &source.dependencies)
     } else {
         Ok(mesh)
     }
@@ -232,6 +246,7 @@ fn import_primitive(
             "glTF colors must match vertex count"
         );
         for (vertex, color) in vertices.iter_mut().zip(colors) {
+            let color = crate::gltf_color::clamp_vertex_color(color)?;
             vertex.color = if material.slot.is_none() {
                 (Vec4::from_array(color) * material.vertex_color).to_array()
             } else {

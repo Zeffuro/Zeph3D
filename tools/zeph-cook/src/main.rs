@@ -1,5 +1,6 @@
 mod animation;
 mod environment;
+mod gltf_color;
 mod gltf_image;
 mod gltf_material;
 mod gltf_mesh;
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods]\n  zeph-cook texture <source.png|source.ktx2> <asset-id> <output.zasset> [--ktx <executable>] [--linear]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook environment <source.hdr> <asset-id> <output.zasset>";
+    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>]\n  zeph-cook texture <source.png|source.ktx2> <asset-id> <output.zasset> [--ktx <executable>] [--linear]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook environment <source.hdr> <asset-id> <output.zasset>";
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     if command.is_none() || command.as_deref().is_some_and(|arg| arg == "--help") {
@@ -49,13 +50,24 @@ fn run() -> Result<()> {
     );
 
     let bytes = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("mesh") => match args.next() {
-            None => gltf_mesh::cook(&source, &id)?,
-            Some(flag) if flag == "--lods" && args.next().is_none() => {
-                gltf_mesh::cook_with_lods(&source, &id)?
+        Some("mesh") => {
+            let mut lods = false;
+            let mut shared = None;
+            while let Some(flag) = args.next() {
+                match flag.to_str() {
+                    Some("--lods") if !lods => lods = true,
+                    Some("--shared-textures") if shared.is_none() => {
+                        shared = Some(PathBuf::from(args.next().context(HELP)?));
+                    }
+                    _ => anyhow::bail!("{HELP}"),
+                }
             }
-            _ => anyhow::bail!("{HELP}"),
-        },
+            match shared {
+                Some(root) => gltf_mesh::cook_shared(&source, &id, lods, &root)?,
+                None if lods => gltf_mesh::cook_with_lods(&source, &id)?,
+                None => gltf_mesh::cook(&source, &id)?,
+            }
+        }
         Some("anim") => {
             ensure!(args.next().is_none(), "{HELP}");
             animation::cook(&source, &id)?

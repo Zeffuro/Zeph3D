@@ -37,6 +37,7 @@ fn gpu_memory_snapshot_requires_an_explicit_click_and_clears_with_samples() {
     ctx.style_mut_of(egui::Theme::Dark, |style| style.animation_time = 0.0);
     ctx.style_mut_of(egui::Theme::Light, |style| style.animation_time = 0.0);
     let calls = Cell::new(0);
+    let resource_reads = Cell::new(0);
     let draw = |profiler: &mut Profiler, events, available: bool| {
         ctx.run_ui(
             egui::RawInput {
@@ -44,8 +45,13 @@ fn gpu_memory_snapshot_requires_an_explicit_click_and_clears_with_samples() {
                 ..Default::default()
             },
             |ui| {
-                profiler.show_gpu_memory(
+                profiler.show(
                     ui,
+                    Availability::default(),
+                    || {
+                        resource_reads.set(resource_reads.get() + 1);
+                        None
+                    },
                     available.then_some(|| {
                         calls.set(calls.get() + 1);
                         GpuMemorySample {
@@ -58,13 +64,20 @@ fn gpu_memory_snapshot_requires_an_explicit_click_and_clears_with_samples() {
                             },
                         }
                     }),
+                    false,
                 );
             },
         )
     };
     let mut profiler = Profiler::default();
     let initial = draw(&mut profiler, vec![], true);
-    let header = position(&initial, "GPU memory").unwrap();
+    assert_eq!(resource_reads.get(), 0);
+    assert!(position(&initial, "GPU memory").is_none());
+    let resources = position(&initial, "Resources").unwrap();
+    draw(&mut profiler, click(resources), true);
+    let panel = draw(&mut profiler, vec![], true);
+    assert!(resource_reads.get() > 0);
+    let header = position(&panel, "GPU memory").unwrap();
     draw(&mut profiler, click(header), true);
     let panel = draw(&mut profiler, vec![], true);
     assert_eq!(calls.get(), 0);

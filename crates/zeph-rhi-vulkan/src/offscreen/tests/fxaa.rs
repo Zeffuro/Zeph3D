@@ -157,6 +157,35 @@ fn native_fxaa_preserves_flat_color_alpha_and_overlays_after_filtering() -> Resu
             assert!(matches!(pixel(pixels, 15, 4)[1], 0..=50));
             assert!(matches!(pixel(pixels, 38, 4), [136..=138, 0, 0, 255]));
         }
+        let coverage = glyph_quad.map(|mut vertex| {
+            vertex.uv = [0.375, 0.5];
+            vertex
+        });
+        for lighting in [None, hdr.lighting] {
+            let mut glyph_draw = Draw {
+                alpha: AlphaMode::Blend,
+                ..draw(0, 6, Some(DrawTexture::ScreenOverlay(Some(glyph))))
+            };
+            let nearest = target.draw_rgba8(Frame {
+                vertices: &coverage,
+                draws: &[glyph_draw],
+                lighting,
+                ..ldr
+            })?;
+            glyph_draw.texture = Some(DrawTexture::FilteredScreenOverlay(glyph));
+            let linear = target.draw_rgba8(Frame {
+                vertices: &coverage,
+                draws: &[glyph_draw],
+                lighting,
+                ..ldr
+            })?;
+            assert_eq!(pixel(&nearest, 7, 4), [0, 255, 0, 255]);
+            assert!(matches!(
+                pixel(&linear, 7, 4),
+                [80..=150, 160..=230, 0, 255]
+            ));
+            assert_eq!(pixel(&linear, 57, 4), pixel(&nearest, 57, 4));
+        }
         assert!(target.timed_frame(ldr)? > 0.0);
         assert!(target.timed_frame(hdr)? > 0.0);
         let timings = target.last_lighting_timings().expect("HDR pass timings");

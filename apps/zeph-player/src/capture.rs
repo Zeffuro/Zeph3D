@@ -15,6 +15,8 @@ use crate::{
     textures::upload_offscreen,
 };
 
+mod sequence;
+
 pub(super) const CANVAS: Extent = Extent {
     width: 960,
     height: 600,
@@ -26,6 +28,7 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
         .as_ref()
         .context("missing capture destination")?;
     let targets = match capture {
+        Capture::Sequence(directory) => return sequence::run(args, project, directory),
         Capture::Audio(path) => {
             let index = project.scene_index(args.scene.as_deref())?;
             return audio::capture(project, &project.scenes[index], path)
@@ -60,19 +63,20 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
         );
     }
 
+    let canvas = args.capture_size.unwrap_or(CANVAS);
     let color_ascii = args.ascii == Some(zeph_rhi::ascii::Source::Color);
     let render_size = if color_ascii {
         Extent {
-            width: CANVAS.width / ascii::CELL_WIDTH,
-            height: CANVAS.height / ascii::CELL_HEIGHT,
+            width: canvas.width / ascii::CELL_WIDTH,
+            height: canvas.height / ascii::CELL_HEIGHT,
         }
     } else {
-        CANVAS
+        canvas
     };
     let mut output = if args.ascii == Some(zeph_rhi::ascii::Source::Depth) {
         Offscreen::new_with_ascii_depth(args.backend, render_size, args.graphics)?
     } else {
-        Offscreen::new(args.backend, render_size, args.graphics)?
+        Offscreen::for_args(args, render_size)?
     };
     let mut textures = SceneTextureCache::default();
     let mut temporal = History::new(args.graphics.anti_aliasing);
@@ -114,7 +118,7 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
         } else {
             let mut scene = args.make_scene(project, index)?;
             for step in 0..tick {
-                scene.frame(project, CANVAS, fixed_time(step))?;
+                scene.frame(project, canvas, fixed_time(step))?;
                 if scene.has_fixed_actor_input() {
                     scene.apply_input(Default::default())?;
                 }
@@ -127,12 +131,19 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
         let time = fixed_time(tick);
         let pixels = if let Some(history) = &mut temporal {
             history.invalidate();
-            let pixels =
-                temporal_capture(&mut output, history, &mut scene, project, &textures, time);
+            let pixels = temporal_capture(
+                &mut output,
+                history,
+                &mut scene,
+                project,
+                &textures,
+                time,
+                canvas,
+            );
             temporal_results.push((output.anti_aliasing(), history.samples()));
             pixels
         } else {
-            let scene_frame = scene.frame_at_current_pose(project, CANVAS, time)?;
+            let scene_frame = scene.frame_at_current_pose(project, canvas, time)?;
             scene_frame.with_textures(&textures, project.scenes[index].texture_id(), |frame| {
                 if args.graphics.gpu_timing {
                     timed_lighting_capture(&mut output, frame)
@@ -145,7 +156,7 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
         let (size, pixels) = if color_ascii {
             ascii::resolve(render_size, &pixels)?
         } else {
-            (CANVAS, pixels)
+            (canvas, pixels)
         };
         let staged = staging.as_ref().map(|directory| {
             directory
@@ -190,6 +201,7 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
             path.display()
         );
     }
+    output.report_ray_shadows(args);
     Ok(())
 }
 
@@ -200,15 +212,17 @@ fn temporal_capture(
     project: &Project,
     textures: &SceneTextureCache,
     time: Duration,
+    extent: Extent,
 ) -> Result<Vec<u8>> {
     history.draw(
         scene,
         project,
         textures,
         Sample {
-            extent: CANVAS,
+            extent,
             time,
             fixed_pose: true,
+            camera: None,
         },
         |frame, input, _| {
             // A zero-duration scene sample can still process pending fixed updates.

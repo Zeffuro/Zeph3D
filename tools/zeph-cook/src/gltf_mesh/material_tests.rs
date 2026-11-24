@@ -67,6 +67,43 @@ fn append_primitive(document: &mut Value, material: u32) {
 }
 
 #[test]
+fn vertex_color_clamps_exporter_rounding_before_static_material_multiply() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("mesh.gltf");
+    let binary = directory.path().join("mesh.bin");
+    let id = AssetId::parse("mesh/vertex-color-rounding")?;
+    let (mut document, mut buffer) = triangle();
+    document["materials"][0] = json!({
+        "pbrMetallicRoughness": { "baseColorFactor": [0.5, 0.75, 1.0, 0.25] }
+    });
+    let color_start = document["bufferViews"][2]["byteOffset"].as_u64().unwrap() as usize;
+    let color = [1.000_167_8_f32, -0.000125, 0.75, 1.000_167_8];
+    let colors: Vec<_> = color
+        .repeat(3)
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    buffer[color_start..].copy_from_slice(&colors);
+    fs::write(&input, serde_json::to_vec(&document)?)?;
+    fs::write(&binary, &buffer)?;
+
+    let cooked = cook(&input, &id)?;
+    let asset = Asset::decode(&cooked)?;
+    let mesh = Mesh::decode(&asset)?;
+    for vertex in &mesh.primitives()[0].vertices {
+        assert_eq!(vertex.color, [0.5, 0.0, 0.75, 0.25]);
+    }
+
+    for invalid in [1.001_f32, -0.001, f32::NAN, f32::INFINITY] {
+        buffer[color_start..][..4].copy_from_slice(&invalid.to_le_bytes());
+        fs::write(&binary, &buffer)?;
+        let error = cook(&input, &id).unwrap_err();
+        assert!(format!("{error:#}").contains("glTF vertex color outside 0..=1"));
+    }
+    Ok(())
+}
+
+#[test]
 fn embeds_all_five_maps_with_matching_transfers_and_tracks_each_external_image() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("mesh.gltf");

@@ -131,6 +131,7 @@ impl Mesh {
                 .map(|(primitive, indices)| compact(primitive, indices))
                 .collect(),
             imported_materials: self.imported_materials.as_ref().map(Arc::clone),
+            shared_texture_dependencies: Arc::clone(&self.shared_texture_dependencies),
             has_sidedness: self.has_sidedness,
             has_separate_uvs: self.has_separate_uvs,
             lods: Vec::new(),

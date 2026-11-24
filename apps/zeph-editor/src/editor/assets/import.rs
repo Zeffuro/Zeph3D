@@ -7,10 +7,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use zeph_asset::{
-    Asset, AssetId, AssetKind, CookedAssetDir, DependencyKind, EnvironmentMap, Mesh, SkinAsset,
-    Texture, encode, read_file,
+    Asset, AssetId, AssetKind, CookedAssetDir, Dependency, DependencyKind, EnvironmentMap, Mesh,
+    SkinAsset, Texture, encode, read_file,
 };
 
 use super::{
@@ -81,6 +81,8 @@ pub(super) struct StagedImport {
     relative: PathBuf,
     candidate: NamedTempFile,
     id: AssetId,
+    shared: Vec<Dependency>,
+    scratch: TempDir,
 }
 
 impl StagedImport {
@@ -92,6 +94,14 @@ impl StagedImport {
         let output = self.root.join(&self.relative);
         require_absent(&output)?;
         prepare_parent(&self.root, &self.relative, true)?;
+        if !self.shared.is_empty() {
+            let staged = CookedAssetDir::open(&self.scratch.path().join("assets"))?;
+            let destination = CookedAssetDir::open(&self.root.join("assets"))?;
+            for dependency in &self.shared {
+                let bytes = read_file(&staged.require(&dependency.id)?)?;
+                destination.install_shared_texture(dependency, &bytes)?;
+            }
+        }
         self.candidate
             .persist_noclobber(&output)
             .with_context(|| format!("install {}", output.display()))?;
@@ -130,6 +140,11 @@ pub(super) fn stage(
         .stderr(log.try_clone()?);
     if request.mesh_lods {
         process.arg("--lods");
+    }
+    if kind == AssetKind::Mesh {
+        process
+            .arg("--shared-textures")
+            .arg(scratch.path().join("assets"));
     }
     #[cfg(windows)]
     {
@@ -170,10 +185,23 @@ pub(super) fn stage(
         asset.id == request.id && asset.kind == kind,
         "Cooker returned a different asset"
     );
+    let mut shared = Vec::new();
     let has_mapped_materials = match kind {
-        AssetKind::Mesh => Mesh::decode(&asset)?
-            .imported_materials()
-            .is_some_and(|materials| !materials.textures.is_empty()),
+        AssetKind::Mesh => {
+            let mesh = Mesh::decode(&asset)?;
+            shared = mesh.shared_texture_dependencies().to_vec();
+            if !shared.is_empty() {
+                let directory = CookedAssetDir::open(&scratch.path().join("assets"))?;
+                for dependency in &shared {
+                    progress.check()?;
+                    directory.load_shared_texture(dependency)?;
+                }
+            }
+            !shared.is_empty()
+                || mesh
+                    .imported_materials()
+                    .is_some_and(|materials| !materials.textures.is_empty())
+        }
         AssetKind::Texture => {
             Texture::decode(&asset)?.transcode(false)?;
             false
@@ -208,6 +236,9 @@ pub(super) fn stage(
     let mut verified_buffers = 0;
     for dependency in &mut dependencies {
         progress.check()?;
+        if dependency.kind == DependencyKind::Asset && shared.contains(dependency) {
+            continue;
+        }
         ensure!(
             dependency.kind == DependencyKind::Source,
             "Unexpected cooked dependency"
@@ -278,6 +309,8 @@ pub(super) fn stage(
         relative,
         candidate,
         id: asset.id,
+        shared,
+        scratch,
     })
 }
 

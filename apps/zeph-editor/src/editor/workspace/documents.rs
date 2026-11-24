@@ -8,6 +8,70 @@ use serde_json::{Value, json};
 use super::{Document, Editor, EditorApp, Layout, SAVE};
 use crate::editor::ERROR;
 
+pub(in crate::editor) struct SaveCopyDialog {
+    path: String,
+    focus: bool,
+    error: Option<String>,
+}
+
+impl Editor {
+    pub(in crate::editor) fn open_save_copy_dialog(&mut self) {
+        self.save_copy_dialog = Some(SaveCopyDialog {
+            path: self.save_path.clone(),
+            focus: true,
+            error: None,
+        });
+    }
+
+    pub(in crate::editor) fn show_save_copy_dialog(&mut self, ctx: &egui::Context) -> bool {
+        let Some(mut draft) = self.save_copy_dialog.take() else {
+            return false;
+        };
+        let response = egui::Modal::new(egui::Id::new("save-project-copy")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading("Save project copy");
+            let label = ui.label("Manifest destination");
+            let path = ui
+                .add(egui::TextEdit::singleline(&mut draft.path).desired_width(440.0))
+                .labelled_by(label.id);
+            if std::mem::take(&mut draft.focus) {
+                path.request_focus();
+            }
+            if let Some(error) = &draft.error {
+                ui.colored_label(ERROR, error);
+            }
+            ui.horizontal(|ui| {
+                let ready = !draft.path.trim().is_empty();
+                let save = ui
+                    .add_enabled(ready, egui::Button::new("Save copy"))
+                    .clicked()
+                    || (ready
+                        && path.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                }
+                save
+            })
+            .inner
+        });
+        if response.inner {
+            let previous = std::mem::replace(&mut self.save_path, draft.path.clone());
+            match self.invoke_action(super::SAVE_COPY, None) {
+                Ok(()) => return true,
+                Err(error) => {
+                    self.save_path = previous;
+                    draft.error = Some(format!("{error:#}"));
+                }
+            }
+        }
+        if !response.should_close() {
+            self.save_copy_dialog = Some(draft);
+        }
+        true
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::editor) enum Unsaved {
@@ -163,6 +227,7 @@ impl EditorApp {
             editor.error = Some(format!("Default layout restored: {error:#}"));
         }
         editor.play.audio = std::mem::take(&mut self.editor.play.audio);
+        self.close_tool_windows();
         self.layout = layout;
         self.editor = editor;
         self.sync_extension_panels();

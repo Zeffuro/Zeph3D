@@ -12,19 +12,21 @@ use serde::{Deserialize, Serialize};
 use super::{
     ERROR, Editor,
     actions::{
-        DUPLICATE, FIND, FRAME_SELECTION, PLAY_PAUSE, PLAY_START, PLAY_STOP, REDO, RENAME, SAVE,
-        SAVE_COPY, UNDO, action_label,
+        CLOSE_ACTIVE_SCENE_TAB, CREATE_SCENE, DUPLICATE, FIND, FRAME_SELECTION, NEXT_SCENE_TAB,
+        PLAY_PAUSE, PLAY_START, PLAY_STEP, PLAY_STOP, PREVIOUS_SCENE_TAB, REDO, RENAME, SAVE,
+        SAVE_COPY, TOOL_MOVE, TOOL_ROTATE, TOOL_SCALE, TOOL_SELECT, UNDO, action_label,
     },
 };
 
 const FILE: &str = ".zeph-editor-keymap.json";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 8192;
-const DEFAULTS: [(&str, &str); 11] = [
+const DEFAULTS: [(&str, &str); 20] = [
     (FIND, "Command+Shift+A"),
     (PLAY_START, "F5"),
     (PLAY_STOP, "Shift+F5"),
     (PLAY_PAUSE, "F6"),
+    (PLAY_STEP, "F7"),
     (FRAME_SELECTION, "F"),
     (UNDO, "Command+Z"),
     (REDO, "Command+Shift+Z"),
@@ -32,6 +34,14 @@ const DEFAULTS: [(&str, &str); 11] = [
     (DUPLICATE, "Command+D"),
     (SAVE, "Command+S"),
     (SAVE_COPY, "Command+Shift+S"),
+    (CREATE_SCENE, "Command+N"),
+    (NEXT_SCENE_TAB, "Ctrl+Tab"),
+    (PREVIOUS_SCENE_TAB, "Ctrl+Shift+Tab"),
+    (CLOSE_ACTIVE_SCENE_TAB, "Command+Shift+W"),
+    (TOOL_SELECT, "Q"),
+    (TOOL_MOVE, "W"),
+    (TOOL_ROTATE, "E"),
+    (TOOL_SCALE, "R"),
 ];
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -140,12 +150,26 @@ impl Keymap {
         let path = root.join(FILE);
         let loaded = Shortcuts::read(&path).and_then(|mut current| {
             let mut compiled = current.compile()?;
-            if !current.bindings.contains_key(DUPLICATE) {
-                let chord = "Command+D";
-                let shortcut = parse_chord(chord)?;
-                if !compiled.values().any(|bound| *bound == shortcut) {
-                    current.bindings.insert(DUPLICATE.into(), chord.into());
-                    compiled.insert(DUPLICATE.into(), shortcut);
+            for (action, chord) in DEFAULTS {
+                if matches!(
+                    action,
+                    DUPLICATE
+                        | CREATE_SCENE
+                        | TOOL_SELECT
+                        | TOOL_MOVE
+                        | TOOL_ROTATE
+                        | TOOL_SCALE
+                        | NEXT_SCENE_TAB
+                        | PREVIOUS_SCENE_TAB
+                        | CLOSE_ACTIVE_SCENE_TAB
+                        | PLAY_STEP
+                ) && !current.bindings.contains_key(action)
+                {
+                    let shortcut = parse_chord(chord)?;
+                    if !compiled.values().any(|bound| *bound == shortcut) {
+                        current.bindings.insert(action.into(), chord.into());
+                        compiled.insert(action.into(), shortcut);
+                    }
                 }
             }
             Ok((compiled, current))
@@ -196,7 +220,7 @@ impl Keymap {
         Ok(())
     }
 
-    fn pressed(&self, ctx: &egui::Context) -> Option<String> {
+    fn pressed(&self, ctx: &egui::Context, allowed: impl Fn(&str) -> bool) -> Option<String> {
         ctx.input_mut(|input| {
             let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
                 let egui::Event::Key {
@@ -210,8 +234,10 @@ impl Keymap {
                     return None;
                 };
                 self.compiled.iter().find_map(|(action, shortcut)| {
-                    (*key == shortcut.logical_key && modifiers.matches_exact(shortcut.modifiers))
-                        .then_some((index, action))
+                    (allowed(action)
+                        && *key == shortcut.logical_key
+                        && modifiers.matches_exact(shortcut.modifiers))
+                    .then_some((index, action))
                 })
             })?;
             input.events.remove(index);
@@ -266,33 +292,54 @@ impl Keymap {
 }
 
 impl Editor {
-    pub(super) fn handle_shortcut(&mut self, ctx: &egui::Context) {
-        if self.palette.is_open()
+    fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
+        self.palette.is_open()
             || self.keymap.draft.is_some()
             || self.session.has_active_transaction()
             || ctx.text_edit_focused()
             || self.navigation.capturing()
             || ctx.any_popup_open()
             || self.game_input_captured(ctx)
-        {
+    }
+
+    pub(super) fn handle_shortcut(&mut self, ctx: &egui::Context) {
+        if self.shortcuts_blocked(ctx) {
             return;
         }
         if self.handle_entity_clipboard(ctx) {
             return;
         }
-        if let Some(id) = self.keymap.pressed(ctx) {
-            if id == FRAME_SELECTION && !self.navigation.focused(ctx) {
-                return;
-            }
+        let viewport_focused = self.navigation.focused(ctx);
+        let tools_enabled = viewport_focused && self.transform_tools_enabled();
+        if let Some(id) = self.keymap.pressed(ctx, |id| match id {
+            FRAME_SELECTION => viewport_focused,
+            TOOL_SELECT | TOOL_MOVE | TOOL_ROTATE | TOOL_SCALE => tools_enabled,
+            _ => true,
+        }) {
             if id == RENAME && !self.play.active() && self.entities.rename_focused_row(ctx) {
                 ctx.request_repaint();
                 return;
             }
-            if let Err(error) = self.start_action(&id, ctx) {
-                self.error = Some(format!("{error:#}"));
-            } else {
-                ctx.request_repaint();
-            }
+            self.invoke_shortcut(&id, ctx);
+        }
+    }
+
+    pub(super) fn handle_project_settings_shortcut(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.focused)
+            && !self.shortcuts_blocked(ctx)
+            && let Some(id) = self
+                .keymap
+                .pressed(ctx, |id| [SAVE, UNDO, REDO].contains(&id))
+        {
+            self.invoke_shortcut(&id, ctx);
+        }
+    }
+
+    fn invoke_shortcut(&mut self, id: &str, ctx: &egui::Context) {
+        if let Err(error) = self.start_action(id, ctx) {
+            self.error = Some(format!("{error:#}"));
+        } else {
+            ctx.request_repaint();
         }
     }
 }

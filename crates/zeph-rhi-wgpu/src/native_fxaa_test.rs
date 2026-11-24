@@ -196,6 +196,45 @@ fn native_fxaa_filters_camera_edges_and_preserves_overlays() -> Result<()> {
     assert!(fxaa.timed_frame(hdr)? > 0.0);
     assert!(fxaa.last_lighting_timings().unwrap()[2] > 0.0);
 
+    let coverage = triangle(HUD, 0.95, [1.0; 4]).map(|mut vertex| {
+        vertex.uv = [0.375, 0.5];
+        vertex
+    });
+    let overlay_lighting = hdr.lighting.map(|mut lighting| {
+        lighting.vertices = &[];
+        lighting
+    });
+    for (target, atlas) in [(&mut off, off_glyph), (&mut fxaa, fxaa_glyph)] {
+        for lighting in [None, overlay_lighting] {
+            let mut glyph = Draw {
+                alpha: AlphaMode::Blend,
+                ..draw(0, Some(DrawTexture::ScreenOverlay(Some(atlas))))
+            };
+            let nearest = target.draw_rgba8(Frame {
+                vertices: &coverage,
+                draws: &[glyph],
+                lighting,
+                ..EMPTY
+            })?;
+            glyph.texture = Some(DrawTexture::FilteredScreenOverlay(atlas));
+            let linear = target.draw_rgba8(Frame {
+                vertices: &coverage,
+                draws: &[glyph],
+                lighting,
+                ..EMPTY
+            })?;
+            assert_eq!(pixel(&nearest, 6, 31), [255; 4]);
+            let filtered = pixel(&linear, 6, 31);
+            assert!(
+                matches!(filtered, [180..=240, 180..=240, 180..=240, 255]),
+                "{filtered:?} at {:?}, HDR {}",
+                target.anti_aliasing(),
+                lighting.is_some()
+            );
+            assert_eq!(pixel(&linear, 32, 4), pixel(&nearest, 32, 4));
+        }
+    }
+
     let render = &fxaa.render;
     let mut viewport = WgpuViewport::new_with_anti_aliasing(
         &render.adapter,

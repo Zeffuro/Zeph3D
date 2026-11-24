@@ -1,6 +1,9 @@
+use std::cell::RefCell;
+
 use anyhow::Result;
 use zeph_rhi::{
-    Draw, Extent, LOCAL_SHADOW_ATLAS_COLUMNS, LOCAL_SHADOW_ATLAS_ROWS, LOCAL_SHADOW_TILE_SIZE,
+    Draw, Extent, Frame, LOCAL_SHADOW_ATLAS_COLUMNS, LOCAL_SHADOW_ATLAS_ROWS,
+    LOCAL_SHADOW_TILE_SIZE, LocalShadowCache,
 };
 
 use super::{
@@ -11,6 +14,7 @@ use super::{
 pub(super) struct LocalShadows {
     pub(super) view: wgpu::TextureView,
     pub(super) pipeline: wgpu::RenderPipeline,
+    cache: RefCell<LocalShadowCache>,
     shade_groups: [Option<wgpu::BindGroup>; 2],
 }
 
@@ -23,6 +27,24 @@ impl LocalShadows {
 }
 
 impl Lighting {
+    pub(crate) fn reuse_local_shadow_atlas(&self, frame: Frame<'_>) -> bool {
+        self.local_shadows
+            .as_ref()
+            .is_some_and(|local| local.cache.borrow_mut().begin_frame(frame))
+    }
+
+    pub(crate) fn commit_local_shadow_atlas(&self) {
+        if let Some(local) = &self.local_shadows {
+            local.cache.borrow_mut().commit();
+        }
+    }
+
+    pub(crate) fn has_pending_local_shadow_atlas(&self) -> bool {
+        self.local_shadows
+            .as_ref()
+            .is_some_and(|local| local.cache.borrow().has_pending_writes())
+    }
+
     pub(in crate::lighting) fn draw_local_shadows(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -80,6 +102,7 @@ impl Lighting {
                     LocalShadows {
                         view,
                         pipeline,
+                        cache: RefCell::default(),
                         shade_groups: [None, None],
                     }
                 },
@@ -108,6 +131,7 @@ impl Lighting {
                         &self.environment,
                         &self.environment_sampler,
                         &self.environment_brdf,
+                        self.ray_shadows.as_ref().map(|shadows| &shadows.mask),
                     )
                 },
             )?);

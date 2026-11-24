@@ -379,7 +379,7 @@ fn drag_keeps_the_pressed_field_when_first_motion_leaves_it() -> Result<()> {
     assert!(replay.editor.has_gesture());
     let current = replay.scene().entities[0].transform.translation;
     assert_eq!(current[0], 0.25);
-    assert!(current[1] > 0.5);
+    assert!(current[1] < 0.5);
     replay.draw(vec![button(x_position, false)]);
     replay.editor.apply_edit(EditCommand::Undo {})?;
     assert_eq!(replay.scene(), &baseline);

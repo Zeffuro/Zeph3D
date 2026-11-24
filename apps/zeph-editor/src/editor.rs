@@ -1,13 +1,13 @@
 use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use eframe::egui_wgpu;
 use zeph_render::editing::{CameraProjection, EditCommand, EditSession};
 use zeph_render::{
     AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, EntityScene,
     FogSettings, GradeSettings, HdrSettings, HeightFogSettings, LightingView, LocalLight,
-    PhysicsConstraint, PhysicsHinge, ShadowCascadeSettings,
+    PhysicsCollider, PhysicsConstraint, PhysicsHinge, ShadowCascadeSettings,
 };
 use zeph_rhi::{AntiAliasing, TEMPORAL_SAMPLES};
 
@@ -15,6 +15,7 @@ use crate::preview::{MotionMode, Preview};
 
 mod actions;
 mod animation;
+mod appearance;
 mod assets;
 mod board;
 mod character;
@@ -39,31 +40,34 @@ mod particles;
 mod physics_colliders;
 mod physics_constraints;
 mod physics_hinges;
+#[cfg(test)]
+mod physics_preview_tests;
 mod play;
 mod prefabs;
 mod preferences;
 mod profiler;
+mod project_settings;
 mod recipes;
 #[cfg(test)]
 mod scale;
+mod scene_browser;
+mod scene_cameras;
 mod scene_tabs;
 mod sprites;
 mod telemetry;
 mod terrain;
+mod theme;
 mod ui_authoring;
 mod viewport;
+mod workbench_inspector;
 mod workspace;
 
 pub(crate) use control::run_control;
 pub(crate) use document::Document;
-use entities::{AnimationAssets, EntityEditor, InspectorAssets};
+use entities::{EntityEditor, HierarchyAction};
 pub(crate) use workspace::{EditorApp, default_state_directory};
 
-const PANEL: Color32 = Color32::from_rgb(25, 30, 40);
-const VIEWPORT: Color32 = Color32::from_rgb(14, 18, 26);
-const ACCENT: Color32 = Color32::from_rgb(107, 215, 198);
-const MUTED: Color32 = Color32::from_rgb(164, 178, 195);
-const ERROR: Color32 = Color32::from_rgb(251, 161, 142);
+use theme::{ACCENT, ERROR, MUTED};
 
 pub(super) struct Editor {
     session: EditSession,
@@ -72,6 +76,7 @@ pub(super) struct Editor {
     title: String,
     background: [f32; 3],
     save_path: String,
+    save_copy_dialog: Option<workspace::documents::SaveCopyDialog>,
     status: String,
     error: Option<String>,
     render_state: Option<egui_wgpu::RenderState>,
@@ -81,6 +86,7 @@ pub(super) struct Editor {
     anti_aliasing: AntiAliasing,
     motion_vectors: bool,
     ascii_source: Option<zeph_rhi::ascii::Source>,
+    camera_settings: scene_cameras::Settings,
     temporal_aa: bool,
     temporal_refinement: u8,
     restart_preview: Option<PreviewRestart>,
@@ -98,10 +104,14 @@ pub(super) struct Editor {
     prefab_browser: prefabs::Browser,
     recipe_packages: packages::Browser,
     recipes: recipes::Recipes,
+    scene_browser: scene_browser::SceneBrowser,
     scene_tabs: scene_tabs::SceneTabs,
+    project_settings: project_settings::ProjectSettings,
+    input_map_editor: input::MapEditor,
+    entity_paste: Option<clipboard::PasteRequest>,
     profiler: profiler::Profiler,
     collider_view: bool,
-    input_binding: Option<input::Rebind>,
+    input_binding: Option<(egui::ViewportId, input::Rebind)>,
     ui_authoring: ui_authoring::Authoring,
     character_draft: character::Draft,
     board_draft: board::Draft,
@@ -132,6 +142,13 @@ enum PreviewRestart {
     PreserveTick,
 }
 
+#[derive(PartialEq)]
+struct PhysicsPreviewState {
+    colliders: Vec<PhysicsCollider>,
+    hinges: Vec<PhysicsHinge>,
+    constraints: Vec<PhysicsConstraint>,
+}
+
 impl Editor {
     pub fn new(
         context: &eframe::CreationContext<'_>,
@@ -139,15 +156,6 @@ impl Editor {
         session: EditSession,
         root: &Path,
     ) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = PANEL;
-        visuals.window_fill = PANEL;
-        visuals.extreme_bg_color = VIEWPORT;
-        visuals.selection.bg_fill = Color32::from_rgb(36, 76, 80);
-        visuals.selection.stroke.color = ACCENT;
-        visuals.override_text_color = Some(Color32::from_rgb(228, 235, 243));
-        context.egui_ctx.set_theme(egui::Theme::Dark);
-        context.egui_ctx.set_visuals(visuals);
         let mut editor = Self::open_session(
             session,
             root,
@@ -155,6 +163,7 @@ impl Editor {
             Some(context.egui_ctx.clone()),
         );
         editor.document = Some(document);
+        editor.sync_appearance(&context.egui_ctx);
         editor
     }
 
@@ -197,12 +206,17 @@ impl Editor {
             .unwrap_or_default();
         let mut editor = Self {
             session,
+            scene_browser: scene_browser::SceneBrowser::default(),
             scene_tabs: scene_tabs::SceneTabs::new(&selected),
+            project_settings: project_settings::ProjectSettings::default(),
+            input_map_editor: input::MapEditor::default(),
+            entity_paste: None,
             selected,
             entities: EntityEditor::default(),
             title: String::new(),
             background: [0.0; 3],
             save_path: root.join("project.edited.json").display().to_string(),
+            save_copy_dialog: None,
             status: String::from("Project loaded"),
             error: preferences_error
                 .map(|error| format!("Default preferences loaded: {error:#}"))
@@ -216,6 +230,7 @@ impl Editor {
             anti_aliasing,
             motion_vectors: false,
             ascii_source: None,
+            camera_settings: Default::default(),
             temporal_aa: false,
             temporal_refinement: 0,
             restart_preview: Some(PreviewRestart::Reset),
@@ -331,12 +346,28 @@ impl Editor {
         let projection = self.projection();
         let visibility_materials = self.visibility_materials();
         let history = matches!(command, EditCommand::Undo {} | EditCommand::Redo {});
+        let tracks_physics = history
+            || matches!(
+                &command,
+                EditCommand::SetPhysicsCollider { scene, .. }
+                    | EditCommand::SetPhysicsHinges { scene, .. }
+                    | EditCommand::SetPhysicsConstraints { scene, .. }
+                    if scene == &self.selected
+            );
+        let prior_physics = if tracks_physics {
+            self.physics_preview_state()
+        } else {
+            None
+        };
         let tracks_animation = history
             || matches!(
                 &command,
                 EditCommand::SetAnimationPlayback { scene, .. } if scene == &self.selected
             );
         let prior_animation = tracks_animation.then(|| self.animation_playback());
+        let camera_edit = matches!(&command, EditCommand::SetSceneCameras { scene, .. } if scene == &self.selected);
+        let prior_camera =
+            (history || camera_edit).then(|| (self.editor_camera(), self.viewport_ascii_source()));
         let particle_edit = matches!(
             &command,
             EditCommand::SetParticleEmitter { scene, .. } if scene == &self.selected
@@ -512,6 +543,10 @@ impl Editor {
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
         }
+        if tracks_physics && prior_physics != self.physics_preview_state() {
+            self.restart_preview
+                .get_or_insert(PreviewRestart::PreserveTick);
+        }
         if (particle_edit && self.session.revision() != revision)
             || prior_animation.is_some_and(|prior| prior != self.animation_playback())
         {
@@ -547,10 +582,28 @@ impl Editor {
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
         }
+        if prior_camera
+            .is_some_and(|prior| prior != (self.editor_camera(), self.viewport_ascii_source()))
+        {
+            self.invalidate_motion_history();
+            self.update_motion_mode();
+        }
         self.preview_pending = true;
         self.error = None;
         self.status = format!("{} · edit applied", self.selected);
         Ok(())
+    }
+
+    fn physics_preview_state(&self) -> Option<PhysicsPreviewState> {
+        let scene = lighting::scene(&self.session, &self.selected)?;
+        let hinges = scene.physics_hinges()?;
+        Some(PhysicsPreviewState {
+            colliders: (0..hinges.body_count)
+                .filter_map(|body| scene.physics_collider(body))
+                .collect(),
+            hinges: hinges.joints.to_vec(),
+            constraints: scene.physics_constraints()?.constraints.to_vec(),
+        })
     }
 
     fn invalidate_motion_history(&mut self) {
@@ -565,6 +618,16 @@ impl Editor {
             return;
         }
         let mode = self.preview_motion_mode();
+        let ascii = self.viewport_ascii_source();
+        let camera = self
+            .preview_scene_camera()
+            .and_then(|view| zeph_render::EditorCamera::from_pose(view.pose).ok())
+            .or_else(|| self.navigation.camera(&self.selected))
+            .or_else(|| {
+                self.camera_scene()
+                    .filter(|scene| scene.cameras.play.is_some())
+                    .map(zeph_render::EditorCamera::for_scene)
+            });
         if changed {
             self.temporal_refinement = if mode == Some(MotionMode::Temporal) {
                 TEMPORAL_SAMPLES
@@ -595,7 +658,7 @@ impl Editor {
                 }
             };
             preview.set_extents(state, render_extent, logical_extent)?;
-            preview.set_ascii_source(self.ascii_source)?;
+            preview.set_ascii_source(ascii)?;
             preview.set_motion_mode(mode);
             preview.prepare_sample(sample.map(|(id, _)| id));
             let project = self.session.project();
@@ -636,7 +699,7 @@ impl Editor {
             preview.set_ui_preview(ui_preview)?;
             preview.set_collider_view(self.collider_view);
             preview.capture_viewport_projection(capture_projection);
-            if let Some(camera) = self.navigation.camera(&self.selected) {
+            if let Some(camera) = camera {
                 preview.render_with_camera(project, index, Some(&camera))
             } else {
                 preview.render(project, index)
@@ -667,257 +730,94 @@ impl Editor {
         }
     }
 
-    fn project_header(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Zeph3D").size(21.0).strong().color(ACCENT));
-            ui.separator();
+    fn project_header(&self, ui: &mut egui::Ui, viewport_focused: bool) -> bool {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(&self.session.project().title)
-                    .size(16.0)
-                    .strong(),
+                RichText::new("Zeph3D")
+                    .size(theme::BRAND_SIZE)
+                    .strong()
+                    .color(ACCENT),
             );
+            ui.separator();
+            let title = &self.session.project().title;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(theme::PROJECT_TITLE_SIZE)
+                        .strong(),
+                )
+                .truncate(),
+            )
+            .on_hover_text(title);
             if self.session.is_dirty() {
-                ui.label(RichText::new("Unsaved").color(MUTED));
+                ui.colored_label(theme::UNSAVED, "Unsaved");
             }
-        });
+            if self.session.has_active_transaction() {
+                ui.colored_label(theme::EDITING, "Editing");
+            }
+            match self.play.mode() {
+                play::Mode::Playing => {
+                    ui.colored_label(theme::PLAY, "Playing");
+                }
+                play::Mode::Paused => {
+                    ui.colored_label(theme::PLAY, "Play paused");
+                }
+                play::Mode::Editing => {}
+            }
+            if viewport_focused || self.navigation.focused(ui.ctx()) {
+                ui.colored_label(theme::FOCUS, "Focused viewport");
+            }
+            self.error.as_deref().is_some_and(|error| {
+                ui.small_button(RichText::new("Error").color(ERROR))
+                    .on_hover_text(error)
+                    .clicked()
+            })
+        })
+        .inner
     }
 
     fn hierarchy(&mut self, ui: &mut egui::Ui) {
         if let Some(scene) = scene_entities(&self.session, &self.selected) {
-            let command = self.entities.browser(ui, &self.selected, scene);
-            if let Some(command) = command {
-                let reparenting = matches!(&command, EditCommand::ReparentEntity { .. });
-                self.execute(command);
-                if reparenting && let Some(message) = &self.error {
-                    EntityEditor::report_drop_error(ui, &self.selected, message.clone());
+            let result = match self.entities.browser(ui, &self.selected, scene) {
+                Some(HierarchyAction::Edit(command)) => {
+                    let reparenting =
+                        matches!(command.as_ref(), EditCommand::ReparentEntity { .. });
+                    self.execute(*command);
+                    if reparenting && let Some(message) = &self.error {
+                        EntityEditor::report_drop_error(ui, &self.selected, message.clone());
+                    }
+                    Ok(())
                 }
+                Some(HierarchyAction::Copy(entity)) => {
+                    self.copy_branches_to_clipboard(ui.ctx(), Some(&[entity]))
+                }
+                Some(HierarchyAction::PasteAtRoot) => self.start_action(actions::PASTE, ui.ctx()),
+                None => Ok(()),
+            };
+            if let Err(error) = result {
+                self.error = Some(format!("{error:#}"));
             }
         } else {
-            ui.label(RichText::new("This scene has no authored entities.").color(MUTED));
             if self.can_convert_selected_demo() {
+                ui.weak("This scene generates its objects. Convert it to edit them individually.");
                 self.tool_action(ui, actions::CONVERT_DEMO_GEOMETRY, None);
-            }
-            if self
-                .session
-                .project()
-                .scene_index(Some("entity-workshop"))
-                .is_ok()
-                && ui.button("Open Entity Workshop").clicked()
-            {
-                self.select("entity-workshop".into());
+            } else {
+                ui.weak("This scene generates its objects during preview. Move, Rotate, and Scale act on authored entities.");
             }
         }
     }
 
-    fn project_browser(&mut self, ui: &mut egui::Ui) {
-        let summary = self.session.inspect();
-        let mut selection = None;
-        ui.heading("Scenes");
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .id_salt("project-browser")
-            .show(ui, |ui| {
-                for scene in &summary.scenes {
-                    let response = ui
-                        .add_sized(
-                            [ui.available_width(), 25.0],
-                            egui::Button::new(scene.title)
-                                .truncate()
-                                .selected(scene.id == self.selected),
-                        )
-                        .on_hover_text(scene.id);
-                    if response.clicked() && scene.id != self.selected {
-                        selection = Some(scene.id.to_owned());
-                    }
-                }
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(9.0);
-                ui.heading("Assets");
-                ui.add_space(6.0);
-                for asset in &summary.assets {
-                    ui.add(
-                        egui::Label::new(RichText::new(asset.as_str()).monospace().color(MUTED))
-                            .truncate(),
-                    )
-                    .on_hover_text(asset.as_str());
-                }
-            });
-        if let Some(id) = selection {
-            self.select(id);
-        }
-    }
-
-    fn inspector(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Inspector");
-        if let Some(scene) = scene_entities(&self.session, &self.selected) {
-            let mode = self.inspector_mode();
-            let edit = self.entities.inspector(
-                ui,
-                &self.selected,
-                scene,
-                InspectorAssets {
-                    meshes: self.assets.meshes(),
-                    materials: self.session.project().materials(),
-                    extensions: Some(self.extensions.registry()),
-                    animation: Some(AnimationAssets {
-                        catalog: self.assets.animations(),
-                        project: self.session.project(),
-                        revision: self.session.revision(),
-                    }),
-                },
-                mode,
-            );
-            self.update_inspector(edit);
-            self.particle_settings(ui);
-            self.extension_inspector(ui);
-            ui.separator();
-            ui.heading("Scene");
-        } else {
-            self.cancel_inspector_gesture();
-        }
-        let Ok(scene) = self.session.inspect_scene(&self.selected) else {
-            return;
-        };
-        let title_changed = self.title != scene.scene.title;
-        let background = scene.background();
-        let projection = scene.camera_projection();
-        let assets: Vec<_> = scene
-            .assets
-            .iter()
-            .map(|asset| asset.as_str().to_owned())
-            .collect();
-        let project = self.session.project();
-        let is_default = project
-            .scene_index(None)
-            .is_ok_and(|index| project.scenes[index].id == self.selected);
-        ui.label(RichText::new(&self.selected).monospace().color(ACCENT));
-        if let Some(mut cooked_materials) = self.visibility_materials()
-            && ui
-                .add_enabled(
-                    !self.play.active()
-                        && !self.session.has_active_transaction()
-                        && self.hdr().is_none(),
-                    egui::Checkbox::new(&mut cooked_materials, "Use cooked materials"),
-                )
-                .on_disabled_hover_text("Disable HDR lighting to change material mode.")
-                .changed()
+    fn diagnostics(&mut self, ui: &mut egui::Ui) {
+        if let Some(preview) = &self.preview
+            && self.preview_ready
+            && self.anti_aliasing != preview.anti_aliasing()
         {
-            self.execute(EditCommand::SetVisibilityMaterials {
-                scene: self.selected.clone(),
-                cooked_materials,
-            });
+            ui.colored_label(theme::WARNING, "MSAA 4× unavailable on this device");
         }
-        self.scene_transparency_settings(ui);
-        self.scene_sprites(ui);
-        self.scene_alpha_to_coverage(ui);
-        self.scene_material_sampling(ui);
-        self.animation_settings(ui);
-        self.animation_marker_settings(ui);
-        self.physics_collider_settings(ui);
-        self.physics_hinge_settings(ui);
-        self.physics_constraint_settings(ui);
-        self.scene_hdr_settings(ui);
-        self.local_light_settings(ui);
-        self.shadow_cascade_settings(ui);
-        self.fog_settings(ui);
-        self.height_fog_settings(ui);
-        self.bloom_settings(ui);
-        self.grade_settings(ui);
-        self.ao_settings(ui);
-        self.terrain_settings(ui);
-        self.character_settings(ui);
-        self.board_settings(ui);
-        self.duel_settings(ui);
-        ui.add_space(10.0);
-        ui.label("Scene title");
-        ui.text_edit_singleline(&mut self.title);
-        if ui
-            .add_enabled(title_changed, egui::Button::new("Apply title"))
-            .clicked()
-        {
-            self.execute(EditCommand::SetSceneTitle {
-                scene: self.selected.clone(),
-                title: self.title.clone(),
-            });
-        }
-        ui.add_space(12.0);
-        ui.label("Background · linear RGB");
-        for (channel, label) in self.background.iter_mut().zip(["Red", "Green", "Blue"]) {
-            ui.add(egui::Slider::new(channel, 0.0..=1.0).text(label));
-        }
-        if ui
-            .add_enabled(
-                self.background != background,
-                egui::Button::new("Apply color"),
-            )
-            .clicked()
-        {
-            self.execute(EditCommand::SetSceneBackground {
-                scene: self.selected.clone(),
-                color: self.background,
-            });
-        }
-        if let Some(projection) = projection {
-            ui.add_space(12.0);
-            ui.label("Camera projection");
-            let mut selected = projection;
-            egui::ComboBox::from_id_salt("projection")
-                .selected_text(projection_name(selected))
-                .show_ui(ui, |ui| {
-                    for option in [CameraProjection::Perspective, CameraProjection::Isometric] {
-                        ui.selectable_value(&mut selected, option, projection_name(option));
-                    }
-                });
-            if selected != projection {
-                self.execute(EditCommand::SetSceneProjection {
-                    scene: self.selected.clone(),
-                    projection: selected,
-                });
-            }
-        }
-        ui.add_space(12.0);
-        let default_label = if is_default {
-            "Default scene"
-        } else {
-            "Set as default scene"
-        };
-        if ui
-            .add_enabled(!is_default, egui::Button::new(default_label))
-            .clicked()
-        {
-            self.execute(EditCommand::SetDefaultScene {
-                scene: self.selected.clone(),
-            });
-        }
-        if !assets.is_empty() {
-            ui.add_space(14.0);
-            ui.separator();
-            ui.label("Scene assets");
-            for asset in assets {
-                ui.add(egui::Label::new(RichText::new(&asset).monospace().color(MUTED)).truncate())
-                    .on_hover_text(asset);
-            }
-        }
-    }
-
-    fn diagnostics(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Diagnostics").strong());
-            ui.separator();
-            if let Some(preview) = &self.preview {
-                ui.label(RichText::new(preview.adapter_name()).color(MUTED));
-                if self.preview_ready && self.anti_aliasing != preview.anti_aliasing() {
-                    ui.label(RichText::new("MSAA 4× unavailable on this device").color(MUTED));
-                }
-            }
-        });
-        if let Some(error) = &self.error {
-            ui.label(RichText::new(error).color(ERROR));
-        } else {
-            ui.label(RichText::new(&self.status).color(MUTED));
-        }
-        ui.collapsing("Message history", |ui| self.profiler.show_logs(ui));
+        self.profiler.show_console(
+            ui,
+            self.preview.as_ref().map(|preview| preview.adapter_name()),
+        );
     }
 }
 
@@ -925,13 +825,6 @@ fn scene_entities<'a>(session: &'a EditSession, id: &str) -> Option<&'a EntitySc
     let project = session.project();
     let index = project.scene_index(Some(id)).ok()?;
     project.scenes[index].entities()
-}
-
-fn projection_name(projection: CameraProjection) -> &'static str {
-    match projection {
-        CameraProjection::Perspective => "Perspective",
-        CameraProjection::Isometric => "Isometric",
-    }
 }
 
 fn save_manifest(session: &EditSession, path: &Path) -> Result<()> {

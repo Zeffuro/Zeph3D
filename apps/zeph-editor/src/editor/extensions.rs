@@ -14,6 +14,7 @@ use zeph_rhi::AntiAliasing;
 
 use super::{
     Editor,
+    appearance::{FontEdit, Settings as AppearanceSettings},
     assets::{BrowserKind, ImportRequest},
     preferences::{Preferences, Values},
     scene_entities,
@@ -91,6 +92,7 @@ pub(super) struct Extensions {
     preferences: Preferences,
     registry: Registry,
     search: String,
+    font_edit: FontEdit,
     property_drafts: BTreeMap<&'static str, PropertyDraft>,
 }
 
@@ -111,6 +113,7 @@ impl Extensions {
                 preferences,
                 registry,
                 search: String::new(),
+                font_edit: FontEdit::default(),
                 property_drafts: BTreeMap::new(),
             },
             error,
@@ -206,6 +209,15 @@ impl Editor {
         Ok(())
     }
 
+    pub(super) fn set_editor_appearance(&mut self, appearance: AppearanceSettings) -> Result<()> {
+        let mut candidate = self.extensions.current().clone();
+        if candidate.appearance.font != appearance.font {
+            appearance.validate_font()?;
+        }
+        candidate.appearance = appearance;
+        self.extensions.preferences.apply(candidate)
+    }
+
     pub(super) fn set_extension_enabled(&mut self, owner: &str, enabled: bool) -> Result<()> {
         ensure!(
             self.extensions
@@ -247,6 +259,7 @@ impl Editor {
         candidate.viewport_anti_aliasing = AntiAliasing::Off.as_str().into();
         candidate.viewport_resolution = Default::default();
         candidate.construction_grid = false;
+        candidate.appearance = Default::default();
         for descriptor in DESCRIPTORS {
             candidate.enabled_extensions.remove(descriptor.owner);
         }
@@ -459,11 +472,22 @@ impl Editor {
 
     pub(super) fn preferences_panel(&mut self, ui: &mut egui::Ui) {
         ui.add(
-            egui::TextEdit::singleline(&mut self.extensions.search).hint_text("Search preferences"),
+            egui::TextEdit::singleline(&mut self.extensions.search)
+                .hint_text("Search preferences")
+                .desired_width(300.0),
         );
         let query = self.extensions.search.trim().to_ascii_lowercase();
+        let matches = |terms: &str| query.split_whitespace().all(|word| terms.contains(word));
         let result = egui::ScrollArea::vertical().show(ui, |ui| -> Result<()> {
-            if "viewport anti-aliasing aa msaa fxaa samples".contains(&query) {
+            if matches("appearance editor ui font typeface nerd palette color scheme theme") {
+                let current = self.extensions.current().appearance.clone();
+                if let Some(appearance) = self.extensions.font_edit.show(ui, &current) {
+                    self.set_editor_appearance(appearance)?;
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+                ui.separator();
+            }
+            if matches("viewport anti-aliasing aa msaa fxaa samples") {
                 let mut mode = self.anti_aliasing;
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Viewport anti-aliasing");
@@ -479,7 +503,7 @@ impl Editor {
                     self.set_workspace_aa(mode)?;
                 }
             }
-            if "viewport resolution adaptive render scale".contains(&query) {
+            if matches("viewport resolution adaptive render scale") {
                 use super::viewport::ResolutionMode;
                 let current = self.extensions.current().viewport_resolution;
                 let mut mode = current;
@@ -495,9 +519,18 @@ impl Editor {
                     self.set_workspace_viewport_resolution(mode)?;
                 }
             }
+            if matches("viewport construction grid axes guides") {
+                let mut visible = self.extensions.current().construction_grid;
+                if ui.checkbox(&mut visible, "Construction grid").changed() {
+                    self.set_workspace_construction_grid(visible)?;
+                }
+            }
             let mut toggle = None;
             for status in self.extensions.registry.status() {
-                if "extensions".contains(&query) || status.owner.contains(&query) {
+                if query
+                    .split_whitespace()
+                    .all(|word| "extensions".contains(word) || status.owner.contains(word))
+                {
                     let mut enabled = status.requested;
                     if ui.checkbox(&mut enabled, status.owner).changed() {
                         toggle = Some((status.owner, enabled));

@@ -12,7 +12,10 @@ mod shadow_casters;
 mod translation;
 pub use blend::*;
 use groups::MeshGroups;
-pub use groups::{MAX_VISIBILITY_MESH_GROUPS, VisibilityGroupRanges};
+pub use groups::{
+    MAX_AUTHORED_DRAW_COUNT, MAX_AUTHORED_GROUPS, MAX_AUTHORED_INDEX_COUNT,
+    MAX_AUTHORED_VERTEX_BYTES, MAX_VISIBILITY_MESH_GROUPS, VisibilityGroupRanges,
+};
 use lod::MeshLodLayout;
 pub use lod::{VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView};
 pub use shadow_casters::*;
@@ -143,6 +146,7 @@ enum MeshVertices {
 struct MeshData {
     vertices: MeshVertices,
     indices: Vec<u16>,
+    authored_indices: Option<Vec<u32>>,
     lods: MeshLodLayout,
     groups: Option<MeshGroups>,
 }
@@ -159,6 +163,7 @@ impl VisibilityMesh {
         Ok(Self(Arc::new(MeshData {
             vertices: MeshVertices::Shaded(vertices),
             indices,
+            authored_indices: None,
             lods: MeshLodLayout::default(),
             groups: None,
         })))
@@ -169,6 +174,17 @@ impl VisibilityMesh {
         indices: Vec<u16>,
     ) -> Result<Self> {
         Self::validate_indices(vertices.len(), &indices)?;
+        Self::validate_material_vertices(&vertices)?;
+        Ok(Self(Arc::new(MeshData {
+            vertices: MeshVertices::Material(vertices),
+            indices,
+            authored_indices: None,
+            lods: MeshLodLayout::default(),
+            groups: None,
+        })))
+    }
+
+    fn validate_material_vertices(vertices: &[VisibilityMaterialVertex]) -> Result<()> {
         ensure!(
             vertices.iter().all(|vertex| {
                 let [metallic, _, cutoff, side] = vertex.surface;
@@ -184,12 +200,7 @@ impl VisibilityMesh {
             }),
             "invalid indexed material vertex"
         );
-        Ok(Self(Arc::new(MeshData {
-            vertices: MeshVertices::Material(vertices),
-            indices,
-            lods: MeshLodLayout::default(),
-            groups: None,
-        })))
+        Ok(())
     }
 
     fn inside_bounds(position: [f32; 3]) -> bool {
@@ -226,6 +237,9 @@ impl VisibilityMesh {
     }
 
     pub fn indices(&self) -> &[u16] {
+        if self.0.authored_indices.is_some() {
+            return &[];
+        }
         let end = self
             .0
             .groups
@@ -238,6 +252,23 @@ impl VisibilityMesh {
 
     pub fn all_indices(&self) -> &[u16] {
         &self.0.indices
+    }
+
+    pub fn wide_indices(&self) -> Option<&[u32]> {
+        self.0.authored_indices.as_deref()
+    }
+
+    pub fn index_count(&self) -> usize {
+        self.wide_indices()
+            .map_or_else(|| self.indices().len(), <[u32]>::len)
+    }
+
+    pub fn index_bytes(&self) -> &[u8] {
+        if let Some(indices) = self.wide_indices() {
+            bytemuck::cast_slice(indices)
+        } else {
+            bytemuck::cast_slice(self.all_indices())
+        }
     }
 
     pub fn same_allocation(&self, other: &Self) -> bool {
@@ -452,7 +483,7 @@ impl<'a> VisibilityFrame<'a> {
             );
         }
         ensure!(
-            covered as usize == mesh.indices().len(),
+            covered as usize == mesh.index_count(),
             "indexed material draws must cover the mesh"
         );
         Ok(())
@@ -468,6 +499,10 @@ impl<'a> VisibilityFrame<'a> {
             ensure!(
                 mesh.draw_group_ends().len() == resident.group_ends().len(),
                 "indexed geometry and instances must declare matching mesh groups"
+            );
+            ensure!(
+                mesh.wide_indices().is_none() || !resident.has_motion_slots(),
+                "authored indexed geometry requires static instance groups"
             );
         }
         if let VisibilityGeometry::Cubes(instances) = self.geometry {

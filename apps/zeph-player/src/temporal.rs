@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use zeph_render::{MotionFrame, MotionHistory, Project, SceneRenderer, SceneTextureCache};
+use zeph_render::{
+    EditorCamera, MotionFrame, MotionHistory, Project, SceneRenderer, SceneTextureCache,
+};
 use zeph_rhi::{AntiAliasing, Extent, Frame, TemporalInput};
 
 #[derive(Default)]
@@ -12,10 +14,11 @@ pub(super) struct History {
     respawns: Option<u64>,
 }
 
-pub(super) struct Sample {
+pub(super) struct Sample<'a> {
     pub extent: Extent,
     pub time: Duration,
     pub fixed_pose: bool,
+    pub camera: Option<&'a EditorCamera>,
 }
 
 impl History {
@@ -37,7 +40,7 @@ impl History {
         scene: &mut SceneRenderer,
         project: &Project,
         textures: &SceneTextureCache,
-        sample: Sample,
+        sample: Sample<'_>,
         submit: impl FnOnce(Frame<'_>, Option<TemporalInput<'_>>, bool) -> Result<(T, Option<u8>)>,
     ) -> Result<T> {
         let respawns = scene.character_respawns();
@@ -50,7 +53,7 @@ impl History {
                 project,
                 sample.extent,
                 sample.time,
-                None,
+                sample.camera,
                 &mut self.pose,
             )?
         } else {
@@ -125,6 +128,7 @@ mod tests {
                     extent,
                     time: Duration::from_millis(attempt * 17),
                     fixed_pose: false,
+                    camera: None,
                 },
                 |_, input, can_reuse| {
                     let TemporalInput::Clip(vertices) =

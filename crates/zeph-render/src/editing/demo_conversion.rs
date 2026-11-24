@@ -109,6 +109,9 @@ fn candidate(project: &Project, index: usize, tick: u32) -> Result<(Scene, &'sta
     let candidate = Scene {
         id: scene.id.clone(),
         title: scene.title.clone(),
+        editor_folder: scene.editor_folder.clone(),
+        cameras: scene.cameras.clone(),
+        source_mesh_coordinates: false,
         background: scene.background,
         style: scene.style,
         projection: scene.projection,

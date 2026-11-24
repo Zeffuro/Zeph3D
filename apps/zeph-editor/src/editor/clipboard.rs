@@ -7,6 +7,11 @@ use super::{
     actions::{COPY, PASTE},
 };
 
+pub(super) struct PasteRequest {
+    frame: u64,
+    scene: String,
+}
+
 pub(super) fn shortcut(action: &str) -> Option<egui::KeyboardShortcut> {
     let key = match action {
         COPY => egui::Key::C,
@@ -36,13 +41,25 @@ impl Editor {
     }
 
     pub(super) fn copy_to_clipboard(&mut self, ctx: &egui::Context) -> Result<()> {
-        ctx.copy_text(self.copy_entities(None, None)?.to_text()?);
+        self.copy_branches_to_clipboard(ctx, None)
+    }
+
+    pub(super) fn copy_branches_to_clipboard(
+        &mut self,
+        ctx: &egui::Context,
+        entities: Option<&[String]>,
+    ) -> Result<()> {
+        ctx.copy_text(self.copy_entities(None, entities)?.to_text()?);
         self.status = "Copied entity branches".into();
         self.error = None;
         Ok(())
     }
 
-    pub(super) fn request_entity_paste(&self, ctx: &egui::Context) {
+    pub(super) fn request_entity_paste(&mut self, ctx: &egui::Context) {
+        self.entity_paste = Some(PasteRequest {
+            frame: ctx.cumulative_frame_nr(),
+            scene: self.selected.clone(),
+        });
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
                 memory.surrender_focus(id);
@@ -65,18 +82,7 @@ impl Editor {
         });
         let result = match command {
             Some(egui::Event::Copy) => self.copy_to_clipboard(ctx),
-            Some(egui::Event::Paste(text)) => {
-                EntityClipboard::from_text(&text).and_then(|clipboard| {
-                    self.invoke_action(
-                        PASTE,
-                        Some(EditCommand::PasteEntities {
-                            scene: self.selected.clone(),
-                            parent: None,
-                            clipboard: Box::new(clipboard),
-                        }),
-                    )
-                })
-            }
+            Some(egui::Event::Paste(text)) => self.paste_from_clipboard(ctx, &text),
             _ => return false,
         };
         if let Err(error) = result {
@@ -84,6 +90,26 @@ impl Editor {
         }
         ctx.request_repaint();
         true
+    }
+
+    fn paste_from_clipboard(&mut self, ctx: &egui::Context, text: &str) -> Result<()> {
+        let frame = ctx.cumulative_frame_nr();
+        let request = self.entity_paste.take_if(|request| request.frame < frame);
+        if let Some(request) = request.filter(|request| request.frame == frame.saturating_sub(1)) {
+            ensure!(
+                request.scene == self.selected,
+                "The scene changed before paste"
+            );
+        }
+        let clipboard = EntityClipboard::from_text(text)?;
+        self.invoke_action(
+            PASTE,
+            Some(EditCommand::PasteEntities {
+                scene: self.selected.clone(),
+                parent: None,
+                clipboard: Box::new(clipboard),
+            }),
+        )
     }
 }
 
@@ -94,6 +120,49 @@ mod tests {
     use zeph_render::editing::EditSession;
 
     use super::*;
+
+    #[test]
+    fn requested_paste_cannot_move_to_the_tab_selected_before_delivery() -> Result<()> {
+        let manifest = br#"{
+            "version":1,"title":"Project","default_scene":"workshop",
+            "scenes":[
+                {"id":"workshop","title":"Workshop","background":[0,0,0],
+                    "geometry":{"type":"entities","entities":[{"id":"cube","name":"Cube"}]}},
+                {"id":"other","title":"Other","background":[0,0,0],
+                    "geometry":{"type":"entities","entities":[]}}
+            ]
+        }"#;
+        let mut editor = Editor::from_session(
+            EditSession::read_manifest(&manifest[..])?,
+            Path::new("."),
+            None,
+        );
+        let payload = editor.copy_entities(None, None)?.to_text()?;
+        let context = egui::Context::default();
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            editor.request_entity_paste(ui.ctx());
+        });
+        editor.activate_scene_tab("other".into())?;
+        let paste = |editor: &mut Editor| {
+            let _ = context.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Paste(payload.clone())],
+                    ..Default::default()
+                },
+                |ui| assert!(editor.handle_entity_clipboard(ui.ctx())),
+            );
+        };
+        paste(&mut editor);
+        assert_eq!(
+            editor.error.as_deref(),
+            Some("The scene changed before paste")
+        );
+        assert!(!editor.session.is_dirty());
+        paste(&mut editor);
+        assert!(editor.session.is_dirty(), "{:?}", editor.error);
+        assert_eq!(editor.entities.selected(), Some("cube"));
+        Ok(())
+    }
 
     #[test]
     fn focused_text_keeps_its_paste_event_without_editing_the_scene() -> Result<()> {

@@ -253,8 +253,7 @@ impl WgpuRenderer {
                 }
             }
         }
-        let submission = self.render.queue.submit([encoder.finish()]);
-        self.render.commit_visibility(frame);
+        let submission = self.render.submit_target(encoder, frame, false)?;
         self.present(output, suboptimal);
         let gpu_ns = self
             .render
@@ -313,7 +312,7 @@ impl WgpuRenderer {
                 Ok::<_, anyhow::Error>((self.render.queue.submit([encoder.finish()]), samples))
             },
         )??;
-        self.render.commit_visibility(frame);
+        self.render.commit_frame(frame, true);
         self.temporal.commit();
         self.present(output, suboptimal);
         let gpu_ns = self

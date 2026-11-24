@@ -30,13 +30,14 @@ pub use lighting::{
     HdrTemporalInputs, HeightFogUniform, LIGHTING_PASSES, LIGHTING_SHADER,
     LOCAL_SHADOW_ATLAS_COLUMNS, LOCAL_SHADOW_ATLAS_ROWS, LOCAL_SHADOW_TILE_SIZE, LightingFrame,
     LightingInputs, LightingPlan, LightingResource, LightingStage, LightingTemporal,
-    LightingUniforms, LightingVertex, LocalLightUniform, LocalShadowUniform, MAX_LIGHTING_VERTICES,
-    MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, SHADOW_SIZE, ShadowCascadeUniform, TONEMAP_SHADER,
-    bloom_extent, environment_brdf_bytes, environment_bytes, lighting_motion_plan, lighting_plan,
-    lighting_plan_for_frame, lighting_plan_with_visibility, lighting_resource,
-    lighting_resource_for, lighting_resource_for_effects, lighting_resource_for_passes,
-    lighting_resource_for_temporal, lighting_steps, lighting_steps_for, lighting_steps_for_effects,
-    lighting_steps_for_passes, lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
+    LightingUniforms, LightingVertex, LocalLightUniform, LocalShadowCache, LocalShadowUniform,
+    MAX_LIGHTING_VERTICES, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, SHADOW_SIZE,
+    ShadowCascadeUniform, TONEMAP_SHADER, bloom_extent, environment_brdf_bytes, environment_bytes,
+    lighting_motion_plan, lighting_plan, lighting_plan_for_frame, lighting_plan_with_visibility,
+    lighting_resource, lighting_resource_for, lighting_resource_for_effects,
+    lighting_resource_for_passes, lighting_resource_for_temporal, lighting_steps,
+    lighting_steps_for, lighting_steps_for_effects, lighting_steps_for_passes,
+    lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
 };
 pub use lighting_material::LightingMaterialBindings;
 pub use mesh_upload::{MeshUploadLayout, MeshUploadPlan, MeshUploadStage, mesh_upload_plan};
@@ -61,7 +62,8 @@ pub use texture::{
 };
 pub use visibility::{
     INDEXED_SHADOW_TILES, IndexedBlend, IndexedBlendRun, IndexedShadowCasters,
-    IndexedShadowCastersTile, IndexedTransparency, MAX_INDEXED_BLEND_INSTANCES,
+    IndexedShadowCastersTile, IndexedTransparency, MAX_AUTHORED_DRAW_COUNT, MAX_AUTHORED_GROUPS,
+    MAX_AUTHORED_INDEX_COUNT, MAX_AUTHORED_VERTEX_BYTES, MAX_INDEXED_BLEND_INSTANCES,
     MAX_RESIDENT_VISIBILITY_INSTANCES, MAX_VISIBILITY_MESH_GROUPS, ResidentVisibilityInstances,
     VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame, VisibilityGroupRanges,
     VisibilityInstance, VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView,
@@ -220,6 +222,8 @@ pub enum DrawTexture {
     WorldSprite(TextureHandle),
     /// A runtime UI draw composited over the scene.
     ScreenOverlay(Option<TextureHandle>),
+    /// A runtime UI coverage atlas sampled linearly at its base mip.
+    FilteredScreenOverlay(TextureHandle),
     Material {
         base_color: TextureHandle,
         metallic_roughness: TextureHandle,
@@ -239,13 +243,37 @@ pub enum DrawTexture {
 
 impl Draw {
     pub fn is_screen_overlay(self) -> bool {
-        matches!(self.texture, Some(DrawTexture::ScreenOverlay(_)))
+        matches!(
+            self.texture,
+            Some(DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_))
+        )
     }
 
     pub fn raster_texture(self) -> Option<DrawTexture> {
         match self.texture {
             Some(DrawTexture::ScreenOverlay(texture)) => texture.map(DrawTexture::Sprite),
+            Some(DrawTexture::FilteredScreenOverlay(texture)) => Some(DrawTexture::Sprite(texture)),
             texture => texture,
+        }
+    }
+
+    pub fn filtered_overlay_texture(&self) -> Option<TextureHandle> {
+        match self.texture {
+            Some(DrawTexture::FilteredScreenOverlay(texture)) => Some(texture),
+            _ => None,
+        }
+    }
+
+    pub fn sprite_sampler(&self) -> TextureSampler {
+        if self.filtered_overlay_texture().is_some() {
+            TextureSampler {
+                mag_filter: TextureFilter::Linear,
+                min_filter: TextureFilter::Linear,
+                mip_filter: TextureMipFilter::None,
+                ..TextureSampler::default()
+            }
+        } else {
+            TextureSampler::default()
         }
     }
 
@@ -258,9 +286,16 @@ impl Draw {
         matches!(
             (self.texture, self.alpha),
             (
-                None | Some(DrawTexture::Sprite(_) | DrawTexture::ScreenOverlay(_)),
+                None | Some(
+                    DrawTexture::Sprite(_)
+                        | DrawTexture::ScreenOverlay(_)
+                        | DrawTexture::FilteredScreenOverlay(_)
+                ),
                 AlphaMode::Opaque
-            ) | (Some(DrawTexture::ScreenOverlay(Some(_))), AlphaMode::Blend)
+            ) | (
+                Some(DrawTexture::ScreenOverlay(Some(_)) | DrawTexture::FilteredScreenOverlay(_)),
+                AlphaMode::Blend
+            )
         )
     }
 
@@ -304,7 +339,8 @@ impl Draw {
             Some(
                 DrawTexture::Sprite(handle)
                 | DrawTexture::WorldSprite(handle)
-                | DrawTexture::ScreenOverlay(Some(handle)),
+                | DrawTexture::ScreenOverlay(Some(handle))
+                | DrawTexture::FilteredScreenOverlay(handle),
             ) => [Some(handle), None, None, None, None],
             Some(DrawTexture::Material {
                 base_color,

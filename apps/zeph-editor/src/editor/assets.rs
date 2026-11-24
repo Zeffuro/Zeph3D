@@ -1,8 +1,11 @@
+mod files;
+mod grid;
 mod import;
 mod index;
 mod jobs;
 mod picker;
 mod relocation;
+mod row_actions;
 mod runtime_move;
 mod source;
 mod thumbnail;
@@ -28,6 +31,12 @@ use zeph_asset::{AssetId, AssetKind, ContentHash};
 pub(super) use import::ImportRequest;
 pub(super) use picker::AssetPicker;
 pub(super) use relocation::MoveRequest;
+
+pub(super) struct DraggedAsset {
+    pub id: AssetId,
+    pub kind: BrowserKind,
+    pub project_root: PathBuf,
+}
 
 use index::{DependencyDetail, Index};
 use jobs::{Job, JobKind, JobResult};
@@ -123,10 +132,16 @@ pub(super) struct AssetBrowser {
     query: String,
     kind: Option<BrowserKind>,
     visible: Vec<usize>,
+    folder: String,
+    folder_visible: Vec<usize>,
+    layout: view::Layout,
+    details_open: bool,
+    files: files::Browser,
     selected: Option<PathBuf>,
     select_after_scan: Option<PathBuf>,
     thumbnails: VecDeque<ThumbnailEntry>,
     attempted_thumbnail: Option<(PathBuf, ContentHash)>,
+    grid_thumbnails: grid::Thumbnails,
     form: view::ImportForm,
     move_form: Option<(AssetId, String)>,
     move_warning: Option<String>,
@@ -147,6 +162,25 @@ enum Outcome {
 struct ThumbnailEntry {
     thumbnail: thumbnail::Thumbnail,
     texture: Option<egui::TextureHandle>,
+}
+
+fn thumbnail_texture(
+    ui: &egui::Ui,
+    thumbnails: &mut VecDeque<ThumbnailEntry>,
+    path: &Path,
+    hash: ContentHash,
+) -> Option<(egui::TextureId, egui::Vec2)> {
+    let entry = thumbnails
+        .iter_mut()
+        .find(|entry| entry.thumbnail.path == path && entry.thumbnail.hash == hash)?;
+    let texture = entry.texture.get_or_insert_with(|| {
+        ui.ctx().load_texture(
+            path.display().to_string(),
+            entry.thumbnail.image.clone(),
+            egui::TextureOptions::LINEAR,
+        )
+    });
+    Some((texture.id(), texture.size_vec2()))
 }
 
 impl AssetBrowser {
@@ -182,10 +216,16 @@ impl AssetBrowser {
             query: String::new(),
             kind: None,
             visible: Vec::new(),
+            folder: String::new(),
+            folder_visible: Vec::new(),
+            layout: view::Layout::List,
+            details_open: false,
+            files: files::Browser::default(),
             selected: None,
             select_after_scan: None,
             thumbnails: VecDeque::new(),
             attempted_thumbnail: None,
+            grid_thumbnails: grid::Thumbnails::default(),
             form: view::ImportForm::default(),
             move_form: None,
             move_warning: None,
@@ -219,12 +259,14 @@ impl AssetBrowser {
     }
 
     pub fn poll(&mut self) -> bool {
+        let files_changed = self.files.poll();
+        let thumbnail_changed = self.poll_grid_thumbnail();
         let Some(job) = &self.job else {
-            return self.refresh_if_changed();
+            return self.refresh_if_changed() || files_changed || thumbnail_changed;
         };
         let mut result = match job.result.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return files_changed || thumbnail_changed,
             Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Asset worker stopped")),
         };
         let job = self.job.take().expect("active job");
@@ -271,6 +313,7 @@ impl AssetBrowser {
                 self.index = index;
                 self.rebuild_visible();
                 self.attempted_thumbnail = None;
+                self.grid_thumbnails.clear_failures();
                 self.queue_selected_thumbnail();
             }
             Ok(JobResult::Imported(import)) => match import.install() {
@@ -297,15 +340,10 @@ impl AssetBrowser {
                 Err(error) => self.failure(error),
             },
             Ok(JobResult::Thumbnail(thumbnail)) => {
-                if self.thumbnails.len() == THUMBNAILS {
-                    self.thumbnails.pop_front();
-                }
-                self.thumbnails.push_back(ThumbnailEntry {
-                    thumbnail,
-                    texture: None,
-                });
+                self.cache_thumbnail(thumbnail);
                 self.queue_selected_thumbnail();
             }
+            Ok(JobResult::Folder(_)) => unreachable!("file browser owns its folder jobs"),
             Ok(JobResult::Scanned {
                 index: Err(error), ..
             })
@@ -558,6 +596,30 @@ impl AssetBrowser {
                 })
                 .map(|(row, _)| row),
         );
+        self.rebuild_folder();
+    }
+
+    fn rebuild_folder(&mut self) {
+        self.folder_visible.clear();
+        let folder = self.folder.trim();
+        if !folder.is_empty() {
+            let folder = PathBuf::from(folder.replace('\\', "/"));
+            self.folder_visible
+                .extend(self.visible.iter().copied().filter(|&row| {
+                    self.index.files[row]
+                        .path
+                        .parent()
+                        .is_some_and(|parent| parent.starts_with(&folder))
+                }));
+        }
+    }
+
+    fn displayed(&self) -> &[usize] {
+        if self.folder.trim().is_empty() {
+            &self.visible
+        } else {
+            &self.folder_visible
+        }
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -567,7 +629,10 @@ impl AssetBrowser {
     }
 
     pub(super) fn selected_animation(&self) -> Option<&AssetId> {
-        let row = self.selected_index()?;
+        self.animation_at(self.selected_index()?)
+    }
+
+    fn animation_at(&self, row: usize) -> Option<&AssetId> {
         let file = &self.index.files[row];
         if file.source
             || file.kind != BrowserKind::Animation
@@ -580,7 +645,10 @@ impl AssetBrowser {
     }
 
     fn thumbnail_key(&self) -> Option<(&Path, ContentHash)> {
-        let row = self.selected_index()?;
+        self.row_thumbnail_key(self.selected_index()?)
+    }
+
+    fn row_thumbnail_key(&self, row: usize) -> Option<(&Path, ContentHash)> {
         let file = &self.index.files[row];
         if file.source
             || file.kind != BrowserKind::Texture
@@ -590,6 +658,21 @@ impl AssetBrowser {
             return None;
         }
         Some((&file.path, file.hash?))
+    }
+
+    fn cache_thumbnail(&mut self, thumbnail: thumbnail::Thumbnail) {
+        if self.thumbnails.iter().any(|entry| {
+            entry.thumbnail.path == thumbnail.path && entry.thumbnail.hash == thumbnail.hash
+        }) {
+            return;
+        }
+        if self.thumbnails.len() == THUMBNAILS {
+            self.thumbnails.pop_front();
+        }
+        self.thumbnails.push_back(ThumbnailEntry {
+            thumbnail,
+            texture: None,
+        });
     }
 
     fn queue_selected_thumbnail(&mut self) {

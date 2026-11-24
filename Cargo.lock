@@ -5358,6 +5358,7 @@ dependencies = [
  "ktx2",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -5424,6 +5425,7 @@ dependencies = [
 name = "zeph-editor"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "blake3",
  "eframe",

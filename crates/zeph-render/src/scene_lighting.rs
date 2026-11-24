@@ -25,7 +25,7 @@ mod probe;
 pub use ambient_occlusion::AmbientOcclusionSettings;
 use boxes::LightingBox;
 pub use cascades::ShadowCascadeSettings;
-use cascades::{CasterBounds, ShadowCascades};
+use cascades::{CasterBounds, ShadowCascades, sun_up};
 pub use grade::GradeSettings;
 pub use height_fog::HeightFogSettings;
 use local_lights::PreparedLocalLights;
@@ -332,6 +332,8 @@ pub struct HdrSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_map: Option<AssetId>,
     pub sun_intensity: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sun_direction: Option<[f32; 3]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub local_lights: Vec<LocalLight>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -355,6 +357,7 @@ impl Default for HdrSettings {
             environment: LightingEnvironment::Studio,
             environment_map: None,
             sun_intensity: 2.4,
+            sun_direction: None,
             local_lights: Vec::new(),
             fog: None,
             height_fog: None,
@@ -518,6 +521,13 @@ impl HdrSettings {
             valid_exposure(self.exposure_ev) && (0.0..=100.0).contains(&self.sun_intensity),
             "lighting exposure or directional intensity is outside the supported range"
         );
+        ensure!(
+            self.sun_direction.is_none_or(|direction| {
+                let length = Vec3::from_array(direction).length_squared();
+                length.is_finite() && length >= 1e-8
+            }),
+            "sun direction must be a finite nonzero vector"
+        );
         validate_local_lights(&self.local_lights)?;
         if let Some(fog) = self.fog {
             fog.validate()?;
@@ -569,6 +579,7 @@ pub(super) struct PreparedLighting {
     environment: probe::PreparedEnvironment,
     view: LightingView,
     sun_intensity: f32,
+    sun_direction: Option<Vec3>,
     local_lights: PreparedLocalLights,
     fog: Option<FogSettings>,
     height_fog: HeightFogUniform,
@@ -678,6 +689,9 @@ impl PreparedLighting {
                 LightingView::Lit
             },
             sun_intensity: settings.sun_intensity,
+            sun_direction: settings
+                .sun_direction
+                .map(|v| Vec3::from_array(v).normalize()),
             local_lights,
             shadow_cascades,
             fog: settings.fog.filter(|fog| fog.enabled && fog.strength > 0.0),
@@ -750,8 +764,10 @@ impl PreparedLighting {
         } else {
             elapsed_seconds
         };
-        let (x, z) = (-0.78 + 0.75 * sun_time).sin_cos();
-        let sun = Vec3::new(x, 1.0, z).normalize();
+        let sun = self.sun_direction.unwrap_or_else(|| {
+            let (x, z) = (-0.78 + 0.75 * sun_time).sin_cos();
+            Vec3::new(x, 1.0, z).normalize()
+        });
         let (light_matrix, shadow_cascades) = self
             .shadow_cascades
             .as_ref()
@@ -767,7 +783,7 @@ impl PreparedLighting {
                     return (shadow.bounds.matrix(sun), ShadowCascadeUniform::default());
                 }
                 let focus = Vec3::new(0.0, -0.55, 0.0);
-                let light_view = Mat4::look_at_rh(focus + sun * 10.0, focus, Vec3::Y);
+                let light_view = Mat4::look_at_rh(focus + sun * 10.0, focus, sun_up(sun));
                 let light_projection = Mat4::orthographic_rh(-5.0, 5.0, -5.0, 5.0, 24.0, 0.1);
                 (
                     light_projection * light_view,

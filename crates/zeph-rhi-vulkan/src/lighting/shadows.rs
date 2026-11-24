@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
     AntiAliasing, LOCAL_SHADOW_ATLAS_COLUMNS, LOCAL_SHADOW_ATLAS_ROWS, LOCAL_SHADOW_TILE_SIZE,
-    LightingFrame, SHADOW_SIZE,
+    LightingFrame, LocalShadowCache, SHADOW_SIZE,
 };
 
 use crate::{
@@ -24,6 +24,7 @@ pub(super) struct Shadows {
     single: ShadowTarget,
     cascades: Option<ShadowTarget>,
     local: Option<ShadowTarget>,
+    pub(super) local_cache: LocalShadowCache,
 }
 
 pub(super) struct ShadowTarget {
@@ -68,6 +69,7 @@ impl Shadows {
             )?,
             cascades: None,
             local: None,
+            local_cache: LocalShadowCache::default(),
         })
     }
 

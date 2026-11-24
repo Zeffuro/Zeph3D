@@ -22,10 +22,12 @@ pub(super) enum CameraCommand {
     FrameSelection,
     Reset,
     SetSpeed { units_per_second: f32 },
+    SelectSceneCamera { camera: Option<String> },
 }
 
 pub(super) struct Navigation {
     cameras: HashMap<String, EditorCamera>,
+    pub(super) scene_cameras: HashMap<String, String>,
     capture: Option<Capture>,
     focus: Option<egui::Id>,
     speed: f32,
@@ -35,6 +37,7 @@ impl Default for Navigation {
     fn default() -> Self {
         Self {
             cameras: HashMap::new(),
+            scene_cameras: HashMap::new(),
             capture: None,
             focus: None,
             speed: 4.0,
@@ -200,6 +203,9 @@ impl Navigation {
 
 impl Editor {
     pub(super) fn editor_camera(&self) -> Option<EditorCamera> {
+        if let Some(view) = self.preview_scene_camera() {
+            return EditorCamera::from_pose(view.pose).ok();
+        }
         let project = self.session.project();
         let scene = project
             .scenes
@@ -220,6 +226,7 @@ impl Editor {
             "pitch": camera.pitch(),
             "distance": camera.distance(),
             "axis_view": camera.axis_view(),
+            "scene_camera": self.preview_scene_camera().map(|view| &view.id),
             "projection": match camera.projection() {
                 EditorProjection::Perspective => "perspective",
                 EditorProjection::Orthographic => "orthographic",
@@ -242,6 +249,7 @@ impl Editor {
             "This scene has no navigable camera"
         );
         match command {
+            CameraCommand::SelectSceneCamera { camera } => self.select_scene_camera(camera)?,
             CameraCommand::SetSpeed { units_per_second } => {
                 ensure!(
                     (0.05..=10_000.0).contains(&units_per_second),
@@ -250,9 +258,10 @@ impl Editor {
                 self.navigation.speed = units_per_second;
             }
             CameraCommand::Reset => {
-                if self.navigation.cameras.remove(&self.selected).is_some() {
+                let named = self.navigation.scene_cameras.remove(&self.selected);
+                if self.navigation.cameras.remove(&self.selected).is_some() || named.is_some() {
                     self.invalidate_motion_history();
-                    self.preview_pending = true;
+                    self.update_motion_mode();
                 }
             }
             command => {
@@ -263,10 +272,7 @@ impl Editor {
                         | CameraCommand::AxisView { .. }
                         | CameraCommand::FrameSelection
                 );
-                let mut camera = self
-                    .navigation
-                    .camera(&self.selected)
-                    .unwrap_or_else(|| EditorCamera::for_scene(scene));
+                let mut camera = self.editor_camera().expect("navigable scene camera");
                 let before = camera;
                 match command {
                     CameraCommand::Orbit { yaw, pitch } => camera.orbit(yaw, pitch)?,
@@ -284,14 +290,24 @@ impl Editor {
                         let ids: Vec<_> = self.entities.selected_ids().map(str::to_owned).collect();
                         camera.frame_selection(project, index, &ids, SIZE)?;
                     }
-                    CameraCommand::Reset | CameraCommand::SetSpeed { .. } => unreachable!(),
+                    CameraCommand::Reset
+                    | CameraCommand::SetSpeed { .. }
+                    | CameraCommand::SelectSceneCamera { .. } => unreachable!(),
                 }
                 if camera != before {
                     self.navigation
                         .cameras
                         .insert(self.selected.clone(), camera);
-                    if cut {
+                    let left_named = self
+                        .navigation
+                        .scene_cameras
+                        .remove(&self.selected)
+                        .is_some();
+                    if cut || left_named {
                         self.invalidate_motion_history();
+                    }
+                    if left_named {
+                        self.update_motion_mode();
                     }
                     self.preview_pending = true;
                 }
@@ -301,7 +317,7 @@ impl Editor {
     }
 
     pub(super) fn navigation_menu(&mut self, ui: &mut egui::Ui) {
-        let enabled = self.projection().is_some() && !self.session.has_active_transaction();
+        let enabled = self.projection().is_some() && self.scene_navigation_enabled();
         ui.add_enabled_ui(enabled, |ui| {
             ui.menu_button("Camera", |ui| {
                 for (label, action) in [
@@ -334,21 +350,16 @@ impl Editor {
                 ui.weak("Alt + drag to orbit · Middle drag to pan");
                 ui.weak("Right drag to look · Hold right mouse and use WASD, Q/E to fly");
                 ui.weak("Scroll to zoom · F to frame selection");
-                let mut speed = self.navigation.speed;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut speed)
-                            .range(0.05..=10_000.0)
-                            .speed(0.15)
-                            .prefix("Fly ")
-                            .suffix(" units/s"),
-                    )
-                    .changed()
-                {
-                    self.navigation.speed = speed;
+                if ui.button("Camera settings…").clicked() {
+                    self.camera_settings.open = true;
+                    ui.close();
                 }
             });
         });
+    }
+
+    pub(super) fn fly_speed(&self) -> f32 {
+        self.navigation.speed
     }
 
     fn choose_camera(&mut self, ui: &mut egui::Ui, action: CameraCommand) {

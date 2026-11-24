@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use glam::Vec3;
 use serde::Deserialize;
 
-use crate::{Asset, AssetKind, MAX_FILE_BYTES, Reader};
+use crate::{Asset, AssetKind, Dependency, MAX_FILE_BYTES, Reader};
 
 mod imported;
 mod lod;
@@ -100,6 +100,7 @@ pub struct Mesh {
     bounds: Bounds,
     primitives: Vec<MeshPrimitive>,
     imported_materials: Option<Arc<MeshMaterials>>,
+    shared_texture_dependencies: Arc<[Dependency]>,
     has_sidedness: bool,
     has_separate_uvs: bool,
     lods: Vec<MeshLod>,
@@ -204,16 +205,26 @@ impl Mesh {
             },
             primitives,
             imported_materials: None,
+            shared_texture_dependencies: Arc::default(),
             has_sidedness,
             has_separate_uvs,
             lods: Vec::new(),
         })
     }
 
-    pub fn with_materials(mut self, data: MeshMaterials) -> Result<Self> {
-        data.validate(
+    pub fn with_materials(self, data: MeshMaterials) -> Result<Self> {
+        self.with_material_dependencies(data, &[])
+    }
+
+    pub fn with_material_dependencies(
+        mut self,
+        data: MeshMaterials,
+        dependencies: &[Dependency],
+    ) -> Result<Self> {
+        let shared = data.validate_dependencies(
             self.primitives.len(),
             self.geometry_bytes() + lod::validated_bytes(&self.primitives, &self.lods)?,
+            dependencies,
         )?;
         for (primitive, slot) in self.primitives.iter().zip(&data.primitive_materials) {
             if let Some(uv_sets) = &primitive.uv_sets {
@@ -221,6 +232,7 @@ impl Mesh {
             }
         }
         self.imported_materials = Some(Arc::new(data));
+        self.shared_texture_dependencies = shared.into();
         Ok(self)
     }
 
@@ -276,6 +288,10 @@ impl Mesh {
 
     pub fn imported_materials(&self) -> Option<&MeshMaterials> {
         self.imported_materials.as_deref()
+    }
+
+    pub fn shared_texture_dependencies(&self) -> &[Dependency] {
+        &self.shared_texture_dependencies
     }
 
     pub fn primitives(&self) -> &[MeshPrimitive] {
@@ -427,7 +443,7 @@ impl Mesh {
             base_version >= Self::IMPORTED_MATERIALS_SCHEMA_VERSION
         };
         let mesh = if has_imported {
-            mesh.with_materials(MeshMaterials::read(&mut data)?)?
+            mesh.with_material_dependencies(MeshMaterials::read(&mut data)?, &asset.dependencies)?
         } else {
             ensure!(
                 !has_separate_uvs,

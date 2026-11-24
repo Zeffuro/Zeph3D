@@ -1,6 +1,8 @@
+use bytemuck::Zeroable;
+
 use crate::{
-    DrawTexture, TextureSampler, TextureSlots, VisibilityFrame, VisibilityMaterialVertex,
-    VisibilityView,
+    DrawTexture, IndexedShadowCasters, LightingFrame, LightingUniforms, TextureSampler,
+    TextureSlots, VisibilityFrame, VisibilityMaterialVertex, VisibilityView,
 };
 
 use super::*;
@@ -19,6 +21,111 @@ fn instance(x: f32, z: f32, half_size: f32) -> VisibilityInstance {
         center_half_size: [x, 0.0, z, half_size],
         color: [1.0; 4],
     }
+}
+
+#[test]
+fn authored_visibility_compacts_wide_groups_for_blending_and_shadows() -> Result<()> {
+    let group_count = 40;
+    let high_index = 65_536;
+    let triangle = plane(0.0);
+    let mut vertices = vec![triangle[0]; high_index];
+    vertices.extend(triangle);
+    let indices = [
+        high_index as u32,
+        high_index as u32 + 1,
+        high_index as u32 + 2,
+    ]
+    .repeat(group_count);
+    let mesh = VisibilityMesh::new_authored(vertices, indices.clone(), vec![vec![3]; group_count])?;
+    assert_eq!(mesh.wide_indices(), Some(indices.as_slice()));
+    assert_eq!(mesh.index_count(), indices.len());
+    assert_eq!(
+        mesh.index_bytes(),
+        bytemuck::cast_slice::<u32, u8>(&indices)
+    );
+    assert_eq!(mesh.draw_group(group_count - 1), group_count - 1);
+    assert_eq!(mesh.lod_errors_for_group(group_count - 1).len(), 0);
+
+    let mut groups = vec![vec![]; group_count];
+    groups[0] = vec![instance(4.0, 0.5, 0.1)];
+    groups[group_count - 1] = vec![instance(0.0, 0.4, 0.1), instance(0.0, 0.6, 0.1)];
+    assert!(ResidentVisibilityInstances::new_grouped(groups.clone(), false).is_err());
+    let resident = ResidentVisibilityInstances::new_authored_groups(groups)?;
+    assert!(!resident.has_motion_slots());
+    let original = resident.group_ranges(None).unwrap();
+    assert_eq!(original.range(0), 0..1);
+    assert_eq!(original.range(group_count - 1), 1..3);
+    let compact = resident.group_ranges(Some(&[1, 2])).unwrap();
+    assert_eq!(compact.range(0), 0..0);
+    assert_eq!(compact.range(group_count - 1), 0..2);
+
+    let handle = TextureSlots::default().insert(());
+    let draws: Vec<_> = (0..group_count)
+        .map(|group| Draw {
+            first_vertex: group as u32 * 3,
+            vertex_count: 3,
+            texture: Some(DrawTexture::DetailedMaterial {
+                base_color: handle,
+                metallic_roughness: handle,
+                normal: handle,
+                occlusion: handle,
+                emissive: handle,
+                samplers: [TextureSampler::default(); 5],
+                separate_uvs: true,
+            }),
+            alpha: if group + 1 == group_count {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            },
+        })
+        .collect();
+    let clip = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let frame = Frame {
+        clear: [0.0, 0.0, 0.0, 1.0],
+        vertices: &[],
+        material_details: &[],
+        material_uvs: &[],
+        draws: &draws,
+        lighting: None,
+        visibility: Some(VisibilityFrame::with_mesh(
+            VisibilityView::new(clip)?,
+            &mesh,
+            &resident,
+        )),
+    };
+    frame.validate()?;
+    let mut blend = IndexedBlend::default();
+    blend.prepare(frame)?;
+    assert_eq!(blend.visible_ids(), Some(&[1, 2][..]));
+    assert_eq!(
+        blend.runs(),
+        [IndexedBlendRun {
+            draw_index: group_count - 1,
+            first_instance: 0,
+            instance_count: 2
+        }]
+    );
+
+    let mut casters = IndexedShadowCasters::default();
+    let lighting = LightingFrame {
+        environment: None,
+        vertices: &[],
+        uniforms: LightingUniforms {
+            light_matrix: clip,
+            ..LightingUniforms::zeroed()
+        },
+    };
+    casters.prepare(&resident, &lighting);
+    let shadow = casters.tile(0).unwrap();
+    assert_eq!(shadow.instances.len(), 2);
+    assert_eq!(shadow.group_ranges.unwrap().range(group_count - 1), 0..2);
+    Ok(())
 }
 
 #[test]

@@ -86,6 +86,7 @@ impl VisibilityMesh {
         self.0
             .groups
             .as_ref()
+            .filter(|groups| !groups.lods.is_empty())
             .map_or(&self.0.lods, |groups| &groups.lods[group])
     }
 

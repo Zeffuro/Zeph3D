@@ -5,6 +5,14 @@ use zeph_rhi::{SHADOW_SIZE, ShadowCascadeUniform};
 
 use crate::materials::View;
 
+pub(super) fn sun_up(sun: Vec3) -> Vec3 {
+    if sun.y.abs() >= 0.9999 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShadowCascadeSettings {
@@ -69,7 +77,7 @@ impl CasterBounds {
 
     pub(super) fn matrix(self, sun: Vec3) -> Mat4 {
         let half = self.half.length().max(1.0) * 1.02;
-        let light_view = Mat4::look_to_rh(self.center + sun * (half + 1.0), -sun, Vec3::Y);
+        let light_view = Mat4::look_to_rh(self.center + sun * (half + 1.0), -sun, sun_up(sun));
         let light_projection =
             Mat4::orthographic_rh(-half, half, -half, half, 2.0 * half + 2.0, 0.1);
         light_projection * light_view
@@ -102,7 +110,7 @@ impl ShadowCascades {
         // Include offscreen casters in both tiles' depth ranges.
         let range = 2.0 * radius_z + 2.0;
         let light_view = Mat4::from_translation(Vec3::new(0.0, 0.0, -center_z - radius_z - 1.0))
-            * Mat4::look_to_rh(Vec3::ZERO, -sun, Vec3::Y);
+            * Mat4::look_to_rh(Vec3::ZERO, -sun, sun_up(sun));
         let (near, near_bias) = fit(light_view, range, rays.slice(rays.near, self.depth[1]));
         let (far, far_bias) = fit(light_view, range, rays.slice(self.depth[0], self.depth[3]));
         (near.is_finite() && far.is_finite()).then_some((

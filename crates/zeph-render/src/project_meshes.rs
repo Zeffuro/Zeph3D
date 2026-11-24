@@ -4,18 +4,20 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use zeph_asset::{AssetId, CookedAssetDir, Mesh, MeshMaterials, SkinAsset, Texture, load_mesh};
-use zeph_rhi::MAX_VERTICES;
+use zeph_asset::{AssetId, CookedAssetDir, Mesh, MeshMaterials, SkinAsset, Texture};
+use zeph_rhi::{MAX_AUTHORED_INDEX_COUNT, MAX_VERTICES};
 
 use crate::{
     Entity, Geometry, PrefabLibrary, Project,
     entity_scene::{EntityScene, EntityVisual},
     geometry::{CUBE_VERTICES, QUAD_VERTICES},
+    material_library::PendingMeshTextures,
 };
 
 #[derive(Default)]
 pub(crate) struct PendingEntityAssets {
     meshes: BTreeMap<AssetId, Mesh>,
+    shared_mesh_textures: PendingMeshTextures,
     skins: BTreeMap<AssetId, Arc<SkinAsset>>,
     decals: BTreeMap<AssetId, Texture>,
 }
@@ -29,7 +31,11 @@ impl PendingEntityAssets {
         if let Some(directory) = &project.cooked_asset_root {
             let mut missing = Vec::new();
             for id in ids {
-                if let Some(texture) = project.textures.get(id) {
+                if let Some(texture) = project
+                    .textures
+                    .get(id)
+                    .or_else(|| self.shared_mesh_textures.get(id))
+                {
                     validate_decal_color_space(id, texture)?;
                 } else if !self.decals.contains_key(id) {
                     missing.push(id);
@@ -49,11 +55,19 @@ impl PendingEntityAssets {
         project: &Project,
         ids: impl IntoIterator<Item = &'a AssetId>,
     ) -> Result<()> {
+        let mut directory = None;
         for id in ids {
             if !project.manifest_mesh_ids.contains(id)
                 && let Entry::Vacant(slot) = self.meshes.entry(id.clone())
             {
-                slot.insert(project.prepare_edit_mesh(id)?);
+                if directory.is_none() {
+                    directory = Some(project.edit_mesh_directory(id)?);
+                }
+                let directory = directory.as_ref().unwrap();
+                let mesh = checked_mesh(directory, id)?;
+                self.shared_mesh_textures
+                    .prepare(project, directory, id, &mesh)?;
+                slot.insert(mesh);
             }
         }
         Ok(())
@@ -95,10 +109,12 @@ impl PendingEntityAssets {
                     .map(|(id, skin)| (id, crate::skinned::skin_materials(skin))),
             )
             .chain(avatar.map(|(id, skin)| (id, crate::skinned::skin_materials(skin))));
-        validate_pending_textures(project, materials)
+        let staged = self.decals.iter().chain(self.shared_mesh_textures.iter());
+        validate_pending_textures(project, materials, staged)
     }
 
     pub(crate) fn register(self, project: &mut Project) {
+        self.shared_mesh_textures.register(project);
         project.textures.extend(self.decals);
         for (id, mesh) in self.meshes {
             project.register_edit_mesh(id, mesh);
@@ -112,8 +128,15 @@ impl PendingEntityAssets {
 fn validate_pending_textures<'a>(
     project: &Project,
     assets: impl IntoIterator<Item = (&'a AssetId, Option<&'a MeshMaterials>)>,
+    staged: impl IntoIterator<Item = (&'a AssetId, &'a Texture)>,
 ) -> Result<()> {
     let mut pending = BTreeMap::new();
+    for (id, texture) in staged {
+        ensure!(
+            *pending.entry(id).or_insert(texture) == texture,
+            "texture {id} differs between staged assets"
+        );
+    }
     for (asset, materials) in assets {
         project.validate_embedded_textures(asset, materials)?;
         if let Some(materials) = materials {
@@ -161,7 +184,9 @@ impl Project {
         for asset in assets {
             if !self.mesh_ids.contains_key(&asset) {
                 let mesh = checked_mesh(directory, &asset)?;
-                self.validate_mesh_textures(&asset, &mesh)?;
+                let mut textures = PendingMeshTextures::default();
+                textures.prepare(self, directory, &asset, &mesh)?;
+                textures.register(self);
                 self.register_mesh(asset, mesh);
             }
         }
@@ -172,6 +197,7 @@ impl Project {
                         .with_context(|| format!("scene {:?}", scene.id))?;
                 } else {
                     let mesh = &self.meshes[self.mesh_ids[&grid.mesh] as usize];
+                    check_streamed_mesh(&grid.mesh, mesh)?;
                     if grid.cooked_materials {
                         crate::scene_visibility::validate_mesh(mesh, grid.instance_count())
                             .with_context(|| format!("scene {:?}", scene.id))?;
@@ -191,16 +217,26 @@ impl Project {
                     scene.id
                 );
             }
+            match &scene.geometry {
+                Geometry::Mesh { asset, .. } => {
+                    check_streamed_mesh(asset, &self.meshes[self.mesh_ids[asset] as usize])?;
+                }
+                Geometry::HdrLighting(lighting) => {
+                    let asset = &lighting.asset;
+                    check_streamed_mesh(asset, &self.meshes[self.mesh_ids[asset] as usize])?;
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
 
-    fn prepare_edit_mesh(&self, asset: &AssetId) -> Result<Mesh> {
+    fn edit_mesh_directory(&self, asset: &AssetId) -> Result<CookedAssetDir> {
         let directory = self
             .cooked_asset_root
             .as_deref()
             .with_context(|| format!("unknown mesh asset {asset} in a manifest-only session"))?;
-        checked_mesh(&CookedAssetDir::open(directory)?, asset)
+        CookedAssetDir::open(directory)
     }
 
     fn register_edit_mesh(&mut self, asset: AssetId, mesh: Mesh) {
@@ -237,12 +273,19 @@ impl Project {
             .cooked_asset_root
             .as_deref()
             .context("project meshes have no source directory")?;
-        let current = load_mesh(root, asset)
+        let directory = CookedAssetDir::open(root)?;
+        let current = directory
+            .load_mesh(asset)
             .with_context(|| format!("validate package mesh asset {asset}"))?;
         ensure!(
             current == self.meshes[*index as usize],
             "package mesh asset {asset} changed on disk. Reopen the project to load the new mesh"
         );
+        for dependency in current.shared_texture_dependencies() {
+            directory
+                .load_shared_texture(dependency)
+                .with_context(|| format!("validate package mesh asset {asset}"))?;
+        }
         Ok(())
     }
 
@@ -290,12 +333,16 @@ impl Project {
         if self.cooked_asset_root.is_some() {
             for id in scene.entities.iter().filter_map(Entity::decal_texture) {
                 ensure!(
-                    self.textures.contains_key(id) || pending.decals.contains_key(id),
+                    self.textures.contains_key(id)
+                        || pending.decals.contains_key(id)
+                        || pending.shared_mesh_textures.get(id).is_some(),
                     "missing projected decal texture {id}"
                 );
             }
         }
         let vertices = self.entity_vertex_count_with_pending(scene, pending, avatar)?;
+        let definition = &self.scenes[index];
+        check_entity_submission(definition, scene, definition.hdr(), vertices)?;
         if let Some(ui) = &self.scenes[index].runtime_ui
             && let Some(document) = self.runtime_ui(ui.document())
         {
@@ -306,7 +353,38 @@ impl Project {
     }
 
     pub(crate) fn entity_vertex_count(&self, scene: &EntityScene) -> Result<usize> {
-        self.entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)
+        let vertices =
+            self.entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)?;
+        check_entity_vertex_count(vertices, MAX_VERTICES)?;
+        Ok(vertices)
+    }
+
+    pub(crate) fn uses_authored_indexed(&self, index: usize, scene: &EntityScene) -> Result<bool> {
+        let definition = &self.scenes[index];
+        if !supports_authored_indexed(definition, scene, definition.hdr()) {
+            return Ok(false);
+        }
+        let vertices =
+            self.entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)?;
+        check_entity_vertex_count(vertices, MAX_AUTHORED_INDEX_COUNT)?;
+        Ok(definition.source_mesh_coordinates || vertices > MAX_VERTICES)
+    }
+
+    pub(crate) fn validate_entity_hdr_change(
+        &self,
+        index: usize,
+        hdr: Option<&crate::HdrSettings>,
+    ) -> Result<()> {
+        let definition = &self.scenes[index];
+        if let Some(scene) = definition.entities() {
+            let vertices = self.entity_vertex_count_with_pending(
+                scene,
+                &PendingEntityAssets::default(),
+                None,
+            )?;
+            check_entity_submission(definition, scene, hdr, vertices)?;
+        }
+        Ok(())
     }
 
     fn entity_vertex_count_with_pending(
@@ -416,10 +494,6 @@ impl Project {
             tracks <= 64 && marker_count <= 256,
             "entity scene supports up to 64 animation tracks and 256 total markers"
         );
-        ensure!(
-            vertices <= MAX_VERTICES,
-            "entity scene exceeds the vertex submission limit of {MAX_VERTICES}"
-        );
         Ok(vertices)
     }
 
@@ -475,12 +549,74 @@ fn expanded_vertices(mesh: &Mesh) -> usize {
 }
 
 fn checked_mesh(directory: &CookedAssetDir, asset: &AssetId) -> Result<Mesh> {
-    let mesh = directory
+    directory
         .load_mesh(asset)
-        .with_context(|| format!("mesh asset {asset}"))?;
+        .with_context(|| format!("mesh asset {asset}"))
+}
+
+fn check_streamed_mesh(asset: &AssetId, mesh: &Mesh) -> Result<()> {
     ensure!(
-        expanded_vertices(&mesh) <= MAX_VERTICES,
+        expanded_vertices(mesh) <= MAX_VERTICES,
         "mesh {asset} exceeds the current vertex submission limit of {MAX_VERTICES}"
     );
-    Ok(mesh)
+    Ok(())
+}
+
+fn check_entity_vertex_count(vertices: usize, limit: usize) -> Result<()> {
+    ensure!(
+        vertices <= limit,
+        "entity scene exceeds the vertex submission limit of {limit}"
+    );
+    Ok(())
+}
+
+fn check_entity_submission(
+    definition: &crate::Scene,
+    scene: &EntityScene,
+    hdr: Option<&crate::HdrSettings>,
+    vertices: usize,
+) -> Result<()> {
+    let indexed = supports_authored_indexed(definition, scene, hdr);
+    ensure!(
+        !definition.source_mesh_coordinates || indexed,
+        "source mesh coordinates require a static HDR entity scene"
+    );
+    check_entity_vertex_count(
+        vertices,
+        if indexed {
+            MAX_AUTHORED_INDEX_COUNT
+        } else {
+            MAX_VERTICES
+        },
+    )
+}
+
+fn supports_authored_indexed(
+    definition: &crate::Scene,
+    scene: &EntityScene,
+    hdr: Option<&crate::HdrSettings>,
+) -> bool {
+    let Some(hdr) = hdr else {
+        return false;
+    };
+    if definition.runtime_ui.is_some()
+        || scene.character.is_some()
+        || scene.navigation.is_some()
+        || scene.duel.is_some()
+        || scene.terrain.is_some()
+        || !scene.particle_emitters.is_empty()
+        || hdr
+            .local_lights
+            .iter()
+            .any(|light| light.attached_to.is_some())
+    {
+        return false;
+    }
+    let mut visual_for = scene.visual_resolver();
+    scene.entities.iter().all(|entity| {
+        !matches!(visual_for(entity), Some(EntityVisual::Skinned { .. }))
+            && entity.components.projected_decal().is_none_or(|decal| {
+                !decal.enabled || decal.opacity == 0.0 || decal.texture.is_none()
+            })
+    })
 }

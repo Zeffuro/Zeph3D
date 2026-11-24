@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssetId, MAX_FILE_BYTES, MeshMaterial, Reader, Texture,
+    AssetId, Dependency, DependencyKind, MAX_FILE_BYTES, MeshMaterial, Reader, Texture,
     container::{read_id, write_id},
 };
 
@@ -161,6 +161,16 @@ impl MeshMaterials {
     }
 
     pub(crate) fn validate(&self, primitives: usize, geometry_bytes: usize) -> Result<()> {
+        self.validate_dependencies(primitives, geometry_bytes, &[])?;
+        Ok(())
+    }
+
+    pub(super) fn validate_dependencies(
+        &self,
+        primitives: usize,
+        geometry_bytes: usize,
+        dependencies: &[Dependency],
+    ) -> Result<Vec<Dependency>> {
         ensure!(
             self.primitive_materials.len() == primitives
                 && (1..=MAX_MATERIALS).contains(&self.materials.len()),
@@ -178,20 +188,30 @@ impl MeshMaterials {
                     .all(|index| usize::from(*index) < self.materials.len()),
             "imported mesh material slots must refer to the material table and use every entry"
         );
+        let declared: BTreeMap<_, _> = dependencies
+            .iter()
+            .filter(|dependency| dependency.kind == DependencyKind::Asset)
+            .map(|dependency| (&dependency.id, dependency))
+            .collect();
         let mut used = HashSet::new();
+        let mut shared = BTreeMap::new();
         for material in &self.materials {
             material.validate()?;
             for (role, id, srgb) in material.texture_roles() {
                 if let Some(id) = id {
-                    let texture = self
-                        .textures
-                        .get(id)
-                        .with_context(|| format!("imported {role} texture {id} is missing"))?;
-                    ensure!(
-                        texture.srgb() == srgb,
-                        "imported {role} texture {id} has the wrong transfer function"
-                    );
-                    used.insert(id);
+                    if let Some(texture) = self.textures.get(id) {
+                        ensure!(
+                            texture.srgb() == srgb,
+                            "imported {role} texture {id} has the wrong transfer function"
+                        );
+                        used.insert(id);
+                    } else {
+                        let dependency = declared
+                            .get(id)
+                            .filter(|_| is_shared_texture_id(id))
+                            .with_context(|| format!("imported {role} texture {id} is missing"))?;
+                        shared.insert(id, (*dependency).clone());
+                    }
                 }
             }
         }
@@ -220,7 +240,7 @@ impl MeshMaterials {
                 "embedded texture {id} has the wrong content ID"
             );
         }
-        Ok(())
+        Ok(shared.into_values().collect())
     }
 
     fn metadata(&self) -> Result<Vec<u8>> {
@@ -281,4 +301,15 @@ impl MeshMaterials {
             textures,
         })
     }
+}
+
+fn is_shared_texture_id(id: &AssetId) -> bool {
+    id.as_str()
+        .strip_prefix("texture/gltf/")
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }

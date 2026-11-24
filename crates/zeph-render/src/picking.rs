@@ -4,7 +4,7 @@ use glam::{DMat4, DVec2, DVec3, Mat4, Vec3, Vec4};
 use zeph_rhi::{Extent, LightingVertex, Vertex};
 use zeph_scene::EntityId;
 
-use crate::materials::View;
+use crate::{materials::View, presenter::authored_indexed::AuthoredIndexed};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ViewportProjection {
@@ -81,7 +81,7 @@ impl ViewportProjection {
     }
 }
 
-fn unproject(inverse: DMat4, ndc: DVec2, depth: f64) -> Option<DVec3> {
+pub(super) fn unproject(inverse: DMat4, ndc: DVec2, depth: f64) -> Option<DVec3> {
     let point = inverse * glam::DVec4::new(ndc.x, ndc.y, depth, 1.0);
     (point.is_finite() && point.w != 0.0).then(|| point.truncate() / point.w)
 }
@@ -100,6 +100,19 @@ struct PickDraw {
 }
 
 impl AuthoredGeometry {
+    pub(super) fn indexed_frame<'a>(
+        &'a self,
+        extent: Extent,
+        batch: &'a AuthoredIndexed,
+    ) -> Option<AuthoredPickFrame<'a>> {
+        let view = self.view.filter(|view| view.extent == extent)?;
+        Some(AuthoredPickFrame {
+            geometry: self,
+            source: PickSource::Indexed(batch, self.hdr_view?),
+            view,
+        })
+    }
+
     pub(super) fn name(&self, entity: EntityId) -> Option<&str> {
         self.ids.get(&entity).map(String::as_str)
     }
@@ -172,6 +185,7 @@ pub struct AuthoredPickFrame<'a> {
 
 enum PickSource<'a> {
     Clip(&'a [Vertex]),
+    Indexed(&'a AuthoredIndexed, View),
     Hdr {
         flat: &'a [LightingVertex],
         material: &'a [Vertex],
@@ -186,6 +200,11 @@ impl<'a> AuthoredPickFrame<'a> {
 
     /// The cursor uses render pixels measured from the top left.
     pub fn pick(&self, cursor: [f64; 2]) -> Option<&'a str> {
+        if let PickSource::Indexed(batch, camera) = self.source {
+            return self
+                .geometry
+                .name(batch.pick(camera, self.view.extent, cursor)?);
+        }
         let point = cursor_ndc(self.view.extent, cursor)?;
         let mut best = 0.0;
         let mut selected = None;
@@ -199,6 +218,7 @@ impl<'a> AuthoredPickFrame<'a> {
                 }
             };
             match self.source {
+                PickSource::Indexed(..) => unreachable!("indexed pick handled above"),
                 PickSource::Clip(vertices) => {
                     for triangle in vertices[draw.flat.clone()].as_chunks::<3>().0 {
                         record(triangle.map(|vertex| Vec4::from_array(vertex.clip_position)));

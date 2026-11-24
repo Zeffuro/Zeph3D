@@ -226,7 +226,7 @@ impl OverlayPipelines {
                     1,
                     geometry
                         .textures
-                        .get(texture)
+                        .get_sampled(texture, draw.sprite_sampler())
                         .expect("validated wgpu HDR glyph texture"),
                     &[],
                 );

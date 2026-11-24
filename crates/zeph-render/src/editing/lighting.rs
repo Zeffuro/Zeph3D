@@ -20,6 +20,18 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
         _ => unreachable!("expected a lighting edit"),
     };
     let index = project.scene_index(Some(scene))?;
+    match &command {
+        EditCommand::SetEntityHdr { hdr, .. } => {
+            project.validate_entity_hdr_change(index, hdr.as_deref())?;
+        }
+        EditCommand::SetLocalLights { lights, .. }
+            if let Some(mut settings) = project.scenes[index].hdr().cloned() =>
+        {
+            settings.local_lights.clone_from(lights);
+            project.validate_entity_hdr_change(index, Some(&settings))?;
+        }
+        _ => {}
+    }
     let target = &mut project.scenes[index];
     if let EditCommand::SetEntityHdr { scene, hdr } = command {
         ensure!(

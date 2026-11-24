@@ -120,9 +120,11 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
 
         let total = gpu.timed_frame(frame)?;
         let times = gpu.last_lighting_timings().unwrap();
-        assert!(times.iter().all(|&time| time > 0.));
+        assert!(times[..5].iter().all(|&time| time > 0.));
+        assert_eq!(times[5], 0.0);
         assert!(total > times.into_iter().sum::<f64>());
         let total = cpu.timed_frame(make_frame(lighting, &cpu_draws))?;
+        assert_eq!(cpu.last_lighting_timings().unwrap()[5], 0.0);
         assert_eq!(
             total,
             cpu.last_lighting_timings().unwrap().into_iter().sum()
@@ -132,6 +134,7 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
             ..frame
         };
         let blank = gpu.draw_rgba8(empty_frame)?;
+        assert!(gpu.last_lighting_timings().unwrap()[5] > 0.0);
         assert_eq!(
             blank,
             cpu.draw_rgba8(Frame {
@@ -142,6 +145,7 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
         assert_eq!(pixel(&blank, 42), [0, 0, 0, 255]);
         assert_ne!(blank, original);
         assert_eq!(gpu.draw_rgba8(frame)?, original);
+        assert!(gpu.last_lighting_timings().unwrap()[5] > 0.0);
         println!(
             "{} {aa:?}, {ids:?} camera-visible, 6 caster instances across 3 of 10 tiles; excluded, moved tile, replaced and empty batches verified on indirect and direct paths",
             gpu.adapter_name()

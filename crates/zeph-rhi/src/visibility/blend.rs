@@ -275,21 +275,27 @@ fn range_center(mesh: &VisibilityMesh, draw: &Draw) -> Result<[f64; 3]> {
     let end = first
         .checked_add(draw.vertex_count)
         .context("indexed blend range overflow")?;
-    let indices = mesh
-        .indices()
-        .get(first as usize..end as usize)
-        .context("invalid indexed blend range")?;
-    ensure!(!indices.is_empty(), "empty indexed blend range");
+    let range = first as usize..end as usize;
+    ensure!(!range.is_empty(), "empty indexed blend range");
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
-    for &index in indices {
-        for (axis, value) in vertices[usize::from(index)]
-            .position
-            .into_iter()
-            .enumerate()
-        {
+    let mut add = |index: usize| {
+        for (axis, value) in vertices[index].position.into_iter().enumerate() {
             min[axis] = min[axis].min(value);
             max[axis] = max[axis].max(value);
+        }
+    };
+    if let Some(indices) = mesh.wide_indices() {
+        for &index in indices.get(range).context("invalid indexed blend range")? {
+            add(index as usize);
+        }
+    } else {
+        for &index in mesh
+            .indices()
+            .get(range)
+            .context("invalid indexed blend range")?
+        {
+            add(usize::from(index));
         }
     }
     Ok(std::array::from_fn(|axis| {

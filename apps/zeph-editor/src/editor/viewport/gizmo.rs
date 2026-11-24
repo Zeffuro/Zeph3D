@@ -53,6 +53,12 @@ impl View {
         })
     }
 
+    pub(super) fn ground_hit(self, pointer: Pos2) -> Option<[f32; 3]> {
+        self.ray(pointer)?
+            .intersect_plane(Vec3::ZERO, Vec3::Y)
+            .map(|hit| hit.to_array())
+    }
+
     pub fn overlay(self, pivot: DVec3, basis: DMat3, tool: TransformTool) -> Option<Overlay> {
         let pivot = pivot.as_vec3();
         let clip = self.clip * pivot.extend(1.0);
@@ -331,6 +337,13 @@ impl Overlay {
 
     pub fn hits(&self, pointer: Pos2) -> bool {
         self.hit(pointer).is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn axis_target(&self, index: usize) -> Option<(Pos2, Vec2)> {
+        let axis = self.axes[index];
+        let tip = self.center + axis;
+        (self.hit(tip) == Some(Handle::Axis(index))).then_some((tip, axis))
     }
 
     pub fn draw(

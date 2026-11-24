@@ -5,7 +5,7 @@ use zeph_rhi::{
 };
 use zeph_rhi_wgpu::WgpuOffscreen;
 
-use crate::args::Backend;
+use crate::args::{Args, Backend};
 
 pub(super) enum Offscreen {
     Wgpu(Box<WgpuOffscreen>),
@@ -14,8 +14,27 @@ pub(super) enum Offscreen {
 }
 
 impl Offscreen {
-    pub fn new(backend: Backend, extent: Extent, options: Options) -> Result<Self> {
-        Self::open(backend, extent, options, false)
+    pub fn for_args(args: &Args, extent: Extent) -> Result<Self> {
+        if args.ray_shadows {
+            return Ok(Self::Wgpu(Box::new(WgpuOffscreen::new_with_ray_shadows(
+                extent,
+                args.graphics,
+            )?)));
+        }
+        Self::open(args.backend, extent, args.graphics, false)
+    }
+
+    pub fn report_ray_shadows(&self, args: &Args) {
+        if args.ray_shadows
+            && let Self::Wgpu(target) = self
+        {
+            let status = if target.ray_shadows_active() {
+                "active"
+            } else {
+                "raster fallback"
+            };
+            println!("Ray shadows: {status}");
+        }
     }
 
     pub fn new_with_ascii_depth(

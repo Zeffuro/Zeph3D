@@ -7,9 +7,9 @@ use gltf::{
     texture::{Info, MagFilter, MinFilter, Sampler, WrappingMode},
 };
 use zeph_asset::{
-    AssetId, ImportedAlphaMode, ImportedMagFilter, ImportedMaterial, ImportedMinFilter,
-    ImportedSampler, ImportedWrap, MAX_FILE_BYTES, MeshMaterial, MeshMaterials, Texture,
-    embedded_texture_id,
+    Asset, AssetId, AssetKind, CookedAssetDir, Dependency, DependencyKind, ImportedAlphaMode,
+    ImportedMagFilter, ImportedMaterial, ImportedMinFilter, ImportedSampler, ImportedWrap,
+    MAX_FILE_BYTES, MeshMaterial, MeshMaterials, Texture, embedded_texture_id, encode,
 };
 
 use crate::{gltf_image, gltf_source::SourceDocument, rgba_ktx};
@@ -132,16 +132,28 @@ impl MaterialCooker {
         source: &mut SourceDocument,
         texture_budget: usize,
     ) -> Result<Option<MeshMaterials>> {
+        self.finish_with_shared_textures(primitive_materials, source, texture_budget, None)
+    }
+
+    pub fn finish_with_shared_textures(
+        self,
+        primitive_materials: Vec<Option<u16>>,
+        source: &mut SourceDocument,
+        texture_budget: usize,
+        shared: Option<&CookedAssetDir>,
+    ) -> Result<Option<MeshMaterials>> {
         if self.materials.is_empty() {
             return Ok(None);
         }
         let mut remaining_texture_bytes = texture_budget;
         let mut remaining_source_bytes = MAX_FILE_BYTES;
         let mut textures = BTreeMap::new();
+        let mut dependencies = BTreeMap::new();
         let mut texture_ids: HashMap<(usize, bool), AssetId> = HashMap::new();
         for (index, transfers) in self.images {
+            let image_budget = shared.map_or(texture_budget, |_| MAX_FILE_BYTES);
             let pixels =
-                gltf_image::decode(source, index, &mut remaining_source_bytes, texture_budget)
+                gltf_image::decode(source, index, &mut remaining_source_bytes, image_budget)
                     .with_context(|| format!("import glTF image {index}"))?;
             for (srgb, needed) in [false, true].into_iter().zip(transfers) {
                 if !needed {
@@ -149,7 +161,19 @@ impl MaterialCooker {
                 }
                 let ktx = rgba_ktx::encode(&pixels, srgb);
                 let id = embedded_texture_id(&ktx);
-                if let Entry::Vacant(entry) = textures.entry(id.clone()) {
+                if let Some(directory) = shared {
+                    if let Entry::Vacant(entry) = dependencies.entry(id.clone()) {
+                        let asset =
+                            encode(&id, AssetKind::Texture, Texture::SCHEMA_VERSION, &[], &ktx)?;
+                        let dependency = Dependency {
+                            kind: DependencyKind::Asset,
+                            id: id.clone(),
+                            hash: Asset::decode(&asset)?.hash,
+                        };
+                        directory.install_shared_texture(&dependency, &asset)?;
+                        entry.insert(dependency);
+                    }
+                } else if let Entry::Vacant(entry) = textures.entry(id.clone()) {
                     remaining_texture_bytes = remaining_texture_bytes
                         .checked_sub(ktx.len())
                         .context("embedded glTF textures exceed the cooked asset size limit")?;
@@ -158,6 +182,7 @@ impl MaterialCooker {
                 texture_ids.insert((index, srgb), id);
             }
         }
+        source.dependencies.extend(dependencies.into_values());
         let materials = self
             .materials
             .into_iter()
