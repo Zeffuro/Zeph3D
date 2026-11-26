@@ -6,11 +6,51 @@ use zeph_rhi::{
 };
 
 use super::*;
-use crate::viewport::TemporalSubmission;
+use crate::{WgpuOffscreen, viewport::TemporalSubmission};
 
 mod debug;
 mod indexed_motion;
 mod velocity;
+
+#[test]
+#[ignore = "requires a native wgpu adapter with encoder timestamps"]
+fn standalone_temporal_hdr_reports_total_and_active_lighting_passes() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut output = WgpuOffscreen::new_with_options(
+        EXTENT,
+        zeph_rhi::Options {
+            anti_aliasing: AntiAliasing::Taa,
+            gpu_timing: true,
+            validation: true,
+        },
+    )?;
+    let geometry = world_quad([-0.8, -0.8, 0.8, 0.8], 0.55, RED);
+    let frame = world(&geometry);
+    let (total, samples) = output.timed_frame_with_temporal(frame, None, true)?;
+    let lighting = output
+        .last_temporal_lighting()
+        .context("missing HDR TAA lighting timings")?;
+    assert_eq!(samples, Some(1));
+    assert!(total.is_finite() && total > 0.0);
+    assert_eq!(lighting.viewport_ns, Some(total));
+    assert_eq!(
+        lighting.lighting_pass_active,
+        [true, true, true, false, false, false]
+    );
+    assert!(
+        lighting.lighting_pass_ns[..3]
+            .iter()
+            .all(|ns| ns.is_finite() && *ns >= 0.0)
+    );
+    assert_eq!(lighting.lighting_pass_ns[3..], [0.0; 3]);
+    assert_eq!(lighting.visibility_compute_ns, None);
+    let (_, samples) = output.draw_with_temporal(frame, None, true, false)?;
+    assert_eq!(samples, Some(2));
+    assert!(output.last_temporal_lighting().is_none());
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires a native wgpu adapter"]

@@ -188,8 +188,16 @@ impl ResidentVisibilityInstances {
     }
 
     pub fn new_authored_groups(groups: Vec<Vec<VisibilityInstance>>) -> Result<Self> {
+        Self::pack_authored_groups(groups, false)
+    }
+
+    pub fn new_moving_authored_groups(groups: Vec<Vec<VisibilityInstance>>) -> Result<Self> {
+        Self::pack_authored_groups(groups, true)
+    }
+
+    fn pack_authored_groups(groups: Vec<Vec<VisibilityInstance>>, moving: bool) -> Result<Self> {
         validate_authored_group_count(groups.len())?;
-        Self::pack_groups(groups, false)
+        Self::pack_groups(groups, moving)
     }
 
     fn pack_groups(groups: Vec<Vec<VisibilityInstance>>, moving: bool) -> Result<Self> {

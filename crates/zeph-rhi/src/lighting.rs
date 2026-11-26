@@ -24,7 +24,7 @@ pub use environment::*;
 pub use graph::*;
 pub use inputs::LightingInputs;
 pub use local_shadow::*;
-pub use local_shadow_cache::LocalShadowCache;
+pub use local_shadow_cache::{LocalShadowCache, LocalShadowUpdate};
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -215,6 +215,10 @@ pub struct LightingFrame<'a> {
 }
 
 impl LightingFrame<'_> {
+    pub fn needs_directional_shadow_depth(&self) -> bool {
+        self.uniforms.sun[3] != 0.0 || matches!(self.uniforms.settings[2], 1.0 | 11.0)
+    }
+
     pub fn shows_sky(&self) -> bool {
         self.environment.is_some() && matches!(self.uniforms.settings[2], 0.0 | 3.0 | 7.0 | 8.0)
     }

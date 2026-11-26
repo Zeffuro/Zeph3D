@@ -39,7 +39,7 @@ fn authored_indexed_reuses_geometry_and_keeps_pick_order() -> Result<()> {
             Mat4::from_translation(Vec3::X * 5.0),
         )?,
     ];
-    let batch = AuthoredIndexed::new(&project, &[], &placements, false)?;
+    let batch = AuthoredIndexed::new(&project, &[], &placements, false, |_| (None, None))?;
     assert_eq!(batch.mesh.material_vertices().unwrap().len(), 48);
     assert_eq!(batch.mesh.wide_indices().unwrap().len(), 72);
     assert_eq!(batch.mesh.draw_group_ends(), [1, 2]);
@@ -52,7 +52,7 @@ fn authored_indexed_reuses_geometry_and_keeps_pick_order() -> Result<()> {
         assert_eq!(pick.entity, placement.entity);
     }
     assert_eq!(
-        batch.picks[2].instance.center_half_size,
+        batch.instances.as_slice()[batch.picks[2].slot].center_half_size,
         [5.0, 0.0, 0.0, 1.0]
     );
     assert_eq!(
@@ -96,7 +96,9 @@ fn authored_indexed_mirrored_mesh_reconstructs_both_coordinate_modes() -> Result
     let draw = instance(&mut runtime, Visual::Mesh(0), model)?;
     let normal = (Mat3::from_mat4(model).inverse().transpose() * Vec3::Z).normalize();
     for source_mesh_coordinates in [false, true] {
-        let batch = AuthoredIndexed::new(&project, &[], &[draw], source_mesh_coordinates)?;
+        let batch = AuthoredIndexed::new(&project, &[], &[draw], source_mesh_coordinates, |_| {
+            (None, None)
+        })?;
         let packed = batch.mesh.material_vertices().unwrap();
         let indices = batch.mesh.wide_indices().unwrap();
         let [x, y, z, half] = batch.instances.as_slice()[0].center_half_size;

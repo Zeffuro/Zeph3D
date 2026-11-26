@@ -9,6 +9,36 @@ const SIZE: Extent = Extent {
 };
 
 #[test]
+fn finite_perspective_far_preserves_the_lens_and_clips_at_the_requested_distance() -> Result<()> {
+    let camera = EditorCamera::from_pose(CameraPose {
+        target: [0.0; 3],
+        yaw: 0.0,
+        pitch: 0.0,
+        distance: 4.0,
+        projection: EditorProjection::Perspective,
+        orthographic_depth: 0.0,
+        fov_y_degrees: Some(55.0),
+    })?;
+    let far = 50.0;
+    let view = camera
+        .with_perspective_far(far)?
+        .view(SIZE, ViewStyle::Standard);
+    let depth = |z: f32| {
+        let clip = view.clip * (view.eye + Vec3::NEG_Z * z).extend(1.0);
+        clip.z / clip.w
+    };
+    assert!((depth(NEAR) - 1.0).abs() < 1e-5);
+    assert!(depth(far).abs() < 1e-6);
+    assert!(depth(far + 1.0) < 0.0);
+    let prior = camera.view(SIZE, ViewStyle::Standard).clip;
+    for row in [0, 1, 3] {
+        assert_eq!(view.clip.row(row), prior.row(row));
+    }
+    assert!(camera.with_perspective_far(NEAR).is_err());
+    Ok(())
+}
+
+#[test]
 fn navigation_moves_the_camera_about_the_expected_anchor() -> Result<()> {
     let project = Project::read_manifest(
         include_bytes!("../../../../projects/showcase/project.json").as_slice(),

@@ -34,7 +34,10 @@ fn cull_mixed_lods(@builtin(global_invocation_id) gid: vec3u) {
     if id >= mixed_lod.params.x {
         return;
     }
-    let bounds = instances[id].center_half_size;
+    classify_mixed_lod(id, instances[id].center_half_size);
+}
+
+fn classify_mixed_lod(id: u32, bounds: vec4f) {
     if !frustum_contains(bounds) {
         mixed_prior_tiers[id] = 0u;
         return;

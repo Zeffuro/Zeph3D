@@ -8,8 +8,9 @@ use crate::{
     AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, Entity,
     EntityTransform, EntityVisual, FogSettings, Geometry, GradeSettings, HdrSettings,
     HeightFogSettings, LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge,
-    PrefabDefinition, Project, Projection, Scene, ShadowCascadeSettings, VisibilityTransparency,
-    WorldSprite, recipe::RecipeDefinition, skinned::SkinnedScene, validate_color,
+    PrefabDefinition, PreparedManifest, Project, Projection, Scene, SceneDocuments,
+    ShadowCascadeSettings, VisibilityTransparency, WorldSprite, recipe::RecipeDefinition,
+    skinned::SkinnedScene, validate_color,
 };
 
 mod changes;
@@ -76,6 +77,9 @@ pub enum EditCommand {
     },
     SetProjectTitle {
         title: String,
+    },
+    SetProjectSettings {
+        settings: crate::settings::SettingsPatch,
     },
     SetDefaultScene {
         scene: String,
@@ -539,6 +543,14 @@ impl EditSession {
         Ok(bytes)
     }
 
+    pub fn prepare_manifest(
+        &self,
+        root: &Path,
+        split: Option<&SceneDocuments>,
+    ) -> Result<PreparedManifest> {
+        PreparedManifest::new(&self.project, root, self.manifest_json()?, split)
+    }
+
     pub fn can_undo(&self) -> bool {
         self.transaction.is_none() && !self.undo.is_empty()
     }
@@ -806,6 +818,9 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         EditCommand::SetProjectTitle { title } => {
             ensure!(!title.trim().is_empty(), "project title is empty");
             Change::ProjectTitle(mem::replace(&mut project.title, title))
+        }
+        EditCommand::SetProjectSettings { settings } => {
+            Change::ProjectSettings(mem::replace(&mut project.settings, settings))
         }
         EditCommand::SetDefaultScene { scene } => {
             project.scene_index(Some(&scene))?;

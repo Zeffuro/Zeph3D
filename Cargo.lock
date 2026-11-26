@@ -5419,6 +5419,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "zeph-render",
+ "zeph-showcase-game",
 ]
 
 [[package]]
@@ -5450,6 +5451,7 @@ dependencies = [
  "zeph-rhi",
  "zeph-rhi-wgpu",
  "zeph-schedule",
+ "zeph-showcase-game",
  "zeph-ui",
 ]
 
@@ -5506,6 +5508,7 @@ dependencies = [
  "zeph-asset",
  "zeph-fs",
  "zeph-render",
+ "zeph-showcase-game",
 ]
 
 [[package]]
@@ -5540,6 +5543,7 @@ dependencies = [
  "zeph-rhi-vulkan",
  "zeph-rhi-wgpu",
  "zeph-schedule",
+ "zeph-showcase-game",
  "zeph-ui",
 ]
 
@@ -5562,6 +5566,7 @@ dependencies = [
  "glam 0.27.0",
  "serde",
  "serde_json",
+ "tempfile",
  "zeph-asset",
  "zeph-gameplay",
  "zeph-input",
@@ -5652,6 +5657,18 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "zeph-showcase-game"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "glam 0.27.0",
+ "serde_json",
+ "zeph-render",
+ "zeph-scene",
+ "zeph-schedule",
 ]
 
 [[package]]

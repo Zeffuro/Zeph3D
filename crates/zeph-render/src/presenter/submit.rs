@@ -35,8 +35,9 @@ impl super::SceneRenderer {
     ) -> Result<SceneFrame<'_>> {
         let batch = self
             .authored_indexed
-            .as_ref()
+            .as_mut()
             .expect("prepared indexed entities");
+        batch.sample_wind(elapsed)?;
         let lighting = self.lighting.as_ref().expect("indexed entity lighting");
         if let Some(authored) = &mut self.authored_geometry {
             authored.view = Some(crate::picking::ViewportProjection::new(extent, camera.clip));

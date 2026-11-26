@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
     AlphaMode, AntiAliasing, Frame, IndexedFrameInputs, IndexedTransparency, LIGHTING_PASSES,
-    MAX_VERTICES, RasterAa, TextureHandle, TextureSlots, Usage, Vertex, VertexStream,
-    VertexStreams, lighting_plan_with_visibility, raster_plan_with_visibility,
+    LocalShadowUpdate, MAX_VERTICES, RasterAa, TextureHandle, TextureSlots, Usage, Vertex,
+    VertexStream, VertexStreams, lighting_plan_with_visibility, raster_plan_with_visibility,
 };
 
 use crate::{
@@ -217,10 +217,11 @@ impl Commands {
         frame: Frame<'_>,
         textures: &TextureSlots<Texture>,
         bindings: &mut TextureBindings,
-        lighting: Option<&mut Lighting>,
+        mut lighting: Option<&mut Lighting>,
     ) -> Result<()> {
         debug_assert!(matches!(self.submission, Submission::Idle));
-        if target.pipelines.anti_aliasing() == AntiAliasing::Fxaa {
+        let anti_aliasing = target.pipelines.anti_aliasing();
+        if anti_aliasing == AntiAliasing::Fxaa {
             if self.fxaa.as_ref().is_some_and(|fxaa| !fxaa.matches(target)) {
                 self.fxaa = None;
             }
@@ -236,6 +237,14 @@ impl Commands {
             .map_or(IndexedTransparency::Sorted, |batch| batch.transparency());
         if requested == IndexedTransparency::Sorted {
             self.oit.release_targets();
+        }
+        let local_update = lighting
+            .as_deref_mut()
+            .map(|lighting| lighting.prepare_local_shadow_update(frame))
+            .transpose()?
+            .unwrap_or_default();
+        if local_update == LocalShadowUpdate::Redraw {
+            self.visibility.release_static_shadow_tiles();
         }
         let mut indexed_blend = None;
         let mut visibility_inputs = IndexedFrameInputs::default();
@@ -253,7 +262,13 @@ impl Commands {
             } else {
                 IndexedTransparency::Sorted
             };
-            visibility_inputs = self.visibility.prepare(&self.gpu, frame, mode)?;
+            visibility_inputs = self.visibility.prepare(
+                &self.gpu,
+                frame,
+                mode,
+                anti_aliasing != AntiAliasing::Msaa4x,
+                local_update,
+            )?;
             if self.visibility.blend_geometry().is_some() {
                 indexed_blend = Some(match mode {
                     IndexedTransparency::Sorted => Blend::SourceOver,
@@ -265,7 +280,7 @@ impl Commands {
             }
         }
         let weighted = indexed_blend == Some(Blend::Additive);
-        let aa = RasterAa::new(target.pipelines.anti_aliasing());
+        let aa = RasterAa::new(anti_aliasing);
         visibility_inputs.weighted = weighted;
         self.timed_ascii = target.ascii.is_some();
         if let Some(frame_lighting) = frame.lighting {
@@ -278,7 +293,7 @@ impl Commands {
             };
             self.surface_uses_bloom_slot = !self.timed_ascii && ao && !bloom;
             let lighting = lighting.context("lighting resources were not prepared")?;
-            let reuse_local_atlas = lighting.reuse_local_shadow_atlas(frame);
+            let reuse_local_atlas = local_update == LocalShadowUpdate::Reuse;
             self.local_shadow_timed =
                 !self.timed_ascii && frame_lighting.uses_local_shadows() && !reuse_local_atlas;
             if reuse_local_atlas {

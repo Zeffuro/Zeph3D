@@ -255,13 +255,13 @@ impl WgpuRenderer {
         if self.render.needs_expanded_cube(frame) {
             return frame.with_cpu_visibility(|frame| self.draw_ascii(frame));
         }
-        let Some((output, suboptimal)) = self.acquire_surface()? else {
+        let Some(output) = self.acquire_surface()? else {
             return Ok(FrameStatus::Skipped);
         };
         let ascii = self.ascii.as_mut().expect("ASCII presentation enabled");
         let render = &mut self.render;
         ascii.prepare(render, self.extent, frame)?;
-        let view = output.texture.create_view(&Default::default());
+        let view = output.texture().create_view(&Default::default());
         let mut encoder = render
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -275,8 +275,11 @@ impl WgpuRenderer {
             timing.end_interval(&mut encoder);
         }
         Self::encode_overlay(self.overlay.as_ref(), &mut encoder, &view);
-        let submission = self.render.queue.submit([encoder.finish()]);
-        self.present(output, suboptimal);
+        output.prepare_present(&mut encoder);
+        let submission = self.render.submit_target(encoder, frame, false)?;
+        if !self.present(output)? {
+            return Ok(FrameStatus::Skipped);
+        }
         let gpu_ns = self
             .render
             .timing

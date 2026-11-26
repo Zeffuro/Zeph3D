@@ -8,6 +8,7 @@ use zeph_rhi::{
 
 pub(super) struct Sample {
     pub(super) phase: usize,
+    pub(super) jitter: [f32; 2],
     pub(super) samples: u8,
     pub(super) visualize_motion: bool,
     pub(super) geometry: Geometry,
@@ -95,6 +96,10 @@ impl IndexedPose {
             .map(|extent| VisibilityLodView::from_clip(self.clip, extent))
     }
 
+    pub(super) fn has_camera_distances(&self) -> bool {
+        matches!(&self.instances, IndexedInstances::Mesh(_, slots) if slots.has_camera_distances())
+    }
+
     pub(super) fn moving_slots_from<'a>(
         &self,
         previous: &'a Self,
@@ -106,7 +111,9 @@ impl IndexedPose {
         }
         match (&self.instances, &previous.instances) {
             (IndexedInstances::Mesh(mesh, slots), IndexedInstances::Mesh(old_mesh, old_slots))
-                if mesh.same_allocation(old_mesh) && slots.same_motion_slots(old_slots) =>
+                if mesh.same_allocation(old_mesh)
+                    && (slots.same_motion_slots(old_slots)
+                        || slots.has_camera_distances() && slots.same_allocation(old_slots)) =>
             {
                 Some(old_slots.as_slice())
             }

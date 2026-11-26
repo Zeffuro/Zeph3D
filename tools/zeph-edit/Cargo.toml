@@ -9,3 +9,4 @@ anyhow.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 zeph-render.workspace = true
+zeph-showcase-game.workspace = true

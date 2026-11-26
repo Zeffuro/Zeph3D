@@ -30,6 +30,7 @@ zeph-schedule.workspace = true
 zeph-rhi.workspace = true
 zeph-rhi-wgpu.workspace = true
 zeph-render.workspace = true
+zeph-showcase-game.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 zeph-rhi-vulkan.workspace = true

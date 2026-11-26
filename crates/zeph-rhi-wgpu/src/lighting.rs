@@ -25,6 +25,7 @@ use indexed::{IndexedLighting, scene_uniform};
 use indexed_motion::IndexedMotion;
 pub(super) use indexed_motion::IndexedMotionPrepare;
 use local_shadows::LocalShadows;
+pub(super) use local_shadows::supports_local_depth_copy;
 pub(super) use materials::DrawGeometry;
 use materials::{MaterialPass, MaterialPipelines, ShadePhase};
 use pipeline::pipeline;
@@ -391,8 +392,9 @@ impl Lighting {
         &mut self,
         device: &wgpu::Device,
         color_format: wgpu::TextureFormat,
+        source: Extent,
     ) -> Result<()> {
-        let extent = zeph_rhi::bloom_extent(self.targets.extent);
+        let extent = zeph_rhi::bloom_extent(source);
         if let Some(bloom) = &mut self.bloom {
             return bloom.resize(device, extent);
         }

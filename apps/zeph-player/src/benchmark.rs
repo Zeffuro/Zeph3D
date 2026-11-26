@@ -10,7 +10,7 @@ use crate::{
     offscreen::{Offscreen, report_anti_aliasing},
     temporal::{History, Sample},
     textures::upload_offscreen,
-    timings::{Mode, Timings},
+    timings::{Mode, Run, Scopes, Timings},
 };
 
 pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
@@ -39,6 +39,7 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     }
     let extent = args.render_size.unwrap_or(CANVAS);
     let mut scene = args.make_scene(project, index)?;
+    scene.measure_frame_updates();
     let mut target = Offscreen::for_args(args, extent)?;
     let mut textures = SceneTextureCache::default();
     scene.prepare_textures_batched(project, &mut textures, |sources| {
@@ -46,9 +47,9 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     })?;
     let sprite = project.scenes[index].texture_id();
     let mut temporal = History::new(args.graphics.anti_aliasing);
-    let mut timings = Timings::default();
+    let mut timings = Timings::new(args);
     for frame_index in 0..count.get() {
-        let (cpu, gpu) = {
+        let (cpu, gpu, scopes) = {
             zeph_profile::scope!("Headless benchmark frame");
             let start = Instant::now();
             if frame_index > 0 && scene.has_fixed_actor_input() {
@@ -59,6 +60,8 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
             if camera.is_some() {
                 scene.advance_simulation(time)?;
             }
+            let prepare_start = Instant::now();
+            let mut prepare = std::time::Duration::ZERO;
             let gpu = if let Some(history) = &mut temporal {
                 history.draw(
                     &mut scene,
@@ -71,6 +74,8 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
                         camera,
                     },
                     |frame, input, continuous| {
+                        prepare = prepare_start.elapsed();
+                        timings.observe_frame(frame);
                         target.timed_frame_with_temporal(frame, input, continuous)
                     },
                 )?
@@ -80,18 +85,44 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
                 } else {
                     scene.frame(project, extent, time)?
                 };
-                frame.with_textures(&textures, sprite, |frame| target.timed_frame(frame))?
+                frame.with_textures(&textures, sprite, |frame| {
+                    prepare = prepare_start.elapsed();
+                    timings.observe_frame(frame);
+                    target.timed_frame(frame)
+                })?
             };
-            (start.elapsed(), gpu)
+            let cpu = start.elapsed();
+            let mut scopes = Scopes::scene(
+                prepare_start.duration_since(start),
+                prepare,
+                scene.frame_update_time().unwrap_or_default(),
+            )?;
+            scopes.cpu_renderer_prepare_ns = target
+                .renderer_prepare_time()
+                .map(|elapsed| elapsed.as_nanos().try_into())
+                .transpose()?;
+            target.record_lighting_timings(&mut scopes);
+            if let Some([compute, draw]) = target.last_visibility_timings() {
+                scopes.gpu_visibility_compute_ns = Some(compute);
+                scopes.gpu_visibility_draw_ns = Some(draw);
+            }
+            target.record_upload_diagnostic(&mut scopes)?;
+            (cpu, gpu, scopes)
         };
         zeph_profile::frame_mark(Some(gpu));
-        timings.record(extent, target.anti_aliasing(), cpu, Some(gpu))?;
+        timings.observe_ray_shadows(target.ray_shadows_active());
+        timings.record(extent, target.anti_aliasing(), cpu, Some(gpu), scopes, None)?;
     }
     timings.write(
         path,
-        target.adapter_name(),
-        target.driver_info(),
-        Mode::Headless,
+        Run {
+            args,
+            project,
+            scene: index,
+            adapter: target.adapter_name(),
+            driver: target.driver_info(),
+            mode: Mode::Headless,
+        },
     )?;
     let effective = target.anti_aliasing();
     if temporal.is_some() {

@@ -225,9 +225,17 @@ impl EntityScene {
     pub(crate) fn visit_selected_visuals(
         &self,
         ids: &[String],
-        mut visit: impl FnMut(&EntityVisual, Mat4) -> Result<()>,
+        visit: impl FnMut(&EntityVisual, Mat4) -> Result<()>,
     ) -> Result<()> {
         let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
+        self.visit_visual_transforms(|entity| selected.contains(entity.id.as_str()), visit)
+    }
+
+    pub(crate) fn visit_visual_transforms<'a>(
+        &'a self,
+        mut include: impl FnMut(&Entity) -> bool,
+        mut visit: impl FnMut(&'a EntityVisual, Mat4) -> Result<()>,
+    ) -> Result<()> {
         let (order, parents) = self.layout()?;
         let mut world = vec![Mat4::IDENTITY; self.entities.len()];
         let mut included = vec![false; self.entities.len()];
@@ -236,8 +244,7 @@ impl EntityScene {
             let entity = &self.entities[index];
             let parent = parents[index];
             world[index] = world_matrix(entity, parent.map(|parent| world[parent]))?;
-            included[index] = selected.contains(entity.id.as_str())
-                || parent.is_some_and(|parent| included[parent]);
+            included[index] = include(entity) || parent.is_some_and(|parent| included[parent]);
             if included[index]
                 && let Some(visual) = visual_for(entity)
             {
@@ -320,6 +327,12 @@ impl EntityScene {
             terrain.validate()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn has_game_components(&self) -> bool {
+        self.entities
+            .iter()
+            .any(|entity| entity.components.game_components().next().is_some())
     }
 
     pub(crate) fn validate_runtime_components(&self) -> Result<()> {

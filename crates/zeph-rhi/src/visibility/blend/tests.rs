@@ -118,6 +118,7 @@ fn authored_visibility_compacts_wide_groups_for_blending_and_shadows() -> Result
         vertices: &[],
         uniforms: LightingUniforms {
             light_matrix: clip,
+            sun: [0.0, 1.0, 0.0, 1.0],
             ..LightingUniforms::zeroed()
         },
     };
@@ -125,6 +126,35 @@ fn authored_visibility_compacts_wide_groups_for_blending_and_shadows() -> Result
     let shadow = casters.tile(0).unwrap();
     assert_eq!(shadow.instances.len(), 2);
     assert_eq!(shadow.group_ranges.unwrap().range(group_count - 1), 0..2);
+    let caster_poses: Vec<_> = shadow
+        .instances
+        .iter()
+        .map(|instance| instance.center_half_size)
+        .collect();
+    let thinned = resident
+        .clone()
+        .with_camera_distances(vec![None, Some(0.5), None])?;
+    let camera = |eye| VisibilityView::with_eye(clip, eye);
+    for (eye, ids) in [
+        ([1.0, 0.0, 0.4, 1.0], &[2][..]),
+        ([0.0, 0.0, 0.4, 1.0], &[1, 2][..]),
+    ] {
+        blend.prepare(Frame {
+            visibility: Some(VisibilityFrame::with_mesh(camera(eye)?, &mesh, &thinned)),
+            ..frame
+        })?;
+        assert_eq!(blend.visible_ids(), Some(ids));
+    }
+    casters.prepare(&thinned, &lighting);
+    assert!(
+        casters
+            .tile(0)
+            .unwrap()
+            .instances
+            .iter()
+            .map(|instance| instance.center_half_size)
+            .eq(caster_poses)
+    );
     Ok(())
 }
 

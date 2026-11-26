@@ -1,6 +1,7 @@
 pub mod ascii;
 mod buffer;
 mod frame_streams;
+mod latency;
 mod lighting;
 mod lighting_material;
 mod mesh_upload;
@@ -22,6 +23,7 @@ pub use buffer::{
     BufferRole, BufferSlots, BufferSubmission, BufferSubmissions,
 };
 pub use frame_streams::{VertexStream, VertexStreams};
+pub use latency::{LatencyInput, ReflexMode, ReflexReport};
 mod visibility_inputs;
 pub use lighting::{
     AoUniform, ENVIRONMENT_BRDF_SIZE, ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS,
@@ -31,12 +33,12 @@ pub use lighting::{
     LOCAL_SHADOW_ATLAS_COLUMNS, LOCAL_SHADOW_ATLAS_ROWS, LOCAL_SHADOW_TILE_SIZE, LightingFrame,
     LightingInputs, LightingPlan, LightingResource, LightingStage, LightingTemporal,
     LightingUniforms, LightingVertex, LocalLightUniform, LocalShadowCache, LocalShadowUniform,
-    MAX_LIGHTING_VERTICES, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, SHADOW_SIZE,
-    ShadowCascadeUniform, TONEMAP_SHADER, bloom_extent, environment_brdf_bytes, environment_bytes,
-    lighting_motion_plan, lighting_plan, lighting_plan_for_frame, lighting_plan_with_visibility,
-    lighting_resource, lighting_resource_for, lighting_resource_for_effects,
-    lighting_resource_for_passes, lighting_resource_for_temporal, lighting_steps,
-    lighting_steps_for, lighting_steps_for_effects, lighting_steps_for_passes,
+    LocalShadowUpdate, MAX_LIGHTING_VERTICES, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES,
+    SHADOW_SIZE, ShadowCascadeUniform, TONEMAP_SHADER, bloom_extent, environment_brdf_bytes,
+    environment_bytes, lighting_motion_plan, lighting_plan, lighting_plan_for_frame,
+    lighting_plan_with_visibility, lighting_resource, lighting_resource_for,
+    lighting_resource_for_effects, lighting_resource_for_passes, lighting_resource_for_temporal,
+    lighting_steps, lighting_steps_for, lighting_steps_for_effects, lighting_steps_for_passes,
     lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
 };
 pub use lighting_material::LightingMaterialBindings;
@@ -67,7 +69,8 @@ pub use visibility::{
     MAX_RESIDENT_VISIBILITY_INSTANCES, MAX_VISIBILITY_MESH_GROUPS, ResidentVisibilityInstances,
     VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame, VisibilityGroupRanges,
     VisibilityInstance, VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView,
-    VisibilityMaterialVertex, VisibilityMesh, VisibilityTranslationSource, VisibilityView,
+    VisibilityMaterialVertex, VisibilityMesh, VisibilityMotionPartition,
+    VisibilityTranslationSource, VisibilityView,
 };
 pub use visibility_inputs::{
     BufferUpdate, FullShadowBuffer, IndexedFrameInputs, IndexedShadowInputs, VisibilityInputs,
@@ -611,6 +614,14 @@ pub enum FrameStatus {
     Presented { gpu_ns: Option<f64> },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PresentedLightingTimings {
+    pub viewport_ns: Option<f64>,
+    pub lighting_pass_ns: [f64; LIGHTING_PASSES],
+    pub lighting_pass_active: [bool; LIGHTING_PASSES],
+    pub visibility_compute_ns: Option<f64>,
+}
+
 pub const SCREEN_OVERLAY_SHADER: &str = include_str!("screen_overlay.wgsl");
 pub const MAX_SCREEN_OVERLAY_VERTICES: usize = 49_152;
 
@@ -632,7 +643,31 @@ pub trait Renderer {
     fn anti_aliasing(&self) -> AntiAliasing {
         AntiAliasing::Off
     }
+    fn supports_msaa4x(&self) -> bool {
+        self.anti_aliasing() == AntiAliasing::Msaa4x
+    }
+    fn upscaling_active(&self) -> bool {
+        false
+    }
+    fn reflex_mode(&self) -> ReflexMode {
+        ReflexMode::Off
+    }
+    fn latency_message(&self) -> Option<u32> {
+        None
+    }
+    fn begin_latency_frame(&mut self, _input: LatencyInput) -> Result<()> {
+        Ok(())
+    }
+    fn reflex_report(&self) -> Option<ReflexReport> {
+        None
+    }
+    fn generated_frames(&self) -> Option<u64> {
+        None
+    }
     fn driver_info(&self) -> Option<&str> {
+        None
+    }
+    fn presented_lighting_timings(&self) -> Option<PresentedLightingTimings> {
         None
     }
     fn resize(&mut self, extent: Extent);

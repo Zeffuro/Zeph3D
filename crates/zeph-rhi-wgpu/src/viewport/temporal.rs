@@ -113,9 +113,8 @@ struct Settings {
 }
 
 impl Settings {
-    fn new(extent: Extent, phase: usize, previous: Option<&Sample>, stationary: bool) -> Self {
-        let [x, y] = JITTER[phase];
-        let [previous_x, previous_y] = previous.map_or([0.0; 2], |sample| JITTER[sample.phase]);
+    fn new(extent: Extent, [x, y]: [f32; 2], previous: Option<&Sample>, stationary: bool) -> Self {
+        let [previous_x, previous_y] = previous.map_or([0.0; 2], |sample| sample.jitter);
         Self {
             jitter: [x, y, previous_x, previous_y],
             extent: [extent.width as f32, extent.height as f32],
@@ -454,7 +453,9 @@ impl Temporal {
                 && match (&geometry, &sample.geometry) {
                     (Geometry::Stream(_), Geometry::Stream(_)) => true,
                     (Geometry::Indexed(now), Geometry::Indexed(old)) => {
-                        now.same_geometry(old) && now.lod_view() == old.lod_view()
+                        now.same_geometry(old)
+                            && now.lod_view() == old.lod_view()
+                            && (!now.has_camera_distances() || now.eye == old.eye)
                             || moving_indexed && now.moving_slots_from(old).is_some()
                     }
                     _ => false,
@@ -487,6 +488,7 @@ impl Temporal {
                         render.pack_previous_indexed_poses(
                             frame,
                             previous,
+                            &old.eye,
                             old.lod_view(),
                             visualize_motion,
                             &mut self.prior_instance_poses,
@@ -514,7 +516,7 @@ impl Temporal {
         };
         let settings = Settings::new(
             self.extent,
-            phase,
+            JITTER[phase],
             previous,
             stationary && !visualize_motion,
         );
@@ -593,6 +595,7 @@ impl Temporal {
         }
         self.pending = Some(Sample {
             phase,
+            jitter: JITTER[phase],
             samples,
             visualize_motion,
             geometry,
@@ -801,7 +804,10 @@ fn next_samples(previous: Option<&Sample>) -> u8 {
 }
 
 fn jitter_ndc(phase: usize, extent: Extent) -> [f32; 2] {
-    let [x, y] = JITTER[phase];
+    offset_ndc(JITTER[phase], extent)
+}
+
+fn offset_ndc([x, y]: [f32; 2], extent: Extent) -> [f32; 2] {
     [
         2.0 * x / extent.width as f32,
         -2.0 * y / extent.height as f32,

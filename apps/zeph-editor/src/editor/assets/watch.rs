@@ -31,6 +31,18 @@ pub(super) struct Changes {
 }
 
 impl Changes {
+    pub fn source(path: &Path) -> Self {
+        let mut changes = Self::default();
+        changes.add(path);
+        changes
+    }
+
+    pub fn rearm_assets() -> Self {
+        let mut changes = Self::source(Path::new("assets"));
+        changes.rearm = true;
+        changes
+    }
+
     pub fn invalidates(&self, path: &Path) -> bool {
         self.all
             || (!self.paths.is_empty() && path.ancestors().any(|path| self.paths.contains(path)))

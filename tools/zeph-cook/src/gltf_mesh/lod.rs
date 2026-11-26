@@ -13,8 +13,13 @@ pub(super) fn generate(mesh: Mesh) -> Result<Mesh> {
         error: diameter * divisor as f32 / 1024.0,
         indices: Vec::with_capacity(mesh.primitives().len()),
     });
-    for primitive in mesh.primitives() {
-        simplify(primitive, &mut levels, diameter * 0.035)?;
+    for (index, primitive) in mesh.primitives().iter().enumerate() {
+        simplify(
+            primitive,
+            mesh.authored_tangents(index),
+            &mut levels,
+            diameter * 0.035,
+        )?;
     }
     let mut previous: usize = mesh.primitives().iter().map(|p| p.indices.len()).sum();
     let mut error: f32 = 0.0;
@@ -34,7 +39,12 @@ pub(super) fn generate(mesh: Mesh) -> Result<Mesh> {
     mesh.with_lods(levels)
 }
 
-fn simplify(primitive: &MeshPrimitive, levels: &mut [MeshLod; 3], error_limit: f32) -> Result<()> {
+fn simplify(
+    primitive: &MeshPrimitive,
+    tangents: Option<&[[f32; 4]]>,
+    levels: &mut [MeshLod; 3],
+    error_limit: f32,
+) -> Result<()> {
     let positions: Vec<_> = primitive
         .vertices
         .iter()
@@ -47,6 +57,9 @@ fn simplify(primitive: &MeshPrimitive, levels: &mut [MeshLod; 3], error_limit: f
         .map_or(&[][..], |uv| uv.additional.as_slice());
     let mut weights = vec![0.12, 0.12, 0.12, 0.25, 0.25, 0.15, 0.15, 0.15, 0.15];
     weights.resize(weights.len() + extra_uvs.len() * 2, 0.25);
+    if tangents.is_some() {
+        weights.extend([0.12, 0.12, 0.12, 0.25]);
+    }
     let mut attributes = Vec::with_capacity(weights.len() * primitive.vertices.len());
     for (index, vertex) in primitive.vertices.iter().enumerate() {
         attributes.extend(vertex.normal);
@@ -54,6 +67,9 @@ fn simplify(primitive: &MeshPrimitive, levels: &mut [MeshLod; 3], error_limit: f
         attributes.extend(vertex.color);
         for channel in extra_uvs {
             attributes.extend(channel[index]);
+        }
+        if let Some(tangents) = tangents {
+            attributes.extend(tangents[index]);
         }
     }
     let locks = vec![false; primitive.vertices.len()];

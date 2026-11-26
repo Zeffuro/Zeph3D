@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{Context, Result, ensure};
 
-use args::{Action, AntiAliasing, Config, HELP, Mode};
+use args::{Action, Config, HELP, Mode};
 use report::{PlayerTiming, Receipt};
 
 fn main() -> ExitCode {
@@ -69,16 +69,23 @@ fn run() -> Result<ExitCode> {
 
 fn run_scene(config: &Config) -> Result<()> {
     let output_parent = receipt_directory(&config.output)?;
-    let inputs_before = inputs::fingerprint(&config.player, &config.project)?;
+    let fingerprint = || {
+        inputs::fingerprint(
+            &config.player,
+            &config.project,
+            config.camera_path.as_deref(),
+        )
+    };
+    let inputs_before = fingerprint()?;
     let machine = machine::collect();
     let temp = tempfile::tempdir().context("create player timing directory")?;
     let timing_path = temp.path().join("timing.json");
 
     let timing = run_player(config, &timing_path)?;
-    let inputs_after = inputs::fingerprint(&config.player, &config.project)?;
+    let inputs_after = fingerprint()?;
     ensure!(
         inputs_after == inputs_before,
-        "player, project, or assets changed while benchmarking"
+        "player, project, assets, or camera route changed while benchmarking"
     );
     let receipt = Receipt::new(config, timing, machine, inputs_before)?;
     write_receipt(&receipt, &config.output, output_parent)?;
@@ -100,12 +107,25 @@ fn run_player(config: &Config, timing_path: &Path) -> Result<PlayerTiming> {
         .arg("--gpu-timing")
         .arg("--timings-json")
         .arg(timing_path);
+    if config.warmup_frames != 0 && player_accepts_warmup(&config.player)? {
+        command
+            .arg("--warmup")
+            .arg(config.warmup_frames.to_string());
+    }
     if config.mode == Mode::Headless {
         command.arg("--headless");
     }
-    if config.anti_aliasing != AntiAliasing::Off {
-        command.args(["--aa", config.anti_aliasing.as_str()]);
+    command.args(["--aa", config.anti_aliasing.as_str()]);
+    if let Some(mode) = config.window_mode {
+        command.args(["--window-mode", mode.as_str()]);
     }
+    if let Some((width, height)) = config.size {
+        command.arg("--size").arg(format!("{width}x{height}"));
+    }
+    if let Some(camera_path) = &config.camera_path {
+        command.arg("--camera-path").arg(camera_path);
+    }
+    command.args(config.effects.arguments().flatten());
     let status = command
         .status()
         .with_context(|| format!("run player {}", config.player.display()))?;
@@ -113,6 +133,17 @@ fn run_player(config: &Config, timing_path: &Path) -> Result<PlayerTiming> {
 
     let file = File::open(timing_path).context("player did not write timing JSON")?;
     serde_json::from_reader(BufReader::new(file)).context("decode player timing JSON")
+}
+
+fn player_accepts_warmup(player: &Path) -> Result<bool> {
+    let help = Command::new(player)
+        .arg("--help")
+        .output()
+        .with_context(|| format!("read player help {}", player.display()))?;
+    Ok(help.status.success()
+        && String::from_utf8_lossy(&help.stdout)
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("--warmup")))
 }
 
 fn receipt_directory(output: &Path) -> Result<&Path> {

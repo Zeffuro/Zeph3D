@@ -128,7 +128,7 @@ impl Session {
             position_dialog: None,
             recording: None,
             input: project.scenes[scene]
-                .uses_action_input()
+                .supports_replay()
                 .then(|| {
                     super::input::RuntimeInput::new(
                         project.input_map(),
@@ -264,7 +264,7 @@ impl Editor {
             if matches!(command, Command::StartRecording) {
                 ensure!(
                     session.input.is_some(),
-                    "This scene has no action input to record"
+                    "This scene does not support replay"
                 );
                 session.recording = Some(recording::Capture::new(Recorder::live(
                     project,
@@ -497,6 +497,42 @@ impl Editor {
         }
         self.preview_pending = true;
         Ok(())
+    }
+
+    pub(super) fn inspect_play_components(&self, entity: &str) -> Result<Value> {
+        let session = self
+            .play
+            .session
+            .as_ref()
+            .context("There is no play session")?;
+        let components = session
+            .renderer
+            .runtime_components(entity)
+            .context("Unknown play entity")?;
+        Ok(json!({ "entity": entity, "tick": session.tick, "components": components }))
+    }
+
+    pub(super) fn runtime_components_inspector(&self, ui: &mut egui::Ui) {
+        let Some((session, entity)) = self.play.session.as_ref().zip(self.entities.selected())
+        else {
+            return;
+        };
+        let Some(components) = session.renderer.runtime_components(entity) else {
+            return;
+        };
+        if components.is_empty() {
+            return;
+        }
+        ui.collapsing("Runtime components", |ui| {
+            for component in components {
+                let label = zeph_render::components::descriptor(component.id)
+                    .map_or(component.id, |schema| schema.label);
+                ui.strong(label);
+                for (id, value) in component.fields {
+                    ui.label(format!("{id}  {value}"));
+                }
+            }
+        });
     }
 
     pub(super) fn inspect_play_frame(&mut self) -> Result<Value> {

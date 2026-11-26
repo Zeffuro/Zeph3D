@@ -3,10 +3,10 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context, Result, bail, ensure};
 use zeph_rhi::{
     AlphaMode, AntiAliasing, Draw, Extent, Frame, FrameOutput, IndexedFrameInputs,
-    IndexedTransparency, MAX_VERTICES, MaterialDetailVertex, MaterialUvVertex, Options, RasterAa,
-    RasterStage, TextureFormat, TextureHandle, TextureUpload, Vertex, VertexStream, VertexStreams,
-    graph::CompiledGraph, lighting_motion_plan, lighting_plan_with_visibility,
-    premultiplied_viewport_plan, raster_plan_with_visibility,
+    IndexedTransparency, LocalShadowUpdate, MAX_VERTICES, MaterialDetailVertex, MaterialUvVertex,
+    Options, RasterAa, RasterStage, TextureFormat, TextureHandle, TextureUpload, Vertex,
+    VertexStream, VertexStreams, graph::CompiledGraph, lighting_motion_plan,
+    lighting_plan_with_visibility, premultiplied_viewport_plan, raster_plan_with_visibility,
 };
 
 use crate::{
@@ -14,7 +14,10 @@ use crate::{
     attachments::{self, DEPTH_FORMAT, HDR_FORMAT},
     fxaa::{Fxaa, hdr_encodes_srgb},
     gpu_errors,
-    lighting::{DrawGeometry, FrameGeometry, HdrTemporalPass, Lighting, LightingOutput},
+    lighting::{
+        DrawGeometry, FrameGeometry, HdrTemporalPass, Lighting, LightingOutput,
+        supports_local_depth_copy,
+    },
     texture::{self, Textures},
     timing::Timing,
     viewport::premultiply,
@@ -24,6 +27,7 @@ use crate::{
 
 mod hdr_velocity;
 mod indexed_hdr_motion;
+mod local_shadows;
 mod pipelines;
 mod raster;
 mod temporal_instances;
@@ -57,6 +61,10 @@ impl<'a> FrameTarget<'a> {
 }
 
 pub(super) struct RenderDevice {
+    #[cfg(windows)]
+    pub(super) streamline: std::cell::RefCell<Option<crate::dlss::Streamline>>,
+    #[cfg(windows)]
+    pub(super) fsr: std::cell::RefCell<Option<crate::fsr::Fsr>>,
     pub(super) adapter: wgpu::Adapter,
     pub(super) adapter_name: String,
     pub(super) driver_info: Option<String>,
@@ -74,8 +82,9 @@ pub(super) struct RenderDevice {
     weighted_temporal_ldr_supported: bool,
     weighted: WeightedPasses,
     lighting: [Option<Lighting>; 2],
+    local_depth_copy_supported: bool,
     ray_shadows: bool,
-    visibility: Visibility,
+    pub(super) visibility: Visibility,
     visibility_capacity: usize,
     pub(super) textures: Textures,
     vertices: wgpu::Buffer,
@@ -122,9 +131,16 @@ impl RenderDevice {
                 available_features.contains(feature),
                 "GPU timing requested, but {adapter_name} does not support wgpu timestamp queries"
             );
-            required_features |= feature;
+            required_features |=
+                feature | (available_features & wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         }
         let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        let candidate_storage = visibility::FUSED_TRANSLATION_STORAGE_BUFFERS;
+        if adapter.limits().max_storage_buffers_per_shader_stage >= candidate_storage {
+            limits.max_storage_buffers_per_shader_stage = limits
+                .max_storage_buffers_per_shader_stage
+                .max(candidate_storage);
+        }
         let experimental = if ray_shadows {
             let feature = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
             ensure!(
@@ -218,6 +234,7 @@ impl RenderDevice {
             })?;
 
         let visibility_capacity = visibility::capacity(&adapter, &device);
+        let local_depth_copy_supported = supports_local_depth_copy(&adapter, &device);
         let weighted_support = [color_format, HDR_FORMAT]
             .map(|format| weighted::supported(&adapter, &device, format, samples));
         let weighted_temporal_ldr_supported = if samples == 1 {
@@ -226,6 +243,10 @@ impl RenderDevice {
             weighted::supported(&adapter, &device, color_format, 1)
         };
         Ok(Self {
+            #[cfg(windows)]
+            streamline: std::cell::RefCell::new(None),
+            #[cfg(windows)]
+            fsr: std::cell::RefCell::new(None),
             adapter,
             adapter_name,
             driver_info,
@@ -243,6 +264,7 @@ impl RenderDevice {
             weighted_temporal_ldr_supported,
             weighted: WeightedPasses::default(),
             lighting: [None, None],
+            local_depth_copy_supported,
             ray_shadows,
             visibility: Visibility::new(ray_shadows),
             visibility_capacity,
@@ -320,22 +342,15 @@ impl RenderDevice {
     ) -> Result<()> {
         let scene = frame.lighting.context("missing wgpu lighting frame")?;
         let slot = usize::from(samples > 1);
-        if self.lighting[slot].is_none() {
-            self.lighting[slot] = Some(Lighting::new(
-                &self.device,
-                &self.queue,
-                extent,
-                self.color_format,
-                samples,
-                self.ray_shadows,
-            )?);
-        }
         let has_materials = !frame.material_details.is_empty();
         let indexed = frame.visibility.is_some();
         let gpu = self.uses_visibility_compute(frame);
         if has_materials {
             self.prepare_material_buffers(frame)?;
         }
+        let bloom_source = extent;
+        #[cfg(windows)]
+        let bloom_source = self.upscale_output().unwrap_or(bloom_source);
         let lighting = self.lighting[slot]
             .as_mut()
             .expect("lighting resources were prepared");
@@ -349,7 +364,7 @@ impl RenderDevice {
             lighting.prepare_shadow_atlas(&self.device)?;
         }
         if scene.uses_local_shadows() {
-            lighting.prepare_local_shadows(&self.device, scene.uses_cascaded_shadows())?;
+            lighting.prepare_local_shadow_bindings(&self.device, scene.uses_cascaded_shadows())?;
         }
         if let Some(handle) = scene.environment {
             lighting.prepare_environment(
@@ -363,7 +378,7 @@ impl RenderDevice {
             }
         }
         if scene.uses_bloom() {
-            lighting.prepare_bloom(&self.device, self.color_format)?;
+            lighting.prepare_bloom(&self.device, self.color_format, bloom_source)?;
         }
         if scene.uses_ao() {
             lighting.prepare_surface(&self.device, samples)?;
@@ -430,7 +445,8 @@ impl RenderDevice {
         } else {
             IndexedTransparency::Sorted
         };
-        self.prepare_visibility(frame, mode, 1)?;
+        let local_shadow_update = self.prepare_local_shadow_atlas(extent, frame, 1)?;
+        self.prepare_visibility(frame, mode, 1, !visualize_motion, local_shadow_update)?;
         self.weighted.prepare(
             &self.device,
             extent,
@@ -487,7 +503,7 @@ impl RenderDevice {
             lighting.write_ray_shadows(&self.queue, scene);
             scene.uniforms.local_shadows.counts[3] = 1;
         }
-        let reuse_local_atlas = lighting.reuse_local_shadow_atlas(frame);
+        let reuse_local_atlas = lighting.local_shadow_update() == LocalShadowUpdate::Reuse;
         if reuse_local_atlas {
             visibility.shadows.reuse_local_atlas();
         }
@@ -530,6 +546,8 @@ impl RenderDevice {
         lighting.encode(
             encoder,
             LightingOutput {
+                #[cfg(windows)]
+                device: &self.device,
                 output: target.color,
                 depth: target.depth,
                 ascii: target.ascii,
@@ -593,6 +611,7 @@ impl RenderDevice {
         self.textures.unload(texture)?;
         for lighting in self.lighting.iter_mut().flatten() {
             lighting.forget_environment(texture);
+            lighting.retire_local_shadow_texture(texture);
         }
         Ok(())
     }
@@ -623,7 +642,8 @@ impl RenderDevice {
         }
         let mode = self.indexed_transparency(frame);
         let samples = attachments::sample_count(self.anti_aliasing);
-        self.prepare_visibility(frame, mode, samples)?;
+        let local_shadow_update = self.prepare_local_shadow_atlas(extent, frame, samples)?;
+        self.prepare_visibility(frame, mode, samples, true, local_shadow_update)?;
         let hdr = frame.lighting.is_some();
         let weighted =
             mode == IndexedTransparency::Weighted && self.visibility.has_indexed_blends();
@@ -884,6 +904,8 @@ impl RenderDevice {
         frame: Frame<'_>,
         mode: IndexedTransparency,
         samples: u32,
+        shadow_receiver: bool,
+        local_shadow_update: LocalShadowUpdate,
     ) -> Result<()> {
         if frame.visibility.is_some() {
             let gpu = self.uses_visibility_compute(frame);
@@ -895,6 +917,9 @@ impl RenderDevice {
                     target: (self.color_format, samples),
                     mode: Some(mode),
                     temporal: false,
+                    // A covered MSAA sample can shade an extrapolated pixel-center position.
+                    shadow_receiver: shadow_receiver && samples == 1,
+                    local_shadow_update,
                 },
                 &mut self.textures,
                 gpu,

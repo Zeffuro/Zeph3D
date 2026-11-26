@@ -4,6 +4,7 @@ mod import;
 mod index;
 mod jobs;
 mod picker;
+mod reimport;
 mod relocation;
 mod row_actions;
 mod runtime_move;
@@ -30,6 +31,7 @@ use zeph_asset::{AssetId, AssetKind, ContentHash};
 
 pub(super) use import::ImportRequest;
 pub(super) use picker::AssetPicker;
+pub(super) use reimport::ReimportRequest;
 pub(super) use relocation::MoveRequest;
 
 pub(super) struct DraggedAsset {
@@ -154,6 +156,7 @@ pub(super) struct AssetBrowser {
 enum Outcome {
     Ready,
     Imported(String),
+    Reimported(reimport::ReimportReport),
     Moved(String),
     Cancelled,
     Failed(String),
@@ -327,6 +330,20 @@ impl AssetBrowser {
                 }
                 Err(error) => self.failure(error),
             },
+            Ok(JobResult::Reimported(batch)) => {
+                self.watcher = None;
+                let result = batch.install();
+                let refresh = self.start_scan(watch::Changes::rearm_assets(), true);
+                match (result, refresh) {
+                    (Ok(report), Ok(())) => self.outcome = Outcome::Reimported(report),
+                    (Ok(report), Err(error)) => {
+                        self.outcome = Outcome::Reimported(report);
+                        self.watch_warning =
+                            Some(format!("Reimport published. Refresh assets: {error:#}"));
+                    }
+                    (Err(error), _) => self.failure(error),
+                }
+            }
             Ok(JobResult::Moved(moved)) => match moved.install() {
                 Ok((id, destination, warning)) => {
                     self.select_after_scan = Some(destination);
@@ -435,6 +452,25 @@ impl AssetBrowser {
         self.job = Some(Job::start(JobKind::Import, move |progress| {
             Ok(JobResult::Imported(import::stage(
                 &root, request, progress,
+            )?))
+        })?);
+        self.outcome = Outcome::Ready;
+        Ok(())
+    }
+
+    pub fn inspect_reimport(&self, source: &Path) -> Result<impl Serialize> {
+        let source = source::portable_path(source)?;
+        Ok(reimport::plan(&self.index, &source))
+    }
+
+    pub fn start_reimport(&mut self, request: ReimportRequest) -> Result<()> {
+        ensure!(self.job.is_none(), "An asset job is already running");
+        request.validate()?;
+        let root = self.root.clone();
+        let index = self.index.clone();
+        self.job = Some(Job::start(JobKind::Reimport, move |progress| {
+            Ok(JobResult::Reimported(reimport::stage(
+                &root, &index, request, progress,
             )?))
         })?);
         self.outcome = Outcome::Ready;

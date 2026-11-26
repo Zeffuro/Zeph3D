@@ -314,7 +314,7 @@ fn temporal_outputs(
     Ok([temporal, history])
 }
 
-fn check_candidates(
+pub(super) fn check_candidates(
     viewport: &WgpuViewport,
     frame: Frame<'_>,
     expected: &[VisibilityInstance],

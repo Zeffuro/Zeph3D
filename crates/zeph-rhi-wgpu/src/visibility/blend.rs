@@ -49,6 +49,7 @@ impl BlendInstances {
             target,
             mode,
             temporal,
+            ..
         } = raster;
         let Some(mode) = mode else {
             return Ok(BufferUpdate::None);

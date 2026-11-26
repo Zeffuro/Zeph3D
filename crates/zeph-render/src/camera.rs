@@ -67,6 +67,7 @@ pub struct EditorCamera {
     camera: Camera,
     target: Vec3,
     orthographic_depth: f32,
+    perspective_far: Option<f32>,
 }
 
 impl EditorCamera {
@@ -79,6 +80,7 @@ impl EditorCamera {
             target: camera.target,
             orthographic_depth: camera.framing_radius,
             camera,
+            perspective_far: None,
         }
     }
 
@@ -117,6 +119,15 @@ impl EditorCamera {
             Projection::Perspective => EditorProjection::Perspective,
             Projection::Isometric => EditorProjection::Orthographic,
         }
+    }
+
+    pub fn with_perspective_far(mut self, far: f32) -> Result<Self> {
+        ensure!(
+            self.projection() == EditorProjection::Perspective && far.is_finite() && far > NEAR,
+            "perspective far plane must be finite and greater than {NEAR}"
+        );
+        self.perspective_far = Some(far);
+        Ok(self)
     }
 
     pub fn orbit(&mut self, yaw: f32, pitch: f32) -> Result<()> {
@@ -260,8 +271,19 @@ impl EditorCamera {
         let eye_distance = self.eye_distance();
         let far = DEFAULT_ORTHOGRAPHIC_FAR
             .max(eye_distance + self.orthographic_depth.max(eye_distance * 0.25));
-        self.camera
-            .view_at(extent, style, self.target, eye_distance, far, true)
+        let mut view = self
+            .camera
+            .view_at(extent, style, self.target, eye_distance, far, true);
+        if let Some(far) = self.perspective_far.filter(|_| !view.orthographic) {
+            // Convert infinite reverse Z to finite reverse Z without changing the lens.
+            let ratio = NEAR / (far - NEAR);
+            let mut columns = view.clip.to_cols_array_2d();
+            for col in &mut columns {
+                col[2] = (1.0 + ratio) * col[2] - ratio * col[3];
+            }
+            view.clip = Mat4::from_cols_array_2d(&columns);
+        }
+        view
     }
 }
 

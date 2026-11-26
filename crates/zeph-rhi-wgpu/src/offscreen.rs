@@ -1,9 +1,12 @@
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use zeph_rhi::{
-    AntiAliasing, Extent, Frame, FrameOutput, LIGHTING_PASSES, Options, TemporalInput,
-    TextureFormat, TextureHandle, TextureUpload,
+    AntiAliasing, Extent, Frame, FrameOutput, LIGHTING_PASSES, Options, PresentedLightingTimings,
+    TemporalInput, TextureFormat, TextureHandle, TextureUpload,
 };
 
 use crate::{
@@ -28,6 +31,11 @@ pub struct WgpuOffscreen {
     row_bytes: u32,
     row_pitch: u32,
     last_lighting_timings: Option<[f64; LIGHTING_PASSES]>,
+    last_temporal_lighting: Option<PresentedLightingTimings>,
+    last_visibility_timings: Option<[f64; 2]>,
+    renderer_prepare_time: Option<Duration>,
+    encode_submit_time: Option<Duration>,
+    timestamp_completion_time: Option<Duration>,
     temporal: TemporalTarget,
     ray_shadows_active: bool,
 }
@@ -170,6 +178,11 @@ impl WgpuOffscreen {
             row_bytes,
             row_pitch,
             last_lighting_timings: None,
+            last_temporal_lighting: None,
+            last_visibility_timings: None,
+            renderer_prepare_time: None,
+            encode_submit_time: None,
+            timestamp_completion_time: None,
             temporal: TemporalTarget::default(),
             ray_shadows_active: false,
         })
@@ -214,7 +227,36 @@ impl WgpuOffscreen {
 
     /// Directional shadow, shade, tone map, bloom, AO and local shadow times in nanoseconds.
     pub fn last_lighting_timings(&self) -> Option<[f64; LIGHTING_PASSES]> {
-        self.last_lighting_timings
+        self.last_temporal_lighting
+            .map(|sample| sample.lighting_pass_ns)
+            .or(self.last_lighting_timings)
+    }
+
+    pub fn last_temporal_lighting(&self) -> Option<PresentedLightingTimings> {
+        self.last_temporal_lighting
+    }
+
+    pub fn renderer_prepare_time(&self) -> Option<Duration> {
+        self.renderer_prepare_time
+    }
+
+    pub fn last_visibility_timings(&self) -> Option<[f64; 2]> {
+        self.last_visibility_timings
+    }
+
+    pub fn diagnose_visibility_uploads(&mut self, force_dense: bool) {
+        self.render.visibility.upload_diagnostic = Some(crate::visibility::UploadDiagnostic {
+            force_dense,
+            sample: None,
+        });
+    }
+
+    pub fn visibility_upload_sample(&self) -> Option<(Duration, &'static str)> {
+        self.render.visibility.upload_diagnostic.as_ref()?.sample
+    }
+
+    pub fn frame_completion_timings(&self) -> Option<(Duration, Duration)> {
+        self.encode_submit_time.zip(self.timestamp_completion_time)
     }
 
     /// Returns tightly packed sRGB RGBA8 pixels in row order from the top left.
@@ -224,6 +266,8 @@ impl WgpuOffscreen {
             return frame.with_cpu_visibility(|frame| self.draw_rgba8(frame));
         }
         self.last_lighting_timings = None;
+        self.last_temporal_lighting = None;
+        self.last_visibility_timings = None;
         let submission = self.submit_frame(frame, true, true)?;
         let pixels = self.read_pixels(submission.clone())?;
         if let Some(timing) = &self.render.timing
@@ -245,6 +289,8 @@ impl WgpuOffscreen {
             return frame.with_cpu_visibility(|frame| self.timed_frame(frame));
         }
         self.last_lighting_timings = None;
+        self.last_temporal_lighting = None;
+        self.last_visibility_timings = None;
         ensure!(
             self.render.timing.is_some(),
             "offscreen frame timing requires GPU timestamps"
@@ -252,19 +298,28 @@ impl WgpuOffscreen {
         let submission = self.submit_frame(frame, false, true)?;
         let timing = self.render.timing.as_ref().unwrap();
         let device = &self.render.device;
-        if let Some(lighting) = frame.lighting {
+        let completion_start = self
+            .render
+            .visibility
+            .upload_diagnostic
+            .as_ref()
+            .map(|_| Instant::now());
+        let duration = if let Some(lighting) = frame.lighting {
             let gpu_visibility = self.render.uses_visibility_compute(frame);
             let (passes, visibility) =
                 timing.read_lighting(device, submission, lighting, gpu_visibility)?;
             self.last_lighting_timings = Some(passes);
-            Ok(passes.into_iter().sum::<f64>() + visibility)
+            passes.into_iter().sum::<f64>() + visibility
         } else if self.render.uses_visibility_compute(frame) {
             let [compute, draw] = timing.read::<2>(device, submission)?;
-            Ok(compute + draw)
+            self.last_visibility_timings = Some([compute, draw]);
+            compute + draw
         } else {
             let [draw] = timing.read::<1>(device, submission)?;
-            Ok(draw)
-        }
+            draw
+        };
+        self.timestamp_completion_time = completion_start.map(|start| start.elapsed());
+        Ok(duration)
     }
 
     /// Returns pixels when requested and the history length when temporal AA ran.
@@ -307,12 +362,27 @@ impl WgpuOffscreen {
             return Ok((self.timed_frame(frame)?, None));
         };
         let timing = self.render.timing.as_ref().unwrap();
-        let duration = timing.read::<1>(&self.render.device, submission);
+        let device = &self.render.device;
+        let duration = if let Some(lighting) = frame.lighting {
+            timing
+                .read_lighting_frame(
+                    device,
+                    submission,
+                    lighting,
+                    self.render.uses_visibility_compute(frame),
+                    true,
+                )
+                .map(|scopes| {
+                    self.last_temporal_lighting = Some(scopes);
+                    scopes.viewport_ns.expect("temporal lighting interval")
+                })
+        } else {
+            timing.read::<1>(device, submission).map(|[ns]| ns)
+        };
         if duration.is_err() {
             self.temporal.invalidate();
         }
-        let [gpu_ns] = duration?;
-        Ok((gpu_ns, Some(samples)))
+        Ok((duration?, Some(samples)))
     }
 
     fn submit_temporal(
@@ -324,6 +394,8 @@ impl WgpuOffscreen {
         timed: bool,
     ) -> Result<Option<(wgpu::SubmissionIndex, u8)>> {
         self.last_lighting_timings = None;
+        self.last_temporal_lighting = None;
+        self.last_visibility_timings = None;
         self.ray_shadows_active = false;
         let result = (|| {
             ensure!(
@@ -338,7 +410,10 @@ impl WgpuOffscreen {
                 width: self.size.width,
                 height: self.size.height,
             };
-            let Some(prepared) = self.temporal.prepare(&mut self.render, extent, request)? else {
+            let prepare_start = timed.then(Instant::now);
+            let prepared = self.temporal.prepare(&mut self.render, extent, request)?;
+            self.renderer_prepare_time = prepare_start.map(|start| start.elapsed());
+            let Some(prepared) = prepared else {
                 return Ok(None);
             };
             zeph_profile::scope!("wgpu offscreen temporal encode and submit");
@@ -393,10 +468,14 @@ impl WgpuOffscreen {
             width: self.size.width,
             height: self.size.height,
         };
+        let prepare_start = (!pixels && timed).then(Instant::now);
         match &mut self.raster {
             RasterTarget::Scene(_) => self.render.prepare_offscreen(extent, frame)?,
             RasterTarget::Ascii(pass) => pass.prepare(&mut self.render, extent, frame)?,
         }
+        self.renderer_prepare_time = prepare_start.map(|start| start.elapsed());
+        let encode_start = (!pixels && timed && self.render.visibility.upload_diagnostic.is_some())
+            .then(Instant::now);
         let submission = gpu_errors(
             &self.render.device,
             "submitting wgpu offscreen draw",
@@ -448,6 +527,7 @@ impl WgpuOffscreen {
             },
         )??;
         self.render.commit_frame(frame, false);
+        self.encode_submit_time = encode_start.map(|start| start.elapsed());
         Ok(submission)
     }
 

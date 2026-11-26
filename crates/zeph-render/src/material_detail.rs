@@ -105,7 +105,23 @@ fn build_tangents(mesh: &Mesh, imported: bool) -> Vec<[f32; 4]> {
         .map(|primitive| primitive.indices.len())
         .sum();
     let mut directions = Vec::with_capacity(count);
-    for primitive in mesh.primitives() {
+    for (index, primitive) in mesh.primitives().iter().enumerate() {
+        let normal_uses_primary = primitive
+            .uv_sets
+            .as_ref()
+            .is_none_or(|sets| sets.bindings[2] == 0);
+        if let Some(tangents) = mesh
+            .authored_tangents(index)
+            .filter(|_| imported || normal_uses_primary)
+        {
+            directions.extend(
+                primitive
+                    .indices
+                    .iter()
+                    .map(|&index| tangents[index as usize]),
+            );
+            continue;
+        }
         let uv_sets = primitive.uv_sets.as_ref().filter(|_| imported);
         append_tangents(primitive, uv_sets, &mut directions);
     }
@@ -267,5 +283,39 @@ mod tests {
         append_tangents(&primitive, Some(&sets), &mut imported);
         assert_eq!(primary, [[1., 0., 0., 1.]; 6]);
         assert_eq!(imported, [[0., 1., 0., -1.]; 6]);
+    }
+
+    #[test]
+    fn authored_tangents_follow_their_normal_map_coordinates() -> anyhow::Result<()> {
+        let uvs = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+        let mut separate = quad(uvs);
+        separate.uv_sets = Some(MeshUvSets {
+            bindings: [0, 0, 1, 0, 0],
+            additional: vec![vec![[0., 0.], [0., 1.], [1., 1.], [1., 0.]]],
+        });
+        let primary = quad(uvs);
+        let generated = quad(uvs);
+        let authored = [0., -1., 0., 1.];
+        let mesh = Mesh::new(vec![separate, primary, generated])?.with_authored_tangents(vec![
+            Some(vec![authored; 4]),
+            Some(vec![authored; 4]),
+            None,
+        ])?;
+        assert_eq!(
+            build_tangents(&mesh, false),
+            [[1., 0., 0., 1.]; 6]
+                .into_iter()
+                .chain([authored; 6])
+                .chain([[1., 0., 0., 1.]; 6])
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            build_tangents(&mesh, true),
+            [authored; 12]
+                .into_iter()
+                .chain([[1., 0., 0., 1.]; 6])
+                .collect::<Vec<_>>(),
+        );
+        Ok(())
     }
 }

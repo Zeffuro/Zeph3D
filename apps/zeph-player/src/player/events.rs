@@ -1,7 +1,7 @@
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::ActiveEventLoop,
+    event_loop::{ActiveEventLoop, ControlFlow},
     keyboard::{KeyCode, PhysicalKey},
     window::WindowId,
 };
@@ -14,11 +14,36 @@ use crate::input::is_player_key;
 use super::{Animation, Player, RecordedInput, as_extent, ui};
 
 impl ApplicationHandler for Player {
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if let Some((settings, output)) = self.settings.as_mut().zip(self.output.as_ref()) {
+            settings.expire(
+                &mut self.scene,
+                &self.args,
+                &output.window,
+                std::time::Instant::now(),
+            );
+            events.set_control_flow(
+                settings
+                    .deadline()
+                    .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+            );
+        }
+    }
+
     fn resumed(&mut self, events: &ActiveEventLoop) {
         self.suspended = false;
         if self.output.is_none() {
             match self.open_window(events) {
                 Ok(output) => {
+                    #[cfg(windows)]
+                    self.latency
+                        .set_ping_message(output.renderer.latency_message());
+                    if let Some(timings) = &mut self.timings {
+                        timings.set_reflex(output.renderer.reflex_mode());
+                    }
+                    if output.upscaling != zeph_render::settings::Upscaling::Off {
+                        self.temporal = crate::temporal::History::new(zeph_rhi::AntiAliasing::Taa);
+                    }
                     let scene = &self.project.scenes[self.scene.scene_index()];
                     self.audio.select(&self.project, scene);
                     if scene.audio().is_some() || self.recording.is_some() {

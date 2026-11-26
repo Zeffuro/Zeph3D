@@ -178,6 +178,64 @@ fn state_control(output: &egui::FullOutput, name: &str, lock: bool) -> egui::Pos
 }
 
 #[test]
+fn pointer_release_paints_the_committed_selection() -> Result<()> {
+    let session = workshop()?;
+    let scene = entity_scene(&session);
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(scene, vec![]);
+    let beacon = location(&output, "Beacon");
+    let left_marker = location(&output, "Left Marker");
+    let right_marker = location(&output, "Right Marker");
+    assert!(gui.click(scene, beacon).is_none());
+    let release = |gui: &mut Harness, point, modifiers| {
+        gui.draw(
+            scene,
+            vec![
+                egui::Event::PointerMoved(point),
+                button_with_modifiers(point, true, modifiers),
+            ],
+        );
+        let (command, output) =
+            gui.draw(scene, vec![button_with_modifiers(point, false, modifiers)]);
+        assert!(command.is_none());
+        output
+    };
+    let selection_fill = gui.context.global_style().visuals.selection.bg_fill;
+    let visual_state = |output: &egui::FullOutput, label| {
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                _ => None,
+            })
+            .expect("visible row text");
+        let filled = output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Rect(rect)
+                if rect.fill == selection_fill && rect.rect.contains(text.pos))
+        });
+        (text.fallback_color == ACCENT, filled)
+    };
+
+    let output = release(&mut gui, left_marker, egui::Modifiers::NONE);
+    assert_eq!(gui.browser.selected(), Some("left-marker"));
+    assert_eq!(visual_state(&output, "Beacon"), (false, false));
+    assert_eq!(visual_state(&output, "Left Marker"), (true, true));
+
+    let output = release(&mut gui, beacon, egui::Modifiers::COMMAND);
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    assert_eq!(visual_state(&output, "Beacon"), (true, true));
+    assert_eq!(visual_state(&output, "Left Marker"), (false, true));
+
+    let output = release(&mut gui, right_marker, egui::Modifiers::SHIFT);
+    assert_eq!(gui.browser.selected(), Some("right-marker"));
+    assert_eq!(visual_state(&output, "Beacon"), (false, true));
+    assert_eq!(visual_state(&output, "Left Marker"), (false, true));
+    assert_eq!(visual_state(&output, "Right Marker"), (true, true));
+    Ok(())
+}
+
+#[test]
 fn visibility_and_lock_controls_preserve_hierarchy_selection_rules() -> Result<()> {
     let mut session = workshop()?;
     let mut gui = Harness::default();

@@ -32,6 +32,88 @@ fn native_bloom_filters_hdr_highlights_and_resizes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a native wgpu adapter"]
+fn native_perspective_ao_is_invariant_to_clip_scaling() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut target = WgpuOffscreen::new_with_options(
+        Extent {
+            width: 161,
+            height: 97,
+        },
+        Options {
+            validation: true,
+            ..Default::default()
+        },
+    )?;
+    let quad = |left, right, half_height: f32, depth| {
+        [
+            [left, -half_height, depth],
+            [right, -half_height, depth],
+            [right, half_height, depth],
+            [left, -half_height, depth],
+            [right, half_height, depth],
+            [left, half_height, depth],
+        ]
+        .map(|position| LightingVertex {
+            position,
+            normal: [0.0, 0.0, 1.0],
+            ..Default::default()
+        })
+    };
+    let vertices = [quad(-4.25, 4.25, 4.25, -4.0), quad(0.0, 0.65, 1.2, -3.6)].concat();
+    let perspective: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, -1.0],
+        [0.0, 0.0, 0.1, 0.0],
+    ];
+    let frame = |scale| Frame {
+        clear: [0.0, 0.0, 0.0, 1.0],
+        vertices: &[],
+        material_details: &[],
+        material_uvs: &[],
+        draws: &[],
+        lighting: Some(LightingFrame {
+            environment: None,
+            vertices: &vertices,
+            uniforms: LightingUniforms {
+                camera_matrix: perspective.map(|column| column.map(|value| value * scale)),
+                sun: [0.0, 0.0, 1.0, 0.0],
+                ao: zeph_rhi::AoUniform {
+                    settings: [0.7, 4.0, 0.0, 0.0],
+                },
+                settings: [0.0, 0.0, 9.0, 0.0],
+                ..bytemuck::Zeroable::zeroed()
+            },
+        }),
+        visibility: None,
+    };
+    let base = target.draw_rgba8(frame(1.0))?;
+    let scaled = target.draw_rgba8(frame(8.0))?;
+    let contacts = base
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| (1..=245).contains(&pixel[0]))
+        .count();
+    let max_delta = base
+        .iter()
+        .zip(&scaled)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    println!(
+        "{}: {contacts} contact pixels and {max_delta} peak channel difference",
+        target.adapter_name()
+    );
+    assert!(contacts > 40, "missing AO contact pixels");
+    assert!(max_delta <= 1, "homogeneous clip scaling changed AO");
+    Ok(())
+}
+
 fn check_bloom(target: &mut WgpuOffscreen) -> Result<()> {
     let quad = |left, right, emission| {
         [

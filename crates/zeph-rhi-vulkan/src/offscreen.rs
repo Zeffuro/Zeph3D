@@ -1,4 +1,8 @@
-use std::{mem::ManuallyDrop, rc::Rc};
+use std::{
+    mem::ManuallyDrop,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -46,6 +50,7 @@ pub struct VulkanOffscreen {
     scene_format: vk::SurfaceFormatKHR,
     anti_aliasing: AntiAliasing,
     last_lighting_timings: Option<[f64; LIGHTING_PASSES]>,
+    renderer_prepare_time: Option<Duration>,
     failed: bool,
     timing: bool,
 }
@@ -154,6 +159,7 @@ impl VulkanOffscreen {
             scene_format,
             anti_aliasing,
             last_lighting_timings: None,
+            renderer_prepare_time: None,
             failed: false,
             timing: options.gpu_timing,
         })
@@ -207,6 +213,10 @@ impl VulkanOffscreen {
 
     pub fn last_lighting_timings(&self) -> Option<[f64; LIGHTING_PASSES]> {
         self.last_lighting_timings
+    }
+
+    pub fn renderer_prepare_time(&self) -> Option<Duration> {
+        self.renderer_prepare_time
     }
 
     /// Returns tightly packed sRGB RGBA8 pixels in row order from the top left.
@@ -271,10 +281,12 @@ impl VulkanOffscreen {
         zeph_profile::scope!("ash Vulkan offscreen frame");
         let resources = &mut *self.resources;
         resources.commands.wait()?;
+        self.renderer_prepare_time = None;
         if let Some(lighting) = &mut resources.lighting {
             lighting.on_wait(self.scene_extent, self.scene_format);
         }
         if let Some(frame) = frame.lighting {
+            let prepare_start = (self.timing && !pixels).then(Instant::now);
             if resources.lighting.is_none() {
                 resources.lighting = Some(Lighting::new(self.gpu.clone(), self.anti_aliasing)?);
             }
@@ -284,6 +296,7 @@ impl VulkanOffscreen {
                 frame,
                 environment_view,
             )?;
+            self.renderer_prepare_time = prepare_start.map(|start| start.elapsed());
         }
         let destination = if pixels {
             if resources.readback.is_none() {

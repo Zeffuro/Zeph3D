@@ -186,6 +186,29 @@ impl HdrResolve {
         );
     }
 
+    #[cfg(windows)]
+    pub(super) fn present_input(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        destination: &wgpu::TextureView,
+    ) {
+        let group = bind(
+            device,
+            &self.present,
+            "HDR temporal opaque color",
+            &[texture(4, source)],
+        );
+        fullscreen(
+            encoder,
+            "HDR temporal opaque color",
+            (&self.present, &group),
+            destination,
+            None,
+        );
+    }
+
     pub(super) fn present(
         &self,
         encoder: &mut wgpu::CommandEncoder,

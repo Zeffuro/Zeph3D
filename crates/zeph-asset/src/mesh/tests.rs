@@ -244,3 +244,81 @@ fn migrates_the_shipped_v1_beacon() -> Result<()> {
     assert_eq!(Mesh::decode(&migrated)?, mesh);
     Ok(())
 }
+
+#[test]
+fn authored_tangent_payload_preserves_mixed_channels_and_rejects_malformed_data() -> Result<()> {
+    let asset = Asset::decode(include_bytes!(
+        "../../../../projects/showcase/assets/mesh/beacon.zasset"
+    ))?;
+    let mesh = || Mesh::decode(&asset);
+    let geometry = mesh()?.encode_payload();
+    let count = mesh()?.primitives()[0].vertices.len();
+    let mut channel = vec![[1.0, 0.0, 0.0, -1.0]; count];
+    channel[1] = [0.0, 0.9996, 0.0, 1.0];
+    let with_tangents = mesh()?.with_authored_tangents(vec![Some(channel.clone()), None])?;
+    let version = Mesh::AUTHORED_TANGENTS_SCHEMA_VERSION;
+    let decode = |payload: &[u8]| {
+        let bytes = encode(&asset.id, AssetKind::Mesh, version, &[], payload)?;
+        Mesh::decode(&Asset::decode(&bytes)?)
+    };
+
+    let payload = with_tangents.encode_payload();
+    let channel_offset = size_of::<u16>() + geometry.len();
+    assert_eq!(with_tangents.schema_version(), version);
+    assert_eq!(&payload[..2], &Mesh::SCHEMA_VERSION.to_le_bytes());
+    assert_eq!(&payload[2..channel_offset], geometry);
+    assert_eq!(payload[channel_offset], 1);
+    assert_eq!(
+        payload[channel_offset + 1 + count * size_of::<[f32; 4]>()],
+        0
+    );
+    let decoded = decode(&payload)?;
+    assert_eq!(decoded, with_tangents);
+    assert_eq!(decoded.authored_tangents(0), Some(channel.as_slice()));
+    assert_eq!(decoded.authored_tangents(1), None);
+    assert_eq!(decoded.authored_tangents(2), None);
+    assert_eq!(decoded.encode_payload(), payload);
+
+    assert!(mesh()?.with_authored_tangents(vec![]).is_err());
+    assert!(mesh()?.with_authored_tangents(vec![None, None]).is_err());
+    assert!(
+        mesh()?
+            .with_authored_tangents(vec![Some(vec![[1.0, 0.0, 0.0, 1.0]]), None])
+            .is_err()
+    );
+    assert!(decode(&payload[..payload.len() - 2]).is_err());
+    assert!(decode(&[&payload[..channel_offset], &[0, 0]].concat()).is_err());
+    for contained in [
+        1,
+        Mesh::SIDEDNESS_SCHEMA_VERSION,
+        Mesh::LOD_SCHEMA_VERSION,
+        version,
+    ] {
+        let mut malformed = payload.clone();
+        malformed[..2].copy_from_slice(&contained.to_le_bytes());
+        assert!(decode(&malformed).is_err());
+    }
+    let mut malformed = payload.clone();
+    malformed[channel_offset] = 2;
+    assert!(
+        decode(&malformed)
+            .unwrap_err()
+            .to_string()
+            .contains("tangent channel flag")
+    );
+    let stride = size_of::<f32>();
+    for (component, invalid) in [(0, 0.0_f32), (0, f32::NAN), (0, f32::INFINITY), (3, 0.9996)] {
+        let mut channel = channel.clone();
+        channel[0][component] = invalid;
+        assert!(
+            mesh()?
+                .with_authored_tangents(vec![Some(channel), None])
+                .is_err()
+        );
+        let mut malformed = payload.clone();
+        let start = channel_offset + 1 + component * stride;
+        malformed[start..start + stride].copy_from_slice(&invalid.to_le_bytes());
+        assert!(decode(&malformed).is_err());
+    }
+    Ok(())
+}

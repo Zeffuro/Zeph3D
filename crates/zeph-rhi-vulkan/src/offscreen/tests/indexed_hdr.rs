@@ -25,6 +25,11 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
         [panel(-0.75, 1.0), panel(-1.0, -0.75)].concat(),
         vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
     )?;
+    let grouped = VisibilityMesh::new_authored(
+        [panel(-0.75, 1.0), panel(-1.0, -0.75)].concat(),
+        vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+        vec![vec![6, 6]],
+    )?;
     let receiver = VisibilityInstance {
         center_half_size: [0.0, 0.0, 0.25, 0.95],
         color: [1.0; 4],
@@ -236,6 +241,47 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
             assert_eq!(
                 target.draw_rgba8(frame(&only_receiver, &masked, narrowed))?,
                 narrower
+            );
+        }
+
+        let grouped_frame = |active, draws, mode| Frame {
+            visibility: Some(VisibilityFrame::with_mesh(view, &grouped, active)),
+            ..frame(active, draws, mode)
+        };
+        let partitioned = ResidentVisibilityInstances::new_partitioned_authored_groups(
+            vec![vec![receiver, caster]],
+            [1],
+        )?;
+        let departed = partitioned.with_moved_instances(vec![receiver, excluded])?;
+        let full = ResidentVisibilityInstances::new_authored_groups(vec![vec![receiver, caster]])?;
+        let full_departed =
+            ResidentVisibilityInstances::new_authored_groups(vec![vec![receiver, excluded]])?;
+        for (face, mode) in [(2, local(true)), (7, local(false))] {
+            let baseline = target.draw_rgba8(grouped_frame(&full, &masked, mode))?;
+            let fallback = target.draw_rgba8(grouped_frame(&full_departed, &masked, mode))?;
+            assert_ne!(baseline, fallback);
+            assert_eq!(
+                target.draw_rgba8(grouped_frame(&partitioned, &masked, mode))?,
+                baseline
+            );
+            assert_eq!(binding(&target, face).unwrap().1, 1);
+            assert_eq!(
+                target.draw_rgba8(grouped_frame(&partitioned, &masked, mode))?,
+                baseline
+            );
+            assert_eq!(target.last_lighting_timings().unwrap()[5], 0.0);
+            assert_eq!(
+                target.draw_rgba8(grouped_frame(&departed, &masked, mode))?,
+                fallback
+            );
+            assert!(binding(&target, face).is_none());
+            assert!(target.last_lighting_timings().unwrap()[5] > 0.0);
+            let replaced_material =
+                target.draw_rgba8(grouped_frame(&partitioned, &opaque, mode))?;
+            assert_ne!(baseline, replaced_material);
+            assert_eq!(
+                target.draw_rgba8(grouped_frame(&full, &opaque, mode))?,
+                replaced_material
             );
         }
 

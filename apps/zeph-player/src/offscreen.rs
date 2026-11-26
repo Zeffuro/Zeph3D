@@ -21,20 +21,62 @@ impl Offscreen {
                 args.graphics,
             )?)));
         }
-        Self::open(args.backend, extent, args.graphics, false)
+        let mut target = Self::open(args.backend, extent, args.graphics, false)?;
+        if let (Some(force_dense), Self::Wgpu(wgpu)) =
+            (args.visibility_upload_diagnostic, &mut target)
+        {
+            anyhow::ensure!(
+                args.graphics.anti_aliasing == AntiAliasing::Off,
+                "visibility upload diagnostics require AA off"
+            );
+            wgpu.diagnose_visibility_uploads(force_dense);
+        }
+        Ok(target)
     }
 
     pub fn report_ray_shadows(&self, args: &Args) {
-        if args.ray_shadows
-            && let Self::Wgpu(target) = self
-        {
-            let status = if target.ray_shadows_active() {
+        if args.ray_shadows {
+            let status = if self.ray_shadows_active() {
                 "active"
             } else {
                 "raster fallback"
             };
             println!("Ray shadows: {status}");
         }
+    }
+
+    pub fn ray_shadows_active(&self) -> bool {
+        matches!(self, Self::Wgpu(target) if target.ray_shadows_active())
+    }
+
+    pub fn renderer_prepare_time(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Wgpu(target) => target.renderer_prepare_time(),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::Vulkan(target) => target.renderer_prepare_time(),
+        }
+    }
+
+    pub fn last_visibility_timings(&self) -> Option<[f64; 2]> {
+        match self {
+            Self::Wgpu(target) => target.last_visibility_timings(),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::Vulkan(_) => None,
+        }
+    }
+
+    pub fn record_upload_diagnostic(&self, scopes: &mut crate::timings::Scopes) -> Result<()> {
+        if let Self::Wgpu(target) = self {
+            if let Some((cpu, mode)) = target.visibility_upload_sample() {
+                scopes.cpu_visibility_upload_ns = Some(cpu.as_nanos().try_into()?);
+                scopes.visibility_upload = Some(mode);
+            }
+            if let Some((encode, complete)) = target.frame_completion_timings() {
+                scopes.cpu_encode_submit_ns = Some(encode.as_nanos().try_into()?);
+                scopes.cpu_timestamp_completion_ns = Some(complete.as_nanos().try_into()?);
+            }
+        }
+        Ok(())
     }
 
     pub fn new_with_ascii_depth(
@@ -166,6 +208,16 @@ impl Offscreen {
             Self::Wgpu(target) => target.last_lighting_timings(),
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             Self::Vulkan(target) => target.last_lighting_timings(),
+        }
+    }
+
+    pub fn record_lighting_timings(&self, scopes: &mut crate::timings::Scopes) {
+        if let Self::Wgpu(target) = self
+            && let Some(lighting) = target.last_temporal_lighting()
+        {
+            scopes.record_lighting(lighting);
+        } else {
+            scopes.gpu_lighting_pass_ns = self.last_lighting_timings();
         }
     }
 }

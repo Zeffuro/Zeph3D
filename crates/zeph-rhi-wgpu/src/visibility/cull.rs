@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, ensure};
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
@@ -91,6 +94,11 @@ pub(crate) struct Culler {
 pub(crate) enum InstanceUpdate {
     Dense(BufferUpdate),
     Translated(BufferUpdate),
+}
+
+pub(crate) struct UploadDiagnostic {
+    pub force_dense: bool,
+    pub sample: Option<(Duration, &'static str)>,
 }
 
 impl Culler {
@@ -234,13 +242,13 @@ impl Culler {
                     || MixedLodCull::new(device, &self.view, &self.instances, self.capacity),
                 )?));
             }
-            return self.mixed_lods.as_mut().unwrap().prepare(
-                device,
-                queue,
-                batch,
-                draws,
-                &self.indirect,
-            );
+            let mixed_lods = self.mixed_lods.as_mut().unwrap();
+            if let Some(translation) = &self.translation
+                && self.translation_pending.load(Ordering::Relaxed)
+            {
+                mixed_lods.prepare_translation(device, &self.view, &self.instances, translation)?;
+            }
+            return mixed_lods.prepare(device, queue, batch, draws, &self.indirect);
         }
         if self.mixed.is_none() {
             self.mixed = Some(gpu_errors(
@@ -376,6 +384,7 @@ impl Culler {
         queue: &wgpu::Queue,
         batch: VisibilityFrame<'_>,
         classify_draws: bool,
+        diagnostic: Option<&mut UploadDiagnostic>,
     ) -> Result<(InstanceUpdate, bool)> {
         let count = batch.instance_count();
         assert!(count <= self.capacity);
@@ -422,13 +431,22 @@ impl Culler {
         let small_mixed_lods = mixed
             && levels > 1
             && count * size_of::<VisibilityInstance>() <= SMALL_MIXED_LOD_UPLOAD_BYTES;
-        let instances_update = self.write_instances(
-            device,
-            queue,
-            batch,
-            resident,
-            classify_draws && !small_mixed_lods,
-        )?;
+        let allow_translation = classify_draws
+            && !small_mixed_lods
+            && !diagnostic
+                .as_ref()
+                .is_some_and(|diagnostic| diagnostic.force_dense);
+        let upload_started = diagnostic.as_ref().map(|_| Instant::now());
+        let instances_update =
+            self.write_instances(device, queue, batch, resident, allow_translation)?;
+        if let Some((diagnostic, upload_started)) = diagnostic.zip(upload_started) {
+            let mode = match instances_update {
+                InstanceUpdate::Dense(BufferUpdate::Upload) => "dense",
+                InstanceUpdate::Translated(_) => "translated",
+                InstanceUpdate::Dense(_) => "reuse_or_empty",
+            };
+            diagnostic.sample = Some((upload_started.elapsed(), mode));
+        }
         let index_count = index_count(batch) as u32;
         let index_count_uploaded = self.index_count != index_count;
         if index_count_uploaded {

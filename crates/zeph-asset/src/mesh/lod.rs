@@ -108,12 +108,8 @@ impl Mesh {
 
     pub fn with_lods(mut self, levels: Vec<MeshLod>) -> Result<Self> {
         let level_bytes = validated_bytes(&self.primitives, &levels)?;
-        let material_bytes = self
-            .imported_materials
-            .as_ref()
-            .map_or(Ok(0), |materials| materials.encoded_bytes())?;
         ensure!(
-            self.geometry_bytes() + material_bytes + level_bytes <= crate::MAX_FILE_BYTES,
+            self.encoded_base_bytes()? + level_bytes <= crate::MAX_FILE_BYTES,
             "mesh with LODs exceeds the payload size limit"
         );
         self.lods = levels;
@@ -122,24 +118,37 @@ impl Mesh {
 
     pub fn lod_variant(&self, index: usize) -> Option<Self> {
         let level = self.lods.get(index)?;
+        let mut authored_tangents = Vec::with_capacity(self.authored_tangents.len());
+        let primitives = self
+            .primitives
+            .iter()
+            .zip(&level.indices)
+            .enumerate()
+            .map(|(index, (primitive, indices))| {
+                let (primitive, order) = compact(primitive, indices);
+                if !self.authored_tangents.is_empty() {
+                    authored_tangents.push(
+                        self.authored_tangents(index)
+                            .map(|channel| order.iter().map(|&index| channel[index]).collect()),
+                    );
+                }
+                primitive
+            })
+            .collect();
         Some(Self {
             bounds: self.bounds,
-            primitives: self
-                .primitives
-                .iter()
-                .zip(&level.indices)
-                .map(|(primitive, indices)| compact(primitive, indices))
-                .collect(),
+            primitives,
             imported_materials: self.imported_materials.as_ref().map(Arc::clone),
             shared_texture_dependencies: Arc::clone(&self.shared_texture_dependencies),
             has_sidedness: self.has_sidedness,
             has_separate_uvs: self.has_separate_uvs,
+            authored_tangents,
             lods: Vec::new(),
         })
     }
 }
 
-fn compact(source: &MeshPrimitive, indices: &[u32]) -> MeshPrimitive {
+fn compact(source: &MeshPrimitive, indices: &[u32]) -> (MeshPrimitive, Vec<usize>) {
     let mut map = vec![u32::MAX; source.vertices.len()];
     let mut order = Vec::new();
     let mut remap = |index: usize| {
@@ -166,7 +175,7 @@ fn compact(source: &MeshPrimitive, indices: &[u32]) -> MeshPrimitive {
     for index in extremes.into_iter().flatten() {
         remap(index);
     }
-    MeshPrimitive {
+    let primitive = MeshPrimitive {
         vertices: order
             .iter()
             .map(|&source_index| source.vertices[source_index])
@@ -187,7 +196,8 @@ fn compact(source: &MeshPrimitive, indices: &[u32]) -> MeshPrimitive {
                 })
                 .collect(),
         }),
-    }
+    };
+    (primitive, order)
 }
 
 #[cfg(test)]
@@ -254,6 +264,75 @@ mod tests {
         malformed = payload;
         malformed[first_index..first_index + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&malformed, version).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn authored_tangents_follow_lod_vertex_compaction() -> Result<()> {
+        let legacy = Asset::decode(include_bytes!(
+            "../../../../projects/showcase/assets/mesh/lod-panel.zasset"
+        ))?;
+        let mesh = Mesh::decode(&legacy)?;
+        assert_eq!(mesh.encode_payload(), legacy.payload);
+        let channels = mesh
+            .primitives()
+            .iter()
+            .map(|primitive| {
+                Some(
+                    (0..primitive.vertices.len())
+                        .map(|i| {
+                            let angle = i as f32 * 0.01;
+                            [angle.cos(), angle.sin(), 0.0, -1.0]
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let mesh = mesh.with_authored_tangents(channels)?;
+        let decode = |mesh: &Mesh| {
+            let bytes = encode(
+                &legacy.id,
+                AssetKind::Mesh,
+                mesh.schema_version(),
+                &legacy.dependencies,
+                &mesh.encode_payload(),
+            )?;
+            Mesh::decode(&Asset::decode(&bytes)?)
+        };
+        assert_eq!(mesh.schema_version(), Mesh::LOD_SCHEMA_VERSION);
+        let payload = mesh.encode_payload();
+        assert_eq!(
+            &payload[..2],
+            &Mesh::AUTHORED_TANGENTS_SCHEMA_VERSION.to_le_bytes()
+        );
+        assert_eq!(&payload[2..4], &legacy.payload[..2]);
+        assert_eq!(decode(&mesh)?, mesh);
+        for (index, level) in mesh.lods().iter().enumerate() {
+            let variant = mesh.lod_variant(index).unwrap();
+            assert_eq!(
+                variant.schema_version(),
+                Mesh::AUTHORED_TANGENTS_SCHEMA_VERSION
+            );
+            assert_eq!(decode(&variant)?, variant);
+            for (primitive, compact) in variant.primitives().iter().enumerate() {
+                let source_channel = mesh.authored_tangents(primitive).unwrap();
+                let compact_channel = variant.authored_tangents(primitive).unwrap();
+                assert_eq!(compact_channel.len(), compact.vertices.len());
+                for (&before, &after) in level.indices[primitive].iter().zip(&compact.indices) {
+                    assert_eq!(
+                        source_channel[before as usize],
+                        compact_channel[after as usize]
+                    );
+                }
+                for (&vertex, channel) in compact.vertices.iter().zip(compact_channel) {
+                    let source = source_channel
+                        .iter()
+                        .position(|tangent| tangent == channel)
+                        .unwrap();
+                    assert_eq!(vertex, mesh.primitives()[primitive].vertices[source]);
+                }
+            }
+        }
         Ok(())
     }
 }

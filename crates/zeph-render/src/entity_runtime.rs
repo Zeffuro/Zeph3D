@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
@@ -9,10 +9,33 @@ use zeph_scene::{EntityId, Runtime, Visual};
 
 use crate::{
     Project, ViewStyle,
+    components::attach_game_component,
     entity_scene::{EntityScene, EntityVisual},
     material_library::SurfaceMaterial,
     presenter::{EntitySkins, MeshSurfaces},
 };
+
+pub(super) fn attach_game_components(
+    runtime: &mut Runtime,
+    scene: &EntityScene,
+    ids: &HashMap<EntityId, String>,
+) -> Result<()> {
+    let mut installed = BTreeSet::new();
+    let mut runtime_ids = None;
+    for entity in &scene.entities {
+        for record in entity.components.game_components() {
+            let runtime_ids = runtime_ids.get_or_insert_with(|| {
+                ids.iter()
+                    .map(|(id, name)| (name.as_str(), *id))
+                    .collect::<HashMap<_, _>>()
+            });
+            let id = runtime_ids[entity.id.as_str()];
+            attach_game_component(runtime, id, record, &mut installed)
+                .with_context(|| format!("attach {:?} to {:?}", record.id(), entity.id))?;
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn spawn(
     runtime: &mut Runtime,

@@ -175,6 +175,7 @@ pub struct Menu {
     test_insets: Option<[f32; 4]>,
     confirm_return: Layer,
     recorded_input: Option<Vec<RecordedInput>>,
+    host_actions: Option<Vec<(Layer, u16)>>,
 }
 
 fn captures_actions(frame: &InputFrame) -> bool {
@@ -245,6 +246,10 @@ impl Menu {
             }
             if let Widget::Button { intent } = node.kind {
                 let expected = match intent {
+                    Intent::HostAction { id } => {
+                        ensure!(id != 0, "host action requires a nonzero ID");
+                        layer
+                    }
                     Intent::Pause => Layer::Hud,
                     Intent::Resume | Intent::OpenSettings => Layer::Pause,
                     Intent::AcceptSettings | Intent::CancelSettings | Intent::OpenConfirm => {
@@ -282,6 +287,7 @@ impl Menu {
             test_insets: None,
             confirm_return: Layer::Settings,
             recorded_input: None,
+            host_actions: None,
         };
         menu.update_widgets()?;
         Ok(menu)
@@ -301,6 +307,29 @@ impl Menu {
 
     pub fn set_hidden(&mut self, id: WidgetId, hidden: bool) -> Result<()> {
         self.ui.set_hidden(id, hidden)
+    }
+
+    pub fn set_disabled(&mut self, id: WidgetId, disabled: bool) -> Result<()> {
+        self.ui.set_disabled(id, disabled)
+    }
+
+    pub fn enable_host_actions(&mut self) {
+        self.host_actions.get_or_insert_with(Vec::new);
+    }
+
+    pub fn drain_host_actions(&mut self) -> Vec<(Layer, u16)> {
+        self.host_actions
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub fn request_confirmation(&mut self) -> Result<()> {
+        self.dispatch(Intent::OpenConfirm)
+    }
+
+    pub fn close_confirmation(&mut self) -> Result<()> {
+        self.dispatch(Intent::CancelConfirm)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -644,6 +673,12 @@ impl Menu {
     fn dispatch(&mut self, intent: Intent) -> Result<()> {
         let layer = self.ui.layer();
         match intent {
+            Intent::HostAction { id } => {
+                if let Some(actions) = &mut self.host_actions {
+                    ensure!(actions.len() < 16, "too many queued runtime UI actions");
+                    actions.push((layer, id));
+                }
+            }
             Intent::Pause if layer == Layer::Hud => self.ui.set_layer(Layer::Pause),
             Intent::Resume if layer == Layer::Pause => self.ui.set_layer(Layer::Hud),
             Intent::OpenSettings if layer == Layer::Pause => {

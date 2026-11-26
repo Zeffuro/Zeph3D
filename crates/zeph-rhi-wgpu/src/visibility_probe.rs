@@ -55,7 +55,7 @@ fn probe(
         "creating visibility probe resources",
         || Culler::new(&render.device, count.max(1)),
     )??;
-    culler.write(&render.device, &render.queue, batch, false)?;
+    culler.write(&render.device, &render.queue, batch, false, None)?;
     let mut compute_ns = Vec::with_capacity(samples);
     let mut completion_ns = Vec::with_capacity(samples);
     for pass in 0..warmups + samples {

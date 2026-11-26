@@ -12,6 +12,7 @@ mod tests;
 
 use pointer::PointerFrame;
 pub(super) use pointer::RowDrag;
+use row::RowFrame;
 
 enum RowAction {
     Select(String),
@@ -269,10 +270,14 @@ impl EntityEditor {
                 #[cfg(test)]
                 let drawn = visible.clone();
                 let mut action = None;
+                let mut frame = RowFrame {
+                    height: row_height,
+                    rename: &mut rename,
+                    pointer: pointer.as_mut(),
+                    paints: Vec::with_capacity(visible.len()),
+                };
                 for row in &self.tree.rows()[visible] {
-                    if let Some(event) =
-                        self.show_row(ui, scene, *row, row_height, &mut rename, pointer.as_mut())
-                    {
+                    if let Some(event) = self.show_row(ui, scene, *row, &mut frame) {
                         action = Some(event);
                     }
                 }
@@ -280,8 +285,9 @@ impl EntityEditor {
                 {
                     self.rows_drawn = drawn;
                 }
-                action
+                (action, frame.paints)
             });
+        let (row_action, paints) = output.inner;
         self.rename = rename;
         let action = if let Some(frame) = pointer {
             let result = frame.finish(ui, &self.tree, scene);
@@ -292,29 +298,35 @@ impl EntityEditor {
             if result.dragging {
                 result.action
             } else {
-                output.inner
+                row_action
             }
         } else {
-            output.inner
+            row_action
         };
+        match &action {
+            Some(RowAction::Select(id)) => {
+                let modifiers = ui.input(|input| input.modifiers);
+                self.select_row(scene, id, modifiers.command, modifiers.shift);
+            }
+            Some(RowAction::BeginRename(id)) => {
+                self.select_row(scene, id, false, false);
+                self.begin_rename(id.clone());
+            }
+            _ => {}
+        }
+        for row in paints {
+            row.paint(self);
+        }
         if let Some(action) = action {
             focus.request_focus();
             match action {
-                RowAction::Select(id) => {
-                    let modifiers = ui.input(|input| input.modifiers);
-                    self.select_row(scene, &id, modifiers.command, modifiers.shift);
-                }
+                RowAction::Select(_) | RowAction::BeginRename(_) | RowAction::EndRename => {}
                 RowAction::Toggle(node) => self.tree.toggle(node),
                 RowAction::AddChild(parent) => {
                     return Some(HierarchyAction::edit(EditCommand::CreateEntity {
                         scene: scene_id.to_owned(),
                         entity: self.new_entity(Some(parent)),
                     }));
-                }
-                RowAction::EndRename => {}
-                RowAction::BeginRename(id) => {
-                    self.select_row(scene, &id, false, false);
-                    self.begin_rename(id);
                 }
                 RowAction::Rename { entity, name } => {
                     return Some(HierarchyAction::edit(EditCommand::RenameEntity {

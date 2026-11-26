@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/zeph-editor", "apps/zeph-player", "crates/*", "tools/*"]
+members = ["apps/zeph-editor", "apps/zeph-player", "crates/*", "projects/showcase/game", "tools/*"]
 resolver = "3"
 
 [workspace.package]
@@ -64,6 +64,7 @@ zeph-physics = { path = "crates/zeph-physics" }
 zeph-profile = { path = "crates/zeph-profile" }
 zeph-scene = { path = "crates/zeph-scene" }
 zeph-schedule = { path = "crates/zeph-schedule" }
+zeph-showcase-game = { path = "projects/showcase/game" }
 zeph-text = { path = "crates/zeph-text" }
 zeph-ui = { path = "crates/zeph-ui" }
 zeph-wasm = { path = "crates/zeph-wasm" }

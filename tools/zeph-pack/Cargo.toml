@@ -12,3 +12,4 @@ tempfile.workspace = true
 zeph-asset.workspace = true
 zeph-fs.workspace = true
 zeph-render.workspace = true
+zeph-showcase-game.workspace = true

@@ -24,6 +24,7 @@ struct Replay {
 
 impl Replay {
     fn new() -> anyhow::Result<Self> {
+        zeph_showcase_game::register()?;
         Ok(Self {
             editor: Editor::from_session(
                 EditSession::read_manifest(MANIFEST)?,
@@ -170,5 +171,24 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     );
     replay.editor.apply_edit(EditCommand::Undo {})?;
     assert_eq!(replay.editor.session.manifest_json()?, original);
+    Ok(())
+}
+
+#[test]
+fn game_owned_component_uses_generic_inspector_controls() -> anyhow::Result<()> {
+    let mut replay = Replay::new()?;
+    replay.click("Add Component");
+    replay.click("Patrol");
+    let output = replay.draw(vec![]);
+    assert!(position(&output, "Travel Speed").is_some());
+    assert!(position(&output, "Patrol Range").is_some());
+    replay.click("Enabled");
+    let records = &scene_entities(&replay.editor.session, SCENE)
+        .unwrap()
+        .entities[0]
+        .components;
+    let record = records.get("showcase/patrol").unwrap();
+    assert_eq!(record.version(), 2);
+    assert_eq!(record.fields()["enabled"], false);
     Ok(())
 }

@@ -44,6 +44,7 @@ impl TemporalTarget {
         timed: bool,
     ) -> Result<u8> {
         let timing = render.timing.as_ref().filter(|_| timed);
+        let frame = prepared.frame();
         if let Some(timing) = timing {
             timing.begin_interval(encoder);
         }
@@ -54,7 +55,16 @@ impl TemporalTarget {
             output,
         )?;
         if let Some(timing) = timing {
-            timing.end_interval(encoder);
+            if let Some(lighting) = frame.lighting {
+                timing.resolve_lighting_frame(
+                    encoder,
+                    lighting,
+                    render.uses_visibility_compute(frame),
+                    true,
+                );
+            } else {
+                timing.end_interval(encoder);
+            }
         }
         Ok(samples.samples)
     }

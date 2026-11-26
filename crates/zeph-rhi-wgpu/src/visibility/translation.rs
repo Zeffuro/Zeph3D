@@ -115,6 +115,10 @@ impl TranslationFill {
         self.dispatch(&mut pass, count);
     }
 
+    pub(super) fn inputs(&self) -> [&wgpu::Buffer; 3] {
+        [&self.parameters, &self.base, &self.signs]
+    }
+
     pub(super) fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, count: usize) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);

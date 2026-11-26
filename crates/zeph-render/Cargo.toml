@@ -16,6 +16,7 @@ blake3.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 zeph-asset.workspace = true
 zeph-input.workspace = true
 zeph-gameplay.workspace = true

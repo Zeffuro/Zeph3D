@@ -23,7 +23,7 @@ impl RenderDevice {
             return false;
         };
         let limits = self.device.limits();
-        batch.has_motion_slots()
+        (batch.has_motion_slots() || batch.has_camera_distances())
             && has_solid_ranges(frame.draws)
             && limits.max_bindings_per_bind_group >= 6
             && limits.max_storage_buffers_per_shader_stage
@@ -44,6 +44,7 @@ impl RenderDevice {
         &self,
         frame: Frame<'_>,
         previous: &[VisibilityInstance],
+        previous_eye: &[f32; 4],
         previous_lod_view: Option<VisibilityLodView>,
         visualize_motion: bool,
         poses: &mut Vec<[f32; 4]>,
@@ -53,6 +54,7 @@ impl RenderDevice {
             poses.extend(previous.iter().map(|instance| instance.center_half_size));
         } else {
             let batch = frame.visibility.unwrap();
+            let resident = batch.resident_instances();
             if let Some(((old_view, new_view), mesh)) = previous_lod_view
                 .zip(batch.lod_view())
                 .zip(batch.mesh())
@@ -109,7 +111,10 @@ impl RenderDevice {
                     .as_ref()
                     .map_or(0, |select| select(&current[id]));
                 // Zero half-size denotes an instance with incompatible topology history.
-                if before == after {
+                if before == after
+                    && resident
+                        .is_none_or(|resident| resident.camera_distance_visible(id, previous_eye))
+                {
                     previous[id].center_half_size
                 } else {
                     [0.0; 4]

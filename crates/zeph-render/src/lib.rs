@@ -25,14 +25,17 @@ mod project_meshes;
 mod recipe;
 mod recipe_package;
 mod runtime_ui;
+pub use runtime_ui::PlayerSettingsLabels;
 mod scene_2d;
 mod scene_audio;
+mod scene_documents;
 mod scene_gameplay;
 mod scene_lighting;
 mod scene_physics;
 mod scene_plugin;
 mod scene_scripted;
 mod scene_visibility;
+pub mod settings;
 mod skinned;
 mod terrain;
 mod trial_view;
@@ -100,6 +103,7 @@ use runtime_ui::UiRoot;
 pub use runtime_ui::{read_runtime_ui_asset, read_runtime_ui_asset_in, runtime_ui_relative_path};
 use scene_2d::Scene2d;
 pub use scene_audio::SceneAudio;
+pub use scene_documents::{PreparedManifest, SceneDocuments};
 pub use scene_lighting::{
     AmbientOcclusionSettings, BloomSettings, FogSettings, GradeSettings, HdrSettings,
     HeightFogSettings, LightingEnvironment, LightingOverrides, LightingView, LocalLight,
@@ -129,9 +133,16 @@ pub struct Project {
     version: u32,
     pub title: String,
     default_scene: String,
+    #[serde(default)]
     pub scenes: Vec<Scene>,
+    #[serde(default, skip_serializing)]
+    scene_files: Option<Vec<scene_documents::SceneFile>>,
+    #[serde(skip)]
+    scene_documents: scene_documents::SceneDocuments,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_bindings: Option<zeph_input::ActionMap>,
+    #[serde(default, skip_serializing_if = "settings::SettingsPatch::is_empty")]
+    settings: settings::SettingsPatch,
     #[serde(default, skip_serializing_if = "PrefabLibrary::is_empty")]
     prefabs: PrefabLibrary,
     #[serde(
@@ -284,6 +295,10 @@ enum Geometry {
 }
 
 impl Project {
+    pub fn default_settings(&self) -> &settings::SettingsPatch {
+        &self.settings
+    }
+
     pub fn load(directory: &Path) -> Result<Self> {
         Self::load_manifest(&directory.join("project.json"))
     }
@@ -298,7 +313,7 @@ impl Project {
     }
 
     pub(crate) fn read_with_assets(directory: &Path, reader: impl std::io::Read) -> Result<Self> {
-        let mut project = Self::read_manifest(reader)?;
+        let mut project = Self::read_manifest_from(directory, reader)?;
         let directory = directory.join("assets");
         let assets = CookedAssetDir::open(&directory)?;
         let runtime_assets = RuntimeAssetDir::open(&directory)?;
@@ -362,12 +377,31 @@ impl Project {
     }
 
     pub fn read_manifest(reader: impl std::io::Read) -> Result<Self> {
+        Self::read_manifest_with_root(None, reader)
+    }
+
+    pub fn read_manifest_from(directory: &Path, reader: impl std::io::Read) -> Result<Self> {
+        Self::read_manifest_with_root(Some(directory), reader)
+    }
+
+    fn read_manifest_with_root(
+        directory: Option<&Path>,
+        reader: impl std::io::Read,
+    ) -> Result<Self> {
         let mut project: Self = serde_json::from_reader(reader)?;
         ensure!(
             project.version == 1,
             "unsupported project version {}",
             project.version
         );
+        if let Some(files) = project.scene_files.take() {
+            ensure!(
+                project.scenes.is_empty(),
+                "use either inline scenes or scene_files"
+            );
+            let directory = directory.context("scene_files require a project directory")?;
+            (project.scenes, project.scene_documents) = scene_documents::read(directory, files)?;
+        }
         ensure!(!project.title.trim().is_empty(), "project title is empty");
         if let Some(map) = &project.input_bindings {
             map.validate().context("validate project input bindings")?;
@@ -422,6 +456,9 @@ impl Project {
             project.validate_scene_ui(id, document)?;
         }
         project.validate_entity_scene_assets()?;
+        project
+            .scene_documents
+            .record_validated_scenes(&project.scenes)?;
         Ok(project)
     }
 
@@ -561,6 +598,11 @@ impl Project {
             );
             if let Some((hud, kind)) = ui.combat_hud() {
                 hud.validate(document, kind)
+                    .with_context(|| format!("scene {:?}", scene.id))?;
+            }
+            if let Some(labels) = ui.player_settings {
+                labels
+                    .validate(document)
                     .with_context(|| format!("scene {:?}", scene.id))?;
             }
             if let Some(entities) = scene.entities() {
@@ -762,6 +804,20 @@ impl Scene {
             || self.character().is_some()
             || self.navigation().is_some()
             || self.duel().is_some()
+            || self.player_settings_labels().is_some()
+    }
+
+    pub fn supports_replay(&self) -> bool {
+        self.uses_action_input() || self.has_game_components()
+    }
+
+    pub fn has_game_components(&self) -> bool {
+        self.entities()
+            .is_some_and(EntityScene::has_game_components)
+    }
+
+    pub fn player_settings_labels(&self) -> Option<PlayerSettingsLabels> {
+        self.runtime_ui.as_ref()?.player_settings
     }
 
     pub fn navigation(&self) -> Option<&NavigationSettings> {

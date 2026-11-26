@@ -7,6 +7,7 @@ mod input;
 mod offscreen;
 mod overview;
 mod player;
+mod preferences;
 mod replay;
 mod temporal;
 mod textures;
@@ -16,7 +17,6 @@ use std::{process::ExitCode, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use args::{Args, Capture};
-use winit::event_loop::EventLoop;
 use zeph_render::{Project, SceneRenderer, SceneTextureCache};
 use zeph_rhi::{Extent, TextureSlots};
 
@@ -31,7 +31,8 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let Some(args) = Args::parse(std::env::args_os().skip(1))? else {
+    zeph_showcase_game::register()?;
+    let Some(mut args) = Args::parse(std::env::args_os().skip(1))? else {
         println!("{}", args::HELP);
         #[cfg(all(feature = "gameplay-reload", debug_assertions))]
         println!("\n{}", args::GAMEPLAY_HELP);
@@ -68,6 +69,7 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    args.resolve_settings(&project)?;
     let playback = args
         .input_replay
         .as_deref()
@@ -88,7 +90,7 @@ fn run() -> Result<()> {
         project.scene_index(args.scene.as_deref())?
     };
     let mut player = player::Player::new(args, project, scene)?;
-    EventLoop::new()?.run_app(&mut player)?;
+    player.run_event_loop()?;
     player.finish()
 }
 
@@ -155,10 +157,8 @@ fn check_project(project: &Project) -> Result<()> {
                     let batch = frame
                         .visibility
                         .context("missing scene visibility instances")?;
-                    let visible = batch
-                        .instances()
-                        .iter()
-                        .filter(|instance| batch.view.contains(instance))
+                    let visible = (0..batch.instance_count())
+                        .filter(|&slot| batch.camera_contains(slot))
                         .count();
                     Ok(format!(
                         "{visible}/{} visibility instances",

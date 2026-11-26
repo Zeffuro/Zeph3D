@@ -1,13 +1,21 @@
 use eframe::egui;
-use zeph_render::{Project, editing::EditCommand};
+use zeph_render::{
+    Project,
+    editing::EditCommand,
+    settings::{Capabilities, ResolvedSettings, SettingsLayers, SettingsPatch},
+};
 
 use super::Editor;
+
+mod player;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Category {
     #[default]
     General,
     InputMap,
+    Player,
+    Preview,
 }
 
 #[derive(Default)]
@@ -17,6 +25,7 @@ pub(super) struct ProjectSettings {
     committed_name: String,
     draft_name: String,
     scene_query: String,
+    preview_graphics: SettingsPatch,
 }
 
 impl Editor {
@@ -37,29 +46,35 @@ impl Editor {
             &query,
             "input map actions bindings keyboard gamepad rebind restore defaults",
         );
-        let mut category = match (general, input_map) {
-            (false, false) => {
-                ui.weak("No matching project settings");
-                return;
-            }
-            (true, false) => Category::General,
-            (false, true) => Category::InputMap,
-            (true, true) => settings.category,
+        let player = matches_query(
+            &query,
+            "player display window mode windowed borderless resolution graphics anti aliasing taa fxaa msaa ambient occlusion ssao fog bloom",
+        );
+        let preview = matches_query(
+            &query,
+            "viewport preview graphics ambient occlusion ssao fog bloom",
+        );
+        let categories = [
+            (Category::General, "General", general),
+            (Category::InputMap, "Input Map", input_map),
+            (Category::Player, "Player", player),
+            (Category::Preview, "Viewport Preview", preview),
+        ];
+        let Some((fallback, _, _)) = categories.iter().find(|(_, _, available)| *available) else {
+            ui.weak("No matching project settings");
+            return;
         };
+        let mut category = categories
+            .iter()
+            .find_map(|&(category, _, available)| {
+                (available && category == settings.category).then_some(category)
+            })
+            .unwrap_or(*fallback);
         ui.horizontal_wrapped(|ui| {
-            if general
-                && ui
-                    .selectable_value(&mut category, Category::General, "General")
-                    .clicked()
-            {
-                settings.category = category;
-            }
-            if input_map
-                && ui
-                    .selectable_value(&mut category, Category::InputMap, "Input Map")
-                    .clicked()
-            {
-                settings.category = category;
+            for (choice, label, available) in categories {
+                if available && ui.selectable_value(&mut category, choice, label).clicked() {
+                    settings.category = category;
+                }
             }
         });
         ui.separator();
@@ -89,6 +104,47 @@ impl Editor {
                 }
             }
             Category::InputMap => self.input_panel(ui),
+            Category::Player => {
+                let defaults = *self.session.project().default_settings();
+                let draft = ui
+                    .add_enabled_ui(editable, |ui| player::panel(ui, defaults))
+                    .inner;
+                if draft != defaults {
+                    self.execute(EditCommand::SetProjectSettings { settings: draft });
+                }
+            }
+            Category::Preview => {
+                let project = self.session.project();
+                let capabilities = project
+                    .scene_index(Some(&self.selected))
+                    .ok()
+                    .map(|index| Capabilities::for_scene(&project.scenes[index]))
+                    .unwrap_or_default();
+                let before = settings.preview_graphics;
+                ui.weak("Applies to the editing viewport for this project session.");
+                ui.add_enabled_ui(editable, |ui| {
+                    player::effects(
+                        ui,
+                        &mut settings.preview_graphics,
+                        SettingsLayers {
+                            project: Some(project.default_settings()),
+                            ..Default::default()
+                        }
+                        .effective(),
+                        Some(capabilities),
+                    );
+                    if ui
+                        .add_enabled(
+                            !settings.preview_graphics.is_empty(),
+                            egui::Button::new("Clear preview overrides"),
+                        )
+                        .clicked()
+                    {
+                        settings.preview_graphics = SettingsPatch::default();
+                    }
+                });
+                self.preview_pending |= before != settings.preview_graphics;
+            }
         }
     }
 
@@ -99,6 +155,15 @@ impl Editor {
 }
 
 impl ProjectSettings {
+    pub(super) fn preview_settings(&self, project: &Project) -> ResolvedSettings {
+        SettingsLayers {
+            project: Some(project.default_settings()),
+            preview: Some(&self.preview_graphics),
+            ..Default::default()
+        }
+        .effective()
+    }
+
     fn project_name(&mut self, ui: &mut egui::Ui, committed: &str) -> Option<String> {
         if ui.is_enabled() && self.committed_name != committed {
             committed.clone_into(&mut self.committed_name);

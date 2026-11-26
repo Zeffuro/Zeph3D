@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     AlphaMode, Draw, Frame, ResidentVisibilityInstances, VisibilityGroupRanges, VisibilityInstance,
-    VisibilityMesh,
+    VisibilityMesh, VisibilityView,
 };
 
 pub const MAX_INDEXED_BLEND_INSTANCES: usize = 1_048_576;
@@ -27,7 +27,11 @@ pub struct IndexedBlendRun {
 #[derive(Default)]
 pub struct IndexedBlend {
     mesh: Option<VisibilityMesh>,
-    projection: Option<(ResidentVisibilityInstances, Matrix, IndexedTransparency)>,
+    projection: Option<(
+        ResidentVisibilityInstances,
+        VisibilityView,
+        IndexedTransparency,
+    )>,
     ranges: Vec<BlendRange>,
     visible: Vec<u32>,
     order: Vec<BlendEntry>,
@@ -97,8 +101,11 @@ impl IndexedBlend {
             && self
                 .projection
                 .as_ref()
-                .is_some_and(|(current, matrix, cached_mode)| {
-                    current.same_allocation(resident) && matrix == clip && *cached_mode == mode
+                .is_some_and(|(current, view, cached_mode)| {
+                    current.same_allocation(resident)
+                        && view.clip_from_world() == clip
+                        && (!resident.has_camera_distances() || view.eye() == batch.view.eye())
+                        && *cached_mode == mode
                 })
         {
             return Ok(());
@@ -125,7 +132,7 @@ impl IndexedBlend {
             pairs <= MAX_INDEXED_BLEND_INSTANCES,
             "indexed blend batch exceeds the {MAX_INDEXED_BLEND_INSTANCES} instance-range limit"
         );
-        batch.view.select(instances, &mut self.visible);
+        batch.select_camera(&mut self.visible);
         self.runs.clear();
         self.instances.clear();
         let groups = resident.group_ranges(Some(&self.visible));
@@ -140,7 +147,7 @@ impl IndexedBlend {
             }
             IndexedTransparency::Weighted => self.batch_by_range(instances, groups.as_ref())?,
         }
-        self.projection = Some((resident.clone(), *clip, mode));
+        self.projection = Some((resident.clone(), batch.view, mode));
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }

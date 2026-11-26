@@ -23,6 +23,30 @@ fn open_settings(menu: &mut Menu) -> Result<()> {
 }
 
 #[test]
+fn host_buttons_use_the_existing_focus_and_preserve_the_origin_layer() -> Result<()> {
+    let bytes = include_bytes!("../../../../projects/showcase/assets/ui/player-settings.json");
+    let mut menu = Menu::new(Document::from_json(bytes)?)?;
+    menu.layout([960.0, 600.0], [0.0; 4])?;
+    open_settings(&mut menu)?;
+    menu.command(Command::Activate)?;
+    assert!(menu.drain_host_actions().is_empty());
+
+    menu.enable_host_actions();
+    menu.command(Command::Activate)?;
+    menu.request_confirmation()?;
+    assert_eq!(menu.snapshot().layer, Layer::Confirm);
+    assert_eq!(menu.snapshot().focus, Some(44));
+    menu.command(Command::Activate)?;
+    assert_eq!(
+        menu.drain_host_actions(),
+        [(Layer::Settings, 1), (Layer::Confirm, 7)]
+    );
+    menu.close_confirmation()?;
+    assert_eq!(menu.snapshot().layer, Layer::Settings);
+    Ok(())
+}
+
+#[test]
 fn scroll_panel_reveals_keyboard_focus_without_activating_clipped_controls() -> Result<()> {
     let bytes = include_bytes!("../../../../projects/showcase/assets/ui/scroll-panels.json");
     let mut menu = Menu::new(Document::from_json(bytes)?)?;

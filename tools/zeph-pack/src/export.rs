@@ -148,9 +148,14 @@ pub fn execute(
         req.manifest.len() <= MAX_FILE_BYTES,
         "manifest exceeds the asset size limit"
     );
-    let mut plan = Project::read_manifest(req.manifest).context("validate project manifest")?;
+    let mut plan =
+        Project::read_manifest_from(&project, req.manifest).context("validate project manifest")?;
+    let manifest_hash = plan
+        .scene_documents()
+        .fingerprint(req.manifest)
+        .to_hex()
+        .to_string();
     let standalone_manifest = plan.export_manifest()?;
-    let manifest_hash = blake3::hash(req.manifest).to_hex().to_string();
     let mut builder = tempfile::Builder::new();
     builder.prefix(".zeph-pack-");
     let scratch = match &output {

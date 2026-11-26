@@ -16,6 +16,7 @@ pub(super) struct CameraPath {
 struct PathDocument {
     version: u32,
     fov_y_degrees: f32,
+    far: Option<f32>,
     keys: Vec<Key>,
 }
 
@@ -89,7 +90,7 @@ impl PathDocument {
         let [x, y, z] = std::array::from_fn(|axis| eye[axis] - target[axis]);
         let flat = x.hypot(z);
         let distance = flat.hypot(y);
-        EditorCamera::from_pose(CameraPose {
+        let camera = EditorCamera::from_pose(CameraPose {
             target,
             yaw: x.atan2(z),
             pitch: -y.atan2(flat),
@@ -97,7 +98,9 @@ impl PathDocument {
             projection: EditorProjection::Perspective,
             orthographic_depth: 0.0,
             fov_y_degrees: Some(self.fov_y_degrees),
-        })
+        })?;
+        self.far
+            .map_or(Ok(camera), |far| camera.with_perspective_far(far))
     }
 
     fn interpolate(&self, left: usize, tick: u32, position: impl Fn(&Key) -> [f32; 3]) -> [f32; 3] {

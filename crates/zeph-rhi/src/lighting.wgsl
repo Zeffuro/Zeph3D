@@ -369,7 +369,9 @@ fn ambient_visibility(vertex: LitVertex) -> f32 {
         length(vec3<f32>(matrix[0].y, matrix[1].y, matrix[2].y)),
     );
     let radius = lighting.ao.settings.x;
-    let screen = clamp(0.5 * vec2<f32>(extent) * projection_scale * (radius * vertex.clip.w),
+    // Fragment position W differs across graphics backends.
+    let clip_w = dot(vec4f(matrix[0].w, matrix[1].w, matrix[2].w, matrix[3].w), vec4f(vertex.position, 1.0));
+    let screen = clamp(0.5 * vec2<f32>(extent) * projection_scale * (radius / clip_w),
         vec2<f32>(2.0), vec2<f32>(80.0));
     let normal = unit(vertex.normal);
     var occlusion = 0.0;

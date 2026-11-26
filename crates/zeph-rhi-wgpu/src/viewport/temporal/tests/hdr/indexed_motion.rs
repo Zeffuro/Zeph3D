@@ -32,23 +32,30 @@ fn viewport_temporal_hdr_indexed_motion_keeps_history_by_source_slot() -> Result
             }))?;
         let mut viewport = WgpuViewport::new(&adapter, &device, &queue, EXTENT)?;
         let images = [
-            verify(&mut viewport, compute, false)?,
-            verify(&mut viewport, compute, true)?,
+            verify(&mut viewport, compute, false, false)?,
+            verify(&mut viewport, compute, true, false)?,
         ];
         if compute {
             indirect = Some(images);
         } else {
             assert_eq!(indirect.as_ref(), Some(&images));
+            assert_eq!(images[0], verify(&mut viewport, false, false, true)?);
+            assert_eq!(images[1], verify(&mut viewport, false, true, true)?);
         }
     }
     println!(
-        "{}: indirect and CPU-packed moving indexed HDR shaded and motion debug output matched",
+        "{}: indirect, direct and wide-index HDR motion and shaded output matched",
         adapter.get_info().name
     );
     Ok(())
 }
 
-fn verify(viewport: &mut WgpuViewport, compute: bool, ao: bool) -> Result<[Vec<u8>; 2]> {
+fn verify(
+    viewport: &mut WgpuViewport,
+    compute: bool,
+    ao: bool,
+    wide: bool,
+) -> Result<[Vec<u8>; 2]> {
     let upload = |viewport: &mut WgpuViewport, pixels: &[[u8; 4]]| {
         viewport.upload_texture(TextureUpload {
             extent: Extent {
@@ -62,26 +69,33 @@ fn verify(viewport: &mut WgpuViewport, compute: bool, ao: bool) -> Result<[Vec<u
     let alpha = upload(viewport, &[[255, 255, 255, 0], [255; 4]])?;
     let white = upload(viewport, &[[255; 4]])?;
     let indices = [0, 1, 2, 0, 2, 3];
-    let mesh = VisibilityMesh::new_textured(
-        [[-1.0, -0.95], [-1.0, 1.0]]
-            .into_iter()
-            .zip([0.0, 0.04])
-            .flat_map(|([low, high], z)| {
-                [[-1.0, low], [1.0, low], [1.0, high], [-1.0, high]].map(|[x, y]| {
-                    VisibilityMaterialVertex {
-                        position: [x, y, z],
-                        uv: [(x + 1.0) * 0.5, 0.5],
-                        normal_roughness: [0.0, 0.0, 1.0, 1.5],
-                        color: [1.0; 4],
-                        emissive_occlusion: [0.0, 0.0, 0.0, 1.0],
-                        surface: [0.0, 1.0, 0.5, 2.0],
-                        ..Default::default()
-                    }
-                })
+    let vertices = [[-1.0, -0.95], [-1.0, 1.0]]
+        .into_iter()
+        .zip([0.0, 0.04])
+        .flat_map(|([low, high], z)| {
+            [[-1.0, low], [1.0, low], [1.0, high], [-1.0, high]].map(|[x, y]| {
+                VisibilityMaterialVertex {
+                    position: [x, y, z],
+                    uv: [(x + 1.0) * 0.5, 0.5],
+                    normal_roughness: [0.0, 0.0, 1.0, 1.5],
+                    color: [1.0; 4],
+                    emissive_occlusion: [0.0, 0.0, 0.0, 1.0],
+                    surface: [0.0, 1.0, 0.5, 2.0],
+                    ..Default::default()
+                }
             })
-            .collect(),
-        [indices, indices.map(|i| i + 4)].concat(),
-    )?;
+        })
+        .collect();
+    let indices = [indices, indices.map(|i| i + 4)].concat();
+    let mesh = if wide {
+        VisibilityMesh::new_authored(
+            vertices,
+            indices.into_iter().map(u32::from).collect(),
+            vec![vec![6, 6]],
+        )?
+    } else {
+        VisibilityMesh::new_textured(vertices, indices)?
+    };
     let draws = [AlphaMode::Opaque, AlphaMode::Mask].map(|mode| Draw {
         first_vertex: if mode == AlphaMode::Mask { 6 } else { 0 },
         vertex_count: 6,
@@ -112,9 +126,16 @@ fn verify(viewport: &mut WgpuViewport, compute: bool, ao: bool) -> Result<[Vec<u
     let mut end = start;
     end[0].center_half_size[0] = -0.80;
     end[2].center_half_size = [0.4375, 0.0, 0.74, 0.25];
-    let old_batch = ResidentVisibilityInstances::new_moving(start.to_vec())?;
+    let resident = |instances: [_; 3]| {
+        if wide {
+            ResidentVisibilityInstances::new_moving_authored_groups(vec![instances.to_vec()])
+        } else {
+            ResidentVisibilityInstances::new_moving(instances.to_vec())
+        }
+    };
+    let old_batch = resident(start)?;
     let new_batch = old_batch.with_moved_instances(end.to_vec())?;
-    let replacement = ResidentVisibilityInstances::new_moving(end.to_vec())?;
+    let replacement = resident(end)?;
     let mut frame = world(&[]);
     let uniforms = &mut frame.lighting.as_mut().unwrap().uniforms;
     uniforms.sun[3] = 3.0;
@@ -122,6 +143,7 @@ fn verify(viewport: &mut WgpuViewport, compute: bool, ao: bool) -> Result<[Vec<u
         uniforms.ao.settings = [0.55, 1.0, 0.0, 0.0];
     }
     let view = VisibilityView::with_eye(uniforms.camera_matrix, uniforms.eye)?;
+    let base_frame = frame;
     let frame = |batch| Frame {
         visibility: Some(VisibilityFrame::with_mesh(view, &mesh, batch)),
         draws: &draws,
@@ -194,5 +216,40 @@ fn verify(viewport: &mut WgpuViewport, compute: bool, ao: bool) -> Result<[Vec<u
     let replaced = debug::render(viewport, frame(&replacement), None, true, false)?;
     assert_palette(&replaced, [49, 32], REJECTED);
     assert_eq!(submit(viewport, frame(&replacement), true)?.samples, 1);
+    if wide {
+        let distant = VisibilityView::with_eye(*view.clip_from_world(), [8.0, 0.0, 1.0, 1.0])?;
+        let nearby = VisibilityView::with_eye(*view.clip_from_world(), [0.4375, 0.0, 0.74, 1.0])?;
+        for keep_motion_slots in [false, true] {
+            let batch = if keep_motion_slots {
+                resident(end)?
+            } else {
+                ResidentVisibilityInstances::new_authored_groups(vec![end.to_vec()])?
+            }
+            .with_camera_distances(vec![None, None, Some(0.6)])?;
+            let make = |view| Frame {
+                visibility: Some(VisibilityFrame::with_mesh(view, &mesh, &batch)),
+                draws: &draws,
+                ..base_frame
+            };
+            debug::render(viewport, make(distant), None, true, false)?;
+            let arrived = debug::render(viewport, make(nearby), None, true, true)?;
+            assert_palette(&arrived, [49, 32], REJECTED);
+            assert_palette(&arrived, [35, 32], STATIONARY);
+            let still = debug::render(viewport, make(nearby), None, true, true)?;
+            assert_palette(&still, [49, 32], STATIONARY);
+            let departed = debug::render(viewport, make(distant), None, true, true)?;
+            assert_palette(&departed, [49, 32], REJECTED);
+            let mut full = batch.clone();
+            assert!(full.set_camera_distance_filter(false));
+            let full_frame = Frame {
+                visibility: Some(VisibilityFrame::with_mesh(distant, &mesh, &full)),
+                ..make(distant)
+            };
+            let switched = debug::render(viewport, full_frame, None, true, false)?;
+            assert_palette(&switched, [49, 32], REJECTED);
+            let settled = debug::render(viewport, full_frame, None, true, true)?;
+            assert_palette(&settled, [49, 32], STATIONARY);
+        }
+    }
     Ok([image, motion])
 }

@@ -175,6 +175,9 @@ enum Command {
         command: super::play::ViewCommand,
     },
     InspectPlayFrame,
+    InspectPlayComponents {
+        entity: String,
+    },
     SavePlayRecording {
         path: PathBuf,
     },
@@ -263,6 +266,12 @@ enum Command {
     CancelAssetJob,
     ImportAsset {
         request: ImportRequest,
+    },
+    InspectAssetReimport {
+        source: PathBuf,
+    },
+    ReimportAsset {
+        request: super::assets::ReimportRequest,
     },
     MoveAsset {
         request: MoveRequest,
@@ -718,6 +727,9 @@ impl Controller {
             }
             Command::GameView { command } => editor.change_game_view(command)?,
             Command::InspectPlayFrame => return editor.inspect_play_frame(),
+            Command::InspectPlayComponents { entity } => {
+                return editor.inspect_play_components(&entity);
+            }
             Command::SavePlayRecording { path } => return editor.save_play_recording(&path),
             Command::InspectPlayAudio => return Ok(editor.inspect_play_audio()),
             Command::SetPlayAudioMuted { muted } => {
@@ -775,6 +787,12 @@ impl Controller {
             Command::RefreshAssets => editor.assets.refresh()?,
             Command::CancelAssetJob => return Ok(json!({"cancelled": editor.assets.cancel()})),
             Command::ImportAsset { request } => editor.assets.start_import(request)?,
+            Command::InspectAssetReimport { source } => {
+                return Ok(serde_json::to_value(
+                    editor.assets.inspect_reimport(&source)?,
+                )?);
+            }
+            Command::ReimportAsset { request } => editor.assets.start_reimport(request)?,
             Command::MoveAsset { request } => editor.assets.start_move(request)?,
             Command::SetAntiAliasing { mode } => {
                 if mode == "taa" {

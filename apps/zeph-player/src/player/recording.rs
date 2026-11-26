@@ -27,8 +27,8 @@ impl LiveRecording {
         path: &Path,
     ) -> Result<Self> {
         ensure!(
-            project.scenes[index].uses_action_input(),
-            "select an action-input scene to record"
+            project.scenes[index].supports_replay(),
+            "select a scene that supports replay"
         );
         ensure!(
             !path.try_exists()?,

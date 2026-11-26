@@ -178,6 +178,67 @@ fn names(directory: &Path) -> Result<Vec<OsString>> {
 }
 
 #[test]
+fn split_scene_export_resolves_root_assets_and_flattens_the_dependency_closure() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let shared = mesh("mesh/shared", &[], 1.0)?;
+    let beacon = mesh(
+        "mesh/beacon",
+        &[dependency(&shared, DependencyKind::Asset)?],
+        1.0,
+    )?;
+    fixture.write_asset("mesh/beacon", &beacon)?;
+    fixture.write_asset("mesh/shared", &shared)?;
+    let scenes = fixture.project.join("scenes/village");
+    fs::create_dir_all(&scenes)?;
+    fs::write(
+        scenes.join("beacon.json"),
+        br#"{"id":"beacon","title":"Beacon","background":[0,0,0],
+        "geometry":{"type":"mesh","asset":"mesh/beacon","spin_radians_per_second":0}}"#,
+    )?;
+    let scene = scenes.join("repeat.json");
+    let repeat = r#"{"id":"repeat","title":"Repeat","background":[0,0,0],
+        "geometry":{"type":"mesh","asset":"mesh/beacon","spin_radians_per_second":1}}"#;
+    fs::write(&scene, repeat)?;
+    let manifest = br#"{"version":1,"title":"Split","default_scene":"beacon","scene_files":[
+        {"id":"beacon","path":"scenes/village/beacon.json"},
+        {"id":"repeat","path":"scenes/village/repeat.json"}]}"#;
+    let index = fixture.project.join("split.json");
+    fs::write(&index, manifest)?;
+    let run = |mode| {
+        execute(
+            Request {
+                project_root: &fixture.project,
+                manifest,
+                player: &fixture.player,
+                mode,
+            },
+            |_| Ok(()),
+        )
+    };
+    let before = run(Mode::Preflight)?;
+    fs::write(scene, repeat.replace("Repeat", "Modified repeat"))?;
+    let after = run(Mode::Export {
+        output: &fixture.output,
+        verify: false,
+    })?;
+    assert_ne!(after.manifest_hash, before.manifest_hash);
+    assert_eq!(fs::read(&index)?, manifest);
+    assert!(!fixture.output.join("scenes").exists());
+    assert_eq!(
+        fs::read(fixture.output.join("assets/mesh/beacon.zasset"))?,
+        beacon
+    );
+    assert_eq!(
+        fs::read(fixture.output.join("assets/mesh/shared.zasset"))?,
+        shared
+    );
+    let project = Project::load(&fixture.output)?;
+    assert_eq!(project.scenes[1].id, "repeat");
+    assert_eq!(project.scenes[1].title, "Modified repeat");
+    Ok(())
+}
+
+#[test]
 fn relocated_references_and_transitive_assets_export_by_declared_id() -> Result<()> {
     let fixture = Fixture::new()?;
     let shared = mesh("mesh/shared", &[], 1.0)?;

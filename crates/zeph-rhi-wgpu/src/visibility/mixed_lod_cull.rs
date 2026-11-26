@@ -15,6 +15,7 @@ use super::{
 use crate::gpu_errors;
 
 const LEVELS: usize = 4;
+pub(crate) const FUSED_TRANSLATION_STORAGE_BUFFERS: u32 = 6;
 const _: () = assert!(MAX_VISIBILITY_MESH_GROUPS == 32);
 
 pub(super) fn supported(device: &wgpu::Device) -> bool {
@@ -93,9 +94,11 @@ impl MixedLodView {
 }
 
 pub(super) struct MixedLodCull {
+    shader: wgpu::ShaderModule,
     cull: wgpu::ComputePipeline,
     finalize: wgpu::ComputePipeline,
     cull_bindings: wgpu::BindGroup,
+    translated: Option<TranslatedCull>,
     view: wgpu::Buffer,
     counters: wgpu::Buffer,
     prior_tiers: wgpu::Buffer,
@@ -104,6 +107,11 @@ pub(super) struct MixedLodCull {
     draws: Option<LodDraws>,
     previous: Option<(VisibilityMesh, ResidentVisibilityInstances)>,
     reset_tiers: bool,
+}
+
+struct TranslatedCull {
+    pipeline: wgpu::ComputePipeline,
+    bindings: wgpu::BindGroup,
 }
 
 struct LodDraws {
@@ -150,6 +158,7 @@ impl MixedLodCull {
                     include_str!("../visibility_cull.wgsl"),
                     include_str!("lod_selection.wgsl"),
                     include_str!("mixed_lod_cull.wgsl"),
+                    include_str!("mixed_lod_translation.wgsl"),
                 )
                 .into(),
             ),
@@ -179,9 +188,11 @@ impl MixedLodCull {
             ],
         );
         Self {
+            shader,
             cull,
             finalize,
             cull_bindings,
+            translated: None,
             view,
             counters,
             prior_tiers,
@@ -198,6 +209,55 @@ impl MixedLodCull {
             &self.draws.as_ref().unwrap().arguments,
             self.data.as_ref().unwrap(),
         )
+    }
+
+    pub(super) fn prepare_translation(
+        &mut self,
+        device: &wgpu::Device,
+        camera: &wgpu::Buffer,
+        instances: &wgpu::Buffer,
+        translation: &TranslationFill,
+    ) -> Result<()> {
+        let limits = device.limits();
+        if self.translated.is_some()
+            || limits.max_storage_buffers_per_shader_stage < FUSED_TRANSLATION_STORAGE_BUFFERS
+            || limits.max_uniform_buffers_per_shader_stage < 3
+            || limits.max_bindings_per_bind_group <= 12
+        {
+            return Ok(());
+        }
+        let [parameters, base, signs] = translation.inputs();
+        self.translated = Some(gpu_errors(
+            device,
+            "creating fused mixed LOD culler",
+            || {
+                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("Translate and cull mixed visibility LODs"),
+                    layout: None,
+                    module: &self.shader,
+                    entry_point: Some("translate_and_cull_mixed_lods"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                let bindings = bind_cull_buffers(
+                    device,
+                    &pipeline,
+                    [
+                        (0, camera),
+                        (3, &self.visible),
+                        (6, &self.view),
+                        (7, &self.counters),
+                        (8, &self.prior_tiers),
+                        (9, parameters),
+                        (10, base),
+                        (11, signs),
+                        (12, instances),
+                    ],
+                );
+                TranslatedCull { pipeline, bindings }
+            },
+        )?);
+        Ok(())
     }
 
     pub(super) fn prepare(
@@ -297,11 +357,16 @@ impl MixedLodCull {
             timestamp_writes,
         });
         if candidates > 0 {
-            if let Some(translation) = translation {
-                translation.dispatch(&mut pass, candidates);
+            if let (Some(_), Some(translated)) = (translation, &self.translated) {
+                pass.set_pipeline(&translated.pipeline);
+                pass.set_bind_group(0, &translated.bindings, &[]);
+            } else {
+                if let Some(translation) = translation {
+                    translation.dispatch(&mut pass, candidates);
+                }
+                pass.set_pipeline(&self.cull);
+                pass.set_bind_group(0, &self.cull_bindings, &[]);
             }
-            pass.set_pipeline(&self.cull);
-            pass.set_bind_group(0, &self.cull_bindings, &[]);
             pass.dispatch_workgroups((candidates as u32).div_ceil(WORKGROUP_SIZE), 1, 1);
         }
         pass.set_pipeline(&self.finalize);

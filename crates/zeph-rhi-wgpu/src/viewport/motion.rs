@@ -297,6 +297,7 @@ impl WgpuViewport {
             return Ok(None);
         }
         zeph_profile::scope!("wgpu viewport motion encode and submit");
+        self.render.release_static_local_shadows();
         let render = &self.render;
         if self.motion.is_none() {
             self.motion = Some(MotionDebug::new(&render.device, self.extent)?);

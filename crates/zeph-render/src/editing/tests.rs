@@ -53,6 +53,12 @@ fn undo_and_redo_preserve_exact_values_and_edit_runtime() -> Result<()> {
         EditCommand::SetProjectTitle {
             title: "Test Project".into(),
         },
+        EditCommand::SetProjectSettings {
+            settings: crate::settings::SettingsPatch {
+                window_mode: Some(crate::settings::WindowMode::Borderless),
+                ..Default::default()
+            },
+        },
         EditCommand::SetDefaultScene {
             scene: "beacon".into(),
         },

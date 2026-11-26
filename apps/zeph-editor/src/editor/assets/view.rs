@@ -258,6 +258,23 @@ impl AssetBrowser {
                 if let Some(number) = asset {
                     self.show_detail(ui, number, create);
                     self.show_move(ui, number);
+                    if self.index.files[number].source
+                        && ui
+                            .add_enabled(
+                                !self.is_busy(),
+                                egui::Button::new("Reimport changed dependents"),
+                            )
+                            .clicked()
+                    {
+                        let source = super::source::portable_path(&self.index.files[number].path);
+                        let cooker = self.form.cooker.trim();
+                        let cooker = (!cooker.is_empty()).then(|| PathBuf::from(cooker));
+                        if let Err(error) = source.and_then(|source| {
+                            self.start_reimport(super::ReimportRequest { source, cooker })
+                        }) {
+                            self.failure(error);
+                        }
+                    }
                 } else if let Some(path) = &file {
                     ui.label(path_label(path));
                     ui.weak(super::files::file_type_label(path));
@@ -333,6 +350,18 @@ impl AssetBrowser {
             Outcome::Ready => {}
             Outcome::Imported(id) => {
                 ui.label(format!("Imported {id}"));
+            }
+            Outcome::Reimported(report) => {
+                ui.label(format!(
+                    "Reimported {} assets. Reopen the project to load the new versions.",
+                    report.assets.len()
+                ));
+                if let Some(path) = &report.retained_backup {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Previous assets retained in {}", path.display()),
+                    );
+                }
             }
             Outcome::Moved(id) => {
                 ui.label(format!("Moved {id}"));

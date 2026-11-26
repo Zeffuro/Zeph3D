@@ -14,11 +14,17 @@ pub(crate) const HELP: &str = "Zeph3D Scene Benchmark
   zeph-bench render --backend vulkan|wgpu --output FILE (with the render-bench feature)
 
   --player PATH          Absolute path to a built zeph-player executable
-  --project DIR          Directory containing project.json
+  --project PATH         Project manifest or directory containing project.json
   --scene ID             Project scene ID
   --backend vulkan|wgpu  Renderer to measure
   --headless             Measure offscreen frames without a window or color readback
+  --window-mode MODE     Override project window mode with windowed or borderless
   --aa off|msaa4x|fxaa|taa   Anti-aliasing (default off, taa requires wgpu)
+  --size WxH             Render dimensions, from 1 to 4096 per side
+  --camera-path PATH     Replay a fixed camera route
+  --ssao authored|off    Override ambient occlusion
+  --fog authored|off     Override fog
+  --bloom authored|off   Override bloom
   --warmup COUNT         Frames to discard (default 30)
   --frames COUNT         Frames to measure (default 120)
   --output FILE          New JSON receipt file
@@ -136,6 +142,67 @@ impl AntiAliasing {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WindowMode {
+    Windowed,
+    Borderless,
+}
+
+impl WindowMode {
+    fn parse(value: &OsString) -> Result<Self> {
+        match value.to_str() {
+            Some("windowed") => Ok(Self::Windowed),
+            Some("borderless") => Ok(Self::Borderless),
+            _ => bail!("--window-mode expects windowed or borderless"),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Windowed => "windowed",
+            Self::Borderless => "borderless",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Effects {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssao: Option<Effect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fog: Option<Effect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bloom: Option<Effect>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Effect {
+    Authored,
+    Off,
+}
+
+impl Effects {
+    pub(crate) fn arguments(self) -> impl Iterator<Item = [&'static str; 2]> {
+        [
+            ("--ssao", self.ssao),
+            ("--fog", self.fog),
+            ("--bloom", self.bloom),
+        ]
+        .into_iter()
+        .filter_map(|(flag, value)| {
+            Some([
+                flag,
+                match value? {
+                    Effect::Authored => "authored",
+                    Effect::Off => "off",
+                },
+            ])
+        })
+    }
+}
+
 impl Action {
     pub(crate) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Self>> {
         match args
@@ -193,7 +260,11 @@ pub(crate) struct Config {
     pub(crate) scene: String,
     pub(crate) backend: Backend,
     pub(crate) mode: Mode,
+    pub(crate) window_mode: Option<WindowMode>,
     pub(crate) anti_aliasing: AntiAliasing,
+    pub(crate) effects: Effects,
+    pub(crate) size: Option<(u32, u32)>,
+    pub(crate) camera_path: Option<PathBuf>,
     pub(crate) warmup_frames: u32,
     pub(crate) sample_frames: NonZeroU32,
     pub(crate) total_frames: u32,
@@ -207,7 +278,11 @@ impl Config {
         let mut scene = None;
         let mut backend = None;
         let mut mode = Mode::Presented;
+        let mut window_mode = None;
         let mut anti_aliasing = None;
+        let mut effects = Effects::default();
+        let mut size = None;
+        let mut camera_path = None;
         let mut warmup_frames = 30_u32;
         let mut sample_frames = NonZeroU32::new(120).unwrap();
         while let Some(flag) = args.next() {
@@ -229,9 +304,43 @@ impl Config {
                 }
                 Some("--backend") => backend = Some(Backend::parse(&value()?)?),
                 Some("--headless") => mode = Mode::Headless,
+                Some("--window-mode") => {
+                    ensure!(window_mode.is_none(), "duplicate --window-mode");
+                    window_mode = Some(WindowMode::parse(&value()?)?);
+                }
+                Some("--camera-path") => {
+                    ensure!(camera_path.is_none(), "duplicate --camera-path");
+                    camera_path = Some(value()?.into());
+                }
+                Some("--size") => {
+                    ensure!(size.is_none(), "duplicate --size");
+                    let input = value()?;
+                    let dimension =
+                        |value: &str| value.parse::<u32>().ok().filter(|v| (1..=4096).contains(v));
+                    size = Some(
+                        input
+                            .to_str()
+                            .and_then(|value| value.split_once('x'))
+                            .and_then(|(w, h)| Some((dimension(w)?, dimension(h)?)))
+                            .context("--size expects WxH with dimensions from 1 to 4096")?,
+                    );
+                }
                 Some("--aa") => {
                     ensure!(anti_aliasing.is_none(), "duplicate --aa");
                     anti_aliasing = Some(AntiAliasing::parse(&value()?)?);
+                }
+                Some(flag @ ("--ssao" | "--fog" | "--bloom")) => {
+                    let target = match flag {
+                        "--ssao" => &mut effects.ssao,
+                        "--fog" => &mut effects.fog,
+                        _ => &mut effects.bloom,
+                    };
+                    ensure!(target.is_none(), "duplicate {flag}");
+                    *target = Some(match value()?.to_str() {
+                        Some("authored") => Effect::Authored,
+                        Some("off") => Effect::Off,
+                        _ => bail!("{flag} expects authored or off"),
+                    });
                 }
                 Some("--warmup") => {
                     warmup_frames = value()?
@@ -253,6 +362,10 @@ impl Config {
         let player = player.context("--player is required")?;
         ensure!(player.is_absolute(), "--player must be an absolute path");
         let backend = backend.context("--backend is required")?;
+        ensure!(
+            mode != Mode::Headless || window_mode.is_none(),
+            "--window-mode requires a presented benchmark"
+        );
         let anti_aliasing = anti_aliasing.unwrap_or_default();
         ensure!(
             anti_aliasing != AntiAliasing::Taa || backend == Backend::Wgpu,
@@ -268,7 +381,11 @@ impl Config {
             scene: scene.context("--scene is required")?,
             backend,
             mode,
+            window_mode,
             anti_aliasing,
+            effects,
+            size,
+            camera_path,
             warmup_frames,
             sample_frames,
             total_frames,

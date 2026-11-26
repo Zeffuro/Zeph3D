@@ -8,10 +8,11 @@ use ash::vk;
 use zeph_rhi::{
     AlphaMode, AntiAliasing, BufferUpdate, Frame, FullShadowBuffer, INDEXED_SHADOW_TILES,
     IndexedBlend, IndexedBlendRun, IndexedFrameInputs, IndexedShadowCasters, IndexedShadowInputs,
-    IndexedTransparency, LightingFrame, MAX_RESIDENT_VISIBILITY_INSTANCES,
-    ResidentVisibilityInstances, VisibilityFrame, VisibilityGroupRanges, VisibilityInputs,
-    VisibilityInstance, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView,
-    VisibilityMaterialVertex, VisibilityMesh,
+    IndexedTransparency, LightingFrame, LocalShadowUpdate, MAX_LOCAL_SHADOW_FACES,
+    MAX_RESIDENT_VISIBILITY_INSTANCES, ResidentVisibilityInstances, VisibilityFrame,
+    VisibilityGroupRanges, VisibilityInputs, VisibilityInstance, VisibilityLodBins,
+    VisibilityLodRanges, VisibilityLodView, VisibilityMaterialVertex, VisibilityMesh,
+    VisibilityView,
 };
 
 use crate::{
@@ -179,16 +180,21 @@ pub(crate) struct IndexedVisibility {
     lod_view: Option<VisibilityLodView>,
     instances: Option<MappedHostBuffer>,
     mesh: Option<MeshBuffer>,
-    prepared: Option<(ResidentVisibilityInstances, [[f32; 4]; 4])>,
+    prepared: Option<(ResidentVisibilityInstances, VisibilityView)>,
     has_solid: bool,
     blend: IndexedBlend,
     blend_instances: Option<(u64, HostBuffer)>,
     shadow_casters: IndexedShadowCasters,
     shadow_tiles: [Option<(u64, HostBuffer)>; INDEXED_SHADOW_TILES],
+    static_shadow_tiles: [Option<HostBuffer>; MAX_LOCAL_SHADOW_FACES],
     shadow_resident: Option<(ResidentVisibilityInstances, HostBuffer)>,
 }
 
 impl IndexedVisibility {
+    pub fn release_static_shadow_tiles(&mut self) {
+        self.static_shadow_tiles = Default::default();
+    }
+
     pub fn record_mesh_upload(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
         if let Some(mesh) = &self.mesh {
             mesh.record_upload(device, cmd);
@@ -204,6 +210,8 @@ impl IndexedVisibility {
         gpu: &Rc<Gpu>,
         frame: Frame<'_>,
         transparency: IndexedTransparency,
+        shadow_receiver: bool,
+        local_update: LocalShadowUpdate,
     ) -> Result<IndexedFrameInputs> {
         let batch = frame
             .visibility
@@ -218,7 +226,7 @@ impl IndexedVisibility {
                 .any(|draw| draw.alpha != AlphaMode::Blend);
         let camera_uploaded = self.has_solid && self.prepare_camera(gpu, &batch, mesh)?;
         let shadows = if let Some(lighting) = frame.lighting.as_ref().filter(|_| self.has_solid) {
-            self.prepare_shadows(gpu, &batch, mesh, lighting)?
+            self.prepare_shadows(gpu, &batch, mesh, lighting, shadow_receiver, local_update)?
         } else {
             IndexedShadowInputs::default()
         };
@@ -258,8 +266,10 @@ impl IndexedVisibility {
             .mesh
             .as_ref()
             .is_some_and(|cached| cached.source.same_allocation(mesh));
-        if self.prepared.as_ref().is_some_and(|(current, transform)| {
-            current.same_allocation(resident) && transform == clip
+        if self.prepared.as_ref().is_some_and(|(current, view)| {
+            current.same_allocation(resident)
+                && view.clip_from_world() == clip
+                && (!resident.has_camera_distances() || view.eye() == batch.view.eye())
         }) && self.lod_view == batch.lod_view()
             && (self.compact.is_empty() || same_mesh)
         {
@@ -286,7 +296,7 @@ impl IndexedVisibility {
             let ids = if let Some(ids) = visible_ids {
                 ids
             } else {
-                batch.view.select(instances, &mut self.lod_slots);
+                batch.select_camera(&mut self.lod_slots);
                 &self.lod_slots
             };
             self.groups = resident.group_ranges(Some(ids));
@@ -304,7 +314,7 @@ impl IndexedVisibility {
             );
         }
         if self.compact.is_empty() {
-            self.prepared = Some((resident.clone(), *clip));
+            self.prepared = Some((resident.clone(), batch.view));
             return Ok(false);
         }
 
@@ -324,7 +334,7 @@ impl IndexedVisibility {
             .as_mut()
             .expect("visibility instance buffer was allocated")
             .write(bytemuck::cast_slice(&self.compact))?;
-        self.prepared = Some((resident.clone(), *clip));
+        self.prepared = Some((resident.clone(), batch.view));
         Ok(true)
     }
 
@@ -371,14 +381,24 @@ impl IndexedVisibility {
         batch: &VisibilityFrame<'_>,
         mesh: &VisibilityMesh,
         lighting: &LightingFrame<'_>,
+        shadow_receiver: bool,
+        local_update: LocalShadowUpdate,
     ) -> Result<IndexedShadowInputs> {
         let resident = batch
             .resident_instances()
             .context("missing indexed shadow instances")?;
-        self.shadow_casters.prepare(resident, lighting);
+        self.shadow_casters.prepare_with_local_update(
+            resident,
+            lighting,
+            shadow_receiver.then_some(batch.view),
+            local_update,
+        );
         let mut inputs = IndexedShadowInputs::default();
         let mut has_casters = false;
         for (index, upload) in self.shadow_tiles.iter_mut().enumerate() {
+            if index >= 2 && local_update == LocalShadowUpdate::Reuse {
+                continue;
+            }
             let Some(tile) = self.shadow_casters.tile(index) else {
                 continue;
             };
@@ -397,19 +417,27 @@ impl IndexedVisibility {
                 inputs.record_compact(index, false);
                 continue;
             }
-            let bytes = bytemuck::cast_slice(tile.instances);
-            let buffer = match upload.take() {
-                Some((_, buffer)) if buffer.allocation().size >= bytes.len() => buffer,
-                _ => HostBuffer::new(
-                    gpu.clone(),
-                    bytes.len().next_power_of_two(),
-                    vk::BufferUsageFlags::VERTEX_BUFFER,
-                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                )?,
-            };
-            buffer.write(&[bytes])?;
+            let buffer = write_shadow_instances(
+                gpu,
+                upload.take().map(|(_, buffer)| buffer),
+                tile.instances,
+            )?;
             *upload = Some((tile.revision, buffer));
             inputs.record_compact(index, true);
+        }
+        if local_update == LocalShadowUpdate::Seed {
+            for (face, upload) in self.static_shadow_tiles.iter_mut().enumerate() {
+                let Some(tile) = self
+                    .shadow_casters
+                    .static_local_tile(face)
+                    .filter(|tile| !tile.instances.is_empty())
+                else {
+                    continue;
+                };
+                *upload = Some(write_shadow_instances(gpu, upload.take(), tile.instances)?);
+                inputs.record_compact(2 + face, true);
+                has_casters = true;
+            }
         }
         if !has_casters {
             return Ok(inputs);
@@ -474,6 +502,23 @@ impl IndexedVisibility {
         })
     }
 
+    pub fn static_shadow_geometry(&self, face: usize) -> Option<IndexedGeometry<'_>> {
+        let tile = self
+            .shadow_casters
+            .static_local_tile(face)
+            .filter(|tile| self.has_solid && !tile.instances.is_empty())?;
+        Some(IndexedGeometry {
+            mesh: self.mesh.as_ref().expect("visibility mesh was uploaded"),
+            instances: self.static_shadow_tiles[face]
+                .as_ref()
+                .expect("static casters were uploaded")
+                .handle(),
+            count: tile.instances.len() as u32,
+            tiers: None,
+            groups: tile.group_ranges,
+        })
+    }
+
     pub fn geometry(&self) -> Option<IndexedGeometry<'_>> {
         if !self.has_solid || self.compact.is_empty() {
             return None;
@@ -509,6 +554,25 @@ pub(crate) struct IndexedGeometry<'a> {
     count: u32,
     tiers: Option<&'a VisibilityLodRanges>,
     groups: Option<&'a VisibilityGroupRanges>,
+}
+
+fn write_shadow_instances(
+    gpu: &Rc<Gpu>,
+    cached: Option<HostBuffer>,
+    instances: &[VisibilityInstance],
+) -> Result<HostBuffer> {
+    let bytes = bytemuck::cast_slice(instances);
+    let buffer = match cached {
+        Some(buffer) if buffer.allocation().size >= bytes.len() => buffer,
+        _ => HostBuffer::new(
+            gpu.clone(),
+            bytes.len().next_power_of_two(),
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?,
+    };
+    buffer.write(&[bytes])?;
+    Ok(buffer)
 }
 
 impl IndexedGeometry<'_> {

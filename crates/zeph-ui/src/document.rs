@@ -122,6 +122,9 @@ pub enum Intent {
     OpenConfirm,
     Confirm,
     CancelConfirm,
+    HostAction {
+        id: u16,
+    },
     SetSetting {
         setting: Setting,
         value: f32,

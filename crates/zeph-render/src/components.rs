@@ -1,4 +1,7 @@
 mod decal;
+mod foliage;
+mod foliage_density;
+mod game;
 mod references;
 
 use std::collections::{BTreeMap, HashSet};
@@ -11,6 +14,11 @@ use serde_json::{Map, Value};
 
 pub use decal::PROJECTED_DECAL_ID;
 pub(crate) use decal::ProjectedDecal;
+pub(crate) use foliage::FoliageWind;
+use foliage_density::FoliageDensity;
+pub use game::{
+    GameComponent, GameComponentRegistration, RuntimeComponentSnapshot, register_game_components,
+};
 pub use references::SHARED_VISUAL_ID;
 use references::{SHARED_VISUAL_DESCRIPTOR, SHARED_VISUAL_V1, SharedVisual};
 
@@ -55,7 +63,7 @@ pub struct ComponentField {
     pub default: ComponentValue,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub struct ComponentDescriptor {
     pub id: &'static str,
     pub version: u32,
@@ -92,7 +100,7 @@ const VISUAL_OFFSET_FIELDS: [ComponentField; 4] = [
     axis("z", "Z"),
 ];
 
-static DESCRIPTORS: [ComponentDescriptor; 3] = [
+static DESCRIPTORS: [ComponentDescriptor; 5] = [
     ComponentDescriptor {
         id: VISUAL_OFFSET_ID,
         version: 1,
@@ -103,10 +111,12 @@ static DESCRIPTORS: [ComponentDescriptor; 3] = [
     },
     SHARED_VISUAL_DESCRIPTOR,
     decal::DESCRIPTOR,
+    foliage::DESCRIPTOR,
+    foliage_density::DESCRIPTOR,
 ];
 
 pub fn descriptors() -> &'static [ComponentDescriptor] {
-    &DESCRIPTORS
+    game::current_descriptors().unwrap_or(&DESCRIPTORS)
 }
 
 pub fn descriptor(id: &str) -> Option<&'static ComponentDescriptor> {
@@ -117,7 +127,9 @@ fn versioned_descriptor(id: &str, version: u32) -> Option<&'static ComponentDesc
     if id == SHARED_VISUAL_ID && version == SHARED_VISUAL_V1.version {
         return Some(&SHARED_VISUAL_V1);
     }
-    descriptor(id).filter(|schema| schema.version == version)
+    descriptor(id)
+        .filter(|schema| schema.version == version)
+        .or_else(|| game::versioned_descriptor(id, version))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,9 +151,12 @@ fn required_by_default() -> bool {
 #[derive(Clone, Debug, PartialEq)]
 enum DecodedComponent {
     Opaque,
+    Game,
     VisualOffset([f32; 3]),
     SharedVisual(Arc<SharedVisual>),
     ProjectedDecal(Arc<ProjectedDecal>),
+    FoliageWind(FoliageWind),
+    FoliageDensity(FoliageDensity),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,12 +186,16 @@ impl ComponentRecord {
             "component {:?} schema version must be positive",
             authored.id
         );
-        let decode = || {
+        let decode = || -> Result<DecodedComponent> {
             validate_payload(&authored.fields)?;
-            match versioned_descriptor(&authored.id, authored.version) {
-                Some(schema) => (schema.decode)(&authored.fields),
-                None => Ok(DecodedComponent::Opaque),
+            let Some(schema) = versioned_descriptor(&authored.id, authored.version) else {
+                return Ok(DecodedComponent::Opaque);
+            };
+            let decoded = (schema.decode)(&authored.fields)?;
+            if decoded == DecodedComponent::Game {
+                game::validate_fields(schema, &authored.fields)?;
             }
+            Ok(decoded)
         };
         let decoded = decode().map_err(|error| {
             anyhow::anyhow!(
@@ -215,7 +234,16 @@ impl ComponentRecord {
         self.fields().contains_key(self.field_id(id))
     }
 
+    pub fn field_descriptor(&self, id: &str) -> Option<&'static ComponentField> {
+        let id = self.field_id(id);
+        self.descriptor()?
+            .fields
+            .iter()
+            .find(|field| field.id == id)
+    }
+
     pub fn field(&self, field: &ComponentField) -> ComponentValue {
+        let field = self.field_descriptor(field.id).unwrap_or(field);
         self.fields()
             .get(self.field_id(field.id))
             .and_then(|value| field.decode(value).ok())
@@ -234,6 +262,12 @@ impl ComponentRecord {
         else {
             return Ok(None);
         };
+        if self.decoded == DecodedComponent::Game {
+            let mut candidate = (*self.authored).clone();
+            game::migrate(&mut candidate)?;
+            candidate.version = schema.version;
+            return Self::new(candidate).map(Some);
+        }
         let Some(migrate) = schema.migrate_from else {
             return Ok(None);
         };
@@ -258,11 +292,19 @@ impl ComponentField {
                 let number = value.as_f64().with_context(|| {
                     format!("field {id:?} must be a number in {min}..={max} {units}")
                 })?;
+                let rounded = number as f32;
                 ensure!(
-                    (f64::from(min)..=f64::from(max)).contains(&number),
+                    (f64::from(min)..=f64::from(max)).contains(&number)
+                        || [min, max].into_iter().any(|bound| {
+                            rounded == bound
+                                && bound
+                                    .to_string()
+                                    .parse::<f64>()
+                                    .is_ok_and(|decimal| decimal == number)
+                        }),
                     "field {id:?} must be a finite number in {min}..={max} {units}"
                 );
-                Ok(ComponentValue::Number(number as f32))
+                Ok(ComponentValue::Number(rounded))
             }
             ComponentFieldKind::Asset { namespace } => Ok(self
                 .decode_asset(value, namespace)?
@@ -316,6 +358,11 @@ impl<'de> Deserialize<'de> for ComponentSet {
 }
 
 impl ComponentSet {
+    pub(crate) fn game_components(&self) -> impl Iterator<Item = &ComponentRecord> {
+        self.iter()
+            .filter(|record| record.decoded == DecodedComponent::Game)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -501,6 +548,8 @@ impl ComponentSet {
             .unwrap_or([0.0; 3])
     }
 }
+
+pub(crate) use game::{attach_game_component, inspect_game_components};
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {
     ensure!(

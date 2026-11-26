@@ -8,6 +8,7 @@ use crate::{Draw, Frame, MAX_VERTICES, Vertex};
 mod blend;
 mod groups;
 mod lod;
+mod motion_partition;
 mod shadow_casters;
 mod translation;
 pub use blend::*;
@@ -18,6 +19,7 @@ pub use groups::{
 };
 use lod::MeshLodLayout;
 pub use lod::{VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView};
+pub use motion_partition::VisibilityMotionPartition;
 pub use shadow_casters::*;
 use translation::InstanceValues;
 pub use translation::VisibilityTranslationSource;
@@ -36,7 +38,16 @@ pub struct ResidentVisibilityInstances {
     values: Arc<InstanceValues>,
     has_nonopaque: bool,
     motion_slots: Option<Arc<()>>,
+    motion_partition: Option<Arc<VisibilityMotionPartition>>,
     group_ends: Option<Arc<Vec<u32>>>,
+    camera_distances: Option<Arc<[Option<CameraDistance>]>>,
+    camera_distance_filter: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CameraDistance {
+    rest_center: [f32; 3],
+    squared: f32,
 }
 
 impl ResidentVisibilityInstances {
@@ -51,7 +62,10 @@ impl ResidentVisibilityInstances {
             values: Arc::new(InstanceValues::Dense(instances.into_boxed_slice())),
             has_nonopaque,
             motion_slots: None,
+            motion_partition: None,
             group_ends: None,
+            camera_distances: None,
+            camera_distance_filter: false,
         })
     }
 
@@ -74,12 +88,21 @@ impl ResidentVisibilityInstances {
                 .all(|(old, new)| old.color == new.color),
             "moving visibility snapshots must preserve slot colors"
         );
+        ensure!(
+            self.motion_partition().is_none_or(
+                |partition| partition.preserves_static_poses(self.as_slice(), &instances)
+            ),
+            "moving visibility snapshots must preserve static poses"
+        );
         validate_instances(&instances)?;
         Ok(Self {
             values: Arc::new(InstanceValues::Dense(instances.into_boxed_slice())),
             has_nonopaque: self.has_nonopaque,
             motion_slots: self.motion_slots.clone(),
+            motion_partition: self.motion_partition.clone(),
             group_ends: self.group_ends.clone(),
+            camera_distances: self.camera_distances.clone(),
+            camera_distance_filter: self.camera_distance_filter,
         })
     }
 
@@ -92,6 +115,7 @@ impl ResidentVisibilityInstances {
             .as_ref()
             .zip(other.motion_slots.as_ref())
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            && self.same_camera_distances(other)
     }
 
     pub fn as_slice(&self) -> &[VisibilityInstance] {
@@ -114,7 +138,76 @@ impl ResidentVisibilityInstances {
     }
 
     pub fn same_allocation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.values, &other.values)
+        Arc::ptr_eq(&self.values, &other.values) && self.same_camera_distances(other)
+    }
+
+    fn same_camera_distances(&self, other: &Self) -> bool {
+        match (
+            self.active_camera_distances(),
+            other.active_camera_distances(),
+        ) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub fn with_camera_distances(mut self, distances: Vec<Option<f32>>) -> Result<Self> {
+        ensure!(
+            distances.len() == self.len()
+                && distances
+                    .iter()
+                    .flatten()
+                    .all(|distance| { *distance > 0.0 && (distance * distance).is_finite() }),
+            "camera distances require one positive finite limit or no limit per slot"
+        );
+        self.camera_distances = distances.iter().any(Option::is_some).then(|| {
+            distances
+                .into_iter()
+                .zip(self.as_slice())
+                .map(|(distance, instance)| {
+                    let [x, y, z, _] = instance.center_half_size;
+                    distance.map(|distance| CameraDistance {
+                        rest_center: [x, y, z],
+                        squared: distance * distance,
+                    })
+                })
+                .collect()
+        });
+        self.camera_distance_filter = self.camera_distances.is_some();
+        Ok(self)
+    }
+
+    pub fn supports_camera_distance_filter(&self) -> bool {
+        self.camera_distances.is_some()
+    }
+
+    pub fn set_camera_distance_filter(&mut self, enabled: bool) -> bool {
+        let enabled = enabled && self.supports_camera_distance_filter();
+        std::mem::replace(&mut self.camera_distance_filter, enabled) != enabled
+    }
+
+    pub fn has_camera_distances(&self) -> bool {
+        self.camera_distance_filter
+    }
+
+    fn active_camera_distances(&self) -> Option<&Arc<[Option<CameraDistance>]>> {
+        self.camera_distances
+            .as_ref()
+            .filter(|_| self.camera_distance_filter)
+    }
+
+    pub fn camera_distance_visible(&self, slot: usize, eye: &[f32; 4]) -> bool {
+        // An orthographic eye stores a direction instead of a world position.
+        eye[3] == 0.0
+            || self
+                .active_camera_distances()
+                .and_then(|limits| limits[slot])
+                .is_none_or(|limit| {
+                    let [x, y, z] = limit.rest_center;
+                    let [dx, dy, dz] = [x - eye[0], y - eye[1], z - eye[2]];
+                    dx * dx + dy * dy + dz * dz <= limit.squared
+                })
     }
 }
 
@@ -431,6 +524,29 @@ impl<'a> VisibilityFrame<'a> {
         }
     }
 
+    pub fn camera_contains(&self, slot: usize) -> bool {
+        self.view.contains(&self.instances()[slot])
+            && self
+                .resident_instances()
+                .is_none_or(|resident| resident.camera_distance_visible(slot, self.view.eye()))
+    }
+
+    pub fn select_camera(&self, visible: &mut Vec<u32>) {
+        if self
+            .resident_instances()
+            .is_none_or(|resident| !resident.has_camera_distances())
+        {
+            self.view.select(self.instances(), visible);
+            return;
+        }
+        visible.clear();
+        visible.extend(
+            (0..self.instance_count())
+                .filter(|&slot| self.camera_contains(slot))
+                .map(|slot| slot as u32),
+        );
+    }
+
     pub fn has_nonopaque(&self) -> bool {
         match self.geometry {
             VisibilityGeometry::Cubes(instances) => {
@@ -501,8 +617,8 @@ impl<'a> VisibilityFrame<'a> {
                 "indexed geometry and instances must declare matching mesh groups"
             );
             ensure!(
-                mesh.wide_indices().is_none() || !resident.has_motion_slots(),
-                "authored indexed geometry requires static instance groups"
+                !resident.has_camera_distances() || mesh.wide_indices().is_some(),
+                "camera distances require authored indexed geometry"
             );
         }
         if let VisibilityGeometry::Cubes(instances) = self.geometry {

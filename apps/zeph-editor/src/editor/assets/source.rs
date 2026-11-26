@@ -11,6 +11,7 @@ use zeph_asset::{AssetId, ContentHash, MAX_FILE_BYTES};
 use super::jobs::JobProgress;
 
 const PATH_PREFIX: &str = "source/path/";
+const INPUT_PREFIX: &str = "source/input/";
 const MAX_BUFFERS: usize = 1023;
 
 pub(super) fn fingerprint(path: &Path, progress: &JobProgress) -> Result<ContentHash> {
@@ -132,11 +133,29 @@ pub(super) fn validate_source_path(path: &Path) -> Result<&str> {
     Ok(value)
 }
 
+pub(super) fn portable_path(path: &Path) -> Result<PathBuf> {
+    let path = PathBuf::from(
+        path.to_str()
+            .context("source path must be UTF-8")?
+            .replace(std::path::MAIN_SEPARATOR, "/"),
+    );
+    validate_source_path(&path)?;
+    Ok(path)
+}
+
 pub(super) fn path_id(path: &Path) -> Result<AssetId> {
+    encode_path(PATH_PREFIX, path)
+}
+
+pub(super) fn input_path_id(path: &Path) -> Result<AssetId> {
+    encode_path(INPUT_PREFIX, path)
+}
+
+fn encode_path(prefix: &str, path: &Path) -> Result<AssetId> {
     use std::fmt::Write as _;
 
     let path = validate_source_path(path)?;
-    let mut encoded = PATH_PREFIX.to_owned();
+    let mut encoded = prefix.to_owned();
     for byte in path.bytes() {
         write!(&mut encoded, "{byte:02x}").expect("write to String");
     }
@@ -144,7 +163,15 @@ pub(super) fn path_id(path: &Path) -> Result<AssetId> {
 }
 
 pub(super) fn decode_path(id: &AssetId) -> Option<PathBuf> {
-    let bytes = id.as_str().strip_prefix(PATH_PREFIX)?.as_bytes();
+    decode_path_prefix(id, PATH_PREFIX).or_else(|| decode_path_prefix(id, INPUT_PREFIX))
+}
+
+pub(super) fn decode_primary_path(id: &AssetId) -> Option<PathBuf> {
+    decode_path_prefix(id, PATH_PREFIX)
+}
+
+fn decode_path_prefix(id: &AssetId, prefix: &str) -> Option<PathBuf> {
+    let bytes = id.as_str().strip_prefix(prefix)?.as_bytes();
     let (pairs, remainder) = bytes.as_chunks::<2>();
     if !remainder.is_empty() {
         return None;

@@ -693,6 +693,7 @@ impl Editor {
                 }
                 self.restart_preview = None;
             }
+            preview.set_graphics_preview(self.project_settings.preview_settings(project));
             if project.scenes[index].is_lighting()
                 && let Some(view) = self.lighting_preview
             {

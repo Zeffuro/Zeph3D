@@ -14,6 +14,8 @@ use crate::{
     material_library::PendingMeshTextures,
 };
 
+mod indexed_budget;
+
 #[derive(Default)]
 pub(crate) struct PendingEntityAssets {
     meshes: BTreeMap<AssetId, Mesh>,
@@ -342,7 +344,7 @@ impl Project {
         }
         let vertices = self.entity_vertex_count_with_pending(scene, pending, avatar)?;
         let definition = &self.scenes[index];
-        check_entity_submission(definition, scene, definition.hdr(), vertices)?;
+        self.check_entity_submission(definition, scene, definition.hdr(), vertices, pending)?;
         if let Some(ui) = &self.scenes[index].runtime_ui
             && let Some(document) = self.runtime_ui(ui.document())
         {
@@ -364,10 +366,13 @@ impl Project {
         if !supports_authored_indexed(definition, scene, definition.hdr()) {
             return Ok(false);
         }
-        let vertices =
-            self.entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)?;
-        check_entity_vertex_count(vertices, MAX_AUTHORED_INDEX_COUNT)?;
-        Ok(definition.source_mesh_coordinates || vertices > MAX_VERTICES)
+        let pending = PendingEntityAssets::default();
+        let vertices = self.entity_vertex_count_with_pending(scene, &pending, None)?;
+        self.check_indexed_budget(scene, &pending, vertices)?;
+        Ok(definition.source_mesh_coordinates
+            || vertices > MAX_VERTICES
+            || has_foliage_wind(scene)
+            || has_foliage_density(scene))
     }
 
     pub(crate) fn validate_entity_hdr_change(
@@ -382,7 +387,13 @@ impl Project {
                 &PendingEntityAssets::default(),
                 None,
             )?;
-            check_entity_submission(definition, scene, hdr, vertices)?;
+            self.check_entity_submission(
+                definition,
+                scene,
+                hdr,
+                vertices,
+                &PendingEntityAssets::default(),
+            )?;
         }
         Ok(())
     }
@@ -570,25 +581,18 @@ fn check_entity_vertex_count(vertices: usize, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn check_entity_submission(
-    definition: &crate::Scene,
-    scene: &EntityScene,
-    hdr: Option<&crate::HdrSettings>,
-    vertices: usize,
-) -> Result<()> {
-    let indexed = supports_authored_indexed(definition, scene, hdr);
-    ensure!(
-        !definition.source_mesh_coordinates || indexed,
-        "source mesh coordinates require a static HDR entity scene"
-    );
-    check_entity_vertex_count(
-        vertices,
-        if indexed {
-            MAX_AUTHORED_INDEX_COUNT
-        } else {
-            MAX_VERTICES
-        },
-    )
+fn has_foliage_wind(scene: &EntityScene) -> bool {
+    scene
+        .entities
+        .iter()
+        .any(|entity| entity.components.foliage_wind().is_some())
+}
+
+pub(crate) fn has_foliage_density(scene: &EntityScene) -> bool {
+    scene
+        .entities
+        .iter()
+        .any(|entity| entity.components.foliage_density().is_some())
 }
 
 fn supports_authored_indexed(
@@ -599,10 +603,12 @@ fn supports_authored_indexed(
     let Some(hdr) = hdr else {
         return false;
     };
+    // The indexed path captures authored transforms once at startup.
     if definition.runtime_ui.is_some()
         || scene.character.is_some()
         || scene.navigation.is_some()
         || scene.duel.is_some()
+        || scene.has_game_components()
         || scene.terrain.is_some()
         || !scene.particle_emitters.is_empty()
         || hdr

@@ -2,9 +2,9 @@ use anyhow::Result;
 use wgpu::BufferUsages as Usage;
 use zeph_rhi::{
     AlphaMode, BufferUpdate, Draw, Extent, Frame, IndexedFrameInputs, IndexedTransparency,
-    ResidentVisibilityInstances, VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame,
-    VisibilityGroupRanges, VisibilityInputs, VisibilityInstance, VisibilityLodBins,
-    VisibilityLodRanges, VisibilityLodView, VisibilityMesh, VisibilityView,
+    LocalShadowUpdate, ResidentVisibilityInstances, VISIBILITY_INDICES, VISIBILITY_VERTICES,
+    VisibilityFrame, VisibilityGroupRanges, VisibilityInputs, VisibilityInstance,
+    VisibilityLodBins, VisibilityLodRanges, VisibilityLodView, VisibilityMesh, VisibilityView,
 };
 
 use crate::{attachments::DEPTH_FORMAT, gpu_errors, texture::Textures, timing::Timing};
@@ -25,11 +25,13 @@ mod upload;
 use blend::BlendInstances;
 pub(super) use blend::{IndexedBlendWork, draw_run};
 use cull::InstanceUpdate;
+pub(super) use cull::UploadDiagnostic;
 pub(super) use cull::{Culler, DRAW_BYTES};
 pub(super) use cull::{capacity, supports_draw_count};
 pub(super) use indexed_hdr::{IndexedCamera, IndexedGeometry};
 pub(super) use material::INDEXED_MATERIAL_BUFFERS;
 use material::MaterialPipelines;
+pub(crate) use mixed_lod_cull::FUSED_TRANSLATION_STORAGE_BUFFERS;
 pub(super) use shadows::IndexedShadowWork;
 use shadows::ShadowInstances;
 pub(crate) use temporal::IndexedTemporalPass;
@@ -81,6 +83,8 @@ pub(super) struct VisibilityRaster {
     pub target: (wgpu::TextureFormat, u32),
     pub mode: Option<IndexedTransparency>,
     pub temporal: bool,
+    pub shadow_receiver: bool,
+    pub local_shadow_update: LocalShadowUpdate,
 }
 
 const INDEXED_PLAIN_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
@@ -100,6 +104,7 @@ const INDEXED_PLAIN_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
 pub(super) struct Visibility {
     ray_shadows: bool,
     frame_inputs: IndexedFrameInputs,
+    pub(super) upload_diagnostic: Option<UploadDiagnostic>,
     culler: Option<Culler>,
     indirect: [DrawPipelines; 3],
     direct: Option<CpuBatch>,
@@ -131,6 +136,9 @@ impl Visibility {
         gpu: bool,
     ) -> Result<()> {
         self.frame_inputs = IndexedFrameInputs::default();
+        if let Some(diagnostic) = &mut self.upload_diagnostic {
+            diagnostic.sample = None;
+        }
         let batch = frame.visibility.unwrap();
         if let Some(mesh) = batch.mesh() {
             if self
@@ -211,7 +219,8 @@ impl Visibility {
                 self.indirect = Default::default();
             }
             let culler = self.culler.as_mut().unwrap();
-            let (update, index_count_uploaded) = culler.write(device, queue, batch, true)?;
+            let (update, index_count_uploaded) =
+                culler.write(device, queue, batch, true, self.upload_diagnostic.as_mut())?;
             let lod = batch.lod_view().is_some();
             let ranges = if is_grouped(batch) {
                 culler.prepare_group_draws(device, queue, batch, frame.draws)?
@@ -277,6 +286,10 @@ impl Visibility {
                     .resident_instances()
                     .expect("indexed HDR resident instances"),
                 &lighting,
+                (
+                    raster.shadow_receiver.then_some(batch.view),
+                    raster.local_shadow_update,
+                ),
                 gpu,
             )?;
         }
@@ -380,6 +393,10 @@ impl Visibility {
         } else {
             IndexedShadowWork::default()
         }
+    }
+
+    pub(super) fn release_static_shadow_buffers(&mut self) {
+        self.shadows.release_static_local();
     }
 
     pub(super) fn indexed_blend_work(&self, draws: &[Draw]) -> IndexedBlendWork {
@@ -555,6 +572,9 @@ impl CpuBatch {
         if let Some((_, view)) = self.resident.as_mut().filter(|(current, view)| {
             resident.is_some_and(|incoming| current.same_allocation(incoming))
                 && view.clip_from_world() == clip
+                && resident.is_none_or(|resident| {
+                    !resident.has_camera_distances() || view.eye() == batch.view.eye()
+                })
                 && same_lod
         }) {
             let camera = if view.eye() != batch.view.eye() {
@@ -591,7 +611,7 @@ impl CpuBatch {
             if let Some(ids) = ids {
                 self.source_slots.extend_from_slice(ids);
             } else {
-                batch.view.select(instances, &mut self.source_slots);
+                batch.select_camera(&mut self.source_slots);
             }
             self.visible
                 .extend(self.source_slots.iter().map(|&id| instances[id as usize]));

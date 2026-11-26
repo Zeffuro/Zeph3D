@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::{
     Distribution, Mode, QUANTILE_METHOD, Receipt, VERSION, cpu_scope, valid_gpu_scope,
-    validate_player_metadata,
+    validate_graphics_metadata, validate_player_metadata, validate_window_mode,
 };
 
 pub(crate) fn compare(baseline: &Path, candidate: &Path) -> Result<bool> {
@@ -31,6 +31,10 @@ pub(crate) fn compare(baseline: &Path, candidate: &Path) -> Result<bool> {
         "benchmark anti-aliasing settings differ"
     );
     ensure!(
+        baseline.workload.window_mode == candidate.workload.window_mode,
+        "benchmark window modes differ"
+    );
+    ensure!(
         baseline.workload == candidate.workload,
         "benchmark workloads differ"
     );
@@ -43,8 +47,17 @@ pub(crate) fn compare(baseline: &Path, candidate: &Path) -> Result<bool> {
         "benchmark asset fingerprints differ"
     );
     ensure!(
+        baseline.inputs.scene_documents == candidate.inputs.scene_documents,
+        "benchmark scene document fingerprints differ"
+    );
+    ensure!(
+        baseline.inputs.camera_path_blake3 == candidate.inputs.camera_path_blake3,
+        "benchmark camera route fingerprints differ"
+    );
+    ensure!(
         baseline.timings.cpu_scope == candidate.timings.cpu_scope
-            && baseline.timings.gpu_scope == candidate.timings.gpu_scope,
+            && baseline.timings.gpu_scope == candidate.timings.gpu_scope
+            && baseline.timings.scopes == candidate.timings.scopes,
         "benchmark timing scopes differ"
     );
 
@@ -101,6 +114,11 @@ impl Receipt {
             "invalid benchmark scene, adapter, or dimensions"
         );
         validate_player_metadata(workload.gpu_driver.as_deref(), workload.build.as_ref())?;
+        validate_window_mode(workload.mode, workload.window_mode)?;
+        validate_graphics_metadata(
+            workload.graphics_api.as_deref(),
+            workload.graphics_features.as_ref(),
+        )?;
         let total = workload
             .warmup_frames
             .checked_add(workload.sample_frames)
@@ -138,6 +156,12 @@ impl Receipt {
             workload.warmup_frames != 0 || timings.warmup_cpu_wall_sum_ns == 0,
             "benchmark reports warmup time without warmup frames"
         );
+        timings
+            .scopes
+            .validate(&timings.samples, workload.warmup_frames as usize)?;
+        timings
+            .stage_summary
+            .validate(&timings.scopes.summarize(&timings.samples))?;
         let cpu =
             Distribution::from_samples(timings.samples.iter().map(|sample| sample.cpu_ns as f64));
         let gpu = Distribution::from_samples(timings.samples.iter().map(|sample| sample.gpu_ns));
@@ -160,7 +184,7 @@ impl Distribution {
         [("p50", self.p50), ("p95", self.p95), ("p99", self.p99)]
     }
 
-    fn check_percentiles(&self, actual: &Self) -> Result<()> {
+    pub(super) fn check_percentiles(&self, actual: &Self) -> Result<()> {
         ensure!(
             self.mean.is_finite()
                 && self.mean >= 0.0

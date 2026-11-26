@@ -1,5 +1,8 @@
 use bytemuck::Zeroable;
-use zeph_rhi::{LocalLightUniform, LocalShadowUniform, ShadowCascadeUniform};
+use zeph_rhi::{
+    LocalLightUniform, LocalShadowUniform, ResidentVisibilityInstances, ShadowCascadeUniform,
+    VisibilityFrame, VisibilityInstance, VisibilityMaterialVertex, VisibilityMesh, VisibilityView,
+};
 
 use super::{
     AlphaMode, AntiAliasing, AoUniform, Extent, Frame, LightingFrame, LightingUniforms,
@@ -28,7 +31,168 @@ fn native_local_shadow_tiles_preserve_cutouts_timings_and_resize() -> Result<()>
         )?;
         assert_eq!(target.anti_aliasing(), anti_aliasing);
         check_shadows(&mut target)?;
+        if anti_aliasing == AntiAliasing::Off {
+            check_moving_indexed_cutout(&mut target)?;
+        }
     }
+    Ok(())
+}
+
+fn check_moving_indexed_cutout(target: &mut WgpuOffscreen) -> Result<()> {
+    let cutout = upload(target, &CUTOUT)?;
+    let white = upload(target, &[[255; 4]])?;
+    let vertices = [[-1.0, 1.0], [-1.0, 1.0]]
+        .into_iter()
+        .flat_map(|x| {
+            quad(x, 0.0).map(|[x, y, z, u]| VisibilityMaterialVertex {
+                position: [x, y, z],
+                uv: [u, 0.5],
+                normal_roughness: [0.0, 0.0, 1.0, 1.5],
+                color: [1.0; 4],
+                emissive_occlusion: [0.0, 0.0, 0.0, 1.0],
+                surface: [0.0, 1.0, 0.5, 2.0],
+                ..Default::default()
+            })
+        })
+        .collect();
+    let mesh = VisibilityMesh::new_authored(vertices, (0..12).collect(), vec![vec![6], vec![6]])?;
+    let draws = [
+        material_draw(0, AlphaMode::Opaque, white, white, white),
+        material_draw(6, AlphaMode::Mask, cutout, white, white),
+    ];
+    let pose = |x, z, half| VisibilityInstance {
+        center_half_size: [x, 0.0, z, half],
+        color: [1.0; 4],
+    };
+    let receiver = pose(0.0, 0.25, 0.8);
+    let original = pose(0.0, 0.95, 0.55);
+    let displaced = pose(0.4, 0.95, 0.55);
+    let initial = ResidentVisibilityInstances::new_moving_authored_groups(vec![
+        vec![receiver],
+        vec![original],
+    ])?;
+    let moved = initial.with_moved_instances(vec![receiver, displaced])?;
+    let reference =
+        ResidentVisibilityInstances::new_authored_groups(vec![vec![receiver], vec![displaced]])?;
+    let light = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(u8::from(i == j))));
+    let mut camera = light;
+    camera[2][0] = 20.0;
+    camera[3][0] = -5.0;
+    let uniforms = LightingUniforms {
+        camera_matrix: camera,
+        light_matrix: light,
+        eye: [0.0, 0.0, 1.0, 1.0],
+        sun: [0.0, 0.0, 1.0, 3.0],
+        settings: [0.0, 0.0, 11.0, 0.0],
+        view_depth: [0.0, 0.0, -1.0, 8.0],
+        ..LightingUniforms::zeroed()
+    };
+    let view = VisibilityView::with_eye(camera, uniforms.eye)?;
+    assert!(!view.contains(&original) && !view.contains(&displaced));
+    let frame = |batch| Frame {
+        clear: [0.0, 0.0, 0.0, 1.0],
+        vertices: &[],
+        material_details: &[],
+        material_uvs: &[],
+        draws: &draws,
+        lighting: Some(LightingFrame {
+            environment: None,
+            vertices: &[],
+            uniforms,
+        }),
+        visibility: Some(VisibilityFrame::with_mesh(view, &mesh, batch)),
+    };
+    let before = target.draw_rgba8(frame(&initial))?;
+    let after = target.draw_rgba8(frame(&moved))?;
+    let left = SIZE.width as usize * 7 / 20;
+    let right = SIZE.width as usize * 5 / 8;
+    let before_samples = [pixel(&before, left), pixel(&before, right)];
+    let after_samples = [pixel(&after, left), pixel(&after, right)];
+    assert!(
+        before_samples[1][0].saturating_sub(before_samples[0][0]) > 25,
+        "{before_samples:?}"
+    );
+    assert_eq!(after_samples, [before_samples[1], before_samples[0]]);
+    assert_eq!(after, target.draw_rgba8(frame(&moved))?);
+    assert_eq!(after, target.draw_rgba8(frame(&reference))?);
+    println!(
+        "{}: off-camera mask shadow follows the wide-index caster snapshot",
+        target.adapter_name()
+    );
+
+    let static_mask = pose(-0.49, 0.95, 0.25);
+    let groups = |moving| vec![vec![receiver], vec![moving, static_mask]];
+    let initial =
+        ResidentVisibilityInstances::new_partitioned_authored_groups(groups(original), [1])?;
+    let moved = initial.with_moved_instances(vec![receiver, displaced, static_mask])?;
+    let full_initial = ResidentVisibilityInstances::new_authored_groups(groups(original))?;
+    let full_moved = ResidentVisibilityInstances::new_authored_groups(groups(displaced))?;
+    let mut local = uniforms;
+    local.settings[2] = 12.0;
+    local.local_light_count[0] = 1;
+    local.local_lights[0] = LocalLightUniform {
+        position_range: [0.0, 0.0, 1.25, 3.0],
+        color_intensity: [1.0; 4],
+        direction_inner_cos: [0.0, 0.0, -1.0, 0.95],
+        cone: [0.5, 1.0, 1.0, 0.0],
+    };
+    local.local_shadows.counts[0] = 1;
+    local.local_shadows.matrices[0] = light;
+    let local_frame = |batch| Frame {
+        lighting: Some(LightingFrame {
+            uniforms: local,
+            ..frame(batch).lighting.unwrap()
+        }),
+        ..frame(batch)
+    };
+
+    let expected_initial = target.draw_rgba8(local_frame(&full_initial))?;
+    let expected_moved = target.draw_rgba8(local_frame(&full_moved))?;
+    assert_ne!(expected_initial, expected_moved);
+    assert_eq!(
+        pixel(&expected_moved, SIZE.width as usize / 5),
+        [0, 0, 0, 255]
+    );
+    let seed_frame = local_frame(&initial);
+    let restore_frame = local_frame(&moved);
+    assert_eq!(target.draw_rgba8(seed_frame)?, expected_initial);
+    assert!(target.last_lighting_timings().unwrap()[5] > 0.0);
+    let seed_work = target.render.indexed_shadow_work(seed_frame).unwrap();
+    assert_eq!(target.draw_rgba8(restore_frame)?, expected_moved);
+    assert!(target.last_lighting_timings().unwrap()[5] > 0.0);
+    let restore_work = target.render.indexed_shadow_work(restore_frame).unwrap();
+    let render = &target.render;
+    let depth_copy = crate::lighting::supports_local_depth_copy(&render.adapter, &render.device)
+        && render
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+    assert_eq!(
+        seed_work.instances - restore_work.instances,
+        if depth_copy { 2 } else { 0 }
+    );
+
+    assert_eq!(target.draw_rgba8(restore_frame)?, expected_moved);
+    assert_eq!(target.last_lighting_timings().unwrap()[5], 0.0);
+    let reused_work = target.render.indexed_shadow_work(restore_frame).unwrap();
+    assert_eq!(
+        restore_work.instances - reused_work.instances,
+        if depth_copy { 1 } else { 3 }
+    );
+    let mut inactive = restore_frame;
+    inactive.lighting.as_mut().unwrap().uniforms.settings[2] = 11.0;
+    target.draw_rgba8(inactive)?;
+    assert_eq!(target.last_lighting_timings().unwrap()[5], 0.0);
+    assert_eq!(target.draw_rgba8(restore_frame)?, expected_moved);
+    assert!(target.last_lighting_timings().unwrap()[5] > 0.0);
+    assert_eq!(
+        target
+            .render
+            .indexed_shadow_work(restore_frame)
+            .unwrap()
+            .instances,
+        seed_work.instances
+    );
     Ok(())
 }
 

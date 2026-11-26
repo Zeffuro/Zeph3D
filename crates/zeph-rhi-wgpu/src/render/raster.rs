@@ -37,6 +37,8 @@ impl RenderDevice {
                 target: (self.color_format, 1),
                 mode: (!visualize_motion).then_some(mode),
                 temporal: true,
+                shadow_receiver: false,
+                local_shadow_update: Default::default(),
             },
             &mut self.textures,
             gpu,

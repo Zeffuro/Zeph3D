@@ -297,8 +297,10 @@ impl IndexedLighting {
         stage: MaterialPass<'_>,
     ) {
         let instances = match stage {
-            MaterialPass::Shadow { far } => geometry.shadow(usize::from(far)),
-            MaterialPass::LocalShadow { face } => geometry.shadow(2 + face as usize),
+            MaterialPass::Shadow { far } => geometry.shadow(usize::from(far), false),
+            MaterialPass::LocalShadow { face, static_seed } => {
+                geometry.shadow(2 + face as usize, static_seed)
+            }
             MaterialPass::Shade {
                 phase: ShadePhase::Composition,
                 ..
@@ -313,7 +315,7 @@ impl IndexedLighting {
         let camera = &self.cameras[usize::from(indirect)];
         let pipelines = match stage {
             MaterialPass::Shadow { far } => &self.shadows[usize::from(far)],
-            MaterialPass::LocalShadow { face } => {
+            MaterialPass::LocalShadow { face, .. } => {
                 let local = self.local.as_ref().unwrap();
                 pass.set_bind_group(0, &local.group, &[face * local.stride]);
                 &self.shadows[2]

@@ -1,14 +1,19 @@
+mod receiver;
+
 use std::ops::Range;
 
 use crate::{
-    LightingFrame, MAX_LOCAL_SHADOW_FACES, ResidentVisibilityInstances, VisibilityInstance,
+    LightingFrame, LocalShadowUpdate, MAX_LOCAL_SHADOW_FACES, ResidentVisibilityInstances,
+    VisibilityInstance,
 };
 
 use super::{VisibilityGroupRanges, VisibilityView};
+use receiver::{MAX_RECEIVER_PLANES, Receiver};
 
 pub const INDEXED_SHADOW_TILES: usize = 2 + MAX_LOCAL_SHADOW_FACES;
 const LEAF_SIZE: usize = 16;
-const ALL_PLANES: u8 = (1 << 6) - 1;
+const LIGHT_PLANES: usize = 6;
+const ALL_PLANES: u32 = (1 << LIGHT_PLANES) - 1;
 type Matrix = [[f32; 4]; 4];
 
 #[derive(Default)]
@@ -16,6 +21,9 @@ pub struct IndexedShadowCasters {
     resident: Option<ResidentVisibilityInstances>,
     tree: CasterTree,
     tiles: [Tile; INDEXED_SHADOW_TILES],
+    static_tiles: [Tile; MAX_LOCAL_SHADOW_FACES],
+    moving_local: bool,
+    seeding: bool,
     selected: Vec<u32>,
 }
 
@@ -30,6 +38,7 @@ pub struct IndexedShadowCastersTile<'a> {
 #[derive(Default)]
 struct Tile {
     clip: Option<Matrix>,
+    receiver: Option<Receiver>,
     revision: u64,
     all_resident: bool,
     ids: Vec<u32>,
@@ -43,17 +52,44 @@ impl IndexedShadowCasters {
         resident: &ResidentVisibilityInstances,
         lighting: &LightingFrame<'_>,
     ) {
+        self.prepare_with_receiver(resident, lighting, None);
+    }
+
+    pub fn prepare_with_receiver(
+        &mut self,
+        resident: &ResidentVisibilityInstances,
+        lighting: &LightingFrame<'_>,
+        camera: Option<VisibilityView>,
+    ) {
+        self.prepare_with_local_update(resident, lighting, camera, LocalShadowUpdate::Redraw);
+    }
+
+    pub fn prepare_with_local_update(
+        &mut self,
+        resident: &ResidentVisibilityInstances,
+        lighting: &LightingFrame<'_>,
+        camera: Option<VisibilityView>,
+        update: LocalShadowUpdate,
+    ) {
         let instances = resident.as_slice();
+        let partition = resident
+            .motion_partition()
+            .filter(|_| matches!(update, LocalShadowUpdate::Seed | LocalShadowUpdate::Restore));
+        let moving_changed = self.moving_local != partition.is_some();
+        if update != LocalShadowUpdate::Reuse {
+            self.moving_local = partition.is_some();
+        }
+        self.seeding = update == LocalShadowUpdate::Seed && partition.is_some();
         let new_resident = self
             .resident
             .as_ref()
             .is_none_or(|old| !old.same_allocation(resident));
+        let same_motion_slots = self
+            .resident
+            .as_ref()
+            .is_some_and(|old| old.same_motion_slots(resident));
         if new_resident {
-            if self
-                .resident
-                .as_ref()
-                .is_some_and(|old| old.same_motion_slots(resident))
-            {
+            if same_motion_slots {
                 zeph_profile::scope!("indexed shadow tree refit");
                 self.tree.refit(instances);
             } else {
@@ -63,21 +99,33 @@ impl IndexedShadowCasters {
             self.resident = Some(resident.clone());
         }
         let uniforms = &lighting.uniforms;
+        let directional = lighting.needs_directional_shadow_depth();
+        let cascades = directional && lighting.uses_cascaded_shadows();
+        let camera = camera.filter(|_| cascades);
         let local_faces = lighting.local_shadow_face_count() as usize;
         let matrices = [
-            Some(&uniforms.light_matrix),
-            lighting
-                .uses_cascaded_shadows()
-                .then_some(&uniforms.shadow_cascades.far_matrix),
+            directional.then_some(&uniforms.light_matrix),
+            cascades.then_some(&uniforms.shadow_cascades.far_matrix),
         ]
         .into_iter()
         .chain(
             (0..MAX_LOCAL_SHADOW_FACES)
                 .map(|face| (face < local_faces).then(|| &uniforms.local_shadows.matrices[face])),
         );
-        for (tile, matrix) in self.tiles.iter_mut().zip(matrices) {
+        for (index, (tile, matrix)) in self.tiles.iter_mut().zip(matrices).enumerate() {
+            let local = index >= 2;
+            if local && update == LocalShadowUpdate::Reuse {
+                if new_resident {
+                    tile.clip = None;
+                }
+                continue;
+            }
             let Some(matrix) = matrix else {
                 tile.clip = None;
+                tile.receiver = None;
+                if local && self.seeding {
+                    self.static_tiles[index - 2].clip = None;
+                }
                 if new_resident {
                     tile.ids.clear();
                     tile.instances.clear();
@@ -86,34 +134,73 @@ impl IndexedShadowCasters {
                 }
                 continue;
             };
-            if !new_resident && tile.clip.as_ref() == Some(matrix) {
+            let receiver = camera.and_then(|view| Receiver::build(uniforms, view, matrix, index));
+            if !new_resident
+                && !(local && (moving_changed || self.seeding))
+                && tile.clip.as_ref() == Some(matrix)
+                && tile.receiver == receiver
+            {
                 continue;
             }
             self.selected.clear();
-            let all = {
+            let mut all = {
                 zeph_profile::scope!("indexed shadow tile select");
                 !instances.is_empty()
                     && match LightFrustum::new(*matrix) {
-                        Some(view) => self.tree.select(&view, instances, &mut self.selected),
+                        Some(mut view) => {
+                            if let Some(receiver) = &receiver {
+                                view.include_receiver(receiver);
+                            }
+                            self.tree.select(&view, instances, &mut self.selected)
+                        }
                         None => true,
                     }
             };
+            let local_partition = partition.filter(|_| local);
+            if all && local_partition.is_some() {
+                self.selected.clear();
+                self.selected.extend(0..instances.len() as u32);
+                all = false;
+            }
             if all {
                 self.selected.clear();
             } else if !resident.group_ends().is_empty() {
                 self.selected.sort_unstable();
             }
-            if new_resident || all != tile.all_resident || self.selected != tile.ids {
+            if let Some(partition) = local_partition {
+                if self.seeding {
+                    let seed = &mut self.static_tiles[index - 2];
+                    seed.revision = seed.revision.wrapping_add(1);
+                    seed.clip = Some(*matrix);
+                    seed.ids.clear();
+                    seed.ids.extend(
+                        self.selected
+                            .iter()
+                            .copied()
+                            .filter(|&id| !partition.is_moving(id as usize)),
+                    );
+                    seed.groups = resident.group_ranges(Some(&seed.ids));
+                    seed.instances.clear();
+                    seed.instances
+                        .extend(seed.ids.iter().map(|&id| instances[id as usize]));
+                }
+                self.selected.retain(|&id| partition.is_moving(id as usize));
+            }
+            let selection_changed = all != tile.all_resident || self.selected != tile.ids;
+            if new_resident || selection_changed {
                 zeph_profile::scope!("indexed shadow tile pack");
                 tile.revision = tile.revision.wrapping_add(1);
-                tile.all_resident = all;
-                tile.ids.clone_from(&self.selected);
-                tile.groups = resident.group_ranges((!all).then_some(tile.ids.as_slice()));
+                if selection_changed || !same_motion_slots || tile.clip.is_none() {
+                    tile.all_resident = all;
+                    tile.ids.clone_from(&self.selected);
+                    tile.groups = resident.group_ranges((!all).then_some(tile.ids.as_slice()));
+                }
                 tile.instances.clear();
                 tile.instances
                     .extend(tile.ids.iter().map(|&id| instances[id as usize]));
             }
             tile.clip = Some(*matrix);
+            tile.receiver = receiver;
         }
     }
 
@@ -128,6 +215,17 @@ impl IndexedShadowCasters {
                 &tile.instances
             },
             all_resident: tile.all_resident,
+            group_ranges: tile.groups.as_ref(),
+        })
+    }
+
+    pub fn static_local_tile(&self, face: usize) -> Option<IndexedShadowCastersTile<'_>> {
+        let tile = self.static_tiles.get(face).filter(|_| self.seeding)?;
+        tile.clip?;
+        Some(IndexedShadowCastersTile {
+            revision: tile.revision,
+            instances: &tile.instances,
+            all_resident: false,
             group_ranges: tile.groups.as_ref(),
         })
     }
@@ -152,8 +250,9 @@ struct Bounds {
 }
 
 struct LightFrustum {
-    planes: [[f32; 4]; 6],
+    planes: [[f32; 4]; LIGHT_PLANES + MAX_RECEIVER_PLANES],
     roundoff: [f32; 4],
+    mask: u32,
 }
 
 impl LightFrustum {
@@ -166,10 +265,25 @@ impl LightFrustum {
                 .map(|value| value.abs() * (16.0 * f32::EPSILON))
                 .sum()
         });
+        let mut planes = [[0.0; 4]; LIGHT_PLANES + MAX_RECEIVER_PLANES];
+        planes[..LIGHT_PLANES].copy_from_slice(&view.planes);
         Some(Self {
-            planes: view.planes,
+            planes,
             roundoff,
+            mask: ALL_PLANES,
         })
+    }
+
+    fn include_receiver(&mut self, receiver: &Receiver) {
+        let planes = receiver.planes();
+        let end = LIGHT_PLANES + planes.len();
+        self.planes[LIGHT_PLANES..end].copy_from_slice(planes);
+        self.mask = (1 << end) - 1;
+        for plane in planes {
+            for (error, coefficient) in self.roundoff.iter_mut().zip(plane) {
+                *error = error.max(coefficient.abs() * (32.0 * f32::EPSILON));
+            }
+        }
     }
 }
 
@@ -198,8 +312,8 @@ impl Bounds {
     fn clip_planes<const TRACK_INSIDE: bool>(
         self,
         view: &LightFrustum,
-        mut planes: u8,
-    ) -> Option<u8> {
+        mut planes: u32,
+    ) -> Option<u32> {
         let [min_x, min_y, min_z] = self.min;
         let [max_x, max_y, max_z] = self.max;
         let [ex, ey, ez, ew] = view.roundoff;
@@ -308,7 +422,7 @@ impl CasterTree {
         selected: &mut Vec<u32>,
     ) -> bool {
         let root = &self.nodes[0];
-        match root.bounds.clip_planes::<true>(view, ALL_PLANES) {
+        match root.bounds.clip_planes::<true>(view, view.mask) {
             Some(0) => true,
             None => false,
             Some(planes) => {
@@ -322,7 +436,7 @@ impl CasterTree {
         &self,
         index: usize,
         view: &LightFrustum,
-        planes: u8,
+        planes: u32,
         instances: &[VisibilityInstance],
         selected: &mut Vec<u32>,
     ) {

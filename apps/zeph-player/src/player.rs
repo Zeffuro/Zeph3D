@@ -6,25 +6,30 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use winit::{
     dpi::{LogicalSize, PhysicalSize, Size},
-    event_loop::ActiveEventLoop,
+    event_loop::{ActiveEventLoop, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::Window,
+    window::{Fullscreen, Window},
 };
 use zeph_render::{
     PickTarget, Project, SceneRenderer, SceneTextureCache,
     action_replay::RuntimeInput as RecordedInput,
+    settings::{Upscaling, WindowMode},
 };
-use zeph_rhi::{AntiAliasing, Extent, FrameStatus, Renderer};
+use zeph_rhi::{AntiAliasing, Extent, FrameStatus, Options, ReflexMode, Renderer};
 
 use crate::args::{Args, Backend};
 use crate::audio::LiveAudio;
+use crate::camera_path::CameraPath;
 use crate::capture::fixed_time;
 use crate::input::LiveInput;
 use crate::temporal::{History, Sample};
-use crate::timings::{Mode, Timings};
+use crate::timings::{Mode, Run, Scopes, Timings};
 
 mod events;
+#[cfg(windows)]
+mod latency;
 mod recording;
+mod settings;
 mod stats;
 mod ui;
 
@@ -34,10 +39,12 @@ pub(super) struct Player {
     args: Args,
     project: Project,
     scene: SceneRenderer,
+    camera_path: Option<CameraPath>,
     output: Option<Output>,
     clock: Animation,
     input: LiveInput,
     recording: Option<LiveRecording>,
+    settings: Option<settings::Screen>,
     suspended: bool,
     audio: LiveAudio,
     temporal: Option<History>,
@@ -48,12 +55,15 @@ pub(super) struct Player {
     gpu_samples: u64,
     gpu_total_ns: f64,
     error: Option<anyhow::Error>,
+    #[cfg(windows)]
+    latency: latency::Messages,
 }
 
 struct Output {
     ime: ui::ImeState,
     clipboard: ui::Clipboard,
     renderer: Box<dyn Renderer>,
+    upscaling: Upscaling,
     window: Arc<Window>,
     occluded: bool,
     focused: bool,
@@ -66,6 +76,19 @@ struct Output {
 
 impl Player {
     pub fn new(args: Args, project: Project, index: usize) -> Result<Self> {
+        let camera_path = args
+            .camera_path
+            .as_deref()
+            .map(|path| CameraPath::load(path, &project.scenes[index]))
+            .transpose()?;
+        if let Some(path) = &camera_path {
+            ensure!(
+                args.frames
+                    .is_some_and(|count| count.get() == path.frame_count()),
+                "--frames must match the camera path's {} frames",
+                path.frame_count()
+            );
+        }
         let mut scene = args.make_scene(&project, index)?;
         ui::configure_default(&args, &mut scene);
         let clock = Animation::new(args.paused);
@@ -75,7 +98,11 @@ impl Player {
             .as_deref()
             .map(|path| LiveRecording::new(&project, &mut scene, index, path))
             .transpose()?;
-        let timings = args.timing_output.as_ref().map(|_| Timings::default());
+        let settings = settings::Screen::for_scene(&args, &project, &mut scene);
+        let timings = args.timing_output.as_ref().map(|_| Timings::new(&args));
+        if timings.is_some() {
+            scene.measure_frame_updates();
+        }
         let temporal = History::new(args.graphics.anti_aliasing);
         let stats = stats::Stats::new(args.stats);
         let audio = if args.live_audio() {
@@ -87,9 +114,11 @@ impl Player {
             args,
             project,
             scene,
+            camera_path,
             clock,
             input,
             recording,
+            settings,
             suspended: false,
             audio,
             temporal,
@@ -101,7 +130,19 @@ impl Player {
             gpu_samples: 0,
             gpu_total_ns: 0.0,
             error: None,
+            #[cfg(windows)]
+            latency: latency::Messages::default(),
         })
+    }
+
+    pub fn run_event_loop(&mut self) -> Result<()> {
+        let mut builder = EventLoop::builder();
+        #[cfg(windows)]
+        if self.args.reflex != ReflexMode::Off || self.args.upscaling() == Upscaling::DlssQuality {
+            self.latency.install(&mut builder);
+        }
+        builder.build()?.run_app(self)?;
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -114,6 +155,20 @@ impl Player {
                 let adapter = output.renderer.adapter_name().to_owned();
                 let driver = output.renderer.driver_info().map(str::to_owned);
                 let anti_aliasing = output.renderer.anti_aliasing();
+                if let Some(frames) = output.renderer.generated_frames() {
+                    println!("Frame Generation report: {frames} generated frames");
+                    if let Some(timings) = &mut self.timings {
+                        timings.set_generated_frames(frames);
+                    }
+                }
+                if output.renderer.reflex_mode() != ReflexMode::Off
+                    && let Some(report) = output.renderer.reflex_report()
+                {
+                    println!(
+                        "Reflex report: {} complete frames, latest {}",
+                        report.completed_frames, report.latest_frame
+                    );
+                }
                 output.renderer.finish()?;
                 Ok::<_, anyhow::Error>((adapter, driver, anti_aliasing))
             })
@@ -144,7 +199,17 @@ impl Player {
                 } else {
                     Mode::Presented
                 };
-                timings.write(path, &adapter, driver.as_deref(), mode)?;
+                timings.write(
+                    path,
+                    Run {
+                        args: &self.args,
+                        project: &self.project,
+                        scene: self.scene.scene_index(),
+                        adapter: &adapter,
+                        driver: driver.as_deref(),
+                        mode,
+                    },
+                )?;
             }
             println!(
                 "{} on {adapter}: {} frame(s) presented (AA {})",
@@ -186,52 +251,146 @@ impl Player {
         )
     }
 
+    fn open_wgpu(
+        &self,
+        window: Arc<Window>,
+        options: Options,
+    ) -> Result<(zeph_rhi_wgpu::WgpuRenderer, Upscaling)> {
+        #[cfg(windows)]
+        {
+            let lighting = self.project.scenes[self.scene.scene_index()].is_lighting();
+            let dlss = lighting && self.args.upscaling() == Upscaling::DlssQuality;
+            let fsr = lighting && self.args.upscaling() == Upscaling::FsrQuality;
+            let frame_generation = self.args.frame_generation
+                && dlss
+                && self.args.reflex != ReflexMode::Off
+                && self.args.window_mode() == WindowMode::Borderless;
+            if dlss || self.args.reflex != ReflexMode::Off {
+                match zeph_rhi_wgpu::WgpuRenderer::new_with_streamline(
+                    window.clone(),
+                    options,
+                    dlss,
+                    self.args.reflex,
+                    frame_generation,
+                ) {
+                    Ok(mut renderer) => {
+                        let upscaling = if fsr {
+                            match renderer.enable_fsr() {
+                                Ok(()) => Upscaling::FsrQuality,
+                                Err(error) => {
+                                    eprintln!("FidelityFX unavailable: {error:#}");
+                                    Upscaling::Off
+                                }
+                            }
+                        } else if renderer.dlss_enabled() {
+                            Upscaling::DlssQuality
+                        } else {
+                            Upscaling::Off
+                        };
+                        return Ok((renderer, upscaling));
+                    }
+                    Err(error) => eprintln!("Streamline unavailable: {error:#}"),
+                }
+            }
+            if fsr {
+                match zeph_rhi_wgpu::WgpuRenderer::new_with_fsr(window.clone(), options) {
+                    Ok(renderer) => return Ok((renderer, Upscaling::FsrQuality)),
+                    Err(error) => eprintln!("FidelityFX unavailable: {error:#}"),
+                }
+            }
+        }
+        Ok((
+            zeph_rhi_wgpu::WgpuRenderer::new(window, options)?,
+            Upscaling::Off,
+        ))
+    }
+
     fn open_window(&self, events: &ActiveEventLoop) -> Result<Output> {
         let size = self.args.render_size.map_or_else(
             || Size::Logical(LogicalSize::new(960.0, 600.0)),
             |extent| Size::Physical(PhysicalSize::new(extent.width, extent.height)),
         );
+        let fullscreen = match self.args.window_mode() {
+            WindowMode::Windowed => None,
+            WindowMode::Borderless => Some(Fullscreen::Borderless(None)),
+        };
         let window = Arc::new(
             events.create_window(
                 Window::default_attributes()
                     .with_title(self.title())
-                    .with_inner_size(size),
+                    .with_inner_size(size)
+                    .with_fullscreen(fullscreen),
             )?,
         );
         let options = self.args.graphics;
-        let mut renderer: Box<dyn Renderer> = match (self.args.backend, self.args.ascii) {
-            (Backend::Wgpu, Some(source)) => {
-                Box::new(zeph_rhi_wgpu::WgpuRenderer::new_with_ascii_source(
-                    window.clone(),
-                    options,
-                    source,
-                )?)
-            }
-            (Backend::Wgpu, None) => {
-                Box::new(zeph_rhi_wgpu::WgpuRenderer::new(window.clone(), options)?)
-            }
-            (Backend::Vulkan, _) => {
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
-                {
-                    use zeph_rhi_vulkan::VulkanRenderer;
-                    Box::new(match self.args.ascii {
-                        Some(source) => {
-                            VulkanRenderer::new_with_ascii_source(window.clone(), options, source)?
-                        }
-                        None => VulkanRenderer::new(window.clone(), options)?,
-                    })
+        let (mut renderer, upscaling): (Box<dyn Renderer>, _) =
+            match (self.args.backend, self.args.ascii) {
+                (Backend::Wgpu, Some(source)) => (
+                    Box::new(zeph_rhi_wgpu::WgpuRenderer::new_with_ascii_source(
+                        window.clone(),
+                        options,
+                        source,
+                    )?),
+                    Upscaling::Off,
+                ),
+                (Backend::Wgpu, None) => {
+                    let (renderer, upscaling) = self.open_wgpu(window.clone(), options)?;
+                    (Box::new(renderer), upscaling)
                 }
-                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-                anyhow::bail!("native Vulkan is unavailable on this platform. Try --backend wgpu.");
-            }
-        };
+                (Backend::Vulkan, _) => {
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    {
+                        use zeph_rhi_vulkan::VulkanRenderer;
+                        (
+                            Box::new(match self.args.ascii {
+                                Some(source) => VulkanRenderer::new_with_ascii_source(
+                                    window.clone(),
+                                    options,
+                                    source,
+                                )?,
+                                None => VulkanRenderer::new(window.clone(), options)?,
+                            }),
+                            Upscaling::Off,
+                        )
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                    anyhow::bail!(
+                        "native Vulkan is unavailable on this platform. Try --backend wgpu."
+                    );
+                }
+            };
         let effective = renderer.anti_aliasing();
-        let aa = if options.anti_aliasing == AntiAliasing::Taa {
+        let aa = if upscaling != Upscaling::Off {
+            upscaling.label()
+        } else if options.anti_aliasing == AntiAliasing::Taa {
             "taa requested"
         } else {
             crate::offscreen::report_anti_aliasing(options.anti_aliasing, effective);
             effective.as_str()
         };
+        if self.args.upscaling() != Upscaling::Off {
+            println!(
+                "Upscaling requested={} effective={}",
+                self.args.upscaling().as_str(),
+                upscaling.as_str()
+            );
+        }
+        if self.args.reflex != ReflexMode::Off {
+            println!(
+                "Reflex requested={} effective={}",
+                self.args.reflex.as_str(),
+                renderer.reflex_mode().as_str()
+            );
+        }
+        if self.args.frame_generation {
+            let available = renderer.generated_frames().is_some();
+            println!("Frame Generation requested=on available={available}");
+            if !available {
+                eprintln!(
+                    "Frame Generation requires supported Direct3D 12 hardware, a borderless window, DLSS Quality and Reflex On or Boost"
+                );
+            }
+        }
         let textures = self.upload_textures(renderer.as_mut())?;
         println!(
             "{} on {} | {} | AA {aa}",
@@ -245,6 +404,7 @@ impl Player {
             ime: ui::ImeState::default(),
             clipboard: ui::Clipboard::default(),
             renderer,
+            upscaling,
             window,
             occluded: false,
             focused,
@@ -283,6 +443,11 @@ impl Player {
             ui::clear_pointers(&mut self.scene);
             return Ok(());
         }
+        #[cfg(not(windows))]
+        let latency = Default::default();
+        #[cfg(windows)]
+        let latency = self.latency.take();
+        output.renderer.begin_latency_frame(latency)?;
         self.stats.sync(
             output.renderer.as_mut(),
             extent,
@@ -306,15 +471,35 @@ impl Player {
                     true
                 }
             };
+        if let Some(settings) = &mut self.settings {
+            settings.set_effective_upscaling(output.upscaling);
+            settings.update(
+                &mut self.args,
+                &self.project,
+                &mut self.scene,
+                &output.window,
+                output.renderer.as_ref(),
+                Instant::now(),
+            )?;
+            if extent != as_extent(output.window.inner_size()) {
+                output.window.request_redraw();
+                return Ok(());
+            }
+        }
         let menu_paused = self.scene.menu().is_some_and(|menu| menu.is_paused());
         self.clock.set_menu_paused(menu_paused);
-        let mut time = if self.args.frames.is_some() && self.clock.started.is_some() {
-            fixed_time(u64::from(self.scene_presented))
-        } else {
-            self.clock.elapsed()
-        };
+        let camera = self
+            .camera_path
+            .as_ref()
+            .map(|path| path.pose(self.scene_presented));
+        let mut time =
+            if camera.is_some() || (self.args.frames.is_some() && self.clock.started.is_some()) {
+                fixed_time(u64::from(self.scene_presented))
+            } else {
+                self.clock.elapsed()
+            };
         let scene = self.scene.scene_index();
-        let fixed_pose = self.recording.is_some();
+        let fixed_pose = self.recording.is_some() || camera.is_some();
         if let Some(recording) = &mut self.recording {
             recording.collect_menu(&mut self.scene, extent, output.window.scale_factor() as f32);
             let menu_captures = self
@@ -339,6 +524,17 @@ impl Player {
             self.input
                 .advance(&mut self.scene, time, consumed || menu_paused)?;
         }
+        let prepare_start = self.timings.as_ref().map(|_| Instant::now());
+        let mut scene_prepare = Duration::ZERO;
+        let mut before_draw = |frame: zeph_rhi::Frame<'_>| {
+            if self.stats.enabled {
+                prep = started.unwrap().elapsed();
+            }
+            if let Some((timings, prepare_start)) = self.timings.as_mut().zip(prepare_start) {
+                scene_prepare = prepare_start.elapsed();
+                timings.observe_frame(frame);
+            }
+        };
         let status = if let Some(history) = &mut self.temporal {
             history.draw(
                 &mut self.scene,
@@ -348,27 +544,26 @@ impl Player {
                     extent,
                     time,
                     fixed_pose,
-                    camera: None,
+                    camera,
                 },
                 |frame, input, continuous| {
-                    if self.stats.enabled {
-                        prep = started.unwrap().elapsed();
-                    }
+                    before_draw(frame);
                     output.renderer.draw_with_temporal(frame, input, continuous)
                 },
             )?
         } else {
             let sprite = self.project.scenes[scene].texture_id();
-            let frame = if fixed_pose {
+            let frame = if let Some(camera) = camera {
+                self.scene
+                    .frame_at_current_pose_with_camera(&self.project, extent, time, camera)?
+            } else if fixed_pose {
                 self.scene
                     .frame_at_current_pose(&self.project, extent, time)?
             } else {
                 self.scene.frame(&self.project, extent, time)?
             };
             frame.with_textures(&output.textures, sprite, |frame| {
-                if self.stats.enabled {
-                    prep = started.unwrap().elapsed();
-                }
+                before_draw(frame);
                 output.renderer.draw(frame)
             })?
         };
@@ -378,21 +573,50 @@ impl Player {
             has_input && !self.project.scenes[scene].uses_shaped_ui_font(),
         );
         if let FrameStatus::Presented { gpu_ns } = status {
-            if self.stats.enabled {
-                self.stats.record(Instant::now(), prep, gpu_ns);
+            if let Some(settings) = &mut self.settings {
+                settings.mark_presented(&output.window, extent);
             }
-            if self.temporal.is_some() && self.scene_presented == 0 {
+            let presented_at = started.map(|_| Instant::now());
+            if self.stats.enabled {
+                self.stats.record(presented_at.unwrap(), prep, gpu_ns);
+            }
+            if self.temporal.is_some()
+                && self.scene_presented == 0
+                && output.upscaling == Upscaling::Off
+            {
                 crate::offscreen::report_anti_aliasing(
                     self.args.graphics.anti_aliasing,
                     output.renderer.anti_aliasing(),
                 );
             }
             if let Some((timings, started)) = self.timings.as_mut().zip(started) {
+                let upscaling = if output.renderer.upscaling_active() {
+                    output.upscaling
+                } else {
+                    Upscaling::Off
+                };
+                timings.observe_upscaling(upscaling)?;
+                let presented_at = presented_at.unwrap();
+                let mut scopes = Scopes::scene(
+                    prepare_start.unwrap().duration_since(started),
+                    scene_prepare,
+                    self.scene.frame_update_time().unwrap_or_default(),
+                )?;
+                if let Some(lighting) = output.renderer.presented_lighting_timings() {
+                    scopes.record_lighting(lighting);
+                }
+                let window_mode = if output.window.fullscreen().is_some() {
+                    WindowMode::Borderless
+                } else {
+                    WindowMode::Windowed
+                };
                 timings.record(
                     extent,
                     output.renderer.anti_aliasing(),
-                    started.elapsed(),
+                    presented_at.duration_since(started),
                     gpu_ns,
+                    scopes,
+                    Some((presented_at, window_mode)),
                 )?;
             }
             zeph_profile::frame_mark(gpu_ns);
@@ -428,6 +652,14 @@ impl Player {
     }
 
     fn switch_scene(&mut self, index: usize) -> Result<()> {
+        if self.timings.is_some()
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(settings::Screen::has_trial)
+        {
+            return Ok(());
+        }
         let next = self.args.make_scene(&self.project, index);
         #[cfg(all(feature = "gameplay-reload", debug_assertions))]
         if let Err(error) = &next
@@ -442,6 +674,7 @@ impl Player {
         let next = next?;
         let input = LiveInput::new(self.project.input_map(), next.has_duel())?;
         self.scene = next;
+        self.settings = settings::Screen::for_scene(&self.args, &self.project, &mut self.scene);
         self.invalidate_temporal();
         self.input = input;
         ui::configure_default(&self.args, &mut self.scene);

@@ -8,6 +8,7 @@ use crate::{Asset, AssetKind, Dependency, MAX_FILE_BYTES, Reader};
 
 mod imported;
 mod lod;
+mod tangents;
 mod uv;
 pub use imported::{
     ImportedAlphaMode, ImportedMagFilter, ImportedMaterial, ImportedMinFilter, ImportedSampler,
@@ -103,6 +104,7 @@ pub struct Mesh {
     shared_texture_dependencies: Arc<[Dependency]>,
     has_sidedness: bool,
     has_separate_uvs: bool,
+    authored_tangents: Vec<Option<Vec<[f32; 4]>>>,
     lods: Vec<MeshLod>,
 }
 
@@ -156,6 +158,7 @@ impl Mesh {
     pub const SIDEDNESS_SCHEMA_VERSION: u16 = 5;
     pub const UV_SETS_SCHEMA_VERSION: u16 = 6;
     pub const LOD_SCHEMA_VERSION: u16 = 7;
+    pub const AUTHORED_TANGENTS_SCHEMA_VERSION: u16 = 8;
 
     pub fn new(primitives: Vec<MeshPrimitive>) -> Result<Self> {
         Self::from_primitives(primitives, MATERIAL_BYTES)
@@ -208,6 +211,7 @@ impl Mesh {
             shared_texture_dependencies: Arc::default(),
             has_sidedness,
             has_separate_uvs,
+            authored_tangents: Vec::new(),
             lods: Vec::new(),
         })
     }
@@ -223,7 +227,9 @@ impl Mesh {
     ) -> Result<Self> {
         let shared = data.validate_dependencies(
             self.primitives.len(),
-            self.geometry_bytes() + lod::validated_bytes(&self.primitives, &self.lods)?,
+            self.geometry_bytes()
+                + tangents::encoded_bytes(&self.authored_tangents)
+                + lod::validated_bytes(&self.primitives, &self.lods)?,
             dependencies,
         )?;
         for (primitive, slot) in self.primitives.iter().zip(&data.primitive_materials) {
@@ -234,6 +240,31 @@ impl Mesh {
         self.imported_materials = Some(Arc::new(data));
         self.shared_texture_dependencies = shared.into();
         Ok(self)
+    }
+
+    pub fn with_authored_tangents(mut self, channels: Vec<Option<Vec<[f32; 4]>>>) -> Result<Self> {
+        tangents::validate(&self.primitives, &channels)?;
+        self.authored_tangents = channels;
+        ensure!(
+            self.encoded_base_bytes()? + lod::validated_bytes(&self.primitives, &self.lods)?
+                <= MAX_FILE_BYTES,
+            "mesh with authored tangents exceeds the payload size limit"
+        );
+        Ok(self)
+    }
+
+    pub fn authored_tangents(&self, primitive: usize) -> Option<&[[f32; 4]]> {
+        self.authored_tangents.get(primitive)?.as_deref()
+    }
+
+    fn encoded_base_bytes(&self) -> Result<usize> {
+        let material_bytes = self
+            .imported_materials
+            .as_ref()
+            .map_or(Ok(0), |materials| materials.encoded_bytes())?;
+        Ok(self.geometry_bytes()
+            + material_bytes
+            + tangents::encoded_bytes(&self.authored_tangents))
     }
 
     fn geometry_bytes(&self) -> usize {
@@ -265,6 +296,14 @@ impl Mesh {
     }
 
     fn base_schema_version(&self) -> u16 {
+        if self.authored_tangents.is_empty() {
+            self.geometry_schema_version()
+        } else {
+            Self::AUTHORED_TANGENTS_SCHEMA_VERSION
+        }
+    }
+
+    fn geometry_schema_version(&self) -> u16 {
         if self.has_separate_uvs {
             return Self::UV_SETS_SCHEMA_VERSION;
         }
@@ -308,6 +347,9 @@ impl Mesh {
         if !self.lods.is_empty() {
             bytes.extend(self.base_schema_version().to_le_bytes());
         }
+        if !self.authored_tangents.is_empty() {
+            bytes.extend(self.geometry_schema_version().to_le_bytes());
+        }
         bytes.extend(count.to_le_bytes());
         write_floats(&mut bytes, self.bounds.min);
         write_floats(&mut bytes, self.bounds.max);
@@ -344,6 +386,7 @@ impl Mesh {
         if let Some(materials) = &self.imported_materials {
             materials.write(&mut bytes);
         }
+        tangents::write(&self.authored_tangents, &mut bytes);
         if !self.lods.is_empty() {
             MeshLod::write_all(&self.lods, &mut bytes);
         }
@@ -356,6 +399,10 @@ impl Mesh {
             "asset {} is not a mesh",
             asset.id
         );
+        ensure!(
+            asset.payload.len() <= MAX_FILE_BYTES,
+            "mesh payload exceeds the size limit"
+        );
         let mut data = Reader(asset.payload);
         let lods = asset.schema_version == Self::LOD_SCHEMA_VERSION;
         let base_version = if lods {
@@ -363,7 +410,17 @@ impl Mesh {
         } else {
             asset.schema_version
         };
-        let min_version = if lods { Self::SCHEMA_VERSION } else { 1 };
+        let has_authored_tangents = base_version == Self::AUTHORED_TANGENTS_SCHEMA_VERSION;
+        let base_version = if has_authored_tangents {
+            data.u16()?
+        } else {
+            base_version
+        };
+        let min_version = if lods || has_authored_tangents {
+            Self::SCHEMA_VERSION
+        } else {
+            1
+        };
         ensure!(
             (min_version..=Self::UV_SETS_SCHEMA_VERSION).contains(&base_version),
             "unsupported mesh schema version {}",
@@ -451,12 +508,18 @@ impl Mesh {
             );
             mesh
         };
-        if base_version >= Self::IMPORTED_MATERIALS_SCHEMA_VERSION {
+        if has_authored_tangents || base_version >= Self::IMPORTED_MATERIALS_SCHEMA_VERSION {
             ensure!(
-                mesh.base_schema_version() == base_version,
+                mesh.geometry_schema_version() == base_version,
                 "mesh metadata does not match the payload version"
             );
         }
+        let mesh = if has_authored_tangents {
+            let channels = tangents::read(mesh.primitives(), &mut data)?;
+            mesh.with_authored_tangents(channels)?
+        } else {
+            mesh
+        };
         let mesh = if lods {
             let levels = MeshLod::read_all(mesh.primitives(), &mut data)?;
             mesh.with_lods(levels)?

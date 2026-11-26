@@ -30,6 +30,7 @@ zeph-input.workspace = true
 zeph-ui.workspace = true
 zeph-pack.workspace = true
 zeph-render.workspace = true
+zeph-showcase-game.workspace = true
 zeph-rhi.workspace = true
 zeph-rhi-wgpu.workspace = true
 zeph-schedule.workspace = true

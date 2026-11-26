@@ -2,7 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
-use zeph_ecs::World;
+use zeph_ecs::{Component, World};
 use zeph_schedule::{Access, FrameTiming, Phase, Resources, Schedule, SystemContext, SystemError};
 
 mod gameplay;
@@ -60,10 +60,19 @@ impl Spin {
     }
 }
 
-struct Pose {
+pub struct Pose {
     previous: LocalTransform,
     current: LocalTransform,
     offset: Quat,
+}
+
+impl Pose {
+    pub fn set_fixed_translation(&mut self, translation: Vec3) -> Result<()> {
+        ensure!(translation.is_finite(), "invalid fixed-step translation");
+        self.previous.translation = self.current.translation;
+        self.current.translation = translation;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,6 +170,31 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    pub fn insert_component<T: Component>(&mut self, entity: EntityId, component: T) -> Result<()> {
+        ensure!(
+            self.world.get::<T>(entity).is_err(),
+            "entity already has this component type"
+        );
+        Ok(self.world.insert(entity, component)?)
+    }
+
+    pub fn component<T: Component>(
+        &self,
+        entity: EntityId,
+    ) -> Option<impl std::ops::Deref<Target = T> + '_> {
+        self.world.get::<T>(entity).ok()
+    }
+
+    pub fn add_fixed_system(
+        &mut self,
+        name: &'static str,
+        access: Access,
+        run: impl Fn(&mut SystemContext<'_>) -> Result<(), SystemError> + Send + Sync + 'static,
+    ) {
+        self.schedule
+            .add_system(Phase::FixedUpdate, name, access, run);
+    }
+
     pub fn spawn(
         &mut self,
         parent: Option<EntityId>,

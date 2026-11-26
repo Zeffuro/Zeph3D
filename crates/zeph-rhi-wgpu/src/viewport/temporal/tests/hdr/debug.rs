@@ -120,9 +120,13 @@ pub(super) fn render(
     let graph = diagnostics.graph.unwrap();
     let passes = graph.passes();
     let producer = &passes[passes.len() - 2];
+    let indexed = frame
+        .visibility
+        .and_then(|visibility| visibility.resident_instances())
+        .is_some_and(|instances| instances.has_motion_slots() || instances.has_camera_distances());
     assert_eq!(
         producer.name(),
-        if frame.visibility.is_some() {
+        if indexed {
             "shade in linear HDR"
         } else if motion.is_some() {
             "raster HDR motion vectors"

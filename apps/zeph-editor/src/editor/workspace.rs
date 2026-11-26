@@ -617,12 +617,13 @@ impl TabViewer for EditorTabs<'_> {
                 self.inspector_drawn = has_drawable_area(ui);
                 if self.inspector_drawn {
                     self.editor.inspector_header(ui);
-                    egui::ScrollArea::vertical().show(ui, |ui| {
+                    let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.add_enabled_ui(!self.editor.play.active(), |ui| {
                             self.editor.inspector(ui)
                         });
                         self.editor.animation_event_log(ui);
                     });
+                    settle_inspector_scrollbar(ui.ctx(), &scroll);
                 }
             }
             Panel::Console => {
@@ -678,6 +679,15 @@ fn has_drawable_area(ui: &egui::Ui) -> bool {
     ui.is_visible() && rect.width() >= 1.0 && rect.height() >= 1.0
 }
 
+fn settle_inspector_scrollbar<R>(
+    ctx: &egui::Context,
+    scroll: &egui::scroll_area::ScrollAreaOutput<R>,
+) {
+    let overflow = scroll.content_size.y > scroll.inner_rect.height().ceil();
+    // egui 0.35 uses this ID for vertical scrollbar visibility.
+    ctx.animate_bool_with_time(scroll.id.with("v"), overflow, 0.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +712,44 @@ mod tests {
         fn allowed_in_windows(&self, _panel: &mut Panel) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn inspector_scrollbar_appears_and_disappears_on_the_next_pass() {
+        let context = egui::Context::default();
+        context.global_style_mut(|style| {
+            style.animation_time = 0.2;
+            style.spacing.scroll.floating = false;
+        });
+        let bar_width = context.global_style().spacing.scroll.allocated_width();
+        let mut time = 0.0;
+        let mut frame = |content_height| {
+            time += 1.0 / 60.0;
+            let mut width = 0.0;
+            let _ = context.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240.0, 160.0))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let scroll = egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.allocate_space(vec2(30.0, content_height));
+                        });
+                    width = scroll.inner_rect.width();
+                    settle_inspector_scrollbar(ui.ctx(), &scroll);
+                },
+            );
+            width
+        };
+
+        let unobstructed_width = frame(40.0);
+        frame(480.0);
+        assert_eq!(frame(480.0), unobstructed_width - bar_width);
+        frame(40.0);
+        assert_eq!(frame(40.0), unobstructed_width);
     }
 
     #[test]

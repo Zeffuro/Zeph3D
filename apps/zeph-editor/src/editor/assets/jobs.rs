@@ -13,7 +13,10 @@ use std::{
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-use super::{import::StagedImport, index::Index, relocation::StagedMove, thumbnail::Thumbnail};
+use super::{
+    import::StagedImport, index::Index, reimport::StagedReimport, relocation::StagedMove,
+    thumbnail::Thumbnail,
+};
 
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_WORKERS: usize = 8;
@@ -23,6 +26,7 @@ const MAX_WORKERS: usize = 8;
 pub(super) enum JobKind {
     Scan,
     Import,
+    Reimport,
     Move,
     Thumbnail,
     Folder,
@@ -33,6 +37,7 @@ impl JobKind {
         match self {
             Self::Scan => "Indexing assets",
             Self::Import => "Cooking asset",
+            Self::Reimport => "Recooking source dependents",
             Self::Move => "Preparing asset move",
             Self::Thumbnail => "Loading thumbnail",
             Self::Folder => "Reading folder",
@@ -46,6 +51,7 @@ pub(super) enum JobResult {
         watcher: Option<Result<notify::RecommendedWatcher>>,
     },
     Imported(StagedImport),
+    Reimported(StagedReimport),
     Moved(StagedMove),
     Thumbnail(Thumbnail),
     Folder(super::files::Folder),

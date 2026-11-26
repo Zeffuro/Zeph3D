@@ -83,6 +83,7 @@ pub(super) struct StagedImport {
     id: AssetId,
     shared: Vec<Dependency>,
     scratch: TempDir,
+    inputs: Vec<(PathBuf, zeph_asset::ContentHash)>,
 }
 
 impl StagedImport {
@@ -94,18 +95,34 @@ impl StagedImport {
         let output = self.root.join(&self.relative);
         require_absent(&output)?;
         prepare_parent(&self.root, &self.relative, true)?;
+        self.install_shared(&CookedAssetDir::open(&self.root.join("assets"))?)?;
+        self.candidate
+            .persist_noclobber(&output)
+            .with_context(|| format!("install {}", output.display()))?;
+        Ok(self.id)
+    }
+
+    pub fn inputs(&self) -> &[(PathBuf, zeph_asset::ContentHash)] {
+        &self.inputs
+    }
+
+    pub fn stage_replacement(self, directory: &CookedAssetDir, path: &Path) -> Result<()> {
+        self.install_shared(directory)?;
+        self.candidate
+            .persist_noclobber(path)
+            .with_context(|| format!("stage {}", path.display()))?;
+        Ok(())
+    }
+
+    fn install_shared(&self, destination: &CookedAssetDir) -> Result<()> {
         if !self.shared.is_empty() {
             let staged = CookedAssetDir::open(&self.scratch.path().join("assets"))?;
-            let destination = CookedAssetDir::open(&self.root.join("assets"))?;
             for dependency in &self.shared {
                 let bytes = read_file(&staged.require(&dependency.id)?)?;
                 destination.install_shared_texture(dependency, &bytes)?;
             }
         }
-        self.candidate
-            .persist_noclobber(&output)
-            .with_context(|| format!("install {}", output.display()))?;
-        Ok(self.id)
+        Ok(())
     }
 }
 
@@ -118,6 +135,24 @@ pub(super) fn stage(
     let relative = Path::new("assets").join(request.id.relative_path());
     prepare_parent(&root, &relative, false)?;
     require_absent(&root.join(&relative))?;
+    let staged = cook(root, request, progress)?;
+    ensure!(
+        CookedAssetDir::open(&staged.root.join("assets"))?
+            .find(&staged.id)?
+            .is_none(),
+        "Cooked asset {} already exists",
+        staged.id
+    );
+    Ok(staged)
+}
+
+pub(super) fn cook(
+    root: PathBuf,
+    request: ImportRequest,
+    progress: &JobProgress,
+) -> Result<StagedImport> {
+    request.validate()?;
+    let relative = Path::new("assets").join(request.id.relative_path());
     let input = root.join(&request.source);
     check_regular(&input)?;
     progress.check()?;
@@ -234,6 +269,7 @@ pub(super) fn stage(
             .count()
     });
     let mut verified_buffers = 0;
+    let mut inputs = Vec::new();
     for dependency in &mut dependencies {
         progress.check()?;
         if dependency.kind == DependencyKind::Asset && shared.contains(dependency) {
@@ -254,6 +290,7 @@ pub(super) fn stage(
                 "Source changed while cooking. Retry import."
             );
             primary = true;
+            inputs.push((input.clone(), dependency.hash));
             dependency.id = source::path_id(&request.source)?;
         } else {
             let source = dependency
@@ -278,6 +315,11 @@ pub(super) fn stage(
                 "Input {} changed while cooking. Retry import.",
                 path.display()
             );
+            let relative = source::portable_path(path.strip_prefix(&root)?)?;
+            if let Ok(id) = source::input_path_id(&relative) {
+                dependency.id = id;
+            }
+            inputs.push((path, dependency.hash));
         }
     }
     ensure!(primary, "Cooker did not record the source dependency");
@@ -285,13 +327,16 @@ pub(super) fn stage(
         verified_buffers == expected_buffers,
         "Cooker did not record every external glTF buffer"
     );
+    dependencies.sort_unstable_by(|a, b| a.kind.cmp(&b.kind).then(a.id.cmp(&b.id)));
     ensure!(
-        CookedAssetDir::open(&root.join("assets"))?
-            .find(&asset.id)?
-            .is_none(),
-        "Cooked asset {} already exists",
-        asset.id
+        dependencies
+            .windows(2)
+            .all(|pair| pair[0].kind != pair[1].kind
+                || pair[0].id != pair[1].id
+                || pair[0].hash == pair[1].hash),
+        "A source file changed while cooking. Retry import."
     );
+    dependencies.dedup();
     let encoded = encode(
         &asset.id,
         asset.kind,
@@ -311,6 +356,7 @@ pub(super) fn stage(
         id: asset.id,
         shared,
         scratch,
+        inputs,
     })
 }
 

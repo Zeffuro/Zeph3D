@@ -241,7 +241,13 @@ impl ComponentInspector {
             })
         });
         for field in descriptor.fields {
-            if component.show_all || matches_field(filter, field) {
+            if (component.show_all || matches_field(filter, field))
+                && component.records.iter().all(|record| {
+                    record
+                        .field_descriptor(field.id)
+                        .is_some_and(|versioned| versioned.kind == field.kind)
+                })
+            {
                 let value = ui
                     .push_id(field.id, |ui| {
                         self.field(ui, &component, field, selection, controls)

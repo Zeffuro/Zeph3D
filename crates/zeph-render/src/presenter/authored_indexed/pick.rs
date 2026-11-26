@@ -19,8 +19,15 @@ impl AuthoredIndexed {
         let vertices = self.mesh.material_vertices()?;
         let mut best = 0.0;
         let mut entity = None;
+        let eye = camera
+            .eye
+            .extend(if camera.orthographic { 0.0 } else { 1.0 })
+            .to_array();
         for pick in &self.picks {
-            let [x, y, z, half] = pick.instance.center_half_size;
+            if !self.instances.camera_distance_visible(pick.slot, &eye) {
+                continue;
+            }
+            let [x, y, z, half] = self.instances.as_slice()[pick.slot].center_half_size;
             let center = Vec3::new(x, y, z);
             if !hits_box(origin, direction, center.as_dvec3(), f64::from(half)) {
                 continue;

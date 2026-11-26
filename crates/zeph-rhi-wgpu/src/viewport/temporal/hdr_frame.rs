@@ -16,7 +16,7 @@ use super::{
     HdrInput, HdrReprojection, Settings, Temporal,
     hdr::{HdrResolve, Inputs as HdrInputs},
     history::{Geometry, IndexedPose, Sample},
-    jitter_ndc, next_phase, next_samples,
+    next_phase, next_samples, offset_ndc,
 };
 
 impl Temporal {
@@ -109,7 +109,12 @@ impl Temporal {
                 && pose.environment == old.environment
                 && match reprojection {
                     HdrReprojection::Camera => {
-                        pose.same_geometry(old) && pose.lod_view() == old.lod_view()
+                        pose.same_geometry(old)
+                            && pose.lod_view() == old.lod_view()
+                            && pose.indexed().is_none_or(|current| {
+                                !current.has_camera_distances()
+                                    || old.indexed().is_some_and(|old| current.eye == old.eye)
+                            })
                     }
                     HdrReprojection::Stream => true,
                     HdrReprojection::Indexed => pose.moving_slots_from(old).is_some(),
@@ -121,17 +126,33 @@ impl Temporal {
         } else {
             next_phase(old_sample)
         };
-        let current = pose.jittered_clip(phase, self.extent);
+        let jitter = super::JITTER[phase];
+        #[cfg(windows)]
+        let native_upscale = !visualize_motion
+            && render.upscale_input().is_some()
+            && crate::dlss::Camera::supports(clip, pose.eye);
+        #[cfg(windows)]
+        let (phase, jitter) = if native_upscale {
+            render
+                .fsr
+                .borrow()
+                .as_ref()
+                .and_then(|fsr| fsr.jitter(old_sample.map_or(0, |sample| sample.phase + 1)))
+                .unwrap_or((phase, jitter))
+        } else {
+            (phase, jitter)
+        };
+        let current = pose.jittered_clip(jitter, self.extent);
         let stationary = !visualize_motion
             && previous.is_some_and(|(_, old)| pose.same_camera(old) && pose.same_geometry(old));
-        let settings = Settings::new(self.extent, phase, old_sample, stationary);
+        let settings = Settings::new(self.extent, jitter, old_sample, stationary);
         let hdr = self.hdr.as_ref().expect("prepared HDR temporal resolve");
         let temporal_inputs;
         let transform = match reprojection {
             HdrReprojection::Camera => {
                 temporal_inputs = HdrTemporalInputs::Camera;
                 previous.map_or(Mat4::IDENTITY, |(sample, old)| {
-                    old.jittered_clip(sample.phase, self.extent) * current.inverse()
+                    old.jittered_clip(sample.jitter, self.extent) * current.inverse()
                 })
             }
             HdrReprojection::Indexed => {
@@ -141,11 +162,12 @@ impl Temporal {
                     render.pack_previous_indexed_poses(
                         frame,
                         poses,
+                        &old.indexed().expect("matching indexed slots").eye,
                         old.lod_view(),
                         visualize_motion,
                         &mut self.prior_instance_poses,
                     );
-                    old.jittered_clip(sample.phase, self.extent)
+                    old.jittered_clip(sample.jitter, self.extent)
                 });
                 temporal_inputs = HdrTemporalInputs::Indexed {
                     upload_history: !self.prior_instance_poses.is_empty(),
@@ -177,8 +199,17 @@ impl Temporal {
             }
         };
         frame.lighting.as_mut().unwrap().uniforms.camera_matrix = current.to_cols_array_2d();
-        let frame = jitter_world_layers(frame, phase, self.extent, &mut self.world_layers);
+        let frame = jitter_world_layers(frame, jitter, self.extent, &mut self.world_layers);
         let current_depth = &self.history[self.write].depth;
+        #[cfg(windows)]
+        let upscale_camera = native_upscale.then(|| {
+            crate::dlss::Camera::from_clip(
+                clip,
+                previous.map(|(_, pose)| pose.clip),
+                pose.eye,
+                jitter,
+            )
+        });
         let debug = visualize_motion.then(|| {
             self.motion_display
                 .as_ref()
@@ -189,8 +220,24 @@ impl Temporal {
         };
         let pass =
             |encoder: &mut wgpu::CommandEncoder, stage, target: &wgpu::TextureView| match stage {
-                LightingStage::TemporalResolve => hdr.resolve(encoder, &self.resolve, self.write),
-                LightingStage::TemporalCompose => hdr.present(encoder, target, self.write),
+                LightingStage::TemporalResolve => {
+                    #[cfg(windows)]
+                    if upscale_camera.is_some() {
+                        return;
+                    }
+                    hdr.resolve(encoder, &self.resolve, self.write);
+                }
+                LightingStage::TemporalCompose => {
+                    #[cfg(windows)]
+                    if upscale_camera.is_some() {
+                        let source = render.temporal_hdr_color();
+                        if source != target {
+                            hdr.present_input(&render.device, encoder, source, target);
+                        }
+                        return;
+                    }
+                    hdr.present(encoder, target, self.write);
+                }
                 LightingStage::MotionReproject => match reprojection {
                     HdrReprojection::Camera => hdr.reproject_depth(encoder, self.write),
                     HdrReprojection::Stream => encode_velocity(encoder),
@@ -201,8 +248,23 @@ impl Temporal {
                     .present(encoder, target, self.write),
                 _ => unreachable!("expected an HDR temporal stage"),
             };
+        #[cfg(windows)]
+        let upscale = |encoder: &mut wgpu::CommandEncoder, source: &wgpu::TextureView| {
+            render.upscale_hdr(
+                encoder,
+                crate::dlss::Inputs {
+                    color: source.texture(),
+                    depth: current_depth,
+                    motion: &self.motion,
+                    camera: upscale_camera.as_ref().expect("active upscaler camera"),
+                    exposure_ev: frame.lighting.unwrap().uniforms.settings[0],
+                },
+            )
+        };
         let pass = HdrTemporalPass {
             encode: &pass,
+            #[cfg(windows)]
+            upscale: upscale_camera.as_ref().map(|_| &upscale as &_),
             inputs: temporal_inputs,
             upload: &upload,
             velocity: reprojection == HdrReprojection::Stream,
@@ -219,6 +281,7 @@ impl Temporal {
         let samples = next_samples(old_sample);
         self.pending = Some(Sample {
             phase,
+            jitter,
             samples,
             visualize_motion,
             geometry: Geometry::Hdr {
@@ -298,8 +361,12 @@ impl HdrPose {
     }
 
     fn lod_view(&self) -> Option<zeph_rhi::VisibilityLodView> {
+        self.indexed().and_then(IndexedPose::lod_view)
+    }
+
+    fn indexed(&self) -> Option<&IndexedPose> {
         match &self.geometry {
-            HdrGeometry::Indexed(indexed) => indexed.lod_view(),
+            HdrGeometry::Indexed(indexed) => Some(indexed),
             HdrGeometry::Stream(_) => None,
         }
     }
@@ -308,8 +375,8 @@ impl HdrPose {
         self.clip == other.clip && self.eye == other.eye
     }
 
-    pub(super) fn jittered_clip(&self, phase: usize, extent: Extent) -> Mat4 {
-        let [x, y] = jitter_ndc(phase, extent);
+    fn jittered_clip(&self, jitter: [f32; 2], extent: Extent) -> Mat4 {
+        let [x, y] = offset_ndc(jitter, extent);
         let mut clip = self.clip.to_cols_array_2d();
         for column in &mut clip {
             column[0] += x * column[3];
@@ -373,7 +440,7 @@ fn solid_bytes<'a>(frame: Frame<'a>, draws: &'a [Draw]) -> impl Iterator<Item = 
 
 pub(super) fn jitter_world_layers<'a>(
     frame: Frame<'a>,
-    phase: usize,
+    jitter: [f32; 2],
     extent: Extent,
     scratch: &'a mut Vec<Vertex>,
 ) -> Frame<'a> {
@@ -384,10 +451,10 @@ pub(super) fn jitter_world_layers<'a>(
             draw.is_hdr_world_guide() || draw.is_particle() || draw.hdr_world_sprite().is_some()
         })
         .peekable();
-    if phase == 0 || draws.peek().is_none() {
+    if jitter == [0.0, 0.0] || draws.peek().is_none() {
         return frame;
     }
-    let [x, y] = jitter_ndc(phase, extent);
+    let [x, y] = offset_ndc(jitter, extent);
     scratch.clear();
     scratch.extend_from_slice(frame.vertices);
     for draw in draws {

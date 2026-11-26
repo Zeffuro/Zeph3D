@@ -66,6 +66,7 @@ impl Editor {
                     self.particle_draft = Default::default();
                 }
                 self.extension_inspector(ui);
+                self.runtime_components_inspector(ui);
                 return;
             }
         } else {

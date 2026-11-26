@@ -251,6 +251,29 @@ impl Materials {
 }
 
 impl Lighting {
+    pub(in crate::lighting) fn record_static_shadow_tile(
+        &self,
+        cmd: vk::CommandBuffer,
+        streams: &DrawStreams<'_>,
+        face: u32,
+    ) {
+        if let Some(geometry) = streams
+            .indexed
+            .and_then(|batch| batch.static_shadow_geometry(face as usize))
+        {
+            self.materials
+                .as_ref()
+                .expect("indexed HDR material resources were prepared")
+                .record_indexed(
+                    cmd,
+                    GeometryPass::LocalShadow,
+                    &[self.bindings.uniform],
+                    geometry,
+                    face,
+                );
+        }
+    }
+
     pub(in crate::lighting) fn record_indexed(
         &self,
         cmd: vk::CommandBuffer,

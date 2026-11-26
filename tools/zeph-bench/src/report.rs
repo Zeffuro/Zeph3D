@@ -1,16 +1,18 @@
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    args::{AntiAliasing, Backend, Config, Mode},
+    args::{AntiAliasing, Backend, Config, Effects, Mode, WindowMode},
     inputs::Inputs,
     machine::Machine,
 };
 
 mod compare;
+mod scopes;
 pub(crate) use compare::compare;
+use scopes::{SampleDetails, ScopeDetails, StageSummary};
 
 const VERSION: u32 = 1;
 const QUANTILE_METHOD: &str = "nearest_rank";
@@ -32,14 +34,23 @@ pub(crate) struct PlayerTiming {
     version: u32,
     #[serde(default)]
     mode: Mode,
+    window_mode: Option<WindowMode>,
     #[serde(default)]
     anti_aliasing: AntiAliasing,
     gpu_scope: Option<String>,
     gpu_driver: Option<String>,
-    build: Option<PlayerBuild>,
+    build: Option<TimingBuild>,
+    backend: Option<Backend>,
+    graphics_api: Option<String>,
+    graphics_features: Option<BTreeSet<String>>,
+    scene: Option<String>,
+    warmup_frames: Option<u32>,
+    measured_frames: Option<usize>,
     adapter: String,
     width: u32,
     height: u32,
+    #[serde(flatten)]
+    scopes: ScopeDetails,
     samples: Vec<Sample>,
 }
 
@@ -47,11 +58,15 @@ pub(crate) struct PlayerTiming {
 struct Sample {
     cpu_ns: u64,
     gpu_ns: f64,
+    #[serde(flatten)]
+    details: SampleDetails,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Receipt {
     version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    player_git_revision: Option<String>,
     workload: Workload,
     machine: Machine,
     inputs: Inputs,
@@ -62,6 +77,10 @@ pub(crate) struct Receipt {
 struct Workload {
     scene: String,
     backend: Backend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graphics_api: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graphics_features: Option<BTreeSet<String>>,
     adapter: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     gpu_driver: Option<String>,
@@ -69,10 +88,14 @@ struct Workload {
     build: Option<PlayerBuild>,
     #[serde(default)]
     mode: Mode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_mode: Option<WindowMode>,
     #[serde(default)]
     anti_aliasing: AntiAliasing,
     width: u32,
     height: u32,
+    #[serde(flatten)]
+    effects: Effects,
     #[serde(skip_serializing_if = "Option::is_none")]
     presented_frames: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,6 +109,13 @@ struct PlayerBuild {
     profile: String,
     rustc: String,
     tracy: bool,
+}
+
+#[derive(Deserialize)]
+struct TimingBuild {
+    #[serde(flatten)]
+    toolchain: PlayerBuild,
+    git_revision: Option<String>,
 }
 
 fn validate_player_metadata(driver: Option<&str>, build: Option<&PlayerBuild>) -> Result<()> {
@@ -109,6 +139,10 @@ struct Timings {
     warmup_cpu_wall_sum_ns: u128,
     cpu_ns: Distribution,
     gpu_ns: Distribution,
+    #[serde(flatten)]
+    scopes: ScopeDetails,
+    #[serde(flatten)]
+    stage_summary: StageSummary,
     samples: Vec<Sample>,
 }
 
@@ -141,6 +175,15 @@ impl Receipt {
             timing.mode.as_str(),
             config.mode.as_str()
         );
+        validate_window_mode(timing.mode, timing.window_mode)?;
+        if let Some(requested) = config.window_mode {
+            ensure!(
+                timing.window_mode == Some(requested),
+                "player reported window mode {}, expected {}",
+                timing.window_mode.map_or("unknown", WindowMode::as_str),
+                requested.as_str()
+            );
+        }
         ensure!(
             timing.anti_aliasing == config.anti_aliasing,
             "player reported AA {}, expected {}",
@@ -162,13 +205,47 @@ impl Receipt {
             timing.width > 0 && timing.height > 0 && !timing.adapter.trim().is_empty(),
             "player timing must include an adapter and positive dimensions"
         );
-        validate_player_metadata(timing.gpu_driver.as_deref(), timing.build.as_ref())?;
+        ensure!(
+            config
+                .size
+                .is_none_or(|size| size == (timing.width, timing.height)),
+            "player reported unexpected render dimensions {}x{}",
+            timing.width,
+            timing.height
+        );
+        ensure!(
+            timing
+                .backend
+                .is_none_or(|backend| backend == config.backend)
+                && timing
+                    .scene
+                    .as_ref()
+                    .is_none_or(|scene| *scene == config.scene),
+            "player reported an unexpected backend or scene"
+        );
+        let (build, player_git_revision) = timing.build.map_or((None, None), |build| {
+            (Some(build.toolchain), build.git_revision)
+        });
+        validate_player_metadata(timing.gpu_driver.as_deref(), build.as_ref())?;
+        validate_graphics_metadata(
+            timing.graphics_api.as_deref(),
+            timing.graphics_features.as_ref(),
+        )?;
         ensure!(
             timing.samples.len() == config.total_frames as usize,
             "player reported {} timing rows, expected {} {} frames",
             timing.samples.len(),
             config.total_frames,
             config.mode.as_str()
+        );
+        ensure!(
+            timing
+                .warmup_frames
+                .is_none_or(|frames| frames == config.warmup_frames)
+                && timing
+                    .measured_frames
+                    .is_none_or(|frames| frames == config.sample_frames.get() as usize),
+            "player reported unexpected warmup or measured frame counts"
         );
         for (index, sample) in timing.samples.iter().enumerate() {
             ensure!(
@@ -178,6 +255,7 @@ impl Receipt {
                 index + 1
             );
         }
+        timing.scopes.validate(&timing.samples, 0)?;
         let warmup_cpu_wall_sum_ns = timing
             .samples
             .drain(..config.warmup_frames as usize)
@@ -186,19 +264,25 @@ impl Receipt {
         let cpu_ns =
             Distribution::from_samples(timing.samples.iter().map(|sample| sample.cpu_ns as f64));
         let gpu_ns = Distribution::from_samples(timing.samples.iter().map(|sample| sample.gpu_ns));
+        let stage_summary = timing.scopes.summarize(&timing.samples);
 
         Ok(Self {
             version: VERSION,
+            player_git_revision,
             workload: Workload {
                 scene: config.scene.clone(),
                 backend: config.backend,
+                graphics_api: timing.graphics_api,
+                graphics_features: timing.graphics_features,
                 adapter: timing.adapter,
                 gpu_driver: timing.gpu_driver,
-                build: timing.build,
+                build,
                 mode: config.mode,
+                window_mode: timing.window_mode,
                 anti_aliasing: timing.anti_aliasing,
                 width: timing.width,
                 height: timing.height,
+                effects: config.effects,
                 presented_frames: (config.mode == Mode::Presented).then_some(config.total_frames),
                 headless_frames: (config.mode == Mode::Headless).then_some(config.total_frames),
                 warmup_frames: config.warmup_frames,
@@ -213,6 +297,8 @@ impl Receipt {
                 warmup_cpu_wall_sum_ns,
                 cpu_ns,
                 gpu_ns,
+                scopes: timing.scopes,
+                stage_summary,
                 samples: timing.samples,
             },
         })
@@ -235,6 +321,27 @@ impl Receipt {
         self.timings.gpu_ns.print(&self.timings.gpu_scope);
         println!("Receipt {}", output.display());
     }
+}
+
+fn validate_window_mode(mode: Mode, window_mode: Option<WindowMode>) -> Result<()> {
+    ensure!(
+        mode != Mode::Headless || window_mode.is_none(),
+        "headless timings cannot report a window mode"
+    );
+    Ok(())
+}
+
+fn validate_graphics_metadata(
+    api: Option<&str>,
+    features: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    ensure!(
+        api.is_none_or(|api| !api.trim().is_empty())
+            && features
+                .is_none_or(|features| features.iter().all(|feature| !feature.trim().is_empty())),
+        "invalid benchmark graphics metadata"
+    );
+    Ok(())
 }
 
 fn valid_gpu_scope(mode: Mode, aa: AntiAliasing, scope: &str) -> bool {

@@ -32,6 +32,7 @@ pub(super) enum MaterialPass<'a> {
     },
     LocalShadow {
         face: u32,
+        static_seed: bool,
     },
     Surface,
     Shade {
@@ -176,7 +177,7 @@ impl MaterialPipelines {
         }
         pass.set_vertex_buffer(0, geometry.vertices.slice(..));
         let instance = match stage {
-            MaterialPass::LocalShadow { face } => face,
+            MaterialPass::LocalShadow { face, .. } => face,
             _ => 0,
         };
         let mut last_pipeline = None;

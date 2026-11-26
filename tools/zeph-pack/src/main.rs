@@ -16,6 +16,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    zeph_showcase_game::register()?;
     let mut args = std::env::args_os().skip(1);
     let mut first = args.next();
     if first.as_deref().is_some_and(|arg| arg == "--help") {

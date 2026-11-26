@@ -70,6 +70,13 @@ impl Overlay {
 }
 
 impl WgpuRenderer {
+    #[cfg(windows)]
+    pub(super) fn has_screen_overlay(&self) -> bool {
+        self.overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.count != 0)
+    }
+
     pub(super) fn update_overlay(&mut self, vertices: &[ScreenVertex]) -> Result<()> {
         ensure!(
             vertices.len() <= MAX_SCREEN_OVERLAY_VERTICES && vertices.len().is_multiple_of(3),

@@ -21,8 +21,14 @@ pub(crate) enum FrameGeometry<'a> {
 
 type EncodeTemporal<'a> = dyn Fn(&mut wgpu::CommandEncoder, LightingStage, &wgpu::TextureView) + 'a;
 
+#[cfg(windows)]
+type EncodeUpscale<'a> =
+    dyn Fn(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Result<wgpu::TextureView> + 'a;
+
 pub(crate) struct HdrTemporalPass<'a> {
     pub(crate) encode: &'a EncodeTemporal<'a>,
+    #[cfg(windows)]
+    pub(crate) upscale: Option<&'a EncodeUpscale<'a>>,
     pub(crate) inputs: HdrTemporalInputs,
     pub(crate) upload: &'a dyn Fn(),
     pub(crate) velocity: bool,
@@ -31,6 +37,8 @@ pub(crate) struct HdrTemporalPass<'a> {
 }
 
 pub(crate) struct LightingOutput<'a> {
+    #[cfg(windows)]
+    pub device: &'a wgpu::Device,
     pub output: &'a wgpu::TextureView,
     pub depth: &'a wgpu::TextureView,
     pub ascii: Option<AsciiResolve<'a>>,
@@ -47,6 +55,8 @@ impl Lighting {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         LightingOutput {
+            #[cfg(windows)]
+            device,
             output,
             depth,
             ascii,
@@ -120,7 +130,25 @@ impl Lighting {
             .as_ref()
             .filter(|_| lighting.shows_particles());
         let mut composition_depth = None;
+        #[cfg(windows)]
+        let mut upscaled_resolve = None;
         for (stage, _) in plan.steps() {
+            #[cfg(windows)]
+            let resolve_group = {
+                if matches!(stage, LightingStage::Bloom | LightingStage::ToneMap)
+                    && upscaled_resolve.is_none()
+                    && let Some(upscale) = temporal.and_then(|pass| pass.upscale)
+                {
+                    let source = upscale(encoder, &self.targets.hdr)?;
+                    upscaled_resolve = Some(super::resolve_textures(
+                        device,
+                        &self.resolve_layout,
+                        &source,
+                        shadow_map,
+                    ));
+                }
+                upscaled_resolve.as_ref().unwrap_or(resolve_group)
+            };
             let composing = stage == LightingStage::TemporalLayers;
             let (label, index, pipeline, color, depth_stencil, group) = match stage {
                 LightingStage::Upload => {
@@ -146,15 +174,15 @@ impl Lighting {
                     None,
                 ),
                 LightingStage::LocalShadow => {
-                    let local = local.expect("local shadow stage has prepared resources");
-                    (
-                        "Local shadow",
-                        5,
-                        Some(&local.pipeline),
-                        None,
-                        Some(depth_attachment(&local.view, wgpu::StoreOp::Store)),
-                        None,
-                    )
+                    self.encode_local_shadows(
+                        encoder,
+                        frame,
+                        geometry.as_ref(),
+                        timing.as_ref().map(|(timing, indices)| {
+                            (*timing, indices[5].expect("active local shadow timestamp"))
+                        }),
+                    );
+                    continue;
                 }
                 LightingStage::Shade => (
                     "HDR shade",
@@ -384,6 +412,9 @@ impl Lighting {
                 ),
                 ..Default::default()
             });
+            if stage == LightingStage::Shadow && !lighting.needs_directional_shadow_depth() {
+                continue;
+            }
             if stage == LightingStage::Shade && lighting.shows_sky() {
                 pass.set_pipeline(
                     self.sky[usize::from(indexed_motion.is_some())]
@@ -420,17 +451,6 @@ impl Lighting {
                 {
                     self.overlays.draw(&mut pass, geometry, frame.draws);
                 }
-                continue;
-            }
-            if stage == LightingStage::LocalShadow {
-                self.draw_local_shadows(
-                    &mut pass,
-                    pipeline.expect("local shadow pipeline was bound"),
-                    vertices,
-                    frame.draws,
-                    geometry.as_ref(),
-                    lighting.local_shadow_face_count(),
-                );
                 continue;
             }
             if let (LightingStage::Shadow, Some(_)) = (stage, atlas) {

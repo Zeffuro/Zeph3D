@@ -2,7 +2,7 @@ use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Vec3, Vec4};
-use gltf::mesh::Mode;
+use gltf::{Semantic, json::accessor::Type, mesh::Mode};
 use zeph_asset::{
     AssetId, AssetKind, CookedAssetDir, MAX_FILE_BYTES, Mesh, MeshPrimitive, MeshSidedness,
     MeshVertex, encode,
@@ -12,6 +12,7 @@ use crate::{
     gltf_material::{MaterialCooker, PrimitiveMaterial},
     gltf_source::SourceDocument,
     gltf_uv::UvSelection,
+    preflight::{self, AccessorKind},
 };
 
 mod lod;
@@ -65,6 +66,7 @@ fn import_scene(source: &mut SourceDocument, shared: Option<&CookedAssetDir>) ->
     let mut primitives = Vec::new();
     let mut materials = MaterialCooker::default();
     let mut slots = Vec::new();
+    let mut authored_tangents = Vec::new();
     let mut total_bytes = 29;
     while let Some((node, parent)) = stack.pop() {
         ensure!(
@@ -98,7 +100,7 @@ fn import_scene(source: &mut SourceDocument, shared: Option<&CookedAssetDir>) ->
                 let material = materials
                     .select(primitive.material(), model.as_json())
                     .with_context(context)?;
-                let imported = import_primitive(
+                let (imported, tangents) = import_primitive(
                     &primitive,
                     transform,
                     &source.buffers,
@@ -113,16 +115,24 @@ fn import_scene(source: &mut SourceDocument, shared: Option<&CookedAssetDir>) ->
                     total_bytes +=
                         sets.bindings.len() + sets.additional.len() * imported.vertices.len() * 8;
                 }
+                if let Some(tangents) = &tangents {
+                    total_bytes += tangents.len() * size_of::<[f32; 4]>();
+                }
                 ensure!(
                     total_bytes <= MAX_FILE_BYTES,
                     "imported glTF mesh exceeds the size limit"
                 );
                 primitives.push(imported);
                 slots.push(material.slot);
+                authored_tangents.push(tangents);
             }
         }
     }
-    let mesh = Mesh::new(primitives)?;
+    let mut mesh = Mesh::new(primitives)?;
+    if authored_tangents.iter().any(Option::is_some) {
+        total_bytes += size_of::<u16>() + authored_tangents.len();
+        mesh = mesh.with_authored_tangents(authored_tangents)?;
+    }
     if mesh.has_separate_uvs() {
         total_bytes += mesh.primitives().len();
     }
@@ -144,7 +154,7 @@ fn import_primitive(
     buffers: &[Vec<u8>],
     material: PrimitiveMaterial,
     root: &gltf::json::Root,
-) -> Result<MeshPrimitive> {
+) -> Result<(MeshPrimitive, Option<Vec<[f32; 4]>>)> {
     ensure!(
         primitive.mode() == Mode::Triangles,
         "only triangle-list glTF primitives are supported"
@@ -170,10 +180,19 @@ fn import_primitive(
         .read_positions()
         .context("missing glTF position buffer")?;
     let vertex_count = positions.len();
+    let tangent_accessor = primitive
+        .get(&Semantic::Normals)
+        .and_then(|_| primitive.get(&Semantic::Tangents));
+    let tangent_bytes = tangent_accessor
+        .as_ref()
+        .map_or(0, |_| size_of::<[f32; 4]>());
     ensure!(
         vertex_count > 0
             && vertex_count
-                <= MAX_FILE_BYTES / (size_of::<MeshVertex>() + 8 * uv_selection.additional_count()),
+                <= MAX_FILE_BYTES
+                    / (size_of::<MeshVertex>()
+                        + 8 * uv_selection.additional_count()
+                        + tangent_bytes),
         "invalid glTF vertex count"
     );
     let mut indices = match reader.read_indices() {
@@ -233,6 +252,20 @@ fn import_primitive(
         );
         generate_normals(&mut vertices, &indices);
     }
+    let tangents = tangent_accessor
+        .map(|accessor| {
+            preflight::bounds(
+                root,
+                &root.accessors[accessor.index()],
+                AccessorKind::Float(Type::Vec4),
+            )
+            .context("invalid glTF TANGENT accessor")?;
+            let tangents = reader
+                .read_tangents()
+                .context("glTF tangent buffer is unreadable")?;
+            transform_tangents(tangents, &vertices, linear, determinant.signum())
+        })
+        .transpose()?;
     let uv_sets = uv_selection.read(
         primitive,
         root,
@@ -271,8 +304,9 @@ fn import_primitive(
         },
     };
     optimized.validate()?;
+    let mut tangents = tangents;
     meshopt::optimize_vertex_cache_in_place(&mut optimized.indices, optimized.vertices.len());
-    if let Some(sets) = &mut optimized.uv_sets {
+    if optimized.uv_sets.is_some() || tangents.is_some() {
         let mut mapped = vec![u32::MAX; optimized.vertices.len()];
         let mut order = Vec::with_capacity(optimized.vertices.len());
         for index in &mut optimized.indices {
@@ -288,8 +322,13 @@ fn import_primitive(
             .iter()
             .map(|&index| optimized.vertices[index])
             .collect();
-        for channel in &mut sets.additional {
-            *channel = order.iter().map(|&index| channel[index]).collect();
+        if let Some(sets) = &mut optimized.uv_sets {
+            for channel in &mut sets.additional {
+                *channel = order.iter().map(|&index| channel[index]).collect();
+            }
+        }
+        if let Some(tangents) = &mut tangents {
+            *tangents = order.iter().map(|&index| tangents[index]).collect();
         }
     } else {
         let vertex_count = meshopt::optimize_vertex_fetch_in_place(
@@ -298,7 +337,42 @@ fn import_primitive(
         );
         optimized.vertices.truncate(vertex_count);
     }
-    Ok(optimized)
+    Ok((optimized, tangents))
+}
+
+fn transform_tangents(
+    source: impl ExactSizeIterator<Item = [f32; 4]>,
+    vertices: &[MeshVertex],
+    linear: Mat3,
+    handedness: f32,
+) -> Result<Vec<[f32; 4]>> {
+    ensure!(
+        source.len() == vertices.len(),
+        "glTF tangents must match vertex count"
+    );
+    source
+        .zip(vertices)
+        .map(|([x, y, z, sign], vertex)| {
+            ensure!(
+                sign == -1.0 || sign == 1.0,
+                "invalid glTF tangent handedness"
+            );
+            let raw = Vec3::new(x, y, z);
+            ensure!(
+                (raw.length_squared() - 1.0).abs() <= 1e-3,
+                "glTF tangent direction must be a finite unit vector"
+            );
+            let tangent = (linear * raw).as_dvec3();
+            let normal = Vec3::from_array(vertex.normal).as_dvec3();
+            let cross = normal.cross(tangent);
+            ensure!(
+                cross.length_squared() > normal.length_squared() * tangent.length_squared() * 1e-12,
+                "degenerate glTF tangent basis"
+            );
+            let tangent = cross.cross(normal).normalize().as_vec3();
+            Ok(tangent.extend(sign * handedness).to_array())
+        })
+        .collect()
 }
 
 fn generate_normals(vertices: &mut [MeshVertex], indices: &[u32]) {

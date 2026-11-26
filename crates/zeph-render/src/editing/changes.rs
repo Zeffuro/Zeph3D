@@ -16,6 +16,7 @@ pub(super) enum Change {
     RuntimeUi(AssetId, Option<Document>),
     InputBindings(Option<zeph_input::ActionMap>),
     ProjectTitle(String),
+    ProjectSettings(crate::settings::SettingsPatch),
     DefaultScene(String),
     SceneTitle(usize, String),
     SceneFolder(usize, Option<String>),
@@ -47,6 +48,7 @@ enum Target<'a> {
     RuntimeUi(&'a AssetId),
     InputBindings,
     ProjectTitle,
+    ProjectSettings,
     DefaultScene,
     SceneTitle(usize),
     SceneFolder(usize),
@@ -94,6 +96,7 @@ impl Change {
             Self::RuntimeUi(ref id, _) => Target::RuntimeUi(id),
             Self::InputBindings(_) => Target::InputBindings,
             Self::ProjectTitle(_) => Target::ProjectTitle,
+            Self::ProjectSettings(_) => Target::ProjectSettings,
             Self::DefaultScene(_) => Target::DefaultScene,
             Self::SceneTitle(scene, _) => Target::SceneTitle(scene),
             Self::SceneFolder(scene, _) => Target::SceneFolder(scene),
@@ -133,6 +136,7 @@ impl Change {
             }
             Self::InputBindings(map) => mem::swap(&mut project.input_bindings, map),
             Self::ProjectTitle(value) => mem::swap(&mut project.title, value),
+            Self::ProjectSettings(value) => mem::swap(&mut project.settings, value),
             Self::DefaultScene(value) => mem::swap(&mut project.default_scene, value),
             Self::SceneTitle(scene, value) => mem::swap(&mut project.scenes[*scene].title, value),
             Self::SceneFolder(scene, value) => {
@@ -249,6 +253,7 @@ impl Change {
             ),
             Self::InputBindings(map) => &project.input_bindings != map,
             Self::ProjectTitle(value) => &project.title != value,
+            Self::ProjectSettings(value) => &project.settings != value,
             Self::DefaultScene(value) => &project.default_scene != value,
             Self::SceneTitle(scene, value) => &project.scenes[*scene].title != value,
             Self::SceneFolder(scene, value) => &project.scenes[*scene].editor_folder != value,
@@ -335,6 +340,7 @@ impl Target<'_> {
             }
             Self::InputBindings => Change::InputBindings(project.input_bindings.clone()),
             Self::ProjectTitle => Change::ProjectTitle(project.title.clone()),
+            Self::ProjectSettings => Change::ProjectSettings(project.settings),
             Self::DefaultScene => Change::DefaultScene(project.default_scene.clone()),
             Self::SceneTitle(scene) => {
                 Change::SceneTitle(scene, project.scenes[scene].title.clone())

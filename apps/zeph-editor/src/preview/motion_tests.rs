@@ -241,6 +241,48 @@ impl PreviewTarget for Target {
 }
 
 #[test]
+fn graphics_preview_reseeds_temporal_history_only_when_effects_change() -> Result<()> {
+    use zeph_render::settings::{SceneEffect, SettingsLayers, SettingsPatch};
+
+    let project =
+        Project::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase"))?;
+    let index = project.scene_index(Some("distance-fog"))?;
+    let mut preview = ScenePreview::new(Target {
+        supports_temporal: true,
+        ..Default::default()
+    });
+    preview.select(&project, index)?;
+    preview.set_motion_mode(Some(MotionMode::Temporal));
+    preview.render(&project, index)?;
+    preview.render(&project, index)?;
+    assert_eq!(preview.temporal_samples(), Some(2));
+
+    let overrides = SettingsPatch {
+        fog: Some(SceneEffect::Off),
+        ..Default::default()
+    };
+    let layers = SettingsLayers {
+        project: Some(project.default_settings()),
+        ..Default::default()
+    };
+    let settings = SettingsLayers {
+        preview: Some(&overrides),
+        ..layers
+    }
+    .effective();
+    preview.set_graphics_preview(settings);
+    preview.render(&project, index)?;
+    assert_eq!(preview.temporal_samples(), Some(1));
+    preview.set_graphics_preview(settings);
+    preview.render(&project, index)?;
+    assert_eq!(preview.temporal_samples(), Some(2));
+    preview.set_graphics_preview(layers.effective());
+    preview.render(&project, index)?;
+    assert_eq!(preview.temporal_samples(), Some(1));
+    Ok(())
+}
+
+#[test]
 fn temporal_and_motion_modes_do_not_reuse_history() -> Result<()> {
     let project =
         Project::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase"))?;

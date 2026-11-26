@@ -286,7 +286,8 @@ impl Recording {
         let mut orders = self.navigation.into_iter().peekable();
         let mut frames = self.frames.into_iter().peekable();
         let mut carried = InputFrame::default();
-        let step_bursts = scene.has_fixed_actor_input() && scene.has_entity_animation_bursts();
+        let advance_scene = project.scenes[index].has_game_components()
+            || (scene.has_fixed_actor_input() && scene.has_entity_animation_bursts());
         for tick in 0..self.ticks {
             while let Some(order) = orders.next_if(|order| order.tick == tick) {
                 scene
@@ -299,7 +300,7 @@ impl Recording {
             apply_replay_frame(frame, scene)
                 .with_context(|| format!("action frame at tick {tick}"))?;
             carried = frame.without_edges();
-            if step_bursts {
+            if advance_scene {
                 advance_replay_tick(scene, tick)?;
             }
         }

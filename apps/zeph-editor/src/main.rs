@@ -42,6 +42,7 @@ fn app_icon() -> Arc<egui::IconData> {
 }
 
 fn main() -> Result<()> {
+    zeph_showcase_game::register()?;
     let mut args = env::args_os().skip(1);
     let mut first = args.next().context(HELP)?;
     let state_directory = if first == "--state-dir" {

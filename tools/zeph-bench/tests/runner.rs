@@ -6,6 +6,10 @@ use std::process::{Command, ExitCode, Output};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
+#[path = "runner/scoped.rs"]
+mod scoped;
+use scoped::{add_stage_samples, exercise_scoped_benchmark};
+
 const FRAME_GPU_SCOPE: &str = "Sum of recorded GPU frame pass intervals";
 const DRIVER: &str = "fixture driver 1";
 
@@ -14,8 +18,23 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|argument| argument == "--project") {
         return fixture_player(&args);
     }
+    if args.first().is_some_and(|argument| argument == "--help") {
+        if !is_legacy_player() {
+            println!("  --warmup COUNT  Frames to exclude from the summary");
+        }
+        return ExitCode::SUCCESS;
+    }
     exercise_benchmark().unwrap();
     ExitCode::SUCCESS
+}
+
+fn is_legacy_player() -> bool {
+    std::env::current_exe()
+        .unwrap()
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("legacy-player")
 }
 
 fn fixture_player(args: &[OsString]) -> ExitCode {
@@ -37,7 +56,8 @@ fn fixture_player(args: &[OsString]) -> ExitCode {
         panic!("unexpected player arguments {args:?}")
     };
     assert_eq!(project, "--project");
-    assert!(Path::new(directory).join("project.json").is_file());
+    let project = Path::new(directory);
+    assert!(project.is_file() || project.join("project.json").is_file());
     assert_eq!(scene, "--scene");
     assert_eq!(backend, "--backend");
     assert_eq!(
@@ -52,6 +72,16 @@ fn fixture_player(args: &[OsString]) -> ExitCode {
     assert_eq!(count, "5");
     assert_eq!(timing, "--gpu-timing");
     assert_eq!(timings_json, "--timings-json");
+    let rest = if is_legacy_player() {
+        rest
+    } else {
+        let [warmup, discard, rest @ ..] = rest else {
+            panic!("expected --warmup, got {rest:?}");
+        };
+        assert_eq!(warmup, "--warmup");
+        assert_eq!(discard, "1");
+        rest
+    };
     let msaa = id == "msaa" || id == "fallback-aa";
     let taa = matches!(id.to_str(), Some("taa" | "bad-scope-taa" | "fallback-taa"));
     let headless = rest
@@ -62,15 +92,38 @@ fn fixture_player(args: &[OsString]) -> ExitCode {
     } else if msaa {
         &["--aa", "msaa4x"][..]
     } else {
-        &[]
+        &["--aa", "off"][..]
     };
-    assert_eq!(&rest[usize::from(headless)..], expected_aa);
+    let scoped = id.to_str().unwrap().starts_with("scoped");
+    let explicit_window_mode = matches!(
+        id.to_str(),
+        Some("window-mode" | "fallback-window-mode" | "unknown-window-mode")
+    );
+    if scoped {
+        let [aa, off, size, extent, route, path, effects @ ..] = rest else {
+            panic!("expected routed benchmark arguments, got {rest:?}");
+        };
+        assert_eq!(
+            [aa, off, size, extent, route],
+            ["--aa", "off", "--size", "960x600", "--camera-path"]
+        );
+        assert_eq!(fs::read(path).unwrap(), b"fixed camera");
+        assert_eq!(
+            effects,
+            ["--ssao", "off", "--fog", "off", "--bloom", "authored"]
+        );
+    } else if explicit_window_mode {
+        assert_eq!(rest, ["--aa", "off", "--window-mode", "borderless"]);
+    } else {
+        assert_eq!(&rest[usize::from(headless)..], expected_aa);
+    }
     assert_eq!(
         headless,
         id == "headless"
             || id == "headless-vulkan"
             || id == "legacy-headless"
             || id == "bad-scope-headless"
+            || id == "bad-headless-window-mode"
             || msaa
             || taa
     );
@@ -114,9 +167,26 @@ fn fixture_player(args: &[OsString]) -> ExitCode {
         receipt["mode"] = json!("presented");
         receipt["gpu_scope"] = json!(FRAME_GPU_SCOPE);
     }
+    if matches!(
+        id.to_str(),
+        Some("modern-presented" | "fallback-window-mode" | "bad-headless-window-mode")
+    ) {
+        receipt["window_mode"] = json!("windowed");
+    } else if id == "window-mode" {
+        receipt["window_mode"] = json!("borderless");
+    }
     if id == "headless" || id == "headless-vulkan" || id == "modern-presented" {
         receipt["gpu_driver"] = json!(DRIVER);
         receipt["build"] = json!({"profile": "release", "rustc": "rustc 1.99.1", "tracy": false});
+    }
+    if scoped {
+        add_stage_samples(&mut receipt);
+        if id == "scoped-bad-mask" {
+            receipt["samples"][2]["gpu_lighting_pass_active"][1] = json!(false);
+        }
+        if id == "scoped-bad-frame" {
+            receipt["samples"][3]["frame"] = json!(4);
+        }
     }
     fs::write(output, serde_json::to_vec(&receipt).unwrap()).unwrap();
     if id == "failed" {
@@ -154,6 +224,12 @@ fn exercise_benchmark() -> Result<()> {
             .arg(output);
         if headless {
             command.arg("--headless");
+        }
+        if matches!(
+            scene,
+            "window-mode" | "fallback-window-mode" | "unknown-window-mode" | "headless-window-mode"
+        ) {
+            command.args(["--window-mode", "borderless"]);
         }
         if matches!(scene, "taa" | "bad-scope-taa" | "fallback-taa") {
             command.args(["--aa", "taa"]);
@@ -199,6 +275,39 @@ fn exercise_benchmark() -> Result<()> {
     assert!(!run("normal", &output, "wgpu", false)?.status.success());
     assert_eq!(fs::read(&output)?, original);
 
+    let legacy_player = root.path().join(if cfg!(windows) {
+        "legacy-player.exe"
+    } else {
+        "legacy-player"
+    });
+    fs::copy(&player, &legacy_player)?;
+    let legacy_output = root.path().join("legacy-installed-player.json");
+    let legacy = Command::new(env!("CARGO_BIN_EXE_zeph-bench"))
+        .args(["scene", "--player"])
+        .arg(&legacy_player)
+        .arg("--project")
+        .arg(&project)
+        .args([
+            "--scene",
+            "normal",
+            "--backend",
+            "wgpu",
+            "--warmup",
+            "1",
+            "--frames",
+            "4",
+            "--output",
+        ])
+        .arg(&legacy_output)
+        .output()?;
+    assert!(
+        legacy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&legacy.stderr)
+    );
+    let legacy: Value = serde_json::from_slice(&fs::read(legacy_output)?)?;
+    assert_eq!(legacy["timings"], receipt["timings"]);
+
     let headless_output = root.path().join("headless.json");
     let success = run("headless", &headless_output, "wgpu", true)?;
     ensure!(
@@ -208,6 +317,7 @@ fn exercise_benchmark() -> Result<()> {
     );
     let headless: Value = serde_json::from_slice(&fs::read(headless_output)?)?;
     assert_eq!(headless["workload"]["mode"], "headless");
+    assert!(headless["workload"].get("window_mode").is_none());
     let msaa_output = root.path().join("msaa.json");
     let success = run("msaa", &msaa_output, "wgpu", true)?;
     ensure!(
@@ -266,12 +376,23 @@ fn exercise_benchmark() -> Result<()> {
     );
     let presented: Value = serde_json::from_slice(&fs::read(presented_output)?)?;
     assert_eq!(presented["workload"]["mode"], "presented");
+    assert_eq!(presented["workload"]["window_mode"], "windowed");
     assert_eq!(presented["timings"]["gpu_scope"], FRAME_GPU_SCOPE);
     assert_eq!(presented["workload"]["gpu_driver"], DRIVER);
     assert_eq!(
         presented["workload"]["build"],
         headless["workload"]["build"]
     );
+
+    let borderless_output = root.path().join("borderless.json");
+    let success = run("window-mode", &borderless_output, "wgpu", false)?;
+    ensure!(
+        success.status.success(),
+        "{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    let borderless: Value = serde_json::from_slice(&fs::read(borderless_output)?)?;
+    assert_eq!(borderless["workload"]["window_mode"], "borderless");
 
     for (scene, backend, headless, diagnostic) in [
         (
@@ -293,6 +414,30 @@ fn exercise_benchmark() -> Result<()> {
             "player reported AA off, expected taa",
         ),
         ("taa", "vulkan", true, "--aa taa requires --backend wgpu"),
+        (
+            "fallback-window-mode",
+            "wgpu",
+            false,
+            "player reported window mode windowed, expected borderless",
+        ),
+        (
+            "unknown-window-mode",
+            "wgpu",
+            false,
+            "player reported window mode unknown, expected borderless",
+        ),
+        (
+            "headless-window-mode",
+            "wgpu",
+            true,
+            "--window-mode requires a presented benchmark",
+        ),
+        (
+            "bad-headless-window-mode",
+            "wgpu",
+            true,
+            "headless timings cannot report a window mode",
+        ),
         ("short", "wgpu", false, "expected 5 presented frames"),
         ("failed", "wgpu", false, "player failed with"),
         (
@@ -321,6 +466,7 @@ fn exercise_benchmark() -> Result<()> {
         let stderr = String::from_utf8_lossy(&failed.stderr);
         assert!(stderr.contains(diagnostic), "{scene}: {stderr}");
     }
+    exercise_scoped_benchmark(root.path(), &project.join("project.json"), &player)?;
     exercise_comparison(root.path(), receipt, headless, vulkan)
 }
 
@@ -368,6 +514,21 @@ fn exercise_comparison(
     compare(&headless, &headless, 0, "Regression gate pass")?;
     compare(&vulkan, &vulkan, 0, "Regression gate pass")?;
     compare(&headless, &vulkan, 1, "workloads differ")?;
+    let mut invalid_headless = headless.clone();
+    invalid_headless["workload"]["window_mode"] = json!("windowed");
+    compare(
+        &headless,
+        &invalid_headless,
+        1,
+        "headless timings cannot report a window mode",
+    )?;
+    let mut windowed = receipt.clone();
+    windowed["workload"]["window_mode"] = json!("windowed");
+    let mut borderless = windowed.clone();
+    borderless["workload"]["window_mode"] = json!("borderless");
+    compare(&windowed, &windowed, 0, "Regression gate pass")?;
+    compare(&windowed, &borderless, 1, "benchmark window modes differ")?;
+    compare(&windowed, &receipt, 1, "benchmark window modes differ")?;
     let mut matching_build = receipt.clone();
     matching_build["workload"]["gpu_driver"] = headless["workload"]["gpu_driver"].clone();
     matching_build["workload"]["build"] = headless["workload"]["build"].clone();

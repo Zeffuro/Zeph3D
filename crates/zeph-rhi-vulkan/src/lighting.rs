@@ -204,16 +204,13 @@ impl Lighting {
             .context("upload Vulkan lighting uniforms and geometry")
     }
 
-    pub fn reuse_local_shadow_atlas(&mut self, frame: Frame<'_>) -> bool {
-        self.shadows.local_cache.begin_frame(frame)
-    }
-
     pub fn on_submit(&mut self) {
         self.environment_submitted = true;
         self.shadows.local_cache.commit();
     }
 
     pub fn retire_texture(&mut self, texture: TextureHandle, array_view: Option<vk::ImageView>) {
+        self.shadows.local_cache.retire_texture(texture);
         if array_view == Some(self.bindings.environment_view) {
             self.bindings.set_environment(self.environment.map.view);
         }

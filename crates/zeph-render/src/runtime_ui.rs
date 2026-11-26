@@ -33,6 +33,8 @@ pub(super) struct UiRoot {
     #[serde(default, skip_serializing_if = "is_false")]
     shaped_font: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) player_settings: Option<PlayerSettingsLabels>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     trial_hud: Option<TrialHud>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lane_hud: Option<TrialHud>,
@@ -51,6 +53,37 @@ pub(super) struct TrialHud {
     status: WidgetId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     controls: Option<WidgetId>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerSettingsLabels {
+    pub detail: WidgetId,
+    pub status: WidgetId,
+    pub confirmation: WidgetId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<WidgetId>,
+}
+
+impl PlayerSettingsLabels {
+    pub(super) fn validate(self, document: &Document) -> Result<()> {
+        let ids = [self.detail, self.status, self.confirmation];
+        ensure!(
+            ids[0] != ids[1]
+                && ids[0] != ids[2]
+                && ids[1] != ids[2]
+                && self.preset.is_none_or(|id| !ids.contains(&id)),
+            "settings labels must be distinct"
+        );
+        for id in ids.into_iter().chain(self.preset) {
+            ensure!(
+                document.nodes.iter().any(|node| node.id == id
+                    && matches!(node.kind, Widget::Label | Widget::ShapedLabel { .. })),
+                "settings label {id} is missing"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl UiRoot {
@@ -559,6 +592,28 @@ fn gamepad_label(button: GamepadControl) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_settings_preset_label_is_optional_and_validated() -> Result<()> {
+        let document = Document::from_json(include_bytes!(
+            "../../../projects/showcase/assets/ui/player-settings.json"
+        ))?;
+        let legacy: PlayerSettingsLabels =
+            serde_json::from_str(r#"{"detail":31,"status":32,"confirmation":43}"#)?;
+        assert!(legacy.preset.is_none());
+        legacy.validate(&document)?;
+
+        let mut labels = PlayerSettingsLabels {
+            preset: Some(37),
+            ..legacy
+        };
+        labels.validate(&document)?;
+        labels.preset = Some(labels.status);
+        assert!(labels.validate(&document).is_err());
+        labels.preset = Some(35);
+        assert!(labels.validate(&document).is_err());
+        Ok(())
+    }
 
     #[test]
     fn trial_hud_uses_rebound_controls_and_reserves_generated_text() -> Result<()> {

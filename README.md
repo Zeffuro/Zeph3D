@@ -18,6 +18,34 @@ Native Vulkan is the default for windowed playback on Windows and Linux. Present
 Press **F3** to toggle FPS, frame time, p95, CPU preparation time, and render settings. Start with `--stats` to show the overlay immediately. Add `--gpu-timing` for GPU time. Timestamp readback can affect live FPS, so use a separate headless run for repeatable comparisons.
 Use `--size 1920x1080` to request a window size in physical pixels or set the exact size of a headless benchmark.
 
+### DLSS Quality on Windows
+
+DLSS Quality is opt-in for perspective HDR scenes on supported NVIDIA Direct3D 12 adapters. With the Streamline SDK 2.14.16 extracted locally, build the bridge with MSVC and CMake:
+
+```powershell
+cmake -S crates/zeph-rhi-wgpu/native/streamline -B target/streamline -A x64 -DSTREAMLINE_SDK=C:/path/to/streamline-sdk
+cmake --build target/streamline --config Release
+cargo build --locked --release -p zeph-player
+```
+
+Place the built `zeph_streamline.dll` and the SDK's release runtime DLLs from `bin/x64` in a `streamline` directory beside `zeph-player.exe`. Run `target/release/zeph-player --scene hdr-lighting --upscaling dlss-quality`. The equivalent typed project or player preference is `"upscaling": "dlss_quality"`. Launch overrides take precedence. If the runtime or backend is unavailable, the player reports the fallback and uses the selected anti-aliasing setting. Timing receipts report requested and effective upscaling.
+
+Use the same runtime for NVIDIA Reflex with `--reflex on` or `--reflex boost`. Reflex works with native-resolution rendering or with DLSS Quality. The default is `--reflex off`. Timing receipts report the requested and effective Reflex modes.
+
+For Frame Generation, use `--frame-generation on --window-mode borderless --upscaling dlss-quality --reflex on` with the current bridge and the SDK's `sl.dlss_g.dll` and `nvngx_dlssg.dll`. The player defaults to Off and keeps the selected upscaling and Reflex modes when Frame Generation is unavailable. Frame Generation pauses while a screen overlay is visible. The final SDK report counts generated frames separately from rendered frames.
+
+## FSR Quality on Windows
+
+FSR Quality is opt-in for supported perspective HDR scenes in the Direct3D 12 player. Build the bridge with MSVC, CMake and the [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0).
+
+```powershell
+cmake -S crates/zeph-rhi-wgpu/native/fidelityfx -B target/fidelityfx -A x64 -DFIDELITYFX_KIT=C:/path/to/sdk/Kits/FidelityFX
+cmake --build target/fidelityfx --config Release
+cargo build --locked --release -p zeph-player
+```
+
+Place `zeph_fidelityfx.dll`, `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` in a `fidelityfx` directory beside `zeph-player.exe`. Use `--upscaling fsr-quality` or set the project or player preference to `"upscaling": "fsr_quality"`. Changing the setting takes effect on restart. The player reports the selected SDK provider and preserves the selected anti-aliasing setting when FSR is unavailable.
+
 ## Add a showcase scene
 
 The player loads `projects/showcase/project.json` from disk. Add a scene with a unique ID, a title, a linear RGB background, and a geometry configuration. The existing entries show the version 1 schema. Pair each new visible engine feature with a showcase scene or interaction so it can be exercised from the player.

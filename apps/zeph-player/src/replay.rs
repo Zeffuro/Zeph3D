@@ -65,8 +65,8 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
     let index = project.scene_index(args.scene.as_deref())?;
     let definition = &project.scenes[index];
     ensure!(
-        definition.uses_action_input(),
-        "scene {} does not use action input",
+        definition.supports_replay(),
+        "scene {} does not support replay",
         definition.id
     );
     let replay =
@@ -119,12 +119,14 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
         println!("Navigation {}", serde_json::to_string(&board)?);
     } else if let Some(duel) = scene.duel_report()? {
         println!("Duel {}", serde_json::to_string(&duel)?);
-    } else {
-        let [x, z] = scene.input_position().context("missing input actor")?;
+    } else if let Some([x, z]) = scene.input_position() {
         println!(
             "Input replay {}: tick={} position=[{x},{z}]",
             definition.id, ticks
         );
+    } else {
+        ensure!(definition.has_game_components(), "missing input actor");
+        println!("Game component replay {}: tick={ticks}", definition.id);
     }
     if let Some(character) = scene.character_snapshot() {
         println!("Character {}", serde_json::to_string(&character)?);
@@ -135,8 +137,8 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
     Ok(Playback { scene, ticks })
 }
 
-fn finish_tick(scene: &mut SceneRenderer, step_bursts: bool, tick: u32) -> Result<()> {
-    if step_bursts {
+fn finish_tick(scene: &mut SceneRenderer, advance_scene: bool, tick: u32) -> Result<()> {
+    if advance_scene {
         advance_replay_tick(scene, tick)?;
     }
     Ok(())
@@ -193,7 +195,8 @@ impl Replay {
             Router::new(project.input_map())?
         };
         let mut events = self.events.into_iter().peekable();
-        let step_bursts = scene.has_fixed_actor_input() && scene.has_entity_animation_bursts();
+        let advance_scene = project.scenes[scene.scene_index()].has_game_components()
+            || (scene.has_fixed_actor_input() && scene.has_entity_animation_bursts());
         for tick in 0..self.ticks {
             while let Some(event) = events.next_if(|event| event.tick == tick) {
                 match event.event {
@@ -211,7 +214,7 @@ impl Replay {
             if let Some(recorder) = &mut recorder {
                 recorder.push_frame(tick, input);
             }
-            finish_tick(scene, step_bursts, tick)?;
+            finish_tick(scene, advance_scene, tick)?;
         }
         Ok(())
     }

@@ -148,6 +148,7 @@ impl EditorCamera {
             },
             target,
             orthographic_depth: pose.orthographic_depth,
+            perspective_far: None,
         }
     }
 }

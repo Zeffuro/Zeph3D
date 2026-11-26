@@ -587,6 +587,14 @@ pub(super) struct PreparedLighting {
     bloom: [f32; 4],
     grade: GradeUniform,
     ao: [f32; 4],
+    runtime_effects: RuntimeEffects,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct RuntimeEffects {
+    occlusion: crate::settings::SceneEffect,
+    fog: crate::settings::SceneEffect,
+    bloom: crate::settings::SceneEffect,
 }
 
 struct GeometryShadow {
@@ -693,6 +701,7 @@ impl PreparedLighting {
                 .sun_direction
                 .map(|v| Vec3::from_array(v).normalize()),
             local_lights,
+            runtime_effects: RuntimeEffects::default(),
             shadow_cascades,
             fog: settings.fog.filter(|fog| fog.enabled && fog.strength > 0.0),
             height_fog: settings
@@ -756,7 +765,25 @@ impl PreparedLighting {
         }
     }
 
+    pub(super) fn apply_runtime_effects(
+        &mut self,
+        settings: crate::settings::ResolvedSettings,
+    ) -> bool {
+        let effects = RuntimeEffects {
+            occlusion: settings.ambient_occlusion.value,
+            fog: settings.fog.value,
+            bloom: settings.bloom.value,
+        };
+        if self.runtime_effects == effects {
+            return false;
+        }
+        self.runtime_effects = effects;
+        true
+    }
+
     pub(super) fn frame(&self, camera: View, elapsed_seconds: f32) -> LightingFrame<'_> {
+        use crate::settings::SceneEffect::Authored;
+
         let packed = &self.local_lights.packed;
         let (environment, environment_irradiance) = self.environment.uniforms();
         let sun_time = if self.geometry_shadow.is_some() {
@@ -804,12 +831,28 @@ impl PreparedLighting {
                 settings: [self.exposure_ev, environment, self.view.code(), 0.0],
                 local_light_count: [packed.count, 0, 0, 0],
                 local_lights: packed.lights,
-                fog: self.fog.map(|fog| fog.uniform(camera)).unwrap_or_default(),
-                bloom: self.bloom,
+                fog: self
+                    .fog
+                    .filter(|_| self.runtime_effects.fog == Authored)
+                    .map(|fog| fog.uniform(camera))
+                    .unwrap_or_default(),
+                bloom: if self.runtime_effects.bloom == Authored {
+                    self.bloom
+                } else {
+                    [0.0; 4]
+                },
                 grade: self.grade,
-                ao: AoUniform { settings: self.ao },
+                ao: if self.runtime_effects.occlusion == Authored {
+                    AoUniform { settings: self.ao }
+                } else {
+                    AoUniform::default()
+                },
                 view_depth: camera.view_depth.to_array(),
-                height_fog: self.height_fog,
+                height_fog: if self.runtime_effects.fog == Authored {
+                    self.height_fog
+                } else {
+                    HeightFogUniform::default()
+                },
                 shadow_cascades,
                 local_shadows: packed.shadows,
                 sky_matrix: [[0.0; 4]; 4],

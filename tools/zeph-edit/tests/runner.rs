@@ -22,6 +22,47 @@ fn editor(directory: &Path) -> Command {
 }
 
 #[test]
+fn split_scene_cli_preserves_order_and_reopens_a_moved_document() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("project.json"), PROJECT)?;
+    let output = editor(root)
+        .args(["split-scenes", ".", "--output", "split.json"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let index = root.join("split.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&index)?)?;
+    assert!(document.get("scenes").is_none());
+    let mut inspect = editor(root).args(["inspect", "split.json"]).output()?;
+    assert!(inspect.status.success(), "{inspect:?}");
+    let project = Project::load_manifest(&index)?;
+    assert_eq!(
+        project
+            .scenes
+            .iter()
+            .map(|scene| scene.id.as_str())
+            .collect::<Vec<_>>(),
+        ["cube", "triangle", "workshop"]
+    );
+    let previous = root.join(document["scene_files"][1]["path"].as_str().unwrap());
+    fs::create_dir(root.join("scenes/moved"))?;
+    fs::rename(previous, root.join("scenes/moved/triangle.json"))?;
+    assert!(Project::load_manifest(&index).is_err());
+    document["scene_files"][1]["path"] = "scenes/moved/triangle.json".into();
+    fs::write(&index, serde_json::to_vec(&document)?)?;
+    inspect = editor(root)
+        .args(["inspect", "split.json", "triangle"])
+        .output()?;
+    assert!(inspect.status.success(), "{inspect:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&inspect.stdout)?["geometry"]["type"],
+        "triangle"
+    );
+    assert_eq!(fs::read(root.join("project.json"))?, PROJECT.as_bytes());
+    Ok(())
+}
+
+#[test]
 fn inspect_preview_and_install_edits_through_cli() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();

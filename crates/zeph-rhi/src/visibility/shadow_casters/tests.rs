@@ -21,6 +21,183 @@ fn instance(center: [f32; 3], half_size: f32) -> VisibilityInstance {
     }
 }
 
+fn cascaded_uniforms() -> LightingUniforms {
+    let camera_matrix = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, -1.0],
+        [0.0, 0.0, 0.1, 0.0],
+    ];
+    let light_matrix = [
+        [0.04, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.02, 0.0],
+        [0.0, -0.02, 0.0, 0.0],
+        [0.0, 0.0, 0.5, 1.0],
+    ];
+    let mut uniforms = LightingUniforms {
+        camera_matrix,
+        light_matrix,
+        view_depth: [0.0, 0.0, -1.0, 0.0],
+        sun: [0.0, 1.0, 0.0, 1.0],
+        ..LightingUniforms::zeroed()
+    };
+    uniforms.shadow_cascades.depth = [8.0, 10.0, 24.0, 30.0];
+    uniforms.shadow_cascades.far_matrix = light_matrix;
+    uniforms
+}
+
+#[test]
+fn receiver_keeps_offscreen_occluders_through_cascade_overlap() -> anyhow::Result<()> {
+    let uniforms = cascaded_uniforms();
+    let view = VisibilityView::new(uniforms.camera_matrix)?;
+    let keep = |receiver: &Receiver, position| {
+        let mut light = LightFrustum::new(uniforms.light_matrix).unwrap();
+        light.include_receiver(receiver);
+        let mut bounds = Bounds::new();
+        bounds.include(instance(position, 0.0).center_half_size);
+        bounds.clip_planes::<false>(&light, light.mask).is_some()
+    };
+    for tile in 0..2 {
+        let receiver = Receiver::build(&uniforms, view, &uniforms.light_matrix, tile).unwrap();
+        assert!(keep(&receiver, [0.0, 20.0, -9.0]));
+        assert!(keep(&receiver, [9.05, 5.0, -9.0]));
+        assert!(!keep(&receiver, [21.0, 4.0, -8.0]));
+    }
+
+    let wide_view = VisibilityView::new(uniforms.camera_matrix.map(|mut column| {
+        column[0] *= 0.95;
+        column
+    }))?;
+    let widened = Receiver::build(&uniforms, wide_view, &uniforms.light_matrix, 0).unwrap();
+    let normal = Receiver::build(&uniforms, view, &uniforms.light_matrix, 0).unwrap();
+    assert!(keep(&widened, [9.45, 5.0, -9.0]));
+    assert!(!keep(&normal, [9.45, 5.0, -9.0]));
+    assert!(Receiver::build(&uniforms, view, &uniforms.light_matrix, 2).is_none());
+    Ok(())
+}
+
+#[test]
+fn finite_reverse_z_keeps_the_receiver_volume() -> anyhow::Result<()> {
+    let mut uniforms = cascaded_uniforms();
+    uniforms.camera_matrix[3][3] = 3.25;
+    uniforms.view_depth[3] = 3.25;
+    let unbounded = uniforms.camera_matrix;
+    let infinite = VisibilityView::new(unbounded)?;
+    for far in [16.0, 4000.0] {
+        let ratio = 0.1 / (far - 0.1);
+        uniforms.camera_matrix = unbounded.map(|mut column| {
+            column[2] = (1.0 + ratio) * column[2] - ratio * column[3];
+            column
+        });
+        let finite = VisibilityView::new(uniforms.camera_matrix)?;
+        let mut infinite_uniforms = uniforms;
+        infinite_uniforms.camera_matrix = unbounded;
+        for tile in 0..2 {
+            let a = Receiver::build(&infinite_uniforms, infinite, &uniforms.light_matrix, tile)
+                .expect("infinite reverse Z");
+            let b = Receiver::build(&uniforms, finite, &uniforms.light_matrix, tile)
+                .expect("finite reverse Z");
+            assert_eq!(a.planes().len(), b.planes().len());
+            assert!(
+                a.planes()
+                    .iter()
+                    .flatten()
+                    .zip(b.planes().iter().flatten())
+                    .all(|(a, b)| (a - b).abs() <= 1.0e-5)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn receiver_rejects_an_oblique_near_plane_that_reverses_the_slice() -> anyhow::Result<()> {
+    let mut uniforms = cascaded_uniforms();
+    uniforms.camera_matrix = [
+        [1.0e-6, 0.0, 5.0e-7, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [6.0, 0.0, 1.0, -1.0],
+        [20.0, 0.0, 0.2, 0.0],
+    ];
+    uniforms.shadow_cascades.depth = [21.0, 24.0, 27.0, 30.0];
+    let view = VisibilityView::new(uniforms.camera_matrix)?;
+    assert!(Receiver::build(&uniforms, view, &uniforms.light_matrix, 0).is_none());
+    Ok(())
+}
+
+#[test]
+fn slope_corrected_taps_keep_casters_past_the_slice_end() -> anyhow::Result<()> {
+    let mut uniforms = cascaded_uniforms();
+    uniforms.sun = [0.0, 0.0, 1.0, 1.0];
+    uniforms.light_matrix[1] = [0.0, 0.02, 0.0, 0.0];
+    uniforms.light_matrix[2] = [0.0, 0.0, 0.02, 0.0];
+    let view = VisibilityView::new(uniforms.camera_matrix)?;
+    let receiver = Receiver::build(&uniforms, view, &uniforms.light_matrix, 0).unwrap();
+    let mut light = LightFrustum::new(uniforms.light_matrix).unwrap();
+    light.include_receiver(&receiver);
+    for (depth, expected) in [(10.75, true), (12.0, false)] {
+        let mut bounds = Bounds::new();
+        bounds.include(instance([0.0, 0.0, -depth], 0.05).center_half_size);
+        assert_eq!(
+            bounds.clip_planes::<false>(&light, light.mask).is_some(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn receiver_rejects_mismatched_cameras_and_debug_views() -> anyhow::Result<()> {
+    let mut uniforms = cascaded_uniforms();
+    let mut other = uniforms.camera_matrix;
+    other[3][0] = 0.1;
+    let view = VisibilityView::new(other)?;
+    assert!(Receiver::build(&uniforms, view, &uniforms.light_matrix, 0).is_none());
+    let view = VisibilityView::new(uniforms.camera_matrix)?;
+    uniforms.settings[2] = 9.0;
+    assert!(Receiver::build(&uniforms, view, &uniforms.light_matrix, 0).is_none());
+    uniforms.settings[2] = 0.0;
+    uniforms.eye[3] = 1.0;
+    assert!(Receiver::build(&uniforms, view, &uniforms.light_matrix, 0).is_none());
+    Ok(())
+}
+
+#[test]
+fn fixed_light_updates_tiles_when_the_receiver_moves() -> anyhow::Result<()> {
+    let resident = ResidentVisibilityInstances::new(vec![
+        instance([0.0, 15.0, -6.0], 0.1),
+        instance([18.0, 15.0, -6.0], 0.1),
+    ])?;
+    let mut lighting = LightingFrame {
+        environment: None,
+        vertices: &[],
+        uniforms: cascaded_uniforms(),
+    };
+    let mut casters = IndexedShadowCasters::default();
+    let mut prepare = |lighting: &LightingFrame<'_>, camera| {
+        casters.prepare_with_receiver(&resident, lighting, camera);
+        let tile = casters.tile(0).unwrap();
+        (
+            tile.revision,
+            tile.instances
+                .iter()
+                .map(|instance| instance.center_half_size[0])
+                .collect::<Vec<_>>(),
+        )
+    };
+    let first = Some(VisibilityView::new(lighting.uniforms.camera_matrix)?);
+    let (revision, positions) = prepare(&lighting, first);
+    assert_eq!(positions, [0.0]);
+    assert_eq!(prepare(&lighting, first).0, revision);
+    lighting.uniforms.camera_matrix[3][0] = -18.0;
+    let second = Some(VisibilityView::new(lighting.uniforms.camera_matrix)?);
+    let (moved, positions) = prepare(&lighting, second);
+    assert_ne!(moved, revision);
+    assert_eq!(positions, [18.0]);
+    assert_eq!(prepare(&lighting, None).1, [0.0, 18.0]);
+    Ok(())
+}
+
 #[test]
 fn hierarchy_keeps_every_candidate_in_the_light_frustum() -> anyhow::Result<()> {
     let instances: Vec<_> = (0..4096)
@@ -82,6 +259,7 @@ fn moving_slots_refit_the_tree_and_upload_current_casters() -> anyhow::Result<()
         uniforms: LightingUniforms::zeroed(),
     };
     frame.uniforms.light_matrix = translated(0.1);
+    frame.uniforms.sun[3] = 1.0;
     casters.prepare(&base, &frame);
     let partition = casters.tree.ids.clone();
     let mut revision = casters.tile(0).unwrap().revision;
@@ -169,6 +347,106 @@ fn pruned_tree_matches_full_plane_selection_after_redistribution() {
 }
 
 #[test]
+fn local_shadow_groups_follow_membership_and_layout_during_motion() -> anyhow::Result<()> {
+    let base = ResidentVisibilityInstances::new_moving_authored_groups(vec![
+        vec![instance([0.0, 0.0, 0.5], 0.1)],
+        vec![instance([3.0, 0.0, 0.5], 0.1)],
+        vec![instance([0.5, 0.0, 0.5], 0.1)],
+    ])?;
+    let mut lighting = LightingFrame {
+        environment: None,
+        vertices: &[],
+        uniforms: LightingUniforms::zeroed(),
+    };
+    lighting.uniforms.light_matrix = translated(0.0);
+    lighting.uniforms.local_shadows.counts[0] = 1;
+    lighting.uniforms.local_shadows.matrices[0] = translated(0.0);
+    let mut casters = IndexedShadowCasters::default();
+    casters.prepare(&base, &lighting);
+    let tile = casters.tile(2).unwrap();
+    let revision = tile.revision;
+    let ranges = tile.group_ranges.unwrap().clone();
+    assert_eq!(ranges.range(0), 0..1);
+    assert_eq!(ranges.range(1), 1..1);
+    assert_eq!(ranges.range(2), 1..2);
+
+    let mut positions = base.as_slice().to_vec();
+    positions[0].center_half_size[0] = 0.25;
+    let moved = base.with_moved_instances(positions.clone())?;
+    casters.prepare(&moved, &lighting);
+    let tile = casters.tile(2).unwrap();
+    assert_ne!(tile.revision, revision);
+    assert_eq!(tile.group_ranges, Some(&ranges));
+    assert_eq!(tile.instances[0].center_half_size[0], 0.25);
+
+    positions[0].center_half_size[0] = 3.0;
+    positions[1].center_half_size[0] = 0.25;
+    let switched = moved.with_moved_instances(positions.clone())?;
+    casters.prepare(&switched, &lighting);
+    let ranges = casters.tile(2).unwrap().group_ranges.unwrap();
+    assert_eq!(ranges.range(0), 0..0);
+    assert_eq!(ranges.range(1), 0..1);
+    assert_eq!(ranges.range(2), 1..2);
+
+    let regrouped = ResidentVisibilityInstances::new_moving_authored_groups(vec![
+        positions[..2].to_vec(),
+        Vec::new(),
+        positions[2..].to_vec(),
+    ])?;
+    casters.prepare(&regrouped, &lighting);
+    let ranges = casters.tile(2).unwrap().group_ranges.unwrap();
+    assert_eq!(ranges.range(0), 0..1);
+    assert_eq!(ranges.range(1), 1..1);
+    assert_eq!(ranges.range(2), 1..2);
+    Ok(())
+}
+
+#[test]
+fn local_seed_partitions_all_resident_and_restores_empty_moving_faces() -> anyhow::Result<()> {
+    let static_pose = instance([0.0, 0.0, 0.5], 0.1);
+    let moving_pose = instance([0.5, 0.0, 0.5], 0.1);
+    let base = ResidentVisibilityInstances::new_partitioned_authored_groups(
+        vec![vec![static_pose], vec![moving_pose]],
+        [1],
+    )?;
+    let mut lighting = LightingFrame {
+        environment: None,
+        vertices: &[],
+        uniforms: LightingUniforms::zeroed(),
+    };
+    lighting.uniforms.light_matrix = translated(0.0);
+    lighting.uniforms.sun[3] = 1.0;
+    lighting.uniforms.local_shadows.counts[0] = 1;
+    lighting.uniforms.local_shadows.matrices[0] = translated(0.0);
+    let mut casters = IndexedShadowCasters::default();
+    casters.prepare(&base, &lighting);
+    assert!(casters.tile(2).unwrap().all_resident);
+    casters.prepare_with_local_update(&base, &lighting, None, LocalShadowUpdate::Seed);
+    assert!(casters.tile(0).unwrap().all_resident);
+    let static_tile = casters.static_local_tile(0).unwrap();
+    assert_eq!(
+        bytemuck::cast_slice::<_, f32>(static_tile.instances),
+        bytemuck::cast_slice::<_, f32>(&[static_pose])
+    );
+    assert_eq!(static_tile.group_ranges.unwrap().range(1), 1..1);
+    let moving_tile = casters.tile(2).unwrap();
+    assert_eq!(moving_tile.group_ranges.unwrap().range(0), 0..0);
+    assert_eq!(moving_tile.group_ranges.unwrap().range(1), 0..1);
+    let mut departed = moving_pose;
+    departed.center_half_size[0] = 3.0;
+    let moved = base.with_moved_instances(vec![static_pose, departed])?;
+    casters.prepare_with_local_update(&moved, &lighting, None, LocalShadowUpdate::Restore);
+    assert!(casters.tile(2).unwrap().instances.is_empty());
+    assert!(casters.static_local_tile(0).is_none());
+    casters.prepare_with_local_update(&base, &lighting, None, LocalShadowUpdate::Reuse);
+    casters.prepare_with_local_update(&base, &lighting, None, LocalShadowUpdate::Restore);
+    assert_eq!(casters.tile(2).unwrap().instances.len(), 1);
+    casters.prepare(&base, &lighting);
+    assert!(casters.tile(2).unwrap().all_resident);
+    Ok(())
+}
+
+#[test]
 fn pruned_tree_keeps_inside_planes_when_child_support_overflows() {
     let view = LightFrustum::new([
         [0.0, 0.0, 0.0, 2.0],
@@ -208,6 +486,7 @@ fn tile_revisions_follow_selection_resident_and_effect_changes() -> anyhow::Resu
         uniforms: LightingUniforms::zeroed(),
     };
     frame.uniforms.light_matrix = translated(0.01);
+    frame.uniforms.sun[3] = 1.0;
     frame.uniforms.shadow_cascades.depth[3] = 20.0;
     frame.uniforms.shadow_cascades.far_matrix = translated(5.0);
     frame.uniforms.local_shadows.counts[0] = 1;
@@ -251,5 +530,67 @@ fn tile_revisions_follow_selection_resident_and_effect_changes() -> anyhow::Resu
     casters.prepare(&empty, &frame);
     assert!(casters.tile(0).unwrap().instances.is_empty());
     assert!(!casters.tile(0).unwrap().all_resident);
+    Ok(())
+}
+
+#[test]
+fn zero_sun_suspends_directional_tiles_until_lighting_or_debug_needs_them() -> anyhow::Result<()> {
+    let mut casters = IndexedShadowCasters::default();
+    let in_light = instance([0.0, 0.0, 0.5], 0.1);
+    let outside = instance([3.0, 0.0, 0.5], 0.1);
+    let resident =
+        ResidentVisibilityInstances::new_moving_authored_groups(vec![vec![in_light, outside]])?;
+    let mut frame = LightingFrame {
+        environment: None,
+        vertices: &[],
+        uniforms: LightingUniforms::zeroed(),
+    };
+    frame.uniforms.sun[3] = 1.0;
+    frame.uniforms.light_matrix = translated(0.0);
+    frame.uniforms.shadow_cascades.depth[3] = 20.0;
+    frame.uniforms.shadow_cascades.far_matrix = frame.uniforms.light_matrix;
+    frame.uniforms.local_shadows.counts[0] = 1;
+    frame.uniforms.local_shadows.matrices[0] = frame.uniforms.light_matrix;
+    casters.prepare(&resident, &frame);
+    let revision = casters.tile(0).unwrap().revision;
+    let local_revision = casters.tile(2).unwrap().revision;
+
+    frame.uniforms.sun[3] = 0.0;
+    casters.prepare(&resident, &frame);
+    assert!(casters.tile(0).is_none());
+    assert!(casters.tile(1).is_none());
+    assert_eq!(casters.tile(2).unwrap().revision, local_revision);
+
+    let shifted = instance([0.5, 0.0, 0.5], 0.1);
+    let moved = resident.with_moved_instances(vec![shifted, outside])?;
+    casters.prepare(&moved, &frame);
+    assert!(casters.tile(0).is_none());
+    assert_eq!(
+        casters.tile(2).unwrap().instances[0].center_half_size[0],
+        0.5
+    );
+
+    for view in [1.0, 11.0] {
+        frame.uniforms.settings[2] = view;
+        casters.prepare(&moved, &frame);
+        for index in 0..2 {
+            let tile = casters.tile(index).unwrap();
+            assert_ne!(tile.revision, revision);
+            assert_eq!(tile.instances[0].center_half_size[0], 0.5);
+            assert_eq!(tile.group_ranges.unwrap().range(0), 0..1);
+        }
+    }
+
+    frame.uniforms.settings[2] = 0.0;
+    frame.uniforms.sun[3] = 1.0;
+    casters.prepare(&moved, &frame);
+    assert_eq!(
+        casters.tile(0).unwrap().instances[0].center_half_size[0],
+        0.5
+    );
+    assert_eq!(
+        casters.tile(2).unwrap().instances[0].center_half_size[0],
+        0.5
+    );
     Ok(())
 }

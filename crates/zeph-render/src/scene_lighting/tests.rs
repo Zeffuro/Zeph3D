@@ -159,6 +159,49 @@ fn manifest() -> Value {
 }
 
 #[test]
+fn runtime_effect_overrides_restore_authored_gpu_uniforms() -> Result<()> {
+    use crate::settings::{SceneEffect, SettingsLayers, SettingsPatch};
+
+    let mut definition = manifest();
+    let geometry = &mut definition["scenes"][0]["geometry"];
+    geometry["fog"] = json!({"color": [0.2, 0.3, 0.4], "near": 1.0, "far": 10.0, "strength": 0.4});
+    geometry["bloom"] = json!({"threshold": 1.2, "intensity": 0.5});
+    geometry["ambient_occlusion"] = json!({"radius": 1.0, "intensity": 1.2});
+    let project =
+        Project::read_with_assets(&showcase(), serde_json::to_vec(&definition)?.as_slice())?;
+    let index = project.scene_index(Some(SCENE))?;
+    let mut scene = SceneRenderer::new(&project, index)?;
+    let (active, geometry, _) = sample(&project, &mut scene, 0)?;
+    assert!(
+        active.fog.color_strength[3] > 0.0 && active.bloom[1] > 0.0 && active.ao.settings[1] > 0.0
+    );
+    let off = SettingsPatch {
+        fog: Some(SceneEffect::Off),
+        bloom: Some(SceneEffect::Off),
+        ambient_occlusion: Some(SceneEffect::Off),
+        ..SettingsPatch::default()
+    };
+    scene.apply_runtime_effects(
+        SettingsLayers {
+            session: Some(&off),
+            ..Default::default()
+        }
+        .effective(),
+    );
+    let (disabled, same_geometry, _) = sample(&project, &mut scene, 0)?;
+    assert_eq!(geometry, same_geometry);
+    assert_eq!(disabled.fog.color_strength, [0.0; 4]);
+    assert_eq!(disabled.bloom, [0.0; 4]);
+    assert_eq!(disabled.ao.settings, [0.0; 4]);
+    scene.apply_runtime_effects(SettingsLayers::default().effective());
+    let (restored, _, _) = sample(&project, &mut scene, 0)?;
+    assert_eq!(restored.fog.color_strength, active.fog.color_strength);
+    assert_eq!(restored.bloom, active.bloom);
+    assert_eq!(restored.ao.settings, active.ao.settings);
+    Ok(())
+}
+
+#[test]
 fn local_light_edits_round_trip_and_rejected_batches_keep_preview_and_redo() -> Result<()> {
     let mut session = EditSession::read_manifest(serde_json::to_vec(&manifest())?.as_slice())?;
     let initial = session.manifest_json()?;

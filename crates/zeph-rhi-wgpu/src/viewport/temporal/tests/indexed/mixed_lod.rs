@@ -4,7 +4,7 @@ use zeph_rhi::{
     VisibilityLod, VisibilityTranslationSource,
 };
 
-use super::{lod::check_visible, *};
+use super::{lod::check_visible, translation::check_candidates, *};
 
 #[test]
 #[ignore = "requires a native wgpu adapter"]
@@ -16,14 +16,29 @@ fn native_mixed_indexed_lods_preserve_history_only_for_unchanged_tiers() -> Resu
         crate::new_instance(wgpu::InstanceDescriptor::new_without_display_handle(), true)?;
     let adapter = crate::request_adapter(&instance, None)?;
     let feature = wgpu::Features::INDIRECT_FIRST_INSTANCE;
+    let available = adapter.features() & feature;
     let mut fallback = None;
-    for features in [wgpu::Features::empty(), adapter.features() & feature] {
+    for (features, storage_buffers) in [
+        (wgpu::Features::empty(), 4),
+        (available, 4),
+        (
+            available,
+            crate::visibility::FUSED_TRANSLATION_STORAGE_BUFFERS,
+        ),
+    ] {
         if features.is_empty() && fallback.is_some() {
             break;
+        }
+        if adapter.limits().max_storage_buffers_per_shader_stage < storage_buffers {
+            continue;
         }
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: features,
+                required_limits: wgpu::Limits {
+                    max_storage_buffers_per_shader_stage: storage_buffers,
+                    ..Default::default()
+                },
                 ..Default::default()
             }))?;
         let mut viewport = WgpuViewport::new(&adapter, &device, &queue, EXTENT)?;
@@ -38,7 +53,7 @@ fn native_mixed_indexed_lods_preserve_history_only_for_unchanged_tiers() -> Resu
             fallback = Some(images);
         }
         println!(
-            "{} ({}) mixed LODs, {}: LDR/HDR tier changes, returning slots and buffer reset",
+            "{} ({}) mixed LODs, {} with {storage_buffers} storage bindings: LDR/HDR tiers and buffer reset",
             adapter.get_info().name,
             adapter.get_info().backend.to_str(),
             if gpu { "indirect" } else { "direct" }
@@ -240,6 +255,12 @@ fn verify_upload_boundary(
         for (step, snapshot) in [&still, &moved, &paused].into_iter().enumerate() {
             let batch = VisibilityFrame::with_mesh(view, mesh, snapshot).with_lod_extent(EXTENT);
             let frame = indexed(batch, draws);
+            if uses_fill && step == 1 {
+                let render = &mut viewport.render;
+                render.prepare_offscreen(EXTENT, frame)?;
+                let mut abandoned = render.device.create_command_encoder(&Default::default());
+                render.encode_visibility(&mut abandoned, frame);
+            }
             assert!(viewport.draw_with_diagnostics(frame, 1)?.gpu_visibility);
             let update = viewport.render.visibility_inputs(frame).camera;
             match (uses_fill, step) {
@@ -263,6 +284,7 @@ fn verify_upload_boundary(
                 )),
             }
             check_visible(viewport, 2)?;
+            check_candidates(viewport, frame, snapshot.as_slice())?;
         }
 
         let dense_still = base.with_moved_instances(still.as_slice().to_vec())?;

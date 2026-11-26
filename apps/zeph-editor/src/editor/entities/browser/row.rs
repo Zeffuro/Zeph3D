@@ -1,4 +1,6 @@
-use eframe::egui::{self, Pos2, Stroke, pos2, vec2};
+use std::sync::Arc;
+
+use eframe::egui::{self, Pos2, Stroke, layers::ShapeIdx, pos2, vec2};
 use zeph_render::editing::ReparentMode;
 use zeph_render::{EntityScene, EntityVisual};
 
@@ -6,21 +8,118 @@ use super::super::{ACCENT, EntityEditor, tree::Row};
 use super::{InlineRename, PointerFrame, RenameEnd, RowAction, state};
 use crate::editor::theme;
 
+pub(super) struct RowFrame<'a> {
+    pub height: f32,
+    pub rename: &'a mut Option<InlineRename>,
+    pub pointer: Option<&'a mut PointerFrame>,
+    pub paints: Vec<RowPaint>,
+}
+
+pub(super) struct RowPaint {
+    node: usize,
+    response: egui::Response,
+    shapes: Option<SelectionShapes>,
+}
+
+struct SelectionShapes {
+    rect: egui::Rect,
+    painter: egui::Painter,
+    galley: Arc<egui::Galley>,
+    selected_style: egui::style::WidgetVisuals,
+    hover_style: Option<egui::style::WidgetVisuals>,
+    text_color: egui::Color32,
+    background: ShapeIdx,
+    label: ShapeIdx,
+    accent: ShapeIdx,
+}
+
+impl RowPaint {
+    pub(super) fn paint(self, editor: &EntityEditor) {
+        let tree = &editor.tree;
+        let id = tree.id(self.node);
+        let active = editor.selected() == Some(id);
+        let selected = editor
+            .active_selection()
+            .is_some_and(|set| set.contains(id));
+        self.response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                self.response.enabled(),
+                selected,
+                tree.name(self.node),
+            )
+        });
+        if let Some(shapes) = self.shapes {
+            let state = tree.editor_state(self.node);
+            let color = if state.hidden || tree.inherited_hidden(self.node) {
+                theme::HIDDEN
+            } else if state.locked {
+                theme::LOCKED
+            } else if active {
+                ACCENT
+            } else {
+                shapes.text_color
+            };
+            shapes.paint(selected, active, color);
+        }
+    }
+}
+
+impl SelectionShapes {
+    fn paint(self, selected: bool, active: bool, color: egui::Color32) {
+        let background = if selected {
+            Some(self.selected_style)
+        } else {
+            self.hover_style
+        };
+        if let Some(visuals) = background {
+            self.painter.set(
+                self.background,
+                egui::epaint::RectShape::new(
+                    self.rect,
+                    visuals.corner_radius,
+                    visuals.weak_bg_fill,
+                    visuals.bg_stroke,
+                    egui::StrokeKind::Inside,
+                ),
+            );
+        }
+        let position = pos2(
+            self.rect.left() + 19.0,
+            self.rect.center().y - self.galley.size().y * 0.5,
+        );
+        self.painter.with_clip_rect(self.rect).set(
+            self.label,
+            egui::Shape::galley(position, self.galley, color),
+        );
+        if active {
+            let x = self.rect.left() + 1.0;
+            self.painter.set(
+                self.accent,
+                egui::Shape::line_segment(
+                    [
+                        pos2(x, self.rect.top() + 3.0),
+                        pos2(x, self.rect.bottom() - 3.0),
+                    ],
+                    Stroke::new(1.5, ACCENT),
+                ),
+            );
+        }
+    }
+}
+
 impl EntityEditor {
     pub(super) fn show_row(
         &self,
         ui: &mut egui::Ui,
         scene: &EntityScene,
         row: Row,
-        height: f32,
-        rename: &mut Option<InlineRename>,
-        pointer: Option<&mut PointerFrame>,
+        frame: &mut RowFrame<'_>,
     ) -> Option<RowAction> {
+        let height = frame.height;
         let entity = &scene.entities[row.node];
         let id = self.tree.id(row.node);
         let name = self.tree.name(row.node);
-        let active = self.selected() == Some(id);
-        let selected = self.active_selection().is_some_and(|set| set.contains(id));
         let state = self.tree.editor_state(row.node);
         let inherited = self.tree.inherited_hidden(row.node);
         let member = scene.prefab_member(id);
@@ -47,9 +146,9 @@ impl EntityEditor {
                 } else {
                     ui.add_space(DISCLOSURE_WIDTH + ui.spacing().item_spacing.x);
                 }
-                if let Some(draft) = rename.as_mut().filter(|draft| draft.entity == id) {
+                if let Some(draft) = frame.rename.as_mut().filter(|draft| draft.entity == id) {
                     return draft.show(ui, height).and_then(|end| {
-                        let draft = rename.take().unwrap();
+                        let draft = frame.rename.take().unwrap();
                         match end {
                             RenameEnd::Confirm if draft.name != draft.original => {
                                 Some(RowAction::Rename {
@@ -79,57 +178,37 @@ impl EntityEditor {
                 };
                 let width = (ui.available_width() - buttons).max(0.0);
                 let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        ui.is_enabled(),
-                        selected,
-                        name,
-                    )
-                });
-                if ui.is_rect_visible(rect) {
-                    let visuals = ui.style().interact_selectable(&response, selected);
-                    if selected || response.hovered() || response.has_focus() {
-                        ui.painter().rect(
-                            rect,
-                            visuals.corner_radius,
-                            visuals.weak_bg_fill,
-                            visuals.bg_stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                    }
+                // Reserve the label before its controls in the accessibility tree.
+                let _ = ui.ctx().accesskit_node_builder(response.id, |_| {});
+                let shapes = ui.is_rect_visible(rect).then(|| {
+                    // Keep the deferred shapes in their original paint order.
+                    let painter = ui.painter().clone();
+                    let background = painter.add(egui::Shape::Noop);
                     kind.paint(
                         ui,
                         pos2(rect.left() + 10.0, rect.center().y),
                         instance.is_some(),
                         overridden,
                     );
-                    let color = if state.hidden || inherited {
-                        theme::HIDDEN
-                    } else if state.locked {
-                        theme::LOCKED
-                    } else if active {
-                        ACCENT
-                    } else {
-                        ui.visuals().text_color()
-                    };
                     let galley = egui::WidgetText::from(name).into_galley(
                         ui,
                         Some(egui::TextWrapMode::Truncate),
                         (width - 22.0).max(0.0),
                         egui::TextStyle::Button,
                     );
-                    let position =
-                        pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5);
-                    ui.painter_at(rect).galley(position, galley, color);
-                    if active {
-                        let x = rect.left() + 1.0;
-                        ui.painter().line_segment(
-                            [pos2(x, rect.top() + 3.0), pos2(x, rect.bottom() - 3.0)],
-                            Stroke::new(1.5, ACCENT),
-                        );
+                    SelectionShapes {
+                        rect,
+                        selected_style: ui.style().interact_selectable(&response, true),
+                        hover_style: (response.hovered() || response.has_focus())
+                            .then(|| ui.style().interact_selectable(&response, false)),
+                        text_color: ui.visuals().text_color(),
+                        background,
+                        label: painter.with_clip_rect(rect).add(egui::Shape::Noop),
+                        accent: painter.add(egui::Shape::Noop),
+                        painter,
+                        galley,
                     }
-                }
+                });
                 let response = response.on_hover_ui(|ui| {
                     ui.strong(name);
                     ui.label(format!("Type · {}", kind.label()));
@@ -151,35 +230,42 @@ impl EntityEditor {
                         ui.label("Locked for selection");
                     }
                 });
-                if let Some(frame) = pointer {
-                    frame.row(
+                if let Some(pointer) = frame.pointer.as_deref_mut() {
+                    pointer.row(
                         response.rect.intersect(ui.clip_rect()),
                         Some(row.node),
                         &self.tree.drag_scope,
                         !state.locked,
                     );
                 }
-                if let Some(state) = state::row_controls(ui, height, state, inherited) {
-                    return Some(RowAction::SetEditorState {
+                let action = if let Some(state) = state::row_controls(ui, height, state, inherited)
+                {
+                    Some(RowAction::SetEditorState {
                         entity: id.to_owned(),
                         state,
+                    })
+                } else if state.locked {
+                    None
+                } else {
+                    let mut context_action = None;
+                    response.context_menu(|ui| {
+                        context_action = row_menu(
+                            ui,
+                            id,
+                            member.is_some(),
+                            entity.parent.is_some(),
+                            self.tree.has_children(row.node),
+                        );
                     });
-                }
-                if state.locked {
-                    return None;
-                }
-                let mut context_action = None;
-                response.context_menu(|ui| {
-                    context_action = row_menu(
-                        ui,
-                        id,
-                        member.is_some(),
-                        entity.parent.is_some(),
-                        self.tree.has_children(row.node),
-                    );
+                    context_action
+                        .or_else(|| response.clicked().then(|| RowAction::Select(id.to_owned())))
+                };
+                frame.paints.push(RowPaint {
+                    node: row.node,
+                    response,
+                    shapes,
                 });
-                context_action
-                    .or_else(|| response.clicked().then(|| RowAction::Select(id.to_owned())))
+                action
             })
             .inner
         })

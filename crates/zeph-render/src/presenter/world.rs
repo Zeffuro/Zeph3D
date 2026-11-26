@@ -7,6 +7,7 @@ use zeph_scene::{LocalTransform, Runtime, Visual};
 use crate::{
     AnimationEventSnapshot, EntityAnimationEventSnapshot, Geometry, Project, Scene,
     character::CharacterScene,
+    components::{RuntimeComponentSnapshot, inspect_game_components},
     demo_pose::{HIERARCHY_CHILDREN, spin},
     entity_runtime,
     navigation::NavigationScene,
@@ -16,6 +17,16 @@ use crate::{
 use super::{EntitySkins, MeshSurfaces, SceneRenderer, duel, navigation, particles::ParticleScene};
 
 impl SceneRenderer {
+    pub fn runtime_components(&self, authored_id: &str) -> Option<Vec<RuntimeComponentSnapshot>> {
+        let runtime = self.runtime.as_ref()?;
+        let (entity, _) = self
+            .authored_geometry
+            .as_ref()?
+            .entities()
+            .find(|(_, id)| *id == authored_id)?;
+        Some(inspect_game_components(runtime, entity))
+    }
+
     pub fn entity_animation_events(&self) -> Option<EntityAnimationEventSnapshot<'_>> {
         self.entity_skins.events.snapshot()
     }
@@ -132,6 +143,9 @@ pub(super) fn build<'a>(
                 (definition.style, definition.hdr().is_some()),
                 &mut entity_skins,
             )?;
+            if play {
+                entity_runtime::attach_game_components(&mut runtime, scene, &ids)?;
+            }
             particles =
                 ParticleScene::new(scene, &ids, &hidden, entity_skins.events.burst_capacity())?;
             if play && let Some(config) = &scene.character {

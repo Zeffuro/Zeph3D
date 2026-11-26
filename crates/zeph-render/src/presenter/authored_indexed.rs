@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     ops::Range,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,8 +15,8 @@ use zeph_rhi::{
 use zeph_scene::{DrawInstance, EntityId, Visual};
 
 use crate::{
-    AuthoredMaterial, Project, geometry, material_detail, material_library::SurfaceMaterial,
-    materials::mesh_normalization,
+    AuthoredMaterial, Project, components::FoliageWind, geometry, material_detail,
+    material_library::SurfaceMaterial, materials::mesh_normalization,
 };
 
 use super::{SurfaceKind, SurfaceRange};
@@ -23,6 +24,9 @@ use super::{SurfaceKind, SurfaceRange};
 mod pick;
 #[cfg(test)]
 mod tests;
+mod wind;
+
+pub(super) use wind::Sway;
 
 const MAX_PACKED_VERTICES: usize =
     MAX_AUTHORED_VERTEX_BYTES / size_of::<VisibilityMaterialVertex>();
@@ -34,11 +38,12 @@ pub(crate) struct AuthoredIndexed {
     pub(super) ranges: Vec<SurfaceRange>,
     pub(super) picks: Vec<IndexedPick>,
     caster_bounds: [Vec3; 2],
+    wind: Option<wind::WindMotion>,
 }
 
 pub(super) struct IndexedPick {
     pub(super) entity: EntityId,
-    pub(super) instance: VisibilityInstance,
+    slot: usize,
     pub(super) indices: Range<usize>,
 }
 
@@ -48,6 +53,7 @@ impl AuthoredIndexed {
         authored_materials: &[SurfaceMaterial],
         instances: &[DrawInstance],
         source_mesh_coordinates: bool,
+        mut foliage: impl FnMut(EntityId) -> (Option<Sway>, Option<f32>),
     ) -> Result<Self> {
         ensure!(
             !instances.is_empty() && instances.len() <= MAX_RESIDENT_VISIBILITY_INSTANCES,
@@ -62,7 +68,7 @@ impl AuthoredIndexed {
             let shape = Shape::try_from(instance.visual)?;
             let linear = Mat3::from_mat4(instance.transform);
             let translation = instance.transform.w_axis.truncate();
-            let key = (shape, linear.to_cols_array().map(float_key));
+            let key = (shape, basis_key(linear));
             let group = match by_geometry.entry(key) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
@@ -85,41 +91,115 @@ impl AuthoredIndexed {
             let geometry = &mut groups[group];
             let center = translation + geometry.center;
             let half = Vec3::splat(geometry.half_size);
+            let (sway, distance) = foliage(instance.entity);
+            let extent = half + sway.map_or(Vec3::ZERO, |sway| sway.amplitude().abs());
             ensure!(
-                (center - half).is_finite() && (center + half).is_finite(),
+                (center - extent).is_finite() && (center + extent).is_finite(),
                 "nonfinite authored indexed instance bounds"
             );
-            caster_bounds.include(center - half);
-            caster_bounds.include(center + half);
+            caster_bounds.include(center - extent);
+            caster_bounds.include(center + extent);
             let placement = VisibilityInstance {
                 center_half_size: center.extend(geometry.half_size).to_array(),
                 color: [1.0; 4],
             };
+            let local = geometry.instances.len();
             geometry.instances.push(placement);
-            picks.push(IndexedPick {
-                entity: instance.entity,
-                instance: placement,
-                indices: geometry.indices.clone(),
-            });
+            if let Some(sway) = sway {
+                geometry.wind.push((local, sway));
+            }
+            if let Some(distance) = distance {
+                geometry.distances.push((local, distance));
+            }
+            picks.push((
+                group,
+                IndexedPick {
+                    entity: instance.entity,
+                    slot: local,
+                    indices: geometry.indices.clone(),
+                },
+            ));
         }
+        let mut starts = Vec::with_capacity(groups.len());
+        let mut next = 0;
+        let mut wind_slots = Vec::new();
+        let mut distance_slots = Vec::new();
+        let groups = groups
+            .into_iter()
+            .map(|group| {
+                starts.push(next);
+                wind_slots.extend(
+                    group
+                        .wind
+                        .into_iter()
+                        .map(|(slot, sway)| (next + slot, sway)),
+                );
+                distance_slots.extend(
+                    group
+                        .distances
+                        .into_iter()
+                        .map(|(slot, distance)| (next + slot, distance)),
+                );
+                next += group.instances.len();
+                group.instances
+            })
+            .collect();
+        let moving = !wind_slots.is_empty();
+        let instances = if moving {
+            ResidentVisibilityInstances::new_partitioned_authored_groups(
+                groups,
+                wind_slots.iter().map(|&(slot, _)| slot),
+            )?
+        } else {
+            ResidentVisibilityInstances::new_authored_groups(groups)?
+        };
+        let instances = if distance_slots.is_empty() {
+            instances
+        } else {
+            let mut distances = vec![None; instances.len()];
+            for (slot, distance) in distance_slots {
+                distances[slot] = Some(distance);
+            }
+            instances.with_camera_distances(distances)?
+        };
+        let wind = moving.then(|| wind::WindMotion::new(instances.clone(), wind_slots));
         Ok(Self {
             mesh: VisibilityMesh::new_authored(
                 builder.vertices,
                 builder.indices,
                 builder.draw_groups,
             )?,
-            instances: ResidentVisibilityInstances::new_authored_groups(
-                groups.into_iter().map(|group| group.instances).collect(),
-            )?,
+            instances,
             materials: builder.materials,
             ranges: builder.ranges,
-            picks,
+            picks: picks
+                .into_iter()
+                .map(|(group, mut pick)| {
+                    pick.slot += starts[group];
+                    pick
+                })
+                .collect(),
             caster_bounds: [caster_bounds.min, caster_bounds.max],
+            wind,
         })
     }
 
     pub(super) fn caster_bounds(&self) -> [Vec3; 2] {
         self.caster_bounds
+    }
+
+    pub(super) fn set_camera_distance_filter(&mut self, enabled: bool) -> bool {
+        if let Some(wind) = &mut self.wind {
+            wind.set_camera_distance_filter(enabled);
+        }
+        self.instances.set_camera_distance_filter(enabled)
+    }
+
+    pub(super) fn sample_wind(&mut self, elapsed: Duration) -> Result<()> {
+        if let Some(wind) = &mut self.wind {
+            wind.sample(elapsed, &mut self.instances)?;
+        }
+        Ok(())
     }
 }
 
@@ -156,6 +236,8 @@ struct Group {
     half_size: f32,
     indices: Range<usize>,
     instances: Vec<VisibilityInstance>,
+    wind: Vec<(usize, wind::Sway)>,
+    distances: Vec<(usize, f32)>,
 }
 
 #[derive(Default)]
@@ -244,6 +326,8 @@ impl Geometry {
             half_size,
             indices: index_start..self.indices.len(),
             instances: Vec::new(),
+            wind: Vec::new(),
+            distances: Vec::new(),
         })
     }
 
@@ -542,6 +626,10 @@ impl Bounds {
 
 fn float_key(value: f32) -> u32 {
     if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+pub(crate) fn basis_key(linear: Mat3) -> [u32; 9] {
+    linear.to_cols_array().map(float_key)
 }
 
 fn reserve<T>(stream: &mut Vec<T>, additional: usize, limit: usize, label: &str) -> Result<()> {

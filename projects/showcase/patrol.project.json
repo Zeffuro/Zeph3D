@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "title": "Patrol Components",
+  "default_scene": "patrol",
+  "prefabs": {
+    "patrol-cube": {
+      "version": 1,
+      "entities": [
+        {
+          "id": "mover",
+          "name": "Patrol Cube",
+          "transform": { "scale": [0.35, 0.35, 0.35] },
+          "visual": { "type": "cube" },
+          "components": [{ "type": "showcase/patrol", "version": 2 }]
+        }
+      ]
+    }
+  },
+  "scenes": [
+    {
+      "id": "patrol",
+      "title": "Patrol Components",
+      "background": [0.025, 0.04, 0.06],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "legacy",
+            "name": "Legacy Patrol",
+            "transform": { "translation": [-1, 0, 0], "scale": [0.35, 0.35, 0.35] },
+            "visual": { "type": "cube" },
+            "components": [{ "type": "showcase/patrol", "version": 1 }]
+          },
+          {
+            "id": "slow",
+            "name": "Slow Patrol",
+            "transform": { "translation": [-1, -0.85, 0] }
+          },
+          {
+            "id": "standard",
+            "name": "Standard Patrol",
+            "transform": { "translation": [-1, 0.85, 0] }
+          }
+        ],
+        "prefab_instances": [
+          {
+            "anchor": "slow",
+            "prefab": "patrol-cube",
+            "overrides": {
+              "mover": {
+                "components": {
+                  "showcase/patrol": {
+                    "type": "showcase/patrol",
+                    "version": 2,
+                    "fields": { "speed": 0.5 }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "anchor": "standard",
+            "prefab": "patrol-cube"
+          }
+        ]
+      }
+    }
+  ]
+}

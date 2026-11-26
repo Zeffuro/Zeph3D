@@ -380,6 +380,7 @@ fn intent_label(intent: Intent) -> &'static str {
         Intent::OpenConfirm => "Open confirmation",
         Intent::Confirm => "Confirm",
         Intent::CancelConfirm => "Cancel confirmation",
+        Intent::HostAction { .. } => "Host action",
         Intent::SetSetting { .. } => "Set scale",
         Intent::SetToggle { .. } => "Set toggle",
     }

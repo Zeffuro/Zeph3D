@@ -389,6 +389,13 @@ const ACTIONS: &[Action] = &[
         Document,
         "title",
     ),
+    action(
+        "set_project_settings",
+        "Set project player defaults",
+        "File",
+        Document,
+        "settings",
+    ),
     action("set_default_scene", "Set default scene", "Scene", Scene, ""),
     action(
         "set_scene_title",
@@ -544,6 +551,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetEntityProperty { .. } => "set_entity_property",
         EditCommand::DeleteEntity { .. } => "delete_entity",
         EditCommand::SetProjectTitle { .. } => "set_project_title",
+        EditCommand::SetProjectSettings { .. } => "set_project_settings",
         EditCommand::SetDefaultScene { .. } => "set_default_scene",
         EditCommand::CreateScene { .. } => CREATE_SCENE,
         EditCommand::ConvertDemoGeometry { .. } => CONVERT_DEMO_GEOMETRY,
@@ -920,6 +928,9 @@ impl Editor {
             }
             "set_entity_visual" => args["visual"] = json!(selected()?.visual),
             "set_project_title" => args["title"] = json!(self.session.project().title),
+            "set_project_settings" => {
+                args["settings"] = json!(self.session.project().default_settings())
+            }
             "set_scene_title" => args["title"] = json!(self.title),
             "set_scene_folder" => {
                 args["folder"] = json!(

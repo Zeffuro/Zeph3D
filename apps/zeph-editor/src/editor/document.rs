@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use zeph_render::editing::EditSession;
+use zeph_render::{SceneDocuments, editing::EditSession};
 
 const MAX_DRAFT_BYTES: u64 = 4 * 1024 * 1024;
 const DRAFT_VERSION: u32 = 1;
@@ -24,6 +24,7 @@ pub(crate) struct Document {
     target: PathBuf,
     root_identity: PathBuf,
     saved_bytes: Vec<u8>,
+    scenes: SceneDocuments,
 }
 
 impl Document {
@@ -36,6 +37,7 @@ impl Document {
         };
         let (target, saved_bytes) = read_manifest(&manifest)?;
         let session = EditSession::load_manifest(&manifest)?;
+        let scenes = session.project().scene_documents().clone();
         let root_identity =
             fs::canonicalize(manifest.parent().context("manifest has no directory")?)
                 .context("resolve project directory")?;
@@ -44,6 +46,7 @@ impl Document {
             target,
             root_identity,
             saved_bytes,
+            scenes,
         };
         document
             .check_source()
@@ -84,7 +87,10 @@ impl Document {
     }
 
     fn source_fingerprint(&self) -> String {
-        blake3::hash(&self.saved_bytes).to_hex().to_string()
+        self.scenes
+            .fingerprint(&self.saved_bytes)
+            .to_hex()
+            .to_string()
     }
 
     pub(super) fn write_draft(&self, session: &EditSession) -> Result<()> {
@@ -163,12 +169,14 @@ impl Document {
         let filename = manifest.file_name().context("manifest has no filename")?;
         let target = root.join(filename);
         session.validate_runtime_ui_sources(&root)?;
-        let bytes = session.manifest_json()?;
-        install_copy(&target, &bytes)?;
+        let independent = SceneDocuments::default();
+        let prepared =
+            session.prepare_manifest(&root, self.scenes.is_split().then_some(&independent))?;
+        install_copy(&target, prepared.bytes())?;
         self.manifest = manifest;
         self.target = target;
         self.root_identity = root;
-        self.saved_bytes = bytes;
+        (self.saved_bytes, self.scenes) = prepared.commit();
         session.mark_saved()
     }
 
@@ -178,11 +186,17 @@ impl Document {
             "finish or cancel the active edit before saving"
         );
         session.validate_runtime_ui_sources(self.root())?;
-        let bytes = session.manifest_json()?;
+        if self.scenes.is_split() {
+            self.check_source()
+                .context("project changed on disk, reopen the project or use Save Copy")?;
+        }
+        let prepared = session
+            .prepare_manifest(self.root(), self.scenes.is_split().then_some(&self.scenes))?;
         let directory = self.target.parent().context("manifest has no directory")?;
         let mut file = tempfile::NamedTempFile::new_in(directory)
             .with_context(|| format!("create temporary manifest in {}", directory.display()))?;
-        file.write_all(&bytes).context("write temporary manifest")?;
+        file.write_all(prepared.bytes())
+            .context("write temporary manifest")?;
         #[cfg(unix)]
         {
             let permissions = fs::metadata(&self.target)
@@ -201,7 +215,7 @@ impl Document {
         file.persist(&self.target)
             .map_err(|error| error.error)
             .with_context(|| format!("replace {}", self.manifest.display()))?;
-        self.saved_bytes = bytes;
+        (self.saved_bytes, self.scenes) = prepared.commit();
         session.mark_saved()
     }
 
@@ -212,7 +226,7 @@ impl Document {
             "{} differs from the loaded manifest",
             self.manifest.display()
         );
-        Ok(())
+        self.scenes.check(self.root())
     }
 }
 
@@ -276,6 +290,106 @@ mod tests {
             },
         })?;
         Ok((root, document, session))
+    }
+
+    fn split_document() -> Result<(tempfile::TempDir, PathBuf)> {
+        let root = tempfile::tempdir()?;
+        let session = EditSession::read_manifest(MANIFEST)?;
+        let prepared = session.prepare_manifest(root.path(), Some(&SceneDocuments::default()))?;
+        let manifest = root.path().join("project.json");
+        install_copy(&manifest, prepared.bytes())?;
+        prepared.commit();
+        Ok((root, manifest))
+    }
+
+    fn scene_file(index: &Path) -> Result<PathBuf> {
+        let document: serde_json::Value = serde_json::from_slice(&fs::read(index)?)?;
+        Ok(index
+            .parent()
+            .unwrap()
+            .join(document["scene_files"][0]["path"].as_str().unwrap()))
+    }
+
+    #[test]
+    fn split_scene_save_as_installs_an_independent_index_and_reuses_unchanged_files_on_save()
+    -> Result<()> {
+        let (root, original) = split_document()?;
+        let original_file = scene_file(&original)?;
+        let original_bytes = fs::read(&original_file)?;
+        let (mut doc, mut session) = Document::load(&original)?;
+        session.execute(EditCommand::SetSceneTitle {
+            scene: "workshop".into(),
+            title: "Changed".into(),
+        })?;
+        let alternate = root.path().join("alternate.json");
+        doc.save_as(&mut session, &alternate)?;
+        let alternate_file = scene_file(&alternate)?;
+        assert_ne!(alternate_file, original_file);
+        assert_eq!(fs::read(&original_file)?, original_bytes);
+        assert_eq!(
+            Document::load(&alternate)?.1.project().scenes[0].title,
+            "Changed"
+        );
+        assert_eq!(
+            Document::load(&original)?.1.project().scenes[0].title,
+            "Workshop"
+        );
+        session.execute(EditCommand::SetProjectTitle {
+            title: "New index title".into(),
+        })?;
+        doc.save(&mut session)?;
+        assert_eq!(scene_file(&alternate)?, alternate_file);
+        assert_eq!(
+            Document::load(&alternate)?.1.project().title,
+            "New index title"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn split_scene_failed_publish_and_external_edits_preserve_the_old_project() -> Result<()> {
+        let (root, original) = split_document()?;
+        let old_index = fs::read(&original)?;
+        let old_file = scene_file(&original)?;
+        let (mut doc, mut session) = Document::load(&original)?;
+        session.execute(EditCommand::SetSceneTitle {
+            scene: "workshop".into(),
+            title: "Draft".into(),
+        })?;
+        doc.write_draft(&session)?;
+        let occupied = root.path().join("occupied.json");
+        fs::write(&occupied, b"other project")?;
+        assert!(doc.save_as(&mut session, &occupied).is_err());
+        assert_eq!(fs::read(&occupied)?, b"other project");
+        assert_eq!(fs::read(&original)?, old_index);
+        assert_eq!(fs::read_dir(root.path().join("scenes"))?.count(), 1);
+        assert_eq!(
+            Document::load(&original)?.1.project().scenes[0].title,
+            "Workshop"
+        );
+        assert!(session.is_dirty());
+
+        let external = fs::read_to_string(&old_file)?.replace("Workshop", "External");
+        fs::write(&old_file, &external)?;
+        assert!(format!("{:#}", doc.save(&mut session).unwrap_err()).contains("changed on disk"));
+        assert_eq!(fs::read_to_string(&old_file)?, external);
+        let (reopened, mut clean) = Document::load(&original)?;
+        assert_eq!(clean.project().scenes[0].title, "External");
+        assert!(
+            reopened
+                .restore_draft(&mut clean)
+                .unwrap_err()
+                .to_string()
+                .contains("older version")
+        );
+        let rescue = root.path().join("rescue.json");
+        doc.save_as(&mut session, &rescue)?;
+        assert_eq!(
+            Document::load(&rescue)?.1.project().scenes[0].title,
+            "Draft"
+        );
+        assert_eq!(fs::read(&original)?, old_index);
+        Ok(())
     }
 
     #[test]

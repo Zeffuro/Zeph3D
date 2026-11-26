@@ -67,6 +67,87 @@ fn append_primitive(document: &mut Value, material: u32) {
 }
 
 #[test]
+fn authored_tangents_follow_reflected_nodes_and_vertex_fetch_order() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("mesh.gltf");
+    let binary = directory.path().join("mesh.bin");
+    let id = AssetId::parse("mesh/authored-tangent")?;
+    let (mut document, mut buffer) = triangle();
+    document["materials"][0] = json!({});
+    document["nodes"][0]["scale"] = json!([-2, 3, 4]);
+    let normal = [[0.0_f32, 0.0, 1.0]; 3];
+    let tangents = [
+        [1.0_f32, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.6, 0.8, 0.0, 1.0],
+    ];
+    let normals_offset = buffer.len();
+    buffer.extend(normal.into_iter().flatten().flat_map(f32::to_le_bytes));
+    let tangents_offset = buffer.len();
+    buffer.extend(tangents.into_iter().flatten().flat_map(f32::to_le_bytes));
+    for (attribute, shape, offset, length) in [
+        ("NORMAL", "VEC3", normals_offset, 36),
+        ("TANGENT", "VEC4", tangents_offset, 48),
+    ] {
+        let views = document["bufferViews"].as_array_mut().unwrap();
+        let view = views.len();
+        views.push(json!({"buffer": 0, "byteOffset": offset, "byteLength": length}));
+        let accessors = document["accessors"].as_array_mut().unwrap();
+        let accessor = accessors.len();
+        accessors.push(json!({
+            "bufferView": view, "componentType": 5126, "count": 3, "type": shape
+        }));
+        document["meshes"][0]["primitives"][0]["attributes"][attribute] = json!(accessor);
+    }
+    document["buffers"][0]["byteLength"] = json!(buffer.len());
+    fs::write(&input, serde_json::to_vec(&document)?)?;
+    fs::write(&binary, &buffer)?;
+    let cooked = cook(&input, &id)?;
+    let asset = Asset::decode(&cooked)?;
+    let mesh = Mesh::decode(&asset)?;
+    let tangents = mesh.authored_tangents(0).context("cooked tangent stream")?;
+    for (vertex, tangent) in mesh.primitives()[0].vertices.iter().zip(tangents) {
+        let expected = match vertex.position {
+            [0., 0., 0.] => Vec3::NEG_X,
+            [-2., 0., 0.] => Vec3::Y,
+            [0., 3., 0.] => Vec3::new(-1., 2., 0.).normalize(),
+            position => panic!("unexpected reflected vertex {position:?}"),
+        };
+        assert!((Vec3::from_slice(tangent) - expected).length() < 1e-6);
+        assert_eq!(tangent[3], -1.0);
+    }
+
+    let bad_sign = tangents_offset + 3 * size_of::<f32>();
+    buffer[bad_sign..bad_sign + size_of::<f32>()].copy_from_slice(&0.0_f32.to_le_bytes());
+    fs::write(&binary, &buffer)?;
+    let error = cook(&input, &id).unwrap_err();
+    assert!(format!("{error:#}").contains("invalid glTF tangent handedness"));
+
+    let parallel = [0.57735026_f32; 3]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    buffer[normals_offset..normals_offset + 12].copy_from_slice(&parallel);
+    buffer[tangents_offset..tangents_offset + 12].copy_from_slice(&parallel);
+    buffer[bad_sign..bad_sign + size_of::<f32>()].copy_from_slice(&1.0_f32.to_le_bytes());
+    document["nodes"][0]["scale"] = json!([1, 1, 1]);
+    fs::write(&input, serde_json::to_vec(&document)?)?;
+    fs::write(&binary, &buffer)?;
+    let error = cook(&input, &id).unwrap_err();
+    assert!(format!("{error:#}").contains("degenerate glTF tangent basis"));
+
+    document["meshes"][0]["primitives"][0]["attributes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("NORMAL");
+    fs::write(&input, serde_json::to_vec(&document)?)?;
+    let cooked = cook(&input, &id)?;
+    let mesh = Mesh::decode(&Asset::decode(&cooked)?)?;
+    assert!(mesh.authored_tangents(0).is_none());
+    Ok(())
+}
+
+#[test]
 fn vertex_color_clamps_exporter_rounding_before_static_material_multiply() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let input = directory.path().join("mesh.gltf");

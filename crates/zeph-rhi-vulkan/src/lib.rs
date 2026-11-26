@@ -316,6 +316,16 @@ impl Renderer for VulkanRenderer {
         self.anti_aliasing
     }
 
+    fn supports_msaa4x(&self) -> bool {
+        Presentation::negotiate_anti_aliasing(
+            &self.gpu,
+            self.extent,
+            AntiAliasing::Msaa4x,
+            self.ascii,
+        )
+        .is_ok_and(|mode| mode == AntiAliasing::Msaa4x)
+    }
+
     fn driver_info(&self) -> Option<&str> {
         Some(&self.gpu.driver_info)
     }

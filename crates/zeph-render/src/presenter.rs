@@ -74,6 +74,7 @@ pub struct SceneRenderer {
     mesh_lod_samples: Vec<mesh_lod::Sample>,
     draws: Vec<Draw>,
     elapsed: Duration,
+    frame_update_time: Option<Duration>,
     camera: Camera,
     projection_capture: Option<ProjectionCapture>,
     pick_geometry: Option<HybridPickFrame>,
@@ -217,6 +218,22 @@ impl SceneRenderer {
             && project.uses_authored_indexed(scene, entities)?
             && let Some(runtime) = &mut runtime
         {
+            let foliage = entities
+                .entities
+                .iter()
+                .filter_map(|entity| {
+                    let id = entity.id.as_str();
+                    let sway = entity
+                        .components
+                        .foliage_wind()
+                        .map(|wind| authored_indexed::Sway::new(wind, id));
+                    let distance = entity
+                        .components
+                        .foliage_density()
+                        .and_then(|density| density.distance_limit(id));
+                    (sway.is_some() || distance.is_some()).then_some((id, (sway, distance)))
+                })
+                .collect::<std::collections::HashMap<_, _>>();
             runtime.advance_current_pose(Duration::ZERO)?;
             runtime.with_render_world(|world| {
                 (!world.instances().is_empty())
@@ -226,6 +243,14 @@ impl SceneRenderer {
                             &surfaces.materials,
                             world.instances(),
                             definition.source_mesh_coordinates,
+                            |entity| {
+                                authored_geometry
+                                    .as_ref()
+                                    .and_then(|geometry| geometry.name(entity))
+                                    .and_then(|id| foliage.get(id))
+                                    .copied()
+                                    .unwrap_or_default()
+                            },
                         )
                     })
                     .transpose()
@@ -233,6 +258,15 @@ impl SceneRenderer {
         } else {
             None
         };
+        let settings = crate::settings::SettingsLayers {
+            project: Some(project.default_settings()),
+            ..Default::default()
+        }
+        .effective();
+        let mut authored_indexed = authored_indexed;
+        if let Some(batch) = &mut authored_indexed {
+            batch.set_camera_distance_filter(settings.foliage_density.value.uses_distance_filter());
+        }
         let mut lighting = if let Geometry::HdrLighting(scene) = geometry {
             Some(PreparedLighting::new(project, scene, definition.style)?)
         } else {
@@ -260,6 +294,7 @@ impl SceneRenderer {
         };
         if let Some(lighting) = &mut lighting {
             lighting.prepare_environment(project)?;
+            lighting.apply_runtime_effects(settings);
         }
         Ok(Self {
             scene,
@@ -271,6 +306,7 @@ impl SceneRenderer {
             decals,
             draws: Vec::new(),
             elapsed: Duration::ZERO,
+            frame_update_time: None,
             camera,
             projection_capture: None,
             pick_geometry: None,
@@ -326,6 +362,26 @@ impl SceneRenderer {
                 .configure(settings)?;
         }
         Ok(())
+    }
+
+    pub fn apply_runtime_effects(&mut self, settings: crate::settings::ResolvedSettings) -> bool {
+        let lighting = self
+            .lighting
+            .as_mut()
+            .is_some_and(|lighting| lighting.apply_runtime_effects(settings));
+        let density = self.authored_indexed.as_mut().is_some_and(|batch| {
+            batch.set_camera_distance_filter(settings.foliage_density.value.uses_distance_filter())
+        });
+        if density {
+            self.invalidate_pick_frame();
+        }
+        lighting || density
+    }
+
+    pub fn supports_foliage_density(&self) -> bool {
+        self.authored_indexed
+            .as_ref()
+            .is_some_and(|batch| batch.instances.supports_camera_distance_filter())
     }
 
     pub fn cycle_lighting_view(&mut self) {
@@ -526,6 +582,14 @@ impl SceneRenderer {
         self.frame_sampled::<false>(project, extent, elapsed, false, None, None)
     }
 
+    pub fn measure_frame_updates(&mut self) {
+        self.frame_update_time = Some(Duration::ZERO);
+    }
+
+    pub fn frame_update_time(&self) -> Option<Duration> {
+        self.frame_update_time
+    }
+
     pub fn frame_at_current_pose<'a>(
         &'a mut self,
         project: &Project,
@@ -612,7 +676,9 @@ impl SceneRenderer {
         if let Some(authored) = &mut self.authored_geometry {
             authored.reset();
         }
+        let update_start = self.frame_update_time.map(|_| std::time::Instant::now());
         self.advance_time(elapsed, current_pose)?;
+        self.frame_update_time = update_start.map(|start| start.elapsed());
         self.vertices.clear();
         self.mesh_lod_samples.clear();
         self.surfaces.frame.clear();

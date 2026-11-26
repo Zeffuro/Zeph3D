@@ -123,14 +123,14 @@ impl<'a> IndexedGeometry<'a> {
         self.mesh.bind(pass);
     }
 
-    pub(crate) fn shadow(&self, tile: usize) -> IndexedCamera<'a> {
+    pub(crate) fn shadow(&self, tile: usize, static_seed: bool) -> IndexedCamera<'a> {
         let resident = match self.camera {
             IndexedCamera::Indirect { storage, .. } => Some(storage[0]),
             _ => None,
         };
         match self
             .shadows
-            .and_then(|shadows| shadows.draw_buffer(tile, resident))
+            .and_then(|shadows| shadows.draw_buffer(tile, resident, static_seed))
         {
             Some((instances, count, groups)) => IndexedCamera::Direct {
                 instances,

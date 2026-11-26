@@ -78,7 +78,7 @@ impl VisibilityTranslationSource {
         negative_slots: impl IntoIterator<Item = bool>,
     ) -> Result<Self> {
         ensure!(
-            base.has_motion_slots() && base.translation().is_none(),
+            base.has_motion_slots() && base.translation().is_none() && !base.has_camera_distances(),
             "translation source requires dense moving visibility instances"
         );
         let mut flags = negative_slots.into_iter();
@@ -148,7 +148,10 @@ impl VisibilityTranslationSource {
             })),
             has_nonopaque: base.has_nonopaque,
             motion_slots: base.motion_slots.clone(),
+            motion_partition: None,
             group_ends: base.group_ends.clone(),
+            camera_distances: None,
+            camera_distance_filter: false,
         })
     }
 }

@@ -195,6 +195,47 @@ impl Index {
         })
     }
 
+    pub fn primary_source(&self, index: usize) -> Option<&Path> {
+        match self.primary(&self.files[index])?.1 {
+            Match::Found(row) => Some(&self.files[row].path),
+            Match::Missing | Match::Ambiguous => None,
+        }
+    }
+
+    pub fn uncertain_legacy_consumer(&self, row: usize, source: &Path) -> bool {
+        let file = &self.files[row];
+        let Some((index, primary)) = self.primary(file) else {
+            return false;
+        };
+        let dependency = &file.dependencies[index];
+        let recorded;
+        let document = match primary {
+            Match::Found(row)
+                if self.files[row].error.is_none()
+                    && self.files[row].hash == Some(dependency.hash) =>
+            {
+                return false;
+            }
+            Match::Found(row) => &self.files[row].path,
+            Match::Missing | Match::Ambiguous => {
+                recorded = source::decode_primary_path(&dependency.id);
+                let Some(path) = recorded.as_deref() else {
+                    return false;
+                };
+                path
+            }
+        };
+        source::is_gltf(document)
+            && document != source
+            && document
+                .parent()
+                .is_some_and(|parent| source.starts_with(parent))
+            && file.dependencies.iter().any(|dependency| {
+                dependency.kind == DependencyKind::Source
+                    && legacy_gltf_input(file, dependency).is_some()
+            })
+    }
+
     fn primary(&self, file: &IndexedFile) -> Option<(usize, Match)> {
         let legacy = source::legacy_id(file.id.as_ref()?, false);
         file.dependencies
@@ -204,7 +245,7 @@ impl Index {
                 if dep.kind != DependencyKind::Source {
                     return None;
                 }
-                if let Some(path) = source::decode_path(&dep.id) {
+                if let Some(path) = source::decode_primary_path(&dep.id) {
                     let located = self
                         .find(&path)
                         .map_or_else(|| self.source_hash_match(&dep.hash), Match::Found);

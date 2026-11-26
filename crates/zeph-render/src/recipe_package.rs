@@ -175,7 +175,10 @@ impl Project {
                 _ => None,
             })
             .collect();
-        if self.recipe_packages.is_empty() && editor_states.is_empty() {
+        if self.recipe_packages.is_empty()
+            && editor_states.is_empty()
+            && !self.scene_documents().is_split()
+        {
             return Ok(None);
         }
         let pins = mem::take(&mut self.recipe_packages);

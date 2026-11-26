@@ -56,6 +56,10 @@ fn target_supported(render: &RenderDevice) -> bool {
 }
 
 impl<'a> PreparedTemporal<'a> {
+    pub(crate) fn frame(&self) -> Frame<'a> {
+        self.request.frame
+    }
+
     pub(crate) fn prepare(
         render: &mut RenderDevice,
         slot: &mut Option<Box<Temporal>>,
@@ -137,6 +141,9 @@ impl<'a> PreparedTemporal<'a> {
             )?));
         }
         let temporal = slot.as_mut().unwrap();
+        if !hdr {
+            render.release_static_local_shadows();
+        }
         if visualize_motion {
             temporal.prepare_motion_display(&render.device)?;
         }
