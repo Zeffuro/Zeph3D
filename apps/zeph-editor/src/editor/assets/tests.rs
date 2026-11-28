@@ -162,7 +162,7 @@ fn cooked_move_no_clobber_and_external_rename_preserve_identity() -> Result<()> 
     let state = inspect(&browser);
     assert_eq!(state["outcome"]["state"], "moved", "{state:#}");
     assert_eq!(state["selected"]["row"]["id"], id.as_str());
-    assert_eq!(state["selected"]["row"]["problems"], 0);
+    assert_eq!(state["selected"]["row"]["problems"], 0, "{state:#}");
     assert!(!root.join(original).exists());
     assert_eq!(fs::read(root.join(moved))?, bytes);
     assert_eq!(browser.meshes().as_ref(), std::slice::from_ref(&id));
