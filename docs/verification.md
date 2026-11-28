@@ -152,3 +152,14 @@ cargo test --locked --workspace
 ```
 
 The workspace disables incremental compilation and omits Rust debug info from development builds and tests by default. To include debug info for a debugger, set `CARGO_PROFILE_DEV_DEBUG=1` for the build.
+
+## Preview documentation locally
+
+For work on the documentation itself, install [mdBook](https://rust-lang.github.io/mdBook/guide/installation.html) (0.5.4) and Python 3. Run these commands from the repository root.
+
+```sh
+python docs-support/build.py
+python -m http.server 8765 --bind 127.0.0.1 --directory target/doc
+```
+
+Open [the local manual](http://127.0.0.1:8765/manual/) to preview the guides, search index, and generated Rust API. After generating the Rust API, use `mdbook build` to rebuild only the guides.

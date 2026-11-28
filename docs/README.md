@@ -16,4 +16,4 @@ Start with a scene and follow the guide for the part of the game you’re buildi
 | [Verification](verification.md) | Capture scenes, benchmark, check the workspace and build standalone packages. |
 | [API reference](api.md) | Find exact signatures, source, and editor integration APIs. |
 
-Build the [searchable documentation site](api.md#build-the-documentation) from the current checkout. Update guides alongside each feature. Start with the usual workflow, then link to the Showcase scene, generated API or command reference for details.
+Read the [published manual and generated Rust API](https://zeffuro.github.io/Zeph3D/manual/api.html). If you are editing the documentation, see how to [preview it locally](verification.md#preview-documentation-locally).

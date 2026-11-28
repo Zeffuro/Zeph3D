@@ -27,7 +27,7 @@ def render_links(context, items):
             parts[index] = parts[index].replace("](README.md)", "](index.md)")
         content = "".join(parts)
         api = "\n".join(
-            f"- [{crate} — {label}](../{crate.replace('-', '_')}/index.html)"
+            f"- [{crate} API](../{crate.replace('-', '_')}/index.html) for {label.lower()}."
             for crate, label in CRATES
         )
         chapter["content"] = content.replace("<!-- zeph:rust-api -->", api)
