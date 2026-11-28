@@ -12,3 +12,7 @@ Open **Zeph3D Editor** and choose **New project**, or open `projects/showcase` t
 - [Control a visible editor](docs/editor-control.md#control-a-visible-editor) from AI or a local script using the typed control protocol.
 
 Working on Zeph3D itself? See [build from source](docs/getting-started.md#build-the-editor-from-source) and [development checks](docs/verification.md#development-checks).
+
+## License
+
+Zeph3D is licensed under the [MIT License](LICENSE). The [bundled editor fonts](apps/zeph-editor/fonts), [runtime fonts](crates/zeph-text/fonts), and [vendored egui-wgpu](vendor/egui-wgpu) carry their own license notices.
