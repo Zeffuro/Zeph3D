@@ -66,15 +66,18 @@ impl Offscreen {
     }
 
     pub fn record_upload_diagnostic(&self, scopes: &mut crate::timings::Scopes) -> Result<()> {
-        if let Self::Wgpu(target) = self {
-            if let Some((cpu, mode)) = target.visibility_upload_sample() {
-                scopes.cpu_visibility_upload_ns = Some(cpu.as_nanos().try_into()?);
-                scopes.visibility_upload = Some(mode);
-            }
-            if let Some((encode, complete)) = target.frame_completion_timings() {
-                scopes.cpu_encode_submit_ns = Some(encode.as_nanos().try_into()?);
-                scopes.cpu_timestamp_completion_ns = Some(complete.as_nanos().try_into()?);
-            }
+        let target = match self {
+            Self::Wgpu(target) => target,
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::Vulkan(_) => return Ok(()),
+        };
+        if let Some((cpu, mode)) = target.visibility_upload_sample() {
+            scopes.cpu_visibility_upload_ns = Some(cpu.as_nanos().try_into()?);
+            scopes.visibility_upload = Some(mode);
+        }
+        if let Some((encode, complete)) = target.frame_completion_timings() {
+            scopes.cpu_encode_submit_ns = Some(encode.as_nanos().try_into()?);
+            scopes.cpu_timestamp_completion_ns = Some(complete.as_nanos().try_into()?);
         }
         Ok(())
     }
