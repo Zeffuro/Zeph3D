@@ -310,8 +310,9 @@ impl Timings {
             upscaling: self.upscaling.unwrap_or_default().as_str(),
             requested_upscaling: run.args.upscaling().as_str(),
             reflex: self.reflex.as_str(),
-            requested_reflex: run.args.reflex.as_str(),
-            requested_frame_generation: run.args.frame_generation,
+            requested_reflex: run.args.reflex().as_str(),
+            requested_frame_generation: run.args.frame_generation()
+                == zeph_render::settings::FrameGeneration::On,
             sdk_generated_frames: self.generated_frames,
             gpu_scope,
             gpu_viewport_scope: measured

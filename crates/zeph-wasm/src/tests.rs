@@ -35,6 +35,161 @@ const READ_IMPORT: &str =
 const MOVE_ONE: &str = "(call $move (i32.const 1) (f32.const 2) (f32.const 3) (f32.const 4))";
 
 #[test]
+fn entity_properties_read_stable_ids_and_enforce_type_and_buffer_rules() -> Result<()> {
+    let bytes = binary(
+        r#"(module
+            (import "zeph_properties_v1" "property_entity" (func $entity (param i32 i32 i32 i32) (result i32)))
+            (import "zeph_properties_v1" "property_string" (func $text (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "targetunset")
+            (data (i32.const 32) "?")
+            (data (i32.const 128) "?")
+            (func (export "abi_version") (result i32) i32.const 1)
+            (func $assert (param i32)
+                (if (i32.eqz (local.get 0)) (then unreachable)))
+            (func (export "update") (param $tick i64) (local $index i32)
+                (if (i64.eq (local.get $tick) (i64.const 2)) (then
+                    (drop (call $entity (i32.const 0) (i32.const 6) (i32.const 64) (i32.const 63)))
+                    (return)))
+                (if (i64.eq (local.get $tick) (i64.const 3)) (then
+                    (drop (call $entity (i32.const 0) (i32.const 6) (i32.const 65535) (i32.const 64)))
+                    (return)))
+                (if (i64.eq (local.get $tick) (i64.const 4)) (then
+                    (drop (call $text (i32.const 0) (i32.const 6) (i32.const 64) (i32.const 64)))
+                    (return)))
+                (call $assert (i32.eq (i32.const 64)
+                    (call $entity (i32.const 0) (i32.const 6) (i32.const -1) (i32.const 0))))
+                (call $assert (i32.eqz
+                    (call $entity (i32.const 6) (i32.const 5) (i32.const 32) (i32.const 64))))
+                (call $assert (i32.eq (i32.const 63) (i32.load8_u (i32.const 32))))
+                (call $assert (i32.eq (i32.const 64)
+                    (call $entity (i32.const 0) (i32.const 6) (i32.const 64) (i32.const 64))))
+                (loop $check
+                    (call $assert (i32.eq (i32.const 97)
+                        (i32.load8_u (i32.add (i32.const 64) (local.get $index)))))
+                    (local.set $index (i32.add (local.get $index) (i32.const 1)))
+                    (br_if $check (i32.lt_u (local.get $index) (i32.const 64))))
+                (call $assert (i32.eq (i32.const 63) (i32.load8_u (i32.const 128))))))"#,
+    );
+    let module = PluginEngine::new()?.compile(&bytes)?;
+    let instantiate = |value| {
+        module.instantiate_with_properties(
+            Capabilities::default(),
+            Some(BTreeMap::from([
+                ("target".into(), value),
+                ("unset".into(), PropertyValue::Entity(None)),
+            ])),
+        )
+    };
+    let target = PropertyValue::Entity(Some("a".repeat(64)));
+    instantiate(target.clone())?.step(1, &[])?;
+    for (tick, diagnostic) in [
+        (2, "entity buffer is too small"),
+        (3, "entity output is out of bounds"),
+        (4, "expected a string Wasm property"),
+    ] {
+        let error = instantiate(target.clone())?.step(tick, &[]).unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error:#}");
+    }
+    let error = instantiate(PropertyValue::String("a".repeat(64)))?
+        .step(1, &[])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected an entity Wasm property"),
+        "{error:#}"
+    );
+    for invalid in [
+        String::new(),
+        "nested/id".into(),
+        "é".into(),
+        "a".repeat(65),
+    ] {
+        assert!(instantiate(PropertyValue::Entity(Some(invalid))).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn asset_properties_read_qualified_ids_and_enforce_type_and_buffer_rules() -> Result<()> {
+    let id = zeph_asset::AssetId::parse(format!("texture/{}", "a".repeat(247)))?;
+    let bytes = binary(&format!(
+        r#"(module
+            (import "zeph_properties_v1" "property_asset" (func $asset (param i32 i32 i32 i32) (result i32)))
+            (import "zeph_properties_v1" "property_entity" (func $entity (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "iconunset")
+            (data (i32.const 511) "?")
+            (data (i32.const 767) "?")
+            (data (i32.const 1024) "{id}")
+            (func (export "abi_version") (result i32) i32.const 1)
+            (func $assert (param i32)
+                (if (i32.eqz (local.get 0)) (then unreachable)))
+            (func (export "update") (param $tick i64) (local $i i32)
+                (if (i64.eq (local.get $tick) (i64.const 2)) (then
+                    (drop (call $asset (i32.const 0) (i32.const 4) (i32.const 512) (i32.const 254)))
+                    (return)))
+                (if (i64.eq (local.get $tick) (i64.const 3)) (then
+                    (drop (call $asset (i32.const 0) (i32.const 4) (i32.const 65535) (i32.const 255)))
+                    (return)))
+                (if (i64.eq (local.get $tick) (i64.const 4)) (then
+                    (drop (call $entity (i32.const 0) (i32.const 4) (i32.const 512) (i32.const 255)))
+                    (return)))
+                (call $assert (i32.eq (i32.const 255)
+                    (call $asset (i32.const 0) (i32.const 4) (i32.const -1) (i32.const 0))))
+                (call $assert (i32.eqz
+                    (call $asset (i32.const 4) (i32.const 5) (i32.const 511) (i32.const 255))))
+                (call $assert (i32.eq (i32.const 255)
+                    (call $asset (i32.const 0) (i32.const 4) (i32.const 512) (i32.const 255))))
+                (loop $check
+                    (call $assert (i32.eq
+                        (i32.load8_u (i32.add (i32.const 1024) (local.get $i)))
+                        (i32.load8_u (i32.add (i32.const 512) (local.get $i)))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $check (i32.lt_u (local.get $i) (i32.const 255))))
+                (call $assert (i32.eq (i32.const 63) (i32.load8_u (i32.const 511))))
+                (call $assert (i32.eq (i32.const 63) (i32.load8_u (i32.const 767))))))"#,
+    ));
+    let module = PluginEngine::new()?.compile(&bytes)?;
+    let instantiate = |icon| {
+        module.instantiate_with_properties(
+            Capabilities::default(),
+            Some(BTreeMap::from([
+                ("icon".into(), icon),
+                ("unset".into(), PropertyValue::Asset(None)),
+            ])),
+        )
+    };
+    let asset = PropertyValue::Asset(Some(id.clone()));
+    instantiate(asset.clone())?.step(1, &[])?;
+    for (tick, diagnostic) in [
+        (2, "asset buffer is too small"),
+        (3, "asset output is out of bounds"),
+        (4, "expected an entity Wasm property"),
+    ] {
+        let error = instantiate(asset.clone())?.step(tick, &[]).unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error:#}");
+    }
+    let error = instantiate(PropertyValue::String(id.into()))?
+        .step(1, &[])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected an asset Wasm property"),
+        "{error:#}"
+    );
+    assert!(
+        instantiate(PropertyValue::Asset(Some(zeph_asset::AssetId::parse(
+            "checker"
+        )?)))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn instances_keep_guest_state_and_apply_capabilities_independently() -> Result<()> {
     let bytes = fixture(
         &format!(
@@ -116,6 +271,158 @@ fn rejected_writes_discard_the_batch_and_fault_the_instance() -> Result<()> {
     assert!(
         error.to_string().contains("actor moves are denied"),
         "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wasm_ui_widget_writes_are_staged_with_moves_and_variables() -> Result<()> {
+    use zeph_gameplay::{UiWidgetPatch, UiWidgetState};
+
+    let imports = format!(
+        r#"{MOVE_IMPORT}
+        (import "zeph_gameplay_v1" "write_integer" (func $write_score (param i32 i32 i32)))
+        (import "zeph_ui_v1" "read_visible" (func $read_visible (param i32 i32) (result i32)))
+        (import "zeph_ui_v1" "read_enabled" (func $read_enabled (param i32 i32) (result i32)))
+        (import "zeph_ui_v1" "write_visible" (func $write_visible (param i32 i32 i32)))
+        (import "zeph_ui_v1" "write_enabled" (func $write_enabled (param i32 i32 i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "start-button")
+        (data (i32.const 16) "missing")
+        (data (i32.const 32) "score")"#,
+    );
+    let body = format!(
+        r#"
+        (if (i32.ne (call $read_visible (i32.const 0) (i32.const 12)) (i32.const 1)) (then unreachable))
+        (if (i32.ne (call $read_enabled (i32.const 0) (i32.const 12)) (i32.const 0)) (then unreachable))
+        (if (i32.ne (call $read_enabled (i32.const 16) (i32.const 7)) (i32.const -1)) (then unreachable))
+        {MOVE_ONE}
+        (call $write_score (i32.const 32) (i32.const 5) (i32.const 4))
+        (call $write_visible (i32.const 0) (i32.const 12) (i32.const 0))
+        (call $write_enabled (i32.const 0) (i32.const 12) (i32.const 1))
+        (if (i32.ne (call $read_visible (i32.const 0) (i32.const 12)) (i32.const 0)) (then unreachable))
+        (if (i32.ne (call $read_enabled (i32.const 0) (i32.const 12)) (i32.const 1)) (then unreachable))
+        (if (i64.eq (local.get 0) (i64.const 2))
+            (then (call $write_enabled (i32.const 16) (i32.const 7) (i32.const 0))))
+        (if (i64.eq (local.get 0) (i64.const 3))
+            (then (call $write_enabled (i32.const 0) (i32.const 12) (i32.const 2))))
+        (if (i64.eq (local.get 0) (i64.const 4))
+            (then (drop (call $read_visible (i32.const -1) (i32.const 12)))))
+        "#,
+    );
+    let module = PluginEngine::new()?.compile(&fixture(&imports, &body))?;
+    let original_ui = UiWidgetStates::from([(
+        "start-button".into(),
+        UiWidgetState {
+            visible: true,
+            enabled: false,
+        },
+    )]);
+    let original_values = BTreeMap::from([("score".into(), GameplayValue::Integer(3))]);
+    let mut ui = original_ui.clone();
+    let mut values = original_values.clone();
+
+    let mut plugin = module.instantiate(MOVES)?;
+    let (moves, writes, patches) =
+        plugin.step_with_gameplay_ui(1, &ACTORS, &mut values, &mut ui)?;
+    assert_eq!(
+        moves,
+        [Command {
+            id: 1,
+            position: [2., 3., 4.]
+        }]
+    );
+    assert_eq!(writes["score"].integer(), Some(4));
+    assert_eq!(
+        patches["start-button"],
+        UiWidgetPatch {
+            visible: Some(false),
+            enabled: Some(true),
+        }
+    );
+    assert_eq!(ui, original_ui);
+    assert_eq!(values, original_values);
+
+    for (tick, diagnostic) in [
+        (2, "unknown Wasm UI widget"),
+        (3, "Wasm UI widget state must be 0 or 1"),
+        (4, "invalid Wasm UI widget name pointer"),
+    ] {
+        let mut plugin = module.instantiate(MOVES)?;
+        let error = plugin
+            .step_with_gameplay_ui(tick, &ACTORS, &mut values, &mut ui)
+            .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error:#}");
+        assert_eq!(ui, original_ui);
+        assert_eq!(values, original_values);
+        assert!(plugin.store.data().commands.is_empty());
+        assert!(plugin.store.data().gameplay_writes.is_empty());
+        assert!(plugin.store.data().ui_writes.is_empty());
+    }
+    let mut detached = module.instantiate(MOVES)?;
+    let error = detached.step(1, &ACTORS).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("require an attached scene script")
+    );
+    Ok(())
+}
+
+#[test]
+fn wasm_ui_activation_events_are_ordered_and_update_scoped() -> Result<()> {
+    let bytes = fixture(
+        r#"
+        (import "zeph_ui_v1" "event_count" (func $count (result i32)))
+        (import "zeph_ui_v1" "read_event_name" (func $name (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        "#,
+        r#"
+        (if (i64.eq (local.get 0) (i64.const 2)) (then
+            (if (i32.ne (call $count) (i32.const 0)) (then unreachable))
+            (return)))
+        (if (i32.ne (call $count) (i32.const 2)) (then unreachable))
+        (if (i32.ne (call $name (i32.const -1) (i32.const -1) (i32.const 20)) (i32.const -1)) (then unreachable))
+        (if (i32.ne (call $name (i32.const 0) (i32.const -1) (i32.const 0)) (i32.const 2)) (then unreachable))
+        (if (i32.ne (call $name (i32.const 1) (i32.const 0) (i32.const 3)) (i32.const 4)) (then unreachable))
+        (if (i32.ne (i32.load (i32.const 0)) (i32.const 0)) (then unreachable))
+        (if (i32.ne (call $name (i32.const 0) (i32.const 0) (i32.const 2)) (i32.const 2)) (then unreachable))
+        (if (i32.ne (i32.load (i32.const 0)) (i32.const 0x6f67)) (then unreachable))
+        (if (i32.ne (call $name (i32.const 1) (i32.const 4) (i32.const 4)) (i32.const 4)) (then unreachable))
+        (if (i32.ne (i32.load (i32.const 4)) (i32.const 0x6b636162)) (then unreachable))
+        (if (i64.eq (local.get 0) (i64.const 3)) (then
+            (drop (call $name (i32.const 1) (i32.const -1) (i32.const 4)))))
+        "#,
+    );
+    let module = PluginEngine::new()?.compile(&bytes)?;
+    let events = [
+        UiActivation { name: "go".into() },
+        UiActivation {
+            name: "back".into(),
+        },
+    ];
+    let mut values = BTreeMap::new();
+    let mut ui = UiWidgetStates::new();
+    let mut plugin = module.instantiate(Capabilities::default())?;
+    plugin.step_with_ui_events(1, &[], &mut values, &mut ui, &events)?;
+    assert!(plugin.store.data().ui_events.is_empty());
+    plugin.step_with_gameplay_ui(2, &[], &mut values, &mut ui)?;
+    let mut plugin = module.instantiate(Capabilities::default())?;
+    let error = plugin
+        .step_with_ui_events(3, &[], &mut values, &mut ui, &events)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("UI event name output is out of bounds")
+    );
+    assert!(plugin.store.data().ui_events.is_empty());
+    let mut detached = module.instantiate(Capabilities::default())?;
+    let error = detached.step(1, &[]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("require an attached scene script")
     );
     Ok(())
 }

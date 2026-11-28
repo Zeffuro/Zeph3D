@@ -1,8 +1,8 @@
 use bytemuck::Zeroable;
 
 use crate::{
-    DrawTexture, IndexedShadowCasters, LightingFrame, LightingUniforms, TextureSampler,
-    TextureSlots, VisibilityFrame, VisibilityMaterialVertex, VisibilityView,
+    AuthoredVertexStream, DrawTexture, IndexedShadowCasters, LightingFrame, LightingUniforms,
+    TextureSampler, TextureSlots, VisibilityFrame, VisibilityMaterialVertex, VisibilityView,
 };
 
 use super::*;
@@ -21,6 +21,117 @@ fn instance(x: f32, z: f32, half_size: f32) -> VisibilityInstance {
         center_half_size: [x, 0.0, z, half_size],
         color: [1.0; 4],
     }
+}
+
+#[test]
+fn authored_blend_centers_follow_dirty_vertices_and_changed_indices() -> Result<()> {
+    let groups = vec![vec![3]; 3];
+    let base = VisibilityMesh::new_authored(
+        [plane(0.0), plane(-0.6), plane(0.6)].concat(),
+        (0..9).collect(),
+        groups.clone(),
+    )?;
+    let resident =
+        ResidentVisibilityInstances::new_authored_groups(vec![vec![instance(0.0, 0.5, 0.4)]; 3])?;
+    let texture = TextureSlots::default().insert(());
+    let alphas = [AlphaMode::Opaque, AlphaMode::Blend, AlphaMode::Blend];
+    let draws = std::array::from_fn::<_, 3, _>(|index| Draw {
+        first_vertex: index as u32 * 3,
+        vertex_count: 3,
+        texture: Some(DrawTexture::DetailedMaterial {
+            base_color: texture,
+            metallic_roughness: texture,
+            normal: texture,
+            occlusion: texture,
+            emissive: texture,
+            samplers: [TextureSampler::default(); 5],
+            separate_uvs: true,
+        }),
+        alpha: alphas[index],
+    });
+    let view = VisibilityView::new([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])?;
+    let prepare = |blend: &mut IndexedBlend, mesh: &VisibilityMesh| {
+        let frame = Frame {
+            clear: [0.0, 0.0, 0.0, 1.0],
+            vertices: &[],
+            material_details: &[],
+            material_uvs: &[],
+            draws: &draws,
+            lighting: None,
+            visibility: Some(VisibilityFrame::with_mesh(view, mesh, &resident)),
+        };
+        frame.validate()?;
+        blend.prepare(frame)
+    };
+    let mut cached = IndexedBlend::default();
+    prepare(&mut cached, &base)?;
+
+    let mut vertices = AuthoredVertexStream::default();
+    for vertex in plane(0.2) {
+        vertices.push(vertex)?;
+    }
+    vertices.append_from_mesh(&base, 3..9)?;
+    let opaque_edit =
+        VisibilityMesh::from_authored_stream_reusing_indices(vertices, &base, groups.clone())?;
+    assert!(cached.ranges.iter().all(|range| {
+        range
+            .geometry
+            .is_retained(opaque_edit.authored_vertex_copies(&base).unwrap())
+    }));
+    prepare(&mut cached, &opaque_edit)?;
+    assert_eq!(
+        cached
+            .runs()
+            .iter()
+            .map(|run| run.draw_index)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+
+    let mut vertices = AuthoredVertexStream::default();
+    vertices.append_from_mesh(&opaque_edit, 0..3)?;
+    for vertex in plane(0.8) {
+        vertices.push(vertex)?;
+    }
+    vertices.append_from_mesh(&opaque_edit, 6..9)?;
+    let blend_edit = VisibilityMesh::from_authored_stream_reusing_indices(
+        vertices,
+        &opaque_edit,
+        groups.clone(),
+    )?;
+    prepare(&mut cached, &blend_edit)?;
+    assert_eq!(
+        cached
+            .runs()
+            .iter()
+            .map(|run| run.draw_index)
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+
+    let mut vertices = AuthoredVertexStream::default();
+    vertices.append_from_mesh(&blend_edit, 0..9)?;
+    let reindexed =
+        VisibilityMesh::from_authored_stream(vertices, vec![0, 1, 2, 6, 7, 8, 3, 4, 5], groups)?;
+    prepare(&mut cached, &reindexed)?;
+    assert_eq!(
+        cached
+            .runs()
+            .iter()
+            .map(|run| run.draw_index)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let mut cold = IndexedBlend::default();
+    prepare(&mut cold, &reindexed)?;
+    assert_eq!(cached.runs(), cold.runs());
+    assert_eq!(cached.ranges[0].geometry.vertices, 6..9);
+    Ok(())
 }
 
 #[test]
@@ -131,6 +242,23 @@ fn authored_visibility_compacts_wide_groups_for_blending_and_shadows() -> Result
         .iter()
         .map(|instance| instance.center_half_size)
         .collect();
+    let moving = resident.with_motion_partition([1, 2])?;
+    let hidden = moving.with_inactive_slots(&[1, 2])?;
+    let with_resident = |resident| Frame {
+        visibility: Some(VisibilityFrame::with_mesh(
+            VisibilityView::new(clip).unwrap(),
+            &mesh,
+            resident,
+        )),
+        ..frame
+    };
+    for mode in [IndexedTransparency::Sorted, IndexedTransparency::Weighted] {
+        blend.prepare_for(with_resident(&moving), mode)?;
+        assert_eq!(blend.visible_ids(), Some(&[1, 2][..]));
+        blend.prepare_for(with_resident(&hidden), mode)?;
+        assert_eq!(blend.visible_ids(), Some(&[][..]));
+        assert!(blend.runs().is_empty());
+    }
     let thinned = resident
         .clone()
         .with_camera_distances(vec![None, Some(0.5), None])?;

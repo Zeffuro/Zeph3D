@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use zeph_asset::AssetId;
 
 use crate::{
-    AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, Entity,
-    EntityTransform, EntityVisual, FogSettings, Geometry, GradeSettings, HdrSettings,
-    HeightFogSettings, LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge,
+    AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, ColliderFilter,
+    CollisionLayer, Entity, EntityTransform, EntityVisual, FogSettings, Geometry, GradeSettings,
+    HdrSettings, HeightFogSettings, LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge,
     PrefabDefinition, PreparedManifest, Project, Projection, Scene, SceneDocuments,
     ShadowCascadeSettings, VisibilityTransparency, WorldSprite, recipe::RecipeDefinition,
     skinned::SkinnedScene, validate_color,
@@ -22,7 +22,10 @@ mod component_tests;
 mod demo_conversion;
 #[cfg(test)]
 mod duplicate_tests;
+mod effects;
 mod entities;
+mod gameplay;
+mod history;
 mod lighting;
 mod prefabs;
 mod properties;
@@ -34,6 +37,7 @@ mod visibility;
 use changes::Change;
 pub use component_migration::{ComponentMigration, ComponentMigrationStep};
 pub use demo_conversion::DemoConversionPreview;
+pub use effects::SceneEditEffects;
 pub use properties::{
     ENTITY_TRANSFORM_PROPERTIES, EntityAxis, EntityPropertyEdit, EntityTransformField,
     PropertyType, PropertyUnits, TransformProperty,
@@ -42,7 +46,7 @@ pub use recipes::{
     RecipeConflict, RecipeMode, RecipePreview, RecipePreviewRow, RecipePreviewSummary,
     RecipeRefreshRequest, RecipeRequest,
 };
-pub use runtime_ui::RuntimeUiEdit;
+pub use runtime_ui::{RuntimeUiEdit, RuntimeUiStarter, SiblingPlacement};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,9 +72,61 @@ struct EditorStateCommand {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditCommand {
+    CreateRuntimeUi {
+        scene: String,
+        document: AssetId,
+        font: AssetId,
+        starter: RuntimeUiStarter,
+    },
+    LinkRuntimeUi {
+        scene: String,
+        source_scene: String,
+    },
+    SetDefaultRuntimeUi {
+        source_scene: Option<String>,
+    },
+    SetSceneRuntimeUiMode {
+        scene: String,
+        mode: crate::RuntimeUiMode,
+    },
+    SetRuntimeUiStartupPage {
+        scene: String,
+        page: Option<zeph_ui::Layer>,
+    },
     EditRuntimeUi {
         document: AssetId,
         operation: RuntimeUiEdit,
+    },
+    #[serde(alias = "set_gameplay_integer")]
+    SetGameplayValue {
+        scene: String,
+        name: String,
+        value: Option<crate::GameplayValue>,
+    },
+    SetGameVariable {
+        name: String,
+        value: Option<crate::GameplayValue>,
+    },
+    SetGameplayUiAction {
+        scene: String,
+        id: AssetId,
+        binding: Option<crate::GameplayUiAction>,
+    },
+    #[serde(alias = "set_hud_integer_label")]
+    SetHudGameplayLabel {
+        scene: String,
+        widget: zeph_ui::WidgetId,
+        binding: Option<crate::HudGameplayLabelBinding>,
+    },
+    SetWidgetGameplayVisibility {
+        scene: String,
+        widget: zeph_ui::WidgetId,
+        binding: Option<crate::GameplayVisibilityBinding>,
+    },
+    SetScriptWidget {
+        scene: String,
+        widget: zeph_ui::WidgetId,
+        name: Option<String>,
     },
     SetInputMap {
         map: zeph_input::ActionMap,
@@ -80,6 +136,13 @@ pub enum EditCommand {
     },
     SetProjectSettings {
         settings: crate::settings::SettingsPatch,
+    },
+    SetCollisionLayers {
+        layers: Vec<CollisionLayer>,
+    },
+    SetNvidiaSettings {
+        project_id: zeph_streamline::Uuid,
+        configuration: Option<zeph_streamline::Configuration>,
     },
     SetDefaultScene {
         scene: String,
@@ -139,6 +202,11 @@ pub enum EditCommand {
         scene: String,
         body: usize,
         collider: PhysicsCollider,
+    },
+    SetColliderFilter {
+        scene: String,
+        body: usize,
+        filter: ColliderFilter,
     },
     SetSceneAlphaToCoverage {
         scene: String,
@@ -387,7 +455,7 @@ pub struct EditSession {
     project: Project,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
-    transaction: Option<Vec<Change>>,
+    transaction: Option<EditPreview>,
     revision: u64,
     saved_revision: u64,
     last_revision: u64,
@@ -395,7 +463,14 @@ pub struct EditSession {
 
 #[derive(Debug)]
 struct HistoryEntry {
+    label: &'static str,
     revision: u64,
+    changes: Vec<Change>,
+}
+
+#[derive(Debug, Default)]
+struct EditPreview {
+    label: Option<&'static str>,
     changes: Vec<Change>,
 }
 
@@ -458,7 +533,13 @@ impl EditSession {
                 "Runtime UI source {id} changed on disk. Reopen the project to load the new source",
             );
         }
-        self.project.validate_ui_image_sources(directory)
+        self.project.validate_ui_image_sources(directory)?;
+        let mut typefaces = self.project.ui_typeface_ids().peekable();
+        if typefaces.peek().is_some() {
+            let assets = zeph_asset::CookedAssetDir::open(&directory.join("assets"))?;
+            self.project.read_ui_typefaces(&assets, typefaces)?;
+        }
+        Ok(())
     }
 
     pub fn prefabs(&self) -> &crate::PrefabLibrary {
@@ -559,6 +640,16 @@ impl EditSession {
         self.transaction.is_none() && !self.redo.is_empty()
     }
 
+    /// Returns committed labels in stack order, with the next undo at the back.
+    pub fn undo_history(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
+        self.undo.iter().map(|entry| entry.label)
+    }
+
+    /// Returns committed labels in stack order, with the next redo at the back.
+    pub fn redo_history(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
+        self.redo.iter().map(|entry| entry.label)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -593,14 +684,14 @@ impl EditSession {
         let inverse = entities::set_translations(&mut self.project, scene, translations)?;
         let changed = inverse.differs(&self.project);
         if changed {
-            self.record(vec![inverse], true);
+            self.record("Apply entity positions", vec![inverse], true);
         }
         Ok(changed)
     }
 
     pub fn begin_transaction(&mut self) -> Result<()> {
         ensure!(self.transaction.is_none(), "an edit transaction is active");
-        self.transaction = Some(Vec::new());
+        self.transaction = Some(EditPreview::default());
         Ok(())
     }
 
@@ -614,9 +705,10 @@ impl EditSession {
             .transaction
             .as_mut()
             .context("no active edit transaction")?;
-        changes::reverse(&mut self.project, prior);
-        let mut candidate = Vec::new();
+        changes::reverse(&mut self.project, &mut prior.changes);
+        let mut candidate = EditPreview::default();
         for command in commands {
+            let label = command.history_label();
             let result = if command.is_document_structure() {
                 Err(anyhow::anyhow!(
                     "scene and prefab operations require a committed edit"
@@ -625,10 +717,16 @@ impl EditSession {
                 apply(&mut self.project, command)
             };
             match result {
-                Ok(inverse) => candidate.push(inverse),
+                Ok(inverse) => {
+                    candidate.changes.push(inverse);
+                    candidate.label = Some(match candidate.label {
+                        Some(previous) if previous != label => "Compound edit",
+                        _ => label,
+                    });
+                }
                 Err(error) => {
-                    changes::reverse(&mut self.project, &mut candidate);
-                    changes::reverse(&mut self.project, prior);
+                    changes::reverse(&mut self.project, &mut candidate.changes);
+                    changes::reverse(&mut self.project, &mut prior.changes);
                     return Err(error);
                 }
             }
@@ -638,28 +736,47 @@ impl EditSession {
     }
 
     pub fn commit_transaction(&mut self) -> Result<bool> {
-        let changes = self
+        let preview = self
             .transaction
             .take()
             .context("no active edit transaction")?;
-        let changes = changes::coalesce(&mut self.project, changes);
+        let changes = changes::coalesce(&mut self.project, preview.changes);
         if changes.is_empty() {
             return Ok(false);
         }
-        self.record(changes, true);
+        let label = preview.label.expect("nonempty edit preview has a label");
+        self.record(label, changes, true);
         Ok(true)
     }
 
     pub fn cancel_transaction(&mut self) -> Result<()> {
-        let mut changes = self
+        let mut preview = self
             .transaction
             .take()
             .context("no active edit transaction")?;
-        changes::reverse(&mut self.project, &mut changes);
+        changes::reverse(&mut self.project, &mut preview.changes);
         Ok(())
     }
 
     pub fn execute(&mut self, command: EditCommand) -> Result<()> {
+        self.execute_edit(command, None).map(|_| ())
+    }
+
+    /// Applies an edit and reports relevant committed changes for the observed scene.
+    pub fn execute_for_scene(
+        &mut self,
+        command: EditCommand,
+        scene: &str,
+    ) -> Result<SceneEditEffects> {
+        let index = self.project.scene_index(Some(scene)).ok();
+        self.execute_edit(command, index)
+    }
+
+    fn execute_edit(
+        &mut self,
+        command: EditCommand,
+        scene: Option<usize>,
+    ) -> Result<SceneEditEffects> {
         ensure!(self.transaction.is_none(), "an edit transaction is active");
         let (source, destination, empty) = match command {
             EditCommand::Undo {} => (&mut self.undo, &mut self.redo, "nothing to undo"),
@@ -671,6 +788,12 @@ impl EditSession {
                         EditCommand::SetEntityProperty { .. }
                             | EditCommand::SetInputMap { .. }
                             | EditCommand::EditRuntimeUi { .. }
+                            | EditCommand::SetGameplayValue { .. }
+                            | EditCommand::SetGameVariable { .. }
+                            | EditCommand::SetGameplayUiAction { .. }
+                            | EditCommand::SetHudGameplayLabel { .. }
+                            | EditCommand::SetWidgetGameplayVisibility { .. }
+                            | EditCommand::SetScriptWidget { .. }
                             | EditCommand::SetNavigation { .. }
                             | EditCommand::BakeNavigation { .. }
                             | EditCommand::SetDuel { .. }
@@ -692,6 +815,8 @@ impl EditSession {
                             | EditCommand::SetPhysicsHinges { .. }
                             | EditCommand::SetPhysicsConstraints { .. }
                             | EditCommand::SetPhysicsCollider { .. }
+                            | EditCommand::SetCollisionLayers { .. }
+                            | EditCommand::SetColliderFilter { .. }
                             | EditCommand::SetEntityEditorState { .. }
                             | EditCommand::ReparentEntity {
                                 mode: ReparentMode::KeepWorld,
@@ -701,23 +826,30 @@ impl EditSession {
                             | EditCommand::SetTerrain { .. }
                             | EditCommand::SculptTerrain { .. }
                     );
+                let label = command.history_label();
                 let inverse = apply(&mut self.project, command)?;
                 let changed = inverse.differs(&self.project);
-                if changed || !ignore_noop {
-                    self.record(vec![inverse], changed);
+                let mut effects = SceneEditEffects::default();
+                if let Some(scene) = scene {
+                    effects.include(&self.project, &inverse, scene, || changed);
                 }
-                return Ok(());
+                if changed || !ignore_noop {
+                    self.record(label, vec![inverse], changed);
+                }
+                return Ok(effects);
             }
         };
         let mut entry = source.pop().context(empty)?;
+        let effects = SceneEditEffects::for_history(&self.project, &entry.changes, scene);
         changes::reverse(&mut self.project, &mut entry.changes);
         mem::swap(&mut self.revision, &mut entry.revision);
         destination.push(entry);
-        Ok(())
+        Ok(effects)
     }
 
-    fn record(&mut self, changes: Vec<Change>, changed: bool) {
+    fn record(&mut self, label: &'static str, changes: Vec<Change>, changed: bool) {
         self.undo.push(HistoryEntry {
+            label,
             revision: self.revision,
             changes,
         });
@@ -734,6 +866,19 @@ impl EditCommand {
         matches!(
             self,
             Self::CreateScene { .. }
+                | Self::CreateRuntimeUi { .. }
+                | Self::LinkRuntimeUi { .. }
+                | Self::SetDefaultRuntimeUi { .. }
+                | Self::SetSceneRuntimeUiMode { .. }
+                | Self::SetRuntimeUiStartupPage { .. }
+                | Self::EditRuntimeUi {
+                    operation: RuntimeUiEdit::DefineComponent { .. }
+                        | RuntimeUiEdit::InsertComponent { .. }
+                        | RuntimeUiEdit::ResetComponentWidget { .. }
+                        | RuntimeUiEdit::MakeComponentIndependent { .. }
+                        | RuntimeUiEdit::RemoveComponentSource { .. },
+                    ..
+                }
                 | Self::ConvertDemoGeometry { .. }
                 | Self::CreateSkinnedScene { .. }
                 | Self::CapturePrefab { .. }
@@ -782,12 +927,23 @@ fn append_scene(
         style: Default::default(),
         projection: Default::default(),
         runtime_ui: None,
+        runtime_ui_mode: None,
+        inherited_runtime_ui: project
+            .scenes
+            .first()
+            .and_then(|scene| scene.inherited_runtime_ui.clone()),
         hdr: None,
         alpha_to_coverage: false,
         material_anisotropy: 1,
         geometry,
     };
     scene.validate()?;
+    crate::gameplay_variables::validate_scene(&scene, project.game_variables())?;
+    if let Some(ui) = scene.effective_runtime_ui()
+        && let Some(document) = project.runtime_ui(ui.document())
+    {
+        project.validate_scene_ui_binding(&scene, ui, document)?;
+    }
     let index = project.scenes.len();
     project.scenes.push(scene);
     Ok(Change::AppendedScene(index, None))
@@ -804,11 +960,62 @@ fn apply(project: &mut Project, command: EditCommand) -> Result<Change> {
 
 fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> {
     let inverse = match command {
+        EditCommand::CreateRuntimeUi {
+            scene,
+            document,
+            font,
+            starter,
+        } => {
+            return runtime_ui::create(project, &scene, document, font, starter);
+        }
         EditCommand::EditRuntimeUi {
             document,
             operation,
         } => {
             return runtime_ui::apply(project, document, operation);
+        }
+        EditCommand::LinkRuntimeUi {
+            scene,
+            source_scene,
+        } => {
+            return runtime_ui::link(project, &scene, &source_scene);
+        }
+        EditCommand::SetDefaultRuntimeUi { source_scene } => {
+            return runtime_ui::set_default(project, source_scene.as_deref());
+        }
+        EditCommand::SetSceneRuntimeUiMode { scene, mode } => {
+            return runtime_ui::set_mode(project, &scene, mode);
+        }
+        EditCommand::SetRuntimeUiStartupPage { scene, page } => {
+            return runtime_ui::set_startup_page(project, &scene, page);
+        }
+        EditCommand::SetGameplayValue { scene, name, value } => {
+            return gameplay::set_value(project, &scene, name, value);
+        }
+        EditCommand::SetGameVariable { name, value } => {
+            return gameplay::set_game_variable(project, name, value);
+        }
+        EditCommand::SetGameplayUiAction { scene, id, binding } => {
+            return gameplay::set_ui_action(project, &scene, id, binding);
+        }
+        EditCommand::SetHudGameplayLabel {
+            scene,
+            widget,
+            binding,
+        } => {
+            return gameplay::set_hud_gameplay_label(project, &scene, widget, binding);
+        }
+        EditCommand::SetWidgetGameplayVisibility {
+            scene,
+            widget,
+            binding,
+        } => return gameplay::set_widget_visibility(project, &scene, widget, binding),
+        EditCommand::SetScriptWidget {
+            scene,
+            widget,
+            name,
+        } => {
+            return runtime_ui::set_script_widget(project, &scene, widget, name);
         }
         EditCommand::SetInputMap { map } => {
             map.validate().context("validate input bindings")?;
@@ -821,6 +1028,28 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         }
         EditCommand::SetProjectSettings { settings } => {
             Change::ProjectSettings(mem::replace(&mut project.settings, settings))
+        }
+        EditCommand::SetCollisionLayers { layers } => {
+            project.validate_collision_layers(&layers)?;
+            Change::CollisionLayers(mem::replace(&mut project.collision_layers, layers))
+        }
+        EditCommand::SetNvidiaSettings {
+            project_id,
+            configuration,
+        } => {
+            ensure!(!project_id.is_nil(), "project_id must be a nonzero UUID");
+            ensure!(
+                project.project_id().is_none_or(|id| id == project_id),
+                "The title already has a stable project ID"
+            );
+            ensure!(
+                configuration.is_none_or(|config| config.application_id != Some(0)),
+                "NVIDIA application_id must be nonzero"
+            );
+            Change::NvidiaSettings(
+                project.project_id.replace(project_id),
+                mem::replace(&mut project.nvidia, configuration),
+            )
         }
         EditCommand::SetDefaultScene { scene } => {
             project.scene_index(Some(&scene))?;
@@ -937,6 +1166,19 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
                 project.scenes[index].replace_physics_collider(body, collider)?,
             )
         }
+        EditCommand::SetColliderFilter {
+            scene,
+            body,
+            filter,
+        } => {
+            let index = project.scene_index(Some(&scene))?;
+            filter.resolve(project.collision_layers())?;
+            Change::ColliderFilter(
+                index,
+                body,
+                project.scenes[index].swap_collider_filter(body, filter)?,
+            )
+        }
         EditCommand::SetSceneAlphaToCoverage { scene, enabled } => {
             let index = project.scene_index(Some(&scene))?;
             let target = &mut project.scenes[index];
@@ -1003,6 +1245,9 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         }
         EditCommand::SetCharacter { scene, character } => {
             let (index, source) = prefabs::authored(project, &scene)?;
+            if let Some(settings) = &character {
+                settings.validate_collision_layers(project.collision_layers())?;
+            }
             let root_motion_source = character
                 .as_ref()
                 .and_then(|character| character.root_motion.as_ref())
@@ -1111,6 +1356,8 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
 mod editor_state_tests;
 #[cfg(test)]
 mod lighting_tests;
+#[cfg(test)]
+mod linked_ui_tests;
 #[cfg(test)]
 mod prefab_tests;
 #[cfg(test)]

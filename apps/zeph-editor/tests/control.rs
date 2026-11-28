@@ -31,6 +31,8 @@ mod lane;
 mod large_scene;
 #[path = "control/navigation.rs"]
 mod navigation;
+#[path = "control/nvidia.rs"]
+mod nvidia;
 #[path = "control/particles.rs"]
 mod particles;
 #[path = "control/physics_hinges.rs"]
@@ -39,6 +41,8 @@ mod physics_hinges;
 mod recent_projects;
 #[path = "control/recipes.rs"]
 mod recipes;
+#[path = "control/runtime_ui.rs"]
+mod runtime_ui;
 #[path = "control/terrain.rs"]
 mod terrain;
 #[path = "control/trials.rs"]

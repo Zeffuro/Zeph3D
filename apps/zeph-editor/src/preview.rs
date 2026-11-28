@@ -5,7 +5,7 @@ use eframe::{egui, egui_wgpu, wgpu};
 use serde::{Deserialize, Serialize};
 use zeph_render::{
     EditorCamera, LightingOverrides, LightingView, MotionHistory, PreparedTextureBatch, Project,
-    SceneRenderer, SceneTextureCache,
+    SceneEffects, SceneRenderer, SceneTextureCache,
 };
 use zeph_rhi::{
     AntiAliasing, Extent, Frame, HdrMotion, MotionVertex, TemporalInput, TextureFormat,
@@ -15,11 +15,15 @@ use zeph_rhi_wgpu::{ViewportGpuSample, ViewportSubmission, WgpuViewport};
 use zeph_schedule::FIXED_HZ;
 use zeph_ui::Layer;
 
+mod monitor;
 mod motion;
 #[cfg(test)]
 mod motion_tests;
+mod startup;
 
+pub(super) use monitor::{CAMERA_MONITOR_EXTENT, CameraMonitor};
 pub(super) use motion::MotionReport;
+pub(super) use startup::{PreparedPreview, ViewportDevice};
 
 pub(super) const SIZE: Extent = Extent {
     width: 960,
@@ -87,17 +91,21 @@ impl PreviewSettings {
 pub(super) type Preview = ScenePreview<ViewportTarget>;
 
 pub(super) struct ViewportTarget {
+    registration: Option<TextureRegistration>,
     viewport: WgpuViewport,
-    renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
-    texture_id: egui::TextureId,
     requested_aa: AntiAliasing,
     sample: Option<u64>,
     submission: Option<ViewportSubmission>,
 }
 
-impl Drop for ViewportTarget {
+struct TextureRegistration {
+    renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
+    id: egui::TextureId,
+}
+
+impl Drop for TextureRegistration {
     fn drop(&mut self) {
-        self.renderer.write().free_texture(&self.texture_id);
+        self.renderer.write().free_texture(&self.id);
     }
 }
 
@@ -114,19 +122,37 @@ impl ViewportTarget {
             extent,
             requested_aa,
         )?;
-        let texture_id = state.renderer.write().register_native_texture(
-            &state.device,
-            viewport.display_view(),
-            wgpu::FilterMode::Linear,
-        );
-        Ok(Self {
+        let mut target = Self::unbound(viewport, requested_aa);
+        target.bind(state);
+        Ok(target)
+    }
+
+    fn unbound(viewport: WgpuViewport, requested_aa: AntiAliasing) -> Self {
+        Self {
             viewport,
-            renderer: Arc::clone(&state.renderer),
-            texture_id,
             requested_aa,
+            registration: None,
             sample: None,
             submission: None,
-        })
+        }
+    }
+
+    fn bind(&mut self, state: &egui_wgpu::RenderState) {
+        let id = state.renderer.write().register_native_texture(
+            &state.device,
+            self.viewport.display_view(),
+            wgpu::FilterMode::Linear,
+        );
+        self.registration = Some(TextureRegistration {
+            renderer: Arc::clone(&state.renderer),
+            id,
+        });
+    }
+
+    fn registration(&self) -> &TextureRegistration {
+        self.registration
+            .as_ref()
+            .expect("display viewport is registered")
     }
 }
 
@@ -161,7 +187,7 @@ impl ScenePreview<ViewportTarget> {
     }
 
     pub fn texture_id(&self) -> egui::TextureId {
-        self.target.texture_id
+        self.target.registration().id
     }
 
     pub fn extent(&self) -> Extent {
@@ -176,14 +202,15 @@ impl ScenePreview<ViewportTarget> {
     ) -> Result<()> {
         let resized = self.target.viewport.resize(render)?;
         if resized {
-            self.target
+            let registration = self.target.registration();
+            registration
                 .renderer
                 .write()
                 .update_egui_texture_from_wgpu_texture(
                     &state.device,
                     self.target.viewport.display_view(),
                     wgpu::FilterMode::Linear,
-                    self.target.texture_id,
+                    registration.id,
                 );
         }
         if resized || self.logical_extent != logical {
@@ -418,6 +445,27 @@ pub(super) struct ScenePreview<T> {
     motion: Option<Box<MotionPreview>>,
 }
 
+impl<T> ScenePreview<T> {
+    fn map_target<U>(self, replace: impl FnOnce(T) -> U) -> ScenePreview<U> {
+        let Self {
+            target,
+            logical_extent,
+            textures,
+            scene,
+            tick,
+            motion,
+        } = self;
+        ScenePreview {
+            target: replace(target),
+            logical_extent,
+            textures,
+            scene,
+            tick,
+            motion,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MotionMode {
     Vectors,
@@ -435,6 +483,7 @@ struct PoseSample<'a> {
     time: Duration,
     camera: Option<&'a EditorCamera>,
     extent: Extent,
+    reuse: bool,
 }
 
 impl<T: PreviewTarget> ScenePreview<T> {
@@ -490,7 +539,12 @@ impl<T: PreviewTarget> ScenePreview<T> {
     }
 
     pub fn rebuild(&mut self, project: &Project, index: usize) -> Result<()> {
-        let mut scene = SceneRenderer::authored(project, index)?;
+        #[cfg(all(test, feature = "profile-spans"))]
+        zeph_profile::scope!("Editor rebuild preview scene");
+        let mut scene = match &self.scene {
+            Some(previous) => previous.rebuild_authored(project, index)?,
+            None => SceneRenderer::authored(project, index)?,
+        };
         let definition = &project.scenes[index];
         if definition.entities().is_none()
             && (!definition.is_lighting() || definition.animation_playback().is_some())
@@ -509,6 +563,33 @@ impl<T: PreviewTarget> ScenePreview<T> {
         Ok(())
     }
 
+    pub fn update_indexed_deformation(&mut self, project: &Project, finish: bool) -> bool {
+        let Some(scene) = self.scene.as_mut() else {
+            return false;
+        };
+        let updated = scene.update_indexed_deformation(project).unwrap_or(false);
+        if finish || !updated {
+            scene.end_indexed_deformation();
+        }
+        if updated {
+            self.reset_motion_history();
+        }
+        updated
+    }
+
+    pub fn update_indexed_translation(&mut self, project: &Project, finish: bool) -> Result<()> {
+        let scene = self.scene.as_mut().context("No scene preview")?;
+        let lighting_changed = if finish {
+            scene.finish_indexed_translation(project)?
+        } else {
+            scene.update_indexed_translation(project)?
+        };
+        if lighting_changed {
+            self.reset_motion_history();
+        }
+        Ok(())
+    }
+
     pub fn preview_entities(
         &mut self,
         project: &Project,
@@ -524,12 +605,17 @@ impl<T: PreviewTarget> ScenePreview<T> {
         Ok(())
     }
 
-    pub fn set_ui_preview(&mut self, settings: Option<PreviewSettings>) -> Result<()> {
+    pub fn set_ui_preview(
+        &mut self,
+        settings: Option<PreviewSettings>,
+        initial_section_states: bool,
+    ) -> Result<()> {
         let menu = self.scene.as_mut().and_then(SceneRenderer::menu_mut);
         if let Some(settings) = settings {
             settings.validate()?;
-            menu.context("scene has no runtime UI")?
-                .set_preview(Some(settings.menu_preview()));
+            let menu = menu.context("scene has no runtime UI")?;
+            menu.set_preview_expanded_sections(!initial_section_states);
+            menu.set_preview(Some(settings.menu_preview()));
         } else if let Some(menu) = menu {
             menu.set_preview(None);
         }
@@ -556,6 +642,16 @@ impl<T: PreviewTarget> ScenePreview<T> {
             })
     }
 
+    pub fn set_scene_effects(&mut self, authored: SceneEffects, draft: SceneEffects) {
+        if self
+            .scene
+            .as_mut()
+            .is_some_and(|scene| scene.set_effect_preview(authored, draft))
+        {
+            self.reset_motion_history();
+        }
+    }
+
     pub fn step(&mut self) -> Result<()> {
         self.tick = self
             .tick
@@ -574,6 +670,23 @@ impl<T: PreviewTarget> ScenePreview<T> {
         index: usize,
         camera: Option<&EditorCamera>,
     ) -> Result<T::Output> {
+        self.render_editor_pose(project, index, camera, false)
+    }
+
+    pub fn sample_editor_pose(&mut self) -> Result<()> {
+        self.scene
+            .as_mut()
+            .context("no preview scene")?
+            .sample_current_pose(tick_time(self.tick))
+    }
+
+    pub fn render_editor_pose(
+        &mut self,
+        project: &Project,
+        index: usize,
+        camera: Option<&EditorCamera>,
+        reuse: bool,
+    ) -> Result<T::Output> {
         let scene = self.scene.as_mut().context("no preview scene")?;
         Self::render_sample(
             &mut self.target,
@@ -586,6 +699,7 @@ impl<T: PreviewTarget> ScenePreview<T> {
                 time: tick_time(self.tick),
                 camera,
                 extent: self.logical_extent,
+                reuse,
             },
         )
     }
@@ -596,6 +710,10 @@ impl<T: PreviewTarget> ScenePreview<T> {
 
     pub fn scene_renderer(&self) -> Option<&SceneRenderer> {
         self.scene.as_ref()
+    }
+
+    pub fn scene_renderer_mut(&mut self) -> Option<&mut SceneRenderer> {
+        self.scene.as_mut()
     }
 
     pub fn render_play(
@@ -616,6 +734,7 @@ impl<T: PreviewTarget> ScenePreview<T> {
                 time: tick_time(tick),
                 camera: None,
                 extent: self.logical_extent,
+                reuse: false,
             },
         )
     }
@@ -629,6 +748,8 @@ impl<T: PreviewTarget> ScenePreview<T> {
         index: usize,
         sample: PoseSample<'_>,
     ) -> Result<T::Output> {
+        #[cfg(all(test, feature = "profile-spans"))]
+        zeph_profile::scope!("Editor render preview sample");
         scene.prepare_textures_batched(project, textures, |sources| {
             let prepared = PreparedTextureBatch::new(sources, false, |format| {
                 target.supports_texture_format(format)
@@ -640,13 +761,23 @@ impl<T: PreviewTarget> ScenePreview<T> {
         let frame = if let Some(motion) = motion {
             let previous_report = motion.report.take();
             let previous_temporal = motion.temporal_samples.take().is_some();
-            let (frame, vectors) = scene.frame_at_current_pose_with_motion(
-                project,
-                extent,
-                sample.time,
-                sample.camera,
-                &mut motion.history,
-            )?;
+            let (frame, vectors) = if sample.reuse {
+                scene.frame_from_sampled_pose_with_motion(
+                    project,
+                    extent,
+                    sample.time,
+                    sample.camera,
+                    &mut motion.history,
+                )
+            } else {
+                scene.frame_at_current_pose_with_motion(
+                    project,
+                    extent,
+                    sample.time,
+                    sample.camera,
+                    &mut motion.history,
+                )
+            }?;
             if motion.mode == MotionMode::Temporal {
                 let (output, samples) = frame.with_textures(textures, sprite, |frame| {
                     let input = if let Some((hdr, continuous)) = vectors
@@ -702,6 +833,8 @@ impl<T: PreviewTarget> ScenePreview<T> {
             let (output, report) = result?;
             motion.report = report;
             return Ok(output);
+        } else if sample.reuse {
+            scene.frame_from_sampled_pose(project, extent, sample.time, sample.camera)?
         } else if let Some(camera) = sample.camera {
             scene.frame_at_current_pose_with_camera(project, extent, sample.time, camera)?
         } else {

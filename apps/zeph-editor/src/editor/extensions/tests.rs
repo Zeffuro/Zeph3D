@@ -1,4 +1,129 @@
 use super::*;
+use crate::editor::{layout::Panel, workspace::EditorApp};
+
+#[test]
+fn plugin_named_tab_and_shared_tools_open_and_disable_independently_of_builtins() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = EditSession::read_manifest(
+        &br#"{
+            "version":1,"title":"Plugin test","default_scene":"main",
+            "scenes":[{"id":"main","title":"Main","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[]}}]
+        }"#[..],
+    )?;
+    let editor = Editor::from_session(session, root.path(), None);
+    let mut app = EditorApp::from_editor(editor, root.path(), Some(root.path().into()));
+    let id = PanelId::new("showcase-tools/scene-summary").unwrap();
+    let panel = Panel::Plugin(id);
+    assert_eq!(
+        app.editor.extensions.dock_panel(id).unwrap().label,
+        "Scene Summary"
+    );
+    assert!(!app.layout.panel_visible(panel));
+    app.activate_panel(panel)?;
+    assert!(app.layout.panel_active(panel));
+    assert!(!app.layout.panel_visible(Panel::ExtensionTools));
+    app.activate_panel(Panel::ExtensionTools)?;
+    assert!(app.layout.panel_visible(panel));
+    let layout = app.layout.snapshot()?;
+    app.editor.set_extension_enabled("showcase-tools", false)?;
+    app.sync_extension_panels();
+    assert!(!app.layout.panel_visible(Panel::ExtensionTools));
+    assert!(!app.layout.panel_visible(panel));
+    assert!(app.layout.panel_visible(Panel::Hierarchy));
+    assert!(app.activate_panel(panel).is_err());
+    app.layout.apply_snapshot(layout.clone())?;
+    app.sync_extension_panels();
+    assert!(!app.layout.panel_visible(panel));
+    app.editor.set_extension_enabled("showcase-tools", true)?;
+    app.layout.apply_snapshot(layout)?;
+    app.sync_extension_panels();
+    assert!(app.layout.panel_visible(panel));
+    assert!(app.layout.panel_visible(Panel::ExtensionTools));
+    Ok(())
+}
+
+#[test]
+fn plugin_panel_uses_registered_actions_and_undo() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let session = EditSession::read_manifest(
+        &br#"{
+            "version":1,"title":"Plugin test","default_scene":"main",
+            "scenes":[{"id":"main","title":"Main","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[]}}]
+        }"#[..],
+    )?;
+    let mut editor = Editor::from_session(session, root.path(), None);
+    let original = editor.session.manifest_json()?;
+    let tool = editor.extensions.find("showcase-tools/marker-tools")?;
+    assert!(
+        editor
+            .panel_action(tool, "showcase-tools/import-glb")
+            .is_none()
+    );
+    assert!(editor.panel_action(tool, "undo").is_none());
+    assert!(editor.panel_action(tool, "other/insert-marker").is_none());
+
+    let context = egui::Context::default();
+    let draw = |editor: &mut Editor, events| {
+        context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| editor.extension_panels(ui),
+        )
+    };
+    fn find_label(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(entry) if entry.galley.text() == text => {
+                Some(entry.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(children) => children.iter().find_map(|child| find_label(child, text)),
+            _ => None,
+        }
+    }
+    let view = draw(&mut editor, vec![]);
+    let position = view
+        .shapes
+        .iter()
+        .find_map(|shape| find_label(&shape.shape, "Insert marker"))
+        .context("missing contributed tool")?;
+    let button = |pressed| egui::Event::PointerButton {
+        pos: position,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(
+        &mut editor,
+        vec![
+            egui::Event::PointerMoved(position),
+            button(true),
+            button(false),
+        ],
+    );
+    assert_eq!(
+        scene_entities(&editor.session, "main").unwrap().entities[0].id,
+        "showcase-marker-1"
+    );
+    editor.invoke_action("undo", None)?;
+    assert_eq!(editor.session.manifest_json()?, original);
+
+    editor.set_extension_enabled("showcase-tools", false)?;
+    assert!(!editor.extensions.has_shared_panels());
+    let view = draw(&mut editor, vec![]);
+    assert!(
+        view.shapes
+            .iter()
+            .all(|shape| find_label(&shape.shape, "Insert marker").is_none())
+    );
+    Ok(())
+}
 
 #[test]
 fn registered_offset_widget_applies_atomic_edits_and_disappears_on_disable() -> Result<()> {
@@ -148,7 +273,9 @@ fn marker_size_renders_in_the_inspector_only_while_registered() -> Result<()> {
     let context = egui::Context::default();
     let output = context.run_ui(egui::RawInput::default(), |ui| editor.inspector(ui));
     assert!(output.shapes.iter().any(|entry| marker_size(&entry.shape)));
-    let output = context.run_ui(egui::RawInput::default(), |ui| editor.hierarchy(ui));
+    let output = context.run_ui(egui::RawInput::default(), |ui| {
+        editor.hierarchy(ui);
+    });
     assert!(!output.shapes.iter().any(|entry| marker_size(&entry.shape)));
 
     editor.set_extension_enabled("showcase-tools", false)?;

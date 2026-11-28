@@ -1,0 +1,22 @@
+{
+  "schema_version": 2,
+  "startup_layer": "pause",
+  "layers": [
+    {"layer":"pause","focus":4},
+    {"layer":"settings","focus":11}
+  ],
+  "nodes": [
+    {"id":1,"layer":"pause","kind":{"type":"panel"},"style":"container","layout":{"anchor":["stretch","stretch"],"padding":[30,22,30,22]}},
+    {"id":2,"parent":1,"kind":{"type":"panel"},"layout":{"anchor":["start","center"],"flow":"column","size":[314,303],"padding":[20,18,20,18],"gap":9,"clip":true}},
+    {"id":3,"parent":2,"kind":{"type":"shaped_label","wrap":true},"style":"display","text":"Signal Workshop","layout":{"anchor":["stretch","start"],"size":[0,88]}},
+    {"id":13,"parent":2,"kind":{"type":"shaped_label","wrap":true},"text":"Inspect the display rig and tune its lighting.","layout":{"anchor":["stretch","start"],"size":[0,32]}},
+    {"id":4,"parent":2,"kind":{"type":"button","intent":{"host_action":{"id":"scene/start/player-settings"}}},"style":"shaped","text":"Enter workshop","layout":{"anchor":["stretch","start"],"size":[0,36]}},
+    {"id":5,"parent":2,"kind":{"type":"button","intent":"open_settings"},"style":"shaped","text":"Settings","layout":{"anchor":["stretch","start"],"size":[0,34]}},
+    {"id":6,"parent":2,"kind":{"type":"button","intent":{"host_action":{"id":"scene/quit"}}},"style":"shaped","text":"Quit game","layout":{"anchor":["stretch","start"],"size":[0,34]}},
+    {"id":8,"layer":"settings","kind":{"type":"panel"},"layout":{"anchor":["center","center"],"flow":"column","size":[368,224],"padding":[20,16,20,16],"gap":9,"clip":true}},
+    {"id":9,"parent":8,"kind":{"type":"shaped_label"},"style":"title","text":"Interface settings","layout":{"anchor":["stretch","start"],"size":[0,28]}},
+    {"id":10,"parent":8,"kind":{"type":"slider","setting":"ui_scale","min":0.75,"max":1.5,"step":0.05,"value":1.0},"text":"UI scale","layout":{"anchor":["stretch","start"],"size":[0,36]}},
+    {"id":11,"parent":8,"kind":{"type":"button","intent":"accept_settings"},"style":"shaped","text":"Apply and return","navigation":{"up":10,"down":12},"layout":{"anchor":["stretch","start"],"size":[0,36]}},
+    {"id":12,"parent":8,"kind":{"type":"button","intent":"cancel_settings"},"style":"shaped","text":"Cancel","layout":{"anchor":["stretch","start"],"size":[0,36]}}
+  ]
+}

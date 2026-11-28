@@ -77,8 +77,8 @@ impl MixedCull {
             label: Some("Visibility mixed mesh shader"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
-                    include_str!("../visibility_cull.wgsl"),
-                    include_str!("mixed_cull.wgsl"),
+                    include_str!("../../shaders/visibility/cull.wgsl"),
+                    include_str!("../../shaders/visibility/mixed_cull.wgsl"),
                 )
                 .into(),
             ),

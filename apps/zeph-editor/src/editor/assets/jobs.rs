@@ -14,7 +14,11 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 
 use super::{
-    import::StagedImport, index::Index, reimport::StagedReimport, relocation::StagedMove,
+    import::StagedImport,
+    index::Index,
+    intake::{ImportPlacement, StagedIntake},
+    reimport::StagedReimport,
+    relocation::StagedMove,
     thumbnail::Thumbnail,
 };
 
@@ -26,6 +30,9 @@ const MAX_WORKERS: usize = 8;
 pub(super) enum JobKind {
     Scan,
     Import,
+    Intake,
+    PlaceModel,
+    PlaceImage,
     Reimport,
     Move,
     Thumbnail,
@@ -37,6 +44,9 @@ impl JobKind {
         match self {
             Self::Scan => "Indexing assets",
             Self::Import => "Cooking asset",
+            Self::Intake => "Copying and cooking dropped assets",
+            Self::PlaceModel => "Importing model for viewport placement",
+            Self::PlaceImage => "Importing texture for UI canvas placement",
             Self::Reimport => "Recooking source dependents",
             Self::Move => "Preparing asset move",
             Self::Thumbnail => "Loading thumbnail",
@@ -51,6 +61,10 @@ pub(super) enum JobResult {
         watcher: Option<Result<notify::RecommendedWatcher>>,
     },
     Imported(StagedImport),
+    Intake {
+        intake: StagedIntake,
+        placement: Option<ImportPlacement>,
+    },
     Reimported(StagedReimport),
     Moved(StagedMove),
     Thumbnail(Thumbnail),

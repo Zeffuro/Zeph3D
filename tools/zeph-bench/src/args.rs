@@ -14,7 +14,7 @@ pub(crate) const HELP: &str = "Zeph3D Scene Benchmark
   zeph-bench render --backend vulkan|wgpu --output FILE (with the render-bench feature)
 
   --player PATH          Absolute path to a built zeph-player executable
-  --project PATH         Project manifest or directory containing project.json
+  --project PATH         Project descriptor or directory
   --scene ID             Project scene ID
   --backend vulkan|wgpu  Renderer to measure
   --headless             Measure offscreen frames without a window or color readback

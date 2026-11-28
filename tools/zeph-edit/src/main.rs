@@ -9,9 +9,10 @@ use anyhow::{Context, Result, bail, ensure};
 use zeph_render::{
     SceneDocuments,
     editing::{ComponentMigration, EditCommand, EditSession},
+    is_project_descriptor,
 };
 
-const HELP: &str = "Usage:\n  zeph-edit inspect <project-dir-or-manifest> [scene-id]\n  zeph-edit apply <project-dir-or-manifest> <commands.json> [--output <manifest.json>]\n  zeph-edit migrate-components <project-dir-or-manifest> [--output <manifest.json>]\n  zeph-edit split-scenes <project-dir-or-manifest> --output <manifest.json>\n\nCommands are a JSON array, for example:\n  [{\"command\":\"set_scene_title\",\"scene\":\"cube\",\"title\":\"Preview\"}, {\"command\":\"undo\"}]\n\nWithout --output, apply prints the resulting project summary. --output creates a new manifest file.";
+const HELP: &str = "Usage:\n  zeph-edit inspect <project-dir-or-manifest> [scene-id]\n  zeph-edit apply <project-dir-or-manifest> <commands.json> [--output <manifest>]\n  zeph-edit migrate-components <project-dir-or-manifest> [--output <manifest.json>]\n  zeph-edit split-scenes <project-dir-or-manifest> --output <manifest>\n\nCommands are a JSON array, for example:\n  [{\"command\":\"set_scene_title\",\"scene\":\"cube\",\"title\":\"Preview\"}, {\"command\":\"undo\"}]\n\nWithout --output, apply prints the resulting project summary. --output creates a new manifest file. Use .zephproject for a split project descriptor.";
 
 fn main() -> Result<()> {
     zeph_showcase_game::register()?;
@@ -61,7 +62,13 @@ fn main() -> Result<()> {
                         .filter(|parent| !parent.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new(".")),
                 )?;
-                install_manifest(&output, &session.manifest_json()?)?;
+                let independent = SceneDocuments::default();
+                let prepared = session.prepare_manifest(
+                    parent(&output),
+                    is_project_descriptor(&output).then_some(&independent),
+                )?;
+                install_manifest(&output, prepared.bytes())?;
+                prepared.commit();
             } else {
                 serde_json::to_writer_pretty(&mut stdout, &session.inspect())?;
                 writeln!(stdout)?;
@@ -118,10 +125,11 @@ fn main() -> Result<()> {
                 "split-scenes output must be in the project directory"
             );
             ensure!(
-                output
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
-                "split-scenes output must be a .json file"
+                is_project_descriptor(&output)
+                    || output
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
+                "split-scenes output must be a .zephproject or .json file"
             );
             let session = load_project(&root)?;
             let prepared =

@@ -2,6 +2,9 @@ use std::path::Path;
 
 use eframe::egui;
 use zeph_pack::{Phase, Receipt};
+use zeph_streamline::ExportPolicy;
+
+use crate::editor::workbench_inspector::property_row;
 
 use super::{Action, Exporter, LaunchRequest, Mode, Profile, Request, Status, job, player};
 
@@ -13,6 +16,7 @@ pub(super) struct Form {
     replace: bool,
     scene: String,
     mute: bool,
+    nvidia: ExportPolicy,
 }
 
 impl Exporter {
@@ -88,23 +92,48 @@ impl Exporter {
     fn show_form(&mut self, ui: &mut egui::Ui, enabled: bool) -> Option<Action> {
         let form = &mut self.form;
         ui.add_enabled_ui(enabled, |ui| {
-            ui.label("Player executable");
-            ui.add(
-                egui::TextEdit::singleline(&mut form.player)
-                    .hint_text("Player beside the editor")
-                    .desired_width(320.0),
-            )
-            .on_hover_text("Use an absolute path or a path relative to the project.");
-            ui.label("Output folder");
-            ui.add(
-                egui::TextEdit::singleline(&mut form.output)
-                    .hint_text("Package folder path")
-                    .desired_width(320.0),
-            )
-            .on_hover_text("Use an absolute path or a path relative to the project. The parent folder must exist.");
+            ui.heading("Package settings");
+            property_row(ui, "Player executable", |ui, row| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.player)
+                        .hint_text("Player beside the editor")
+                        .desired_width(ui.available_width()),
+                )
+                .labelled_by(row)
+                .on_hover_text("Use an absolute path or a path relative to the project.");
+            });
+            property_row(ui, "Output folder", |ui, row| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.output)
+                        .hint_text("Package folder path")
+                        .desired_width(ui.available_width()),
+                )
+                .labelled_by(row)
+                .on_hover_text(
+                    "Use an absolute or project-relative path with an existing parent folder.",
+                );
+            });
             ui.checkbox(&mut form.replace, "Replace existing package")
                 .on_hover_text("Keep the previous package in a sibling backup folder.");
-            ui.horizontal_wrapped(|ui| {
+            property_row(ui, "NVIDIA runtime", |ui, row| {
+                egui::ComboBox::from_id_salt("export-nvidia")
+                    .selected_text(nvidia_label(form.nvidia))
+                    .show_ui(ui, |ui| {
+                        for policy in [
+                            ExportPolicy::Omit,
+                            ExportPolicy::IfAvailable,
+                            ExportPolicy::Require,
+                        ] {
+                            ui.selectable_value(&mut form.nvidia, policy, nvidia_label(policy));
+                        }
+                    })
+                    .response
+                    .labelled_by(row);
+            });
+            if form.nvidia != ExportPolicy::Omit {
+                ui.weak("Include only for a title authorized to distribute these NVIDIA files.");
+            }
+            property_row(ui, "Build profile", |ui, row| {
                 egui::ComboBox::from_id_salt("export-profile")
                     .selected_text(profile_label(&form.profile))
                     .show_ui(ui, |ui| {
@@ -114,13 +143,23 @@ impl Exporter {
                         }
                     })
                     .response
-                    .on_hover_text("Checked runs the staged player's project check before installation.");
+                    .labelled_by(row)
+                    .on_hover_text(
+                        "Checked runs the staged player's project check before installation.",
+                    );
+            });
+            ui.horizontal_wrapped(|ui| {
                 let mode = if ui.button("Validate").clicked() {
                     Mode::Preflight
                 } else if ui
-                    .add_enabled(!form.output.trim().is_empty(), egui::Button::new(
-                        if form.replace { "Replace package" } else { "Export" }
-                    ))
+                    .add_enabled(
+                        !form.output.trim().is_empty(),
+                        egui::Button::new(if form.replace {
+                            "Replace package"
+                        } else {
+                            "Export"
+                        }),
+                    )
                     .clicked()
                 {
                     Mode::Export {
@@ -134,6 +173,7 @@ impl Exporter {
                 Some(Action::Start(Request {
                     player: form.player.trim().into(),
                     mode,
+                    nvidia: form.nvidia,
                 }))
             })
             .inner
@@ -207,6 +247,7 @@ impl Exporter {
                     scene: (!scene.is_empty()).then(|| scene.to_owned()),
                     frames: None,
                     mute: self.form.mute,
+                    ..Default::default()
                 })
             })
         })
@@ -232,10 +273,13 @@ fn profile_label(profile: &Profile) -> &'static str {
 }
 
 fn show_source(ui: &mut egui::Ui, source: &Path, revision: u64) {
-    ui.weak(format!("Source {} · revision {revision}", source.display()));
+    ui.weak(format!("Source {}, revision {revision}", source.display()));
 }
 
 fn show_receipt(ui: &mut egui::Ui, receipt: &Receipt) {
+    if receipt.nvidia != zeph_pack::NvidiaReceipt::Omitted {
+        ui.label(receipt.nvidia.summary());
+    }
     ui.weak(counts(receipt.files, receipt.bytes));
     if receipt.checked_player {
         ui.label("Standalone player check passed");
@@ -252,6 +296,14 @@ fn show_receipt(ui: &mut egui::Ui, receipt: &Receipt) {
     });
 }
 
+fn nvidia_label(policy: ExportPolicy) -> &'static str {
+    match policy {
+        ExportPolicy::Omit => "Omit",
+        ExportPolicy::IfAvailable => "Include if available",
+        ExportPolicy::Require => "Require inclusion",
+    }
+}
+
 fn counts(files: usize, bytes: u64) -> String {
-    format!("{files} files · {bytes} bytes")
+    format!("{files} files, {bytes} bytes")
 }

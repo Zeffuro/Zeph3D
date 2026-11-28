@@ -2,6 +2,12 @@
   "version": 1,
   "title": "Zeph3D Feature Showcase",
   "default_scene": "cube",
+  "collision_layers": [
+    { "id": "world/floor", "name": "Floor" },
+    { "id": "world/player", "name": "Player" },
+    { "id": "world/trigger", "name": "Trigger" },
+    { "id": "world/camera", "name": "Camera obstruction" }
+  ],
   "materials": {
     "sky-polished": { "version": 1, "base_color": [0.86, 0.88, 0.90], "metallic": 1, "roughness": 0.10 },
     "sky-brushed": { "version": 1, "base_color": [0.86, 0.88, 0.90], "metallic": 1, "roughness": 0.66 },
@@ -430,6 +436,48 @@
       }
     },
     {
+      "id": "physics-collision-layers",
+      "title": "3D Collision Layers and Sensors",
+      "background": [0.010, 0.020, 0.036],
+      "projection": "isometric",
+      "geometry": {
+        "type": "physics_3d",
+        "gravity": [0, -9.81, 0],
+        "bodies": [
+          {
+            "kind": "static", "position": [-1.2, -0.42, 1.0],
+            "collider": { "type": "box", "half_extents": [0.75, 0.14, 0.68] }, "color": [0.19, 0.48, 0.40],
+            "filter": { "membership": ["world/floor"], "mask": ["world/player"] }
+          },
+          {
+            "kind": "static", "position": [-1.2, 0.48, 0.43],
+            "collider": { "type": "box", "half_extents": [0.63, 0.10, 0.40] }, "color": [0.22, 0.52, 0.91],
+            "filter": { "membership": ["world/trigger"], "mask": ["world/player"], "sensor": true }
+          },
+          {
+            "position": [-1.2, 1.38, 1.0],
+            "collider": { "type": "ball", "radius": 0.26 }, "color": [0.20, 0.86, 0.67],
+            "filter": { "membership": ["world/player"], "mask": ["world/floor", "world/trigger"] }
+          },
+          {
+            "kind": "static", "position": [1.2, 0.07, -1.16],
+            "collider": { "type": "box", "half_extents": [0.75, 0.10, 0.53] }, "color": [0.87, 0.49, 0.20],
+            "filter": { "membership": ["world/floor"], "mask": ["world/trigger"] }
+          },
+          {
+            "kind": "static", "position": [1.2, -1.12, -0.77],
+            "collider": { "type": "box", "half_extents": [0.75, 0.14, 0.68] }, "color": [0.19, 0.48, 0.40],
+            "filter": { "membership": ["world/floor"], "mask": ["world/player"] }
+          },
+          {
+            "position": [1.2, 1.38, -0.77],
+            "collider": { "type": "ball", "radius": 0.26 }, "color": [1.0, 0.72, 0.28],
+            "filter": { "membership": ["world/player"], "mask": ["world/floor"] }
+          }
+        ]
+      }
+    },
+    {
       "id": "physics-hinges-2d",
       "title": "2D Double Pendulum",
       "background": [0.010, 0.020, 0.036],
@@ -769,6 +817,23 @@
       "geometry": { "type": "scripted_motion", "script": "script/formation" }
     },
     {
+      "id": "entity-script-workshop",
+      "title": "Luau Script Workshop",
+      "background": [0.010, 0.020, 0.038],
+      "projection": "isometric",
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {"id":"floor","name":"Display platform","visual":{"type":"cube"},"transform":{"translation":[0,-0.65,0],"scale":[3.4,0.2,1.9]}},
+          {"id":"beacon","name":"Rising beacon","visual":{"type":"mesh","asset":"mesh/beacon"},"transform":{"translation":[-0.8,0.4,0],"scale":[0.55,0.55,0.55]},
+            "components":[{"type":"zeph/luau-script","version":1,"required":false,"fields":{"source":"script/beacon-lift","speed":0.65}}]},
+          {"id":"marker","name":"Lowering beacon","visual":{"type":"mesh","asset":"mesh/beacon"},"transform":{"translation":[0.75,0.4,0],"scale":[0.55,0.55,0.55]},
+            "components":[{"type":"zeph/luau-script","version":1,"required":false,"fields":{"source":"script/beacon-lift","speed":0.35,"script_property/script/beacon-lift/reverse":true}}]},
+          {"id":"reference","name":"Reference block","visual":{"type":"cube"},"transform":{"translation":[0,0.0,0.9],"scale":[0.24,0.4,0.24]}}
+        ]
+      }
+    },
+    {
       "id": "plugin-motion",
       "title": "Wasm Shuttle Tracks",
       "background": [0.010, 0.020, 0.038],
@@ -1003,6 +1068,54 @@
       }
     },
     {
+      "id": "camera-motion",
+      "title": "Camera Motion Workshop",
+      "background": [0.018, 0.034, 0.061],
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "route-camera", "name": "Route camera", "transform": { "translation": [0, 1.8, 6] } },
+          { "id": "follow-camera", "name": "Follow camera", "transform": { "translation": [0, 2, 6] } },
+          { "id": "signal", "name": "Follow target", "transform": { "translation": [-1.4, 0.25, 0], "scale": [0.75, 0.75, 0.75] }, "visual": { "type": "mesh", "asset": "mesh/beacon" } },
+          { "id": "marker", "name": "Look At target", "transform": { "translation": [1.35, 0.20, -0.5], "rotation_degrees": [0, 25, 0], "scale": [0.45, 0.8, 0.45] }, "visual": { "type": "cube" } },
+          { "id": "follow-wall", "name": "Follow camera wall", "transform": { "translation": [-1.4, 1.25, 3.1], "scale": [0.8, 1.25, 0.14] },
+            "visual": { "type": "cube" }, "components": [{ "type": "zeph/camera-obstacle", "version": 1 }] },
+          { "id": "stage", "name": "Stage", "transform": { "translation": [0, -0.8, 0], "scale": [3.3, 0.16, 2.4] }, "visual": { "type": "cube" } }
+        ]
+      },
+      "cameras": {
+        "play": "route",
+        "views": [
+          {
+            "id": "route", "name": "Route", "attached_to": "route-camera",
+            "pose": { "target": [0, 0.2, 0], "yaw": 0.0, "pitch": -0.25, "distance": 6.5,
+                      "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54 }
+          },
+          {
+            "id": "tracked", "name": "Tracked", "attached_to": "follow-camera",
+            "pose": { "target": [0, 0.2, 0], "yaw": 0.0, "pitch": -0.25, "distance": 6.5,
+                      "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54 }
+          }
+        ],
+        "motion": {
+          "route": {
+            "type": "path",
+            "keys": [
+              { "time": 0, "interpolation": "hold", "pose": { "target": [-1.4, 0.25, 0], "yaw": -0.5, "pitch": -0.23, "distance": 5.2, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 46 } },
+              { "time": 1, "interpolation": "smooth", "pose": { "target": [0, 0.25, 0], "yaw": -0.35, "pitch": -0.28, "distance": 6.2, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54 } },
+              { "time": 3, "interpolation": "linear", "pose": { "target": [0.7, 0.3, -0.2], "yaw": 0.4, "pitch": -0.30, "distance": 6.4, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 53 } },
+              { "time": 4, "interpolation": "linear", "pose": { "target": [1.35, 0.2, -0.5], "yaw": 0.72, "pitch": -0.22, "distance": 5.4, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 48 } }
+            ]
+          },
+          "tracked": {
+            "type": "follow", "follow": "signal", "look_at": "marker", "offset": [0.2, 2.0, 6.0],
+            "offset_space": "world", "position_damping": 0.18, "aim_damping": 0.12, "teleport_distance": 12,
+            "collision": { "radius": 0.3, "pivot_height": 1.0, "recovery_damping": 0.25 }
+          }
+        }
+      }
+    },
+    {
       "id": "editor-visibility-workshop",
       "title": "Editor Visibility Workshop",
       "background": [0.012, 0.021, 0.036],
@@ -1096,13 +1209,19 @@
         "character": {
           "actor": "actor",
           "motor": { "height": 1.55, "radius": 0.28, "step_height": 0.32, "speed": 3.6 },
+          "collision": { "motor": ["world/floor"], "camera": ["world/camera"] },
           "camera": { "distance": 4.8, "target_height": 1.3, "pitch": 0.42 },
           "interaction": { "range": 2.35 },
           "respawn": { "kill_plane": -5.0 },
           "colliders": [
-            { "entity": "floor" }, { "entity": "ramp" }, { "entity": "step" },
-            { "entity": "ceiling" }, { "entity": "camera-wall" }, { "entity": "island" },
-            { "entity": "platform", "motion": { "axis": [1, 0, 0], "amplitude": 1.55, "period_seconds": 4.0 } }
+            { "entity": "floor", "membership": ["world/floor"] },
+            { "entity": "ramp", "membership": ["world/floor"] },
+            { "entity": "step", "membership": ["world/floor"] },
+            { "entity": "ceiling", "membership": ["world/floor"] },
+            { "entity": "camera-wall", "membership": ["world/camera"] },
+            { "entity": "island", "membership": ["world/floor"] },
+            { "entity": "platform", "membership": ["world/floor"],
+              "motion": { "axis": [1, 0, 0], "amplitude": 1.55, "period_seconds": 4.0 } }
           ],
           "checkpoints": [{ "entity": "checkpoint", "spawn": "checkpoint-base" }]
         }
@@ -1506,6 +1625,30 @@
       "projection": "isometric",
       "runtime_ui": { "document": "ui/workshop", "font": "texture/canvas-font" },
       "geometry": { "type": "input_workshop" }
+    },
+    {
+      "id": "title-screen",
+      "title": "Signal Workshop",
+      "background": [0.012, 0.021, 0.036],
+      "runtime_ui": {
+        "document": "ui/title-screen",
+        "font": "texture/shaped-ui-font",
+        "shaped_font": true
+      },
+      "hdr": {
+        "exposure_ev": -0.5,
+        "sun_intensity": 2.2,
+        "fog": { "color": [0.078, 0.14, 0.22], "near": 4.2, "far": 10.5, "strength": 0.34 },
+        "bloom": { "threshold": 0.52, "intensity": 0.29 }
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "floor", "name": "Workshop floor", "transform": { "translation": [0, -0.8, 0], "scale": [8, 0.18, 5] }, "visual": { "type": "cube" } },
+          { "id": "rig", "name": "Signal rig", "transform": { "translation": [1.32, 0.38, 0], "scale": [0.64, 0.64, 0.64], "rotation_degrees": [0, 29, 0] }, "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "detail-emissive" } },
+          { "id": "plinth", "name": "Display plinth", "transform": { "translation": [1.32, -0.52, 0], "scale": [1.3, 0.34, 1.3] }, "visual": { "type": "cube" } }
+        ]
+      }
     },
     {
       "id": "player-settings",

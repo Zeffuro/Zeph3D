@@ -111,12 +111,13 @@ fn edit_hinges(ui: &mut egui::Ui, current: &PhysicsHinges<'_>, draft: &mut Vec<P
 pub(super) fn vector(ui: &mut egui::Ui, label: &str, values: &mut [f32]) {
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
-        for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(values) {
-            ui.add(
+        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
+            super::theme::axis_drag(
+                ui,
+                axis,
                 egui::DragValue::new(value)
                     .speed(0.01)
-                    .range(-100.0..=100.0)
-                    .prefix(axis),
+                    .range(-100.0..=100.0),
             );
         }
     });

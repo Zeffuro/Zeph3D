@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 
 use crate::Extent;
 
-pub const SHADER: &str = include_str!("render_bench.wgsl");
+pub const SHADER: &str = include_str!("../shaders/benchmark/render_bench.wgsl");
 pub const UNIFORM_SIZE: u64 = 16;
 pub const UNIFORM_STRIDE: u64 = 256;
 pub const TARGET_WIDTH: u32 = 512;

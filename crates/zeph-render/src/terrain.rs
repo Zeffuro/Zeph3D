@@ -118,7 +118,8 @@ impl TerrainSettings {
         height.is_finite().then_some(height)
     }
 
-    pub(super) fn sculpt(&mut self, brush: TerrainBrush) -> Result<()> {
+    pub fn sculpt(&mut self, brush: TerrainBrush) -> Result<()> {
+        self.validate_geometry()?;
         ensure!(
             brush.center.iter().all(|axis| axis.is_finite())
                 && (0.125..=16.0).contains(&brush.radius)
@@ -306,6 +307,10 @@ impl TerrainMesh {
                 emission: 0.0,
             }
         }));
+    }
+
+    pub(super) fn lighting_vertex_count(&self) -> usize {
+        self.triangles.len() * 3
     }
 
     pub fn same_lighting_geometry(&self, other: &Self) -> bool {

@@ -34,7 +34,7 @@ pub(super) fn row_controls(
     let show_hide = control(ui, height, "visibility", visibility, visibility_tip);
     if ui.is_rect_visible(show_hide.rect) {
         let color = if state.hidden || inherited {
-            theme::HIDDEN
+            theme::hidden(ui)
         } else {
             ui.style().interact(&show_hide).fg_stroke.color
         };
@@ -60,7 +60,7 @@ pub(super) fn row_controls(
     );
     if ui.is_rect_visible(lock_row.rect) {
         let color = if state.locked {
-            theme::LOCKED
+            theme::locked(ui)
         } else {
             ui.style().interact(&lock_row).fg_stroke.color
         };

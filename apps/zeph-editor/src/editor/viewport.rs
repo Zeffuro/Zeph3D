@@ -1,29 +1,57 @@
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Pos2, Rect, RichText};
-use zeph_render::{AuthoredPickFrame, EntityScene, editing::EditCommand};
+use zeph_render::{AuthoredPickFrame, EntityScene};
 use zeph_rhi::AntiAliasing;
 
-use super::{Editor, MUTED, PreviewRestart, entities::EntityEditor, scene_entities};
+use super::{Editor, PreviewRestart, entities::EntityEditor, scene_entities};
 use crate::preview::{MotionMode, Preview, SIZE};
+use gesture::Gesture;
+#[cfg(test)]
+use gesture::GesturePreview;
 
 mod asset_drop;
+mod camera_monitor;
+mod gesture;
 mod gizmo;
 mod grid;
+mod light_guide;
+mod orientation;
+mod overlap;
 mod resolution;
 mod tool_icons;
 mod transform;
 
-pub(super) use resolution::{AdaptiveResolution, ResolutionMode};
+pub(super) use resolution::{AdaptiveResolution, ResolutionMode, reduced_extent};
 pub(super) use transform::{
     SnapSettings, TransformOperation, TransformPivot, TransformSettings, TransformSpace,
     TransformTool,
 };
+
+#[derive(Clone, Copy)]
+pub(super) enum IndexedPreviewUpdate {
+    Move,
+    Deform { finish: bool },
+}
 
 #[derive(Default)]
 pub(super) struct Tools {
     settings: TransformSettings,
     target: Option<SelectionTarget>,
     gesture: Option<Gesture>,
+    pub(super) pending_indexed_update: Option<IndexedPreviewUpdate>,
+    pub(super) inspector_requested_by_pick: bool,
+    overlap: Option<overlap::Selection>,
+    asset_placement: asset_drop::Guide,
+    #[cfg(windows)]
+    window: Option<isize>,
+}
+
+impl Tools {
+    pub(super) fn use_transform_rebuild(&mut self) {
+        if let Some(gesture) = &mut self.gesture {
+            gesture.preview = gesture::GesturePreview::Rebuild;
+        }
+    }
 }
 
 struct SelectionTarget {
@@ -44,15 +72,37 @@ impl SelectionTarget {
     }
 }
 
-struct Gesture {
-    target: SelectionTarget,
-    drag: gizmo::Drag,
-    last_pointer: Pos2,
-}
-
 impl Editor {
+    #[cfg(windows)]
+    pub(super) fn set_viewport_window(&mut self, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        self.viewport_tools.window = frame.window_handle().ok().and_then(|handle| {
+            if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                Some(handle.hwnd.get())
+            } else {
+                None
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    pub(super) fn confine_edit_cursor(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+    ) -> Option<super::navigation::cursor::VisibleClip> {
+        super::navigation::cursor::VisibleClip::start(
+            self.viewport_tools.window?,
+            response.interact_rect,
+            ui.pixels_per_point(),
+        )
+    }
+
     pub(super) fn has_gesture(&self) -> bool {
-        self.viewport_tools.gesture.is_some() || self.inspector_drag
+        self.viewport_tools.gesture.is_some()
+            || self.inspector_drag
+            || self.terrain_tools.capturing()
     }
 
     pub(super) fn set_move_tool(&mut self, enabled: bool, local: bool) -> Result<()> {
@@ -89,8 +139,9 @@ impl Editor {
     pub(super) fn transform_tools_enabled(&self) -> bool {
         !self.play.active()
             && !self.session.has_active_transaction()
-            && !self.terrain_tools.enabled
+            && !self.terrain_tools.capturing()
             && !self.showing_recipe_preview()
+            && self.runtime_ui_preview().is_none()
             && scene_entities(&self.session, &self.selected).is_some()
     }
 
@@ -98,12 +149,24 @@ impl Editor {
         &mut self,
         operation: TransformOperation,
     ) -> Result<bool> {
+        self.apply_entity_transform(None, operation)
+    }
+
+    pub(super) fn apply_entity_transform(
+        &mut self,
+        entity: Option<&str>,
+        operation: TransformOperation,
+    ) -> Result<bool> {
         self.ensure_editing()?;
         ensure!(
             !self.session.has_active_transaction(),
             "An edit transaction is active"
         );
-        let target = self.selection_target()?;
+        let target = if let Some(id) = entity {
+            self.transform_target(id.to_owned(), vec![id.to_owned()])?
+        } else {
+            self.selection_target()?
+        };
         let edit = target.authored.prepare(operation, target.settings.snap)?;
         let commands = target.authored.commands(&target.scene, edit)?;
         self.session.begin_transaction()?;
@@ -163,7 +226,7 @@ impl Editor {
         } else if self.motion_vectors {
             Some(MotionMode::Vectors)
         } else {
-            self.temporal_aa.then_some(MotionMode::Temporal)
+            (self.temporal_aa && !self.lightweight_preview_active()).then_some(MotionMode::Temporal)
         }
     }
 
@@ -195,17 +258,18 @@ impl Editor {
             return Some(match source {
                 zeph_rhi::ascii::Source::Color => "ASCII color",
                 zeph_rhi::ascii::Source::Depth => "ASCII depth",
+                zeph_rhi::ascii::Source::Contour => "ASCII contour",
             });
         }
         Some(match self.preview_motion_mode()? {
             MotionMode::Vectors => match self.preview.as_ref().and_then(Preview::motion_report) {
                 Some(report) if report.continuous => "Motion vectors",
-                Some(_) => "Motion vectors · history reset",
+                Some(_) => "Motion vectors, history reset",
                 None => "Motion vectors unavailable",
             },
             MotionMode::Temporal => match self.preview.as_ref().and_then(Preview::temporal_samples)
             {
-                Some(_) if self.temporal_refinement > 0 => "Temporal AA · refining",
+                Some(_) if self.temporal_refinement > 0 => "Temporal AA, refining",
                 Some(_) => "Temporal AA",
                 None => "Temporal AA unavailable",
             },
@@ -216,10 +280,32 @@ impl Editor {
         self.viewport_toolbar(ui);
         ui.add_space(6.0);
         self.update_viewport_resolution(ui);
+        self.prepare_camera_monitor(ui);
+        if self.preview_ready
+            && self.entity_guide_requested()
+            && self
+                .preview
+                .as_ref()
+                .and_then(Preview::captured_viewport_projection)
+                .is_none()
+        {
+            self.preview_pending = true;
+        }
         let ready = self.preview_ready;
-        self.update_preview();
-        if self.preview_ready != ready {
-            ui.ctx().request_repaint();
+        let drag_in_progress =
+            ready && (self.viewport_tools.gesture.is_some() || self.terrain_tools.sculpting());
+        let particle_due = self.schedule_particle_preview(ui.ctx(), self.has_gesture());
+        let early_update = !drag_in_progress
+            && (self.preview_pending
+                || self.temporal_refinement > 0
+                || self.camera_monitor_due()
+                || particle_due);
+        if early_update {
+            self.update_preview();
+        }
+        if self.runtime_ui_preview().is_some() {
+            self.render_ui_design_canvas(ui);
+            return;
         }
         let extent = self.preview_extent();
         let response = ui
@@ -236,7 +322,7 @@ impl Editor {
                         egui::Sense::click_and_drag(),
                     ))
                 } else {
-                    ui.label(RichText::new("Scene preview unavailable").color(MUTED));
+                    ui.weak("Scene preview unavailable");
                     None
                 }
             })
@@ -256,27 +342,55 @@ impl Editor {
             );
         }
         if let Some(response) = response.as_ref().filter(|_| !self.preview_pending) {
-            self.draw_ui_guides(ui, response.rect);
+            self.draw_camera_guide(ui, response.rect);
+            self.draw_light_guide(ui, response.rect);
         }
-        if let Some(response) = response.filter(|_| !self.preview_pending) {
-            if let Err(error) = self.interact_in_viewport(ui, &response) {
+        let orientation_owns_pointer = response
+            .as_ref()
+            .is_some_and(|response| self.viewport_orientation(ui, response));
+        let monitor_owns_pointer = response
+            .as_ref()
+            .is_some_and(|response| self.show_camera_monitor(ui, response));
+        if let Some(response) = &response {
+            self.draw_model_import_status(ui, response.rect);
+        }
+        if !(orientation_owns_pointer || monitor_owns_pointer) {
+            if let Some(response) = response.filter(|_| drag_in_progress || !self.preview_pending) {
+                if let Err(error) = self.interact_in_viewport(ui, &response) {
+                    self.cancel_gesture();
+                    self.cancel_ui_canvas_drag();
+                    self.error = Some(format!("Viewport: {error:#}"));
+                }
+            } else {
                 self.cancel_gesture();
-                self.error = Some(format!("Viewport: {error:#}"));
+                self.cancel_ui_canvas_drag();
+                self.navigation.abandon_capture();
             }
-        } else {
-            self.cancel_gesture();
-            self.navigation.abandon_capture();
         }
+        if drag_in_progress
+            || (!early_update
+                && (self.viewport_tools.gesture.is_some() || self.terrain_tools.sculpting()))
+        {
+            self.update_preview();
+        }
+        if self.preview_ready != ready {
+            ui.ctx().request_repaint();
+        }
+        self.schedule_camera_monitor(ui);
     }
 
     fn viewport_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Viewport");
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if self.ui_canvas_toolbar(ui) {
+                return;
+            }
             if let Some(session) = &self.play.session {
+                ui.heading(&self.session.project().scenes[session.scene].title);
                 ui.label(
                     RichText::new(format!("Play tick {}", session.tick))
                         .monospace()
-                        .color(super::theme::PLAY),
+                        .color(super::theme::play(ui)),
                 );
                 let paused = self.play.mode() == super::play::Mode::Paused;
                 self.tool_action(
@@ -297,11 +411,12 @@ impl Editor {
                 }
                 return;
             }
+            ui.heading("Viewport");
             let tick = self.preview.as_ref().map_or(0, Preview::tick);
             ui.label(
                 RichText::new(format!("Tick {tick}"))
                     .monospace()
-                    .color(MUTED),
+                    .color(ui.visuals().weak_text_color()),
             );
             if self.showing_recipe_preview() {
                 ui.label("Recipe preview");
@@ -317,10 +432,10 @@ impl Editor {
             }
             let editing = self.session.has_active_transaction();
             ui.add_enabled_ui(!editing, |ui| self.viewport_camera_controls(ui));
+            self.camera_monitor_toggle(ui);
             ui.add_enabled_ui(self.transform_tools_enabled(), |ui| {
                 self.transform_controls(ui);
             });
-            self.terrain_brush_toggle(ui);
             if ui
                 .add_enabled(self.preview_ready && !editing, egui::Button::new("Step"))
                 .clicked()
@@ -340,7 +455,9 @@ impl Editor {
             let mut temporal = self.temporal_aa;
             ui.add_enabled_ui(!editing, |ui| {
                 egui::ComboBox::from_id_salt("viewport-anti-aliasing")
-                    .selected_text(if temporal && self.viewport_ascii_source().is_some() {
+                    .selected_text(if self.lightweight_preview_active() {
+                        "AA Off (reduced preview)"
+                    } else if temporal && self.viewport_ascii_source().is_some() {
                         "TAA (paused)"
                     } else if temporal {
                         "TAA"
@@ -374,13 +491,36 @@ impl Editor {
             } else {
                 self.set_temporal_aa(temporal);
             }
+            ui.add_enabled_ui(!editing, |ui| self.viewport_preview_options(ui));
             self.tool_action(ui, super::actions::PLAY_START, None);
             if let Some(lod) = self
                 .mesh_lod_reports()
                 .find(|lod| lod.entity == self.entities.selected())
             {
-                ui.label(format!("LOD {} · {} triangles", lod.level, lod.triangles))
+                ui.label(format!("LOD {}, {} triangles", lod.level, lod.triangles))
                     .on_hover_text(format!("Full detail uses {} triangles", lod.base_triangles));
+            }
+        });
+    }
+
+    fn viewport_preview_options(&mut self, ui: &mut egui::Ui) {
+        let preferences = self.extensions.current();
+        let mut lightweight = preferences.lightweight_preview;
+        let mut fast_drag = preferences.fast_indexed_drag();
+        let mut placement = !preferences.hide_asset_drop_preview;
+        ui.menu_button("Preview", |ui| {
+            ui.label("Viewport quality");
+            let scene = ui.radio_value(&mut lightweight, false, "Scene quality");
+            let reduced = ui.radio_value(&mut lightweight, true, "Reduced resolution")
+                .on_hover_text("Use a smaller render target and skip anti-aliasing while editing");
+            ui.separator();
+            let drag = ui.checkbox(&mut fast_drag, "Guide-only dragging")
+                .on_hover_text("Update the guide and Inspector during Move, Rotate, and Scale. Apply the scene view on release.");
+            let marker = ui.checkbox(&mut placement, "Asset placement preview");
+            if (scene.changed() || reduced.changed() || drag.changed() || marker.changed())
+                && let Err(error) = self.set_workspace_preview_options(lightweight, fast_drag, placement)
+            {
+                self.error = Some(format!("Viewport preferences: {error:#}"));
             }
         });
     }
@@ -388,6 +528,8 @@ impl Editor {
     fn transform_controls(&mut self, ui: &mut egui::Ui) {
         let current = self.transform_settings();
         let mut settings = current;
+        let sculpt = self.terrain_tools.enabled;
+        let mut clicked_transform = false;
         for tool in [
             TransformTool::Select,
             TransformTool::Move,
@@ -395,9 +537,27 @@ impl Editor {
             TransformTool::Scale,
         ] {
             let shortcut = self.keymap.shortcut(tool.action());
-            if tool_icons::button(ui, tool, settings.tool == tool, shortcut).clicked() {
+            if tool_icons::button(ui, tool, !sculpt && settings.tool == tool, shortcut).clicked() {
                 settings.tool = tool;
+                clicked_transform = true;
             }
+        }
+        if self.terrain().is_some() {
+            if tool_icons::sculpt_button(ui, sculpt).clicked() {
+                if let Err(error) = self.set_terrain_brush(!sculpt, None, None) {
+                    self.error = Some(format!("{error:#}"));
+                }
+                return;
+            }
+        } else if ui.button("Add terrain").clicked() {
+            if let Err(error) = self.add_terrain_for_sculpting() {
+                self.error = Some(format!("{error:#}"));
+            }
+            return;
+        }
+        if sculpt && !clicked_transform {
+            self.brush_controls(ui);
+            return;
         }
         if settings.tool != TransformTool::Select {
             ui.selectable_value(&mut settings.space, TransformSpace::World, "World");
@@ -448,7 +608,7 @@ impl Editor {
                 },
             );
         }
-        if settings != current
+        if (settings != current || sculpt && clicked_transform)
             && let Err(error) = self.set_transform_settings(settings)
         {
             self.error = Some(format!("{error:#}"));
@@ -464,22 +624,20 @@ impl Editor {
             self.interact_navigation(ui, response)?;
             return Ok(());
         }
-        if let Some(settings) = self.runtime_ui_preview() {
-            if response.clicked()
-                && let Some(point) = response.interact_pointer_pos()
-            {
-                let relative = (point - rect.min) / rect.size();
-                let result = self.pick_ui_widget([
-                    relative.x * settings.width as f32,
-                    relative.y * settings.height as f32,
-                ]);
-                if let Err(error) = result {
-                    self.error = Some(format!("Select widget: {error:#}"));
-                }
+        if self.terrain_tools.capturing() {
+            if self.terrain_brush_available(ui, response) {
+                self.interact_terrain_brush(ui, response)?;
             }
             return Ok(());
         }
-        if self.interact_asset_drop(ui, response)? || self.interact_navigation(ui, response)? {
+        if self.interact_model_file_drop(ui, response)?
+            || self.interact_prefab_drop(ui, response)?
+            || self.interact_asset_drop(ui, response)?
+            || self.interact_navigation(ui, response)?
+        {
+            return Ok(());
+        }
+        if self.interact_overlapping_selection(ui, response) {
             return Ok(());
         }
         let view = self
@@ -496,11 +654,17 @@ impl Editor {
                         gesture.target.authored.gizmo_basis(),
                         gesture.target.settings.tool,
                     ) {
-                        overlay.draw(
-                            &ui.painter().with_clip_rect(rect),
-                            None,
-                            Some(&gesture.drag),
-                        );
+                        let painter = ui.painter().with_clip_rect(rect);
+                        if gesture.preview.is_guide_only()
+                            && let Some(origin) = view.overlay(
+                                gesture.target.authored.pivot,
+                                gesture.target.authored.gizmo_basis(),
+                                gesture.target.settings.tool,
+                            )
+                        {
+                            overlay.draw_pending_move(&painter, &origin, super::theme::accent(ui));
+                        }
+                        overlay.draw(&painter, None, Some(&gesture.drag));
                     }
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
@@ -513,23 +677,8 @@ impl Editor {
             return Ok(());
         }
         if self.terrain_tools.enabled {
-            if response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-            }
-            if response.clicked_by(egui::PointerButton::Primary)
-                && ui.input(|input| !input.modifiers.alt)
-                && !ui.ctx().any_popup_open()
-                && let Some(pointer) = response.interact_pointer_pos()
-                && let Some(cursor) = render_pixel(rect, pointer)
-                && let Some([x, _, z]) = self
-                    .preview
-                    .as_ref()
-                    .and_then(|preview| preview.terrain_hit(cursor))
-            {
-                self.execute(EditCommand::SculptTerrain {
-                    scene: self.selected.clone(),
-                    brush: self.terrain_brush([x, z]),
-                });
+            if self.terrain_brush_available(ui, response) {
+                self.interact_terrain_brush(ui, response)?;
             }
             return Ok(());
         }
@@ -557,48 +706,6 @@ impl Editor {
         Ok(())
     }
 
-    fn interact_with_tool(
-        &mut self,
-        ui: &mut egui::Ui,
-        response: &egui::Response,
-        view: gizmo::View,
-    ) -> Result<bool> {
-        let target = self
-            .viewport_tools
-            .target
-            .as_ref()
-            .context("No transform target")?;
-        let tool = target.settings.tool;
-        let pivot = target.authored.pivot;
-        let basis = target.authored.gizmo_basis();
-        let Some(overlay) = view.overlay(pivot, basis, tool) else {
-            return Ok(false);
-        };
-        let hover = response.hover_pos();
-        if overlay.draw(&ui.painter().with_clip_rect(view.rect), hover, None) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        }
-        if response.drag_started_by(egui::PointerButton::Primary)
-            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
-            && overlay.hits(origin)
-        {
-            let drag = view
-                .begin(pivot, basis, tool, origin)
-                .context("The handle has no stable drag constraint from this view")?;
-            self.session.begin_transaction()?;
-            self.viewport_tools.gesture = Some(Gesture {
-                target: self.viewport_tools.target.take().expect("transform target"),
-                drag,
-                last_pointer: origin,
-            });
-            self.update_gesture(ui, response, view)?;
-            return Ok(true);
-        }
-        Ok(response
-            .interact_pointer_pos()
-            .is_some_and(|pointer| overlay.hits(pointer)))
-    }
-
     fn select_from_viewport(&mut self, cursor: [f64; 2], additive: bool) {
         let Some(frame) = self.preview.as_ref().and_then(Preview::authored_pick_frame) else {
             return;
@@ -607,13 +714,22 @@ impl Editor {
             return;
         };
         let hit = pick_authored_entity(&frame, scene, cursor);
+        self.select_viewport_entity(hit.map(str::to_owned).as_deref(), additive);
+    }
+
+    fn select_viewport_entity(&mut self, hit: Option<&str>, additive: bool) {
         if hit.is_none() && additive {
             return;
         }
+        let Some(scene) = scene_entities(&self.session, &self.selected) else {
+            return;
+        };
         if self
             .entities
             .select_entity(&self.selected, scene, hit, additive)
         {
+            self.viewport_tools.inspector_requested_by_pick =
+                hit.is_some() && self.entities.selected().is_some();
             self.status =
                 hit.map_or_else(|| "Selection cleared".into(), |id| format!("Selected {id}"));
             self.error = None;
@@ -634,17 +750,25 @@ impl Editor {
     }
 
     fn selection_target(&self) -> Result<SelectionTarget> {
-        let scene = scene_entities(&self.session, &self.selected)
-            .context("The scene has no authored entities")?;
         let active = self
             .entities
             .selected()
             .context("No active entity")?
             .to_owned();
         let members: Vec<_> = self.entities.selected_ids().map(str::to_owned).collect();
+        self.transform_target(active, members)
+    }
+
+    fn transform_target(&self, active: String, members: Vec<String>) -> Result<SelectionTarget> {
+        let scene = scene_entities(&self.session, &self.selected)
+            .context("The scene has no authored entities")?;
+        ensure!(
+            !members.iter().any(|id| scene.editor_state(id).locked),
+            "Transform target is locked"
+        );
         ensure!(
             !members.iter().any(|id| self.entities.is_hidden(id)),
-            "Show the selected entities before using the transform tool"
+            "Show the entities before using the transform tool"
         );
         let settings = self.transform_settings();
         let authored = transform::Target::new(scene, &active, &members, settings)?;
@@ -656,101 +780,6 @@ impl Editor {
             settings,
             authored,
         })
-    }
-
-    fn update_gesture(
-        &mut self,
-        ui: &mut egui::Ui,
-        response: &egui::Response,
-        view: gizmo::View,
-    ) -> Result<()> {
-        let gesture = self
-            .viewport_tools
-            .gesture
-            .as_mut()
-            .context("No transform gesture")?;
-        let (focused, canceled, pointer, down) = ui.input(|input| {
-            (
-                input.focused,
-                input.key_pressed(egui::Key::Escape),
-                input.pointer.interact_pos(),
-                input.pointer.primary_down(),
-            )
-        });
-        let released = response.drag_stopped_by(egui::PointerButton::Primary);
-        if !focused
-            || canceled
-            || (!down && !released)
-            || gesture.drag.view != view
-            || gesture.target.scene != self.selected
-            || !gesture.target.matches(&self.entities)
-        {
-            self.cancel_gesture();
-            return Ok(());
-        }
-        let pointer = pointer.context("Lost pointer capture")?;
-        if pointer != gesture.last_pointer {
-            let operation = gesture
-                .drag
-                .operation(pointer)
-                .context("Pointer moved outside the drag constraint")?;
-            let edit = gesture
-                .target
-                .authored
-                .prepare_gizmo(operation, gesture.target.settings.snap)?;
-            if gesture
-                .drag
-                .edit
-                .map_or_else(|| !edit.is_identity(), |previous| edit != previous)
-            {
-                let commands = gesture
-                    .target
-                    .authored
-                    .commands(&gesture.target.scene, edit)?;
-                self.session.preview_transaction(commands)?;
-                gesture.drag.edit = Some(edit);
-                self.restart_preview = Some(PreviewRestart::PreserveTick);
-                self.preview_pending = true;
-            }
-            gesture.last_pointer = pointer;
-        }
-        if released {
-            let tool = gesture.target.settings.tool;
-            let changed = self.session.commit_transaction()?;
-            self.viewport_tools.gesture = None;
-            if changed {
-                self.transform_committed(tool);
-            }
-        }
-        Ok(())
-    }
-
-    fn invalidate_transform_preview(&mut self) {
-        self.restart_preview = Some(PreviewRestart::PreserveTick);
-        self.preview_pending = true;
-    }
-
-    fn transform_committed(&mut self, tool: TransformTool) {
-        self.clear_recipe_preview();
-        self.refresh_entities(None);
-        self.status = format!("{} applied", tool.label());
-        self.error = None;
-    }
-
-    pub(super) fn cancel_viewport_gesture(&mut self) {
-        let Some(gesture) = self.viewport_tools.gesture.take() else {
-            return;
-        };
-        match self.session.cancel_transaction() {
-            Ok(()) => {
-                if gesture.drag.edit.is_some() {
-                    self.invalidate_transform_preview();
-                }
-                self.refresh_entities(None);
-                self.status = format!("{} canceled", gesture.target.settings.tool.label());
-            }
-            Err(error) => self.error = Some(format!("{error:#}")),
-        }
     }
 }
 
@@ -790,7 +819,7 @@ fn snap_controls(ui: &mut egui::Ui, snap: &mut SnapSettings) {
     }
 }
 
-fn render_pixel(rect: Rect, pointer: Pos2) -> Option<[f64; 2]> {
+pub(super) fn render_pixel(rect: Rect, pointer: Pos2) -> Option<[f64; 2]> {
     if rect.width() <= 0.0
         || rect.height() <= 0.0
         || !rect.contains(pointer)

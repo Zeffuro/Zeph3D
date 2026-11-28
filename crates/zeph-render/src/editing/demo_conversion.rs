@@ -116,12 +116,19 @@ fn candidate(project: &Project, index: usize, tick: u32) -> Result<(Scene, &'sta
         style: scene.style,
         projection: scene.projection,
         runtime_ui: scene.runtime_ui.clone(),
+        runtime_ui_mode: scene.runtime_ui_mode,
+        inherited_runtime_ui: scene.inherited_runtime_ui.clone(),
         hdr: scene.hdr.clone(),
         alpha_to_coverage: scene.alpha_to_coverage,
         material_anisotropy: scene.material_anisotropy,
         geometry: Geometry::Entities(entities),
     };
     candidate.validate()?;
+    if let Some(ui) = candidate.effective_runtime_ui()
+        && let Some(document) = project.runtime_ui(ui.document())
+    {
+        project.validate_scene_ui_binding(&candidate, ui, document)?;
+    }
     Ok((candidate, source, rate))
 }
 

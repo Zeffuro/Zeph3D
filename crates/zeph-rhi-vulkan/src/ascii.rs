@@ -18,8 +18,8 @@ pub(crate) const CELL_FORMAT: vk::SurfaceFormatKHR = vk::SurfaceFormatKHR {
     color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
 };
 
-pub(crate) fn cell_extent(extent: vk::Extent2D) -> vk::Extent2D {
-    let cells = ascii::grid(Extent {
+pub(crate) fn cell_extent(extent: vk::Extent2D, source: ascii::Source) -> vk::Extent2D {
+    let cells = source.grid(Extent {
         width: extent.width,
         height: extent.height,
     });
@@ -41,6 +41,7 @@ pub(crate) struct AsciiOutput<'a> {
     pub image: vk::Image,
     pub view: vk::ImageView,
     pub extent: vk::Extent2D,
+    pub format: vk::SurfaceFormatKHR,
     pub pass: &'a AsciiPass,
 }
 
@@ -49,6 +50,7 @@ impl AsciiPass {
         gpu: Rc<Gpu>,
         extent: vk::Extent2D,
         output: vk::Format,
+        source: ascii::Source,
         depth: Option<(vk::ImageView, AntiAliasing)>,
     ) -> Result<Self> {
         let cells = Image::new(
@@ -60,14 +62,16 @@ impl AsciiPass {
         )
         .context("create Vulkan ASCII cell color")?;
         let depth = depth.map(|(view, aa)| (view, aa == AntiAliasing::Msaa4x));
-        let binding = GlyphBinding::new(gpu.clone(), cells.view, depth)?;
-        let fragment = match (depth.map(|(_, msaa)| msaa), is_srgb(output)) {
-            (None, true) => c"fs_glyphs_srgb",
-            (None, false) => c"fs_glyphs_unorm",
-            (Some(false), true) => c"fs_depth_srgb",
-            (Some(false), false) => c"fs_depth_unorm",
-            (Some(true), true) => c"fs_depth_msaa_srgb",
-            (Some(true), false) => c"fs_depth_msaa_unorm",
+        let binding = GlyphBinding::new(gpu.clone(), cells.view, source, depth)?;
+        let fragment = match (source, depth.is_some_and(|(_, msaa)| msaa), is_srgb(output)) {
+            (ascii::Source::Color, _, true) => c"fs_glyphs_srgb",
+            (ascii::Source::Color, _, false) => c"fs_glyphs_unorm",
+            (ascii::Source::Contour, _, true) => c"fs_contour_srgb",
+            (ascii::Source::Contour, _, false) => c"fs_contour_unorm",
+            (ascii::Source::Depth, false, true) => c"fs_depth_srgb",
+            (ascii::Source::Depth, false, false) => c"fs_depth_unorm",
+            (ascii::Source::Depth, true, true) => c"fs_depth_msaa_srgb",
+            (ascii::Source::Depth, true, false) => c"fs_depth_msaa_unorm",
         };
         let pipeline = Pipeline::new(
             gpu,
@@ -88,11 +92,7 @@ impl AsciiPass {
             pipeline,
             binding,
             cells,
-            source: if depth.is_some() {
-                ascii::Source::Depth
-            } else {
-                ascii::Source::Color
-            },
+            source,
         })
     }
 
@@ -144,10 +144,11 @@ impl GlyphBinding {
     fn new(
         gpu: Rc<Gpu>,
         cells: vk::ImageView,
+        source: ascii::Source,
         depth: Option<(vk::ImageView, bool)>,
     ) -> Result<Self> {
         use vk::DescriptorType as Type;
-        let rows = ascii::glyph_uniform();
+        let rows = source.glyph_uniform();
         let glyphs = HostBuffer::new(
             gpu.clone(),
             size_of_val(&rows),

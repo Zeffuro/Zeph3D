@@ -81,7 +81,9 @@ impl RayShadows {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Lantern ray mask shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("ray_shadows/trace.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../shaders/lighting/ray_shadows/trace.wgsl").into(),
+            ),
         });
         let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -212,6 +214,7 @@ impl Lighting {
             return Ok(());
         };
         if self.targets.extent != ray.extent
+            || !lighting.vertices.is_empty()
             || !lighting.uses_ao()
             || !lighting.uses_local_shadows()
             || lighting.uniforms.settings[2] != 0.0
@@ -219,7 +222,7 @@ impl Lighting {
             ray.group = None;
             return Ok(());
         }
-        ray.prepare(device, queue, frame, &surface.depth, raster)
+        ray.prepare(device, queue, frame, surface.depth(), raster)
     }
 
     pub(crate) fn ray_shadows_active(&self) -> bool {
@@ -246,10 +249,14 @@ pub(super) fn lighting_source(ray: bool) -> Cow<'static, str> {
         return LIGHTING_SHADER.into();
     }
     let standard = "attenuation *= local_shadow_visibility(local, position, geometric);";
-    let augmented = "attenuation *= local_shadow_visibility(local, position, geometric) * lantern_ray_visibility(i, position);";
+    let augmented = "if lighting.local_light_count.y == 0u { attenuation *= local_shadow_visibility(local, position, geometric) * lantern_ray_visibility(i, position); }";
     let shader = LIGHTING_SHADER.replace(standard, augmented);
     assert_ne!(shader, LIGHTING_SHADER, "ray-shadow lighting hook");
-    format!("{shader}\n{}", include_str!("ray_shadows/shade.wgsl")).into()
+    format!(
+        "{shader}\n{}",
+        include_str!("../../shaders/lighting/ray_shadows/shade.wgsl")
+    )
+    .into()
 }
 
 fn compute_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {

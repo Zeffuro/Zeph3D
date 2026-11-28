@@ -42,7 +42,12 @@ fn skinned_visual_picker_and_playback_apply_to_the_selection() -> anyhow::Result
                     scene_id,
                     scene,
                     InspectorAssets {
+                        project: None,
+                        project_root: None,
                         meshes: &Default::default(),
+                        scripts: None,
+                        plugins: None,
+                        script_details: None,
                         materials: project.materials(),
                         extensions: None,
                         animation: Some(AnimationAssets {

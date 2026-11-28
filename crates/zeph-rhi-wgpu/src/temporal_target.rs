@@ -53,6 +53,7 @@ impl TemporalTarget {
             render,
             encoder,
             output,
+            None,
         )?;
         if let Some(timing) = timing {
             if let Some(lighting) = frame.lighting {

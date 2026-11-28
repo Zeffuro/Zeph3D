@@ -73,8 +73,8 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
     } else {
         canvas
     };
-    let mut output = if args.ascii == Some(zeph_rhi::ascii::Source::Depth) {
-        Offscreen::new_with_ascii_depth(args.backend, render_size, args.graphics)?
+    let mut output = if let Some(source) = args.ascii.filter(|_| !color_ascii) {
+        Offscreen::new_with_ascii_source(args.backend, render_size, args.graphics, source)?
     } else {
         Offscreen::for_args(args, render_size)?
     };

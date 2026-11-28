@@ -22,7 +22,7 @@ pub(super) fn install(
     stamp: Stamp,
 ) -> Result<Option<String>> {
     let assets = root.join("assets");
-    let _lock = lock_moves(&assets)?;
+    let _lock = lock_runtime_locations(&assets)?;
     let mut locations = RuntimeAssetDir::open(&assets)?;
     ensure!(
         locations.require(id)? == source,
@@ -74,7 +74,7 @@ fn unlink(path: &Path, stamp: Stamp) -> Result<()> {
     Ok(fs::remove_file(path)?)
 }
 
-fn lock_moves(assets: &Path) -> Result<File> {
+pub(super) fn lock_runtime_locations(assets: &Path) -> Result<File> {
     ensure!(
         assets.symlink_metadata()?.is_dir() && assets.canonicalize()? == assets,
         "Runtime assets must be in the ordinary project assets directory"
@@ -92,9 +92,9 @@ fn lock_moves(assets: &Path) -> Result<File> {
             check_regular(&path)?;
             open()?
         }
-        Err(error) => return Err(error).context("open runtime asset move lock"),
+        Err(error) => return Err(error).context("open runtime asset location lock"),
     };
     file.try_lock()
-        .context("Another runtime asset move is in progress")?;
+        .context("Another runtime asset change is in progress")?;
     Ok(file)
 }

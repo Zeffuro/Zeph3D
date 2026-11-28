@@ -17,7 +17,7 @@ pub use constraints::{
 pub use dim2::{BodyDesc2d, BodyState2d, HingeDesc2d, PhysicsWorld2d, RayHit2d, Shape2d};
 pub use dim3::{
     BodyDesc3d, BodyState3d, CharacterMotor3d, HingeDesc3d, MotorConfig3d, MotorIntent3d,
-    MotorState3d, PhysicsWorld3d, RayHit3d, Shape3d,
+    MotorState3d, PhysicsWorld3d, RayHit3d, Shape3d, sphere_cast_box,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

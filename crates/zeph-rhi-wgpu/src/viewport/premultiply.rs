@@ -35,7 +35,9 @@ pub(super) fn pipeline(device: &wgpu::Device) -> Result<wgpu::RenderPipeline> {
         || {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Viewport premultiplication shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("premultiply.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    include_str!("../../shaders/viewport/premultiply.wgsl").into(),
+                ),
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Viewport premultiplication pipeline"),

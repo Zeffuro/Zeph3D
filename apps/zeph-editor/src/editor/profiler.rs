@@ -3,24 +3,31 @@ use std::{
     cell::OnceCell,
     collections::{VecDeque, hash_map::RandomState},
     hash::BuildHasher,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use zeph_rhi::graph::CompiledGraph;
 
 mod console;
+mod destinations;
 mod memory;
 mod overview;
 mod render_graph;
 mod view;
 
+use destinations::LogLink;
+pub(super) use destinations::{LogLocation, LogTarget};
 pub(super) use memory::GpuMemorySample;
+
+#[cfg(test)]
+pub(super) use console::link_rect;
 
 #[cfg(test)]
 mod tests;
 
 const SAMPLE_CAPACITY: usize = 240;
+const FPS_WINDOW: Duration = Duration::from_secs(1);
 const LOG_CAPACITY: usize = 128;
 const LOG_MESSAGE_BYTES: usize = 2_048;
 const CPU_SCOPE: &str = "CPU viewport update";
@@ -47,6 +54,8 @@ pub(super) struct Submission {
     pub draw_calls: usize,
     pub vertices: Option<usize>,
     pub visibility_candidates: Option<usize>,
+    pub indexed_visibility: Option<zeph_rhi_wgpu::IndexedVisibility>,
+    pub authored_batching: Option<zeph_render::AuthoredBatching>,
     pub gpu_visibility: bool,
     pub gpu_visibility_sampled: bool,
     pub gpu_visible_instances: Option<u32>,
@@ -98,6 +107,10 @@ struct Log {
     overflow_hash: Option<u64>,
     #[serde(skip)]
     recorded: Instant,
+    #[serde(skip)]
+    wall_time: String,
+    #[serde(skip)]
+    links: Vec<LogLink>,
 }
 
 #[derive(Serialize)]
@@ -140,6 +153,7 @@ struct Snapshot<'a> {
     cpu_scope: &'static str,
     gpu_scope: &'static str,
     sample_count: usize,
+    viewport_fps: Option<f64>,
     log_count: usize,
     summary: &'a TimingSummary,
     samples: Vec<&'a Sample>,
@@ -151,6 +165,7 @@ struct Snapshot<'a> {
 struct PreviousMessage {
     prefix: String,
     overflow_hash: Option<u64>,
+    location: Option<LogLocation>,
 }
 
 pub(super) struct Profiler {
@@ -159,6 +174,7 @@ pub(super) struct Profiler {
     page: view::Page,
     next_id: u64,
     samples: VecDeque<Sample>,
+    frame_times: VecDeque<Instant>,
     summary: OnceCell<TimingSummary>,
     logs: VecDeque<Log>,
     console: console::Console,
@@ -176,6 +192,7 @@ impl Default for Profiler {
             page: view::Page::Overview,
             next_id: 0,
             samples: VecDeque::new(),
+            frame_times: VecDeque::new(),
             summary: OnceCell::new(),
             logs: VecDeque::new(),
             console: console::Console::default(),
@@ -195,12 +212,15 @@ impl Profiler {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
-            self.active = false;
+            self.set_active(false);
         }
     }
 
     pub fn set_active(&mut self, visible: bool) {
         self.active = self.enabled && visible;
+        if !self.active {
+            self.frame_times.clear();
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -214,6 +234,7 @@ impl Profiler {
 
     pub fn clear_samples(&mut self) {
         self.samples.clear();
+        self.frame_times.clear();
         self.summary.take();
         self.gpu_memory = None;
     }
@@ -223,6 +244,30 @@ impl Profiler {
             push_bounded(&mut self.samples, SAMPLE_CAPACITY, sample);
             self.summary.take();
         }
+    }
+
+    pub fn record_viewport_frame(&mut self, time: Instant) {
+        while self
+            .frame_times
+            .front()
+            .is_some_and(|first| time.duration_since(*first) >= FPS_WINDOW)
+        {
+            self.frame_times.pop_front();
+        }
+        push_bounded(&mut self.frame_times, SAMPLE_CAPACITY, time);
+    }
+
+    fn viewport_fps(&self, now: Instant) -> Option<(f64, Duration)> {
+        let last = *self.frame_times.back()?;
+        let expires = FPS_WINDOW.checked_sub(now.duration_since(last))?;
+        let elapsed = last.duration_since(*self.frame_times.front()?);
+        if elapsed.is_zero() || expires.is_zero() {
+            return None;
+        }
+        Some((
+            (self.frame_times.len() - 1) as f64 / elapsed.as_secs_f64(),
+            expires,
+        ))
     }
 
     pub fn apply_gpu(&mut self, id: u64, ns: f64) {
@@ -252,13 +297,19 @@ impl Profiler {
         }
     }
 
+    #[cfg(test)]
     pub fn note_status(&mut self, status: &str, error: Option<&str>) {
+        self.note_scene_status(status, error, None);
+    }
+
+    pub fn note_scene_status(&mut self, status: &str, error: Option<&str>, scene: Option<&str>) {
         note_message(
             &mut self.logs,
             &mut self.previous_status,
             &self.log_hasher,
             status,
             LogLevel::Status,
+            scene,
         );
         if let Some(error) = error {
             note_message(
@@ -267,6 +318,7 @@ impl Profiler {
                 &self.log_hasher,
                 error,
                 LogLevel::Error,
+                scene,
             );
         } else {
             self.previous_error = None;
@@ -282,7 +334,29 @@ impl Profiler {
         }) {
             return;
         }
-        push_log(&mut self.logs, LogLevel::Error, prefix, overflow_hash);
+        push_log(
+            &mut self.logs,
+            LogLevel::Error,
+            prefix,
+            overflow_hash,
+            Vec::new(),
+        );
+    }
+
+    pub fn note_linked_error(
+        &mut self,
+        message: &str,
+        targets: impl IntoIterator<Item = LogTarget>,
+    ) {
+        let (prefix, overflow_hash) = bound_message(message, &self.log_hasher);
+        let links = LogLink::for_message(prefix, targets);
+        push_log(
+            &mut self.logs,
+            LogLevel::Error,
+            prefix,
+            overflow_hash,
+            links,
+        );
     }
 
     pub fn inspect(
@@ -300,6 +374,7 @@ impl Profiler {
             cpu_scope: CPU_SCOPE,
             gpu_scope: GPU_SCOPE,
             sample_count: self.samples.len(),
+            viewport_fps: self.viewport_fps(Instant::now()).map(|(fps, _)| fps),
             log_count: self.logs.len(),
             summary: self.summary(),
             samples: self
@@ -341,18 +416,41 @@ fn note_message(
     hasher: &RandomState,
     message: &str,
     level: LogLevel,
+    scene: Option<&str>,
 ) {
     let (prefix, overflow_hash) = bound_message(message, hasher);
+    let target = scene.zip(LogLocation::message_references(prefix));
     if previous.as_ref().is_some_and(|previous| {
-        previous.prefix == prefix && previous.overflow_hash == overflow_hash
+        previous.prefix == prefix
+            && previous.overflow_hash == overflow_hash
+            && previous
+                .location
+                .as_ref()
+                .map(|location| location.scene.as_str())
+                == target.map(|(scene, _)| scene)
     }) {
         return;
     }
+    let location = target.map(|(scene, (entity, _))| LogLocation {
+        scene: scene.to_owned(),
+        entity: entity.to_owned(),
+    });
     *previous = Some(PreviousMessage {
         prefix: prefix.to_owned(),
         overflow_hash,
+        location: location.clone(),
     });
-    push_log(logs, level, prefix, overflow_hash);
+    let source = target
+        .and_then(|(_, (_, script))| script)
+        .and_then(|id| zeph_asset::AssetId::parse(id).ok());
+    let links = LogLink::for_message(
+        prefix,
+        location
+            .map(LogTarget::Entity)
+            .into_iter()
+            .chain(source.map(LogTarget::Script)),
+    );
+    push_log(logs, level, prefix, overflow_hash, links);
 }
 
 fn bound_message<'a>(message: &'a str, hasher: &RandomState) -> (&'a str, Option<u64>) {
@@ -361,7 +459,13 @@ fn bound_message<'a>(message: &'a str, hasher: &RandomState) -> (&'a str, Option
     (prefix, hash)
 }
 
-fn push_log(logs: &mut VecDeque<Log>, level: LogLevel, prefix: &str, overflow_hash: Option<u64>) {
+fn push_log(
+    logs: &mut VecDeque<Log>,
+    level: LogLevel,
+    prefix: &str,
+    overflow_hash: Option<u64>,
+    links: Vec<LogLink>,
+) {
     push_bounded(
         logs,
         LOG_CAPACITY,
@@ -371,6 +475,8 @@ fn push_log(logs: &mut VecDeque<Log>, level: LogLevel, prefix: &str, overflow_ha
             truncated: overflow_hash.is_some(),
             overflow_hash,
             recorded: Instant::now(),
+            wall_time: console::wall_time(),
+            links,
         },
     );
 }

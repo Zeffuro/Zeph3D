@@ -87,9 +87,14 @@ impl IndexedShadowCasters {
         let same_motion_slots = self
             .resident
             .as_ref()
-            .is_some_and(|old| old.same_motion_slots(resident));
+            .is_some_and(|old| old.same_motion_layout(resident));
         if new_resident {
-            if same_motion_slots {
+            if same_motion_slots
+                || self
+                    .resident
+                    .as_ref()
+                    .is_some_and(|old| can_refit_grouped_bounds(old, resident))
+            {
                 zeph_profile::scope!("indexed shadow tree refit");
                 self.tree.refit(instances);
             } else {
@@ -157,10 +162,14 @@ impl IndexedShadowCasters {
                     }
             };
             let local_partition = partition.filter(|_| local);
-            if all && local_partition.is_some() {
+            if all && (local_partition.is_some() || !resident.inactive_slots().is_empty()) {
                 self.selected.clear();
-                self.selected.extend(0..instances.len() as u32);
+                self.selected
+                    .extend(resident.active_slots().map(|slot| slot as u32));
                 all = false;
+            } else if !all && !resident.inactive_slots().is_empty() {
+                self.selected
+                    .retain(|&id| resident.slot_active(id as usize));
             }
             if all {
                 self.selected.clear();
@@ -229,6 +238,23 @@ impl IndexedShadowCasters {
             group_ranges: tile.groups.as_ref(),
         })
     }
+}
+
+fn can_refit_grouped_bounds(
+    old: &ResidentVisibilityInstances,
+    new: &ResidentVisibilityInstances,
+) -> bool {
+    let groups = old.group_ends();
+    // Repartition when a regroup or wider edit could leave poor spatial splits.
+    !groups.is_empty()
+        && groups == new.group_ends()
+        && old
+            .as_slice()
+            .iter()
+            .zip(new.as_slice())
+            .filter(|(old, new)| old.center_half_size != new.center_half_size)
+            .nth(1)
+            .is_none()
 }
 
 #[derive(Default)]

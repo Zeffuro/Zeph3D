@@ -5,7 +5,7 @@ use eframe::egui;
 use serde_json::{Value, json};
 use zeph_render::{MAX_RECIPE_PACKAGES, PackagePlan, RecipePackage, editing::EditCommand};
 
-use super::{ERROR, Editor};
+use super::Editor;
 
 pub(super) const INSTALL_RECIPE_PACKAGE: &str = "install_recipe_package";
 pub(super) const INSTALL_RECIPE_PACKAGES: &str = "install_recipe_packages";
@@ -164,7 +164,7 @@ impl Editor {
             let plans = match &preview.result {
                 Ok((_, plans)) => plans,
                 Err(error) => {
-                    ui.colored_label(ERROR, error);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                     return;
                 }
             };

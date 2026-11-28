@@ -11,9 +11,9 @@ use winit::{
     window::{Fullscreen, Window},
 };
 use zeph_render::{
-    PickTarget, Project, SceneRenderer, SceneTextureCache,
+    PickTarget, Project, SceneRenderer, SceneTextureCache, SceneUiAction,
     action_replay::RuntimeInput as RecordedInput,
-    settings::{Upscaling, WindowMode},
+    settings::{FrameGeneration, Upscaling, VSync, WindowMode},
 };
 use zeph_rhi::{AntiAliasing, Extent, FrameStatus, Options, ReflexMode, Renderer};
 
@@ -28,6 +28,7 @@ use crate::timings::{Mode, Run, Scopes, Timings};
 mod events;
 #[cfg(windows)]
 mod latency;
+mod pacing;
 mod recording;
 mod settings;
 mod stats;
@@ -46,6 +47,7 @@ pub(super) struct Player {
     recording: Option<LiveRecording>,
     settings: Option<settings::Screen>,
     suspended: bool,
+    pacer: pacing::Pacer,
     audio: LiveAudio,
     temporal: Option<History>,
     timings: Option<Timings>,
@@ -64,6 +66,7 @@ struct Output {
     clipboard: ui::Clipboard,
     renderer: Box<dyn Renderer>,
     upscaling: Upscaling,
+    presented_upscaling: Option<Upscaling>,
     window: Arc<Window>,
     occluded: bool,
     focused: bool,
@@ -120,6 +123,7 @@ impl Player {
             recording,
             settings,
             suspended: false,
+            pacer: pacing::Pacer::default(),
             audio,
             temporal,
             output: None,
@@ -138,7 +142,7 @@ impl Player {
     pub fn run_event_loop(&mut self) -> Result<()> {
         let mut builder = EventLoop::builder();
         #[cfg(windows)]
-        if self.args.reflex != ReflexMode::Off || self.args.upscaling() == Upscaling::DlssQuality {
+        if self.args.reflex() != ReflexMode::Off || self.args.upscaling().is_dlss() {
             self.latency.install(&mut builder);
         }
         builder.build()?.run_app(self)?;
@@ -256,22 +260,47 @@ impl Player {
         window: Arc<Window>,
         options: Options,
     ) -> Result<(zeph_rhi_wgpu::WgpuRenderer, Upscaling)> {
+        if self.args.uses_vulkan_upscaling() {
+            if let Some(renderer) = self.try_vulkan_dlss(window.clone(), options) {
+                return Ok((renderer, self.args.upscaling()));
+            }
+            return Ok((
+                zeph_rhi_wgpu::WgpuRenderer::new(window, options)?,
+                Upscaling::Off,
+            ));
+        }
         #[cfg(windows)]
         {
+            use zeph_rhi_wgpu::XessMode;
+
             let lighting = self.project.scenes[self.scene.scene_index()].is_lighting();
-            let dlss = lighting && self.args.upscaling() == Upscaling::DlssQuality;
+            let dlss = lighting.then(|| self.dlss_settings()).flatten();
             let fsr = lighting && self.args.upscaling() == Upscaling::FsrQuality;
-            let frame_generation = self.args.frame_generation
-                && dlss
-                && self.args.reflex != ReflexMode::Off
-                && self.args.window_mode() == WindowMode::Borderless;
-            if dlss || self.args.reflex != ReflexMode::Off {
-                match zeph_rhi_wgpu::WgpuRenderer::new_with_streamline(
+            let xess = if lighting && zeph_rhi_wgpu::direct3d12_backend_allowed() {
+                match self.args.upscaling() {
+                    Upscaling::XessQuality => Some(XessMode::Quality),
+                    Upscaling::XessBalanced => Some(XessMode::Balanced),
+                    Upscaling::XessPerformance => Some(XessMode::Performance),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let frame_generation = self.args.frame_generation() == FrameGeneration::On
+                && dlss.is_some()
+                && self.args.reflex() != ReflexMode::Off
+                && self
+                    .args
+                    .startup_settings()
+                    .is_some_and(|settings| settings.window_mode.value == WindowMode::Borderless);
+            if dlss.is_some() || self.args.reflex() != ReflexMode::Off {
+                match zeph_rhi_wgpu::WgpuRenderer::new_with_streamline_settings(
                     window.clone(),
                     options,
                     dlss,
-                    self.args.reflex,
+                    self.args.reflex(),
                     frame_generation,
+                    self.project.streamline_identity(),
                 ) {
                     Ok(mut renderer) => {
                         let upscaling = if fsr {
@@ -282,8 +311,16 @@ impl Player {
                                     Upscaling::Off
                                 }
                             }
+                        } else if let Some(mode) = xess {
+                            match renderer.enable_xess(mode, self.args.render_scale().percent()) {
+                                Ok(()) => self.args.upscaling(),
+                                Err(error) => {
+                                    eprintln!("XeSS unavailable: {error:#}");
+                                    Upscaling::Off
+                                }
+                            }
                         } else if renderer.dlss_enabled() {
-                            Upscaling::DlssQuality
+                            self.args.upscaling()
                         } else {
                             Upscaling::Off
                         };
@@ -298,11 +335,70 @@ impl Player {
                     Err(error) => eprintln!("FidelityFX unavailable: {error:#}"),
                 }
             }
+            if let Some(mode) = xess {
+                match zeph_rhi_wgpu::WgpuRenderer::new_with_xess(
+                    window.clone(),
+                    options,
+                    mode,
+                    self.args.render_scale().percent(),
+                ) {
+                    Ok(renderer) => return Ok((renderer, self.args.upscaling())),
+                    Err(error) => eprintln!("XeSS unavailable: {error:#}"),
+                }
+            }
         }
         Ok((
             zeph_rhi_wgpu::WgpuRenderer::new(window, options)?,
             Upscaling::Off,
         ))
+    }
+
+    fn try_vulkan_dlss(
+        &self,
+        _window: Arc<Window>,
+        _options: Options,
+    ) -> Option<zeph_rhi_wgpu::WgpuRenderer> {
+        #[cfg(windows)]
+        if self.args.ascii.is_none()
+            && self.project.scenes[self.scene.scene_index()].is_lighting()
+            && let Some(settings) = self.dlss_settings()
+        {
+            match zeph_rhi_wgpu::WgpuRenderer::new_with_vulkan_dlss_settings(
+                _window,
+                _options,
+                settings,
+                self.project.streamline_identity(),
+            ) {
+                Ok(renderer) => return Some(renderer),
+                Err(error) => eprintln!("Vulkan DLSS unavailable: {error:#}"),
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn dlss_settings(&self) -> Option<zeph_rhi_wgpu::DlssSettings> {
+        use zeph_render::settings::DlssModel;
+        use zeph_rhi_wgpu::{DlssMode, DlssModel as RuntimeModel, DlssSettings};
+
+        let mode = match self.args.upscaling() {
+            Upscaling::DlssQuality => DlssMode::Quality,
+            Upscaling::DlssBalanced => DlssMode::Balanced,
+            Upscaling::DlssPerformance => DlssMode::Performance,
+            _ => return None,
+        };
+        let resolved = self.args.startup_settings()?;
+        let model = match resolved.dlss_model.value {
+            DlssModel::Auto => RuntimeModel::Auto,
+            DlssModel::PresetJ => RuntimeModel::PresetJ,
+            DlssModel::PresetK => RuntimeModel::PresetK,
+            DlssModel::PresetM => RuntimeModel::PresetM,
+        };
+        Some(DlssSettings {
+            mode,
+            model,
+            requested_percent: resolved.render_scale.value.percent(),
+        })
     }
 
     fn open_window(&self, events: &ActiveEventLoop) -> Result<Output> {
@@ -337,7 +433,10 @@ impl Player {
                     let (renderer, upscaling) = self.open_wgpu(window.clone(), options)?;
                     (Box::new(renderer), upscaling)
                 }
-                (Backend::Vulkan, _) => {
+                (Backend::Vulkan, _) => 'vulkan: {
+                    if let Some(renderer) = self.try_vulkan_dlss(window.clone(), options) {
+                        break 'vulkan (Box::new(renderer), self.args.upscaling());
+                    }
                     #[cfg(any(target_os = "windows", target_os = "linux"))]
                     {
                         use zeph_rhi_vulkan::VulkanRenderer;
@@ -368,28 +467,53 @@ impl Player {
             crate::offscreen::report_anti_aliasing(options.anti_aliasing, effective);
             effective.as_str()
         };
-        if self.args.upscaling() != Upscaling::Off {
+        let requested_upscaling = self.args.upscaling();
+        if requested_upscaling.is_xess() {
+            println!(
+                "Upscaling requested={} configured={}",
+                requested_upscaling.as_str(),
+                upscaling.as_str()
+            );
+        } else if requested_upscaling != Upscaling::Off {
             println!(
                 "Upscaling requested={} effective={}",
-                self.args.upscaling().as_str(),
+                requested_upscaling.as_str(),
                 upscaling.as_str()
             );
         }
-        if self.args.reflex != ReflexMode::Off {
+        if self.args.reflex() != ReflexMode::Off {
             println!(
                 "Reflex requested={} effective={}",
-                self.args.reflex.as_str(),
+                self.args.reflex().as_str(),
                 renderer.reflex_mode().as_str()
             );
         }
-        if self.args.frame_generation {
+        if self.args.frame_generation() == FrameGeneration::On {
             let available = renderer.generated_frames().is_some();
-            println!("Frame Generation requested=on available={available}");
+            println!(
+                "Frame Generation requested={} available={available}",
+                self.args.frame_generation().as_str()
+            );
             if !available {
                 eprintln!(
-                    "Frame Generation requires supported Direct3D 12 hardware, a borderless window, DLSS Quality and Reflex On or Boost"
+                    "Frame Generation requires supported Direct3D 12 hardware, a borderless window, DLSS and Reflex On or Boost"
                 );
             }
+        }
+        renderer.set_vsync(self.args.vsync() == VSync::On);
+        println!(
+            "Frame limit={} | VSync={}",
+            self.args.frame_limit().label(),
+            if renderer.vsync_enabled() {
+                "On"
+            } else {
+                "Off"
+            },
+        );
+        if self.args.vsync() == VSync::Off
+            && let Some(reason) = renderer.vsync_off_unavailable()
+        {
+            eprintln!("VSync Off unavailable: {reason}");
         }
         let textures = self.upload_textures(renderer.as_mut())?;
         println!(
@@ -405,6 +529,7 @@ impl Player {
             clipboard: ui::Clipboard::default(),
             renderer,
             upscaling,
+            presented_upscaling: None,
             window,
             occluded: false,
             focused,
@@ -417,9 +542,11 @@ impl Player {
     }
 
     fn redraw(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if self.suspended {
+        let frame_started = Instant::now();
+        if self.suspended || !self.pacer.ready(frame_started) {
             return Ok(());
         }
+        self.pacer.clear();
         let output = self.output.as_mut().context("window has no renderer")?;
         if output.occluded || output.window.is_minimized().unwrap_or(false) {
             if let Some(history) = &mut self.temporal {
@@ -443,11 +570,6 @@ impl Player {
             ui::clear_pointers(&mut self.scene);
             return Ok(());
         }
-        #[cfg(not(windows))]
-        let latency = Default::default();
-        #[cfg(windows)]
-        let latency = self.latency.take();
-        output.renderer.begin_latency_frame(latency)?;
         self.stats.sync(
             output.renderer.as_mut(),
             extent,
@@ -471,14 +593,32 @@ impl Player {
                     true
                 }
             };
+        self.scene.dispatch_gameplay_ui_actions()?;
+        let actions = self
+            .scene
+            .menu_mut()
+            .map_or_else(Vec::new, |menu| menu.drain_host_actions());
+        if let Some(action) = actions.iter().find_map(|(layer, id)| {
+            SceneUiAction::active(id.as_str(), *layer, self.scene.menu()?.ui().layer())
+        }) {
+            match action {
+                SceneUiAction::Start(target) => {
+                    let index = self.project.scene_index(Some(target))?;
+                    return self.switch_scene(index);
+                }
+                SceneUiAction::Quit => {
+                    events.exit();
+                    return Ok(());
+                }
+            }
+        }
         if let Some(settings) = &mut self.settings {
-            settings.set_effective_upscaling(output.upscaling);
             settings.update(
+                &actions,
                 &mut self.args,
                 &self.project,
                 &mut self.scene,
-                &output.window,
-                output.renderer.as_ref(),
+                output,
                 Instant::now(),
             )?;
             if extent != as_extent(output.window.inner_size()) {
@@ -486,8 +626,27 @@ impl Player {
                 return Ok(());
             }
         }
-        let menu_paused = self.scene.menu().is_some_and(|menu| menu.is_paused());
-        self.clock.set_menu_paused(menu_paused);
+        #[cfg(not(windows))]
+        let latency = Default::default();
+        #[cfg(windows)]
+        let latency = self.latency.take();
+        output.renderer.begin_latency_frame(latency)?;
+        let menu = self.scene.menu();
+        let vsync = self
+            .settings
+            .as_ref()
+            .and_then(settings::Screen::trial_vsync)
+            .unwrap_or_else(|| self.args.vsync());
+        output.renderer.set_vsync(vsync == VSync::On);
+        let menu_paused = menu.is_some_and(|menu| menu.is_paused());
+        output.renderer.set_frame_generation_allowed(
+            !menu.is_some_and(|menu| menu.ui().layer() != zeph_ui::Layer::Hud),
+        );
+        let pause_time = self
+            .scene
+            .requires_input_tick_simulation()
+            .then(|| self.scene.simulation_elapsed());
+        self.clock.set_menu_paused(menu_paused, pause_time);
         let camera = self
             .camera_path
             .as_ref()
@@ -574,7 +733,7 @@ impl Player {
         );
         if let FrameStatus::Presented { gpu_ns } = status {
             if let Some(settings) = &mut self.settings {
-                settings.mark_presented(&output.window, extent);
+                settings.mark_presented(&output.window, extent, output.renderer.vsync_enabled());
             }
             let presented_at = started.map(|_| Instant::now());
             if self.stats.enabled {
@@ -589,12 +748,21 @@ impl Player {
                     output.renderer.anti_aliasing(),
                 );
             }
+            let upscaling = if output.renderer.upscaling_active() {
+                output.upscaling
+            } else {
+                Upscaling::Off
+            };
+            let requested_upscaling = self.args.upscaling();
+            if requested_upscaling.is_xess() && output.presented_upscaling != Some(upscaling) {
+                println!(
+                    "Upscaling requested={} effective={}",
+                    requested_upscaling.as_str(),
+                    upscaling.as_str()
+                );
+                output.presented_upscaling = Some(upscaling);
+            }
             if let Some((timings, started)) = self.timings.as_mut().zip(started) {
-                let upscaling = if output.renderer.upscaling_active() {
-                    output.upscaling
-                } else {
-                    Upscaling::Off
-                };
                 timings.observe_upscaling(upscaling)?;
                 let presented_at = presented_at.unwrap();
                 let mut scopes = Scopes::scene(
@@ -646,7 +814,10 @@ impl Player {
             }
             events.exit();
         } else {
-            output.window.request_redraw();
+            self.pacer.schedule(frame_started, self.args.frame_limit());
+            if self.pacer.ready(Instant::now()) {
+                output.window.request_redraw();
+            }
         }
         Ok(())
     }
@@ -671,8 +842,9 @@ impl Player {
             eprintln!("Scene switch canceled: {error:#}");
             return Ok(());
         }
-        let next = next?;
+        let mut next = next?;
         let input = LiveInput::new(self.project.input_map(), next.has_duel())?;
+        next.continue_gameplay_from(&self.scene);
         self.scene = next;
         self.settings = settings::Screen::for_scene(&self.args, &self.project, &mut self.scene);
         self.invalidate_temporal();
@@ -892,10 +1064,13 @@ impl Animation {
         self.sync();
     }
 
-    fn set_menu_paused(&mut self, paused: bool) {
+    fn set_menu_paused(&mut self, paused: bool, simulated: Option<Duration>) {
         if self.menu_paused != paused {
             self.menu_paused = paused;
             self.sync();
+            if paused && let Some(elapsed) = simulated {
+                self.elapsed = elapsed;
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use eframe::egui;
@@ -134,11 +134,17 @@ impl Editor {
         let Some(submission) = preview.take_submission() else {
             return;
         };
+        self.profiler.record_viewport_frame(Instant::now());
         let tick = self
             .play
             .session
             .as_ref()
             .map_or_else(|| preview.tick(), |session| session.tick);
+        let renderer = if let Some(session) = &self.play.session {
+            Some(&session.renderer)
+        } else {
+            preview.scene_renderer()
+        };
         self.profiler.record(Sample {
             id,
             viewport_cpu_ns: elapsed.as_nanos().try_into().unwrap_or(u64::MAX),
@@ -150,6 +156,8 @@ impl Editor {
                 draw_calls: submission.draw_calls,
                 vertices: submission.vertices,
                 visibility_candidates: submission.visibility_candidates,
+                indexed_visibility: submission.indexed_visibility,
+                authored_batching: renderer.and_then(zeph_render::SceneRenderer::authored_batching),
                 gpu_visibility: submission.gpu_visibility,
                 gpu_visibility_sampled: submission.gpu_visibility_sampled,
                 gpu_visible_instances: None,

@@ -8,10 +8,13 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use egui_dock::{DockState, Node, NodeIndex, TabIndex, Tree};
 use serde::{Deserialize, Serialize};
+use zeph_editor::extensions::PanelId;
 
 const FILE_NAME: &str = ".zeph-editor-layout.json";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 16 * 1024;
+// The dock tree uses heap indices. Keep the previous depth bound from unique built-in tabs.
+const MAX_LAYOUT_DEPTH: usize = Panel::ALL.len() - 1;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,16 +28,22 @@ pub(super) enum Panel {
     Input,
     RuntimeUi,
     Inspector,
+    EditHistory,
     Console,
     Profiler,
     Preferences,
     ProjectSettings,
     SceneSettings,
     ExtensionTools,
+    SourceControl,
+    GitHistory,
+    GitDiff,
+    ScriptEditor,
+    Plugin(PanelId),
 }
 
 impl Panel {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 20] = [
         Self::Viewport,
         Self::Hierarchy,
         Self::Project,
@@ -44,12 +53,17 @@ impl Panel {
         Self::Input,
         Self::RuntimeUi,
         Self::Inspector,
+        Self::EditHistory,
         Self::Console,
         Self::Profiler,
         Self::ProjectSettings,
         Self::SceneSettings,
         Self::Preferences,
         Self::ExtensionTools,
+        Self::SourceControl,
+        Self::GitHistory,
+        Self::GitDiff,
+        Self::ScriptEditor,
     ];
 
     pub fn label(self) -> &'static str {
@@ -63,12 +77,18 @@ impl Panel {
             Self::Input => "Input",
             Self::RuntimeUi => "Runtime UI",
             Self::Inspector => "Inspector",
+            Self::EditHistory => "Edit History",
             Self::Console => "Console",
             Self::Profiler => "Profiler",
             Self::Preferences => "Editor Preferences",
             Self::ProjectSettings => "Project Settings",
             Self::SceneSettings => "Scene Settings",
-            Self::ExtensionTools => "Extension panels",
+            Self::ExtensionTools => "Plugin Tools",
+            Self::SourceControl => "Commit",
+            Self::GitHistory => "Git History",
+            Self::GitDiff => "Git Diff",
+            Self::ScriptEditor => "Scripts",
+            Self::Plugin(_) => "Plugin Panel",
         }
     }
 }
@@ -90,15 +110,21 @@ impl Layout {
         };
         let saved = Some(LayoutFile::snapshot(&docks));
         let file_invalid = error.is_some();
-        (
-            Self {
-                docks,
-                path,
-                saved,
-                file_invalid,
-            },
-            error,
-        )
+        let mut layout = Self {
+            docks,
+            path,
+            saved,
+            file_invalid,
+        };
+        if layout.panel_visible(Panel::RuntimeUi) {
+            let active = layout.panel_active(Panel::RuntimeUi);
+            layout.set_panel_visible(Panel::Inspector, true);
+            layout.set_panel_visible(Panel::RuntimeUi, false);
+            if active {
+                let _ = layout.activate_panel(Panel::Inspector);
+            }
+        }
+        (layout, error)
     }
 
     pub fn reset(&mut self) {
@@ -116,6 +142,32 @@ impl Layout {
         self.docks.find_tab(&panel).is_some_and(|path| {
             matches!(&self.docks[path.node_path()], Node::Leaf(leaf) if leaf.active == path.tab)
         })
+    }
+
+    pub fn plugin_panels(&self) -> impl Iterator<Item = PanelId> + '_ {
+        self.docks.iter_all_tabs().filter_map(|(_, panel)| {
+            if let Panel::Plugin(id) = *panel {
+                Some(id)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn show_inspector_over_scene_settings(&mut self) -> Result<bool> {
+        if !self.panel_active(Panel::SceneSettings) {
+            return Ok(false);
+        }
+        let settings = self.docks.find_tab(&Panel::SceneSettings);
+        let inspector = self.docks.find_tab(&Panel::Inspector);
+        if !settings
+            .zip(inspector)
+            .is_some_and(|(settings, inspector)| settings.node_path() == inspector.node_path())
+        {
+            return Ok(false);
+        }
+        self.activate_panel(Panel::Inspector)?;
+        Ok(true)
     }
 
     pub fn activate_panel(&mut self, panel: Panel) -> Result<()> {
@@ -137,12 +189,26 @@ impl Layout {
             }
             (None, true) => {
                 let beside = match panel {
-                    Panel::RuntimeUi | Panel::SceneSettings => {
+                    Panel::RuntimeUi | Panel::SceneSettings | Panel::EditHistory => {
                         self.docks.find_tab(&Panel::Inspector)
                     }
-                    Panel::ProjectSettings | Panel::Preferences => {
+                    Panel::GitDiff => self
+                        .docks
+                        .find_tab(&Panel::Inspector)
+                        .or_else(|| self.docks.find_tab(&Panel::RuntimeUi))
+                        .or_else(|| self.docks.find_tab(&Panel::Export)),
+                    Panel::ProjectSettings | Panel::Preferences | Panel::ScriptEditor => {
                         self.docks.find_tab(&Panel::Viewport)
                     }
+                    Panel::SourceControl => self
+                        .docks
+                        .find_tab(&Panel::Hierarchy)
+                        .or_else(|| self.docks.find_tab(&Panel::Assets)),
+                    Panel::GitHistory => self
+                        .docks
+                        .find_tab(&Panel::SourceControl)
+                        .or_else(|| self.docks.find_tab(&Panel::Hierarchy))
+                        .or_else(|| self.docks.find_tab(&Panel::Viewport)),
                     Panel::Project => self
                         .docks
                         .find_tab(&Panel::Assets)
@@ -178,14 +244,20 @@ impl Layout {
         if self.saved.as_ref() == Some(&current) {
             return Ok(false);
         }
+        current.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(&current)?;
+        bytes.push(b'\n');
+        ensure!(
+            bytes.len() as u64 <= MAX_FILE_BYTES,
+            "layout file is too large"
+        );
         let parent = self
             .path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut file, &current)?;
-        file.write_all(b"\n")?;
+        file.write_all(&bytes)?;
         file.as_file().sync_all()?;
         file.persist(&self.path)
             .with_context(|| format!("install layout {}", self.path.display()))?;
@@ -203,12 +275,8 @@ fn default_docks() -> DockState<Panel> {
         0.88,
         vec![Panel::Console, Panel::Profiler],
     );
-    let [work, _] = tree.split_right(
-        work,
-        0.78,
-        vec![Panel::Inspector, Panel::Export, Panel::RuntimeUi],
-    );
-    let [_, sidebar] = tree.split_left(work, 0.24, vec![Panel::Hierarchy]);
+    let [work, _] = tree.split_right(work, 0.78, vec![Panel::Inspector]);
+    let [_, sidebar] = tree.split_left(work, 0.24, vec![Panel::Hierarchy, Panel::SourceControl]);
     tree.split_below(
         sidebar,
         0.58,
@@ -271,7 +339,7 @@ impl LayoutFile {
             self.version
         );
         if let Some(root) = &self.root {
-            root.validate(&mut HashSet::new())?;
+            root.validate(&mut HashSet::new(), 0)?;
         }
         Ok(())
     }
@@ -297,7 +365,11 @@ impl LayoutFile {
 }
 
 impl LayoutNode {
-    fn validate(&self, seen: &mut HashSet<Panel>) -> Result<()> {
+    fn validate(&self, seen: &mut HashSet<Panel>, depth: usize) -> Result<()> {
+        ensure!(
+            depth <= MAX_LAYOUT_DEPTH,
+            "layout splits are too deeply nested"
+        );
         match self {
             Self::Tabs { panels, active } => {
                 ensure!(*active < panels.len(), "invalid active layout panel");
@@ -316,8 +388,8 @@ impl LayoutNode {
                     (0.0..=1.0).contains(fraction),
                     "invalid layout split fraction"
                 );
-                first.validate(seen)?;
-                second.validate(seen)?;
+                first.validate(seen, depth + 1)?;
+                second.validate(seen, depth + 1)?;
             }
         }
         Ok(())
@@ -404,8 +476,169 @@ mod tests {
         );
         assert!(matches!(
             &tree[work.left().left().left()],
-            Node::Leaf(leaf) if leaf.tabs == [Panel::Hierarchy]
+            Node::Leaf(leaf) if leaf.tabs == [Panel::Hierarchy, Panel::SourceControl]
         ));
+    }
+
+    #[test]
+    fn git_diff_opens_beside_inspector_and_commit_keeps_its_saved_identifier() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut layout, _) = Layout::load(root.path());
+        assert!(!layout.panel_visible(Panel::GitDiff));
+        layout.activate_panel(Panel::SourceControl)?;
+        layout.activate_panel(Panel::GitDiff)?;
+        assert_eq!(
+            layout.docks.find_tab(&Panel::GitDiff).unwrap().node_path(),
+            layout
+                .docks
+                .find_tab(&Panel::Inspector)
+                .unwrap()
+                .node_path()
+        );
+        assert!(layout.panel_active(Panel::SourceControl));
+        assert!(layout.panel_active(Panel::GitDiff));
+        assert_eq!(
+            serde_json::to_value(Panel::SourceControl)?,
+            "source_control"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn edit_history_round_trips_as_an_active_dock_tab() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut layout, _) = Layout::load(root.path());
+        assert!(!layout.panel_visible(Panel::EditHistory));
+        layout.activate_panel(Panel::EditHistory)?;
+        assert_eq!(serde_json::to_value(Panel::EditHistory)?, "edit_history");
+        assert!(layout.save_if_changed()?);
+
+        let (loaded, error) = Layout::load(root.path());
+        assert!(error.is_none());
+        assert!(loaded.panel_active(Panel::EditHistory));
+        assert_eq!(loaded.snapshot()?, layout.snapshot()?);
+        Ok(())
+    }
+
+    #[test]
+    fn named_plugin_tabs_round_trip_in_separate_docks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut layout, _) = Layout::load(root.path());
+        let marker = PanelId::new("owner/marker").unwrap();
+        let report = PanelId::new("other/report").unwrap();
+        assert!(layout.plugin_panels().next().is_none());
+        assert_eq!(
+            serde_json::to_value(Panel::Plugin(marker))?,
+            serde_json::json!({"plugin": "owner/marker"})
+        );
+        assert_eq!(
+            serde_json::to_value(Panel::ExtensionTools)?,
+            "extension_tools"
+        );
+
+        layout.activate_panel(Panel::ExtensionTools)?;
+        layout.activate_panel(Panel::Plugin(marker))?;
+        let inspector = layout.docks.find_tab(&Panel::Inspector).unwrap();
+        layout.docks.main_surface_mut().split_below(
+            inspector.node_path().node,
+            0.6,
+            vec![Panel::Plugin(report)],
+        );
+        assert!(layout.save_if_changed()?);
+
+        let (mut loaded, error) = Layout::load(root.path());
+        assert!(error.is_none());
+        assert_eq!(loaded.snapshot()?, layout.snapshot()?);
+        assert_eq!(
+            loaded.plugin_panels().collect::<HashSet<_>>(),
+            HashSet::from([marker, report])
+        );
+        assert!(loaded.panel_active(Panel::Plugin(marker)));
+        assert!(loaded.panel_active(Panel::Plugin(report)));
+
+        loaded.set_panel_visible(Panel::Plugin(marker), false);
+        assert_eq!(loaded.plugin_panels().collect::<Vec<_>>(), [report]);
+        assert!(loaded.panel_visible(Panel::ExtensionTools));
+        assert!(loaded.panel_visible(Panel::Inspector));
+        loaded.reset();
+        assert!(loaded.plugin_panels().next().is_none());
+        assert!(loaded.panel_active(Panel::Viewport));
+        Ok(())
+    }
+
+    #[test]
+    fn unique_plugin_ids_cannot_exceed_the_layout_depth_bound() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut layout, _) = Layout::load(root.path());
+        let original = layout.snapshot()?;
+        let mut node = serde_json::json!({"kind": "tabs", "panels": ["viewport"], "active": 0});
+        for index in 0..=MAX_LAYOUT_DEPTH {
+            node = serde_json::json!({
+                "kind": "split", "axis": "vertical", "fraction": 0.5,
+                "first": node,
+                "second": {"kind": "tabs", "panels": [{"plugin": format!("owner/p{index}")}], "active": 0}
+            });
+        }
+        let error = layout
+            .apply_snapshot(serde_json::json!({"version": VERSION, "root": node}))
+            .unwrap_err();
+        assert!(error.to_string().contains("too deeply nested"));
+        assert_eq!(layout.snapshot()?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_plugin_layout_preserves_the_previous_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut layout, _) = Layout::load(root.path());
+        layout.activate_panel(Panel::ExtensionTools)?;
+        assert!(layout.save_if_changed()?);
+        let previous = std::fs::read(&layout.path)?;
+        let node = layout
+            .docks
+            .find_tab(&Panel::ExtensionTools)
+            .unwrap()
+            .node_path();
+        for index in 0..512 {
+            let id = PanelId::new(&format!("owner/p{index}")).unwrap();
+            layout.docks[node].append_tab(Panel::Plugin(id));
+        }
+        assert!(
+            layout
+                .save_if_changed()
+                .unwrap_err()
+                .to_string()
+                .contains("layout file is too large")
+        );
+        assert_eq!(std::fs::read(&layout.path)?, previous);
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_pick_switches_only_scene_settings_sharing_the_inspector_dock() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut layout, _) = Layout::load(root.path());
+        layout.activate_panel(Panel::SceneSettings)?;
+        assert!(layout.show_inspector_over_scene_settings()?);
+        assert!(layout.panel_active(Panel::Inspector));
+        assert!(!layout.show_inspector_over_scene_settings()?);
+
+        layout.activate_panel(Panel::EditHistory)?;
+        assert!(!layout.show_inspector_over_scene_settings()?);
+        assert!(layout.panel_active(Panel::EditHistory));
+
+        layout.set_panel_visible(Panel::SceneSettings, false);
+        let inspector = layout.docks.find_tab(&Panel::Inspector).unwrap();
+        layout.docks.main_surface_mut().split_below(
+            inspector.node_path().node,
+            0.5,
+            vec![Panel::SceneSettings],
+        );
+        assert!(layout.panel_active(Panel::SceneSettings));
+        assert!(!layout.show_inspector_over_scene_settings()?);
+        assert!(layout.panel_active(Panel::SceneSettings));
+        assert!(layout.panel_active(Panel::EditHistory));
+        Ok(())
     }
 
     #[test]

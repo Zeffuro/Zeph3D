@@ -7,7 +7,28 @@ use crate::{
     Project, prefab::ResolvedPrefabLibrary, project_meshes::PendingEntityAssets,
 };
 
-use super::{Change, EditCommand, entities};
+use super::{Change, EditCommand, EditSession, entities};
+
+impl EditSession {
+    pub fn prefab_for_placement(
+        &self,
+        scene: &str,
+        targets: &[String],
+    ) -> Result<PrefabDefinition> {
+        let (_, scene) = authored(self.project(), scene)?;
+        let mut prefab = capture(scene, targets)?;
+        let mut roots = prefab
+            .entities
+            .iter_mut()
+            .filter(|entity| entity.parent.is_none());
+        if let Some(root) = roots.next()
+            && roots.next().is_none()
+        {
+            root.transform.translation = [0.0; 3];
+        }
+        Ok(prefab)
+    }
+}
 
 pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Change> {
     match command {
@@ -93,13 +114,14 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
                     .components
                     .values()
                     .flatten()
-                    .filter_map(|record| record.shared_visual_source())
+                    .flat_map(|record| record.entity_references())
                 {
+                    let target = reference.target;
                     ensure!(
                         source
-                            .prefab_member(reference)
+                            .prefab_member(target)
                             .is_some_and(|member| member.anchor == instance.anchor),
-                        "Shared Visual source {reference:?} is outside instance {:?}. Clear it before applying overrides.",
+                        "{reference} {target:?} is outside instance {:?}. Clear it before applying overrides.",
                         instance.anchor
                     );
                 }

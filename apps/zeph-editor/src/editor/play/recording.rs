@@ -100,7 +100,7 @@ impl Editor {
             {
                 ui.label(error);
             } else {
-                ui.label(format!("Recording · {} ticks", session.tick));
+                ui.label(format!("Recording, {} ticks", session.tick));
             }
             if ui.button("Stop Play").clicked()
                 && let Err(error) = self.change_play(Command::Stop)
@@ -116,7 +116,7 @@ impl Editor {
         }
         if let Some(recording) = &self.play.last_recording {
             ui.label(format!(
-                "{} · {} recorded ticks",
+                "{}, {} recorded ticks",
                 recording.scene(),
                 recording.ticks
             ));

@@ -27,7 +27,12 @@ fn indexed_ray_shadow_mask_uses_surface_depth_before_lighting() {
     let make_plan = |mode, layers, weighted, ray_shadows| {
         cached_plan(
             FrameOutput::Readback,
-            (false, true, true),
+            LightingEffects {
+                bloom: false,
+                ao: true,
+                local_shadows: true,
+                opaque_ao_depth: false,
+            },
             mode,
             LightingInputs::for_frame(frame, None),
             IndexedFrameInputs {

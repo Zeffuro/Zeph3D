@@ -120,6 +120,7 @@ pub(super) fn geometry(
             end: indices.len() as u32,
             kind: SurfaceKind::Material(materials.len()),
             separate_uvs: true,
+            indexed_solid: false,
         });
         materials.push(surface);
     }

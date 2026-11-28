@@ -10,21 +10,27 @@ use crate::{
 use super::AuthoredIndexed;
 
 impl AuthoredIndexed {
-    pub(crate) fn pick(&self, camera: View, extent: Extent, cursor: [f64; 2]) -> Option<EntityId> {
+    pub(crate) fn visit_hits(
+        &self,
+        camera: View,
+        extent: Extent,
+        cursor: [f64; 2],
+        mut hit: impl FnMut(EntityId, f32),
+    ) -> Option<()> {
         let ndc = cursor_ndc(extent, cursor)?;
         let inverse = camera.clip.as_dmat4().inverse();
         let origin = unproject(inverse, ndc, 1.0)?;
         let direction = unproject(inverse, ndc, 0.5)? - origin;
         let indices = self.mesh.wide_indices()?;
-        let vertices = self.mesh.material_vertices()?;
-        let mut best = 0.0;
-        let mut entity = None;
+        let mut vertex = self.mesh.material_vertex_reader()?;
         let eye = camera
             .eye
             .extend(if camera.orthographic { 0.0 } else { 1.0 })
             .to_array();
         for pick in &self.picks {
-            if !self.instances.camera_distance_visible(pick.slot, &eye) {
+            if !self.instances.slot_active(pick.slot)
+                || !self.instances.camera_distance_visible(pick.slot, &eye)
+            {
                 continue;
             }
             let [x, y, z, half] = self.instances.as_slice()[pick.slot].center_half_size;
@@ -32,11 +38,11 @@ impl AuthoredIndexed {
             if !hits_box(origin, direction, center.as_dvec3(), f64::from(half)) {
                 continue;
             }
+            let mut best = 0.0;
             for triangle in indices[pick.indices.clone()].as_chunks::<3>().0 {
-                let points = triangle.map(|index| {
-                    center + Vec3::from_array(vertices[index as usize].position) * half
-                });
-                if vertices[triangle[0] as usize].surface[3] == 1.0 && !camera.front_face(points) {
+                let points = triangle
+                    .map(|index| center + Vec3::from_array(vertex(index as usize).position) * half);
+                if vertex(triangle[0] as usize).surface[3] == 1.0 && !camera.front_face(points) {
                     continue;
                 }
                 if let Some(depth) =
@@ -44,11 +50,13 @@ impl AuthoredIndexed {
                     && depth > best
                 {
                     best = depth;
-                    entity = Some(pick.entity);
                 }
             }
+            if best > 0.0 {
+                hit(pick.entity, best);
+            }
         }
-        entity
+        Some(())
     }
 }
 

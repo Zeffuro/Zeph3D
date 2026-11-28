@@ -6,13 +6,14 @@ use zeph_rhi::MAX_VERTICES;
 use zeph_scene::{
     LocalTransform, Runtime, Visual,
     physics::{
-        BodyDesc2d, BodyDesc3d, BodyKind, CollisionLayers, PhysicsWorld2d, PhysicsWorld3d,
-        STEP_SECONDS, Shape2d, Shape3d,
+        BodyDesc2d, BodyDesc3d, BodyKind, PhysicsWorld2d, PhysicsWorld3d, STEP_SECONDS, Shape2d,
+        Shape3d,
     },
 };
 
 mod constraints;
 mod hinges;
+mod layers;
 mod shapes;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,8 @@ pub use constraints::{
     ConstraintMotion, MAX_PHYSICS_JOINTS, PhysicsConstraint, PhysicsConstraints,
 };
 pub use hinges::{MAX_PHYSICS_HINGES, PhysicsHinge, PhysicsHinges};
+pub(crate) use layers::layer_mask;
+pub use layers::{ColliderFilter, CollisionLayer, MAX_COLLISION_LAYERS};
 pub use shapes::PhysicsCollider;
 
 use shapes::PhysicsCollider as Collider;
@@ -53,6 +56,8 @@ pub(super) struct Body<V> {
     #[serde(default)]
     rotation: f32,
     pub collider: Collider<V>,
+    #[serde(default, skip_serializing_if = "ColliderFilter::is_default")]
+    pub filter: ColliderFilter,
     pub color: [f32; 3],
 }
 
@@ -132,7 +137,7 @@ fn check<const D: usize>(definition: &Physics<[f32; D]>) -> Result<()> {
 }
 
 impl Physics2d {
-    pub fn spawn(&self, runtime: &mut Runtime) -> Result<()> {
+    pub fn spawn(&self, runtime: &mut Runtime, layers: &[CollisionLayer]) -> Result<()> {
         let mut world = PhysicsWorld2d::new(Vec2::from_array(self.gravity), STEP_SECONDS)?;
         let mut bindings = Vec::with_capacity(self.bodies.len());
         for (index, body) in self.bodies.iter().enumerate() {
@@ -156,7 +161,8 @@ impl Physics2d {
                 },
                 Collider::Cylinder { .. } => bail!("cylinders require 3D physics"),
             };
-            world.insert_shape(handle, shape, CollisionLayers::ALL)?;
+            let layers = body.filter.resolve(layers)?;
+            world.insert_shape_with_sensor(handle, shape, layers, body.filter.sensor)?;
             let entity = runtime.spawn(
                 None,
                 LocalTransform::default(),
@@ -184,7 +190,7 @@ impl Physics2d {
 }
 
 impl Physics3d {
-    pub fn spawn(&self, runtime: &mut Runtime) -> Result<()> {
+    pub fn spawn(&self, runtime: &mut Runtime, layers: &[CollisionLayer]) -> Result<()> {
         let mut world = PhysicsWorld3d::new(Vec3::from_array(self.gravity), STEP_SECONDS)?;
         let mut bindings = Vec::with_capacity(self.bodies.len());
         for (index, body) in self.bodies.iter().enumerate() {
@@ -214,7 +220,8 @@ impl Physics3d {
                     radius,
                 },
             };
-            world.insert_shape(handle, shape, CollisionLayers::ALL)?;
+            let layers = body.filter.resolve(layers)?;
+            world.insert_shape_with_sensor(handle, shape, layers, body.filter.sensor)?;
             let entity = runtime.spawn(
                 None,
                 LocalTransform::default(),

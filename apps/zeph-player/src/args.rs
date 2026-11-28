@@ -3,8 +3,10 @@ use std::{ffi::OsString, num::NonZeroU32, path::PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use zeph_render::{
     LightingEnvironment, LightingOverrides, LightingView, Project, SceneRenderer,
+    project_manifest_path,
     settings::{
-        Resolution, ResolvedSettings, SettingsLayers, SettingsPatch, Upscaling, WindowMode,
+        FrameGeneration, FrameLimit, GraphicsPreset, RenderScale, Resolution, ResolvedSettings,
+        SettingsLayers, SettingsPatch, Upscaling, VSync, WindowMode,
     },
 };
 use zeph_rhi::{AntiAliasing, Extent, Options, ReflexMode, ascii};
@@ -19,6 +21,8 @@ pub(super) const HELP: &str = "Zeph3D Player
   --record-action-replay PATH  Record interactive play or normalize a physical input trace (requires --scene)
   --ui-settings PATH    Load and save runtime UI preferences at this path
   --settings-profile PATH  Load read-only defaults below saved preferences
+  --graphics-preset project|engine-defaults|highest  Override settings for this launch
+  --shadows authored|off  Use authored shadows or turn them off
   --player-settings PATH  Load persisted display and graphics preferences
   --smoke-all            Present all scenes in one window (12 frames per scene by default)
   --capture FILE.png     Render one scene to PNG without opening a window
@@ -31,12 +35,15 @@ pub(super) const HELP: &str = "Zeph3D Player
   --capture-size WxH     Image capture size (default 960x600, maximum 4096 per side)
   --size WxH             Window or headless benchmark size in pixels
   --window-mode MODE     Start windowed or borderless
+  --frame-limit unlimited|30|60|120|144|165|240  Cap rendered frames per second in a window
+  --vsync on|off         Synchronize presentation with the display by default
   --ssao authored|off    Use the scene's ambient occlusion or disable it
   --fog authored|off     Use the scene's fog or disable it
   --bloom authored|off   Use the scene's bloom or disable it
   --foliage-density authored|full  Use tagged foliage distance limits or full density
   --ascii                Render colored ASCII glyphs in live playback or PNG captures
   --ascii-depth          Choose glyphs by camera depth, using scene color as ink
+  --ascii-contour        Render colored ASCII with tinted cells and directional edge glyphs
   --debug-colliders      Start physics scenes with collider outlines
   --lighting-view MODE   lit|shadow|normals|linear|environment|local_lights|local_shadows|fog|bloom|ungraded|ao|depth|cascades
   --environment PRESET   studio|courtyard for HDR lighting
@@ -44,7 +51,10 @@ pub(super) const HELP: &str = "Zeph3D Player
   --scene ID             Select a scene from the project
   --backend vulkan|wgpu  Renderer (offscreen defaults to wgpu, Windows/Linux presentation to Vulkan)
   --aa off|msaa4x|fxaa|taa  Anti-aliasing (default off, taa uses wgpu)
-  --upscaling off|dlss-quality|fsr-quality  Use optional upscaling in a Direct3D 12 window
+  --upscaling off|fsr-quality|dlss-{quality,balanced,performance}|xess-{quality,balanced,performance}
+                       Use DLSS on Windows Vulkan or Direct3D 12, or FSR or XeSS on Direct3D 12
+  --render-scale recommended|N  Request a DLSS or XeSS input percentage from 25 to 100
+  --dlss-model auto|preset-j|preset-k|preset-m  Request a DLSS model preset
   --reflex off|on|boost   Select NVIDIA Reflex Low Latency for a Direct3D 12 window
   --frame-generation off|on  Use DLSS Frame Generation in a borderless Direct3D 12 window
   --ray-shadows          Try hybrid spot shadows in offscreen Temporal AA
@@ -124,8 +134,6 @@ pub(super) struct Args {
     pub mute: bool,
     pub frames: Option<NonZeroU32>,
     pub graphics: Options,
-    pub reflex: ReflexMode,
-    pub frame_generation: bool,
     pub ray_shadows: bool,
     pub visibility_upload_diagnostic: Option<bool>,
     pub stats: bool,
@@ -135,9 +143,11 @@ pub(super) struct Args {
     pub lighting: LightingOverrides,
     backend_requested: bool,
     pub launch_settings: SettingsPatch,
+    pub launch_preset: GraphicsPreset,
     profile_settings: SettingsPatch,
     pub user_settings: SettingsPatch,
     pub runtime_settings: Option<ResolvedSettings>,
+    startup_settings: Option<ResolvedSettings>,
     #[cfg(feature = "tracy")]
     pub tracy_wait_ms: Option<u32>,
     #[cfg(all(feature = "gameplay-reload", debug_assertions))]
@@ -148,8 +158,6 @@ impl Args {
     pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Self>> {
         let mut backend_requested = false;
         let mut aa_requested = false;
-        let mut reflex_requested = false;
-        let mut frame_generation_requested = false;
         let mut warmup_requested = false;
         let mut animation_events_conflict = None;
         let mut options = Self {
@@ -182,8 +190,6 @@ impl Args {
             mute: false,
             frames: None,
             graphics: Options::default(),
-            reflex: ReflexMode::Off,
-            frame_generation: false,
             ray_shadows: false,
             visibility_upload_diagnostic: None,
             stats: false,
@@ -193,9 +199,11 @@ impl Args {
             lighting: LightingOverrides::default(),
             backend_requested: false,
             launch_settings: SettingsPatch::default(),
+            launch_preset: GraphicsPreset::default(),
             profile_settings: SettingsPatch::default(),
             user_settings: SettingsPatch::default(),
             runtime_settings: None,
+            startup_settings: None,
             #[cfg(feature = "tracy")]
             tracy_wait_ms: None,
             #[cfg(all(feature = "gameplay-reload", debug_assertions))]
@@ -350,7 +358,40 @@ impl Args {
                             .context("--window-mode expects windowed or borderless")?,
                     );
                 }
-                Some(flag @ ("--ssao" | "--fog" | "--bloom")) => {
+                Some("--frame-limit") => {
+                    ensure!(
+                        options.launch_settings.frame_limit.is_none(),
+                        "specify --frame-limit once"
+                    );
+                    options.launch_settings.frame_limit = Some(
+                        value()?
+                            .to_str()
+                            .and_then(|limit| limit.parse().ok())
+                            .context(
+                                "--frame-limit expects unlimited, 30, 60, 120, 144, 165 or 240",
+                            )?,
+                    );
+                }
+                Some("--vsync") => {
+                    ensure!(
+                        options.launch_settings.vsync.is_none(),
+                        "specify --vsync once"
+                    );
+                    options.launch_settings.vsync = Some(
+                        value()?
+                            .to_str()
+                            .and_then(|mode| mode.parse().ok())
+                            .context("--vsync expects on or off")?,
+                    );
+                }
+                Some("--graphics-preset") => {
+                    let preset = value()?;
+                    options.launch_preset = GraphicsPreset::ALL
+                        .into_iter()
+                        .find(|candidate| preset == candidate.as_str())
+                        .context("--graphics-preset expects project, engine-defaults or highest")?;
+                }
+                Some(flag @ ("--ssao" | "--fog" | "--bloom" | "--shadows")) => {
                     let effect = value()?
                         .to_str()
                         .and_then(|effect| effect.parse().ok())
@@ -358,6 +399,7 @@ impl Args {
                     match flag {
                         "--ssao" => options.launch_settings.ambient_occlusion = Some(effect),
                         "--fog" => options.launch_settings.fog = Some(effect),
+                        "--shadows" => options.launch_settings.shadows = Some(effect),
                         _ => options.launch_settings.bloom = Some(effect),
                     }
                 }
@@ -375,6 +417,7 @@ impl Args {
                 }
                 Some("--ascii") => options.ascii = Some(ascii::Source::Color),
                 Some("--ascii-depth") => options.ascii = Some(ascii::Source::Depth),
+                Some("--ascii-contour") => options.ascii = Some(ascii::Source::Contour),
                 Some("--debug-colliders") => options.collider_debug = true,
                 Some("--lighting-view") => {
                     options.lighting.view = Some(match value()?.to_str() {
@@ -439,29 +482,63 @@ impl Args {
                     options.launch_settings.upscaling = Some(
                         value()?
                             .to_str()
-                            .and_then(|mode| mode.parse().ok())
-                            .context("--upscaling expects off, dlss-quality or fsr-quality")?,
+                            .context("--upscaling requires a UTF-8 value")?
+                            .parse()
+                            .map_err(anyhow::Error::msg)
+                            .context("invalid --upscaling value")?,
+                    );
+                }
+                Some("--render-scale") => {
+                    ensure!(
+                        options.launch_settings.render_scale.is_none(),
+                        "specify --render-scale once"
+                    );
+                    options.launch_settings.render_scale = Some(
+                        value()?
+                            .to_str()
+                            .context("--render-scale requires a UTF-8 value")?
+                            .parse::<RenderScale>()
+                            .map_err(anyhow::Error::msg)
+                            .context("invalid --render-scale value")?,
+                    );
+                }
+                Some("--dlss-model") => {
+                    ensure!(
+                        options.launch_settings.dlss_model.is_none(),
+                        "specify --dlss-model once"
+                    );
+                    options.launch_settings.dlss_model = Some(
+                        value()?
+                            .to_str()
+                            .context("--dlss-model requires a UTF-8 value")?
+                            .parse()
+                            .map_err(anyhow::Error::msg)
+                            .context("invalid --dlss-model value")?,
                     );
                 }
                 Some("--reflex") => {
-                    ensure!(!reflex_requested, "specify --reflex once");
-                    reflex_requested = true;
-                    options.reflex = value()?
-                        .to_str()
-                        .and_then(|mode| mode.parse().ok())
-                        .context("--reflex expects off, on or boost")?;
+                    ensure!(
+                        options.launch_settings.reflex.is_none(),
+                        "specify --reflex once"
+                    );
+                    options.launch_settings.reflex = Some(
+                        value()?
+                            .to_str()
+                            .and_then(|mode| mode.parse().ok())
+                            .context("--reflex expects off, on or boost")?,
+                    );
                 }
                 Some("--frame-generation") => {
                     ensure!(
-                        !frame_generation_requested,
+                        options.launch_settings.frame_generation.is_none(),
                         "specify --frame-generation once"
                     );
-                    frame_generation_requested = true;
-                    options.frame_generation = match value()?.to_str() {
-                        Some("on") => true,
-                        Some("off") => false,
-                        _ => anyhow::bail!("--frame-generation expects off or on"),
-                    };
+                    options.launch_settings.frame_generation = Some(
+                        value()?
+                            .to_str()
+                            .and_then(|mode| mode.parse().ok())
+                            .context("--frame-generation expects off or on")?,
+                    );
                 }
                 Some("--gpu-timing") => options.graphics.gpu_timing = true,
                 Some("--ray-shadows") => options.ray_shadows = true,
@@ -656,10 +733,14 @@ impl Args {
                 "ASCII color captures require whole glyph cells (8x10 pixels)"
             );
         }
-        if options.ascii == Some(ascii::Source::Depth) && options.capture.is_some() {
+        if matches!(
+            options.ascii,
+            Some(ascii::Source::Depth | ascii::Source::Contour)
+        ) && options.capture.is_some()
+        {
             ensure!(
                 options.graphics.anti_aliasing != AntiAliasing::Taa && !options.graphics.gpu_timing,
-                "--ascii-depth captures use spatial anti-aliasing without per-pass GPU timings"
+                "Depth and contour ASCII captures use spatial anti-aliasing without per-pass GPU timings"
             );
         }
         ensure!(
@@ -771,6 +852,10 @@ impl Args {
             && options.animation_events.is_none()
             && options.input_replay.is_none();
         ensure!(
+            options.launch_preset == GraphicsPreset::Project || render,
+            "--graphics-preset requires a running scene"
+        );
+        ensure!(
             !options.stats || (render && !options.headless),
             "--stats requires a player window"
         );
@@ -783,17 +868,30 @@ impl Args {
             "--window-mode requires a player window"
         );
         ensure!(
+            (options.launch_settings.frame_limit.is_none()
+                && options.launch_settings.vsync.is_none())
+                || (render && !options.headless),
+            "--frame-limit and --vsync require a player window"
+        );
+        ensure!(
             options.launch_settings.upscaling.unwrap_or_default() == Upscaling::Off
                 || (render && !options.headless && options.ascii.is_none()),
             "--upscaling requires a non-ASCII player window"
         );
         ensure!(
-            options.reflex == ReflexMode::Off
+            (options.launch_settings.render_scale.is_none()
+                && options.launch_settings.dlss_model.is_none())
+                || (render && !options.headless && options.ascii.is_none()),
+            "--render-scale and --dlss-model require a non-ASCII player window"
+        );
+        ensure!(
+            options.reflex() == ReflexMode::Off
                 || (render && !options.headless && options.ascii.is_none()),
             "--reflex on or boost requires a non-ASCII player window"
         );
         ensure!(
-            !options.frame_generation || (render && !options.headless && options.ascii.is_none()),
+            options.frame_generation() == FrameGeneration::Off
+                || (render && !options.headless && options.ascii.is_none()),
             "--frame-generation on requires a non-ASCII player window"
         );
         ensure!(
@@ -806,8 +904,9 @@ impl Args {
             !(options.list_scenes || options.check_project || options.animation_events.is_some())
                 || (options.launch_settings.ambient_occlusion.is_none()
                     && options.launch_settings.fog.is_none()
-                    && options.launch_settings.bloom.is_none()),
-            "--ssao, --fog and --bloom require a rendered scene"
+                    && options.launch_settings.bloom.is_none()
+                    && options.launch_settings.shadows.is_none()),
+            "--ssao, --fog, --bloom and --shadows require a rendered scene"
         );
         #[cfg(all(feature = "gameplay-reload", debug_assertions))]
         if options.gameplay_module.is_some() {
@@ -820,6 +919,7 @@ impl Args {
             );
         }
         options.backend_requested = backend_requested;
+        options.project = project_manifest_path(&options.project);
         Ok(Some(options))
     }
 
@@ -831,7 +931,7 @@ impl Args {
                 .iter()
                 .any(|scene| scene.player_settings_labels().is_some())
         {
-            self.player_settings = crate::preferences::project_path(&self.project);
+            self.player_settings = crate::preferences::project_path(&self.project, project);
         }
         if let Some(path) = self.settings_profile.as_deref() {
             self.profile_settings =
@@ -855,7 +955,9 @@ impl Args {
                 );
                 self.backend = Backend::Wgpu;
             }
-            if (settings.upscaling.value != Upscaling::Off || self.reflex != ReflexMode::Off)
+            if (settings.upscaling.value != Upscaling::Off
+                || settings.reflex.value != ReflexMode::Off
+                || project.nvidia().is_some())
                 && !self.backend_requested
                 && self.can_request_upscaling()
             {
@@ -863,15 +965,29 @@ impl Args {
             }
         }
         self.runtime_settings = Some(settings);
+        self.startup_settings = Some(settings);
         Ok(())
     }
 
+    pub fn startup_settings(&self) -> Option<ResolvedSettings> {
+        self.startup_settings
+    }
+
     pub fn settings_for_user(&self, project: &Project, user: &SettingsPatch) -> ResolvedSettings {
+        if self.launch_preset == GraphicsPreset::EngineDefaults {
+            return SettingsLayers {
+                launch: Some(&self.launch_settings),
+                ..SettingsLayers::default()
+            }
+            .effective();
+        }
+        let highest = SettingsPatch::default().highest_graphics();
         SettingsLayers {
             project: Some(project.default_settings()),
             profile: Some(&self.profile_settings),
             launch: Some(&self.launch_settings),
             user: Some(user),
+            session: (self.launch_preset == GraphicsPreset::Highest).then_some(&highest),
             ..SettingsLayers::default()
         }
         .effective()
@@ -897,15 +1013,59 @@ impl Args {
         cfg!(windows) && !self.headless && self.can_request_taa()
     }
 
+    pub fn uses_vulkan_upscaling(&self) -> bool {
+        cfg!(windows)
+            && !self.headless
+            && self.ascii.is_none()
+            && (matches!(self.backend, Backend::Vulkan) && self.backend_requested
+                || !zeph_rhi_wgpu::direct3d12_backend_allowed()
+                    && zeph_rhi_wgpu::vulkan_backend_allowed())
+    }
+
     pub fn upscaling(&self) -> Upscaling {
-        self.runtime_settings
+        self.startup_settings
             .map(|settings| settings.upscaling.value)
+            .or(self.launch_settings.upscaling)
+            .unwrap_or_default()
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn render_scale(&self) -> RenderScale {
+        self.startup_settings
+            .map(|settings| settings.render_scale.value)
+            .or(self.launch_settings.render_scale)
+            .unwrap_or_default()
+    }
+
+    pub fn reflex(&self) -> ReflexMode {
+        self.startup_settings
+            .map(|settings| settings.reflex.value)
+            .or(self.launch_settings.reflex)
+            .unwrap_or_default()
+    }
+
+    pub fn frame_generation(&self) -> FrameGeneration {
+        self.startup_settings
+            .map(|settings| settings.frame_generation.value)
+            .or(self.launch_settings.frame_generation)
             .unwrap_or_default()
     }
 
     pub fn window_mode(&self) -> WindowMode {
         self.runtime_settings
             .map(|settings| settings.window_mode.value)
+            .unwrap_or_default()
+    }
+
+    pub fn frame_limit(&self) -> FrameLimit {
+        self.runtime_settings
+            .map(|settings| settings.frame_limit.value)
+            .unwrap_or_default()
+    }
+
+    pub fn vsync(&self) -> VSync {
+        self.runtime_settings
+            .map(|settings| settings.vsync.value)
             .unwrap_or_default()
     }
 
@@ -950,9 +1110,11 @@ impl Args {
 fn default_project() -> PathBuf {
     if let Ok(executable) = std::env::current_exe()
         && let Some(directory) = executable.parent()
-        && directory.join("project.json").is_file()
     {
-        return directory.to_owned();
+        let package = directory.join("project.json");
+        if package.is_file() {
+            return package;
+        }
     }
     PathBuf::from("projects/showcase")
 }

@@ -15,6 +15,7 @@ const MAX_PROJECTS: usize = 12;
 const MAX_BYTES: u64 = 256 * 1024;
 const FILE: &str = "recent-projects.json";
 const LOCK: &str = "recent-projects.lock";
+const LAST_CREATION_FILE: &str = "last-project-creation.json";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +39,19 @@ impl RecentProject {
     fn same_opening(&self, other: &Self) -> bool {
         self.root == other.root && self.target == other.target
     }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn is_missing(&self) -> bool {
+        match fs::metadata(&self.path) {
+            Ok(metadata) => !metadata.is_file(),
+            Err(error) => {
+                matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -50,14 +64,21 @@ struct History {
 pub(super) struct RecentProjects {
     directory: Option<PathBuf>,
     projects: Vec<RecentProject>,
+    session_creation_parent: Option<PathBuf>,
     warning: Option<String>,
 }
 
 impl RecentProjects {
+    #[cfg(feature = "wasm")]
+    pub(super) fn state_directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
+    }
+
     pub(super) fn load(directory: Option<PathBuf>) -> Self {
         let mut history = Self {
             directory,
             projects: Vec::new(),
+            session_creation_parent: None,
             warning: None,
         };
         if let Some(directory) = &history.directory {
@@ -75,6 +96,29 @@ impl RecentProjects {
 
     pub(super) fn warning(&self) -> Option<&str> {
         self.warning.as_deref()
+    }
+
+    pub(super) fn new_project_parent(&self) -> Option<PathBuf> {
+        self.session_creation_parent
+            .clone()
+            .or_else(|| {
+                let path = self.directory.as_ref()?.join(LAST_CREATION_FILE);
+                let file = File::open(path).ok()?;
+                let bytes = read_bounded(file).ok()?;
+                serde_json::from_slice(&bytes).ok()
+            })
+            .filter(|path| path.is_absolute() && path.is_dir() && path.to_str().is_some())
+    }
+
+    pub(super) fn record_creation(&mut self, document: &Document) {
+        let Some(parent) = document.root().parent() else {
+            return;
+        };
+        let stored = self.directory.as_ref().is_some_and(|directory| {
+            fs::create_dir_all(directory).is_ok()
+                && write_state(directory, LAST_CREATION_FILE, parent).is_ok()
+        });
+        self.session_creation_parent = (!stored).then(|| parent.to_owned());
     }
 
     pub(super) fn record(&mut self, document: &Document, title: &str) {
@@ -99,10 +143,7 @@ impl RecentProjects {
 
     pub(super) fn remove_missing(&mut self) {
         self.update(|projects| {
-            projects.retain(|entry| match fs::metadata(&entry.path) {
-                Ok(metadata) => metadata.is_file(),
-                Err(error) => error.kind() != ErrorKind::NotFound,
-            })
+            projects.retain(|entry| !entry.is_missing());
         });
     }
 
@@ -128,12 +169,7 @@ fn read(directory: &Path) -> Result<Vec<RecentProject>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_BYTES,
-        "recent project list is too large"
-    );
+    let bytes = read_bounded(file).context("read recent project list")?;
     let history: History = serde_json::from_slice(&bytes).context("invalid recent project list")?;
     ensure!(
         history.version == VERSION,
@@ -166,22 +202,35 @@ fn update_disk(
     let before = projects.clone();
     change(&mut projects);
     if projects != before {
-        let bytes = serde_json::to_vec(&History {
-            version: VERSION,
-            projects: projects.clone(),
-        })?;
-        ensure!(
-            bytes.len() as u64 <= MAX_BYTES,
-            "recent project list is too large"
-        );
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(directory.join(FILE))
-            .map_err(|error| error.error)
-            .context("replace recent project list")?;
+        write_state(
+            directory,
+            FILE,
+            &History {
+                version: VERSION,
+                projects: projects.clone(),
+            },
+        )
+        .context("replace recent project list")?;
     }
     Ok(projects)
+}
+
+fn read_bounded(file: File) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "editor state is too large");
+    Ok(bytes)
+}
+
+fn write_state(directory: &Path, name: &str, value: &(impl Serialize + ?Sized)) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "editor state is too large");
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(name))
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 pub(crate) fn default_state_directory() -> Option<PathBuf> {
@@ -259,6 +308,21 @@ mod tests {
         assert_eq!(history.projects()[0].title, "Available");
         assert!(history.warning().is_some());
         assert_eq!(fs::read(&path)?, b"incomplete local state");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_invalid_last_creation_parent_is_ignored() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let history = RecentProjects::load(Some(state.path().to_owned()));
+        for path in [
+            PathBuf::from("relative"),
+            state.path().join("missing"),
+            state.path().join(LAST_CREATION_FILE),
+        ] {
+            write_state(state.path(), LAST_CREATION_FILE, &path)?;
+            assert_eq!(history.new_project_parent(), None);
+        }
         Ok(())
     }
 }

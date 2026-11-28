@@ -11,6 +11,9 @@ const SCENE: &str = "entity-workshop";
 struct Harness {
     context: egui::Context,
     browser: EntityEditor,
+    scene_settings_requested: bool,
+    catalog_choice: Option<(Preset, Option<String>)>,
+    save_prefab_root: Option<String>,
 }
 
 impl Harness {
@@ -20,6 +23,8 @@ impl Harness {
         events: Vec<egui::Event>,
     ) -> (Option<EditCommand>, egui::FullOutput) {
         let mut command = None;
+        self.catalog_choice = None;
+        self.save_prefab_root = None;
         let modifiers = events
             .iter()
             .rev()
@@ -41,10 +46,22 @@ impl Harness {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    command = match self.browser.browser(ui, SCENE, scene) {
+                    command = match self.browser.browser(ui, SCENE, scene, Default::default()) {
                         Some(HierarchyAction::Edit(edit)) => Some(*edit),
+                        Some(HierarchyAction::Create(preset, parent)) => {
+                            self.catalog_choice = Some((preset, parent));
+                            None
+                        }
+                        Some(HierarchyAction::SceneSettings) => {
+                            self.scene_settings_requested = true;
+                            None
+                        }
+                        Some(HierarchyAction::SavePrefab(root)) => {
+                            self.save_prefab_root = Some(root);
+                            None
+                        }
+                        Some(HierarchyAction::SelectionChanged) | None => None,
                         Some(_) => panic!("unexpected clipboard action"),
-                        None => None,
                     };
                 });
             },
@@ -178,6 +195,102 @@ fn state_control(output: &egui::FullOutput, name: &str, lock: bool) -> egui::Pos
 }
 
 #[test]
+fn right_clicking_hierarchy_background_creates_a_root() -> Result<()> {
+    let session = workshop()?;
+    let scene = entity_scene(&session);
+    for populated in [false, true] {
+        let mut scene = scene.clone();
+        if !populated {
+            scene.entities.clear();
+        }
+        let mut gui = Harness::default();
+        gui.draw(&scene, vec![]);
+        let point = egui::pos2(95.0, 350.0);
+        let input = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        gui.draw(&scene, vec![egui::Event::PointerMoved(point), input(true)]);
+        gui.draw(&scene, vec![input(false)]);
+        let (_, catalog) = gui.draw(&scene, vec![]);
+        gui.click(&scene, location(&catalog, "Cube"));
+        assert!(matches!(gui.catalog_choice, Some((Preset::Cube, None))));
+    }
+    Ok(())
+}
+
+#[test]
+fn saving_a_prefab_from_the_hierarchy_uses_the_clicked_branch() -> Result<()> {
+    let session = workshop()?;
+    let scene = entity_scene(&session);
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&output, "Beacon"));
+    let (_, output) = gui.draw(scene, vec![]);
+    let point = location(&output, "Right Marker");
+    let input = |pressed| egui::Event::PointerButton {
+        pos: point,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    gui.draw(scene, vec![egui::Event::PointerMoved(point), input(true)]);
+    gui.draw(scene, vec![input(false)]);
+    let (_, menu) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&menu, "Save Branch as Prefab…"));
+    assert_eq!(gui.save_prefab_root.as_deref(), Some("right-marker"));
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    Ok(())
+}
+
+#[test]
+fn entity_catalog_search_creates_at_the_requested_hierarchy_level() -> Result<()> {
+    let session = workshop()?;
+    let scene = entity_scene(&session);
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(scene, vec![]);
+    let root = location(&output, "Add root");
+    gui.click(scene, root);
+    gui.draw(scene, vec![egui::Event::Text("geometry floor".into())]);
+    gui.draw(scene, vec![key(egui::Key::Enter)]);
+    assert_eq!(gui.catalog_choice, Some((Preset::Floor, None)));
+    let (_, output) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&output, "Beacon"));
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    let (_, output) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&output, "Add child"));
+    let (_, output) = gui.draw(scene, vec![egui::Event::Text("luau".into())]);
+    gui.click(scene, location(&output, "Luau Scripted Entity"));
+    assert_eq!(
+        gui.catalog_choice,
+        Some((Preset::Scripted, Some("beacon".into())))
+    );
+    let (_, output) = gui.draw(scene, vec![]);
+    let point = location(&output, "Right Marker");
+    let input = |pressed| egui::Event::PointerButton {
+        pos: point,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    gui.draw(scene, vec![egui::Event::PointerMoved(point), input(true)]);
+    gui.draw(scene, vec![input(false)]);
+    let (_, menu) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&menu, "Add child…"));
+    let (_, filtered) = gui.draw(scene, vec![egui::Event::Text("geometry wall".into())]);
+    location(&filtered, "Wall");
+    gui.draw(scene, vec![key(egui::Key::Enter)]);
+    assert_eq!(
+        gui.catalog_choice,
+        Some((Preset::Wall, Some("right-marker".into())))
+    );
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    Ok(())
+}
+
+#[test]
 fn pointer_release_paints_the_committed_selection() -> Result<()> {
     let session = workshop()?;
     let scene = entity_scene(&session);
@@ -201,6 +314,7 @@ fn pointer_release_paints_the_committed_selection() -> Result<()> {
         output
     };
     let selection_fill = gui.context.global_style().visuals.selection.bg_fill;
+    let accent = gui.context.global_style().visuals.hyperlink_color;
     let visual_state = |output: &egui::FullOutput, label| {
         let text = output
             .shapes
@@ -214,7 +328,7 @@ fn pointer_release_paints_the_committed_selection() -> Result<()> {
             matches!(&clipped.shape, egui::Shape::Rect(rect)
                 if rect.fill == selection_fill && rect.rect.contains(text.pos))
         });
-        (text.fallback_color == ACCENT, filled)
+        (text.fallback_color == accent, filled)
     };
 
     let output = release(&mut gui, left_marker, egui::Modifiers::NONE);
@@ -232,6 +346,90 @@ fn pointer_release_paints_the_committed_selection() -> Result<()> {
     assert_eq!(visual_state(&output, "Beacon"), (false, true));
     assert_eq!(visual_state(&output, "Left Marker"), (false, true));
     assert_eq!(visual_state(&output, "Right Marker"), (true, true));
+    Ok(())
+}
+
+#[test]
+fn hierarchy_double_click_toggles_a_branch_after_single_click_selects() -> Result<()> {
+    let session = workshop()?;
+    let scene = entity_scene(&session);
+    let mut gui = Harness::default();
+    let (_, output) = gui.draw(scene, vec![]);
+    let assembly = location(&output, "Assembly");
+    let node = gui.browser.tree.index("assembly").unwrap();
+
+    assert!(gui.click(scene, assembly).is_none());
+    assert_eq!(gui.browser.selected(), Some("assembly"));
+    assert!(!gui.browser.tree.is_collapsed(node));
+    assert!(gui.click(scene, assembly).is_none());
+    assert!(gui.browser.tree.is_collapsed(node));
+    assert!(gui.browser.tree.row_index("beacon").is_none());
+    assert_eq!(gui.browser.selected(), Some("assembly"));
+
+    for _ in 0..40 {
+        gui.draw(scene, vec![]);
+    }
+    assert!(gui.click(scene, assembly).is_none());
+    assert!(gui.click(scene, assembly).is_none());
+    assert!(!gui.browser.tree.is_collapsed(node));
+    assert!(gui.browser.tree.row_index("beacon").is_some());
+
+    gui.browser.tree.filter_mut().push_str("assembly");
+    gui.browser.tree.rebuild_rows();
+    let (_, output) = gui.draw(scene, vec![]);
+    let filtered = location(&output, "Assembly");
+    for _ in 0..40 {
+        gui.draw(scene, vec![]);
+    }
+    assert!(gui.click(scene, filtered).is_none());
+    assert!(gui.click(scene, filtered).is_none());
+    assert!(!gui.browser.tree.is_collapsed(node));
+    Ok(())
+}
+
+#[test]
+fn hierarchy_bulk_disclosure_preserves_selection_and_filtered_results() -> Result<()> {
+    let session = workshop()?;
+    let scene = entity_scene(&session);
+    let mut gui = Harness::default();
+    gui.browser.refresh(SCENE, Some(scene), Some("beacon"));
+    let (_, output) = gui.draw(scene, vec![]);
+    let collapse = location(&output, "Collapse all");
+    let expand = location(&output, "Expand all");
+    let scene_settings = location(&output, "Scene Settings");
+    let initial = gui.browser.tree.row_rebuilds();
+
+    assert!(gui.click(scene, scene_settings).is_none());
+    assert!(gui.scene_settings_requested);
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    assert!(gui.click(scene, collapse).is_none());
+    assert_eq!(gui.browser.tree.row_rebuilds(), initial + 1);
+    assert!(gui.browser.tree.rows().iter().all(|row| row.depth == 0));
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    assert!(gui.click(scene, collapse).is_none());
+    assert_eq!(gui.browser.tree.row_rebuilds(), initial + 1);
+
+    gui.browser.tree.filter_mut().push_str("beacon");
+    gui.browser.tree.rebuild_rows();
+    gui.draw(scene, vec![]);
+    assert!(gui.browser.tree.row_index("beacon").is_some());
+    assert!(gui.click(scene, expand).is_none());
+    gui.browser.tree.filter_mut().clear();
+    gui.browser.tree.rebuild_rows();
+    gui.draw(scene, vec![]);
+    assert!(gui.browser.tree.row_index("beacon").is_none());
+
+    assert!(gui.click(scene, expand).is_none());
+    assert!(gui.browser.tree.row_index("beacon").is_some());
+    assert!(
+        gui.browser
+            .tree
+            .rows()
+            .iter()
+            .all(|row| !gui.browser.tree.is_collapsed(row.node))
+    );
+    assert_eq!(gui.browser.selected(), Some("beacon"));
+    assert!(!session.can_undo());
     Ok(())
 }
 

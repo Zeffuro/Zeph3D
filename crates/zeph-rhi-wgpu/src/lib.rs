@@ -15,7 +15,11 @@ mod buffer_queue;
 #[cfg(windows)]
 mod dlss;
 #[cfg(windows)]
-mod fsr;
+pub use dlss::{DlssMode, DlssModel, DlssSettings};
+#[cfg(windows)]
+mod dx12_upscale;
+#[cfg(windows)]
+pub use dx12_upscale::XessMode;
 mod fxaa;
 mod lighting;
 mod memory_report;
@@ -66,8 +70,27 @@ pub use offscreen::WgpuOffscreen;
 use render::{FrameTarget, RenderDevice};
 use temporal_target::TemporalTarget;
 use viewport::temporal::TemporalRequest;
-pub use viewport::{TemporalSubmission, ViewportGpuSample, ViewportSubmission, WgpuViewport};
+pub use viewport::{
+    PreparedWgpuViewport, TemporalSubmission, ViewportGpuSample, ViewportSubmission, WgpuViewport,
+};
+pub use visibility::{IndexedShadeSubmission, IndexedVisibility, VisibilityComputeLimit};
 pub use visibility_probe::VisibilityMeasurement;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn dlss_options_runtime_available(vulkan: bool) -> bool {
+    zeph_streamline::runtime_dir().is_ok_and(|runtime| {
+        zeph_streamline::maybe_runtime(&runtime, true, false)
+            && zeph_streamline::bridge_supports_dlss_options(
+                &runtime.join(zeph_streamline::BRIDGE_NAME),
+                vulkan,
+            )
+    })
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub fn dlss_options_runtime_available(_vulkan: bool) -> bool {
+    false
+}
 
 enum WindowFrame {
     Surface(wgpu::SurfaceTexture, bool),
@@ -101,11 +124,12 @@ impl WindowFrame {
 }
 
 pub struct WgpuRenderer {
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     instance: wgpu::Instance,
     window: Arc<Window>,
     render: RenderDevice,
     config: wgpu::SurfaceConfiguration,
+    immediate_supported: bool,
     extent: Extent,
     surface_configured: bool,
     depth: Option<(Extent, wgpu::TextureView)>,
@@ -114,17 +138,30 @@ pub struct WgpuRenderer {
     ascii: Option<ascii::AsciiPass>,
     presented_lighting: Option<PresentedLightingTimings>,
     presented_upscaling: bool,
+    #[cfg(windows)]
+    frame_generation_allowed: bool,
+    #[cfg(windows)]
+    generation_report: Option<(u64, Option<bool>)>,
 }
 
 #[cfg(windows)]
 impl Drop for WgpuRenderer {
     fn drop(&mut self) {
-        if self.render.streamline.get_mut().is_some() || self.render.fsr.get_mut().is_some() {
+        let vulkan_dlss = self.render.native.vulkan_dlss.get_mut().is_some();
+        if vulkan_dlss {
+            if let Err(error) = self.render.device.poll(wgpu::PollType::wait_indefinitely()) {
+                eprintln!("Closing Vulkan DLSS: {error:#}");
+            }
+            drop(self.surface.take());
+            drop(self.render.native.vulkan_dlss.get_mut().take());
+        } else if self.render.native.streamline.get_mut().is_some()
+            || self.render.native.dx12_upscaler.get_mut().is_some()
+        {
             if let Err(error) = dlss::drain(&self.render.device) {
                 eprintln!("Closing temporal upscaling: {error:#}");
             }
-            drop(self.render.streamline.get_mut().take());
-            drop(self.render.fsr.get_mut().take());
+            drop(self.render.native.streamline.get_mut().take());
+            drop(self.render.native.dx12_upscaler.get_mut().take());
         }
     }
 }
@@ -141,6 +178,26 @@ impl WgpuRenderer {
         dlss: bool,
         reflex: ReflexMode,
         frame_generation: bool,
+        identity: zeph_streamline::Identity,
+    ) -> Result<Self> {
+        Self::new_with_streamline_settings(
+            window,
+            options,
+            dlss.then(DlssSettings::default),
+            reflex,
+            frame_generation,
+            identity,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn new_with_streamline_settings(
+        window: Arc<Window>,
+        options: Options,
+        dlss: Option<DlssSettings>,
+        reflex: ReflexMode,
+        frame_generation: bool,
+        identity: zeph_streamline::Identity,
     ) -> Result<Self> {
         let mut renderer = Self::open(window, options, None, wgpu::Backends::DX12)?;
         let open = |generation| {
@@ -152,6 +209,7 @@ impl WgpuRenderer {
                     dlss,
                     reflex,
                     generation,
+                    identity,
                 )
             })?
         };
@@ -165,26 +223,72 @@ impl WgpuRenderer {
         if let Some(input) = streamline.input() {
             renderer.render.requested_aa = AntiAliasing::Taa;
             renderer.render.rebuild_pipelines(renderer.config.format)?;
-            eprintln!(
-                "DLSS Quality: {}x{} -> {}x{}",
-                input.width,
-                input.height,
-                streamline.output().width,
-                streamline.output().height
-            );
+            dlss.unwrap_or_default()
+                .report_extent("DLSS", false, input, streamline.output());
         }
-        renderer.render.streamline.replace(Some(streamline));
+        renderer.render.native.streamline.replace(Some(streamline));
         Ok(renderer)
     }
 
     #[cfg(windows)]
     pub fn dlss_enabled(&self) -> bool {
-        self.render
-            .streamline
-            .borrow()
-            .as_ref()
-            .and_then(dlss::Streamline::input)
-            .is_some()
+        self.render.native.vulkan_dlss.borrow().is_some()
+            || self
+                .render
+                .native
+                .streamline
+                .borrow()
+                .as_ref()
+                .and_then(dlss::Streamline::input)
+                .is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn new_with_vulkan_dlss(
+        window: Arc<Window>,
+        options: Options,
+        identity: zeph_streamline::Identity,
+    ) -> Result<Self> {
+        Self::new_with_vulkan_dlss_settings(window, options, DlssSettings::default(), identity)
+    }
+
+    #[cfg(windows)]
+    pub fn new_with_vulkan_dlss_settings(
+        window: Arc<Window>,
+        mut options: Options,
+        settings: DlssSettings,
+        identity: zeph_streamline::Identity,
+    ) -> Result<Self> {
+        // On startup failure, shut down Streamline before destroying its Vulkan device.
+        let mut device_guard = None;
+        let instance_guard;
+        let mut native = dlss::vulkan::Native::open(identity, settings)?;
+        let instance = native.instance(options.validation)?;
+        instance_guard = instance.clone();
+        options.anti_aliasing = AntiAliasing::Taa;
+        let mut renderer = Self::open_instance(
+            window,
+            options,
+            None,
+            instance,
+            |adapter| native.check_adapter(adapter),
+            |device| device_guard = Some(device.clone()),
+        )?;
+        let input = native.dimensions(renderer.extent)?;
+        let buffers = gpu_errors(&renderer.render.device, "opening Vulkan DLSS", || {
+            dlss::Dlss::new(&renderer.render, input, renderer.extent)
+        })?;
+        let upscaler = dlss::vulkan::Upscaler::new(native, buffers, renderer.extent);
+        renderer
+            .render
+            .native
+            .vulkan_dlss
+            .get_mut()
+            .replace(upscaler);
+        drop(device_guard);
+        drop(instance_guard);
+        settings.report_extent("Vulkan DLSS", false, input, renderer.extent);
+        Ok(renderer)
     }
 
     #[cfg(windows)]
@@ -196,16 +300,41 @@ impl WgpuRenderer {
 
     #[cfg(windows)]
     pub fn enable_fsr(&mut self) -> Result<()> {
+        self.enable_dx12_upscaling(dx12_upscale::Provider::Fsr)
+    }
+
+    #[cfg(windows)]
+    pub fn new_with_xess(
+        window: Arc<Window>,
+        options: Options,
+        mode: XessMode,
+        requested_percent: Option<u8>,
+    ) -> Result<Self> {
+        let mut renderer = Self::open(window, options, None, wgpu::Backends::DX12)?;
+        renderer.enable_xess(mode, requested_percent)?;
+        Ok(renderer)
+    }
+
+    #[cfg(windows)]
+    pub fn enable_xess(&mut self, mode: XessMode, requested_percent: Option<u8>) -> Result<()> {
+        self.enable_dx12_upscaling(dx12_upscale::Provider::Xess {
+            mode,
+            requested_percent,
+        })
+    }
+
+    #[cfg(windows)]
+    fn enable_dx12_upscaling(&mut self, provider: dx12_upscale::Provider) -> Result<()> {
         ensure!(
-            !self.dlss_enabled(),
-            "FidelityFX and DLSS share the temporal upscale pass"
+            !self.dlss_enabled() && self.render.native.dx12_upscaler.get_mut().is_none(),
+            "The renderer already has a temporal upscaler"
         );
-        let fsr = gpu_errors(&self.render.device, "opening FidelityFX", || {
-            fsr::Fsr::new(&self.render, self.extent)
+        let upscaler = gpu_errors(&self.render.device, provider.label(), || {
+            dx12_upscale::Dx12Upscaler::new(&self.render, self.extent, provider)
         })??;
         self.render.requested_aa = AntiAliasing::Taa;
         self.render.rebuild_pipelines(self.config.format)?;
-        self.render.fsr.replace(Some(fsr));
+        self.render.native.dx12_upscaler.replace(Some(upscaler));
         Ok(())
     }
 
@@ -236,24 +365,43 @@ impl WgpuRenderer {
             options.validation,
             backends,
         )?;
+        Self::open_instance(window, options, ascii, instance, |_| Ok(()), |_| {})
+    }
+
+    fn open_instance(
+        window: Arc<Window>,
+        options: Options,
+        ascii: Option<AsciiSource>,
+        instance: wgpu::Instance,
+        validate_adapter: impl FnOnce(&wgpu::Adapter) -> Result<()>,
+        device_created: impl FnOnce(&wgpu::Device),
+    ) -> Result<Self> {
         let surface = instance
             .create_surface(window.clone())
             .context("creating wgpu window surface")?;
         let adapter = request_adapter(&instance, Some(&surface))
             .context("requesting a wgpu adapter compatible with the window")?;
-        let config = surface_config(&surface, &adapter)?;
-        let render = RenderDevice::new(adapter, config.format, options, ascii.is_some())?;
+        validate_adapter(&adapter)?;
+        let (config, immediate_supported) = surface_config(&surface, &adapter)?;
+        let render = RenderDevice::new_observed(
+            adapter,
+            config.format,
+            options,
+            ascii.is_some(),
+            device_created,
+        )?;
         let ascii = ascii
             .map(|source| ascii::AsciiPass::new(&render, source))
             .transpose()?;
         let size = window.inner_size();
 
         Ok(Self {
-            surface,
+            surface: Some(surface),
             instance,
             window,
             render,
             config,
+            immediate_supported,
             extent: Extent {
                 width: size.width,
                 height: size.height,
@@ -265,6 +413,10 @@ impl WgpuRenderer {
             ascii,
             presented_lighting: None,
             presented_upscaling: false,
+            #[cfg(windows)]
+            frame_generation_allowed: true,
+            #[cfg(windows)]
+            generation_report: None,
         })
     }
 
@@ -284,16 +436,23 @@ impl WgpuRenderer {
         self.config.width = self.extent.width;
         self.config.height = self.extent.height;
         #[cfg(windows)]
-        if let Some(fsr) = self.render.fsr.borrow_mut().as_mut() {
-            fsr.resize(&self.render, self.extent)?;
+        if let Some(upscaler) = self.render.native.dx12_upscaler.borrow_mut().as_mut() {
+            upscaler.resize(&self.render, self.extent)?;
         }
         #[cfg(windows)]
-        if let Some(streamline) = self.render.streamline.borrow_mut().as_mut() {
+        if let Some(streamline) = self.render.native.streamline.borrow_mut().as_mut() {
             streamline.resize(&self.render, self.extent)?;
             self.surface_configured = true;
             return Ok(());
         }
-        self.surface.configure(&self.render.device, &self.config);
+        #[cfg(windows)]
+        if let Some(dlss) = self.render.native.vulkan_dlss.borrow_mut().as_mut() {
+            dlss.resize(&self.render, self.extent)?;
+        }
+        self.surface
+            .as_ref()
+            .expect("active window surface")
+            .configure(&self.render.device, &self.config);
         self.surface_configured = true;
         Ok(())
     }
@@ -304,7 +463,10 @@ impl WgpuRenderer {
             .instance
             .create_surface(self.window.clone())
             .context("recreating lost wgpu window surface")?;
-        let config = surface_config(&surface, &self.render.adapter)?;
+        let (mut config, immediate_supported) = surface_config(&surface, &self.render.adapter)?;
+        if immediate_supported {
+            config.present_mode = self.config.present_mode;
+        }
         if config.format != self.config.format {
             self.render.rebuild_pipelines(config.format)?;
             if let Some(overlay) = &mut self.overlay {
@@ -315,8 +477,9 @@ impl WgpuRenderer {
                 self.ascii = Some(ascii::AsciiPass::new(&self.render, ascii.source())?);
             }
         }
-        self.surface = surface;
+        self.surface = Some(surface);
         self.config = config;
+        self.immediate_supported = immediate_supported;
         self.surface_configured = false;
         self.temporal = TemporalTarget::default();
         Ok(())
@@ -331,12 +494,17 @@ impl WgpuRenderer {
             self.configure_surface()?;
         }
         #[cfg(windows)]
-        if let Some(streamline) = self.render.streamline.borrow().as_ref() {
+        if let Some(streamline) = self.render.native.streamline.borrow().as_ref() {
             return Ok(Some(WindowFrame::Streamline(streamline.color().clone())));
         }
 
         use wgpu::CurrentSurfaceTexture::*;
-        match self.surface.get_current_texture() {
+        match self
+            .surface
+            .as_ref()
+            .expect("active window surface")
+            .get_current_texture()
+        {
             Success(output) => Ok(Some(WindowFrame::Surface(output, false))),
             Suboptimal(output) => Ok(Some(WindowFrame::Surface(output, true))),
             Timeout | Occluded => Ok(None),
@@ -363,13 +531,26 @@ impl WgpuRenderer {
                 Ok(true)
             }
             #[cfg(windows)]
-            WindowFrame::Streamline(_) => self
-                .render
-                .streamline
-                .borrow_mut()
-                .as_mut()
-                .expect("initialized Streamline swapchain")
-                .present(!self.has_screen_overlay() && self.window.fullscreen().is_some()),
+            WindowFrame::Streamline(_) => {
+                let allow_generation = self.frame_generation_allowed
+                    && !self.has_screen_overlay()
+                    && self.window.fullscreen().is_some();
+                let mut streamline = self.render.native.streamline.borrow_mut();
+                let streamline = streamline
+                    .as_mut()
+                    .expect("initialized Streamline swapchain");
+                let presented = streamline.present(allow_generation)?;
+                if presented && let Some(frames) = streamline.generated_frames() {
+                    let (previous, last_generation) = self.generation_report.unwrap_or_default();
+                    let last_generation = if allow_generation {
+                        Some(frames > previous)
+                    } else {
+                        last_generation
+                    };
+                    self.generation_report = Some((frames, last_generation));
+                }
+                Ok(presented)
+            }
         }
     }
 
@@ -388,7 +569,8 @@ impl WgpuRenderer {
         }) else {
             return Ok(FrameStatus::Skipped);
         };
-        self.render.prepare_passes(self.extent, frame)?;
+        self.render
+            .prepare_passes(self.extent, frame, FrameOutput::Surface)?;
         let view = output
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -415,7 +597,7 @@ impl WgpuRenderer {
             timing.begin_interval(&mut encoder);
         }
         self.render
-            .encode_target(&mut encoder, target, frame, None)?;
+            .encode_target(&mut encoder, target, frame, None, None)?;
         if let Some(lighting) = frame.lighting {
             if let Some(timing) = &self.render.timing {
                 timing.resolve_lighting_frame(&mut encoder, lighting, gpu_visibility, viewport);
@@ -547,16 +729,49 @@ impl WgpuRenderer {
 
     fn begin_render_latency(&self) -> Result<()> {
         #[cfg(windows)]
-        if let Some(streamline) = self.render.streamline.borrow().as_ref() {
+        if let Some(streamline) = self.render.native.streamline.borrow().as_ref() {
             streamline.begin_render()?;
         }
         Ok(())
     }
 }
 
+pub fn streamline_runtime_available(dlss: bool, frame_generation: bool) -> bool {
+    cfg!(all(windows, target_arch = "x86_64"))
+        && zeph_streamline::runtime_dir().is_ok_and(|directory| {
+            zeph_streamline::maybe_runtime(&directory, dlss, frame_generation)
+        })
+}
+
+pub const STREAMLINE_BRIDGE_ABI: u32 = zeph_streamline::BRIDGE_ABI;
+
 impl Renderer for WgpuRenderer {
     fn adapter_name(&self) -> &str {
         &self.render.adapter_name
+    }
+
+    fn vsync_enabled(&self) -> bool {
+        self.config.present_mode != wgpu::PresentMode::Immediate
+    }
+
+    fn vsync_off_unavailable(&self) -> Option<&'static str> {
+        #[cfg(windows)]
+        if self.render.native.streamline.borrow().is_some() {
+            return Some("Streamline requires VSync");
+        }
+        (!self.immediate_supported).then_some("Immediate presentation unavailable")
+    }
+
+    fn set_vsync(&mut self, enabled: bool) {
+        let mode = if enabled || self.vsync_off_unavailable().is_some() {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::Immediate
+        };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.surface_configured = false;
+        }
     }
 
     fn anti_aliasing(&self) -> AntiAliasing {
@@ -578,7 +793,7 @@ impl Renderer for WgpuRenderer {
 
     fn reflex_mode(&self) -> ReflexMode {
         #[cfg(windows)]
-        if let Some(streamline) = self.render.streamline.borrow().as_ref() {
+        if let Some(streamline) = self.render.native.streamline.borrow().as_ref() {
             return streamline.reflex_mode();
         }
         ReflexMode::Off
@@ -586,15 +801,25 @@ impl Renderer for WgpuRenderer {
 
     fn generated_frames(&self) -> Option<u64> {
         #[cfg(windows)]
-        if let Some(streamline) = self.render.streamline.borrow().as_ref() {
+        if let Some(streamline) = self.render.native.streamline.borrow().as_ref() {
             return streamline.generated_frames();
         }
         None
     }
 
+    #[cfg(windows)]
+    fn set_frame_generation_allowed(&mut self, allowed: bool) {
+        self.frame_generation_allowed = allowed;
+    }
+
+    #[cfg(windows)]
+    fn last_gameplay_frame_generated(&self) -> Option<bool> {
+        self.generation_report.and_then(|(_, generated)| generated)
+    }
+
     fn latency_message(&self) -> Option<u32> {
         #[cfg(windows)]
-        if let Some(streamline) = self.render.streamline.borrow().as_ref() {
+        if let Some(streamline) = self.render.native.streamline.borrow().as_ref() {
             return streamline.latency_message();
         }
         None
@@ -602,7 +827,7 @@ impl Renderer for WgpuRenderer {
 
     fn begin_latency_frame(&mut self, _input: LatencyInput) -> Result<()> {
         #[cfg(windows)]
-        if let Some(streamline) = self.render.streamline.borrow().as_ref() {
+        if let Some(streamline) = self.render.native.streamline.borrow().as_ref() {
             streamline.begin_frame(_input)?;
         }
         Ok(())
@@ -610,7 +835,7 @@ impl Renderer for WgpuRenderer {
 
     fn reflex_report(&self) -> Option<ReflexReport> {
         #[cfg(windows)]
-        if let Some(streamline) = self.render.streamline.borrow().as_ref() {
+        if let Some(streamline) = self.render.native.streamline.borrow().as_ref() {
             return streamline.reflex_report();
         }
         None
@@ -709,6 +934,29 @@ fn new_instance_with_backends(
     Ok(wgpu::Instance::new(descriptor))
 }
 
+pub fn direct3d12_backend_allowed() -> bool {
+    cfg!(windows)
+        && wgpu::Backends::DX12
+            .with_env()
+            .contains(wgpu::Backends::DX12)
+}
+
+pub fn vulkan_backend_allowed() -> bool {
+    wgpu::Backends::VULKAN
+        .with_env()
+        .contains(wgpu::Backends::VULKAN)
+}
+
+pub fn vulkan_dlss_runtime_available() -> bool {
+    cfg!(windows)
+        && zeph_streamline::runtime_dir().is_ok_and(|directory| {
+            zeph_streamline::maybe_runtime(&directory, true, false)
+                && zeph_streamline::bridge_supports_vulkan(
+                    &directory.join(zeph_streamline::BRIDGE_NAME),
+                )
+        })
+}
+
 fn request_adapter(
     instance: &wgpu::Instance,
     compatible_surface: Option<&wgpu::Surface<'_>>,
@@ -751,7 +999,7 @@ fn platform_backends() -> wgpu::Backends {
 fn surface_config(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
-) -> Result<wgpu::SurfaceConfiguration> {
+) -> Result<(wgpu::SurfaceConfiguration, bool)> {
     let capabilities = surface.get_capabilities(adapter);
     let format = capabilities
         .formats
@@ -761,7 +1009,7 @@ fn surface_config(
         .or_else(|| capabilities.formats.first().copied())
         .context("wgpu adapter exposes no presentation formats for the window")?;
 
-    Ok(wgpu::SurfaceConfiguration {
+    let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         width: 0,
@@ -770,5 +1018,9 @@ fn surface_config(
         desired_maximum_frame_latency: 2,
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
         view_formats: Vec::new(),
-    })
+    };
+    let immediate_supported = capabilities
+        .present_modes
+        .contains(&wgpu::PresentMode::Immediate);
+    Ok((config, immediate_supported))
 }

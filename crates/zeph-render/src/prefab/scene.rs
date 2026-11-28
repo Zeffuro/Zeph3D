@@ -124,6 +124,7 @@ impl EntityScene {
             navigation: self.navigation.clone(),
             duel: self.duel.clone(),
             particle_emitters: self.particle_emitters.clone(),
+            gameplay_values: self.gameplay_values.clone(),
             terrain: self.terrain.clone(),
             editor_states: self.editor_states.clone(),
             prefab_members,

@@ -5,6 +5,8 @@ use zeph_rhi::Extent;
 
 use crate::{PhysicsCollider, Project, Scene, SceneRenderer};
 
+mod layers;
+
 #[test]
 fn collider_edit_rolls_back_if_it_exceeds_the_vertex_budget() -> Result<()> {
     let collider = PhysicsCollider::Capsule {

@@ -26,7 +26,9 @@ impl StableCull {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Stable frustum visibility shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../visibility_cull.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../shaders/visibility/cull.wgsl").into(),
+            ),
         });
         // Two 32-bit visibility masks and one exclusive offset per 64 input slots.
         let blocks = buffer(

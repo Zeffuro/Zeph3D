@@ -24,14 +24,6 @@ impl AxisField {
     fn value(self, transform: &EntityTransform) -> f32 {
         self.property.values(transform)[self.axis.index()]
     }
-
-    fn tint(self) -> egui::Color32 {
-        match self.axis {
-            EntityAxis::X => egui::Color32::from_rgb(240, 145, 145),
-            EntityAxis::Y => egui::Color32::from_rgb(157, 211, 140),
-            EntityAxis::Z => egui::Color32::from_rgb(145, 183, 249),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +31,21 @@ struct AxisLayout {
     number_width: f32,
     reset_width: f32,
     reset_text: &'static str,
+}
+
+fn matches_field(filter: &str, property: EntityTransformField) -> bool {
+    let alias = match property.metadata().units {
+        PropertyUnits::SceneUnits => "position",
+        PropertyUnits::Degrees => "degrees",
+        PropertyUnits::Multiplier => "size",
+    };
+    matches_filter(filter, &["transform", property.metadata().label, alias])
+}
+
+pub(super) fn matches_transform(filter: &str) -> bool {
+    EntityTransformField::ALL
+        .into_iter()
+        .any(|property| matches_field(filter, property))
 }
 
 impl Inspector {
@@ -53,7 +60,7 @@ impl Inspector {
         let mut command = None;
         for property in EntityTransformField::ALL {
             let metadata = property.metadata();
-            if !matches_filter(filter, &["transform", &metadata.label.to_ascii_lowercase()]) {
+            if !matches_field(filter, property) {
                 continue;
             }
             if metadata.units == PropertyUnits::Degrees {
@@ -148,7 +155,7 @@ impl Inspector {
                 let label = ui
                     .add_sized(
                         [AXIS_WIDTH, height],
-                        egui::Label::new(RichText::new(axis).color(field.tint())),
+                        egui::Label::new(theme::axis_text(ui, axis)),
                     )
                     .on_hover_text(format!("{property_label} {axis}"));
                 let number_size = egui::vec2(layout.number_width, height);
@@ -160,7 +167,7 @@ impl Inspector {
                     };
                     let mut text = RichText::new(value);
                     if current.to_bits() != original.to_bits() {
-                        text = text.color(theme::EDITING);
+                        text = text.color(theme::editing(ui));
                     }
                     ui.add_sized(number_size, egui::Label::new(text).truncate())
                         .labelled_by(label.id)
@@ -210,7 +217,7 @@ impl Inspector {
                     let mark = rect.shrink(2.0);
                     ui.painter().line_segment(
                         [mark.left_bottom(), mark.right_bottom()],
-                        egui::Stroke::new(1.0, theme::EDITING),
+                        egui::Stroke::new(1.0, theme::editing(ui)),
                     );
                 }
                 let reset = ui
@@ -277,7 +284,7 @@ impl Inspector {
 
 fn value_hint(mixed: bool, value: f32) -> String {
     if mixed {
-        format!("Mixed values · active entity {value}")
+        format!("Mixed values (active: {value})")
     } else {
         value.to_string()
     }

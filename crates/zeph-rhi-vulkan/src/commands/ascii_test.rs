@@ -28,7 +28,7 @@ fn native_ascii_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
     let resources = TextureSlots::default();
     for (width, height) in [(16, 20), (19, 23)] {
         let extent = vk::Extent2D { width, height };
-        let grid = cell_extent(extent);
+        let grid = cell_extent(extent, ascii::Source::Color);
         let raster = RasterTargets::new(gpu.clone(), grid, CELL_FORMAT.format, AntiAliasing::Off)?;
         let x = -1.0 + 2.0 / grid.width as f32;
         let y = 1.0 - 2.0 / grid.height as f32;
@@ -60,7 +60,7 @@ fn native_ascii_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
             visibility: None,
         };
         for format in [vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_UNORM] {
-            let glyphs = AsciiPass::new(gpu.clone(), grid, format, None)?;
+            let glyphs = AsciiPass::new(gpu.clone(), grid, format, ascii::Source::Color, None)?;
             let display = Image::new(
                 gpu.clone(),
                 extent,
@@ -87,6 +87,9 @@ fn native_ascii_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
                     image: display.handle,
                     view: display.view,
                     extent,
+                    format: vk::SurfaceFormatKHR::default()
+                        .format(format)
+                        .color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR),
                     pass: &glyphs,
                 }),
             };

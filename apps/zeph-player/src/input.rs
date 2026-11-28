@@ -103,7 +103,7 @@ impl LiveInput {
             return Ok(());
         }
         let steps = self.clock.steps(elapsed);
-        if steps != 0 && scene.has_fixed_actor_input() && scene.has_entity_animation_bursts() {
+        if steps != 0 && scene.requires_input_tick_simulation() {
             let last = u64::try_from(self.clock.0)?;
             let boundary = last - steps as u64;
             // Finish earlier fixed ticks before mutating their actor poses for later input.
@@ -150,6 +150,9 @@ impl LiveInput {
         menu.sync_router(&mut self.router)?;
         if menu.captures_gameplay() {
             self.cancel_gameplay_touch();
+        }
+        if handled && scene.needs_immediate_ui_dispatch() {
+            scene.dispatch_gameplay_ui_actions()?;
         }
         Ok(handled)
     }
@@ -271,16 +274,19 @@ impl LiveInput {
     }
 }
 
-pub(super) fn apply_tick(router: &mut Router, scene: &mut SceneRenderer) -> Result<InputFrame> {
+pub(super) fn apply_tick(
+    router: &mut Router,
+    scene: &mut SceneRenderer,
+) -> Result<(InputFrame, bool)> {
     if let Some(menu) = scene.menu() {
         menu.sync_router(router)?;
     }
     let frame = router.next_tick();
-    apply_replay_frame(frame, scene)?;
+    let gameplay = apply_replay_frame(frame, scene)?;
     if let Some(menu) = scene.menu() {
         menu.sync_router(router)?;
     }
-    Ok(frame)
+    Ok((frame, gameplay))
 }
 
 fn apply_gameplay(router: &mut Router, scene: &mut SceneRenderer) -> Result<()> {

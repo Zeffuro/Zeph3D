@@ -10,15 +10,24 @@ use crate::{
     skinned::{SkinSample, SkinnedGeometry},
 };
 
+mod arm;
+mod follow;
+mod path;
 #[cfg(test)]
 mod tests;
 mod views;
+pub(crate) use arm::{ObstacleBox, SceneObstacles, sweep_boxes};
+pub use follow::{CameraFollow, CameraFollowCollision, CameraOffsetSpace};
+pub(crate) use follow::{FollowSample, RigidPose};
+pub use path::{CameraInterpolation, CameraKey, CameraPath};
+pub use views::CameraMotion;
 pub use views::{CameraDisplay, CameraPose, SceneCamera, SceneCameras};
 
 const NEAR: f32 = 0.1;
 const DEFAULT_ORTHOGRAPHIC_FAR: f32 = 24.0;
 const MIN_DISTANCE: f32 = 0.125;
 const MAX_DISTANCE: f32 = 1.0e12;
+const MIN_ORTHOGRAPHIC_HEIGHT: f32 = 0.01;
 const MAX_PITCH: f32 = 89.0_f32.to_radians();
 const FRAME_OCCUPANCY: f64 = 0.84;
 
@@ -99,7 +108,10 @@ impl EditorCamera {
     }
 
     pub fn eye(self) -> [f32; 3] {
-        (self.target + self.eye_offset()).to_array()
+        self.camera
+            .mount
+            .map_or_else(|| self.target + self.eye_offset(), |mount| mount.eye)
+            .to_array()
     }
 
     pub fn yaw(self) -> f32 {
@@ -108,6 +120,31 @@ impl EditorCamera {
 
     pub fn pitch(self) -> f32 {
         self.camera.pitch
+    }
+
+    pub fn rotation(self) -> Quat {
+        self.orientation()
+    }
+
+    /// Camera corners in bottom-left, bottom-right, top-right, top-left order.
+    pub fn guide_corners(self, extent: Extent, depth: f32) -> Result<[[f32; 3]; 4]> {
+        ensure!(
+            depth > 0.0 && depth <= MAX_DISTANCE,
+            "camera guide depth must be positive and within the supported range"
+        );
+        let (_, vertical) = self.camera.tangents(extent)?;
+        let half_height = match self.projection() {
+            EditorProjection::Perspective => depth * vertical,
+            EditorProjection::Orthographic => self.camera.orthographic_half_height(vertical),
+        };
+        let half_width = half_height * (extent.width as f32 / extent.height as f32);
+        let eye = Vec3::from_array(self.eye());
+        let rotation = self.rotation();
+        Ok(
+            [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|[x, y]| {
+                (eye + rotation * Vec3::new(x * half_width, y * half_height, -depth)).to_array()
+            }),
+        )
     }
 
     pub fn distance(self) -> f32 {
@@ -135,6 +172,9 @@ impl EditorCamera {
             yaw.is_finite() && pitch.is_finite(),
             "camera angles must be finite"
         );
+        if yaw != 0.0 || pitch != 0.0 {
+            self.camera.mount = None;
+        }
         if yaw != 0.0 {
             self.camera.yaw = (self.camera.yaw + yaw).rem_euclid(TAU);
         }
@@ -151,9 +191,14 @@ impl EditorCamera {
             "camera pan must be finite"
         );
         let (_, vertical) = self.camera.tangents(extent)?;
-        let units_per_pixel = 2.0 * self.distance() * vertical / extent.height as f32;
+        let height = match self.projection() {
+            EditorProjection::Perspective => 2.0 * self.distance() * vertical,
+            EditorProjection::Orthographic => 2.0 * self.camera.orthographic_half_height(vertical),
+        };
+        let units_per_pixel = height / extent.height as f32;
         let [x, y] = delta;
         let mut next = *self;
+        next.camera.mount = None;
         next.target += self.orientation() * (Vec3::new(-x, y, 0.0) * units_per_pixel);
         self.update(next)
     }
@@ -163,9 +208,17 @@ impl EditorCamera {
         ensure!(steps.is_finite(), "camera dolly must be finite");
         let scale = (-f64::from(steps) * 0.18).clamp(-40.0, 40.0).exp();
         let mut next = *self;
+        next.camera.mount = None;
         next.camera.distance = (f64::from(self.distance()) * scale)
             .clamp(f64::from(MIN_DISTANCE), f64::from(MAX_DISTANCE))
             as f32;
+        if self.projection() == EditorProjection::Orthographic
+            && let Some(height) = &mut next.camera.orthographic_height
+        {
+            *height = (f64::from(*height) * scale)
+                .clamp(f64::from(MIN_ORTHOGRAPHIC_HEIGHT), f64::from(MAX_DISTANCE))
+                as f32;
+        }
         self.update(next)
     }
 
@@ -177,6 +230,7 @@ impl EditorCamera {
         );
         let mut next = *self;
         next.orbit(look[0], look[1])?;
+        next.camera.mount = None;
         let [x, y, z] = movement;
         next.target +=
             self.eye_offset() - next.eye_offset() + next.orientation() * Vec3::new(x, y, -z);
@@ -185,6 +239,7 @@ impl EditorCamera {
 
     pub fn set_projection(&mut self, projection: EditorProjection) -> Result<()> {
         let mut next = *self;
+        next.camera.mount = None;
         next.camera.projection = match projection {
             EditorProjection::Perspective => Projection::Perspective,
             EditorProjection::Orthographic => Projection::Isometric,
@@ -194,11 +249,13 @@ impl EditorCamera {
 
     pub fn set_axis_view(&mut self, view: EditorAxisView) {
         (self.camera.yaw, self.camera.pitch) = view.angles();
+        self.camera.mount = None;
+        self.camera.roll = 0.0;
         self.camera.projection = Projection::Isometric;
     }
 
     pub fn axis_view(self) -> Option<EditorAxisView> {
-        if self.projection() != EditorProjection::Orthographic {
+        if self.projection() != EditorProjection::Orthographic || self.camera.roll != 0.0 {
             return None;
         }
         EditorAxisView::ALL
@@ -216,6 +273,7 @@ impl EditorCamera {
         let (tan_x, tan_y) = self.camera.tangents(extent)?;
         let bounds = selection_bounds(project, scene, ids)?;
         let mut next = *self;
+        next.camera.mount = None;
         next.target = ((bounds.min + bounds.max) * 0.5).as_vec3();
         let inverse = self.orientation().as_dquat().conjugate();
         // The extracted clip matrix uses f32 even when the bounds are far from the origin.
@@ -236,6 +294,12 @@ impl EditorCamera {
                 .max(z + f64::from(NEAR) + precision);
         }
         next.camera.distance = distance as f32;
+        if self.projection() == EditorProjection::Orthographic
+            && let Some(height) = &mut next.camera.orthographic_height
+        {
+            *height =
+                (2.0 * next.camera.distance * tan_y).clamp(MIN_ORTHOGRAPHIC_HEIGHT, MAX_DISTANCE);
+        }
         next.orthographic_depth = (radius + f64::from(2.0 * NEAR) + precision) as f32;
         self.update(next)
     }
@@ -291,11 +355,20 @@ impl EditorCamera {
 pub(super) struct Camera {
     pub(super) yaw: f32,
     pub(super) pitch: f32,
+    roll: f32,
     pub(super) distance: f32,
     pub(super) projection: Projection,
     target: Vec3,
     framing_radius: f32,
     fov_y_degrees: Option<f32>,
+    orthographic_height: Option<f32>,
+    mount: Option<Mount>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mount {
+    eye: Vec3,
+    rotation: Quat,
 }
 
 impl Camera {
@@ -308,11 +381,14 @@ impl Camera {
         let mut camera = Self {
             yaw,
             pitch,
+            roll: 0.0,
             distance: 4.7,
             projection,
             target: Vec3::ZERO,
             framing_radius: 0.0,
             fov_y_degrees: None,
+            orthographic_height: None,
+            mount: None,
         };
         match scene.geometry {
             Geometry::Entities(ref entities) if let Some(duel) = &entities.duel => {
@@ -370,7 +446,15 @@ impl Camera {
     }
 
     pub(super) fn orientation(&self) -> Quat {
-        Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch)
+        if let Some(mount) = self.mount {
+            return mount.rotation;
+        }
+        let orientation = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(self.pitch);
+        if self.roll == 0.0 {
+            orientation
+        } else {
+            orientation * Quat::from_rotation_z(self.roll)
+        }
     }
 
     pub(super) fn projection(&self, extent: Extent, style: ViewStyle) -> materials::View {
@@ -483,14 +567,16 @@ impl Camera {
         let fov = 2.0 * tan_half_fov.atan();
         let orientation = self.orientation();
         let back = orientation * Vec3::Z;
-        let up = if self.pitch.abs() == FRAC_PI_2 {
+        let up = if self.mount.is_some() || self.roll != 0.0 || self.pitch.abs() == FRAC_PI_2 {
             // World up is parallel to the viewing direction at the poles.
             orientation * Vec3::Y
         } else {
             Vec3::Y
         };
         let offset = back * eye_distance;
-        let (eye, view) = if target == Vec3::ZERO {
+        let (eye, view) = if let Some(mount) = self.mount {
+            (mount.eye, Mat4::look_to_rh(mount.eye, -back, up))
+        } else if target == Vec3::ZERO {
             (offset, Mat4::look_at_rh(offset, Vec3::ZERO, up))
         } else {
             let eye = target + offset;
@@ -513,7 +599,7 @@ impl Camera {
                 } else {
                     (fov * 0.5).tan()
                 };
-                let half_height = self.distance * tangent;
+                let half_height = self.orthographic_half_height(tangent);
                 let half_width = half_height * aspect;
                 Mat4::orthographic_rh(
                     -half_width,
@@ -546,6 +632,11 @@ impl Camera {
             || 0.40_f32.tan() / aspect.min(1.0),
             |fov| (0.5 * fov.to_radians()).tan(),
         )
+    }
+
+    fn orthographic_half_height(&self, tangent: f32) -> f32 {
+        self.orthographic_height
+            .map_or(self.distance * tangent, |height| height * 0.5)
     }
 }
 

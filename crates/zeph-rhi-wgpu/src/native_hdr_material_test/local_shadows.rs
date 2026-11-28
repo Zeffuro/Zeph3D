@@ -1,7 +1,8 @@
 use bytemuck::Zeroable;
 use zeph_rhi::{
-    LocalLightUniform, LocalShadowUniform, ResidentVisibilityInstances, ShadowCascadeUniform,
-    VisibilityFrame, VisibilityInstance, VisibilityMaterialVertex, VisibilityMesh, VisibilityView,
+    LocalLightUniform, LocalShadowUniform, LocalShadowUpdate, ResidentVisibilityInstances,
+    ShadowCascadeUniform, VisibilityFrame, VisibilityInstance, VisibilityMaterialVertex,
+    VisibilityMesh, VisibilityView,
 };
 
 use super::{
@@ -193,6 +194,79 @@ fn check_moving_indexed_cutout(target: &mut WgpuOffscreen) -> Result<()> {
             .instances,
         seed_work.instances
     );
+    let flat = quad([0.62, 0.80], 0.95).map(|[x, y, z, _]| LightingVertex {
+        position: [x, y, z],
+        normal: [0.0, 0.0, 1.0],
+        roughness: 0.5,
+        ..Default::default()
+    });
+    let sculpted = flat.map(|mut vertex| {
+        vertex.position[0] -= 0.45;
+        vertex
+    });
+    let mixed_initial = initial.with_motion_partition(0..initial.len())?;
+    let mixed_moved = mixed_initial.with_moved_instances(moved.as_slice().to_vec())?;
+    let mixed_frame = |batch, vertices| Frame {
+        lighting: Some(LightingFrame {
+            vertices,
+            ..local_frame(batch).lighting.unwrap()
+        }),
+        ..local_frame(batch)
+    };
+    let reference_initial = target.draw_rgba8(mixed_frame(&full_initial, &flat))?;
+    let reference_moved = target.draw_rgba8(mixed_frame(&full_moved, &flat))?;
+    let reference_sculpted = target.draw_rgba8(mixed_frame(&full_moved, &sculpted))?;
+    assert_ne!(
+        reference_initial, expected_initial,
+        "flat casts a visible shadow"
+    );
+    assert_ne!(reference_initial, reference_moved);
+    assert_ne!(reference_moved, reference_sculpted);
+    for (batch, vertices, image, update) in [
+        (
+            &mixed_initial,
+            &flat,
+            &reference_initial,
+            LocalShadowUpdate::Redraw,
+        ),
+        (
+            &mixed_moved,
+            &flat,
+            &reference_moved,
+            LocalShadowUpdate::Redraw,
+        ),
+        (
+            &mixed_moved,
+            &flat,
+            &reference_moved,
+            LocalShadowUpdate::Reuse,
+        ),
+        (
+            &mixed_moved,
+            &sculpted,
+            &reference_sculpted,
+            LocalShadowUpdate::Redraw,
+        ),
+        (
+            &mixed_moved,
+            &sculpted,
+            &reference_sculpted,
+            LocalShadowUpdate::Reuse,
+        ),
+    ] {
+        assert_eq!(
+            target.draw_rgba8(mixed_frame(batch, vertices))?,
+            *image,
+            "{update:?}"
+        );
+        assert_eq!(target.render.local_shadow_update(), update);
+        let ns = target.last_lighting_timings().unwrap()[5];
+        assert_eq!(ns == 0.0, update == LocalShadowUpdate::Reuse);
+    }
+    println!(
+        "{}: mixed local atlas reused until caster or terrain edits",
+        target.adapter_name()
+    );
     Ok(())
 }
 
@@ -378,7 +452,11 @@ fn check_shadows(target: &mut WgpuOffscreen) -> Result<()> {
     diagnostic.settings[2] = 1.0;
     assert_eq!(
         target.timed_frame(frame(diagnostic))?,
-        target.last_lighting_timings().unwrap().into_iter().sum()
+        target
+            .last_lighting_timings()
+            .unwrap()
+            .into_iter()
+            .sum::<f64>()
     );
     assert_eq!(target.last_lighting_timings().unwrap()[5], 0.0);
 

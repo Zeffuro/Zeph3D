@@ -1,7 +1,7 @@
 use anyhow::Result;
 use glam::Mat4;
 use zeph_rhi::Vertex;
-use zeph_scene::EntityId;
+use zeph_scene::{EntityId, Runtime};
 
 use crate::{Scene, character::CharacterScene, navigation::NavigationScene, runtime_ui::RuntimeUi};
 
@@ -45,10 +45,12 @@ pub(super) fn update_hud(
     character: Option<&CharacterScene>,
     navigation: Option<&NavigationScene>,
     duel: Option<&DuelScene>,
+    runtime: Option<&Runtime>,
 ) -> Result<()> {
-    let Some(document) = &scene.runtime_ui else {
+    let Some(document) = scene.effective_runtime_ui() else {
         return Ok(());
     };
+    document.update_gameplay_labels(ui, scene.entities(), runtime)?;
     if let Some(labels) = document.trial_hud()
         && let Some(summary) = character.and_then(CharacterScene::trial_summary)
     {

@@ -6,7 +6,8 @@ use crate::{
     WgpuRenderer, attachments,
     fxaa::hdr_encodes_srgb,
     gpu_errors,
-    render::{FrameTarget, RenderDevice},
+    render::{FrameTarget, Pipelines, RenderDevice},
+    visibility::IndexedShadeSubmission,
 };
 
 pub(super) struct AsciiPass {
@@ -16,6 +17,7 @@ pub(super) struct AsciiPass {
     layout: wgpu::BindGroupLayout,
     glyphs: wgpu::Buffer,
     target: Option<Target>,
+    raster_overlay: Option<Pipelines>,
 }
 
 struct Target {
@@ -30,6 +32,7 @@ pub(crate) struct AsciiResolve<'a> {
     pipeline: &'a wgpu::RenderPipeline,
     input: &'a wgpu::BindGroup,
     output: &'a wgpu::TextureView,
+    pub(crate) raster_overlay: Option<&'a Pipelines>,
 }
 
 impl AsciiPass {
@@ -110,20 +113,27 @@ impl AsciiPass {
                     cache: None,
                 })
             };
-            let rows = ascii::glyph_uniform();
+            let rows = source.glyph_uniform();
             let glyphs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("ASCII glyph rows"),
                 contents: bytemuck::cast_slice(&rows),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            let [srgb, unorm, encoded] = match (depth, multisampled) {
-                (true, true) => [
+            let [srgb, unorm, encoded] = match (source, multisampled) {
+                (ascii::Source::Depth, true) => [
                     "fs_depth_msaa_srgb",
                     "fs_depth_msaa_unorm",
                     "fs_depth_msaa_encoded",
                 ],
-                (true, false) => ["fs_depth_srgb", "fs_depth_unorm", "fs_depth_encoded"],
-                (false, _) => ["fs_glyphs_srgb", "fs_glyphs_unorm", "fs_glyphs_encoded"],
+                (ascii::Source::Depth, false) => {
+                    ["fs_depth_srgb", "fs_depth_unorm", "fs_depth_encoded"]
+                }
+                (ascii::Source::Color, _) => {
+                    ["fs_glyphs_srgb", "fs_glyphs_unorm", "fs_glyphs_encoded"]
+                }
+                (ascii::Source::Contour, _) => {
+                    ["fs_contour_srgb", "fs_contour_unorm", "fs_contour_encoded"]
+                }
             };
             Self {
                 source,
@@ -132,6 +142,7 @@ impl AsciiPass {
                 layout,
                 glyphs,
                 target: None,
+                raster_overlay: None,
             }
         })
     }
@@ -145,9 +156,26 @@ impl AsciiPass {
         render: &mut RenderDevice,
         extent: Extent,
         frame: Frame<'_>,
+        destination: FrameOutput,
     ) -> Result<()> {
-        let extent = ascii::grid(extent);
-        render.prepare_offscreen(extent, frame)?;
+        let extent = self.source.grid(extent);
+        render.prepare_offscreen(extent, frame, destination.ascii(self.source))?;
+        if self.raster_overlay.is_none()
+            && frame.lighting.is_none()
+            && frame.draws.iter().any(|draw| draw.is_screen_overlay())
+        {
+            self.raster_overlay = Some(gpu_errors(
+                &render.device,
+                "creating wgpu ASCII overlay pipelines",
+                || {
+                    Pipelines::new_ascii_overlay(
+                        &render.device,
+                        render.color_format,
+                        render.textures.layout(),
+                    )
+                },
+            )?);
+        }
         if self
             .target
             .as_ref()
@@ -209,6 +237,7 @@ impl AsciiPass {
         output: &wgpu::TextureView,
         frame: Frame<'_>,
         destination: FrameOutput,
+        shade_submission: Option<&mut Option<IndexedShadeSubmission>>,
     ) -> Result<Option<&'static CompiledGraph>> {
         let target = self.target.as_ref().expect("prepared ASCII cell targets");
         let pipeline = match (&self.encoded_hdr, frame.lighting) {
@@ -225,10 +254,12 @@ impl AsciiPass {
                     pipeline,
                     input: &target.input,
                     output,
+                    raster_overlay: self.raster_overlay.as_ref(),
                 }),
             },
             frame,
             None,
+            shade_submission,
         )
     }
 }
@@ -248,6 +279,22 @@ impl AsciiResolve<'_> {
         pass.set_bind_group(0, self.input, &[]);
         pass.draw(0..3, 0..1);
     }
+
+    pub(crate) fn begin_overlay(self, encoder: &mut wgpu::CommandEncoder) -> wgpu::RenderPass<'_> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ASCII screen overlays"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: self.output,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        })
+    }
 }
 
 impl WgpuRenderer {
@@ -260,7 +307,7 @@ impl WgpuRenderer {
         };
         let ascii = self.ascii.as_mut().expect("ASCII presentation enabled");
         let render = &mut self.render;
-        ascii.prepare(render, self.extent, frame)?;
+        ascii.prepare(render, self.extent, frame, FrameOutput::Surface)?;
         let view = output.texture().create_view(&Default::default());
         let mut encoder = render
             .device
@@ -270,7 +317,14 @@ impl WgpuRenderer {
         if let Some(timing) = &render.timing {
             timing.begin_interval(&mut encoder);
         }
-        ascii.encode(render, &mut encoder, &view, frame, FrameOutput::Surface)?;
+        ascii.encode(
+            render,
+            &mut encoder,
+            &view,
+            frame,
+            FrameOutput::Surface,
+            None,
+        )?;
         if let Some(timing) = &render.timing {
             timing.end_interval(&mut encoder);
         }

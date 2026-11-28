@@ -1,5 +1,6 @@
 pub mod action_replay;
 pub mod ascii;
+mod asset_placement;
 mod camera;
 mod character;
 mod colliders;
@@ -9,6 +10,7 @@ mod duel;
 pub mod editing;
 mod entity_runtime;
 mod entity_scene;
+mod gameplay_variables;
 mod geometry;
 mod hybrid;
 mod input_workshop;
@@ -25,7 +27,16 @@ mod project_meshes;
 mod recipe;
 mod recipe_package;
 mod runtime_ui;
-pub use runtime_ui::PlayerSettingsLabels;
+mod ui_components;
+pub use runtime_ui::{
+    GameplayUiAction, GameplayVisibilityBinding, HudGameplayLabelBinding, PlayerSettingsLabels,
+    SceneUiAction,
+};
+pub use zeph_gameplay::{
+    GameplayItem, GameplayItems, GameplayNumber, GameplayNumberOperation, GameplayValue,
+    GameplayValueAction, MAX_GAMEPLAY_ITEMS, MAX_GAMEPLAY_ITEMS_JSON_BYTES,
+    MAX_GAMEPLAY_TEXT_BYTES,
+};
 mod scene_2d;
 mod scene_audio;
 mod scene_documents;
@@ -35,6 +46,8 @@ mod scene_physics;
 mod scene_plugin;
 mod scene_scripted;
 mod scene_visibility;
+mod script_asset_references;
+pub mod script_properties;
 pub mod settings;
 mod skinned;
 mod terrain;
@@ -53,17 +66,22 @@ use zeph_asset::{
     AssetId, ContentHash, CookedAssetDir, EnvironmentMap, Mesh, RuntimeAssetDir, Texture,
 };
 
+pub use asset_placement::{AssetPlacementShape, LoadAssetPlacement};
 pub use camera::{
-    CameraDisplay, CameraPose, EditorAxisView, EditorCamera, EditorProjection, SceneCamera,
-    SceneCameras,
+    CameraDisplay, CameraFollow, CameraFollowCollision, CameraInterpolation, CameraKey,
+    CameraMotion, CameraOffsetSpace, CameraPath, CameraPose, EditorAxisView, EditorCamera,
+    EditorProjection, SceneCamera, SceneCameras,
 };
 pub use character::{
-    CharacterCollider, CharacterSettings, CharacterSnapshot, CheckpointTarget, MovementBasis,
-    PlatformMotion, ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot,
+    CharacterCollider, CharacterCollisionSettings, CharacterSettings, CharacterSnapshot,
+    CharacterTriggerEvent, CharacterTriggerPhase, CheckpointTarget, MAX_TRIGGER_CONNECTIONS,
+    MovementBasis, PlatformMotion, ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot,
     TrialContactSettings, TrialDelivery, TrialSettings, TrialSnapshot, TrialSummary,
-    TrialTargetSettings, TrialTargetSnapshot,
+    TrialTargetSettings, TrialTargetSnapshot, TriggerConnection, validate_trigger_connections,
 };
 pub use duel::{DuelBox, DuelInputFrame, DuelRules, DuelSettings, DuelSnapshot, DuelStrike};
+#[cfg(feature = "wasm")]
+pub use entity_runtime::{pack_rust_script_properties, rust_script_properties};
 pub use entity_scene::{
     Entity, EntityEditorState, EntityScene, EntityTransform, EntityVisual, EntityWorldTransforms,
     MAX_SCENE_ENTITIES,
@@ -91,6 +109,7 @@ pub use presenter::{
     DecalReport, DuelReport, MeshLodReport, MotionFrame, MotionHistory, NavigationPointer,
     SceneFrame, SceneRenderer,
 };
+pub use project_meshes::AuthoredBatching;
 pub use recipe::{
     RECIPE_VERSION, RecipeDefinition, RecipeExpansion, RecipeInspection, RecipeLibrary,
     RecipeNumberTarget, RecipeParameter, RecipeTextTarget, RecipeValue, RecipeValues,
@@ -100,18 +119,22 @@ pub use recipe_package::{
     MAX_RECIPE_PACKAGES, PackagePlan, RecipePackage, RecipePackagePin, RecipePackagePins,
 };
 use runtime_ui::UiRoot;
-pub use runtime_ui::{read_runtime_ui_asset, read_runtime_ui_asset_in, runtime_ui_relative_path};
+pub use runtime_ui::{
+    RuntimeUiMode, UiButtonAction, WidgetUiOperation, read_runtime_ui_asset,
+    read_runtime_ui_asset_in, runtime_ui_relative_path, valid_script_widget_name,
+};
 use scene_2d::Scene2d;
 pub use scene_audio::SceneAudio;
 pub use scene_documents::{PreparedManifest, SceneDocuments};
 pub use scene_lighting::{
     AmbientOcclusionSettings, BloomSettings, FogSettings, GradeSettings, HdrSettings,
     HeightFogSettings, LightingEnvironment, LightingOverrides, LightingView, LocalLight,
-    ShadowCascadeSettings, SpotCone,
+    SceneEffects, ShadowCascadeSettings, SpotCone,
 };
 pub use scene_physics::{
-    ConstraintMotion, MAX_PHYSICS_HINGES, MAX_PHYSICS_JOINTS, PhysicsCollider, PhysicsConstraint,
-    PhysicsConstraints, PhysicsHinge, PhysicsHinges,
+    ColliderFilter, CollisionLayer, ConstraintMotion, MAX_COLLISION_LAYERS, MAX_PHYSICS_HINGES,
+    MAX_PHYSICS_JOINTS, PhysicsCollider, PhysicsConstraint, PhysicsConstraints, PhysicsHinge,
+    PhysicsHinges,
 };
 pub use scene_visibility::{IndexedLodReport, VisibilityTransparency};
 pub use skinned::{
@@ -119,12 +142,17 @@ pub use skinned::{
     EntityAnimationEventSnapshot, EntityAnimationTrackSnapshot, MAX_ANIMATION_MARKERS,
 };
 pub use terrain::{TerrainBrush, TerrainSettings};
+pub use zeph_fs::{
+    PROJECT_EXTENSION, PROJECT_MANIFEST, is_project_descriptor, project_manifest_path,
+};
 pub use zeph_gameplay::ability::{AbilityConfig, Targeting};
 pub use zeph_gameplay::{
     ability::{AbilityConfig as LaneAbilityConfig, Targeting as LaneTargeting},
     lane::{LanePhase, LaneSettings, LaneSnapshot, LaneSummary, LaneUnitSettings},
 };
 pub use zeph_rhi::{MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES};
+#[cfg(feature = "wasm")]
+pub use zeph_scene::validate_entity_wasm;
 pub use zeph_text::FONT_NOTICES;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -132,6 +160,10 @@ pub use zeph_text::FONT_NOTICES;
 pub struct Project {
     version: u32,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<zeph_streamline::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nvidia: Option<zeph_streamline::Configuration>,
     default_scene: String,
     #[serde(default)]
     pub scenes: Vec<Scene>,
@@ -143,6 +175,14 @@ pub struct Project {
     input_bindings: Option<zeph_input::ActionMap>,
     #[serde(default, skip_serializing_if = "settings::SettingsPatch::is_empty")]
     settings: settings::SettingsPatch,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    collision_layers: Vec<CollisionLayer>,
+    #[serde(
+        default,
+        deserialize_with = "recipe::deserialize_unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    game_variables: BTreeMap<String, GameplayValue>,
     #[serde(default, skip_serializing_if = "PrefabLibrary::is_empty")]
     prefabs: PrefabLibrary,
     #[serde(
@@ -165,6 +205,10 @@ pub struct Project {
     materials: MaterialLibrary,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     runtime_ui_overrides: BTreeMap<AssetId, zeph_ui::Document>,
+    #[serde(default, skip_serializing_if = "ui_components::Library::is_empty")]
+    runtime_ui_components: ui_components::Library,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_runtime_ui: Option<UiRoot>,
     #[serde(skip)]
     meshes: Vec<Mesh>,
     #[serde(skip)]
@@ -187,6 +231,8 @@ pub struct Project {
     manifest_mesh_ids: HashSet<AssetId>,
     #[serde(skip)]
     textures: HashMap<AssetId, Texture>,
+    #[serde(skip)]
+    ui_typefaces: HashMap<AssetId, std::sync::Arc<runtime_ui::typefaces::LoadedTypeface>>,
     #[serde(skip)]
     shared_texture_hashes: HashMap<AssetId, ContentHash>,
     #[serde(skip)]
@@ -221,6 +267,10 @@ pub struct Scene {
     projection: Projection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_ui: Option<UiRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_ui_mode: Option<RuntimeUiMode>,
+    #[serde(skip)]
+    inherited_runtime_ui: Option<std::sync::Arc<UiRoot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hdr: Option<Box<HdrSettings>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -295,12 +345,27 @@ enum Geometry {
 }
 
 impl Project {
+    pub fn project_id(&self) -> Option<zeph_streamline::Uuid> {
+        self.project_id
+    }
+
+    pub fn nvidia(&self) -> Option<zeph_streamline::Configuration> {
+        self.nvidia
+    }
+
+    pub fn streamline_identity(&self) -> zeph_streamline::Identity {
+        zeph_streamline::Identity {
+            project_id: self.project_id(),
+            application_id: self.nvidia().and_then(|config| config.application_id),
+        }
+    }
+
     pub fn default_settings(&self) -> &settings::SettingsPatch {
         &self.settings
     }
 
     pub fn load(directory: &Path) -> Result<Self> {
-        Self::load_manifest(&directory.join("project.json"))
+        Self::load_manifest(&project_manifest_path(directory))
     }
 
     pub fn load_manifest(path: &Path) -> Result<Self> {
@@ -322,7 +387,9 @@ impl Project {
         project.textures.extend(decals);
         project.load_runtime_ui_sources(&runtime_assets)?;
         let images = project.read_ui_image_textures(&assets, project.ui_image_textures())?;
+        project.validate_ui_image_layouts(&images)?;
         project.textures.extend(images);
+        project.ui_typefaces = project.read_ui_typefaces(&assets, project.ui_typeface_ids())?;
         for scene in &project.scenes {
             if let Some(id) = scene.environment_asset()
                 && let Entry::Vacant(slot) = project.environments.entry(id.clone())
@@ -370,6 +437,20 @@ impl Project {
         project.load_entity_skins(&assets)?;
         project.load_root_motion_sources()?;
         project.validate_entity_scene_assets()?;
+        let mut scripts = HashSet::new();
+        for id in project
+            .entity_script_asset_ids()
+            .filter(|id| scripts.insert(*id))
+        {
+            runtime_assets.load_script(id)?;
+        }
+        let mut plugins = HashSet::new();
+        for id in project
+            .entity_plugin_asset_ids()
+            .filter(|id| plugins.insert(*id))
+        {
+            runtime_assets.load_wasm_plugin(id)?;
+        }
         for (id, document) in &project.ui_documents {
             project.validate_scene_ui(id, document)?;
         }
@@ -403,12 +484,29 @@ impl Project {
             (project.scenes, project.scene_documents) = scene_documents::read(directory, files)?;
         }
         ensure!(!project.title.trim().is_empty(), "project title is empty");
+        ensure!(
+            project.project_id.is_none_or(|id| !id.is_nil()),
+            "project_id must be a nonzero UUID"
+        );
+        if let Some(config) = project.nvidia {
+            ensure!(
+                project.project_id.is_some(),
+                "NVIDIA configuration requires a stable project_id"
+            );
+            ensure!(
+                config.application_id != Some(0),
+                "NVIDIA application_id must be nonzero"
+            );
+        }
         if let Some(map) = &project.input_bindings {
             map.validate().context("validate project input bindings")?;
         }
         validate_recipe_library(&project.recipes)?;
+        zeph_scene::validate_gameplay_values(&project.game_variables).context("game variables")?;
         material_library::validate_library(&project.materials)?;
         project.validate_prefab_materials(&project.prefabs)?;
+        project.refresh_inherited_runtime_ui();
+        project.validate_default_runtime_ui_gameplay(&project.game_variables)?;
         recipe_package::validate_pins(
             &project.recipe_packages,
             &project.prefabs,
@@ -430,9 +528,11 @@ impl Project {
             }
             scene
                 .validate()
+                .and_then(|()| gameplay_variables::validate_scene(scene, &project.game_variables))
                 .with_context(|| format!("scene {:?}", scene.id))?;
         }
         project.scene_index(Some(&project.default_scene))?;
+        project.validate_collision_layers(&project.collision_layers)?;
         project.manifest_mesh_ids = project
             .scenes
             .iter()
@@ -455,6 +555,9 @@ impl Project {
             runtime_ui::validate_document(id, document)?;
             project.validate_scene_ui(id, document)?;
         }
+        project
+            .runtime_ui_components
+            .validate(&project.runtime_ui_overrides)?;
         project.validate_entity_scene_assets()?;
         project
             .scene_documents
@@ -497,8 +600,11 @@ impl Project {
             })
             .chain(self.prefab_mesh_ids())
             .chain(self.entity_skin_ids())
+            .chain(self.authored_runtime_ui_roots().map(UiRoot::font))
             .chain(self.ui_image_textures())
+            .chain(self.ui_typeface_ids())
             .chain(self.decal_texture_ids())
+            .chain(self.script_property_assets(false))
             .chain(
                 self.materials
                     .values()
@@ -536,6 +642,7 @@ impl Project {
         self.scenes
             .iter()
             .filter_map(|scene| scene.audio().map(SceneAudio::asset))
+            .chain(self.script_property_assets(true))
             .filter(move |id| seen.insert(*id))
     }
 
@@ -548,7 +655,17 @@ impl Project {
         self.scenes
             .iter()
             .filter_map(Scene::script_id)
+            .chain(self.entity_script_asset_ids())
             .filter(move |id| seen.insert(*id))
+    }
+
+    fn entity_script_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.scenes
+            .iter()
+            .filter_map(Scene::entities)
+            .flat_map(|scene| &scene.entities)
+            .chain(self.prefabs.values().flat_map(|prefab| &prefab.entities))
+            .filter_map(|entity| entity.components.luau_source())
     }
 
     pub fn plugin_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
@@ -556,14 +673,24 @@ impl Project {
         self.scenes
             .iter()
             .filter_map(Scene::plugin_id)
+            .chain(self.entity_plugin_asset_ids())
             .filter(move |id| seen.insert(*id))
+    }
+
+    fn entity_plugin_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.scenes
+            .iter()
+            .filter_map(Scene::entities)
+            .flat_map(|scene| &scene.entities)
+            .chain(self.prefabs.values().flat_map(|prefab| &prefab.entities))
+            .filter_map(|entity| entity.components.wasm_source())
     }
 
     pub fn runtime_ui_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
         let mut seen = HashSet::new();
-        self.scenes
-            .iter()
-            .filter_map(Scene::runtime_ui_id)
+        self.authored_runtime_ui_roots()
+            .map(UiRoot::document)
+            .chain(self.runtime_ui_components.documents())
             .filter(move |id| seen.insert(*id))
     }
 
@@ -583,35 +710,138 @@ impl Project {
         id: &AssetId,
         document: &zeph_ui::Document,
     ) -> Result<()> {
+        if let Some(ui) = self
+            .default_runtime_ui
+            .as_ref()
+            .filter(|ui| ui.document() == id)
+        {
+            self.validate_default_runtime_ui_document(ui, document)?;
+        }
         for scene in &self.scenes {
-            let Some(ui) = scene.runtime_ui.as_ref().filter(|ui| ui.document() == id) else {
-                continue;
-            };
-            ensure!(
-                ui.shaped_font()
-                    || document
-                        .nodes
-                        .iter()
-                        .all(|node| !matches!(node.kind, zeph_ui::Widget::ShapedLabel { .. })),
-                "scene {:?} needs a shaped font atlas for Unicode labels",
-                scene.id
-            );
-            if let Some((hud, kind)) = ui.combat_hud() {
-                hud.validate(document, kind)
-                    .with_context(|| format!("scene {:?}", scene.id))?;
-            }
-            if let Some(labels) = ui.player_settings {
-                labels
-                    .validate(document)
-                    .with_context(|| format!("scene {:?}", scene.id))?;
-            }
-            if let Some(entities) = scene.entities() {
-                let world = self.entity_vertex_count(entities)?;
-                let bound = ui.bound_hud(entities);
-                runtime_ui::validate_world_budget(document, world, bound)
-                    .with_context(|| format!("scene {:?}", scene.id))?;
+            for ui in scene.runtime_ui_bindings().filter(|ui| ui.document() == id) {
+                self.validate_scene_ui_binding(scene, ui, document)?;
             }
         }
+        Ok(())
+    }
+
+    fn validate_default_runtime_ui_document(
+        &self,
+        ui: &UiRoot,
+        document: &zeph_ui::Document,
+    ) -> Result<()> {
+        let scope = "Project Default UI";
+        let values = self.gameplay_variables_for(None);
+        self.validate_ui_document_binding(ui, document, scope, &values)?;
+        runtime_ui::validate_world_budget(document, 0, None, Some((ui, &values))).context(scope)
+    }
+
+    fn validate_scene_ui_binding(
+        &self,
+        scene: &Scene,
+        ui: &UiRoot,
+        document: &zeph_ui::Document,
+    ) -> Result<()> {
+        let scope = format!("Scene {:?}", scene.id);
+        ensure!(
+            ui.script_widgets.is_empty() || scene.entities().is_some(),
+            "{scope} needs authored entities to expose UI widgets to scripts"
+        );
+        let values = self.gameplay_variables_for(scene.entities());
+        self.validate_ui_document_binding(ui, document, &scope, &values)?;
+        if let Some(entities) = scene.entities() {
+            let world = self.entity_ui_world_vertices(scene, entities)?;
+            let bound = ui.bound_hud(entities);
+            runtime_ui::validate_world_budget(document, world, bound, Some((ui, &values)))
+                .with_context(|| format!("scene {:?}", scene.id))?;
+        } else {
+            document.visit_host_actions(|widget, _, id| {
+                ensure!(
+                    UiButtonAction::from_id(id.as_str()).is_none(),
+                    "{scope} widget {widget} needs authored entities to use action {id}"
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn validate_ui_document_binding(
+        &self,
+        ui: &UiRoot,
+        document: &zeph_ui::Document,
+        scope: &str,
+        values: &BTreeMap<String, GameplayValue>,
+    ) -> Result<()> {
+        if let Some(page) = ui.startup_page {
+            ensure!(
+                document.can_start_at(page),
+                "{scope} starts on unavailable UI page {}",
+                page.as_str()
+            );
+        }
+        ensure!(
+            ui.shaped_font()
+                || document.nodes.iter().all(|node| {
+                    let node = document.styled_node(node);
+                    !matches!(node.kind, zeph_ui::Widget::ShapedLabel { .. })
+                        && node.font != zeph_ui::TextFace::Proportional
+                        && node.typeface.is_none()
+                }),
+            "{scope} needs a shaped font atlas for proportional text"
+        );
+        if let Some((hud, kind)) = ui.combat_hud() {
+            hud.validate(document, kind)
+                .with_context(|| scope.to_owned())?;
+        }
+        if let Some(labels) = ui.player_settings {
+            labels
+                .validate(document)
+                .with_context(|| scope.to_owned())?;
+        }
+        ui.validate_gameplay_widgets(document)
+            .with_context(|| scope.to_owned())?;
+        runtime_ui::progress::validate(document, values).with_context(|| scope.to_owned())?;
+        runtime_ui::item_lists::validate(document, values).with_context(|| scope.to_owned())?;
+        runtime_ui::validate_action_lists(document).with_context(|| scope.to_owned())?;
+        document
+            .visit_host_actions(|widget, layer, id| {
+                if runtime_ui::is_gameplay_action(id) {
+                    ensure!(
+                        ui.gameplay_actions.contains_key(id.as_str()),
+                        "widget {widget} references undefined gameplay action {id}"
+                    );
+                } else if let Some(action) = UiButtonAction::from_id(id.as_str()) {
+                    if let UiButtonAction::Widget { target, .. } = action {
+                        ensure!(
+                            ui.script_widgets.contains_key(target),
+                            "widget {widget} action {id} needs a widget with Script name {target:?}"
+                        );
+                    }
+                } else if let Some(action) = settings::SettingsUiAction::from_id(id.as_str()) {
+                    ensure!(
+                        ui.player_settings.is_some(),
+                        "widget {widget} needs a player settings binding"
+                    );
+                    ensure!(
+                        layer == action.layer(),
+                        "widget {widget} action {id} belongs on {:?}",
+                        action.layer()
+                    );
+                } else if let Some(action) = runtime_ui::SceneUiAction::from_id(id.as_str()) {
+                    ensure!(
+                        action.available_on(layer),
+                        "widget {widget} action {id} requires Pause or a named page"
+                    );
+                    if let runtime_ui::SceneUiAction::Start(target) = action {
+                        self.scene_index(Some(target))?;
+                    }
+                } else {
+                    anyhow::bail!("widget {widget} has unknown runtime action {id}");
+                }
+                Ok(())
+            })
+            .with_context(|| scope.to_owned())?;
         Ok(())
     }
 }
@@ -705,11 +935,17 @@ impl Scene {
             self.validate_scene_hdr_compatibility()?;
             hdr.validate()?;
         }
+        ensure!(
+            self.runtime_ui_mode() != RuntimeUiMode::Override || self.has_runtime_ui_override(),
+            "scene runtime UI override requires an attachment"
+        );
         if let Some(ui) = &self.runtime_ui {
             ui.validate()?;
+        }
+        if let Some(ui) = self.effective_runtime_ui() {
             ensure!(
-                self.uses_action_input(),
-                "runtime UI requires a scene that uses action input"
+                self.texture_id() == Some(ui.font()),
+                "runtime UI requires its font atlas in the scene texture slot"
             );
         }
         if self.style == ViewStyle::WorldNormals {
@@ -804,7 +1040,7 @@ impl Scene {
             || self.character().is_some()
             || self.navigation().is_some()
             || self.duel().is_some()
-            || self.player_settings_labels().is_some()
+            || self.has_runtime_ui()
     }
 
     pub fn supports_replay(&self) -> bool {
@@ -817,7 +1053,7 @@ impl Scene {
     }
 
     pub fn player_settings_labels(&self) -> Option<PlayerSettingsLabels> {
-        self.runtime_ui.as_ref()?.player_settings
+        self.effective_runtime_ui()?.player_settings
     }
 
     pub fn navigation(&self) -> Option<&NavigationSettings> {
@@ -837,16 +1073,16 @@ impl Scene {
             Geometry::TexturedQuad { asset } => Some(asset),
             Geometry::SpriteTiles(definition) => Some(&definition.atlas.asset),
             Geometry::Hybrid(definition) => Some(&definition.texture),
-            _ => self.runtime_ui.as_ref().map(UiRoot::font),
+            _ => self.effective_runtime_ui().map(UiRoot::font),
         }
     }
 
     pub fn has_runtime_ui(&self) -> bool {
-        self.runtime_ui.is_some()
+        self.effective_runtime_ui().is_some()
     }
 
     pub fn uses_shaped_ui_font(&self) -> bool {
-        self.runtime_ui.as_ref().is_some_and(UiRoot::shaped_font)
+        self.effective_runtime_ui().is_some_and(UiRoot::shaped_font)
     }
 
     pub fn hybrid_sprites(&self) -> Option<&[WorldSprite]> {
@@ -862,7 +1098,11 @@ impl Scene {
     }
 
     pub fn runtime_ui_id(&self) -> Option<&AssetId> {
-        self.runtime_ui.as_ref().map(UiRoot::document)
+        self.effective_runtime_ui().map(UiRoot::document)
+    }
+
+    pub fn runtime_ui_startup_page(&self) -> Option<zeph_ui::Layer> {
+        self.effective_runtime_ui()?.startup_page
     }
 
     pub fn entities(&self) -> Option<&EntityScene> {

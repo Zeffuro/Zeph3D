@@ -1,14 +1,19 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
 use zeph_asset::AssetId;
 
-use crate::{EntityVisual, entity_scene::validate_entity_id, prefab::MAX_NESTING_DEPTH};
+use crate::{
+    EntityVisual,
+    entity_scene::validate_entity_id,
+    prefab::MAX_NESTING_DEPTH,
+    script_properties::{ScriptValue, split_override_key},
+};
 
 use super::{
     AuthoredComponent, ComponentDescriptor, ComponentField, ComponentFieldKind, ComponentRecord,
-    ComponentSet, ComponentValue, DecodedComponent,
+    ComponentSet, ComponentValue, DecodedComponent, LUAU_SCRIPT_ID, WASM_SCRIPT_ID,
 };
 
 pub const SHARED_VISUAL_ID: &str = "zeph/shared-visual";
@@ -154,16 +159,56 @@ impl ComponentField {
         let Some(reference) = self.reference(value, "entity")? else {
             return Ok(None);
         };
-        let id = self.id;
-        // Prefab templates can refer to a nested member before expansion yields a scene ID.
-        for (index, part) in reference.split('/').enumerate() {
-            ensure!(
-                index < MAX_NESTING_DEPTH,
-                "field {id:?} entity path exceeds {MAX_NESTING_DEPTH} segments"
-            );
-            validate_entity_id(part).map_err(|error| anyhow::anyhow!("field {id:?}: {error}"))?;
-        }
+        validate_entity_reference_path(reference)
+            .map_err(|error| anyhow::anyhow!("field {:?}: {error}", self.id))?;
         Ok(Some(reference))
+    }
+}
+
+pub(crate) fn validate_entity_reference_path(reference: &str) -> Result<()> {
+    // Prefab templates can refer to a nested member before expansion yields a scene ID.
+    for (index, part) in reference.split('/').enumerate() {
+        ensure!(
+            index < MAX_NESTING_DEPTH,
+            "entity path exceeds {MAX_NESTING_DEPTH} segments"
+        );
+        validate_entity_id(part)?;
+    }
+    Ok(())
+}
+
+pub(crate) struct EntityReference<'a> {
+    field: &'a str,
+    pub(crate) target: &'a str,
+    component: Option<&'static str>,
+}
+
+impl EntityReference<'_> {
+    pub(crate) fn allows_self(&self) -> bool {
+        self.component.is_none()
+    }
+
+    fn with_target(&self, target: String) -> Result<Value> {
+        if self.component.is_some() {
+            Ok(Value::String(target))
+        } else {
+            Ok(serde_json::to_value(ScriptValue::Entity(Some(target)))?)
+        }
+    }
+}
+
+impl fmt::Display for EntityReference<'_> {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.component {
+            Some("Shared Visual") => write!(output, "Shared Visual source"),
+            Some(component) => write!(output, "{component} field {:?}", self.field),
+            None => match split_override_key(self.field) {
+                Some((source, name)) => {
+                    write!(output, "script property {name:?} in {source:?} target")
+                }
+                None => write!(output, "script property {:?} target", self.field),
+            },
+        }
     }
 }
 
@@ -182,6 +227,37 @@ impl ComponentRecord {
         }
     }
 
+    pub(crate) fn entity_references(&self) -> impl Iterator<Item = EntityReference<'_>> {
+        let schema = self.descriptor();
+        let ordinary = schema.into_iter().flat_map(move |schema| {
+            schema.fields.iter().filter_map(move |field| {
+                if field.kind != ComponentFieldKind::Entity {
+                    return None;
+                }
+                Some(EntityReference {
+                    field: field.id,
+                    target: self.fields().get(field.id)?.as_str()?,
+                    component: Some(schema.label),
+                })
+            })
+        });
+        let script = schema
+            .filter(|schema| matches!(schema.id, LUAU_SCRIPT_ID | WASM_SCRIPT_ID))
+            .into_iter()
+            .flat_map(|_| self.fields())
+            .filter_map(|(field, value)| {
+                if value.get("type")?.as_str()? != "entity" || split_override_key(field).is_none() {
+                    return None;
+                }
+                Some(EntityReference {
+                    field,
+                    target: value.get("value")?.as_str()?,
+                    component: None,
+                })
+            });
+        ordinary.chain(script)
+    }
+
     pub fn remap_entity_references(
         &mut self,
         remap: impl Fn(&str) -> Option<String>,
@@ -193,22 +269,15 @@ impl ComponentRecord {
     }
 
     fn remapped(&self, remap: &impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
-        let Some(schema) = self.descriptor() else {
-            return Ok(None);
-        };
         let mut authored = None;
-        for field in schema.fields {
-            if field.kind != ComponentFieldKind::Entity {
-                continue;
-            }
-            let Some(source) = self.fields().get(field.id).and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(target) = remap(source).filter(|target| target != source) {
+        for reference in self.entity_references() {
+            if let Some(target) =
+                remap(reference.target).filter(|target| target != reference.target)
+            {
                 authored
                     .get_or_insert_with(|| (*self.authored).clone())
                     .fields
-                    .insert(field.id.to_owned(), Value::String(target));
+                    .insert(reference.field.to_owned(), reference.with_target(target)?);
             }
         }
         authored.map(Self::new).transpose()
@@ -222,6 +291,10 @@ impl ComponentSet {
 
     pub fn shared_visual_source(&self) -> Option<&str> {
         self.get(SHARED_VISUAL_ID)?.shared_visual_source()
+    }
+
+    pub(crate) fn entity_references(&self) -> impl Iterator<Item = EntityReference<'_>> {
+        self.0.iter().flat_map(ComponentRecord::entity_references)
     }
 
     pub fn remap_entity_references(

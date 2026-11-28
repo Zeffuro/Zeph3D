@@ -6,16 +6,57 @@ use zeph_render::{
 
 use crate::editor::{
     animation::{edit_playback, marker_settings},
-    assets::AssetPicker,
+    assets::{AssetPicker, BrowserKind},
     lighting::Draft,
 };
 
-use super::{AnimationAssets, InspectorAssets, InspectorEdit, SelectionView};
+use super::{
+    AnimationAssets, InspectorAssets, InspectorEdit, SelectionView, matches_filter, property_row,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AssetList {
     Meshes,
     Animations,
+}
+
+pub(super) struct Fields {
+    asset: bool,
+    material: bool,
+    animation: bool,
+}
+
+impl Fields {
+    pub(super) fn matching(
+        query: &str,
+        selection: &SelectionView<'_>,
+        assets: &InspectorAssets<'_>,
+    ) -> Self {
+        Self {
+            asset: matches_filter(query, &["visual", "cube", "mesh", "asset", "skinned"]),
+            material: matches_filter(query, &["visual", "material"])
+                && !assets.materials.is_empty()
+                && matches!(selection.active.visual, Some(EntityVisual::Mesh { .. })),
+            animation: matches_filter(
+                query,
+                &[
+                    "visual",
+                    "animation playback",
+                    "clip",
+                    "blend weight",
+                    "speed",
+                    "loop clips",
+                    "animation markers",
+                    "particle burst",
+                ],
+            ) && assets.animation.is_some()
+                && matches!(selection.active.visual, Some(EntityVisual::Skinned { .. })),
+        }
+    }
+
+    pub(super) fn any(&self) -> bool {
+        self.asset || self.material || self.animation
+    }
 }
 
 #[derive(Default)]
@@ -38,13 +79,25 @@ impl VisualInspector {
         ui: &mut egui::Ui,
         selection: &SelectionView<'_>,
         assets: &InspectorAssets<'_>,
+        fields: Fields,
         previewing: bool,
     ) -> Option<InspectorEdit> {
-        let visual = self.choose_visual(ui, selection, assets);
-        let material = choose_material(ui, selection, assets.materials);
+        let visual = fields
+            .asset
+            .then(|| {
+                property_row(ui, "Asset", |ui, label| {
+                    self.choose_visual(ui, selection, assets, label)
+                })
+            })
+            .flatten();
+        let material = fields
+            .material
+            .then(|| choose_material(ui, selection, assets.materials))
+            .flatten();
         let animation = assets
             .animation
             .as_ref()
+            .filter(|_| fields.animation)
             .and_then(|assets| self.edit_animation(ui, selection, assets, previewing));
         if let Some(value) = visual.or(material.map(Some)) {
             let entities = selection
@@ -75,6 +128,7 @@ impl VisualInspector {
         ui: &mut egui::Ui,
         selection: &SelectionView<'_>,
         assets: &InspectorAssets<'_>,
+        field_label: egui::Id,
     ) -> Option<Option<EntityVisual>> {
         let current = selection.active.visual.as_ref();
         let mixed =
@@ -103,7 +157,7 @@ impl VisualInspector {
                 }
             }
         };
-        egui::ComboBox::from_id_salt("visual")
+        let field = egui::ComboBox::from_id_salt("visual")
             .selected_text(label)
             .width(ui.available_width())
             .truncate()
@@ -162,9 +216,41 @@ impl VisualInspector {
                     }
                 };
                 visual.map(Some)
+            });
+        let response = field.response.labelled_by(field_label);
+        if let Some(asset) =
+            AssetPicker::drop_on(ui, &response, assets.project_root, |drop| match drop.kind {
+                BrowserKind::Mesh => assets.meshes.contains(&drop.id),
+                BrowserKind::Animation => assets
+                    .animation
+                    .as_ref()
+                    .is_some_and(|assets| assets.catalog.contains(&drop.id)),
+                _ => false,
             })
-            .inner
-            .flatten()
+        {
+            if !mixed
+                && matches!(
+                    current,
+                    Some(EntityVisual::Mesh { asset: current, .. } | EntityVisual::Skinned { asset: current, .. }) if *current == asset
+                )
+            {
+                return None;
+            }
+            let visual = if asset.as_str().starts_with("mesh/") {
+                EntityVisual::Mesh {
+                    asset,
+                    material: None,
+                }
+            } else {
+                EntityVisual::Skinned {
+                    asset,
+                    playback: AnimationPlayback::default(),
+                    markers: Vec::new(),
+                }
+            };
+            return Some(Some(visual));
+        }
+        field.inner.flatten()
     }
 
     fn edit_animation(
@@ -287,25 +373,26 @@ fn choose_material(
     } else {
         material.as_deref().unwrap_or("Cooked material")
     };
-    ui.label("Material");
-    let choice = egui::ComboBox::from_id_salt("mesh-material")
-        .selected_text(name)
-        .truncate()
-        .show_ui(ui, |ui| {
-            let cooked = !mixed && material.is_none();
-            if ui.selectable_label(cooked, "Cooked material").clicked() && !cooked {
-                return Some(None);
-            }
-            for id in library.keys() {
-                let active = !mixed && material.as_ref() == Some(id);
-                if ui.selectable_label(active, id).clicked() && !active {
-                    return Some(Some(id.clone()));
+    let choice = property_row(ui, "Material", |ui, label| {
+        let field = egui::ComboBox::from_id_salt("mesh-material")
+            .selected_text(name)
+            .truncate()
+            .show_ui(ui, |ui| {
+                let cooked = !mixed && material.is_none();
+                if ui.selectable_label(cooked, "Cooked material").clicked() && !cooked {
+                    return Some(None);
                 }
-            }
-            None
-        })
-        .inner
-        .flatten()?;
+                for id in library.keys() {
+                    let active = !mixed && material.as_ref() == Some(id);
+                    if ui.selectable_label(active, id).clicked() && !active {
+                        return Some(Some(id.clone()));
+                    }
+                }
+                None
+            });
+        field.response.labelled_by(label);
+        field.inner.flatten()
+    })?;
     Some(EntityVisual::Mesh {
         asset: asset.clone(),
         material: choice,

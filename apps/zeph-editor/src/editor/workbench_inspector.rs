@@ -1,11 +1,145 @@
+use std::{fmt::Debug, hash::Hash};
+
 use eframe::egui::{self, RichText};
-use zeph_render::editing::{CameraProjection, EditCommand};
 
 use super::{
-    ACCENT, Editor, MUTED,
-    entities::{AnimationAssets, InspectorAssets},
-    scene_entities,
+    Editor,
+    entities::{AnimationAssets, InspectorAssets, ScriptDetails},
+    scene_entities, theme,
 };
+
+pub(super) fn inspector_identity(
+    ui: &mut egui::Ui,
+    name: &str,
+    stable_id: &str,
+    id_hover: &str,
+    selection_summary: Option<&str>,
+    previewing: bool,
+) {
+    ui.add(egui::Label::new(RichText::new(name).heading()).truncate())
+        .on_hover_text(name);
+    ui.horizontal(|ui| {
+        let identity = match selection_summary {
+            Some(summary) => RichText::new(summary).weak(),
+            None => RichText::new(stable_id)
+                .monospace()
+                .color(theme::accent(ui)),
+        };
+        ui.add(egui::Label::new(identity).truncate())
+            .on_hover_text(id_hover);
+        if previewing {
+            ui.colored_label(theme::editing(ui), "Preview");
+        }
+    });
+}
+
+pub(super) fn inspector_toolbar<T>(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash + Debug,
+    filter: &mut String,
+    editable: bool,
+    action_width: f32,
+    action: impl FnOnce(&mut egui::Ui) -> T,
+) -> T {
+    let available = ui.available_width();
+    let mut bounds = ui.available_rect_before_wrap();
+    let search_width = available - action_width - ui.spacing().item_spacing.x;
+    let (layout, search_width) = if search_width >= 124.0 {
+        bounds.set_height(ui.spacing().interact_size.y);
+        (
+            egui::Layout::left_to_right(egui::Align::Center),
+            search_width,
+        )
+    } else {
+        (egui::Layout::top_down(egui::Align::Min), available)
+    };
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(id_salt)
+            .max_rect(bounds)
+            .layout(layout),
+        |ui| {
+            ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(filter)
+                    .id_salt("inspector-search")
+                    .hint_text("Search properties")
+                    .desired_width(search_width),
+            );
+            action(ui)
+        },
+    )
+    .inner
+}
+
+pub(super) fn inspector_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, egui::Color32::WHITE)
+        .size()
+        .x;
+    (text_width.ceil() + 2.0 * ui.spacing().button_padding.x).max(ui.spacing().interact_size.x)
+}
+
+pub(super) fn matches_property_filter(filter: &str, labels: &[&str]) -> bool {
+    filter.split_whitespace().all(|word| {
+        labels
+            .iter()
+            .any(|label| label.to_lowercase().contains(word))
+    })
+}
+
+pub(super) fn property_section<T>(
+    ui: &mut egui::Ui,
+    title: &str,
+    default_open: bool,
+    searching: bool,
+    contents: impl FnOnce(&mut egui::Ui) -> T,
+) -> Option<T> {
+    if searching {
+        return Some(
+            ui.push_id(("property-result", title), |ui| {
+                ui.strong(title);
+                contents(ui)
+            })
+            .inner,
+        );
+    }
+    let response = egui::CollapsingHeader::new(title)
+        .default_open(default_open)
+        .show(ui, contents);
+    if response.header_response.changed() {
+        return None;
+    }
+    response.body_returned
+}
+
+pub(super) fn property_row<T>(
+    ui: &mut egui::Ui,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui, egui::Id) -> T,
+) -> T {
+    let wide = ui.available_width() >= 230.0;
+    ui.push_id(title, |ui| {
+        if wide {
+            ui.horizontal_top(|ui| {
+                let label = ui
+                    .add_sized(
+                        [108.0, ui.spacing().interact_size.y],
+                        egui::Label::new(title).truncate(),
+                    )
+                    .on_hover_text(title);
+                ui.vertical(|ui| contents(ui, label.id)).inner
+            })
+            .inner
+        } else {
+            let label = ui.label(title);
+            contents(ui, label.id)
+        }
+    })
+    .inner
+}
 
 impl Editor {
     pub(super) fn inspector_header(&mut self, ui: &mut egui::Ui) {
@@ -38,14 +172,35 @@ impl Editor {
     }
 
     pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
+        ui.visuals_mut().indent_has_left_vline = false;
         if let Some(scene) = scene_entities(&self.session, &self.selected) {
             let mode = self.inspector_mode();
+            let script_details = self.document.as_ref().map(|_| {
+                let play = self
+                    .play
+                    .session
+                    .as_ref()
+                    .zip(self.entities.selected())
+                    .filter(|_| self.entities.selection_count() == 1);
+                ScriptDetails {
+                    assets: &self.assets,
+                    luau_fault: play
+                        .and_then(|(play, entity)| play.renderer.entity_script_fault(entity)),
+                    wasm_fault: play
+                        .and_then(|(play, entity)| play.renderer.entity_wasm_fault(entity)),
+                }
+            });
             let edit = self.entities.inspector(
                 ui,
                 &self.selected,
                 scene,
                 InspectorAssets {
+                    project: Some(self.session.project()),
+                    project_root: self.document.as_ref().map(super::Document::root),
                     meshes: self.assets.meshes(),
+                    scripts: self.document.as_ref().map(|_| self.assets.scripts()),
+                    plugins: self.document.as_ref().map(|_| self.assets.plugins()),
+                    script_details,
                     materials: self.session.project().materials(),
                     extensions: Some(self.extensions.registry()),
                     animation: Some(AnimationAssets {
@@ -58,6 +213,8 @@ impl Editor {
             );
             self.update_inspector(edit);
             if self.entities.selected().is_some() {
+                self.placed_camera_inspector(ui);
+                self.attached_light_inspector(ui);
                 if self.selected_particle_emitter().is_some() {
                     self.particle_settings(ui);
                 } else if self.entities.selection_count() != 1
@@ -76,6 +233,7 @@ impl Editor {
     }
 
     pub(super) fn scene_settings_panel(&mut self, ui: &mut egui::Ui) {
+        ui.visuals_mut().indent_has_left_vline = false;
         let project = self.session.project();
         let Ok(index) = project.scene_index(Some(&self.selected)) else {
             return;
@@ -87,147 +245,8 @@ impl Editor {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_enabled_ui(
                 !self.play.active() && !self.session.has_active_transaction(),
-                |ui| self.scene_properties(ui),
+                |ui| self.scene_settings_contents(ui),
             );
         });
-    }
-
-    fn scene_properties(&mut self, ui: &mut egui::Ui) {
-        let Ok(scene) = self.session.inspect_scene(&self.selected) else {
-            return;
-        };
-        let title_changed = self.title != scene.scene.title;
-        let background = scene.background();
-        let projection = scene.camera_projection();
-        let assets: Vec<_> = scene
-            .assets
-            .iter()
-            .map(|asset| asset.as_str().to_owned())
-            .collect();
-        let project = self.session.project();
-        let is_default = project
-            .scene_index(None)
-            .is_ok_and(|index| project.scenes[index].id == self.selected);
-        ui.label(RichText::new(&self.selected).monospace().color(ACCENT));
-        if let Some(mut cooked_materials) = self.visibility_materials()
-            && ui
-                .add_enabled(
-                    !self.play.active()
-                        && !self.session.has_active_transaction()
-                        && self.hdr().is_none(),
-                    egui::Checkbox::new(&mut cooked_materials, "Use cooked materials"),
-                )
-                .on_disabled_hover_text("Disable HDR lighting to change material mode.")
-                .changed()
-        {
-            self.execute(EditCommand::SetVisibilityMaterials {
-                scene: self.selected.clone(),
-                cooked_materials,
-            });
-        }
-        self.scene_transparency_settings(ui);
-        self.scene_sprites(ui);
-        self.scene_alpha_to_coverage(ui);
-        self.scene_material_sampling(ui);
-        self.animation_settings(ui);
-        self.animation_marker_settings(ui);
-        self.physics_collider_settings(ui);
-        self.physics_hinge_settings(ui);
-        self.physics_constraint_settings(ui);
-        self.scene_hdr_settings(ui);
-        self.local_light_settings(ui);
-        self.shadow_cascade_settings(ui);
-        self.fog_settings(ui);
-        self.height_fog_settings(ui);
-        self.bloom_settings(ui);
-        self.grade_settings(ui);
-        self.ao_settings(ui);
-        self.terrain_settings(ui);
-        self.character_settings(ui);
-        self.board_settings(ui);
-        self.duel_settings(ui);
-        ui.add_space(10.0);
-        ui.label("Scene title");
-        ui.text_edit_singleline(&mut self.title);
-        if ui
-            .add_enabled(title_changed, egui::Button::new("Apply title"))
-            .clicked()
-        {
-            self.execute(EditCommand::SetSceneTitle {
-                scene: self.selected.clone(),
-                title: self.title.clone(),
-            });
-        }
-        ui.add_space(12.0);
-        ui.label("Background · linear RGB");
-        for ((channel, label), tint) in self
-            .background
-            .iter_mut()
-            .zip(["Red", "Green", "Blue"])
-            .zip(super::theme::RGB_CHANNELS)
-        {
-            ui.add(egui::Slider::new(channel, 0.0..=1.0).text(RichText::new(label).color(tint)));
-        }
-        if ui
-            .add_enabled(
-                self.background != background,
-                egui::Button::new("Apply color"),
-            )
-            .clicked()
-        {
-            self.execute(EditCommand::SetSceneBackground {
-                scene: self.selected.clone(),
-                color: self.background,
-            });
-        }
-        if let Some(projection) = projection {
-            ui.add_space(12.0);
-            ui.label("Scene camera projection")
-                .on_hover_text("Projection used when the scene starts. The editor viewport has its own camera controls.");
-            let mut selected = projection;
-            egui::ComboBox::from_id_salt("projection")
-                .selected_text(projection_name(selected))
-                .show_ui(ui, |ui| {
-                    for option in [CameraProjection::Perspective, CameraProjection::Isometric] {
-                        ui.selectable_value(&mut selected, option, projection_name(option));
-                    }
-                });
-            if selected != projection {
-                self.execute(EditCommand::SetSceneProjection {
-                    scene: self.selected.clone(),
-                    projection: selected,
-                });
-            }
-        }
-        ui.add_space(12.0);
-        let default_label = if is_default {
-            "Default scene"
-        } else {
-            "Set as default scene"
-        };
-        if ui
-            .add_enabled(!is_default, egui::Button::new(default_label))
-            .clicked()
-        {
-            self.execute(EditCommand::SetDefaultScene {
-                scene: self.selected.clone(),
-            });
-        }
-        if !assets.is_empty() {
-            ui.add_space(14.0);
-            ui.separator();
-            ui.label("Scene assets");
-            for asset in assets {
-                ui.add(egui::Label::new(RichText::new(&asset).monospace().color(MUTED)).truncate())
-                    .on_hover_text(asset);
-            }
-        }
-    }
-}
-
-fn projection_name(projection: CameraProjection) -> &'static str {
-    match projection {
-        CameraProjection::Perspective => "Perspective",
-        CameraProjection::Isometric => "Isometric",
     }
 }

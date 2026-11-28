@@ -33,7 +33,9 @@ impl MotionDisplay {
         gpu_errors(device, "creating temporal motion visualization", || {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Viewport motion display shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../motion_display.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    include_str!("../../../shaders/viewport/motion_display.wgsl").into(),
+                ),
             });
             let pipeline = pipeline(
                 device,

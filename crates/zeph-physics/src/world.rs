@@ -86,8 +86,18 @@ impl PhysicsWorld {
         shape: Shape,
         layers: CollisionLayers,
     ) -> Result<ShapeHandle, PhysicsError> {
+        self.insert_shape_with_sensor(body, shape, layers, false)
+    }
+
+    pub fn insert_shape_with_sensor(
+        &mut self,
+        body: BodyHandle,
+        shape: Shape,
+        layers: CollisionLayers,
+        sensor: bool,
+    ) -> Result<ShapeHandle, PhysicsError> {
         let parent = self.resolve_body(body)?;
-        let builder = super::collider(shape)?;
+        let builder = super::collider(shape)?.sensor(sensor);
         Ok(self.attach_shape(parent, builder, layers))
     }
 
@@ -322,10 +332,34 @@ impl PhysicsWorld {
         max_distance: f32,
         mask: u32,
     ) -> Result<Option<RayHit>, PhysicsError> {
+        self.raycast_filtered(origin, direction, max_distance, mask, true)
+    }
+
+    /// Find a blocking shape, ignoring sensors.
+    pub fn raycast_solids(
+        &self,
+        origin: VecN,
+        direction: VecN,
+        max_distance: f32,
+        mask: u32,
+    ) -> Result<Option<RayHit>, PhysicsError> {
+        self.raycast_filtered(origin, direction, max_distance, mask, false)
+    }
+
+    fn raycast_filtered(
+        &self,
+        origin: VecN,
+        direction: VecN,
+        max_distance: f32,
+        mask: u32,
+        include_sensors: bool,
+    ) -> Result<Option<RayHit>, PhysicsError> {
         let direction =
             query_direction(origin, direction, max_distance).ok_or(PhysicsError::InvalidRay)?;
         let ray = Ray::new(super::to_backend(origin), super::to_backend(direction));
-        let included = |_: ColliderHandle, shape: &Collider| in_query_mask(shape, mask);
+        let included = |_: ColliderHandle, shape: &Collider| {
+            (include_sensors || !shape.is_sensor()) && in_query_mask(shape, mask)
+        };
         let hit = if self.query_dirty {
             // Rapier refreshes its broad phase during the fixed step.
             self.backend

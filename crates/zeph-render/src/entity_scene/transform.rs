@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use glam::{DMat3, DQuat, DVec3, EulerRot, Mat3, Mat4, Vec3};
+use glam::{DMat3, DQuat, DVec3, Mat3, Mat4, Vec3};
 
 use super::{EntityScene, EntityTransform, world_matrix};
 
@@ -28,10 +28,7 @@ impl EntityTransform {
             "Operation would require local shear or a change in scale signs"
         );
         if !rotation.abs_diff_eq(authored_rotation(self), ROUNDING) {
-            let (x, y, z) = DQuat::from_mat3(&rotation)
-                .normalize()
-                .to_euler(EulerRot::XYZ);
-            self.rotation_degrees = [x, y, z].map(|radians| radians.to_degrees() as f32);
+            self.rotation_degrees = authored_xyz_angles(rotation);
         }
         let authored = authored_rotation(self);
         self.scale = std::array::from_fn(|index| {
@@ -54,11 +51,57 @@ impl EntityTransform {
     }
 }
 
+fn authored_xyz_angles(basis: DMat3) -> [f32; 3] {
+    let rotation = DMat3::from_quat(DQuat::from_mat3(&basis).normalize());
+    let cosine_y = rotation.x_axis.x.hypot(rotation.y_axis.x);
+    let y = rotation.z_axis.x.atan2(cosine_y);
+    // The outer angles can be recovered until their matrix terms vanish.
+    let (x, z) = if cosine_y > 1.0e-8 {
+        (
+            (-rotation.z_axis.y).atan2(rotation.z_axis.z),
+            (-rotation.y_axis.x).atan2(rotation.x_axis.x),
+        )
+    } else {
+        (rotation.y_axis.z.atan2(rotation.y_axis.y), 0.0)
+    };
+    [x, y, z].map(|radians| radians.to_degrees() as f32)
+}
+
 fn authored_rotation(transform: EntityTransform) -> DMat3 {
     Mat3::from_quat(transform.local().rotation).as_dmat3()
 }
 
 impl EntityScene {
+    pub(crate) fn validate_transformed_entity(&self, index: usize) -> Result<()> {
+        if self.character.is_some() || self.navigation.is_some() || self.duel.is_some() {
+            return self.validate_structure();
+        }
+        let entity = &self.entities[index];
+        let parent_id = entity.parent.as_deref();
+        let mut parent = None;
+        // The edit changes only a transform in an already validated scene.
+        for candidate in &self.entities {
+            if candidate.parent.as_deref() == Some(entity.id.as_str()) {
+                return self.validate_structure();
+            }
+            if parent_id == Some(candidate.id.as_str()) {
+                parent = Some(candidate);
+            }
+        }
+        let parent_world = if let Some(parent_id) = parent_id {
+            let parent = parent.with_context(|| format!("missing parent {parent_id:?}"))?;
+            self.path_to_root(parent, self.entity_lookup())?
+                .into_iter()
+                .rev()
+                .try_fold(None, |world, ancestor| {
+                    world_matrix(ancestor, world).map(Some)
+                })?
+        } else {
+            None
+        };
+        world_matrix(entity, parent_world).map(|_| ())
+    }
+
     pub(crate) fn reparent_keep_world(
         &mut self,
         moved: usize,
@@ -137,4 +180,40 @@ fn verify_world(expected: Mat4, rebuilt: Mat4, id: &str) -> Result<()> {
         "Authored transform precision cannot preserve the world pose of {id:?}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::EulerRot;
+
+    use super::*;
+
+    #[test]
+    fn authored_xyz_preserves_rotations_near_the_middle_axis_limit() -> Result<()> {
+        for scale in [[0.6; 3], [-2.0, 3.0, 4.0]] {
+            let authored = EntityTransform {
+                rotation_degrees: [0.0, 40.0, 0.0],
+                scale,
+                ..Default::default()
+            };
+            for middle in [-90.2_f64, -90.0, -89.8, 89.8, 90.0, 90.2] {
+                for (first, last) in [(0.0, 0.0), (0.4, -0.3)] {
+                    let rotation = DMat3::from_quat(DQuat::from_euler(
+                        EulerRot::XYZ,
+                        first,
+                        middle.to_radians(),
+                        last,
+                    ));
+                    let diagonal = DMat3::from_diagonal(Vec3::from_array(scale).as_dvec3());
+                    let linear = rotation * diagonal;
+                    let result = authored
+                        .with_local_linear(linear)
+                        .with_context(|| format!("XYZ rotation at {first}, {middle}°, {last}"))?;
+                    assert_eq!(result.scale, scale);
+                    assert!((authored_rotation(result) * diagonal).abs_diff_eq(linear, 4.0e-6));
+                }
+            }
+        }
+        Ok(())
+    }
 }

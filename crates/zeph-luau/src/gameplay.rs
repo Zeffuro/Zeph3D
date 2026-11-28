@@ -1,0 +1,265 @@
+use std::collections::BTreeMap;
+
+use mlua::{Lua, Table, Value};
+use zeph_gameplay::{
+    GameplayItems, GameplayNumber, GameplayValue, UiActivation, UiWidgetPatch, UiWidgetPatches,
+    UiWidgetStates, valid_gameplay_text,
+};
+
+use crate::{Error, vm_error};
+
+pub struct TriggerEvent {
+    pub trigger: Box<str>,
+    pub phase: &'static str,
+}
+
+pub struct GameplayInput<'a> {
+    pub triggers: &'a [TriggerEvent],
+    pub values: &'a BTreeMap<String, GameplayValue>,
+    pub ui: &'a UiWidgetStates,
+    pub ui_events: &'a [UiActivation],
+}
+
+#[derive(Default)]
+pub struct GameplayWrites {
+    pub values: BTreeMap<String, GameplayValue>,
+    pub visible: Option<bool>,
+    pub ui: UiWidgetPatches,
+}
+
+#[derive(Default)]
+pub(super) struct ItemSnapshots(BTreeMap<String, (GameplayItems, Table)>);
+
+impl ItemSnapshots {
+    fn retain(&mut self, values: &BTreeMap<String, GameplayValue>) {
+        self.0.retain(|name, (prior, _)| matches!(values.get(name), Some(GameplayValue::Items(current)) if prior == current));
+    }
+
+    fn table(&mut self, lua: &Lua, name: &str, items: &GameplayItems) -> mlua::Result<Table> {
+        if let Some((_, table)) = self.0.get(name) {
+            return Ok(table.clone());
+        }
+        let table = lua.create_table_with_capacity(items.as_slice().len(), 0)?;
+        for (index, item) in items.as_slice().iter().enumerate() {
+            let row = lua.create_table_with_capacity(0, 2)?;
+            row.raw_set("id", item.id.as_str())?;
+            row.raw_set("label", item.label.as_str())?;
+            row.set_readonly(true);
+            table.raw_set(index + 1, row)?;
+        }
+        table.set_readonly(true);
+        self.0
+            .insert(name.to_owned(), (items.clone(), table.clone()));
+        Ok(table)
+    }
+}
+
+pub(super) fn snapshot(
+    lua: &Lua,
+    input: &GameplayInput<'_>,
+    item_snapshots: &mut ItemSnapshots,
+) -> mlua::Result<Table> {
+    item_snapshots.retain(input.values);
+    let triggers = lua.create_table_with_capacity(input.triggers.len(), 0)?;
+    for (index, event) in input.triggers.iter().enumerate() {
+        let row = lua.create_table_with_capacity(0, 2)?;
+        row.raw_set("trigger", event.trigger.as_ref())?;
+        row.raw_set("phase", event.phase)?;
+        row.set_readonly(true);
+        triggers.raw_set(index + 1, row)?;
+    }
+    triggers.set_readonly(true);
+
+    let integers = input
+        .values
+        .values()
+        .any(|value| value.integer().is_none())
+        .then(|| lua.create_table_with_capacity(0, input.values.len()))
+        .transpose()?;
+    let values = lua.create_table_with_capacity(0, input.values.len())?;
+    for (name, value) in input.values {
+        let value = match value {
+            GameplayValue::Integer(value) => {
+                if let Some(integers) = &integers {
+                    integers.raw_set(name.as_str(), *value)?;
+                }
+                Value::Integer((*value).into())
+            }
+            GameplayValue::Number(value) => Value::Number(value.get()),
+            GameplayValue::Toggle(value) => Value::Boolean(*value),
+            GameplayValue::Text(value) => Value::String(lua.create_string(value)?),
+            GameplayValue::Items(value) => Value::Table(item_snapshots.table(lua, name, value)?),
+        };
+        values.raw_set(name.as_str(), value)?;
+    }
+    values.set_readonly(true);
+    let integers = integers.unwrap_or_else(|| values.clone());
+    integers.set_readonly(true);
+
+    let ui = lua.create_table_with_capacity(0, input.ui.len())?;
+    for (name, state) in input.ui {
+        let widget = lua.create_table_with_capacity(0, 2)?;
+        widget.raw_set("visible", state.visible)?;
+        widget.raw_set("enabled", state.enabled)?;
+        widget.set_readonly(true);
+        ui.raw_set(name.as_str(), widget)?;
+    }
+    ui.set_readonly(true);
+
+    let ui_events = lua.create_table_with_capacity(input.ui_events.len(), 0)?;
+    for (index, event) in input.ui_events.iter().enumerate() {
+        let row = lua.create_table_with_capacity(0, 2)?;
+        row.raw_set("name", event.name.as_ref())?;
+        row.raw_set("kind", "activated")?;
+        row.set_readonly(true);
+        ui_events.raw_set(index + 1, row)?;
+    }
+    ui_events.set_readonly(true);
+
+    let context = lua.create_table_with_capacity(0, 5)?;
+    context.raw_set("triggers", triggers)?;
+    context.raw_set("integers", integers)?;
+    context.raw_set("values", values)?;
+    context.raw_set("ui", ui)?;
+    context.raw_set("ui_events", ui_events)?;
+    context.set_readonly(true);
+    Ok(context)
+}
+
+pub(super) fn decode(output: Value, input: &GameplayInput<'_>) -> Result<GameplayWrites, Error> {
+    let mut writes = GameplayWrites::default();
+    if output.is_nil() {
+        return Ok(writes);
+    }
+    for pair in plain_table(output)?.pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(|error| vm_error("read gameplay writes", error))?;
+        let Value::String(key) = key else {
+            return Err(Error::InvalidBatch("expected a named gameplay write"));
+        };
+        match key.as_bytes().as_ref() {
+            b"visible" => {
+                let Value::Boolean(visible) = value else {
+                    return Err(Error::InvalidBatch("visible must be a boolean"));
+                };
+                writes.visible = Some(visible);
+            }
+            field @ (b"integers" | b"values") => {
+                for entry in plain_table(value)?.pairs::<Value, Value>() {
+                    let (name, value) =
+                        entry.map_err(|error| vm_error("read gameplay values", error))?;
+                    let Value::String(name) = name else {
+                        return Err(Error::InvalidBatch("expected a gameplay variable name"));
+                    };
+                    let name = name
+                        .to_str()
+                        .map_err(|error| vm_error("read gameplay variable name", error))?;
+                    let name: &str = name.as_ref();
+                    let initial = input.values.get(name).ok_or(Error::InvalidBatch(
+                        "gameplay variable has not been declared",
+                    ))?;
+                    if field == b"integers" && initial.integer().is_none() {
+                        return Err(Error::InvalidBatch(
+                            "integers only accepts integer variables",
+                        ));
+                    }
+                    let value = decode_value(initial, value)?;
+                    if writes.values.insert(name.to_owned(), value).is_some() {
+                        return Err(Error::InvalidBatch("gameplay variable written twice"));
+                    }
+                }
+            }
+            b"ui" => writes.ui = decode_ui(value, input.ui)?,
+            _ => return Err(Error::InvalidBatch("unknown gameplay write")),
+        }
+    }
+    Ok(writes)
+}
+
+fn decode_ui(value: Value, widgets: &UiWidgetStates) -> Result<UiWidgetPatches, Error> {
+    let mut patches = UiWidgetPatches::new();
+    for pair in plain_table(value)?.pairs::<Value, Value>() {
+        let (name, value) = pair.map_err(|error| vm_error("read UI widget writes", error))?;
+        let Value::String(name) = name else {
+            return Err(Error::InvalidBatch("expected a UI widget name"));
+        };
+        let name = name
+            .to_str()
+            .map_err(|error| vm_error("read UI widget name", error))?;
+        let name: &str = name.as_ref();
+        if !widgets.contains_key(name) {
+            return Err(Error::InvalidBatch("unknown UI widget"));
+        }
+
+        let mut patch = UiWidgetPatch::default();
+        for pair in plain_table(value)?.pairs::<Value, Value>() {
+            let (Value::String(key), Value::Boolean(value)) =
+                pair.map_err(|error| vm_error("read UI widget patch", error))?
+            else {
+                return Err(Error::InvalidBatch(
+                    "expected a named boolean UI widget field",
+                ));
+            };
+            match key.as_bytes().as_ref() {
+                b"visible" => patch.visible = Some(value),
+                b"enabled" => patch.enabled = Some(value),
+                _ => return Err(Error::InvalidBatch("unknown UI widget field")),
+            }
+        }
+        if patch.visible.is_none() && patch.enabled.is_none() {
+            return Err(Error::InvalidBatch("empty UI widget patch"));
+        }
+        patches.insert(name.to_owned(), patch);
+    }
+    Ok(patches)
+}
+
+fn decode_value(initial: &GameplayValue, value: Value) -> Result<GameplayValue, Error> {
+    match (initial, value) {
+        (GameplayValue::Integer(_), Value::Integer(value)) => i32::try_from(value)
+            .map(GameplayValue::Integer)
+            .map_err(|_| {
+                Error::InvalidBatch("gameplay integer is outside the signed 32-bit range")
+            }),
+        (GameplayValue::Integer(_), Value::Number(value))
+            if value.fract() == 0.0
+                && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) =>
+        {
+            Ok(GameplayValue::Integer(value as i32))
+        }
+        (GameplayValue::Toggle(_), Value::Boolean(value)) => Ok(GameplayValue::Toggle(value)),
+        (GameplayValue::Number(_), Value::Number(value)) => decode_number(value),
+        (GameplayValue::Number(_), Value::Integer(value)) => decode_number(value as f64),
+        (GameplayValue::Text(_), Value::String(value)) => {
+            if !valid_gameplay_text(value.as_bytes().as_ref()) {
+                return Err(Error::InvalidBatch(
+                    "gameplay text must have at most 64 printable ASCII bytes",
+                ));
+            }
+            let value = value
+                .to_str()
+                .map_err(|error| vm_error("read gameplay text", error))?;
+            Ok(GameplayValue::Text(value.to_string()))
+        }
+        (GameplayValue::Items(_), value) => {
+            super::gameplay_items::decode(value).map(GameplayValue::Items)
+        }
+        _ => Err(Error::InvalidBatch(
+            "gameplay value does not match the declared type",
+        )),
+    }
+}
+
+fn decode_number(value: f64) -> Result<GameplayValue, Error> {
+    GameplayNumber::try_from(value)
+        .map(GameplayValue::Number)
+        .map_err(Error::InvalidBatch)
+}
+
+pub(super) fn plain_table(value: Value) -> Result<Table, Error> {
+    match value {
+        Value::Table(table) if !table.has_metatable() => Ok(table),
+        _ => Err(Error::InvalidBatch(
+            "expected a plain gameplay writes table",
+        )),
+    }
+}

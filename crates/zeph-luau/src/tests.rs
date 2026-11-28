@@ -28,7 +28,15 @@ fn batch_uses_the_host_clock_and_read_only_snapshot() {
         return function(tick, actors)
             assert(#actors == 2 and actors[2][1] == 22)
             local actor = actors[1]
-            return {{actor[1], actor[2] + tick, actor[3], actor[4]}}
+            local slots = 0
+            for key, _ in pairs(actor) do
+                assert(type(key) == "number")
+                slots += 1
+            end
+            assert(slots == 4 and #actor == 4)
+            assert(actor.id == actor[1] and actor.x == actor[2])
+            assert(actor.y == actor[3] and actor.z == actor[4])
+            return {{actor.id, actor.x + tick, actor.y, actor.z}}
         end
     "#,
     );
@@ -43,6 +51,7 @@ fn batch_uses_the_host_clock_and_read_only_snapshot() {
     for source in [
         "return function(_, actors) actors[1] = nil return {} end",
         "return function(_, actors) actors[1][2] = 9 return {} end",
+        "return function(_, actors) actors[1].x = 9 return {} end",
         "return function() math.sin = nil return {} end",
         "return function() leaked = 9 return {} end",
     ] {
@@ -72,10 +81,240 @@ fn sandbox_only_exports_the_explicit_environment() {
 }
 
 #[test]
+fn speed_is_an_optional_numeric_third_argument() {
+    let mut vm = script(
+        r#"
+        local calls = 0
+        return function(...)
+            calls += 1
+            local tick, actors, speed = ...
+            assert(tick == calls and actors[1][1] == 11)
+            if speed == nil then
+                assert(select('#', ...) == 2)
+                return {}
+            end
+            assert(select('#', ...) == 3 and type(speed) == "number")
+            return {{11, speed, 0, 0}}
+        end
+    "#,
+    );
+    assert!(vm.step(1, &ACTORS).unwrap().is_empty());
+    assert!(matches!(
+        vm.step_with_speed(2, &ACTORS, f32::NAN),
+        Err(Error::InvalidSpeed)
+    ));
+    assert_eq!(
+        vm.step_with_speed(2, &ACTORS, -2.5).unwrap(),
+        &[Command {
+            id: 11,
+            position: [-2.5, 0.0, 0.0]
+        }]
+    );
+}
+
+#[test]
+fn luau_properties_are_read_only() {
+    let values = [("distance".into(), PropertyValue::Number(1.0))];
+    for source in [
+        "return function(_, _, _, p) p.distance = 8 return {} end",
+        "return function(_, _, _, p) p.distance = nil return {} end",
+        "return function(_, _, _, p) p.other = true return {} end",
+    ] {
+        let mut vm = Script::new_with_properties("properties", source, ALL, Some(&values)).unwrap();
+        let error = vm.step_with_speed(1, &ACTORS, 0.0).unwrap_err();
+        assert!(error.to_string().contains("readonly"), "{error}");
+    }
+
+    let invalid = [("distance".into(), PropertyValue::Number(f32::NAN))];
+    assert!(matches!(
+        Script::new_with_properties(
+            "properties",
+            "return function() return {} end",
+            ALL,
+            Some(&invalid),
+        ),
+        Err(Error::InvalidPropertyNumber)
+    ));
+}
+
+#[test]
+fn luau_entity_properties_expose_a_stable_id_or_nil() {
+    let values = [
+        (
+            "target".into(),
+            PropertyValue::Entity(Some("scene-target_1".into())),
+        ),
+        ("unset".into(), PropertyValue::Entity(None)),
+    ];
+    let source = r#"return function(_, actors, _, p)
+        assert(p.target == "scene-target_1")
+        assert(p.unset == nil)
+        return {{actors[1].id, 1, 2, 3}}
+    end"#;
+    let mut vm = Script::new_with_properties("properties", source, ALL, Some(&values)).unwrap();
+    assert_eq!(
+        vm.step_with_speed(1, &ACTORS, 0.0).unwrap()[0].position,
+        [1.0, 2.0, 3.0]
+    );
+}
+
+#[test]
+fn gameplay_widget_writes_validate_with_moves_and_variables() {
+    use std::collections::BTreeMap;
+
+    use zeph_gameplay::{GameplayValue, UiWidgetState};
+
+    let values = BTreeMap::from([("score".into(), GameplayValue::Integer(3))]);
+    let widgets = BTreeMap::from([(
+        "start-button".into(),
+        UiWidgetState {
+            visible: true,
+            enabled: false,
+        },
+    )]);
+    let run = |vm: &mut Script, tick| {
+        vm.step_with_gameplay(
+            tick,
+            &ACTORS,
+            1.0,
+            GameplayInput {
+                triggers: &[],
+                values: &values,
+                ui: &widgets,
+                ui_events: &[],
+            },
+        )
+        .map(|(moves, writes)| (moves.to_vec(), writes))
+    };
+    let mut vm = script(
+        r#"
+        return function(tick, actors, _, _, context)
+            local widget = context.ui['start-button']
+            assert(widget.visible == true and widget.enabled == false)
+            assert(context.ui.missing == nil and context.values.score == 3)
+            local patch = {enabled = true}
+            if tick == 1 then patch.visible = 1 end
+            if tick == 3 then patch.visible = false end
+            return {{actors[1].id, 8, 0, 0}}, {
+                visible = false,
+                values = {score = 4},
+                ui = {['start-button'] = patch},
+            }
+        end
+        "#,
+    );
+    assert!(matches!(run(&mut vm, 1), Err(Error::InvalidBatch(_))));
+    let (moves, writes) = run(&mut vm, 2).unwrap();
+    assert_eq!(
+        moves,
+        [Command {
+            id: 11,
+            position: [8.0, 0.0, 0.0]
+        }]
+    );
+    assert_eq!(writes.visible, Some(false));
+    assert_eq!(writes.values["score"].integer(), Some(4));
+    assert_eq!(writes.ui["start-button"].visible, None);
+    assert_eq!(writes.ui["start-button"].enabled, Some(true));
+    let (_, writes) = run(&mut vm, 3).unwrap();
+    assert_eq!(writes.ui["start-button"].visible, Some(false));
+    assert_eq!(writes.ui["start-button"].enabled, Some(true));
+
+    for ui in [
+        "{missing = {visible = false}}",
+        "{['start-button'] = {unknown = true}}",
+        "{['start-button'] = {}}",
+        "{['start-button'] = actors[1]}",
+        "actors[1]",
+    ] {
+        let mut vm = script(&format!(
+            "return function(_, actors) return {{{{11, 8, 0, 0}}}}, {{values = {{score = 4}}, ui = {ui}}} end"
+        ));
+        assert!(
+            matches!(run(&mut vm, 1), Err(Error::InvalidBatch(_))),
+            "{ui}"
+        );
+    }
+    let mut vm = script(
+        "return function() return {{22, 8, 0, 0}}, {ui = {['start-button'] = {visible = false}}} end",
+    );
+    assert!(matches!(run(&mut vm, 1), Err(Error::WriteDenied(22))));
+
+    for mutation in [
+        "context.ui['start-button'] = nil",
+        "context.ui['start-button'].visible = false",
+    ] {
+        let mut vm = script(&format!(
+            "return function(_, _, _, _, context) {mutation}; return {{}} end"
+        ));
+        let Err(error) = run(&mut vm, 1) else {
+            panic!("accepted mutation: {mutation}");
+        };
+        assert!(error.to_string().contains("readonly"), "{error}");
+    }
+}
+
+#[test]
+fn gameplay_ui_activation_events_are_ordered_and_read_only() {
+    use zeph_gameplay::UiActivation;
+
+    let events = [
+        UiActivation {
+            name: "open".into(),
+        },
+        UiActivation {
+            name: "close".into(),
+        },
+        UiActivation {
+            name: "open".into(),
+        },
+    ];
+    let run = |vm: &mut Script, tick, ui_events: &[UiActivation]| {
+        vm.step_with_gameplay(
+            tick,
+            &[],
+            1.0,
+            GameplayInput {
+                triggers: &[],
+                values: &Default::default(),
+                ui: &Default::default(),
+                ui_events,
+            },
+        )
+        .map(|_| ())
+    };
+    let mut vm = script(
+        r#"
+        return function(tick, _, _, _, gameplay)
+            local events = gameplay.ui_events
+            if tick == 1 then
+                assert(#events == 3)
+                assert(events[1].name == 'open' and events[1].kind == 'activated')
+                assert(events[2].name == 'close' and events[2].kind == 'activated')
+                assert(events[3].name == 'open' and events[3].kind == 'activated')
+            else
+                assert(#events == 0)
+            end
+            return {}
+        end
+        "#,
+    );
+    run(&mut vm, 1, &events).unwrap();
+    run(&mut vm, 2, &[]).unwrap();
+    for mutation in ["ui_events[1] = nil", "ui_events[1].name = 'renamed'"] {
+        let mut vm = script(&format!(
+            "return function(_, _, _, _, gameplay) gameplay.{mutation}; return {{}} end"
+        ));
+        let error = run(&mut vm, 1, &events).unwrap_err();
+        assert!(error.to_string().contains("readonly"), "{error}");
+    }
+}
+
+#[test]
 fn read_and_write_grants_are_enforced_independently() {
     let mut read_denied = Script::new(
         "move-without-observing",
-        "return function(_, a) assert(a[1][2] == nil) return {{a[1][1], 6, 0, 0}} end",
+        "return function(_, a) assert(a[1][2] == nil and a[1].x == nil and a[1].y == nil and a[1].z == nil) return {{a[1].id, 6, 0, 0}} end",
         Capabilities {
             read_positions: false,
             move_actors: true,

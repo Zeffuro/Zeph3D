@@ -2,10 +2,10 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use zeph_rhi::{
-    AlphaMode, AntiAliasing, Draw, Extent, Frame, FrameOutput, IndexedFrameInputs,
-    IndexedTransparency, LocalShadowUpdate, MAX_VERTICES, MaterialDetailVertex, MaterialUvVertex,
-    Options, RasterAa, RasterStage, TextureFormat, TextureHandle, TextureUpload, Vertex,
-    VertexStream, VertexStreams, graph::CompiledGraph, lighting_motion_plan,
+    AlphaMode, AntiAliasing, Extent, Frame, FrameOutput, IndexedFrameInputs, IndexedTransparency,
+    LocalShadowUpdate, MAX_VERTICES, MaterialDetailVertex, MaterialUvVertex, Options, RasterAa,
+    RasterStage, TextureFormat, TextureHandle, TextureUpload, Vertex, VertexStream, VertexStreams,
+    graph::CompiledGraph, lighting_motion_plan, lighting_plan_with_opaque_ao_depth,
     lighting_plan_with_visibility, premultiplied_viewport_plan, raster_plan_with_visibility,
 };
 
@@ -21,10 +21,12 @@ use crate::{
     texture::{self, Textures},
     timing::Timing,
     viewport::premultiply,
-    visibility::{self, IndexedShadowWork, Visibility, VisibilityRaster},
+    visibility::{self, IndexedShadeSubmission, IndexedShadowWork, Visibility, VisibilityRaster},
     weighted::{self, WeightedPasses},
 };
 
+mod ao_depth;
+mod handoff;
 mod hdr_velocity;
 mod indexed_hdr_motion;
 mod local_shadows;
@@ -60,11 +62,18 @@ impl<'a> FrameTarget<'a> {
     }
 }
 
-pub(super) struct RenderDevice {
+#[derive(Default)]
+pub(super) struct NativeUpscalers {
     #[cfg(windows)]
     pub(super) streamline: std::cell::RefCell<Option<crate::dlss::Streamline>>,
     #[cfg(windows)]
-    pub(super) fsr: std::cell::RefCell<Option<crate::fsr::Fsr>>,
+    pub(super) vulkan_dlss: std::cell::RefCell<Option<crate::dlss::vulkan::Upscaler>>,
+    #[cfg(windows)]
+    pub(super) dx12_upscaler: std::cell::RefCell<Option<crate::dx12_upscale::Dx12Upscaler>>,
+}
+
+pub(super) struct RenderDevice<N = NativeUpscalers> {
+    pub(super) native: N,
     pub(super) adapter: wgpu::Adapter,
     pub(super) adapter_name: String,
     pub(super) driver_info: Option<String>,
@@ -99,7 +108,24 @@ impl RenderDevice {
         options: Options,
         interval_timing: bool,
     ) -> Result<Self> {
-        Self::open(adapter, color_format, options, interval_timing, false)
+        Self::new_observed(adapter, color_format, options, interval_timing, |_| {})
+    }
+
+    pub(super) fn new_observed(
+        adapter: wgpu::Adapter,
+        color_format: wgpu::TextureFormat,
+        options: Options,
+        interval_timing: bool,
+        device_created: impl FnOnce(&wgpu::Device),
+    ) -> Result<Self> {
+        Self::open(
+            adapter,
+            color_format,
+            options,
+            interval_timing,
+            false,
+            device_created,
+        )
     }
 
     pub(super) fn new_with_ray_shadows(
@@ -107,7 +133,7 @@ impl RenderDevice {
         color_format: wgpu::TextureFormat,
         options: Options,
     ) -> Result<Self> {
-        Self::open(adapter, color_format, options, false, true)
+        Self::open(adapter, color_format, options, false, true, |_| {})
     }
 
     fn open(
@@ -116,6 +142,7 @@ impl RenderDevice {
         options: Options,
         interval_timing: bool,
         ray_shadows: bool,
+        device_created: impl FnOnce(&wgpu::Device),
     ) -> Result<Self> {
         let info = adapter.get_info();
         let adapter_name = format!("{} ({})", info.name, info.backend.to_str());
@@ -161,6 +188,7 @@ impl RenderDevice {
             ..Default::default()
         }))
         .with_context(|| format!("requesting wgpu device for {adapter_name}"))?;
+        device_created(&device);
 
         let device_lost = Arc::new(OnceLock::new());
         let lost = device_lost.clone();
@@ -243,10 +271,7 @@ impl RenderDevice {
             weighted::supported(&adapter, &device, color_format, 1)
         };
         Ok(Self {
-            #[cfg(windows)]
-            streamline: std::cell::RefCell::new(None),
-            #[cfg(windows)]
-            fsr: std::cell::RefCell::new(None),
+            native: NativeUpscalers::default(),
             adapter,
             adapter_name,
             driver_info,
@@ -339,6 +364,7 @@ impl RenderDevice {
         mode: IndexedTransparency,
         samples: u32,
         composition_depth: bool,
+        opaque_ao_depth: bool,
     ) -> Result<()> {
         let scene = frame.lighting.context("missing wgpu lighting frame")?;
         let slot = usize::from(samples > 1);
@@ -381,7 +407,9 @@ impl RenderDevice {
             lighting.prepare_bloom(&self.device, self.color_format, bloom_source)?;
         }
         if scene.uses_ao() {
-            lighting.prepare_surface(&self.device, samples)?;
+            lighting.prepare_surface(&self.device, samples, opaque_ao_depth)?;
+        } else {
+            lighting.release_opaque_ao_depth();
         }
         if has_materials || indexed {
             let coverage = samples == 4
@@ -395,7 +423,7 @@ impl RenderDevice {
                 lighting.prepare_indexed(
                     &self.device,
                     layout,
-                    scene,
+                    frame,
                     (samples, coverage),
                     camera,
                     self.visibility.has_indexed_blends().then_some(mode),
@@ -412,8 +440,9 @@ impl RenderDevice {
                     .prepare_lighting_material(&self.device, bindings)?;
             }
         }
-        if !indexed && scene.shows_overlay() {
-            for draw in frame.draws {
+        let composition_draws = frame.hdr_composition_draws();
+        if scene.shows_overlay() {
+            for draw in composition_draws {
                 if let Some(texture) = draw.filtered_overlay_texture() {
                     self.textures
                         .prepare(&self.device, texture, draw.sprite_sampler())?;
@@ -425,7 +454,7 @@ impl RenderDevice {
             self.textures.layout(),
             scene,
             (self.color_format, samples),
-            frame.draws,
+            composition_draws,
             composition_depth,
         )
     }
@@ -454,7 +483,7 @@ impl RenderDevice {
             1,
             mode == IndexedTransparency::Weighted && self.visibility.has_indexed_blends(),
         )?;
-        self.prepare_lighting(extent, frame, mode, 1, !visualize_motion)?;
+        self.prepare_lighting(extent, frame, mode, 1, !visualize_motion, false)?;
         if self.ray_shadows && !visualize_motion {
             self.lighting[0]
                 .as_mut()
@@ -482,6 +511,7 @@ impl RenderDevice {
         target: FrameTarget<'_>,
         frame: Frame<'_>,
         temporal: Option<&HdrTemporalPass<'_>>,
+        shade_submission: Option<&mut Option<IndexedShadeSubmission>>,
     ) -> Result<Option<&'static CompiledGraph>> {
         let multisampled = temporal.is_none() && self.anti_aliasing == AntiAliasing::Msaa4x;
         let lighting = self.lighting[usize::from(multisampled)]
@@ -512,6 +542,12 @@ impl RenderDevice {
         }
         let plan = if let Some(pass) = temporal.filter(|pass| pass.visualize_motion) {
             lighting_motion_plan(frame, pass.inputs, visibility)
+        } else if temporal.is_none()
+            && aa == RasterAa::Off
+            && scene.uses_ao()
+            && lighting.uses_opaque_ao_depth()
+        {
+            lighting_plan_with_opaque_ao_depth(target.destination, frame, visibility)
         } else {
             lighting_plan_with_visibility(
                 target.destination,
@@ -524,7 +560,11 @@ impl RenderDevice {
         let inputs = plan.inputs();
         lighting.write(&self.queue, scene, inputs.uploads_flat_vertices());
         let streams = inputs.vertex_streams();
+        let has_vertices = streams.contains(VertexStream::Vertices);
         let has_materials = streams.contains(VertexStream::MaterialDetails);
+        if has_vertices {
+            self.write_vertices(frame, streams);
+        }
         let gpu = self.uses_visibility_compute(frame);
         let geometry = if frame.visibility.is_some() {
             Some(FrameGeometry::Indexed(self.visibility.indexed_geometry(
@@ -533,8 +573,7 @@ impl RenderDevice {
                 gpu,
             )))
         } else {
-            streams.contains(VertexStream::Vertices).then(|| {
-                self.write_vertices(frame, streams);
+            has_vertices.then(|| {
                 FrameGeometry::Stream(DrawGeometry {
                     vertices: &self.vertices,
                     material_buffers: has_materials
@@ -557,6 +596,9 @@ impl RenderDevice {
                 temporal,
                 cull: gpu.then_some(&self.visibility),
                 ray_shadows,
+                overlay: (has_vertices && scene.shows_overlay())
+                    .then_some((&self.vertices, &self.textures)),
+                shade_submission,
             },
             frame,
             geometry,
@@ -619,7 +661,7 @@ impl RenderDevice {
     pub(super) fn validate_frame(&self, frame: Frame<'_>) -> Result<()> {
         frame.validate()?;
         self.check_device()?;
-        for texture in frame.draws.iter().flat_map(Draw::textures) {
+        for texture in frame.texture_handles() {
             self.textures.get(texture)?;
         }
         if let Some(environment) = frame.lighting.and_then(|scene| scene.environment) {
@@ -628,12 +670,23 @@ impl RenderDevice {
         Ok(())
     }
 
-    pub(super) fn prepare_offscreen(&mut self, extent: Extent, frame: Frame<'_>) -> Result<()> {
+    pub(super) fn prepare_offscreen(
+        &mut self,
+        extent: Extent,
+        frame: Frame<'_>,
+        destination: FrameOutput,
+    ) -> Result<()> {
+        zeph_profile::scope!("wgpu prepare offscreen frame");
         self.validate_frame(frame)?;
-        self.prepare_passes(extent, frame)
+        self.prepare_passes(extent, frame, destination)
     }
 
-    pub(super) fn prepare_passes(&mut self, extent: Extent, frame: Frame<'_>) -> Result<()> {
+    pub(super) fn prepare_passes(
+        &mut self,
+        extent: Extent,
+        frame: Frame<'_>,
+        destination: FrameOutput,
+    ) -> Result<()> {
         if self.anti_aliasing == AntiAliasing::Fxaa {
             if self.fxaa.is_none() {
                 self.fxaa = Some(Fxaa::new(&self.device, self.color_format)?);
@@ -658,8 +711,11 @@ impl RenderDevice {
             self.multisampled_color = None;
         }
         if hdr {
-            return self.prepare_lighting(extent, frame, mode, samples, false);
+            let opaque_ao_depth =
+                ao_depth::eligible(frame, destination, self.anti_aliasing, weighted);
+            return self.prepare_lighting(extent, frame, mode, samples, false, opaque_ao_depth);
         }
+        self.release_opaque_ao_depth();
         if weighted && let Some(lighting) = &mut self.lighting[usize::from(samples > 1)] {
             lighting.discard_multisampled_color();
         }
@@ -688,6 +744,12 @@ impl RenderDevice {
         Ok(())
     }
 
+    pub(super) fn release_opaque_ao_depth(&mut self) {
+        if let Some(lighting) = &mut self.lighting[0] {
+            lighting.release_opaque_ao_depth();
+        }
+    }
+
     pub(super) fn prepare_material_buffers(&mut self, frame: Frame<'_>) -> Result<()> {
         if self.detail_vertices.is_none() && !frame.material_details.is_empty() {
             self.detail_vertices = Some(material_vertex_buffer::<MaterialDetailVertex>(
@@ -710,10 +772,11 @@ impl RenderDevice {
         target: FrameTarget<'_>,
         frame: Frame<'_>,
         premultiply: Option<&premultiply::Pass<'_>>,
+        shade_submission: Option<&mut Option<IndexedShadeSubmission>>,
     ) -> Result<Option<&'static CompiledGraph>> {
         if frame.lighting.is_some() {
             debug_assert!(premultiply.is_none());
-            return self.encode_lighting(encoder, target, frame, None);
+            return self.encode_lighting(encoder, target, frame, None, shade_submission);
         }
         Ok(Some(self.encode_raster(
             encoder,
@@ -760,9 +823,12 @@ impl RenderDevice {
                 RasterStage::WeightedResolve => {
                     self.encode_raster_weighted_resolve(encoder, output, frame)
                 }
-                RasterStage::Fxaa => {
-                    self.encode_raster_fxaa(encoder, output, frame, plan.has_overlay())
-                }
+                RasterStage::Fxaa => self.encode_raster_fxaa(
+                    encoder,
+                    output,
+                    frame,
+                    plan.has_overlay() && target.ascii.is_none(),
+                ),
                 RasterStage::Overlay => self.encode_raster_overlays(
                     encoder,
                     output,
@@ -777,6 +843,11 @@ impl RenderDevice {
                     .ascii
                     .expect("prepared ASCII resolve")
                     .encode(encoder),
+                RasterStage::AsciiOverlay => self.encode_ascii_raster_overlays(
+                    encoder,
+                    target.ascii.expect("prepared ASCII resolve"),
+                    frame,
+                ),
                 RasterStage::Output => break,
             }
         }
@@ -824,11 +895,9 @@ impl RenderDevice {
     }
 
     pub(super) fn uses_visibility_compute(&self, frame: Frame<'_>) -> bool {
-        self.visibility_capacity > 0
-            && frame.visibility.is_some_and(|batch| {
-                batch.instance_count() <= self.visibility_capacity
-                    && visibility::supports_compute_batch(&self.device, batch, frame.draws)
-            })
+        frame
+            .visibility
+            .is_some_and(|batch| self.visibility_compute_limit(batch, frame).is_none())
     }
 
     pub(super) fn visibility_capacity(&self) -> usize {
@@ -907,6 +976,7 @@ impl RenderDevice {
         shadow_receiver: bool,
         local_shadow_update: LocalShadowUpdate,
     ) -> Result<()> {
+        zeph_profile::scope!("wgpu prepare visibility");
         if frame.visibility.is_some() {
             let gpu = self.uses_visibility_compute(frame);
             self.visibility.prepare(

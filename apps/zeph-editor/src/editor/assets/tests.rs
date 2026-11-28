@@ -1,4 +1,6 @@
+mod browse;
 mod context;
+mod intake;
 
 use std::{
     fs,
@@ -83,6 +85,7 @@ fn runtime_move_restores_canonical_path_and_refuses_a_late_collision() -> Result
     let state = inspect(&browser);
     assert_eq!(state["outcome"]["state"], "moved", "{state:#}");
     assert_eq!(state["selected"]["row"]["id"], id.as_str());
+    assert_eq!(browser.scripts().as_ref(), std::slice::from_ref(&id));
     assert!(!original.exists());
     assert_eq!(zeph_asset::load_script(root, &id)?, "return 1");
     assert!(zeph_asset::load_script(root, &AssetId::parse("script/renamed")?).is_err());
@@ -487,7 +490,7 @@ fn asset_search_rejects_oversized_ui_input_and_keeps_editing() {
     let mut browser = AssetBrowser::with_index(Path::new(""), Default::default());
     let context = egui::Context::default();
     let mut frame = |events| {
-        let _ = context.run_ui(
+        let output = context.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -500,22 +503,23 @@ fn asset_search_rejects_oversized_ui_input_and_keeps_editing() {
                 egui::CentralPanel::default().show(ui, |ui| browser.show(ui));
             },
         );
-        inspect(&browser)
+        (output, inspect(&browser))
     };
-    let pos = egui::pos2(40.0, 16.0);
+    let (rendered, _) = frame(Vec::new());
+    let pos = browse::painted_label(&rendered, "Search assets").expect("visible asset search");
     let click = |pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    frame(Vec::new());
-    frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+    frame(vec![egui::Event::PointerMoved(pos)]);
+    frame(vec![click(true)]);
     frame(vec![click(false)]);
-    let rejected = frame(vec![egui::Event::Paste("é".repeat(129))]);
+    let (_, rejected) = frame(vec![egui::Event::Paste("é".repeat(129))]);
     assert_eq!(rejected["query"], "");
     assert_eq!(rejected["outcome"]["state"], "failed");
-    let accepted = frame(vec![egui::Event::Text("glTF".into())]);
+    let (_, accepted) = frame(vec![egui::Event::Text("glTF".into())]);
     assert_eq!(accepted["query"], "glTF");
 }
 
@@ -728,7 +732,7 @@ fn asset_grid_virtualizes_and_drags_a_filtered_cooked_asset() -> Result<()> {
     assert!(browser.job.is_none() && browser.thumbnails.is_empty());
 
     browser.folder = "assets/mesh".to_owned();
-    browser.rebuild_folder();
+    browser.rebuild_displayed();
     assert_eq!(browser.displayed().len(), 1_000);
     assert_eq!(inspect(&browser)["matched"], 10_000);
 

@@ -10,7 +10,7 @@ use zeph_gameplay::ability::{
 use zeph_physics::{MotorConfig3d, PhysicsError, PhysicsWorld3d};
 use zeph_scene::{EntityId, Runtime};
 
-use super::{EntityScene, TERRAIN, feet, root};
+use super::{ALL_COLLIDERS, EntityScene, feet, root};
 
 mod projectile;
 use projectile::Flight;
@@ -347,7 +347,7 @@ impl Trial {
         runtime: &mut Runtime,
     ) -> Result<()> {
         let ray = if let Targeting::Ray { range } = self.targeting() {
-            let terrain = world.raycast(aim.origin, aim.direction, range, TERRAIN)?;
+            let terrain = world.raycast_solids(aim.origin, aim.direction, range, ALL_COLLIDERS)?;
             Some((range, terrain.map(|hit| hit.distance)))
         } else {
             None
@@ -488,7 +488,7 @@ fn terrain_blocks(
 ) -> Result<bool, PhysicsError> {
     Ok(distance > 1e-4
         && world
-            .raycast(origin, direction, distance - 1e-4, TERRAIN)?
+            .raycast_solids(origin, direction, distance - 1e-4, ALL_COLLIDERS)?
             .is_some())
 }
 

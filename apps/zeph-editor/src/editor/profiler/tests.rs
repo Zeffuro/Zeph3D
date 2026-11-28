@@ -3,6 +3,24 @@ use serde_json::Value;
 use super::*;
 
 #[test]
+fn viewport_fps_measures_render_cadence_and_expires_when_idle() {
+    let mut profiler = Profiler::default();
+    profiler.set_active(true);
+    let start = Instant::now();
+    profiler.record_viewport_frame(start);
+    assert!(profiler.viewport_fps(start).is_none());
+    profiler.record_viewport_frame(start + Duration::from_millis(10));
+    let last = start + Duration::from_millis(40);
+    profiler.record_viewport_frame(last);
+    assert_eq!(profiler.viewport_fps(last), Some((50.0, FPS_WINDOW)));
+    assert!(profiler.viewport_fps(last + FPS_WINDOW).is_none());
+    profiler.record_viewport_frame(last + FPS_WINDOW);
+    assert!(profiler.viewport_fps(last + FPS_WINDOW).is_none());
+    profiler.set_enabled(false);
+    assert!(profiler.frame_times.is_empty());
+}
+
+#[test]
 fn gpu_memory_snapshot_requires_an_explicit_click_and_clears_with_samples() {
     use std::cell::Cell;
 

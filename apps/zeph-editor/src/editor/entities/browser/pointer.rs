@@ -4,14 +4,22 @@ use eframe::egui;
 use zeph_render::EntityScene;
 use zeph_render::editing::ReparentMode;
 
-use super::{ACCENT, RowAction};
+use super::RowAction;
 use crate::editor::entities::Tree;
+use crate::editor::theme;
+
+pub(in crate::editor) struct DraggedEntity {
+    pub scene: String,
+    pub id: String,
+    pub scope: Arc<()>,
+}
 
 pub(in crate::editor::entities) struct RowDrag {
     scope: Arc<()>,
     source: usize,
     origin: egui::Pos2,
     moved: bool,
+    payload_started: bool,
 }
 
 pub(super) struct PointerFrame {
@@ -35,7 +43,12 @@ impl PointerFrame {
         if !ui.is_enabled() {
             return None;
         }
-        let mut capture = capture.filter(|drag| Arc::ptr_eq(scope, &drag.scope));
+        let mut capture = capture.filter(|drag| {
+            // egui consumes Escape before the Hierarchy sees it when a payload exists.
+            Arc::ptr_eq(scope, &drag.scope)
+                && (!drag.payload_started
+                    || egui::DragAndDrop::has_payload_of_type::<DraggedEntity>(ui.ctx()))
+        });
         let (press, position, released, mode) = ui.input(|input| {
             if !input.focused || input.key_pressed(egui::Key::Escape) {
                 return None;
@@ -100,6 +113,7 @@ impl PointerFrame {
                 source,
                 origin,
                 moved: false,
+                payload_started: false,
             });
         }
         if self.position.is_some_and(|point| rect.contains(point)) {
@@ -107,7 +121,13 @@ impl PointerFrame {
         }
     }
 
-    pub fn finish(mut self, ui: &egui::Ui, tree: &Tree, scene: &EntityScene) -> Outcome {
+    pub fn finish(
+        mut self,
+        ui: &egui::Ui,
+        tree: &Tree,
+        scene_id: &str,
+        scene: &EntityScene,
+    ) -> Outcome {
         let mut action = None;
         let mut dragging = false;
         let mut rejected = None;
@@ -123,6 +143,17 @@ impl PointerFrame {
                 .position
                 .is_some_and(|point| point.distance_sq(drag.origin) >= 36.0);
             dragging = drag.moved;
+            if dragging && !egui::DragAndDrop::has_any_payload(ui.ctx()) {
+                egui::DragAndDrop::set_payload(
+                    ui.ctx(),
+                    DraggedEntity {
+                        scene: scene_id.to_owned(),
+                        id: tree.id(drag.source).to_owned(),
+                        scope: Arc::clone(&drag.scope),
+                    },
+                );
+                drag.payload_started = true;
+            }
             if dragging && let Some((parent, rect)) = self.target {
                 let entity = tree.id(drag.source);
                 let reason = if scene.prefab_member(entity).is_some() {
@@ -138,7 +169,7 @@ impl PointerFrame {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                     ui.visuals().error_fg_color
                 } else {
-                    ACCENT
+                    theme::accent(ui)
                 };
                 ui.painter().rect_stroke(
                     rect,

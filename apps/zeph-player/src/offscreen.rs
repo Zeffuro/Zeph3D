@@ -1,7 +1,7 @@
 use anyhow::Result;
 use zeph_rhi::{
     AntiAliasing, Extent, Frame, Options, TemporalInput, TextureFormat, TextureHandle,
-    TextureUpload,
+    TextureUpload, ascii,
 };
 use zeph_rhi_wgpu::WgpuOffscreen;
 
@@ -21,7 +21,7 @@ impl Offscreen {
                 args.graphics,
             )?)));
         }
-        let mut target = Self::open(args.backend, extent, args.graphics, false)?;
+        let mut target = Self::open(args.backend, extent, args.graphics, None)?;
         if let (Some(force_dense), Self::Wgpu(wgpu)) =
             (args.visibility_upload_diagnostic, &mut target)
         {
@@ -79,34 +79,36 @@ impl Offscreen {
         Ok(())
     }
 
-    pub fn new_with_ascii_depth(
+    pub fn new_with_ascii_source(
         backend: Backend,
         extent: Extent,
         options: Options,
+        source: ascii::Source,
     ) -> Result<Self> {
-        Self::open(backend, extent, options, true)
+        Self::open(backend, extent, options, Some(source))
     }
 
-    fn open(backend: Backend, extent: Extent, options: Options, ascii_depth: bool) -> Result<Self> {
+    fn open(
+        backend: Backend,
+        extent: Extent,
+        options: Options,
+        ascii: Option<ascii::Source>,
+    ) -> Result<Self> {
         let target = match backend {
-            Backend::Wgpu => {
-                let create = if ascii_depth {
-                    WgpuOffscreen::new_with_ascii_depth
-                } else {
-                    WgpuOffscreen::new_with_options
-                };
-                Self::Wgpu(Box::new(create(extent, options)?))
-            }
+            Backend::Wgpu => Self::Wgpu(Box::new(match ascii {
+                Some(source) => WgpuOffscreen::new_with_ascii_source(extent, options, source)?,
+                None => WgpuOffscreen::new_with_options(extent, options)?,
+            })),
             Backend::Vulkan => {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
                     use zeph_rhi_vulkan::VulkanOffscreen;
-                    let create = if ascii_depth {
-                        VulkanOffscreen::new_with_ascii_depth
-                    } else {
-                        VulkanOffscreen::new_with_options
-                    };
-                    Self::Vulkan(Box::new(create(extent, options)?))
+                    Self::Vulkan(Box::new(match ascii {
+                        Some(source) => {
+                            VulkanOffscreen::new_with_ascii_source(extent, options, source)?
+                        }
+                        None => VulkanOffscreen::new_with_options(extent, options)?,
+                    }))
                 }
                 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 anyhow::bail!(
@@ -238,6 +240,9 @@ pub(super) fn report_anti_aliasing(requested: AntiAliasing, effective: AntiAlias
 }
 
 #[cfg(test)]
+mod ascii_hud_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{path::Path, time::Duration};
 
@@ -245,6 +250,103 @@ mod tests {
     use zeph_render::{Project, SceneRenderer, SceneTextureCache};
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires native graphics adapters"]
+    fn contour_ascii_keeps_color_and_edge_direction_in_partial_cells() -> Result<()> {
+        use zeph_rhi::{AlphaMode, Draw, Vertex};
+
+        let extent = Extent {
+            width: 27,
+            height: 13,
+        };
+        let mut vertices = Vec::new();
+        for (left, right, top, bottom) in
+            [(-1.0, -1.0 / 3.0, 1.0, 0.0), (1.0 / 3.0, 1.0, 0.0, -1.0)]
+        {
+            vertices.extend(
+                [
+                    [left, top],
+                    [right, top],
+                    [right, bottom],
+                    [left, top],
+                    [right, bottom],
+                    [left, bottom],
+                ]
+                .map(|[x, y]| Vertex {
+                    clip_position: [x, y, 0.5, 1.0],
+                    color: [0.0, 1.0, 0.0, 1.0],
+                    ..Default::default()
+                }),
+            );
+        }
+        let frame = Frame {
+            clear: [1.0, 0.0, 0.0, 1.0],
+            vertices: &vertices,
+            draws: &[Draw {
+                first_vertex: 0,
+                vertex_count: vertices.len() as u32,
+                texture: None,
+                alpha: AlphaMode::Opaque,
+            }],
+            material_details: &[],
+            material_uvs: &[],
+            lighting: None,
+            visibility: None,
+        };
+        for backend in [Backend::Wgpu, Backend::Vulkan] {
+            if matches!(backend, Backend::Vulkan)
+                && !cfg!(any(target_os = "windows", target_os = "linux"))
+            {
+                continue;
+            }
+            let mut target = Offscreen::new_with_ascii_source(
+                backend,
+                extent,
+                Options {
+                    validation: std::env::var_os("VK_LAYER_PATH").is_some(),
+                    ..Default::default()
+                },
+                ascii::Source::Contour,
+            )?;
+            let image = target.draw_rgba8(frame)?;
+            assert_eq!(image.len(), (extent.width * extent.height * 4) as usize);
+            for (index, rgba) in image.as_chunks::<4>().0.iter().enumerate() {
+                let x = index as u32 % extent.width;
+                let y = index as u32 / extent.width;
+                let cell = (x / 10, y / 10);
+                let (column, row) = (x % 10, y % 10);
+                let covered = (2..=8).contains(&column)
+                    && (2..=8).contains(&row)
+                    && match cell {
+                        (0, 0) => column + row == 10,
+                        (2, 0) => row == 5,
+                        (1, 1) => column == 5,
+                        (2, 1) => row == 2 && matches!(column, 2 | 5 | 8),
+                        _ => column == 5 && matches!(row, 7 | 8),
+                    };
+                let green = matches!(cell, (0, 0) | (2, 1));
+                assert_eq!(
+                    *rgba,
+                    match (covered, green) {
+                        (true, true) => [42, 255, 42, 255],
+                        (true, false) => [255, 42, 42, 255],
+                        (false, true) => [7, 51, 13, 255],
+                        (false, false) => [49, 9, 13, 255],
+                    },
+                    "{} pixel {x},{y}",
+                    backend.name(),
+                );
+            }
+            assert_eq!(target.draw_rgba8(frame)?, image);
+            println!(
+                "{} {} exact contour pixels",
+                backend.name(),
+                target.adapter_name()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a native graphics adapter with four-sample depth"]
@@ -294,7 +396,7 @@ mod tests {
                 continue;
             }
             for mode in [AntiAliasing::Off, AntiAliasing::Fxaa, AntiAliasing::Msaa4x] {
-                let mut target = Offscreen::new_with_ascii_depth(
+                let mut target = Offscreen::new_with_ascii_source(
                     backend,
                     extent,
                     Options {
@@ -302,6 +404,7 @@ mod tests {
                         validation: std::env::var_os("VK_LAYER_PATH").is_some(),
                         ..Default::default()
                     },
+                    ascii::Source::Depth,
                 )?;
                 assert_eq!(target.anti_aliasing(), mode);
                 let pixels = target.draw_rgba8(frame)?;

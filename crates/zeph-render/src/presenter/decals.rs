@@ -211,6 +211,7 @@ impl DecalScene {
                 end: vertices.len() as u32,
                 kind: SurfaceKind::Decal(*index),
                 separate_uvs: false,
+                indexed_solid: false,
             });
         }
     }

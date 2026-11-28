@@ -27,7 +27,7 @@ const SAMPLER_BINDINGS: [u32; 5] = [1, 3, 5, 7, 9];
 
 pub(super) struct Materials {
     pipelines: HashMap<(GeometryPass, AlphaMode), Pipeline>,
-    indexed_pipelines: HashMap<(GeometryPass, AlphaMode, bool), Pipeline>,
+    indexed_pipelines: HashMap<(GeometryPass, AlphaMode, indexed::IndexedShade), Pipeline>,
     cached: HashMap<LightingMaterialBindings, CachedSet>,
     draws: Vec<PreparedDraw>,
     opaque_count: usize,
@@ -41,6 +41,7 @@ pub(super) struct PreparedDraw {
     vertex_count: u32,
     set: vk::DescriptorSet,
     alpha: AlphaMode,
+    solid: bool,
 }
 
 impl Materials {
@@ -160,6 +161,7 @@ impl Materials {
                 vertex_count: draw.vertex_count,
                 set: cached.set.handle,
                 alpha: draw.alpha.for_samples(samples),
+                solid: draw.is_solid_hdr_material(),
             });
         }
         if self.cached.len() > RETAINED_SETS {

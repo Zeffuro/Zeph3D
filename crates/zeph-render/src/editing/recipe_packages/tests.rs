@@ -177,9 +177,13 @@ fn coordinated_upgrade_validates_final_pins_and_commits_all_scenes_once() -> Res
             .all(|plan| plan.changed && plan.refreshed == 1)
     );
     assert_eq!(session.manifest_json()?, before);
-    session.execute(EditCommand::InstallRecipePackages {
-        packages: accepted.clone(),
-    })?;
+    let effects = session.execute_for_scene(
+        EditCommand::InstallRecipePackages {
+            packages: accepted.clone(),
+        },
+        "first",
+    )?;
+    assert!(effects.entities);
     let updated = session.manifest_json()?;
     assert_eq!(session.revision(), revision + 1);
     assert!(
@@ -207,11 +211,23 @@ fn coordinated_upgrade_validates_final_pins_and_commits_all_scenes_once() -> Res
                 .any(|entity| entity.name == "Second cube")
         );
     }
-    session.execute(EditCommand::InstallRecipePackages { packages: accepted })?;
+    let effects = session.execute_for_scene(
+        EditCommand::InstallRecipePackages { packages: accepted },
+        "first",
+    )?;
+    assert!(!effects.entities);
     assert_eq!(session.revision(), revision + 1);
-    session.execute(EditCommand::Undo {})?;
+    assert!(
+        session
+            .execute_for_scene(EditCommand::Undo {}, "second")?
+            .entities
+    );
     assert_eq!(session.manifest_json()?, before);
-    session.execute(EditCommand::Redo {})?;
+    assert!(
+        session
+            .execute_for_scene(EditCommand::Redo {}, "first")?
+            .entities
+    );
     assert_eq!(session.manifest_json()?, updated);
     Ok(())
 }

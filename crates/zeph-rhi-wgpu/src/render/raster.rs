@@ -4,10 +4,13 @@ use zeph_rhi::{
     TextureHandle, TextureSampler, VisibilityView,
 };
 
-use crate::{attachments, fxaa::Fxaa, gpu_errors, texture::Textures, visibility::VisibilityRaster};
+use crate::{
+    ascii::AsciiResolve, attachments, fxaa::Fxaa, gpu_errors, texture::Textures,
+    visibility::VisibilityRaster,
+};
 
 use super::{
-    RenderDevice,
+    Pipelines, RenderDevice,
     pipelines::{create_material_pipeline, create_particle_pipeline},
 };
 
@@ -137,7 +140,7 @@ impl RenderDevice {
                             self.pipelines.create_blended_sprite(
                                 &self.device,
                                 self.color_format,
-                                samples,
+                                Some(samples),
                             )
                         },
                     )?);
@@ -221,7 +224,10 @@ impl RenderDevice {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0),
-                    store: if weighted.is_some() || overlays || plan.ascii_depth().is_some() {
+                    store: if weighted.is_some()
+                        || (overlays && plan.ascii_cells().is_none())
+                        || plan.ascii_depth().is_some()
+                    {
                         wgpu::StoreOp::Store
                     } else {
                         wgpu::StoreOp::Discard
@@ -249,6 +255,7 @@ impl RenderDevice {
         } else {
             self.draw_stream(
                 &mut pass,
+                &self.pipelines,
                 frame,
                 frame
                     .draws
@@ -334,6 +341,25 @@ impl RenderDevice {
         });
         self.draw_stream(
             &mut pass,
+            &self.pipelines,
+            frame,
+            frame.draws.iter().filter(|draw| draw.is_screen_overlay()),
+        );
+    }
+
+    pub(super) fn encode_ascii_raster_overlays(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        resolve: AsciiResolve<'_>,
+        frame: Frame<'_>,
+    ) {
+        let pipelines = resolve
+            .raster_overlay
+            .expect("prepared ASCII overlay pipelines");
+        let mut pass = resolve.begin_overlay(encoder);
+        self.draw_stream(
+            &mut pass,
+            pipelines,
             frame,
             frame.draws.iter().filter(|draw| draw.is_screen_overlay()),
         );
@@ -342,6 +368,7 @@ impl RenderDevice {
     fn draw_stream<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
+        pipelines: &Pipelines,
         frame: Frame<'_>,
         draws: impl Iterator<Item = &'a Draw>,
     ) {
@@ -368,13 +395,17 @@ impl RenderDevice {
             }
             match texture {
                 None if draw.is_particle() => pass.set_pipeline(
-                    self.pipelines
+                    pipelines
                         .particle
                         .as_ref()
                         .expect("prepared wgpu particle pipeline"),
                 ),
-                None => pass.set_pipeline(&self.pipelines.colored),
-                Some(DrawTexture::WorldGuide | DrawTexture::WorldSprite(_)) => {
+                None => pass.set_pipeline(&pipelines.colored),
+                Some(
+                    DrawTexture::WorldGuide
+                    | DrawTexture::WorldSprite(_)
+                    | DrawTexture::SolidMaterial { .. },
+                ) => {
                     unreachable!("HDR world draws require HDR lighting")
                 }
                 Some(DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_)) => {
@@ -382,12 +413,12 @@ impl RenderDevice {
                 }
                 Some(DrawTexture::Sprite(texture)) => {
                     let pipeline = if alpha == AlphaMode::Blend {
-                        self.pipelines
+                        pipelines
                             .blended_sprite
                             .as_ref()
                             .expect("prepared wgpu blended sprite pipeline")
                     } else {
-                        &self.pipelines.textured
+                        &pipelines.textured
                     };
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(
@@ -400,7 +431,7 @@ impl RenderDevice {
                     texture @ (DrawTexture::Material { .. } | DrawTexture::DetailedMaterial { .. }),
                 ) => {
                     let maps = MaterialMaps::new(texture);
-                    pass.set_pipeline(self.pipelines.material(
+                    pass.set_pipeline(pipelines.material(
                         maps.is_detailed(),
                         draw.has_separate_uvs(),
                         alpha,

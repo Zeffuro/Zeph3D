@@ -1,10 +1,54 @@
 use super::*;
 
 #[test]
+fn launch_graphics_presets_have_precedence_without_changing_saved_settings() -> Result<()> {
+    use zeph_render::settings::{FoliageDensityMode, SceneEffect, SettingsSource};
+    let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+    let project = Project::read_manifest(br#"{
+        "version":1,"title":"Test","default_scene":"main",
+        "settings":{"shadows":"off","window_mode":"borderless"},
+        "scenes":[{"id":"main","title":"Main","background":[0,0,0],"geometry":{"type":"entities","entities":[]}}]
+    }"#.as_slice())?;
+    let saved = SettingsPatch {
+        upscaling: Some(Upscaling::FsrQuality),
+        ..SettingsPatch::default()
+    };
+    let highest = parse(&["--graphics-preset", "highest", "--shadows", "off"])?.unwrap();
+    let result = highest.settings_for_user(&project, &saved);
+    assert_eq!(result.anti_aliasing.value, AntiAliasing::Msaa4x);
+    assert_eq!(result.foliage_density.value, FoliageDensityMode::Full);
+    assert_eq!(result.window_mode.value, WindowMode::Borderless);
+    assert_eq!(result.upscaling.value, Upscaling::Off);
+    assert_eq!(result.shadows.source, SettingsSource::Launch);
+    assert_eq!(result.shadows.value, SceneEffect::Off);
+    let reset = parse(&["--graphics-preset", "engine-defaults"])?.unwrap();
+    let result = reset.settings_for_user(&project, &saved);
+    assert_eq!(result.shadows.value, SceneEffect::Authored);
+    assert_eq!(result.shadows.source, SettingsSource::Engine);
+    assert_eq!(result.window_mode.value, WindowMode::Windowed);
+    assert_eq!(saved.upscaling, Some(Upscaling::FsrQuality));
+    Ok(())
+}
+
+#[test]
+fn frame_pacing_flags_are_typed_and_window_only() -> Result<()> {
+    let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+    let args = parse(&["--frame-limit", "120", "--vsync", "off"])?.unwrap();
+    assert_eq!(args.launch_settings.frame_limit, Some(FrameLimit::Fps120));
+    assert_eq!(args.launch_settings.vsync, Some(VSync::Off));
+    assert!(parse(&["--frame-limit", "0"]).is_err());
+    assert!(parse(&["--vsync", "auto"]).is_err());
+    assert!(parse(&["--vsync", "off", "--vsync", "on"]).is_err());
+    assert!(parse(&["--headless", "--frames", "2", "--frame-limit", "60"]).is_err());
+    assert!(parse(&["--capture", "frame.png", "--vsync", "off"]).is_err());
+    Ok(())
+}
+
+#[test]
 fn reflex_modes_require_a_window_when_enabled() -> Result<()> {
     let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
     assert_eq!(
-        parse(&["--reflex", "boost"])?.unwrap().reflex,
+        parse(&["--reflex", "boost"])?.unwrap().reflex(),
         ReflexMode::Boost
     );
     assert!(parse(&["--reflex", "on", "--capture", "frame.png"]).is_err());
@@ -15,15 +59,51 @@ fn reflex_modes_require_a_window_when_enabled() -> Result<()> {
 #[test]
 fn frame_generation_is_opt_in_for_windowed_rendering() -> Result<()> {
     let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
-    assert!(!parse(&[])?.unwrap().frame_generation);
-    assert!(
+    assert_eq!(
+        parse(&[])?.unwrap().frame_generation(),
+        FrameGeneration::Off
+    );
+    assert_eq!(
         parse(&["--frame-generation", "on"])?
             .unwrap()
-            .frame_generation
+            .frame_generation(),
+        FrameGeneration::On
     );
     assert!(parse(&["--frame-generation", "auto"]).is_err());
     assert!(parse(&["--frame-generation", "on", "--capture", "frame.png"]).is_err());
     assert!(parse(&["--frame-generation", "off", "--frame-generation", "on"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn nvidia_launch_overrides_preserve_saved_modes() -> Result<()> {
+    let preferences = tempfile::NamedTempFile::new()?;
+    let saved = br#"{"reflex":"boost","frame_generation":"on"}"#;
+    std::fs::write(preferences.path(), saved)?;
+    let project = Project::read_manifest(
+        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
+    )?;
+    let mut args = Args::parse(
+        [
+            OsString::from("--player-settings"),
+            preferences.path().into(),
+            OsString::from("--reflex"),
+            OsString::from("off"),
+            OsString::from("--frame-generation"),
+            OsString::from("off"),
+        ]
+        .into_iter(),
+    )?
+    .unwrap();
+    args.resolve_settings(&project)?;
+    assert_eq!(args.user_settings.reflex, Some(ReflexMode::Boost));
+    assert_eq!(
+        args.user_settings.frame_generation,
+        Some(FrameGeneration::On)
+    );
+    assert_eq!(args.reflex(), ReflexMode::Off);
+    assert_eq!(args.frame_generation(), FrameGeneration::Off);
+    assert_eq!(std::fs::read(preferences.path())?, saved);
     Ok(())
 }
 
@@ -42,6 +122,18 @@ fn upscaling_launch_override_keeps_persisted_upscaling() -> Result<()> {
             Upscaling::FsrQuality,
             br#"{"upscaling":"fsr_quality"}"#.as_slice(),
         ),
+        (
+            Upscaling::XessQuality,
+            br#"{"upscaling":"xess_quality"}"#.as_slice(),
+        ),
+        (
+            Upscaling::XessBalanced,
+            br#"{"upscaling":"xess_balanced"}"#.as_slice(),
+        ),
+        (
+            Upscaling::XessPerformance,
+            br#"{"upscaling":"xess_performance"}"#.as_slice(),
+        ),
     ] {
         std::fs::write(preferences.path(), saved)?;
         let mut args = Args::parse(
@@ -59,10 +151,47 @@ fn upscaling_launch_override_keeps_persisted_upscaling() -> Result<()> {
         assert_eq!(args.upscaling(), Upscaling::Off);
         assert_eq!(std::fs::read(preferences.path())?, saved);
     }
-    for mode in ["dlss-quality", "fsr-quality"] {
-        let capture = ["--upscaling", mode, "--capture", "frame.png"];
-        assert!(Args::parse(capture.into_iter().map(OsString::from)).is_err());
+    for mode in Upscaling::DLSS
+        .into_iter()
+        .chain([Upscaling::FsrQuality])
+        .chain(Upscaling::XESS)
+    {
+        let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+        let flag = ["--upscaling", mode.as_str()];
+        assert_eq!(parse(&flag)?.unwrap().upscaling(), mode);
+        assert!(parse(&[flag.as_slice(), &["--capture", "frame.png"]].concat()).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn dlss_model_launch_override_preserves_the_saved_model() -> Result<()> {
+    use zeph_render::settings::DlssModel;
+
+    let preferences = tempfile::NamedTempFile::new()?;
+    let saved = br#"{"upscaling":"dlss_balanced","dlss_model":"preset-k"}"#;
+    std::fs::write(preferences.path(), saved)?;
+    let project = Project::read_manifest(
+        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
+    )?;
+    let mut args = Args::parse(
+        [
+            "--player-settings".into(),
+            preferences.path().into(),
+            "--dlss-model".into(),
+            "preset-m".into(),
+        ]
+        .into_iter(),
+    )?
+    .unwrap();
+    args.resolve_settings(&project)?;
+    assert_eq!(args.upscaling(), Upscaling::DlssBalanced);
+    assert_eq!(args.user_settings.dlss_model, Some(DlssModel::PresetK));
+    assert_eq!(
+        args.startup_settings().unwrap().dlss_model.value,
+        DlssModel::PresetM
+    );
+    assert_eq!(std::fs::read(preferences.path())?, saved);
     Ok(())
 }
 
@@ -92,6 +221,52 @@ fn camera_path_accepts_fixed_frame_windows_and_headless_timing() -> Result<()> {
             .unwrap()
             .headless
     );
+    Ok(())
+}
+
+#[test]
+fn render_scale_launch_override_preserves_saved_preferences() -> Result<()> {
+    let profile = tempfile::NamedTempFile::new()?;
+    let preferences = tempfile::NamedTempFile::new()?;
+    std::fs::write(profile.path(), br#"{"render_scale":"75"}"#)?;
+    let saved = br#"{"upscaling":"fsr_quality","render_scale":"65"}"#;
+    std::fs::write(preferences.path(), saved)?;
+    let project = Project::read_manifest(
+        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
+    )?;
+    let parse = |extra: &[&str]| {
+        Args::parse(
+            [
+                OsString::from("--settings-profile"),
+                profile.path().into(),
+                OsString::from("--player-settings"),
+                preferences.path().into(),
+            ]
+            .into_iter()
+            .chain(extra.iter().map(OsString::from)),
+        )
+    };
+    let mut args = parse(&[])?.unwrap();
+    args.resolve_settings(&project)?;
+    assert_eq!(args.upscaling(), Upscaling::FsrQuality);
+    assert_eq!(args.render_scale().percent(), Some(65));
+    let mut args = parse(&[
+        "--upscaling",
+        "xess-balanced",
+        "--render-scale",
+        "recommended",
+    ])?
+    .unwrap();
+    args.resolve_settings(&project)?;
+    assert_eq!(args.upscaling(), Upscaling::XessBalanced);
+    assert_eq!(args.render_scale(), RenderScale::RECOMMENDED);
+    assert_eq!(args.user_settings.render_scale.unwrap().percent(), Some(65));
+    assert_eq!(std::fs::read(preferences.path())?, saved);
+    for bad in ["24", "101", "50.5", "50%"] {
+        assert!(parse(&["--render-scale", bad]).is_err());
+    }
+    assert!(parse(&["--render-scale", "60", "--render-scale", "61"]).is_err());
+    assert!(parse(&["--render-scale", "60", "--capture", "frame.png"]).is_err());
     Ok(())
 }
 
@@ -569,6 +744,32 @@ fn depth_ascii_accepts_spatial_playback_and_image_capture() -> Result<()> {
         ])
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn contour_ascii_accepts_partial_cells_in_image_capture() -> Result<()> {
+    let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+    let live = parse(&["--ascii-contour", "--backend", "vulkan", "--aa", "msaa4x"])?.unwrap();
+    assert_eq!(live.ascii, Some(ascii::Source::Contour));
+    assert!(matches!(live.backend, Backend::Vulkan));
+    let capture = parse(&[
+        "--ascii-contour",
+        "--capture",
+        "contour.png",
+        "--capture-size",
+        "27x13",
+    ])?
+    .unwrap();
+    assert_eq!(capture.ascii, live.ascii);
+    assert_eq!(
+        capture.capture_size,
+        Some(Extent {
+            width: 27,
+            height: 13
+        })
+    );
+    assert!(parse(&["--ascii-contour", "--capture", "contour.png", "--aa", "taa"]).is_err());
     Ok(())
 }
 

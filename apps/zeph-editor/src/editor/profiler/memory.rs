@@ -48,7 +48,7 @@ impl Profiler {
                 return;
             };
             let report = &sample.report;
-            ui.label(format!("{} · {}", report.adapter, report.backend));
+            ui.label(format!("{}, {}", report.adapter, report.backend));
             if let Some(allocator) = &report.allocator {
                 ui.label(format!(
                     "wgpu allocator  {:.2} MiB used / {:.2} MiB reserved",
@@ -75,7 +75,7 @@ impl Profiler {
                     };
                     let name = pool.heap.map_or_else(
                         || segment.to_owned(),
-                        |index| format!("Heap {index} · {segment}"),
+                        |index| format!("Heap {index}, {segment}"),
                     );
                     ui.label(format!(
                         "{name}  {:.2} / {:.2} MiB",

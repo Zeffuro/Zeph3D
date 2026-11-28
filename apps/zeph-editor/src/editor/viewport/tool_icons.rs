@@ -8,16 +8,7 @@ pub(super) fn button(
     selected: bool,
     shortcut: Option<egui::KeyboardShortcut>,
 ) -> egui::Response {
-    let response = ui.add_sized([25.0, 23.0], egui::Button::selectable(selected, ""));
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tool.label())
-    });
-    let color = ui
-        .style()
-        .interact_selectable(&response, selected)
-        .fg_stroke
-        .color;
-    let stroke = Stroke::new(1.25, color);
+    let (response, stroke) = icon_button(ui, tool.label(), selected);
     let center = response.rect.center();
     let point = |x, y| center + vec2(x, y);
     let painter = ui.painter();
@@ -83,4 +74,39 @@ pub(super) fn button(
     } else {
         response.on_hover_text(tool.label())
     }
+}
+
+pub(super) fn sculpt_button(ui: &mut egui::Ui, selected: bool) -> egui::Response {
+    let (response, stroke) = icon_button(ui, "Sculpt terrain", selected);
+    let center = response.rect.center();
+    let point = |x, y| center + vec2(x, y);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            point(-8.0, 5.0),
+            point(-2.0, -1.0),
+            point(2.0, 2.0),
+            point(7.5, 5.0),
+        ],
+        stroke,
+    ));
+    ui.painter()
+        .line_segment([point(2.0, -2.0), point(7.0, -7.0)], stroke);
+    ui.painter()
+        .line_segment([point(0.0, -4.0), point(4.0, 0.0)], stroke);
+    response.on_hover_text(
+        "Sculpt terrain. Shift+drag lowers. Hold B+drag to resize or Shift+B+drag to adjust strength. Escape exits.",
+    )
+}
+
+fn icon_button(ui: &mut egui::Ui, label: &str, selected: bool) -> (egui::Response, Stroke) {
+    let response = ui.add_sized([25.0, 23.0], egui::Button::selectable(selected, ""));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+    });
+    let color = ui
+        .style()
+        .interact_selectable(&response, selected)
+        .fg_stroke
+        .color;
+    (response, Stroke::new(1.25, color))
 }

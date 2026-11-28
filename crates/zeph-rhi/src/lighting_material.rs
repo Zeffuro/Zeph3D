@@ -2,13 +2,20 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     AlphaMode, Draw, DrawTexture, Frame, MAX_LIGHTING_VERTICES, MAX_VERTICES, TextureHandle,
-    TextureSampler, include_triangles,
+    TextureSampler, UI_TEXT_EFFECT, Vertex, include_triangles,
 };
 
 pub type LightingMaterialBindings = ([TextureHandle; 5], [TextureSampler; 5]);
 
 impl Draw {
+    pub fn is_solid_hdr_material(self) -> bool {
+        matches!(self.texture, Some(DrawTexture::SolidMaterial { .. }))
+    }
+
     pub fn lighting_material_bindings(self) -> Option<LightingMaterialBindings> {
+        if let Some(DrawTexture::SolidMaterial { white }) = self.texture {
+            return Some(([white; 5], [TextureSampler::default(); 5]));
+        }
         let Some(DrawTexture::DetailedMaterial {
             base_color,
             metallic_roughness,
@@ -75,7 +82,8 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
             0
         };
         ensure!(
-            end as usize <= count
+            !draw.is_solid_hdr_material()
+                && end as usize <= count
                 && draw.first_vertex.is_multiple_of(3)
                 && draw.vertex_count.is_multiple_of(3)
                 && draw.vertex_count != 0
@@ -118,14 +126,21 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
                                 w > 0.0 && (0.0..=w).contains(&z)
                             };
                         let color = vertex.color.iter().all(|v| (0.0..=1.0).contains(v));
-                        let uv = vertex.uv.iter().all(|v| (0.0..=1.0).contains(v));
+                        let glyph_effect = draw.is_screen_overlay()
+                            && draw.alpha == AlphaMode::Blend
+                            && vertex.view_metallic[3] == UI_TEXT_EFFECT;
+                        let uv = if glyph_effect {
+                            valid_glyph_effect(vertex)
+                        } else {
+                            vertex.uv.iter().all(|v| (0.0..=1.0).contains(v))
+                        };
                         let attributes = if particle {
                             vertex.normal_roughness[..3].iter().all(|v| v.is_finite())
                                 && vertex.normal_roughness[3] == 0.0
                         } else if sprite {
                             draw.alpha == AlphaMode::Blend || vertex.color[3] == 1.0
                         } else {
-                            w == 1.0 && vertex.color[3] == 1.0
+                            w == 1.0 && (glyph_effect || vertex.color[3] == 1.0)
                         };
                         projected && color && uv && attributes
                     }),
@@ -181,10 +196,65 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
     Ok(())
 }
 
+fn valid_glyph_effect(vertex: &Vertex) -> bool {
+    let [rx, ry, _, _] = vertex.view_metallic;
+    let [u0, v0, u1, v1] = vertex.normal_roughness;
+    const EPSILON: f32 = 8.0 * f32::EPSILON;
+    [[u0, u1, rx, vertex.uv[0]], [v0, v1, ry, vertex.uv[1]]]
+        .into_iter()
+        .all(|[min, max, radius, uv]| {
+            (0.0..=1.0).contains(&min)
+                && (min..=1.0).contains(&max)
+                && (0.0..=1.0).contains(&radius)
+                && (min - radius - EPSILON..=max + radius + EPSILON).contains(&uv)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{MaterialDetailVertex, TextureSlots, Vertex};
+
+    #[test]
+    fn projected_glyph_effects_accept_translucency_and_padded_coordinates() {
+        let mut textures = TextureSlots::default();
+        let texture = textures.insert(());
+        let draw = Draw {
+            first_vertex: 0,
+            vertex_count: 3,
+            texture: Some(DrawTexture::ScreenOverlay(Some(texture))),
+            alpha: AlphaMode::Blend,
+        };
+        let v = Vertex {
+            clip_position: [0.0, 0.0, 0.99, 1.0],
+            color: [0.0, 0.0, 0.0, 0.8],
+            uv: [-0.01, 0.03],
+            normal_roughness: [0.0, 0.02, 0.1, 0.2],
+            view_metallic: [0.01, 0.01, 0.0, UI_TEXT_EFFECT],
+        };
+        let validate_vertices = |vertex| {
+            validate(
+                &Frame {
+                    clear: [0.0, 0.0, 0.0, 1.0],
+                    vertices: &[vertex; 3],
+                    material_details: &[],
+                    material_uvs: &[],
+                    draws: &[draw],
+                    lighting: None,
+                    visibility: None,
+                },
+                0,
+            )
+        };
+        assert!(validate_vertices(v).is_ok());
+        assert!(
+            validate_vertices(Vertex {
+                uv: [-0.03, 0.03],
+                ..v
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn world_sprites_allow_homogeneous_clipping_and_require_the_hdr_suffix() {

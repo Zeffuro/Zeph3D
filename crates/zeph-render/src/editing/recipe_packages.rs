@@ -26,6 +26,13 @@ pub(super) struct PackageChange {
 }
 
 impl PackageChange {
+    pub(super) fn saved_entities(&self, index: usize) -> Option<&EntityScene> {
+        self.scenes
+            .iter()
+            .find(|(scene, _)| *scene == index)
+            .map(|(_, scene)| scene)
+    }
+
     pub(super) fn swap(&mut self, project: &mut Project) {
         mem::swap(&mut self.pins, &mut project.recipe_packages);
         mem::swap(&mut self.prefabs, &mut project.prefabs);

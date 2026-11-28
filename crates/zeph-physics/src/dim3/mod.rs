@@ -14,6 +14,7 @@ mod trimesh;
 mod world;
 
 pub use motor::{CharacterMotor3d, MotorConfig3d, MotorIntent3d, MotorState3d};
+pub use query::sphere_cast_box;
 pub use world::PhysicsWorld as PhysicsWorld3d;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

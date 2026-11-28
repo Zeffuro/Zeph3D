@@ -15,6 +15,7 @@ blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+zeph-fs.workspace = true
 zeph-rhi = { workspace = true, optional = true }
 zeph-rhi-wgpu = { workspace = true, optional = true }
 

@@ -5,9 +5,9 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-luau = ["zeph-render/luau"]
+luau = ["zeph-render/luau", "dep:zeph-luau"]
 luau-jit = ["luau", "zeph-render/luau-jit"]
-wasm = ["zeph-render/wasm"]
+wasm = ["zeph-render/wasm", "dep:same-file", "dep:syn"]
 profile-spans = ["zeph-profile/scopes"]
 
 [dependencies]
@@ -19,14 +19,17 @@ egui_dock = "=0.20.1"
 glam.workspace = true
 gltf.workspace = true
 notify = "=8.2.2"
-percent-encoding.workspace = true
+same-file = { version = "1.0.6", optional = true }
 serde.workspace = true
 serde_json.workspace = true
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"], optional = true }
 tempfile.workspace = true
+url = "2.5.9"
 zeph-asset.workspace = true
 zeph-audio.workspace = true
 zeph-fs.workspace = true
 zeph-input.workspace = true
+zeph-luau = { workspace = true, optional = true }
 zeph-ui.workspace = true
 zeph-pack.workspace = true
 zeph-render.workspace = true
@@ -34,6 +37,18 @@ zeph-showcase-game.workspace = true
 zeph-rhi.workspace = true
 zeph-rhi-wgpu.workspace = true
 zeph-schedule.workspace = true
+zeph-streamline = { workspace = true, features = ["setup"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle.workspace = true
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+find-msvc-tools = "0.1.15"
 
 [dev-dependencies]
 pollster.workspace = true

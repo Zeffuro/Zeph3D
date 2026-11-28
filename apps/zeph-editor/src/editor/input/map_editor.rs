@@ -226,7 +226,7 @@ fn binding_row(
                                     other.context == binding.context && other.control == control
                                 })
                             {
-                                format!("{label} · Swap with {}", action_label(other.action))
+                                format!("{label}, Swap with {}", action_label(other.action))
                             } else {
                                 label.into()
                             }

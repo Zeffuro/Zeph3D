@@ -15,23 +15,82 @@ use crate::{
     presenter::{EntitySkins, MeshSurfaces},
 };
 
-pub(super) fn attach_game_components(
+#[cfg(feature = "luau")]
+mod luau;
+#[cfg(feature = "wasm")]
+mod wasm;
+#[cfg(feature = "wasm")]
+mod wasm_schema;
+
+#[cfg(feature = "wasm")]
+pub use wasm_schema::{pack_rust_script_properties, rust_script_properties};
+
+pub(super) fn attach_runtime_components(
     runtime: &mut Runtime,
+    _project: &Project,
     scene: &EntityScene,
     ids: &HashMap<EntityId, String>,
 ) -> Result<()> {
     let mut installed = BTreeSet::new();
     let mut runtime_ids = None;
+    #[cfg(feature = "luau")]
+    let mut scripts = HashMap::new();
+    #[cfg(feature = "wasm")]
+    let mut plugins = HashMap::new();
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    let mut script_directory = None;
     for entity in &scene.entities {
-        for record in entity.components.game_components() {
-            let runtime_ids = runtime_ids.get_or_insert_with(|| {
-                ids.iter()
-                    .map(|(id, name)| (name.as_str(), *id))
-                    .collect::<HashMap<_, _>>()
-            });
-            let id = runtime_ids[entity.id.as_str()];
+        let mut game = entity.components.game_components().peekable();
+        let script = entity.components.active_luau();
+        let plugin = entity.components.active_wasm();
+        let has_script = (cfg!(feature = "luau") && script.is_some())
+            || (cfg!(feature = "wasm") && plugin.is_some());
+        if game.peek().is_none() && !has_script {
+            continue;
+        }
+        let id = runtime_ids.get_or_insert_with(|| {
+            ids.iter()
+                .map(|(id, name)| (name.as_str(), *id))
+                .collect::<HashMap<_, _>>()
+        })[entity.id.as_str()];
+        for record in game {
             attach_game_component(runtime, id, record, &mut installed)
                 .with_context(|| format!("attach {:?} to {:?}", record.id(), entity.id))?;
+        }
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        if has_script && script_directory.is_none() {
+            let directory = _project
+                .cooked_asset_root
+                .as_deref()
+                .context("attached scripts require a project asset directory")?;
+            script_directory = Some(zeph_asset::RuntimeAssetDir::open(directory)?);
+        }
+        #[cfg(feature = "luau")]
+        if let Some((source, speed)) = script {
+            let script = match scripts.entry(source) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(
+                    luau::Source::load(script_directory.as_ref().unwrap(), source)
+                        .with_context(|| format!("Luau Script on {:?} ({source})", entity.id))?,
+                ),
+            };
+            script
+                .attach(runtime, id, entity, source, speed)
+                .with_context(|| format!("Luau Script on {:?} ({source})", entity.id))?;
+        }
+        #[cfg(feature = "wasm")]
+        if let Some(source) = plugin {
+            let mut attach = || -> Result<()> {
+                let module = match plugins.entry(source) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(wasm::Source::load(
+                        script_directory.as_ref().unwrap(),
+                        source,
+                    )?),
+                };
+                module.attach(runtime, id, entity, source)
+            };
+            attach().with_context(|| format!("Rust Script on {:?} ({source})", entity.id))?;
         }
     }
     Ok(())
@@ -46,7 +105,9 @@ pub(super) fn spawn(
     style: (ViewStyle, bool),
     skins: &mut EntitySkins,
 ) -> Result<HashMap<EntityId, String>> {
-    let mut spawned = HashMap::with_capacity(scene.entities.len());
+    let (ordered, parents) = scene.layout()?;
+    let mut runtime_ids = vec![None; scene.entities.len()];
+    let mut authored_ids = HashMap::with_capacity(scene.entities.len());
     let mut material_indices = HashMap::new();
     let mut skin_indices = HashMap::new();
     let mut visual_for = scene.visual_resolver();
@@ -55,12 +116,10 @@ pub(super) fn spawn(
         .as_ref()
         .and_then(|character| character.root_motion.as_ref())
         .and_then(|settings| settings.avatar.as_deref());
-    for index in scene.ordered()? {
+    for index in ordered {
         let entity = &scene.entities[index];
-        let parent = entity
-            .parent
-            .as_deref()
-            .map(|id| spawned.get(id).copied().context("missing runtime parent"))
+        let parent = parents[index]
+            .map(|parent| runtime_ids[parent].context("missing runtime parent"))
             .transpose()?;
         let visible = visual_for(entity).filter(|_| !hidden.contains(entity.id.as_str()));
         let visual = match visible {
@@ -131,13 +190,16 @@ pub(super) fn spawn(
         if visual.is_some() && offset != Vec3::ZERO {
             runtime.set_visual_offset(id, offset)?;
         }
-        spawned.insert(entity.id.as_str(), id);
+        runtime_ids[index] = Some(id);
+        authored_ids.insert(id, entity.id.clone());
     }
-    Ok(spawned
-        .into_iter()
-        .map(|(authored, runtime)| (runtime, authored.to_owned()))
-        .collect())
+    Ok(authored_ids)
 }
+
+#[cfg(all(test, feature = "luau"))]
+mod luau_tests;
+#[cfg(test)]
+mod wasm_tests;
 
 #[cfg(test)]
 mod tests {

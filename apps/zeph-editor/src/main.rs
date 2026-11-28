@@ -1,19 +1,28 @@
-mod editor;
-mod preview;
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod editor;
+mod platform;
+mod preview;
+#[cfg(any(windows, test))]
+mod workbench_surface;
+
+#[cfg(all(test, feature = "profile-spans"))]
+mod scope_profile;
 #[cfg(test)]
 mod viewport_test;
 
 use std::{
     env,
+    ffi::OsString,
     path::PathBuf,
+    process::ExitCode,
     sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
 use eframe::{egui, egui_wgpu, wgpu};
 
-const HELP: &str = "Usage: zeph-editor [--state-dir DIRECTORY] [--control-stdio | --control-live] <project-dir-or-manifest>";
+const HELP: &str = "Usage: zeph-editor [--state-dir DIRECTORY] [--control-stdio | --control-live] [project-dir-or-manifest]";
 
 fn app_icon() -> Arc<egui::IconData> {
     static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
@@ -41,35 +50,69 @@ fn app_icon() -> Arc<egui::IconData> {
     .clone()
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    let command_line = args.iter().any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("--control-stdio" | "--control-live" | "--help" | "-h")
+        )
+    });
+    #[cfg(windows)]
+    if command_line {
+        platform::attach_parent_console();
+    }
+    if let Err(error) = run(args.into_iter()) {
+        let message = format!("{error:#}");
+        #[cfg(windows)]
+        if !command_line {
+            platform::startup_error(&message);
+            return ExitCode::FAILURE;
+        }
+        eprintln!("zeph-editor: {message}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     zeph_showcase_game::register()?;
-    let mut args = env::args_os().skip(1);
-    let mut first = args.next().context(HELP)?;
-    let state_directory = if first == "--state-dir" {
+    let mut first = args.next();
+    let state_directory = if first.as_deref().is_some_and(|arg| arg == "--state-dir") {
         let path = std::path::absolute(PathBuf::from(args.next().context(HELP)?))?;
-        first = args.next().context(HELP)?;
+        first = args.next();
         Some(path)
     } else {
         None
     };
-    if first == "--help" || first == "-h" {
+    if first
+        .as_deref()
+        .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
         println!("{HELP}");
         return Ok(());
     }
-    let headless = first == "--control-stdio";
-    let live_control = first == "--control-live";
+    let headless = first.as_deref().is_some_and(|arg| arg == "--control-stdio");
+    let live_control = first.as_deref().is_some_and(|arg| arg == "--control-live");
     let root = if headless || live_control {
-        args.next().context(HELP)?
+        Some(args.next().context(HELP)?)
     } else {
         first
     };
     ensure!(args.next().is_none(), "{HELP}");
-    let root = PathBuf::from(root);
-    let (document, session) = editor::Document::load(&root)?;
-    let root = document.root().to_owned();
+    let path = root.map(PathBuf::from);
+    let opening = if headless || live_control {
+        Some(editor::Document::load(path.as_deref().context(HELP)?)?)
+    } else {
+        None
+    };
     if headless {
+        let (document, session) = opening.context(HELP)?;
+        let root = document.root().to_owned();
         return editor::run_control(document, session, &root, state_directory);
     }
+    let startup_path = path.filter(|_| !live_control);
     let state_directory = state_directory.or_else(editor::default_state_directory);
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -79,6 +122,8 @@ fn main() -> Result<()> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    #[cfg(windows)]
+    workbench_surface::configure(&mut options.wgpu_options);
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         let defaults = Arc::clone(&setup.device_descriptor);
         setup.device_descriptor = Arc::new(move |adapter| {
@@ -95,12 +140,13 @@ fn main() -> Result<()> {
         "Zeph3D Editor",
         options,
         Box::new(move |context| {
-            let mut app =
-                editor::EditorApp::new(context, document, session, &root, state_directory);
-            if live_control {
-                app.enable_stdio_control(context.egui_ctx.clone());
-            }
-            Ok(Box::new(app))
+            Ok(Box::new(editor::LaunchApp::new(
+                context,
+                opening,
+                startup_path,
+                state_directory,
+                live_control,
+            )))
         }),
     )
     .map_err(|error| anyhow!("{error}"))

@@ -1,6 +1,35 @@
 use std::{io, path::Path};
 
+mod project;
+pub use project::{
+    PROJECT_EXTENSION, PROJECT_MANIFEST, is_project_descriptor, project_manifest_path,
+};
+
+#[cfg(not(windows))]
 pub use rename_no_replace as install_directory;
+
+#[cfg(windows)]
+pub fn install_directory(stage: &Path, output: &Path) -> io::Result<()> {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        match rename_no_replace(stage, output) {
+            // Windows can briefly retain handles to newly staged files.
+            Err(error)
+                if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                    && Instant::now() < deadline
+                    && output.try_exists().is_ok_and(|exists| !exists) =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn rename_no_replace(stage: &Path, output: &Path) -> io::Result<()> {

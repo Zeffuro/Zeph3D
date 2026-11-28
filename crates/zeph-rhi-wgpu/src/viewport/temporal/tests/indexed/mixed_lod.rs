@@ -257,7 +257,7 @@ fn verify_upload_boundary(
             let frame = indexed(batch, draws);
             if uses_fill && step == 1 {
                 let render = &mut viewport.render;
-                render.prepare_offscreen(EXTENT, frame)?;
+                render.prepare_offscreen(EXTENT, frame, zeph_rhi::FrameOutput::Color)?;
                 let mut abandoned = render.device.create_command_encoder(&Default::default());
                 render.encode_visibility(&mut abandoned, frame);
             }

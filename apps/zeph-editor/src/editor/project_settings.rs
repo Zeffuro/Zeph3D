@@ -1,21 +1,28 @@
 use eframe::egui;
 use zeph_render::{
-    Project,
+    CollisionLayer, Project, RuntimeUiMode,
     editing::EditCommand,
     settings::{Capabilities, ResolvedSettings, SettingsLayers, SettingsPatch},
 };
 
 use super::Editor;
 
+mod collision_layers;
+mod nvidia;
 mod player;
+
+const COLLISION_LAYERS_REQUEST: &str = "open-project-collision-layers";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Category {
     #[default]
     General,
     InputMap,
+    CollisionLayers,
+    GameVariables,
     Player,
     Preview,
+    Nvidia,
 }
 
 #[derive(Default)]
@@ -25,7 +32,9 @@ pub(super) struct ProjectSettings {
     committed_name: String,
     draft_name: String,
     scene_query: String,
+    collision_layers: collision_layers::LayerEditor,
     preview_graphics: SettingsPatch,
+    nvidia: nvidia::Setup,
 }
 
 impl Editor {
@@ -41,24 +50,47 @@ impl Editor {
         let query = settings.query.to_lowercase();
         let name = matches_query(&query, "general project name title");
         let default_scene = matches_query(&query, "general project default scene startup");
-        let general = name || default_scene;
+        let default_ui = matches_query(
+            &query,
+            "general project default ui hud inherit runtime user interface",
+        );
+        let general = name || default_scene || default_ui;
         let input_map = matches_query(
             &query,
             "input map actions bindings keyboard gamepad rebind restore defaults",
         );
+        let collision_layers = matches_query(
+            &query,
+            "physics collision layers collider membership masks filters sensors triggers",
+        );
+        let game_variables = matches_query(
+            &query,
+            "game variables global gameplay session state score inventory",
+        );
         let player = matches_query(
             &query,
-            "player display window mode windowed borderless resolution graphics anti aliasing taa fxaa msaa ambient occlusion ssao fog bloom",
+            "player display window mode windowed borderless resolution graphics preset highest defaults anti aliasing taa fxaa msaa ambient occlusion ssao fog bloom shadows upscaling dlss fsr reflex frame generation fps vsync frame limit",
         );
         let preview = matches_query(
             &query,
-            "viewport preview graphics ambient occlusion ssao fog bloom",
+            "viewport preview graphics ambient occlusion ssao fog bloom shadows",
+        );
+        let nvidia = matches_query(
+            &query,
+            "nvidia dlss streamline super resolution reflex frame generation d3d12 setup",
         );
         let categories = [
             (Category::General, "General", general),
             (Category::InputMap, "Input Map", input_map),
+            (
+                Category::CollisionLayers,
+                "Collision Layers",
+                collision_layers,
+            ),
             (Category::Player, "Player", player),
+            (Category::GameVariables, "Game Variables", game_variables),
             (Category::Preview, "Viewport Preview", preview),
+            (Category::Nvidia, "NVIDIA DLSS", nvidia),
         ];
         let Some((fallback, _, _)) = categories.iter().find(|(_, _, available)| *available) else {
             ui.weak("No matching project settings");
@@ -94,20 +126,53 @@ impl Editor {
                                 .then(|| settings.default_scene(ui, project))
                                 .flatten()
                                 .map(|scene| EditCommand::SetDefaultScene { scene });
-                            title.or(scene)
+                            let runtime_ui = default_ui
+                                .then(|| default_runtime_ui(ui, project))
+                                .flatten();
+                            title.or(scene).or(runtime_ui)
                         })
                         .inner
                     })
                     .inner;
-                if let Some(command) = command {
+                if let Some(command) = command
+                    && (!matches!(command, EditCommand::SetDefaultRuntimeUi { .. })
+                        || self.finish_ui_widget_input(ui.ctx()))
+                {
                     self.execute(command);
                 }
             }
             Category::InputMap => self.input_panel(ui),
+            Category::GameVariables => {
+                egui::ScrollArea::vertical()
+                    .id_salt("project-game-variables")
+                    .show(ui, |ui| {
+                        let key = ui
+                            .id()
+                            .with(self.document.as_ref().map(super::Document::path));
+                        self.gameplay_value_settings(ui, key, true);
+                    });
+            }
+            Category::CollisionLayers => {
+                let layers = self.session.project().collision_layers();
+                let draft = egui::ScrollArea::vertical()
+                    .id_salt("project-collision-layers")
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(editable, |ui| settings.collision_layers.show(ui, layers))
+                            .inner
+                    })
+                    .inner;
+                if let Some(layers) = draft {
+                    self.apply_collision_layers(layers);
+                }
+            }
             Category::Player => {
                 let defaults = *self.session.project().default_settings();
-                let draft = ui
-                    .add_enabled_ui(editable, |ui| player::panel(ui, defaults))
+                let draft = egui::ScrollArea::vertical()
+                    .id_salt("project-player")
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(editable, |ui| player::panel(ui, defaults))
+                            .inner
+                    })
                     .inner;
                 if draft != defaults {
                     self.execute(EditCommand::SetProjectSettings { settings: draft });
@@ -145,12 +210,55 @@ impl Editor {
                 });
                 self.preview_pending |= before != settings.preview_graphics;
             }
+            Category::Nvidia => {
+                let project = self.session.project();
+                let command = egui::ScrollArea::vertical()
+                    .id_salt("project-nvidia")
+                    .show(ui, |ui| settings.nvidia.show(ui, project, editable))
+                    .inner;
+                if let Some(command) = command {
+                    self.execute(command);
+                }
+            }
         }
     }
 
     pub(super) fn show_project_input_map(&mut self) {
         self.project_settings.query.clear();
         self.project_settings.category = Category::InputMap;
+    }
+
+    pub(super) fn collision_layer_settings_link(ui: &mut egui::Ui) {
+        if ui.small_button("Manage collision layers…").clicked() {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(egui::Id::new(COLLISION_LAYERS_REQUEST), true));
+        }
+    }
+
+    pub(super) fn take_collision_layer_settings_request(ctx: &egui::Context) -> bool {
+        ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new(COLLISION_LAYERS_REQUEST)))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn show_project_collision_layers(&mut self) {
+        self.project_settings.query.clear();
+        self.project_settings.category = Category::CollisionLayers;
+    }
+
+    fn apply_collision_layers(&mut self, layers: Vec<CollisionLayer>) {
+        let retained_ids = self
+            .session
+            .project()
+            .collision_layers()
+            .iter()
+            .all(|old| layers.iter().any(|layer| layer.id == old.id));
+        let previous = self.session.revision();
+        self.execute(EditCommand::SetCollisionLayers { layers });
+        if retained_ids {
+            let revision = self.session.revision();
+            self.collider_draft.carry_revision(previous, revision);
+            self.character_draft.carry_revision(previous, revision);
+        }
     }
 }
 
@@ -212,7 +320,7 @@ impl ProjectSettings {
         picker
             .response
             .labelled_by(label.id)
-            .on_hover_text(format!("{} · {}", scene.title, scene.id));
+            .on_hover_text(format!("{} ({})", scene.title, scene.id));
         picker.inner.flatten()
     }
 
@@ -265,7 +373,7 @@ impl ProjectSettings {
         }
         scroll.show_rows(ui, row_height, matches.len(), |ui, rows| {
             for &(index, scene) in &matches[rows] {
-                let label = format!("{} · {}", scene.title, scene.id);
+                let label = format!("{} ({})", scene.title, scene.id);
                 let row = ui.push_id(&scene.id, |ui| {
                     ui.add_sized(
                         [ui.available_width(), row_height],
@@ -285,4 +393,52 @@ impl ProjectSettings {
 
 fn matches_query(query: &str, text: &str) -> bool {
     query.split_whitespace().all(|term| text.contains(term))
+}
+
+fn default_runtime_ui(ui: &mut egui::Ui, project: &Project) -> Option<EditCommand> {
+    let active = project.default_runtime_ui_id();
+    let sources = project
+        .scenes
+        .iter()
+        .filter(|scene| scene.runtime_ui_mode() == RuntimeUiMode::Override)
+        .filter_map(|scene| Some((scene, scene.runtime_ui_id()?)));
+    let has_source = sources.clone().next().is_some();
+    let label = ui.label("Default UI");
+    let picker = ui
+        .add_enabled_ui(has_source || active.is_some(), |ui| {
+            egui::ComboBox::from_id_salt("project-default-ui")
+                .selected_text(active.map_or("None", zeph_asset::AssetId::as_str))
+                .width(ui.available_width().min(300.0))
+                .height(224.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(active.is_none(), "None").clicked() {
+                        return active
+                            .map(|_| EditCommand::SetDefaultRuntimeUi { source_scene: None });
+                    }
+                    for (scene, document) in sources {
+                        let label = format!("{} ({document})", scene.title);
+                        if ui
+                            .selectable_label(false, &label)
+                            .on_hover_text(&scene.id)
+                            .clicked()
+                        {
+                            return Some(EditCommand::SetDefaultRuntimeUi {
+                                source_scene: Some(scene.id.clone()),
+                            });
+                        }
+                    }
+                    None
+                })
+        })
+        .inner;
+    picker.response.labelled_by(label.id);
+    if has_source {
+        ui.weak(
+            "Choose a scene to use its UI, startup page, and game bindings as the project default.",
+        );
+    } else {
+        ui.weak("Attach a local UI document to a scene to make it available here.");
+    }
+    picker.inner.flatten()
 }

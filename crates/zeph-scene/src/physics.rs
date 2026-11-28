@@ -90,6 +90,13 @@ impl Runtime {
         }
     }
 
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) fn is_physics_actor(&self, entity: EntityId) -> bool {
+        self.resources
+            .get::<PhysicsDrive>()
+            .is_some_and(|drive| drive.bindings.iter().any(|&(bound, _)| bound == entity))
+    }
+
     fn bind_physics(
         &mut self,
         mut world: Simulation,
@@ -131,6 +138,16 @@ impl Runtime {
                 ensure!(
                     !self.is_plugin_actor(entity),
                     "physics cannot drive a plugin actor"
+                );
+                #[cfg(feature = "luau")]
+                ensure!(
+                    !self.has_attached_luau(entity),
+                    "physics cannot drive an entity with a Luau attachment"
+                );
+                #[cfg(feature = "wasm")]
+                ensure!(
+                    !self.has_attached_wasm(entity),
+                    "physics cannot drive an entity with a Rust Script attachment"
                 );
                 ensure!(
                     seen_entities.insert(entity),

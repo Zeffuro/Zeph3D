@@ -2,9 +2,10 @@ use anyhow::{Result, ensure};
 use eframe::egui;
 use serde::Deserialize;
 
-use super::{Editor, EditorApp, Panel, SAVE, theme};
+use super::{Editor, EditorApp, Panel, SAVE};
 
-pub(in crate::editor) const PANELS: [Panel; 2] = [Panel::ProjectSettings, Panel::Preferences];
+pub(in crate::editor) const PANELS: [Panel; 3] =
+    [Panel::ProjectSettings, Panel::Preferences, Panel::Export];
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,7 +56,7 @@ fn viewport_id(panel: Panel) -> egui::ViewportId {
 
 impl EditorApp {
     pub(super) fn open_tool(&mut self, panel: Panel) -> Result<()> {
-        if PANELS.contains(&panel) && !self.layout.panel_visible(panel) {
+        if panel == Panel::Export || PANELS.contains(&panel) && !self.layout.panel_visible(panel) {
             self.tool_window(panel, Operation::Open)
         } else {
             self.activate_panel(panel)
@@ -79,6 +80,9 @@ impl EditorApp {
         if visible {
             self.ensure_panel_available(panel)?;
         } else {
+            if panel == Panel::Preferences {
+                self.editor.keymap.discard_draft();
+            }
             self.close_tool_window(panel);
         }
         if !self.tool_windows.contains(panel) {
@@ -109,7 +113,12 @@ impl EditorApp {
                 self.close_tool_window(panel);
                 self.activate_panel(panel)?;
             }
-            Operation::Close => self.close_tool_window(panel),
+            Operation::Close => {
+                if panel == Panel::Preferences {
+                    self.editor.keymap.discard_draft();
+                }
+                self.close_tool_window(panel);
+            }
         }
         Ok(())
     }
@@ -129,6 +138,8 @@ impl EditorApp {
 
     pub(super) fn show_tool_windows(&mut self, ctx: &egui::Context) {
         let enabled = !self.confirm_close && self.document_dialog.is_none();
+        let export_enabled = enabled && !self.close_after_export;
+        let mut export_action = None;
         let mut outcomes = [None; PANELS.len()];
         for (window, outcome) in self.tool_windows.open.iter_mut().zip(&mut outcomes) {
             let panel = window.panel;
@@ -136,7 +147,11 @@ impl EditorApp {
             let builder = egui::ViewportBuilder::default()
                 .with_icon(crate::app_icon())
                 .with_title(format!("{} — Zeph3D", panel.label()))
-                .with_inner_size([720.0, 560.0])
+                .with_inner_size(if panel == Panel::Export {
+                    [800.0, 640.0]
+                } else {
+                    [720.0, 560.0]
+                })
                 .with_min_inner_size([420.0, 360.0]);
             let operation =
                 ctx.show_viewport_immediate(viewport_id(panel), builder, |ui, class| {
@@ -147,8 +162,26 @@ impl EditorApp {
                     if focus && !embedded {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
+                    let mut contents = |ui: &mut egui::Ui| {
+                        if panel == Panel::Export {
+                            let root = self.editor.document.as_ref().map(super::Document::root);
+                            let available = export_enabled
+                                && root.is_some()
+                                && !self.editor.session.has_active_transaction();
+                            let dock = ui
+                                .add_enabled_ui(enabled, |ui| {
+                                    ui.button("Dock in workbench").clicked()
+                                })
+                                .inner;
+                            ui.separator();
+                            export_action = self.exporter.show(ui, available, root);
+                            dock.then_some(Operation::Dock)
+                        } else {
+                            window_contents(ui, &mut self.editor, panel, enabled)
+                        }
+                    };
                     if embedded {
-                        return window_contents(ui, &mut self.editor, panel, enabled);
+                        return contents(ui);
                     }
                     egui::CentralPanel::default()
                         .frame(
@@ -156,12 +189,13 @@ impl EditorApp {
                                 .fill(ui.visuals().panel_fill)
                                 .inner_margin(12),
                         )
-                        .show(ui, |ui| {
-                            window_contents(ui, &mut self.editor, panel, enabled)
-                        })
+                        .show(ui, contents)
                         .inner
                 });
             *outcome = operation.map(|operation| (panel, operation));
+        }
+        if let Some(action) = export_action {
+            self.dispatch_export_action(action);
         }
         for (panel, operation) in outcomes.into_iter().flatten() {
             if let Err(error) = self.tool_window(panel, operation) {
@@ -191,7 +225,7 @@ fn window_contents(
                 .inner;
             ui.separator();
             if let Some(error) = &editor.error {
-                ui.colored_label(theme::ERROR, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             settings_panel(editor, ui, panel);
             dock

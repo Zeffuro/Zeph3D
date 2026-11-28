@@ -77,6 +77,8 @@ pub struct VulkanRenderer {
     extent: Extent,
     requested_aa: AntiAliasing,
     anti_aliasing: AntiAliasing,
+    immediate_supported: bool,
+    present_mode: vk::PresentModeKHR,
     ascii: Option<zeph_rhi::ascii::Source>,
     dirty: bool,
     failed: bool,
@@ -116,6 +118,7 @@ impl VulkanRenderer {
             Presentation::negotiate_anti_aliasing(&gpu, extent, options.anti_aliasing, ascii)?;
         let commands = Commands::new(gpu.clone(), options.gpu_timing)?;
         let texture_bindings = TextureBindings::new(gpu.clone())?;
+        let immediate_supported = gpu.supports_immediate_presentation()?;
         Ok(Self {
             resources: ManuallyDrop::new(RenderResources {
                 presentation: None,
@@ -129,6 +132,8 @@ impl VulkanRenderer {
             extent,
             requested_aa: options.anti_aliasing,
             anti_aliasing,
+            immediate_supported,
+            present_mode: vk::PresentModeKHR::FIFO,
             ascii,
             dirty: true,
             failed: false,
@@ -147,6 +152,10 @@ impl VulkanRenderer {
             .presentation
             .as_ref()
             .map_or_else(vk::SwapchainKHR::null, |surface| surface.handle);
+        self.immediate_supported = self.gpu.supports_immediate_presentation()?;
+        if !self.immediate_supported {
+            self.present_mode = vk::PresentModeKHR::FIFO;
+        }
         match Presentation::new(
             self.gpu.clone(),
             self.extent,
@@ -154,6 +163,7 @@ impl VulkanRenderer {
             &resources.texture_bindings,
             self.requested_aa,
             self.ascii,
+            self.present_mode,
         ) {
             Ok(Some(replacement)) => {
                 if self.anti_aliasing != replacement.anti_aliasing {
@@ -312,6 +322,24 @@ impl Renderer for VulkanRenderer {
         &self.gpu.name
     }
 
+    fn vsync_enabled(&self) -> bool {
+        self.present_mode != vk::PresentModeKHR::IMMEDIATE
+    }
+
+    fn vsync_off_unavailable(&self) -> Option<&'static str> {
+        (!self.immediate_supported).then_some("Immediate presentation unavailable")
+    }
+
+    fn set_vsync(&mut self, enabled: bool) {
+        let mode = if enabled || !self.immediate_supported {
+            vk::PresentModeKHR::FIFO
+        } else {
+            vk::PresentModeKHR::IMMEDIATE
+        };
+        self.dirty |= self.present_mode != mode;
+        self.present_mode = mode;
+    }
+
     fn anti_aliasing(&self) -> AntiAliasing {
         self.anti_aliasing
     }
@@ -380,7 +408,7 @@ impl Renderer for VulkanRenderer {
             !self.failed,
             "Vulkan renderer must be recreated after a frame error"
         );
-        for texture in frame.draws.iter().flat_map(zeph_rhi::Draw::textures) {
+        for texture in frame.texture_handles() {
             self.resources
                 .textures
                 .get(texture)

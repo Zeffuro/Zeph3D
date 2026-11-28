@@ -5,7 +5,9 @@ use zeph_render::editing::{
 };
 use zeph_render::{Entity, EntityScene, EntityTransform};
 
-use super::{DragUpdate, EntityEditor, InspectorAssets, InspectorEdit, InspectorMode};
+use super::{
+    DragUpdate, EntityEditor, HierarchyAction, InspectorAssets, InspectorEdit, InspectorMode,
+};
 
 mod reference_fields;
 mod skinned_visual;
@@ -71,7 +73,12 @@ fn component_inspector_previews_mixed_drags_and_rejects_out_of_range_text() -> a
                     "workshop",
                     &scene,
                     InspectorAssets {
+                        project: None,
+                        project_root: None,
                         meshes: &Default::default(),
+                        scripts: None,
+                        plugins: None,
+                        script_details: None,
                         materials: &Default::default(),
                         animation: None,
                         extensions: None,
@@ -182,7 +189,12 @@ fn mixed_materials_keep_the_shared_mesh_selected_in_the_inspector() -> anyhow::R
                     scene_id,
                     scene,
                     InspectorAssets {
+                        project: None,
+                        project_root: None,
                         meshes: &Default::default(),
+                        scripts: None,
+                        plugins: None,
+                        script_details: None,
                         materials: session.project().materials(),
                         animation: None,
                         extensions: None,
@@ -228,7 +240,12 @@ fn inspector_draws_the_live_transform_and_preserves_a_pending_manual_value() {
                     "workshop",
                     &scene,
                     InspectorAssets {
+                        project: None,
+                        project_root: None,
                         meshes: &Default::default(),
+                        scripts: None,
+                        plugins: None,
+                        script_details: None,
                         materials: &Default::default(),
                         animation: None,
                         extensions: None,
@@ -297,7 +314,12 @@ fn inspector_drag_and_text_edit_preserve_selected_entities_and_unrelated_axes() 
                         scene_id,
                         &scene,
                         InspectorAssets {
+                            project: None,
+                            project_root: None,
                             meshes: &Default::default(),
+                            scripts: None,
+                            plugins: None,
+                            script_details: None,
                             materials: &Default::default(),
                             animation: None,
                             extensions: None,
@@ -639,7 +661,11 @@ fn hierarchy_draws_only_viewport_rows_for_ten_thousand_entities() {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    assert!(editor.browser(ui, "large", &scene).is_none());
+                    assert!(
+                        editor
+                            .browser(ui, "large", &scene, Default::default())
+                            .is_none()
+                    );
                 });
             },
         );
@@ -718,7 +744,10 @@ fn keyboard_navigation_respects_disclosure_and_filter_focus() {
                             let id = ui.make_persistent_id((focus, "workshop"));
                             ui.memory_mut(|memory| memory.request_focus(id));
                         }
-                        assert!(editor.browser(ui, "workshop", &scene).is_none());
+                        assert!(matches!(
+                            editor.browser(ui, "workshop", &scene, Default::default()),
+                            Some(HierarchyAction::SelectionChanged) | None
+                        ));
                     });
                 },
             );

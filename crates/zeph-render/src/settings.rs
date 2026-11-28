@@ -1,9 +1,50 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zeph_rhi::{AntiAliasing, Extent};
+use zeph_rhi::{AntiAliasing, Extent, ReflexMode};
 
+mod dlss_model;
+mod frame_limit;
 mod metadata;
+mod nvidia;
+mod render_scale;
+mod ui_actions;
+pub use dlss_model::DlssModel;
+pub use frame_limit::FrameLimit;
 pub use metadata::*;
+pub use nvidia::FrameGeneration;
+pub use render_scale::RenderScale;
+pub use ui_actions::SettingsUiAction;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VSync {
+    #[default]
+    On,
+    Off,
+}
+
+impl VSync {
+    pub const ALL: [Self; 2] = [Self::On, Self::Off];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::On => "On",
+            Self::Off => "Off",
+        }
+    }
+}
+
+impl std::str::FromStr for VSync {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => Err("expected on or off"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,15 +165,43 @@ pub enum Upscaling {
     #[default]
     Off,
     DlssQuality,
+    DlssBalanced,
+    DlssPerformance,
     FsrQuality,
+    XessQuality,
+    XessBalanced,
+    XessPerformance,
 }
 
 impl Upscaling {
+    pub const DLSS: [Self; 3] = [Self::DlssQuality, Self::DlssBalanced, Self::DlssPerformance];
+
+    pub const fn is_dlss(self) -> bool {
+        matches!(
+            self,
+            Self::DlssQuality | Self::DlssBalanced | Self::DlssPerformance
+        )
+    }
+
+    pub const XESS: [Self; 3] = [Self::XessQuality, Self::XessBalanced, Self::XessPerformance];
+
+    pub const fn is_xess(self) -> bool {
+        matches!(
+            self,
+            Self::XessQuality | Self::XessBalanced | Self::XessPerformance
+        )
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::DlssQuality => "dlss-quality",
+            Self::DlssBalanced => "dlss-balanced",
+            Self::DlssPerformance => "dlss-performance",
             Self::FsrQuality => "fsr-quality",
+            Self::XessQuality => "xess-quality",
+            Self::XessBalanced => "xess-balanced",
+            Self::XessPerformance => "xess-performance",
         }
     }
 
@@ -140,7 +209,12 @@ impl Upscaling {
         match self {
             Self::Off => "Off",
             Self::DlssQuality => "DLSS Quality",
+            Self::DlssBalanced => "DLSS Balanced",
+            Self::DlssPerformance => "DLSS Performance",
             Self::FsrQuality => "FSR Quality",
+            Self::XessQuality => "XeSS Quality",
+            Self::XessBalanced => "XeSS Balanced",
+            Self::XessPerformance => "XeSS Performance",
         }
     }
 }
@@ -152,8 +226,15 @@ impl std::str::FromStr for Upscaling {
         match value {
             "off" => Ok(Self::Off),
             "dlss-quality" => Ok(Self::DlssQuality),
+            "dlss-balanced" => Ok(Self::DlssBalanced),
+            "dlss-performance" => Ok(Self::DlssPerformance),
             "fsr-quality" => Ok(Self::FsrQuality),
-            _ => Err("expected off, dlss-quality or fsr-quality"),
+            "xess-quality" => Ok(Self::XessQuality),
+            "xess-balanced" => Ok(Self::XessBalanced),
+            "xess-performance" => Ok(Self::XessPerformance),
+            _ => Err(
+                "expected off, fsr-quality, or a dlss-/xess- quality, balanced or performance mode",
+            ),
         }
     }
 }
@@ -178,14 +259,75 @@ pub struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bloom: Option<SceneEffect>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadows: Option<SceneEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub foliage_density: Option<FoliageDensityMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upscaling: Option<Upscaling>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dlss_model: Option<DlssModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_scale: Option<RenderScale>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "nvidia::serialize_reflex",
+        deserialize_with = "nvidia::deserialize_reflex"
+    )]
+    pub reflex: Option<ReflexMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_generation: Option<FrameGeneration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_limit: Option<FrameLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vsync: Option<VSync>,
 }
 
 impl SettingsPatch {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub fn highest_graphics(self) -> Self {
+        Self {
+            anti_aliasing: Some(AntiAliasing::Msaa4x),
+            ambient_occlusion: Some(SceneEffect::Authored),
+            fog: Some(SceneEffect::Authored),
+            bloom: Some(SceneEffect::Authored),
+            shadows: Some(SceneEffect::Authored),
+            foliage_density: Some(FoliageDensityMode::Full),
+            upscaling: Some(Upscaling::Off),
+            frame_generation: Some(FrameGeneration::Off),
+            ..self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsPreset {
+    #[default]
+    Project,
+    EngineDefaults,
+    Highest,
+}
+
+impl GraphicsPreset {
+    pub const ALL: [Self; 3] = [Self::Project, Self::EngineDefaults, Self::Highest];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Project => "Project settings",
+            Self::EngineDefaults => "Engine / Scene defaults",
+            Self::Highest => "Highest",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::EngineDefaults => "engine-defaults",
+            Self::Highest => "highest",
+        }
     }
 }
 
@@ -229,8 +371,15 @@ pub struct ResolvedSettings {
     pub ambient_occlusion: Sourced<SceneEffect>,
     pub fog: Sourced<SceneEffect>,
     pub bloom: Sourced<SceneEffect>,
+    pub shadows: Sourced<SceneEffect>,
     pub foliage_density: Sourced<FoliageDensityMode>,
     pub upscaling: Sourced<Upscaling>,
+    pub dlss_model: Sourced<DlssModel>,
+    pub render_scale: Sourced<RenderScale>,
+    pub reflex: Sourced<ReflexMode>,
+    pub frame_generation: Sourced<FrameGeneration>,
+    pub frame_limit: Sourced<FrameLimit>,
+    pub vsync: Sourced<VSync>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -275,9 +424,17 @@ impl SettingsLayers<'_> {
                 .resolve(SceneEffect::default(), |layer| layer.ambient_occlusion),
             fog: self.resolve(SceneEffect::default(), |layer| layer.fog),
             bloom: self.resolve(SceneEffect::default(), |layer| layer.bloom),
+            shadows: self.resolve(SceneEffect::default(), |layer| layer.shadows),
             foliage_density: self
                 .resolve(FoliageDensityMode::default(), |layer| layer.foliage_density),
             upscaling: self.resolve(Upscaling::default(), |layer| layer.upscaling),
+            dlss_model: self.resolve(DlssModel::Auto, |layer| layer.dlss_model),
+            render_scale: self.resolve(RenderScale::RECOMMENDED, |layer| layer.render_scale),
+            reflex: self.resolve(ReflexMode::default(), |layer| layer.reflex),
+            frame_generation: self
+                .resolve(FrameGeneration::default(), |layer| layer.frame_generation),
+            frame_limit: self.resolve(FrameLimit::default(), |layer| layer.frame_limit),
+            vsync: self.resolve(VSync::default(), |layer| layer.vsync),
         }
     }
 }
@@ -350,12 +507,16 @@ mod tests {
 
     #[test]
     fn serialized_settings_use_stable_strings_and_reject_invalid_values() -> Result<()> {
-        let source = r#"{"window_mode":"borderless","anti_aliasing":"taa","fog":"off","foliage_density":"full","upscaling":"dlss_quality"}"#;
+        let source = r#"{"window_mode":"borderless","anti_aliasing":"taa","fog":"off","foliage_density":"full","upscaling":"dlss_quality","reflex":"boost","frame_generation":"on","frame_limit":"144","vsync":"off"}"#;
         let patch: SettingsPatch = serde_json::from_str(source)?;
         assert_eq!(serde_json::to_string(&patch)?, source);
         assert!(serde_json::from_str::<SettingsPatch>(r#"{"anti_aliasing":"msaa8x"}"#).is_err());
         assert!(serde_json::from_str::<SettingsPatch>(r#"{"foliage_density":"low"}"#).is_err());
         assert!(serde_json::from_str::<SettingsPatch>(r#"{"upscaling":"dlss"}"#).is_err());
+        assert!(serde_json::from_str::<SettingsPatch>(r#"{"reflex":"turbo"}"#).is_err());
+        assert!(serde_json::from_str::<SettingsPatch>(r#"{"frame_generation":true}"#).is_err());
+        assert!(serde_json::from_str::<SettingsPatch>(r#"{"frame_limit":"0"}"#).is_err());
+        assert!(serde_json::from_str::<SettingsPatch>(r#"{"vsync":"adaptive"}"#).is_err());
         assert!(
             serde_json::from_str::<SettingsPatch>(r#"{"resolution":{"width":0,"height":1080}}"#)
                 .is_err()

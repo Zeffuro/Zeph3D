@@ -17,6 +17,7 @@ pub enum AssetKind {
     Texture = 2,
     Animation = 3,
     Environment = 4,
+    Font = 5,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -138,16 +139,23 @@ impl<'a> Asset<'a> {
     }
 
     /// Reads the declared ID from the header. Payload integrity still requires decoding.
-    pub fn read_id(mut input: impl Read, file_bytes: u64) -> Result<AssetId> {
+    pub fn read_id(input: impl Read, file_bytes: u64) -> Result<AssetId> {
+        Self::read_identity(input, file_bytes).map(|(id, _)| id)
+    }
+
+    pub(crate) fn read_identity(
+        mut input: impl Read,
+        file_bytes: u64,
+    ) -> Result<(AssetId, AssetKind)> {
         let mut header = [0; HEADER_BYTES + 2];
         input.read_exact(&mut header)?;
         let mut fields = Reader(&header);
-        read_header(&mut fields, file_bytes)?;
+        let (kind, _, _) = read_header(&mut fields, file_bytes)?;
         let length = usize::from(fields.u16()?);
         let mut id = [0; 255];
         let id = id.get_mut(..length).context("asset ID exceeds 255 bytes")?;
         input.read_exact(id)?;
-        AssetId::parse(std::str::from_utf8(id)?)
+        Ok((AssetId::parse(std::str::from_utf8(id)?)?, kind))
     }
 }
 
@@ -167,6 +175,7 @@ fn read_header(input: &mut Reader<'_>, file_bytes: u64) -> Result<(AssetKind, u1
         2 => AssetKind::Texture,
         3 => AssetKind::Animation,
         4 => AssetKind::Environment,
+        5 => AssetKind::Font,
         other => bail!("unknown asset kind {other}"),
     };
     let schema_version = input.u16()?;

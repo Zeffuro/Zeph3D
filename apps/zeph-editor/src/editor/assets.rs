@@ -1,13 +1,21 @@
+mod browse;
 mod files;
 mod grid;
 mod import;
 mod index;
+mod intake;
 mod jobs;
 mod picker;
 mod reimport;
 mod relocation;
 mod row_actions;
 mod runtime_move;
+mod runtime_ui_font;
+#[cfg(feature = "wasm")]
+mod rust;
+mod script;
+#[cfg(feature = "wasm")]
+pub(super) use rust::PluginDestination;
 mod source;
 mod thumbnail;
 mod view;
@@ -30,10 +38,15 @@ use serde::{Deserialize, Serialize};
 use zeph_asset::{AssetId, AssetKind, ContentHash};
 
 pub(super) use import::ImportRequest;
+pub(super) use intake::{
+    ImportDestination, ImportPlacement, file_drop_target, is_model_source, is_texture_source,
+};
 pub(super) use picker::AssetPicker;
 pub(super) use reimport::ReimportRequest;
 pub(super) use relocation::MoveRequest;
+pub(super) use runtime_ui_font::STARTER_FONT;
 
+#[derive(Clone)]
 pub(super) struct DraggedAsset {
     pub id: AssetId,
     pub kind: BrowserKind,
@@ -55,6 +68,7 @@ pub(super) enum BrowserKind {
     Texture,
     Animation,
     Environment,
+    Font,
     Audio,
     Script,
     Plugin,
@@ -64,11 +78,12 @@ pub(super) enum BrowserKind {
 }
 
 impl BrowserKind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Mesh,
         Self::Texture,
         Self::Animation,
         Self::Environment,
+        Self::Font,
         Self::Audio,
         Self::Script,
         Self::Plugin,
@@ -76,13 +91,21 @@ impl BrowserKind {
         Self::Source,
         Self::Cooked,
     ];
+    const IMPORT_TYPES: [Self; 5] = [
+        Self::Mesh,
+        Self::Texture,
+        Self::Animation,
+        Self::Environment,
+        Self::Font,
+    ];
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Mesh => "Mesh",
             Self::Texture => "Texture",
             Self::Animation => "Animation",
             Self::Environment => "HDR Environment",
+            Self::Font => "Font",
             Self::Audio => "Audio",
             Self::Script => "Script",
             Self::Plugin => "Plugin",
@@ -95,18 +118,44 @@ impl BrowserKind {
     fn is_cooked(self) -> bool {
         matches!(
             self,
-            Self::Mesh | Self::Texture | Self::Animation | Self::Environment
+            Self::Mesh | Self::Texture | Self::Animation | Self::Environment | Self::Font
         )
     }
 
     fn accepts_import(self, path: &Path) -> bool {
+        self.accepts_import_extension(&source::extension(path))
+    }
+
+    fn accepts_import_extension(self, extension: &str) -> bool {
         matches!(
-            (self, source::extension(path).as_str()),
+            (self, extension),
             (Self::Mesh, "gltf" | "glb")
-                | (Self::Texture, "ktx2")
+                | (Self::Texture, "ktx2" | "png" | "jpg" | "jpeg")
                 | (Self::Animation, "json" | "gltf" | "glb")
-                | (Self::Environment, "hdr")
+                | (Self::Environment, "hdr" | "png" | "jpg" | "jpeg")
+                | (Self::Font, "ttf" | "otf")
         )
+    }
+
+    fn import_kind(path: &Path) -> Option<Self> {
+        Self::import_kind_for_extension(&source::extension(path))
+    }
+
+    fn import_kind_for_extension(extension: &str) -> Option<Self> {
+        Self::IMPORT_TYPES
+            .into_iter()
+            .find(|kind| kind.accepts_import_extension(extension))
+    }
+
+    fn import_namespace(self) -> Option<(AssetKind, &'static str)> {
+        match self {
+            Self::Mesh => Some((AssetKind::Mesh, "mesh")),
+            Self::Texture => Some((AssetKind::Texture, "texture")),
+            Self::Animation => Some((AssetKind::Animation, "anim")),
+            Self::Environment => Some((AssetKind::Environment, "environment")),
+            Self::Font => Some((AssetKind::Font, "font")),
+            _ => None,
+        }
     }
 }
 
@@ -117,6 +166,7 @@ impl From<AssetKind> for BrowserKind {
             AssetKind::Texture => Self::Texture,
             AssetKind::Animation => Self::Animation,
             AssetKind::Environment => Self::Environment,
+            AssetKind::Font => Self::Font,
         }
     }
 }
@@ -125,22 +175,29 @@ pub(super) struct AssetBrowser {
     root: PathBuf,
     index: Arc<Index>,
     job: Option<Job>,
+    imported_placement: Option<Result<(ImportPlacement, DraggedAsset), String>>,
     signal: Option<Arc<watch::Signal>>,
     watcher: Option<notify::RecommendedWatcher>,
     watch_warning: Option<String>,
     scan_generation: u64,
+    script_save_generation: u64,
     import_owner: Option<&'static str>,
     outcome: Outcome,
     query: String,
     kind: Option<BrowserKind>,
     visible: Vec<usize>,
     folder: String,
-    folder_visible: Vec<usize>,
+    visible_in_area: Vec<usize>,
+    generated_texture_count: usize,
+    show_generated_textures: bool,
+    area: browse::Area,
     layout: view::Layout,
     details_open: bool,
     files: files::Browser,
     selected: Option<PathBuf>,
     select_after_scan: Option<PathBuf>,
+    reveal_after_scan: bool,
+    scroll_to_selection: bool,
     thumbnails: VecDeque<ThumbnailEntry>,
     attempted_thumbnail: Option<(PathBuf, ContentHash)>,
     grid_thumbnails: grid::Thumbnails,
@@ -156,11 +213,14 @@ pub(super) struct AssetBrowser {
 enum Outcome {
     Ready,
     Imported(String),
+    Intake(intake::IntakeReport),
     Reimported(reimport::ReimportReport),
     Moved(String),
     Cancelled,
     Failed(String),
 }
+
+pub(super) use row_actions::AssetSceneAction;
 
 struct ThumbnailEntry {
     thumbnail: thumbnail::Thumbnail,
@@ -210,22 +270,29 @@ impl AssetBrowser {
             root: root.into(),
             index: Arc::new(index),
             job: None,
+            imported_placement: None,
             signal: None,
             watcher: None,
             watch_warning: None,
             scan_generation: 0,
+            script_save_generation: 0,
             import_owner: None,
             outcome: Outcome::Ready,
             query: String::new(),
             kind: None,
             visible: Vec::new(),
             folder: String::new(),
-            folder_visible: Vec::new(),
+            visible_in_area: Vec::new(),
+            generated_texture_count: 0,
+            show_generated_textures: false,
+            area: browse::Area::Assets,
             layout: view::Layout::List,
             details_open: false,
             files: files::Browser::default(),
             selected: None,
             select_after_scan: None,
+            reveal_after_scan: false,
+            scroll_to_selection: false,
             thumbnails: VecDeque::new(),
             attempted_thumbnail: None,
             grid_thumbnails: grid::Thumbnails::default(),
@@ -315,6 +382,11 @@ impl AssetBrowser {
                 self.selected = selected.filter(|path| index.find(path).is_some());
                 self.index = index;
                 self.rebuild_visible();
+                if std::mem::take(&mut self.reveal_after_scan)
+                    && let Some(number) = self.selected_index()
+                {
+                    self.reveal_selected_row(number);
+                }
                 self.attempted_thumbnail = None;
                 self.grid_thumbnails.clear_failures();
                 self.queue_selected_thumbnail();
@@ -322,6 +394,7 @@ impl AssetBrowser {
             Ok(JobResult::Imported(import)) => match import.install() {
                 Ok(id) => {
                     self.select_after_scan = Some(Path::new("assets").join(id.relative_path()));
+                    self.reveal_after_scan = true;
                     if let Err(error) = self.refresh() {
                         self.failure(error);
                     } else {
@@ -330,6 +403,21 @@ impl AssetBrowser {
                 }
                 Err(error) => self.failure(error),
             },
+            Ok(JobResult::Intake { intake, placement }) => {
+                let report = intake.install();
+                if let Some(target) = placement {
+                    self.imported_placement = Some(report.placement(target, &self.root));
+                }
+                if let Some(id) = report.imported.last() {
+                    self.select_after_scan = Some(Path::new("assets").join(id.relative_path()));
+                    self.reveal_after_scan = true;
+                    if let Err(error) = self.refresh() {
+                        self.watch_warning =
+                            Some(format!("Assets imported. Refresh assets: {error:#}"));
+                    }
+                }
+                self.outcome = Outcome::Intake(report);
+            }
             Ok(JobResult::Reimported(batch)) => {
                 self.watcher = None;
                 let result = batch.install();
@@ -364,7 +452,12 @@ impl AssetBrowser {
             Ok(JobResult::Scanned {
                 index: Err(error), ..
             })
-            | Err(error) => self.failure(error),
+            | Err(error) => {
+                if matches!(job.kind, JobKind::PlaceModel | JobKind::PlaceImage) {
+                    self.imported_placement = Some(Err(format!("{error:#}")));
+                }
+                self.failure(error);
+            }
         }
         true
     }
@@ -381,12 +474,20 @@ impl AssetBrowser {
         &self.index.animations
     }
 
+    pub fn plugins(&self) -> &Arc<[AssetId]> {
+        &self.index.plugins
+    }
+
     pub fn environments(&self) -> &Arc<[AssetId]> {
         &self.index.environments
     }
 
     pub fn textures(&self) -> &Arc<[AssetId]> {
         &self.index.textures
+    }
+
+    pub fn fonts(&self) -> &Arc<[AssetId]> {
+        &self.index.fonts
     }
 
     pub fn refresh(&mut self) -> Result<()> {
@@ -537,6 +638,26 @@ impl AssetBrowser {
         Ok(())
     }
 
+    pub(super) fn project_search_assets(
+        &self,
+    ) -> impl Iterator<Item = (&Path, Option<&AssetId>, BrowserKind)> {
+        self.index
+            .files
+            .iter()
+            .filter(|file| !file.source)
+            .map(|file| (file.path.as_path(), file.id.as_ref(), file.kind))
+    }
+
+    pub(super) fn reveal_search_asset(&mut self, path: PathBuf) -> Result<()> {
+        let row = self
+            .index
+            .find(&path)
+            .context("Asset is outside the current index")?;
+        self.select(Some(path))?;
+        self.reveal_selected_row(row);
+        Ok(())
+    }
+
     pub fn select(&mut self, path: Option<PathBuf>) -> Result<()> {
         if let Some(path) = &path {
             ensure!(
@@ -546,6 +667,8 @@ impl AssetBrowser {
             );
         }
         self.select_after_scan = None;
+        self.reveal_after_scan = false;
+        self.scroll_to_selection = false;
         if self.selected != path {
             self.selected = path;
             self.move_form = None;
@@ -632,30 +755,7 @@ impl AssetBrowser {
                 })
                 .map(|(row, _)| row),
         );
-        self.rebuild_folder();
-    }
-
-    fn rebuild_folder(&mut self) {
-        self.folder_visible.clear();
-        let folder = self.folder.trim();
-        if !folder.is_empty() {
-            let folder = PathBuf::from(folder.replace('\\', "/"));
-            self.folder_visible
-                .extend(self.visible.iter().copied().filter(|&row| {
-                    self.index.files[row]
-                        .path
-                        .parent()
-                        .is_some_and(|parent| parent.starts_with(&folder))
-                }));
-        }
-    }
-
-    fn displayed(&self) -> &[usize] {
-        if self.folder.trim().is_empty() {
-            &self.visible
-        } else {
-            &self.folder_visible
-        }
+        self.rebuild_displayed();
     }
 
     fn selected_index(&self) -> Option<usize> {

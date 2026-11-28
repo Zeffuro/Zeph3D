@@ -166,7 +166,7 @@ impl IndexedTemporalPass {
             }
             if shader.is_none() {
                 let pose_shader = if self.moving {
-                    include_str!("temporal_poses.wgsl")
+                    include_str!("../../shaders/visibility/temporal_poses.wgsl")
                 } else {
                     STATIC_POSE
                 };
@@ -181,10 +181,12 @@ impl IndexedTemporalPass {
                                     MATERIAL_SHADER,
                                     VISIBILITY_MATERIAL_SHADER,
                                     concat!(
-                                        include_str!("../viewport/reprojection.wgsl"),
-                                        include_str!("../viewport/temporal/settings.wgsl"),
-                                        include_str!("../viewport/temporal/motion.wgsl"),
-                                        include_str!("temporal.wgsl"),
+                                        include_str!("../../shaders/viewport/reprojection.wgsl"),
+                                        include_str!(
+                                            "../../shaders/viewport/temporal/settings.wgsl"
+                                        ),
+                                        include_str!("../../shaders/viewport/temporal/motion.wgsl"),
+                                        include_str!("../../shaders/visibility/temporal.wgsl"),
                                     ),
                                     pose_shader,
                                 ]

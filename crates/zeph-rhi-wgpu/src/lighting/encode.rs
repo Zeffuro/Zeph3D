@@ -4,13 +4,16 @@ use zeph_rhi::{
     graph::CompiledGraph,
 };
 
-use super::{DrawGeometry, Lighting, MaterialPass, ShadePhase, depth_attachment, shadow_tile};
+use super::{
+    AoShade, DrawGeometry, Lighting, MaterialPass, ShadePhase, depth_attachment, shadow_tile,
+};
 use crate::{
     ascii::AsciiResolve,
     attachments::color_attachment,
     fxaa::Fxaa,
+    texture::Textures,
     timing::Timing,
-    visibility::{IndexedGeometry, Visibility},
+    visibility::{IndexedGeometry, IndexedShadeSubmission, Visibility},
     weighted,
 };
 
@@ -48,6 +51,8 @@ pub(crate) struct LightingOutput<'a> {
     pub temporal: Option<&'a HdrTemporalPass<'a>>,
     pub cull: Option<&'a Visibility>,
     pub ray_shadows: bool,
+    pub overlay: Option<(&'a wgpu::Buffer, &'a Textures)>,
+    pub shade_submission: Option<&'a mut Option<IndexedShadeSubmission>>,
 }
 
 impl Lighting {
@@ -66,6 +71,8 @@ impl Lighting {
             temporal,
             cull,
             ray_shadows,
+            overlay,
+            mut shade_submission,
         }: LightingOutput<'_>,
         frame: Frame<'_>,
         geometry: Option<FrameGeometry<'_>>,
@@ -105,6 +112,12 @@ impl Lighting {
             Some(self.surface.as_ref().expect("AO resources were prepared"))
         } else {
             None
+        };
+        let opaque_ao_depth = plan.samples_opaque_ao_depth();
+        let ao = match (surface, opaque_ao_depth) {
+            (Some(_), true) => AoShade::OpaqueDepth,
+            (Some(_), false) => AoShade::Positions,
+            (None, _) => AoShade::Off,
         };
         let velocity_shade = temporal
             .filter(|pass| pass.velocity)
@@ -191,7 +204,7 @@ impl Lighting {
                         velocity_shade
                             .and_then(|shade| shade.flat.as_ref())
                             .unwrap_or_else(|| {
-                                surface.map_or(&self.shade, |surface| &surface.shade)
+                                surface.map_or(&self.shade, |surface| surface.shade_pipeline(ao))
                             }),
                     ),
                     Some(shade_weighted.map_or_else(
@@ -329,11 +342,12 @@ impl Lighting {
                             timing.pass_end(indices[2].expect("active HDR resolve timestamp"))
                         }),
                     );
-                    if lighting.shows_overlay()
-                        && let Some(FrameGeometry::Stream(geometry)) = &geometry
+                    if ascii.is_none()
+                        && let Some(overlay) = overlay
                     {
                         pass.set_bind_group(0, &self.scene_group, &[]);
-                        self.overlays.draw(&mut pass, geometry, frame.draws);
+                        self.overlays
+                            .draw(&mut pass, overlay, frame.hdr_composition_draws());
                     }
                     continue;
                 }
@@ -360,8 +374,8 @@ impl Lighting {
                             wgpu::Color::TRANSPARENT,
                         )),
                         Some(depth_attachment(
-                            &surface.depth,
-                            if ray_shadows {
+                            surface.depth(),
+                            if ray_shadows || opaque_ao_depth {
                                 wgpu::StoreOp::Store
                             } else {
                                 wgpu::StoreOp::Discard
@@ -376,6 +390,18 @@ impl Lighting {
                 }
                 LightingStage::Ascii => {
                     ascii.expect("prepared ASCII resolve").encode(encoder);
+                    continue;
+                }
+                LightingStage::AsciiOverlay => {
+                    let mut pass = ascii
+                        .expect("prepared ASCII resolve")
+                        .begin_overlay(encoder);
+                    pass.set_bind_group(0, &self.scene_group, &[]);
+                    self.overlays.draw(
+                        &mut pass,
+                        overlay.expect("prepared HDR overlay streams"),
+                        frame.hdr_composition_draws(),
+                    );
                     continue;
                 }
                 LightingStage::Readback | LightingStage::Present => break,
@@ -434,7 +460,7 @@ impl Lighting {
             }
             let effect_group = match stage {
                 LightingStage::Shade | LightingStage::TemporalLayers => {
-                    surface.map(|surface| &surface.group)
+                    surface.map(|surface| surface.shade_group(ao))
                 }
                 LightingStage::ToneMap => bloom.map(|bloom| &bloom.group),
                 _ => None,
@@ -446,10 +472,11 @@ impl Lighting {
                 pass.draw(0..3, 0..1);
                 if stage == LightingStage::ToneMap
                     && fxaa.is_none()
-                    && lighting.shows_overlay()
-                    && let Some(FrameGeometry::Stream(geometry)) = &geometry
+                    && ascii.is_none()
+                    && let Some(overlay) = overlay
                 {
-                    self.overlays.draw(&mut pass, geometry, frame.draws);
+                    self.overlays
+                        .draw(&mut pass, overlay, frame.hdr_composition_draws());
                 }
                 continue;
             }
@@ -457,15 +484,38 @@ impl Lighting {
                 shadow_tile(&mut pass, 0, 0, SHADOW_SIZE);
             }
             if !composing && vertices != 0 {
-                pass.set_vertex_buffer(0, self.vertices.slice(..));
-                pass.draw(0..vertices, 0..1);
+                if let Some((_, previous_slot)) = indexed_motion {
+                    let Some(FrameGeometry::Indexed(indexed)) = &geometry else {
+                        unreachable!("mixed HDR motion requires an indexed batch");
+                    };
+                    self.draw_flat_hdr_motion(
+                        &mut pass,
+                        indexed.camera,
+                        surface.is_some(),
+                        previous_slot,
+                        vertices,
+                        temporal.is_some_and(|pass| {
+                            matches!(pass.inputs, HdrTemporalInputs::Mixed { .. })
+                        }),
+                    );
+                } else {
+                    pass.set_vertex_buffer(0, self.vertices.slice(..));
+                    pass.draw(0..vertices, 0..1);
+                }
             }
             if let Some(geometry) = &geometry {
+                let submission = shade_submission
+                    .as_deref_mut()
+                    .filter(|_| {
+                        stage == LightingStage::Shade
+                            && matches!(geometry, FrameGeometry::Indexed(_))
+                    })
+                    .map(|result| result.insert(IndexedShadeSubmission::default()));
                 let material_pass = match stage {
                     LightingStage::Shadow => MaterialPass::Shadow { far: false },
                     LightingStage::Surface => MaterialPass::Surface,
                     LightingStage::Shade | LightingStage::TemporalLayers => MaterialPass::Shade {
-                        ao: surface.is_some(),
+                        ao,
                         velocity_shade: velocity_shade.and_then(|shade| shade.material.as_ref()),
                         phase: if composing {
                             ShadePhase::Composition
@@ -492,9 +542,16 @@ impl Lighting {
                         frame.draws,
                         surface.is_some(),
                         previous_slot,
+                        submission,
                     );
                 } else {
-                    self.draw_materials(&mut pass, geometry, frame.draws, material_pass);
+                    self.draw_materials(
+                        &mut pass,
+                        geometry,
+                        frame.draws,
+                        material_pass,
+                        submission,
+                    );
                 }
             }
             if (composing
@@ -515,6 +572,7 @@ impl Lighting {
                 shadow_tile(&mut pass, SHADOW_SIZE, 0, SHADOW_SIZE);
                 if vertices != 0 {
                     pass.set_pipeline(&atlas.far);
+                    pass.set_bind_group(0, &self.scene_group, &[]);
                     pass.set_vertex_buffer(0, self.vertices.slice(..));
                     pass.draw(0..vertices, 0..1);
                 }
@@ -524,6 +582,7 @@ impl Lighting {
                         geometry,
                         frame.draws,
                         MaterialPass::Shadow { far: true },
+                        None,
                     );
                 }
             }
@@ -537,11 +596,12 @@ impl Lighting {
         geometry: &FrameGeometry<'_>,
         draws: &[Draw],
         stage: MaterialPass<'_>,
+        submission: Option<&mut IndexedShadeSubmission>,
     ) {
         match geometry {
             FrameGeometry::Stream(geometry) => self.materials.draw(pass, geometry, draws, stage),
             FrameGeometry::Indexed(geometry) => {
-                self.indexed.draw(pass, geometry, draws, stage);
+                self.indexed.draw(pass, geometry, draws, stage, submission);
             }
         }
     }

@@ -4,7 +4,8 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use serde_json::{Value, json};
 use zeph_editor::extensions::{
-    API_VERSION, ActionOperation, Capability, Contribution, ContributionRole, Descriptor, Registry,
+    API_VERSION, ActionOperation, Capability, Contribution, ContributionRole, Descriptor, PanelId,
+    Registry,
 };
 use zeph_render::{
     Entity, EntityTransform, EntityVisual,
@@ -21,6 +22,8 @@ use super::{
 };
 
 mod offset_tools;
+mod panels;
+mod preferences_panel;
 #[cfg(test)]
 mod tests;
 
@@ -62,7 +65,16 @@ const DESCRIPTORS: &[Descriptor] = &[Descriptor {
         Contribution {
             id: "showcase-tools/marker-tools",
             label: "Marker tools",
-            role: ContributionRole::Panel,
+            role: ContributionRole::Panel {
+                draw: panels::marker_tools,
+            },
+        },
+        Contribution {
+            id: "showcase-tools/scene-summary",
+            label: "Scene Summary",
+            role: ContributionRole::DockPanel {
+                draw: panels::scene_summary,
+            },
         },
         Contribution {
             id: "showcase-tools/marker-size",
@@ -92,8 +104,10 @@ pub(super) struct Extensions {
     preferences: Preferences,
     registry: Registry,
     search: String,
+    preferences_category: preferences_panel::Category,
     font_edit: FontEdit,
     property_drafts: BTreeMap<&'static str, PropertyDraft>,
+    sync_panels: bool,
 }
 
 struct PropertyDraft {
@@ -113,8 +127,10 @@ impl Extensions {
                 preferences,
                 registry,
                 search: String::new(),
+                preferences_category: preferences_panel::Category::default(),
                 font_edit: FontEdit::default(),
                 property_drafts: BTreeMap::new(),
+                sync_panels: false,
             },
             error,
         )
@@ -140,10 +156,31 @@ impl Extensions {
         })
     }
 
-    pub fn has_panels(&self) -> bool {
+    pub fn has_shared_panels(&self) -> bool {
         self.registry
             .active()
-            .any(|entry| matches!(entry.role, ContributionRole::Panel))
+            .any(|entry| matches!(entry.role, ContributionRole::Panel { .. }))
+    }
+
+    pub fn dock_panels(&self) -> impl Iterator<Item = (PanelId, &'static Contribution)> + '_ {
+        self.registry.active().filter_map(|entry| {
+            matches!(entry.role, ContributionRole::DockPanel { .. }).then(|| {
+                (
+                    PanelId::new(entry.id).expect("validated dock panel ID"),
+                    entry,
+                )
+            })
+        })
+    }
+
+    pub fn dock_panel(&self, panel: PanelId) -> Option<&'static Contribution> {
+        self.registry
+            .find(panel.as_str())
+            .filter(|entry| matches!(entry.role, ContributionRole::DockPanel { .. }))
+    }
+
+    pub fn take_panel_sync(&mut self) -> bool {
+        std::mem::take(&mut self.sync_panels)
     }
 
     pub fn actions(&self) -> impl Iterator<Item = &'static Contribution> + '_ {
@@ -209,9 +246,29 @@ impl Editor {
         Ok(())
     }
 
+    pub(super) fn set_workspace_preview_options(
+        &mut self,
+        lightweight: bool,
+        fast_indexed_drag: bool,
+        show_asset_drop_preview: bool,
+    ) -> Result<()> {
+        ensure!(
+            !self.has_gesture(),
+            "Finish or cancel the pointer gesture first"
+        );
+        let mut candidate = self.extensions.current().clone();
+        let changed = candidate.lightweight_preview != lightweight;
+        candidate.lightweight_preview = lightweight;
+        candidate.fast_indexed_drag = Some(fast_indexed_drag);
+        candidate.hide_asset_drop_preview = !show_asset_drop_preview;
+        self.extensions.preferences.apply(candidate)?;
+        self.preview_pending |= changed;
+        Ok(())
+    }
+
     pub(super) fn set_editor_appearance(&mut self, appearance: AppearanceSettings) -> Result<()> {
         let mut candidate = self.extensions.current().clone();
-        if candidate.appearance.font != appearance.font {
+        if candidate.appearance.active_custom_font() != appearance.active_custom_font() {
             appearance.validate_font()?;
         }
         candidate.appearance = appearance;
@@ -259,6 +316,15 @@ impl Editor {
         candidate.viewport_anti_aliasing = AntiAliasing::Off.as_str().into();
         candidate.viewport_resolution = Default::default();
         candidate.construction_grid = false;
+        candidate.lightweight_preview = false;
+        candidate.fast_indexed_drag = None;
+        candidate.hide_asset_drop_preview = false;
+        candidate.console_timestamps = Default::default();
+        candidate.search_double_shift = false;
+        candidate.script_diagnostic_delay_ms =
+            super::preferences::DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS;
+        candidate.rust_incremental = false;
+        candidate.script_bracket_colors = true;
         candidate.appearance = Default::default();
         for descriptor in DESCRIPTORS {
             candidate.enabled_extensions.remove(descriptor.owner);
@@ -279,6 +345,7 @@ impl Editor {
             .property_drafts
             .retain(|id, _| registry.find(id).is_some());
         self.extensions.registry = registry;
+        self.extensions.sync_panels = true;
     }
 
     pub(super) fn extension_unavailable(&self, entry: &Contribution) -> Option<&'static str> {
@@ -420,6 +487,12 @@ impl Editor {
         let mut edit = None;
         let revision = self.session.revision();
         for entry in self.extensions.registry.active() {
+            if !self
+                .entities
+                .matches_property(&[entry.label, entry.id, "extension"])
+            {
+                continue;
+            }
             let Some(entity) = property_entity(
                 &self.session,
                 &self.selected,
@@ -465,144 +538,6 @@ impl Editor {
         }
         if let Some((id, size)) = edit
             && let Err(error) = self.set_extension_property(id, size)
-        {
-            self.error = Some(format!("{error:#}"));
-        }
-    }
-
-    pub(super) fn preferences_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add(
-            egui::TextEdit::singleline(&mut self.extensions.search)
-                .hint_text("Search preferences")
-                .desired_width(300.0),
-        );
-        let query = self.extensions.search.trim().to_ascii_lowercase();
-        let matches = |terms: &str| query.split_whitespace().all(|word| terms.contains(word));
-        let result = egui::ScrollArea::vertical().show(ui, |ui| -> Result<()> {
-            if matches("appearance editor ui font typeface nerd palette color scheme theme") {
-                let current = self.extensions.current().appearance.clone();
-                if let Some(appearance) = self.extensions.font_edit.show(ui, &current) {
-                    self.set_editor_appearance(appearance)?;
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                }
-                ui.separator();
-            }
-            if matches("viewport anti-aliasing aa msaa fxaa samples") {
-                let mut mode = self.anti_aliasing;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Viewport anti-aliasing");
-                    for option in AntiAliasing::SPATIAL {
-                        ui.selectable_value(
-                            &mut mode,
-                            option,
-                            super::viewport::anti_aliasing_label(option),
-                        );
-                    }
-                });
-                if mode != self.anti_aliasing {
-                    self.set_workspace_aa(mode)?;
-                }
-            }
-            if matches("viewport resolution adaptive render scale") {
-                use super::viewport::ResolutionMode;
-                let current = self.extensions.current().viewport_resolution;
-                let mut mode = current;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Viewport resolution");
-                    ui.selectable_value(&mut mode, ResolutionMode::Fixed, "Fixed 960×600");
-                    ui.selectable_value(&mut mode, ResolutionMode::Adaptive, "Adaptive")
-                        .on_hover_text(
-                            "Fit smaller docks while keeping scene and UI coordinates stable",
-                        );
-                });
-                if mode != current {
-                    self.set_workspace_viewport_resolution(mode)?;
-                }
-            }
-            if matches("viewport construction grid axes guides") {
-                let mut visible = self.extensions.current().construction_grid;
-                if ui.checkbox(&mut visible, "Construction grid").changed() {
-                    self.set_workspace_construction_grid(visible)?;
-                }
-            }
-            let mut toggle = None;
-            for status in self.extensions.registry.status() {
-                if query
-                    .split_whitespace()
-                    .all(|word| "extensions".contains(word) || status.owner.contains(word))
-                {
-                    let mut enabled = status.requested;
-                    if ui.checkbox(&mut enabled, status.owner).changed() {
-                        toggle = Some((status.owner, enabled));
-                    }
-                    if let Some(reason) = &status.reason {
-                        ui.label(reason);
-                    }
-                }
-            }
-            if let Some((owner, enabled)) = toggle {
-                self.set_extension_enabled(owner, enabled)?;
-            }
-            if ui.button("Reset workspace preferences").clicked() {
-                self.reset_workspace_preferences()?;
-            }
-            Ok(())
-        });
-        if let Err(error) = result.inner {
-            self.error = Some(format!("Preferences: {error:#}"));
-        }
-    }
-
-    pub(super) fn extension_panels(&mut self, ui: &mut egui::Ui) {
-        let mut selected = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for panel in self
-                .extensions
-                .registry
-                .active()
-                .filter(|entry| matches!(entry.role, ContributionRole::Panel))
-            {
-                ui.collapsing(panel.label, |ui| {
-                    let Some((owner, _)) = panel.id.split_once('/') else {
-                        return;
-                    };
-                    for entry in self.extensions.registry.active().filter(|entry| {
-                        entry
-                            .id
-                            .split_once('/')
-                            .is_some_and(|(namespace, _)| namespace == owner)
-                    }) {
-                        match entry.role {
-                            ContributionRole::Action { .. } => {
-                                let reason = self.extension_unavailable(entry);
-                                let response = ui
-                                    .add_enabled(reason.is_none(), egui::Button::new(entry.label));
-                                if let Some(reason) = reason {
-                                    response.on_disabled_hover_text(reason);
-                                } else if response.clicked() {
-                                    selected = Some(entry.id);
-                                }
-                            }
-                            ContributionRole::GlbMeshImporter => {
-                                ui.label(entry.label);
-                            }
-                            ContributionRole::Recipe { target, .. } => {
-                                let status =
-                                    if self.session.project().recipes().contains_key(target) {
-                                        "in the recipe library"
-                                    } else {
-                                        "available to register"
-                                    };
-                                ui.label(format!("{} · {status}", entry.label));
-                            }
-                            _ => {}
-                        }
-                    }
-                });
-            }
-        });
-        if let Some(id) = selected
-            && let Err(error) = self.invoke_action(id, None)
         {
             self.error = Some(format!("{error:#}"));
         }

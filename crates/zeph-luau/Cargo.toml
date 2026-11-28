@@ -9,6 +9,7 @@ jit = ["mlua/luau-jit"]
 
 [dependencies]
 mlua.workspace = true
+zeph-gameplay.workspace = true
 
 [[bench]]
 name = "batch"

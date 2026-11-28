@@ -1,16 +1,36 @@
+use std::path::PathBuf;
+
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use serde_json::{Value, json};
 use zeph_render::{EntityScene, PrefabInstance, editing::EditCommand};
 
-use super::{Editor, scene_entities};
+use super::{Editor, dock_drag, scene_entities, scene_tabs::available_id};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Default)]
 pub(super) struct Browser {
     selected: Option<String>,
-    capture_id: String,
+    query: String,
+    capture: Option<Capture>,
     instance_id: String,
     parent_to_selection: bool,
+}
+
+struct Capture {
+    scene: String,
+    entities: Vec<String>,
+    id: String,
+    focus: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct DraggedPrefab {
+    pub id: String,
+    pub project_root: PathBuf,
 }
 
 impl Editor {
@@ -126,21 +146,24 @@ impl Editor {
 
     pub(super) fn prefab_browser(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let editable = !self.play.active() && !self.session.has_active_transaction();
-            let mut selected = self.selected_prefab().map(str::to_owned);
+            let editable = self.scene_navigation_enabled();
             ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt("prefab-definition")
-                    .selected_text(selected.as_deref().unwrap_or("Select prefab"))
-                    .show_ui(ui, |ui| {
-                        for id in self.session.prefabs().keys() {
-                            ui.selectable_value(&mut selected, Some(id.clone()), id);
-                        }
-                    });
-                self.tool_action(ui, "define_prefab", Some("Edit definition"));
+                if ui
+                    .add_enabled(
+                        editable && self.entities.selection_count() != 0,
+                        egui::Button::new("Save selection as prefab…"),
+                    )
+                    .clicked()
+                {
+                    let entities = self.entities.selected_ids().map(str::to_owned).collect();
+                    if let Err(error) = self.open_prefab_capture(entities) {
+                        self.error = Some(format!("{error:#}"));
+                    }
+                }
+                self.tool_action(ui, "define_prefab", Some("Edit definition (JSON)"));
             });
-            self.prefab_browser.selected = selected;
+            self.prefab_library(ui, editable);
 
-            ui.add_enabled_ui(editable, |ui| self.capture_form(ui));
             let mut edit = None;
             if let Some(scene) = scene_entities(&self.session, &self.selected) {
                 if self.prefab_browser.selected.is_some() {
@@ -179,42 +202,167 @@ impl Editor {
         });
     }
 
-    fn capture_form(&mut self, ui: &mut egui::Ui) {
-        let suggested = self.available_prefab_id();
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.prefab_browser.capture_id)
-                    .hint_text(&suggested)
-                    .char_limit(64)
-                    .desired_width(115.0),
-            );
-            if ui
-                .add_enabled(
-                    self.entities.selection_count() != 0,
-                    egui::Button::new("Capture selection"),
-                )
-                .clicked()
-            {
-                let id = self.prefab_browser.capture_id.trim();
-                let prefab = if id.is_empty() {
-                    suggested
-                } else {
-                    id.to_owned()
-                };
-                let command = EditCommand::CapturePrefab {
-                    scene: self.selected.clone(),
-                    prefab: prefab.clone(),
-                    entities: self.entities.selected_ids().map(str::to_owned).collect(),
-                };
-                match self.invoke_action("capture_prefab", Some(command)) {
-                    Ok(()) => {
-                        self.prefab_browser.capture_id.clear();
-                        self.prefab_browser.selected = Some(prefab);
+    fn prefab_library(&mut self, ui: &mut egui::Ui, editable: bool) {
+        let prefabs = self.session.prefabs();
+        if prefabs.is_empty() {
+            ui.weak("Save a hierarchy branch to create your first prefab.");
+            return;
+        }
+        let browser = &mut self.prefab_browser;
+        ui.add(
+            egui::TextEdit::singleline(&mut browser.query)
+                .hint_text("Search prefabs")
+                .char_limit(64),
+        );
+        let query = browser.query.trim().as_bytes();
+        let matches: Vec<_> = prefabs
+            .keys()
+            .filter(|id| {
+                query.is_empty()
+                    || id
+                        .as_bytes()
+                        .windows(query.len())
+                        .any(|part| part.eq_ignore_ascii_case(query))
+            })
+            .collect();
+        if matches.is_empty() {
+            ui.weak("No matching prefabs");
+        }
+        let root = self.document.as_ref().map(super::Document::root);
+        let height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical()
+            .id_salt("prefab-library")
+            .max_height(150.0)
+            .show_rows(ui, height, matches.len(), |ui, rows| {
+                for id in &matches[rows] {
+                    let selected = browser.selected.as_ref() == Some(*id);
+                    let can_drag = editable && root.is_some();
+                    let sense = if can_drag {
+                        egui::Sense::click_and_drag()
+                    } else {
+                        egui::Sense::click()
+                    };
+                    let response = ui.add_sized(
+                        [ui.available_width(), height],
+                        egui::Button::selectable(selected, *id)
+                            .sense(sense)
+                            .truncate(),
+                    );
+                    if let Some(root) = root.filter(|_| can_drag) {
+                        let payload = || DraggedPrefab {
+                            id: (*id).clone(),
+                            project_root: root.to_owned(),
+                        };
+                        dock_drag::register(&response, || dock_drag::Payload::Prefab(payload()));
+                        if response.drag_started_by(egui::PointerButton::Primary) {
+                            response.dnd_set_drag_payload(payload());
+                        }
                     }
-                    Err(error) => self.error = Some(format!("{error:#}")),
+                    if response.clicked() || response.drag_started_by(egui::PointerButton::Primary)
+                    {
+                        browser.selected = Some((*id).clone());
+                    }
+                    response.on_hover_ui(|ui| {
+                        ui.label(*id);
+                        if can_drag {
+                            ui.weak("Drag to the viewport to place a linked instance.");
+                        }
+                    });
                 }
-            }
+            });
+    }
+
+    pub(super) fn open_prefab_capture(&mut self, entities: Vec<String>) -> Result<()> {
+        ensure!(
+            self.scene_navigation_enabled(),
+            "Finish the active edit before saving a prefab"
+        );
+        let scene = scene_entities(&self.session, &self.selected)
+            .context("Open an editable 3D entity scene")?;
+        let first = entities
+            .first()
+            .context("Select a branch to save as a prefab")?;
+        let first = scene
+            .entities
+            .iter()
+            .find(|entity| &entity.id == first)
+            .context("Selected branch is missing")?;
+        let name: String = first.name.chars().take(48).collect();
+        let id = available_id(&name, "prefab", |id| {
+            self.session.prefabs().contains_key(id)
         });
+        self.navigation.abandon_capture();
+        self.prefab_browser.capture = Some(Capture {
+            scene: self.selected.clone(),
+            entities,
+            id,
+            focus: true,
+            error: None,
+        });
+        Ok(())
+    }
+
+    pub(super) fn show_prefab_capture(&mut self, ctx: &egui::Context) -> Option<bool> {
+        let mut capture = self.prefab_browser.capture.take()?;
+        let modal = egui::Modal::new(egui::Id::new("prefab-capture")).show(ctx, |ui| {
+            ui.set_width(300.0);
+            ui.heading("Save as Prefab");
+            let label = ui.label("Prefab ID");
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(&mut capture.id)
+                        .desired_width(ui.available_width())
+                        .char_limit(64),
+                )
+                .labelled_by(label.id);
+            if std::mem::take(&mut capture.focus) {
+                field.request_focus();
+            }
+            ui.weak("Place linked copies from the Prefabs dock.");
+            if let Some(error) = &capture.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    ui.close();
+                    return false;
+                }
+                let valid = !capture.id.trim().is_empty();
+                ui.add_enabled(valid, egui::Button::new("Save prefab"))
+                    .clicked()
+                    || (valid && enter)
+            })
+            .inner
+        });
+        if modal.inner {
+            let prefab = capture.id.trim().to_owned();
+            let result = (|| {
+                ensure!(
+                    !self.session.prefabs().contains_key(&prefab),
+                    "Prefab {prefab:?} already exists"
+                );
+                let definition = self
+                    .session
+                    .prefab_for_placement(&capture.scene, &capture.entities)?;
+                self.apply_edit(EditCommand::DefinePrefab {
+                    prefab: prefab.clone(),
+                    definition,
+                })
+            })();
+            match result {
+                Ok(()) => {
+                    self.prefab_browser.query.clear();
+                    self.prefab_browser.selected = Some(prefab);
+                    return Some(true);
+                }
+                Err(error) => capture.error = Some(format!("{error:#}")),
+            }
+        }
+        if !modal.should_close() {
+            self.prefab_browser.capture = Some(capture);
+        }
+        Some(false)
     }
 }
 
@@ -227,6 +375,7 @@ impl Browser {
         active_entity: Option<&str>,
     ) -> Option<EditCommand> {
         let prefab = self.selected.as_ref()?;
+        ui.add(egui::Label::new(egui::RichText::new(prefab).strong()).truncate());
         let suggested = available_instance_id(scene);
         let mut edit = None;
         ui.horizontal_wrapped(|ui| {

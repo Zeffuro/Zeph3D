@@ -6,7 +6,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use zeph_render::{SceneDocuments, editing::EditSession};
+use zeph_render::{
+    SceneDocuments, editing::EditSession, is_project_descriptor, project_manifest_path,
+};
 
 const MAX_DRAFT_BYTES: u64 = 4 * 1024 * 1024;
 const DRAFT_VERSION: u32 = 1;
@@ -29,14 +31,19 @@ pub(crate) struct Document {
 
 impl Document {
     pub(crate) fn load(path: &Path) -> Result<(Self, EditSession)> {
-        let path = path::absolute(path)?;
-        let manifest = if path.is_dir() {
-            path.join("project.json")
-        } else {
-            path
-        };
+        Self::load_with_progress(path, |_| {})
+    }
+
+    pub(super) fn load_with_progress(
+        path: &Path,
+        mut progress: impl FnMut(&'static str),
+    ) -> Result<(Self, EditSession)> {
+        progress("Reading project manifest");
+        let manifest = project_manifest_path(&path::absolute(path)?);
         let (target, saved_bytes) = read_manifest(&manifest)?;
+        progress("Loading project data");
         let session = EditSession::load_manifest(&manifest)?;
+        progress("Checking project files");
         let scenes = session.project().scene_documents().clone();
         let root_identity =
             fs::canonicalize(manifest.parent().context("manifest has no directory")?)
@@ -161,17 +168,15 @@ impl Document {
             "Save As requires a manifest in the current project directory"
         );
         ensure!(
-            manifest
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json")),
-            "Save As requires a .json filename"
+            is_project_manifest_name(&manifest),
+            "Save As requires a .zephproject or .json filename"
         );
         let filename = manifest.file_name().context("manifest has no filename")?;
         let target = root.join(filename);
         session.validate_runtime_ui_sources(&root)?;
         let independent = SceneDocuments::default();
-        let prepared =
-            session.prepare_manifest(&root, self.scenes.is_split().then_some(&independent))?;
+        let split = self.scenes.is_split() || is_project_descriptor(&manifest);
+        let prepared = session.prepare_manifest(&root, split.then_some(&independent))?;
         install_copy(&target, prepared.bytes())?;
         self.manifest = manifest;
         self.target = target;
@@ -230,6 +235,13 @@ impl Document {
     }
 }
 
+fn is_project_manifest_name(path: &Path) -> bool {
+    is_project_descriptor(path)
+        || path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+}
+
 pub(super) fn install_copy(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -258,6 +270,26 @@ fn read_manifest(manifest: &Path) -> Result<(PathBuf, Vec<u8>)> {
 mod tests {
     use super::*;
     use zeph_render::{EntityTransform, editing::EditCommand};
+
+    #[test]
+    fn save_as_native_descriptor_keeps_inline_source_and_becomes_folder_default() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let inline = root.path().join("project.json");
+        let native = root.path().join(zeph_render::PROJECT_MANIFEST);
+        fs::write(&inline, MANIFEST)?;
+        let (mut document, mut session) = Document::load(root.path())?;
+        assert_eq!(document.path(), inline);
+        session.execute(EditCommand::SetProjectTitle {
+            title: "Split copy".into(),
+        })?;
+        document.save_as(&mut session, &native)?;
+        assert_eq!(document.path(), native);
+        assert!(document.scenes.is_split());
+        assert_eq!(fs::read(&inline)?, MANIFEST);
+        assert_eq!(Document::load(root.path())?.1.project().title, "Split copy");
+        assert_eq!(Document::load(&inline)?.1.project().title, "Project");
+        Ok(())
+    }
 
     const MANIFEST: &[u8] = br#"{
         "version": 1,

@@ -1,18 +1,22 @@
 use anyhow::Result;
 use glam::Mat4;
-use zeph_rhi::Frame;
+use zeph_rhi::{Draw, Frame, MotionVertex};
 
 use super::RenderDevice;
 use crate::lighting::IndexedMotionPrepare;
 
 impl RenderDevice {
-    pub(crate) fn indexed_hdr_motion_supported(&self, frame: Frame<'_>) -> bool {
+    pub(crate) fn indexed_hdr_motion_supported(
+        &self,
+        frame: Frame<'_>,
+        explicit_flat: bool,
+    ) -> bool {
         let Some(lighting) = frame.lighting else {
             return false;
         };
         let limits = self.device.limits();
         let indirect = self.uses_visibility_compute(frame);
-        self.indexed_motion_supported(frame)
+        self.indexed_pose_motion_supported(frame, explicit_flat)
             && limits.max_bindings_per_bind_group >= 10
             && limits.max_bind_groups >= 4
             && limits.max_uniform_buffers_per_shader_stage >= 3
@@ -20,7 +24,7 @@ impl RenderDevice {
             && limits.max_samplers_per_shader_stage >= 6
             && limits.max_inter_stage_shader_variables >= 12
             && limits.max_vertex_attributes >= if indirect { 9 } else { 11 }
-            && limits.max_vertex_buffers >= if indirect { 1 } else { 2 }
+            && limits.max_vertex_buffers >= if indirect && !explicit_flat { 1 } else { 2 }
     }
 
     pub(crate) fn prepare_temporal_indexed_hdr_motion(
@@ -28,6 +32,7 @@ impl RenderDevice {
         frame: Frame<'_>,
         settings: &wgpu::Buffer,
         depths: [&wgpu::TextureView; 2],
+        explicit_flat: bool,
     ) -> Result<()> {
         let camera = self
             .visibility
@@ -49,6 +54,9 @@ impl RenderDevice {
                 depths,
                 candidates: frame.visibility.unwrap().instance_count(),
                 ao: scene.uses_ao(),
+                has_solid: frame.draws.iter().copied().any(Draw::is_solid_hdr_material),
+                has_flat: !scene.vertices.is_empty(),
+                explicit_flat,
             },
         )
     }
@@ -58,5 +66,12 @@ impl RenderDevice {
             .as_ref()
             .expect("prepared temporal HDR lighting")
             .write_indexed_motion(&self.queue, clip.to_cols_array_2d(), poses);
+    }
+
+    pub(crate) fn write_temporal_mixed_hdr_motion(&self, vertices: &[MotionVertex]) {
+        self.lighting[0]
+            .as_ref()
+            .expect("prepared temporal HDR lighting")
+            .write_mixed_motion(&self.queue, vertices);
     }
 }

@@ -25,6 +25,7 @@ pub use texture_batch::PreparedTextureBatch;
 pub type MaterialLibrary = BTreeMap<String, AuthoredMaterial>;
 pub const MATERIAL_ANISOTROPY_LEVELS: [u16; 5] = [1, 2, 4, 8, 16];
 
+#[derive(Clone, PartialEq)]
 pub(crate) struct SurfaceMaterial {
     pub definition: AuthoredMaterial,
     pub authored_id: Option<Arc<str>>,
@@ -310,6 +311,10 @@ impl Project {
         self.textures.iter()
     }
 
+    pub fn texture_dimensions(&self, id: &AssetId) -> Option<[u32; 2]> {
+        self.textures.get(id).map(Texture::dimensions)
+    }
+
     pub fn materials(&self) -> &MaterialLibrary {
         &self.materials
     }
@@ -345,14 +350,6 @@ impl Project {
                     .validate_texture(texture.dimensions())
                     .with_context(|| format!("scene {}", scene.id))?;
             }
-            if scene.has_runtime_ui() {
-                crate::runtime_ui::validate_font(
-                    id,
-                    texture.dimensions(),
-                    scene.uses_shaped_ui_font(),
-                )
-                .with_context(|| format!("scene {}", scene.id))?;
-            }
             if let Geometry::Hybrid(hybrid) = &mut scene.geometry {
                 let info = match sprite_textures.entry(hybrid.texture.clone()) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -367,6 +364,16 @@ impl Project {
                 }
                 hybrid.pick_texture = Some(Arc::clone(info));
             }
+        }
+        for ui in self.default_runtime_ui.iter().chain(
+            self.scenes
+                .iter()
+                .filter_map(|scene| scene.runtime_ui.as_ref()),
+        ) {
+            let id = ui.font();
+            let texture = load(&mut self.textures, root, id)
+                .with_context(|| format!("load runtime UI font {id}"))?;
+            crate::runtime_ui::validate_font(id, texture.dimensions(), ui.shaped_font())?;
         }
         for (material_id, material) in &self.materials {
             for (role, id, srgb) in material.texture_roles() {
@@ -536,6 +543,9 @@ fn texture_source<'a>(project: &'a Project, id: &'a AssetId) -> Result<TextureSo
     if let Some(map) = project.environments.get(id) {
         return Ok(TextureSource::Environment(map));
     }
+    if let Some(font) = project.ui_typefaces.get(id) {
+        return Ok(TextureSource::Cooked(id, &font.atlas));
+    }
     let texture = project
         .textures
         .get(id)
@@ -544,12 +554,16 @@ fn texture_source<'a>(project: &'a Project, id: &'a AssetId) -> Result<TextureSo
 }
 
 fn project_texture_requests(project: &Project) -> (impl Iterator<Item = &AssetId>, bool) {
-    let assets = project.textures.keys().chain(
-        project
-            .scenes
-            .iter()
-            .filter_map(crate::Scene::environment_asset),
-    );
+    let assets = project
+        .textures
+        .keys()
+        .chain(project.ui_typefaces.keys())
+        .chain(
+            project
+                .scenes
+                .iter()
+                .filter_map(crate::Scene::environment_asset),
+        );
     let white = project
         .materials
         .values()

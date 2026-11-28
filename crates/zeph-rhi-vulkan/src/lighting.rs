@@ -22,6 +22,7 @@ use crate::{
     multisample::{self, HDR_FORMAT},
     pipeline::{Blend, Graphics, Pipeline},
     presentation::subresource,
+    screen_overlay::RuntimeOverlays,
     target::{DrawTarget, fullscreen_attachment, needs_srgb_encoding},
 };
 
@@ -43,9 +44,7 @@ struct Target {
     ao_depth: Option<Image>,
     ao_bloom: AliasState,
     ao_depth_msaa: AliasState,
-    solid_overlay: Option<Pipeline>,
-    glyph_overlay: Option<Pipeline>,
-    image_overlay: Option<Pipeline>,
+    overlays: RuntimeOverlays,
 }
 
 pub(crate) struct Lighting {
@@ -168,9 +167,7 @@ impl Lighting {
                 ao_depth: None,
                 ao_bloom: AliasState::Untried,
                 ao_depth_msaa: AliasState::Untried,
-                solid_overlay: None,
-                glyph_overlay: None,
-                image_overlay: None,
+                overlays: RuntimeOverlays::default(),
             });
         }
         Ok(())
@@ -441,7 +438,14 @@ impl Lighting {
                         output.color_view,
                         true,
                         || {
-                            self.record_overlays(cmd, frame.draws, &streams);
+                            if output.ascii.is_none() {
+                                self.record_overlays(
+                                    cmd,
+                                    frame.hdr_composition_draws(),
+                                    &streams,
+                                    None,
+                                );
+                            }
                         },
                     );
                     timer.end(2);
@@ -454,6 +458,15 @@ impl Lighting {
                         .expect("prepared ASCII output")
                         .record(device, cmd);
                     timer.end_ascii();
+                    continue;
+                }
+                LightingStage::AsciiOverlay => {
+                    self.record_overlays(
+                        cmd,
+                        frame.hdr_composition_draws(),
+                        &streams,
+                        output.ascii,
+                    );
                     continue;
                 }
                 LightingStage::Readback => {
@@ -514,7 +527,7 @@ impl Lighting {
                     );
                     device.cmd_draw(cmd, 3, 1, 0, 0);
                 }
-                if fullscreen || streams.indexed.is_none() {
+                if fullscreen || vertices > 0 {
                     device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.handle);
                     device.cmd_bind_descriptor_sets(
                         cmd,
@@ -552,8 +565,8 @@ impl Lighting {
                         self.record_blended(cmd, shade, frame.draws, &sets[..set_count], &streams);
                     }
                 }
-                if stage == LightingStage::ToneMap && fxaa.is_none() {
-                    self.record_overlays(cmd, frame.draws, &streams);
+                if stage == LightingStage::ToneMap && fxaa.is_none() && output.ascii.is_none() {
+                    self.record_overlays(cmd, frame.hdr_composition_draws(), &streams, None);
                 }
                 device.cmd_end_rendering(cmd);
             }

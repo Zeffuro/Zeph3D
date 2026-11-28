@@ -320,6 +320,10 @@ impl Target {
         }
         Ok(commands)
     }
+
+    pub fn root_ids(&self) -> impl Iterator<Item = &str> {
+        self.roots.iter().map(|root| root.id.as_str())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

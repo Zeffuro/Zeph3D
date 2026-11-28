@@ -1,0 +1,153 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, ensure};
+use zeph_asset::AssetId;
+use zeph_ui::{Layer, Layout};
+
+use super::{IntakeReport, MAX_DROPPED_FILES, stage};
+use crate::editor::assets::{
+    AssetBrowser, BrowserKind, DraggedAsset, Outcome,
+    jobs::{Job, JobKind, JobResult},
+};
+
+pub(in crate::editor) struct ImportPlacement {
+    pub document: PathBuf,
+    pub scene: String,
+    pub revision: u64,
+    pub destination: ImportDestination,
+}
+
+pub(in crate::editor) enum ImportDestination {
+    Model {
+        point: [f32; 3],
+    },
+    UiImage {
+        document: AssetId,
+        layer: Layer,
+        layout: Layout,
+    },
+}
+
+pub(in crate::editor) fn is_model_source(path: &Path) -> bool {
+    BrowserKind::Mesh.accepts_import(path)
+}
+
+pub(in crate::editor) fn is_texture_source(path: &Path) -> bool {
+    BrowserKind::Texture.accepts_import(path)
+}
+
+impl AssetBrowser {
+    pub(in crate::editor::assets) fn start_intake(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cooker: Option<PathBuf>,
+    ) -> Result<()> {
+        self.queue_intake(paths, cooker, None)
+    }
+
+    pub(in crate::editor) fn start_placement_intake(
+        &mut self,
+        path: PathBuf,
+        placement: ImportPlacement,
+    ) -> Result<()> {
+        self.queue_intake(vec![path], self.form.cooker_path(), Some(placement))
+    }
+
+    pub(in crate::editor) fn placing_import(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.kind == JobKind::PlaceModel)
+    }
+
+    pub(in crate::editor) fn placing_image_import(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.kind == JobKind::PlaceImage)
+    }
+
+    pub(in crate::editor) fn take_imported_placement(
+        &mut self,
+    ) -> Option<Result<(ImportPlacement, DraggedAsset), String>> {
+        self.imported_placement.take()
+    }
+
+    pub(in crate::editor::assets) fn queue_intake(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cooker: Option<PathBuf>,
+        placement: Option<ImportPlacement>,
+    ) -> Result<()> {
+        ensure!(
+            self.job.is_none(),
+            "An asset job is already running. Drop the files again when it finishes."
+        );
+        ensure!(!paths.is_empty(), "Drop files from your file manager");
+        ensure!(
+            paths.len() <= MAX_DROPPED_FILES,
+            "Drop at most {MAX_DROPPED_FILES} files at a time"
+        );
+        ensure!(
+            cooker.as_ref().is_none_or(|path| path.is_absolute()),
+            "The cooker executable path must be absolute"
+        );
+        let kind = match placement.as_ref().map(|target| &target.destination) {
+            Some(ImportDestination::Model { .. }) => {
+                ensure!(
+                    matches!(paths.as_slice(), [path] if is_model_source(path)),
+                    "Drop one glTF or GLB model in the viewport"
+                );
+                JobKind::PlaceModel
+            }
+            Some(ImportDestination::UiImage { .. }) => {
+                ensure!(
+                    matches!(paths.as_slice(), [path] if is_texture_source(path)),
+                    "Drop one PNG, JPEG or KTX2 texture on the UI Design canvas"
+                );
+                JobKind::PlaceImage
+            }
+            None => JobKind::Intake,
+        };
+        let root = self.root.clone();
+        self.job = Some(Job::start(kind, move |progress| {
+            Ok(JobResult::Intake {
+                intake: stage(&root, paths, cooker, progress)?,
+                placement,
+            })
+        })?);
+        self.outcome = Outcome::Ready;
+        Ok(())
+    }
+}
+
+impl IntakeReport {
+    pub(in crate::editor::assets) fn placement(
+        &self,
+        target: ImportPlacement,
+        root: &Path,
+    ) -> Result<(ImportPlacement, DraggedAsset), String> {
+        let is_model = matches!(&target.destination, ImportDestination::Model { .. });
+        let asset_type = if is_model { "model" } else { "texture" };
+        let [id] = self.imported.as_slice() else {
+            return Err(self
+                .errors
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("No {asset_type} was imported")));
+        };
+        let namespace = id.as_str().split_once('/').map(|(namespace, _)| namespace);
+        let kind = match (is_model, namespace) {
+            (true, Some("mesh")) => BrowserKind::Mesh,
+            (true, Some("anim")) => BrowserKind::Animation,
+            (false, Some("texture")) => BrowserKind::Texture,
+            _ => return Err(format!("{id} has no placeable {asset_type}")),
+        };
+        Ok((
+            target,
+            DraggedAsset {
+                id: id.clone(),
+                kind,
+                project_root: root.to_owned(),
+            },
+        ))
+    }
+}

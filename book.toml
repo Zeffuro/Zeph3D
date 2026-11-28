@@ -1,0 +1,29 @@
+[book]
+title = "Zeph3D Documentation"
+description = "Build games with the Zeph3D editor, runtime and gameplay APIs."
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "target/doc/manual"
+create-missing = false
+extra-watch-dirs = ["docs-support"]
+
+[preprocessor.zeph-links]
+command = "python -B docs-support/links.py"
+renderers = ["html"]
+after = ["index", "links"]
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+no-section-label = true
+additional-css = ["docs-support/site.css"]
+additional-js = ["docs-support/outline.js"]
+git-repository-url = "https://github.com/Zeffuro/Zeph3D"
+
+[output.html.playground]
+runnable = false
+
+[output.html.search]
+use-boolean-and = true

@@ -95,8 +95,8 @@ fn collect_groups(
     draws: &[Draw],
     bounds: &[[f32; 4]; MAX_LOCAL_LIGHTS],
 ) -> Vec<Group> {
-    let vertices = mesh
-        .material_vertices()
+    let mut vertex = mesh
+        .material_vertex_reader()
         .expect("authored visibility vertices");
     let mut groups = Vec::new();
     let (mut draw_start, mut placement_start) = (0, 0);
@@ -135,7 +135,7 @@ fn collect_groups(
             // The raster atlas retains authored front-face coverage.
             if indices[draw.first_vertex as usize..end as usize]
                 .iter()
-                .any(|&i| vertices[i as usize].surface[3] == 1.0)
+                .any(|&i| vertex(i as usize).surface[3] == 1.0)
             {
                 continue;
             }

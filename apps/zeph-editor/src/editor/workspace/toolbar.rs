@@ -1,0 +1,351 @@
+use eframe::egui::{self, Align, Layout, Pos2, Rect, Stroke, Vec2, vec2};
+
+use super::EditorApp;
+use crate::editor::{
+    actions::{
+        PLAY_PAUSE, PLAY_START, PLAY_STOP, REDO, RUN_CURRENT_SCENE, SAVE, SEARCH_EVERYWHERE, UNDO,
+    },
+    play::Mode,
+};
+
+const ICON_SIZE: Vec2 = vec2(25.0, 23.0);
+const MIN_INLINE_HEADER_WIDTH: f32 = 220.0;
+
+impl EditorApp {
+    pub(super) fn workbench_toolbar(&mut self, ui: &mut egui::Ui) -> bool {
+        let header = ui
+            .horizontal(|ui| {
+                self.workbench_edit_tools(ui);
+                ui.separator();
+                self.editor.toolbar_action(
+                    ui,
+                    SEARCH_EVERYWHERE,
+                    "Search Everywhere",
+                    |ui, label| Icon::Search.button(ui, label),
+                );
+                self.editor_mode_switch(ui);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let run_width = 3.0 * ICON_SIZE.x + 2.0 * ui.spacing().item_spacing.x;
+                    ui.allocate_ui_with_layout(
+                        vec2(run_width, ICON_SIZE.y),
+                        Layout::left_to_right(Align::Center),
+                        |ui| self.workbench_run_tools(ui),
+                    );
+                    if ui.available_width() < MIN_INLINE_HEADER_WIDTH {
+                        return None;
+                    }
+                    ui.separator();
+                    Some(
+                        ui.with_layout(
+                            Layout::left_to_right(Align::Center).with_main_wrap(true),
+                            |ui| self.editor.project_header(ui, self.viewport_focused),
+                        )
+                        .inner,
+                    )
+                })
+                .inner
+            })
+            .inner;
+        header.unwrap_or_else(|| {
+            ui.horizontal_wrapped(|ui| self.editor.project_header(ui, self.viewport_focused))
+                .inner
+        })
+    }
+
+    fn workbench_edit_tools(&mut self, ui: &mut egui::Ui) {
+        for (id, label, icon) in [
+            (SAVE, "Save project", Icon::Save),
+            (UNDO, "Undo", Icon::Undo),
+            (REDO, "Redo", Icon::Redo),
+        ] {
+            self.editor
+                .toolbar_action(ui, id, label, |ui, label| icon.button(ui, label));
+        }
+    }
+
+    fn workbench_run_tools(&mut self, ui: &mut egui::Ui) {
+        let (id, label, icon) = match self.editor.play.mode() {
+            Mode::Editing => (PLAY_START, "Play in editor", Icon::Play),
+            Mode::Playing => (PLAY_PAUSE, "Pause editor play", Icon::Pause),
+            Mode::Paused => (PLAY_PAUSE, "Resume editor play", Icon::Play),
+        };
+        self.editor
+            .toolbar_action(ui, id, label, |ui, label| icon.button(ui, label));
+        self.editor
+            .toolbar_action(ui, PLAY_STOP, "Stop editor play", |ui, label| {
+                Icon::Stop.button(ui, label)
+            });
+        let label = "External Run";
+        let response = Icon::ExternalRun.button(ui, label);
+        let hover = self
+            .editor
+            .action_shortcut_text(ui.ctx(), RUN_CURRENT_SCENE)
+            .map_or_else(
+                || "Run in the standalone player".to_owned(),
+                |shortcut| format!("Run current scene in the standalone player ({shortcut})"),
+            );
+        egui::Popup::menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.scene_run_menu(ui));
+        response.on_hover_text(format!("{label}\n{hover}"));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Save,
+    Undo,
+    Redo,
+    Play,
+    Pause,
+    Stop,
+    ExternalRun,
+    Search,
+}
+
+impl Icon {
+    fn button(self, ui: &mut egui::Ui, label: &str) -> egui::Response {
+        let response = ui.add_sized(ICON_SIZE, egui::Button::new(""));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        });
+        let color = ui.style().interact(&response).fg_stroke.color;
+        let stroke = Stroke::new(1.25, color);
+        let painter = ui.painter();
+        let center = response.rect.center();
+        let point = |x, y| center + vec2(x, y);
+        let path = |points: Vec<Pos2>| painter.add(egui::Shape::line(points, stroke));
+        match self {
+            Self::Save => {
+                path(vec![
+                    point(-6.0, -6.0),
+                    point(3.0, -6.0),
+                    point(6.0, -3.0),
+                    point(6.0, 6.0),
+                    point(-6.0, 6.0),
+                    point(-6.0, -6.0),
+                ]);
+                path(vec![
+                    point(-3.0, 6.0),
+                    point(-3.0, 1.0),
+                    point(3.0, 1.0),
+                    point(3.0, 6.0),
+                ]);
+                painter.line_segment([point(1.5, -5.0), point(1.5, -2.0)], stroke);
+            }
+            Self::Undo | Self::Redo => {
+                let direction = if matches!(self, Self::Undo) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let point = |x: f32, y| point(x * direction, y);
+                path(vec![
+                    point(-6.5, -1.5),
+                    point(0.5, -1.5),
+                    point(3.8, 0.0),
+                    point(5.5, 2.5),
+                    point(5.5, 5.0),
+                ]);
+                path(vec![point(-2.5, -5.5), point(-6.5, -1.5), point(-2.5, 2.5)]);
+            }
+            Self::Play => {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![point(-4.5, -6.0), point(6.0, 0.0), point(-4.5, 6.0)],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+            Self::Pause => {
+                for x in [-4.5, 1.5] {
+                    painter.rect_filled(
+                        Rect::from_min_size(point(x, -6.0), vec2(3.0, 12.0)),
+                        0.0,
+                        color,
+                    );
+                }
+            }
+            Self::Stop => {
+                painter.rect_filled(Rect::from_center_size(center, vec2(10.0, 10.0)), 0.0, color);
+            }
+            Self::ExternalRun => {
+                painter.rect_stroke(
+                    Rect::from_min_max(point(-7.0, -3.0), point(4.0, 6.0)),
+                    1.0,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                path(vec![point(-1.0, 1.0), point(6.0, -6.0)]);
+                path(vec![point(1.5, -6.0), point(6.0, -6.0), point(6.0, -1.5)]);
+            }
+            Self::Search => {
+                painter.circle_stroke(point(-1.5, -1.5), 4.5, stroke);
+                path(vec![point(2.0, 2.0), point(6.0, 6.0)]);
+            }
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use zeph_render::editing::EditCommand;
+
+    use super::*;
+    use crate::editor::{Document, workspace::SceneRunAction};
+
+    #[test]
+    fn workbench_tools_keep_their_edge_anchors_and_external_run_opens() -> anyhow::Result<()> {
+        let project = tempfile::tempdir()?;
+        let manifest = project.path().join("project.json");
+        fs::write(
+            &manifest,
+            br#"{"version":1,"title":"Project","default_scene":"level","scenes":[{
+              "id":"level","title":"Level","background":[0,0,0],
+              "geometry":{"type":"entities","entities":[]}
+            }]}"#,
+        )?;
+        let (document, session) = Document::load(&manifest)?;
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new(
+            &ctx,
+            None,
+            document,
+            session,
+            project.path(),
+            crate::editor::workspace::recents::RecentProjects::load(None),
+        );
+        let draw = |app: &mut EditorApp, width, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 420.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.workbench_toolbar(ui);
+                },
+            )
+        };
+        let positions = |output: &egui::FullOutput| {
+            let shapes = &output.shapes;
+            let save = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Path(path)
+                        if path.points.len() == 6 && path.points.first() == path.points.last() =>
+                    {
+                        Some(path.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("Save icon");
+            let stop = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.rect.size() == vec2(10.0, 10.0) => {
+                        Some(shape.rect.center())
+                    }
+                    _ => None,
+                })
+                .expect("Stop icon");
+            let external_run = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.rect.size() == vec2(11.0, 9.0) => {
+                        Some(shape.rect.center())
+                    }
+                    _ => None,
+                })
+                .expect("External Run icon");
+            (save, stop, external_run)
+        };
+        let (save, stop, run) = positions(&draw(&mut app, 880.0, Vec::new()));
+        assert!(save.x < 40.0);
+        assert!(run.x > 850.0);
+        assert_eq!(save.y, stop.y);
+        assert!(stop.x < run.x);
+
+        let title = "Long Project Name for the External Run Toolbar".repeat(4);
+        app.editor.session.execute(EditCommand::SetProjectTitle {
+            title: title.clone(),
+        })?;
+        app.open_runtime_ui_tool(None)?;
+        assert!(app.editor.ui_design_active());
+        app.viewport_focused = true;
+        app.editor.error = Some("Example error".into());
+        let wide = draw(&mut app, 880.0, Vec::new());
+        assert_eq!(positions(&wide), (save, stop, run));
+        let narrow = draw(&mut app, 410.0, Vec::new());
+        let (narrow_save, narrow_stop, narrow_run) = positions(&narrow);
+        assert_eq!(narrow_save, save);
+        assert_eq!(narrow_stop + vec2(470.0, 0.0), stop);
+        assert_eq!(narrow_run + vec2(470.0, 0.0), run);
+        for output in [&wide, &narrow] {
+            let bounds = |label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing toolbar label: {label}"))
+            };
+            let title_bounds = bounds(title.as_str());
+            for label in [
+                "Scene",
+                "UI Design",
+                "Zeph3D",
+                "Unsaved",
+                "Focused viewport",
+                "Error",
+            ] {
+                assert!(
+                    !title_bounds.intersects(bounds(label)),
+                    "Title overlaps {label}"
+                );
+            }
+        }
+
+        let click = |app: &mut EditorApp, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(
+                app,
+                410.0,
+                vec![egui::Event::PointerMoved(pos), button(true)],
+            );
+            draw(app, 410.0, vec![button(false)]);
+            draw(app, 410.0, Vec::new())
+        };
+        let menu = click(&mut app, narrow_run);
+        let current = menu
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Run current scene externally" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Standalone run menu");
+        click(&mut app, current);
+        assert!(matches!(
+            app.editor.scene_run_action,
+            Some(SceneRunAction::Current)
+        ));
+        assert!(matches!(app.editor.play.mode(), Mode::Editing));
+        Ok(())
+    }
+}

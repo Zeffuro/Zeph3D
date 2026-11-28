@@ -9,18 +9,20 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use zeph_asset::{
     Asset, AssetId, AssetKind, ContentHash, CookedAssetDir, DependencyKind, EnvironmentMap,
-    MAX_FILE_BYTES, Mesh, MeshMaterials, RuntimeAssetDir, SkinAsset, Texture, open_wave, read_file,
-    runtime_relative_path,
+    FontAsset, MAX_FILE_BYTES, Mesh, MeshMaterials, RuntimeAssetDir, SkinAsset, Texture, open_wave,
+    read_file, runtime_relative_path,
 };
 use zeph_fs::install_directory as install;
-use zeph_render::{Project, read_runtime_ui_asset_in};
+use zeph_render::{Project, project_manifest_path, read_runtime_ui_asset_in};
 
 const MANIFEST: &str = "project.json";
 const ASSETS: &str = "assets";
 const COPY_CHUNK: usize = 128 * 1024;
 
+mod nvidia;
 mod replacement;
 mod verify;
+pub use nvidia::{NvidiaExport, NvidiaReceipt};
 use replacement::ExistingPackage;
 
 pub struct Request<'a> {
@@ -66,6 +68,8 @@ pub struct Receipt {
     pub bytes: u64,
     pub checked_player: bool,
     pub manifest_hash: String,
+    #[serde(skip_serializing_if = "NvidiaReceipt::is_omitted")]
+    pub nvidia: NvidiaReceipt,
 }
 
 pub fn pack(player: &Path, project: &Path, output: &Path) -> Result<()> {
@@ -77,20 +81,27 @@ pub fn replace(player: &Path, project: &Path, output: &Path) -> Result<Receipt> 
 }
 
 fn pack_to(player: &Path, project: &Path, output: &Path, replace: bool) -> Result<Receipt> {
+    pack_with_nvidia(player, project, output, replace, NvidiaExport::default())
+}
+
+pub fn pack_with_nvidia(
+    player: &Path,
+    project: &Path,
+    output: &Path,
+    replace: bool,
+    nvidia: NvidiaExport<'_>,
+) -> Result<Receipt> {
     let output = output_path(output, replace)?;
-    let (project_root, manifest_name) = if project.is_dir() {
-        (project, Path::new(MANIFEST))
-    } else {
-        let name = project
-            .file_name()
-            .context("project manifest has no filename")?;
-        (parent_or_current(project), Path::new(name))
-    };
+    let project = project_manifest_path(project);
+    let project_root = parent_or_current(&project);
+    let manifest_name = project
+        .file_name()
+        .context("project manifest has no filename")?;
     let project_root = project_root
         .canonicalize()
         .with_context(|| format!("find project directory {}", project_root.display()))?;
-    let manifest = read_file(&project_file(&project_root, manifest_name)?)?;
-    execute(
+    let manifest = read_file(&project_file(&project_root, Path::new(manifest_name))?)?;
+    execute_with_nvidia(
         Request {
             project_root: &project_root,
             manifest: &manifest,
@@ -107,12 +118,21 @@ fn pack_to(player: &Path, project: &Path, output: &Path, replace: bool) -> Resul
                 }
             },
         },
+        nvidia,
         |_| Ok(()),
     )
 }
 
 pub fn execute(
     req: Request<'_>,
+    on_progress: impl FnMut(Progress) -> Result<()>,
+) -> Result<Receipt> {
+    execute_with_nvidia(req, NvidiaExport::default(), on_progress)
+}
+
+pub fn execute_with_nvidia(
+    req: Request<'_>,
+    nvidia: NvidiaExport<'_>,
     mut on_progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<Receipt> {
     let progress = Progress {
@@ -218,9 +238,17 @@ pub fn execute(
         fs::set_permissions(&staged_player, metadata.permissions())
             .context("preserve player permissions")?;
     }
+    let abi_player = if output.is_some() {
+        &staged_player
+    } else {
+        req.player
+    };
+    let nvidia = nvidia::stage(&mut stage, &plan, nvidia, abi_player)?;
 
     stage.phase(Phase::Validate)?;
-    Project::load(stage.root).context("validate standalone project")?;
+    Project::load(stage.root)
+        .and_then(|project| project.verify_script_property_assets())
+        .context("validate standalone project")?;
     stage.poll()?;
     let Some(output) = output else {
         return Ok(Receipt {
@@ -231,6 +259,7 @@ pub fn execute(
             bytes: stage.progress.staged_bytes + metadata.len(),
             checked_player: false,
             manifest_hash,
+            nvidia,
         });
     };
     if checked_player {
@@ -242,8 +271,6 @@ pub fn execute(
     let installed = if let Some(previous) = previous {
         previous.verify(&output)?;
         verify::exchange(stage.root, &output, &scratch.path().join("exchange-spare"))
-    } else if checked_player {
-        verify::install(stage.root, &output)
     } else {
         install(stage.root, &output)
     };
@@ -263,6 +290,7 @@ pub fn execute(
         bytes: progress.staged_bytes,
         checked_player,
         manifest_hash,
+        nvidia,
     };
     let _ = scratch.keep();
     Ok(receipt)
@@ -402,6 +430,12 @@ fn export_assets<'a>(
             AssetKind::Environment => {
                 EnvironmentMap::decode(&asset)
                     .with_context(|| format!("validate environment {id}"))?;
+            }
+            AssetKind::Font => {
+                FontAsset::decode(&asset)?
+                    .atlas
+                    .transcode(false)
+                    .with_context(|| format!("validate font atlas {id}"))?;
             }
         }
 

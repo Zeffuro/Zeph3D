@@ -2,7 +2,7 @@ use std::{f64::consts::TAU, time::Duration};
 
 use anyhow::Result;
 use glam::Vec3;
-use zeph_rhi::ResidentVisibilityInstances;
+use zeph_rhi::{ResidentVisibilityInstances, VisibilityInstance};
 
 use super::FoliageWind;
 
@@ -31,10 +31,20 @@ impl Sway {
         let cycles = elapsed.as_secs_f64() * f64::from(self.wind.frequency) + self.phase;
         self.amplitude() * (cycles.fract() * TAU).sin() as f32
     }
+
+    fn apply(self, instance: &mut VisibilityInstance, elapsed: Duration) {
+        for (position, offset) in instance
+            .center_half_size
+            .iter_mut()
+            .zip(self.offset(elapsed).to_array())
+        {
+            *position += offset;
+        }
+    }
 }
 
 pub(super) struct WindMotion {
-    rest: ResidentVisibilityInstances,
+    pub(super) rest: ResidentVisibilityInstances,
     slots: Vec<(usize, Sway)>,
     elapsed: Option<Duration>,
 }
@@ -52,26 +62,112 @@ impl WindMotion {
         self.rest.set_camera_distance_filter(enabled);
     }
 
+    pub(super) fn elapsed(&self) -> Option<Duration> {
+        self.elapsed
+    }
+
+    pub(super) fn with_runtime_slots(
+        &self,
+        mut slots: Vec<usize>,
+    ) -> Result<ResidentVisibilityInstances> {
+        slots.extend(self.slots.iter().map(|&(slot, _)| slot));
+        slots.sort_unstable();
+        slots.dedup();
+        self.rest.with_motion_partition(slots)
+    }
+
+    pub(super) fn replace_rest(
+        &mut self,
+        rest: ResidentVisibilityInstances,
+        current: &mut ResidentVisibilityInstances,
+        elapsed: Duration,
+    ) -> Result<()> {
+        *current = if self.slots.is_empty() {
+            rest.clone()
+        } else {
+            self.sample_poses(&rest, elapsed)?
+        };
+        self.rest = rest;
+        self.elapsed = Some(elapsed);
+        Ok(())
+    }
+
     pub(super) fn sample(
         &mut self,
         elapsed: Duration,
         current: &mut ResidentVisibilityInstances,
     ) -> Result<()> {
-        if self.elapsed == Some(elapsed) {
+        if self.slots.is_empty() || self.elapsed == Some(elapsed) {
             return Ok(());
         }
-        let mut poses = self.rest.as_slice().to_vec();
-        for &(slot, sway) in &self.slots {
-            for (position, offset) in poses[slot]
-                .center_half_size
-                .iter_mut()
-                .zip(sway.offset(elapsed).to_array())
-            {
-                *position += offset;
-            }
-        }
-        *current = self.rest.with_moved_instances(poses)?;
+        *current = self.sample_poses(&self.rest, elapsed)?;
         self.elapsed = Some(elapsed);
         Ok(())
+    }
+
+    fn sample_poses(
+        &self,
+        rest: &ResidentVisibilityInstances,
+        elapsed: Duration,
+    ) -> Result<ResidentVisibilityInstances> {
+        let mut poses = rest.as_slice().to_vec();
+        for &(slot, sway) in &self.slots {
+            sway.apply(&mut poses[slot], elapsed);
+        }
+        rest.with_moved_instances(poses)
+    }
+
+    pub(super) fn finish_translation(
+        &mut self,
+        current: &mut ResidentVisibilityInstances,
+    ) -> Result<()> {
+        if self.slots.is_empty() {
+            self.rest = self.rest.clone().into_static();
+            *current = self.rest.clone();
+            return Ok(());
+        }
+        let rest = self
+            .rest
+            .with_motion_partition(self.slots.iter().map(|&(slot, _)| slot))?;
+        if !rest.shares_static_poses(&self.rest) {
+            *current = match self.elapsed {
+                Some(elapsed) => self.sample_poses(&rest, elapsed)?,
+                None => rest.clone(),
+            };
+        }
+        self.rest = rest;
+        Ok(())
+    }
+
+    pub(super) fn relocate(
+        &mut self,
+        rest: ResidentVisibilityInstances,
+        current: &mut ResidentVisibilityInstances,
+        relocated: impl IntoIterator<Item = usize>,
+    ) -> Result<()> {
+        *current = self.relocated_instances(&rest, current, relocated)?;
+        self.rest = rest;
+        Ok(())
+    }
+
+    pub(super) fn relocated_instances(
+        &self,
+        rest: &ResidentVisibilityInstances,
+        current: &ResidentVisibilityInstances,
+        relocated: impl IntoIterator<Item = usize>,
+    ) -> Result<ResidentVisibilityInstances> {
+        if let Some(elapsed) = self.elapsed {
+            let mut poses = current.as_slice().to_vec();
+            for slot in relocated {
+                let mut pose = rest.as_slice()[slot];
+                if let Ok(index) = self.slots.binary_search_by_key(&slot, |&(slot, _)| slot) {
+                    self.slots[index].1.apply(&mut pose, elapsed);
+                }
+                poses[slot] = pose;
+            }
+            rest.with_moved_instances(poses)
+        } else {
+            Ok(rest.clone())
+        }
     }
 }

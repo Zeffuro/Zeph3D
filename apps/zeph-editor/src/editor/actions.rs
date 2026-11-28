@@ -1,9 +1,9 @@
 use std::{mem, path::Path};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use eframe::egui;
 use serde_json::{Value, json};
-use zeph_render::editing::EditCommand;
+use zeph_render::{RuntimeUiMode, editing::EditCommand};
 
 use super::animation::{CREATE_SKINNED_SCENE, SET_ANIMATION_MARKERS, SET_ANIMATION_PLAYBACK};
 use super::board::{BAKE_NAVIGATION, SET_NAVIGATION};
@@ -16,14 +16,18 @@ use super::lighting::{
 use super::material_sampling::SET_MATERIAL_ANISOTROPY;
 use super::packages::{INSTALL_RECIPE_PACKAGE, INSTALL_RECIPE_PACKAGES};
 use super::particles::SET_PARTICLE_EMITTER;
-use super::physics_colliders::SET_PHYSICS_COLLIDER;
+use super::physics_colliders::{SET_COLLIDER_FILTER, SET_PHYSICS_COLLIDER};
 use super::physics_constraints::{SET_PHYSICS_CONSTRAINTS, active_constraints};
 use super::physics_hinges::{SET_PHYSICS_HINGES, active_hinges};
 use super::recipes::{APPLY_RECIPE, DEFINE_RECIPE, REFRESH_RECIPE};
 use super::sprites::SET_HYBRID_SPRITE;
 use super::terrain::{SCULPT_TERRAIN, SET_TERRAIN};
-use super::ui_authoring::{EDIT_RUNTIME_UI, document_for_scene};
-use super::{ERROR, Editor, MUTED, save_manifest, scene_entities};
+use super::ui_authoring::{
+    CREATE_RUNTIME_UI, EDIT_RUNTIME_UI, LINK_RUNTIME_UI, SET_DEFAULT_RUNTIME_UI,
+    SET_HUD_GAMEPLAY_LABEL, SET_RUNTIME_UI_STARTUP_PAGE, SET_SCENE_RUNTIME_UI_MODE,
+    SET_WIDGET_GAMEPLAY_VISIBILITY, default_document_name, document_for_scene,
+};
+use super::{Editor, save_manifest, scene_entities};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Scope {
@@ -63,10 +67,13 @@ pub(super) const REDO: &str = "redo";
 pub(super) const SAVE_COPY: &str = "save_copy";
 pub(super) const SAVE: &str = "save";
 pub(super) const RENAME: &str = "rename_entity";
+pub(super) const DELETE_ENTITY: &str = "delete_entity";
 pub(super) const COPY: &str = "copy_entities";
 pub(super) const PASTE: &str = "paste_entities";
 pub(super) const DUPLICATE: &str = "duplicate_entities";
 pub(super) const FIND: &str = "find_action";
+pub(super) const SEARCH_EVERYWHERE: &str = "search_everywhere";
+pub(super) const FIND_IN_FILES: &str = "find_in_files";
 pub(super) const CREATE_SCENE: &str = "create_scene";
 pub(super) const NEXT_SCENE_TAB: &str = "next_scene_tab";
 pub(super) const PREVIOUS_SCENE_TAB: &str = "previous_scene_tab";
@@ -89,6 +96,7 @@ pub(super) const RUN_SPECIFIC_SCENE: &str = "run_specific_scene";
 pub(super) const PLAY_MUTE_AUDIO: &str = "toggle_play_audio_mute";
 pub(super) const APPLY_PLAY_POSITIONS: &str = "apply_play_positions";
 pub(super) const TEST_UI: &str = "test_runtime_ui";
+pub(super) const SET_SCRIPT_WIDGET: &str = "set_script_widget";
 
 use Scope::{ActiveEntity, Document, EntityScene, Scene};
 
@@ -116,6 +124,8 @@ const ACTIONS: &[Action] = &[
         "",
     ),
     action(FIND, "Find Action", "Edit", Document, ""),
+    action(SEARCH_EVERYWHERE, "Search Everywhere", "Edit", Document, ""),
+    action(FIND_IN_FILES, "Find in Files", "Edit", Document, ""),
     action(FRAME_SELECTION, "Frame selection", "View", ActiveEntity, ""),
     action(TOOL_SELECT, "Select tool", "View", Document, ""),
     action(TOOL_MOVE, "Move tool", "View", Document, ""),
@@ -248,11 +258,88 @@ const ACTIONS: &[Action] = &[
         "scene, duel",
     ),
     action(
+        CREATE_RUNTIME_UI,
+        "Create and attach runtime UI",
+        "Runtime UI",
+        Scene,
+        "scene, document, font, starter",
+    ),
+    action(
         EDIT_RUNTIME_UI,
         "Edit runtime UI widget",
         "Runtime UI",
         Document,
         "document, operation",
+    ),
+    action(
+        LINK_RUNTIME_UI,
+        "Link a scene to existing runtime UI",
+        "Runtime UI",
+        Scene,
+        "scene, source_scene",
+    ),
+    action(
+        SET_DEFAULT_RUNTIME_UI,
+        "Set project Default UI",
+        "Project",
+        Document,
+        "source_scene",
+    ),
+    action(
+        SET_SCENE_RUNTIME_UI_MODE,
+        "Set scene UI mode",
+        "Runtime UI",
+        EntityScene,
+        "scene, mode",
+    ),
+    action(
+        SET_RUNTIME_UI_STARTUP_PAGE,
+        "Set this scene's runtime UI startup page",
+        "Runtime UI",
+        Scene,
+        "scene, page",
+    ),
+    action(
+        "set_gameplay_value",
+        "Set gameplay variable",
+        "Scene",
+        EntityScene,
+        "scene, name, value",
+    ),
+    action(
+        "set_game_variable",
+        "Set game variable",
+        "Project",
+        Document,
+        "name, value",
+    ),
+    action(
+        "set_gameplay_ui_action",
+        "Set gameplay button action",
+        "Runtime UI",
+        EntityScene,
+        "scene, id, binding",
+    ),
+    action(
+        SET_HUD_GAMEPLAY_LABEL,
+        "Bind HUD label to gameplay variable",
+        "Runtime UI",
+        EntityScene,
+        "scene, widget, binding",
+    ),
+    action(
+        SET_WIDGET_GAMEPLAY_VISIBILITY,
+        "Bind widget visibility to a gameplay toggle",
+        "Runtime UI",
+        EntityScene,
+        "scene, widget, binding",
+    ),
+    action(
+        SET_SCRIPT_WIDGET,
+        "Name UI widget for scripts",
+        "Runtime UI",
+        EntityScene,
+        "scene, widget, name",
     ),
     action(
         "set_input_map",
@@ -381,7 +468,7 @@ const ACTIONS: &[Action] = &[
         ActiveEntity,
         "visual",
     ),
-    action("delete_entity", "Delete entity", "Scene", ActiveEntity, ""),
+    action(DELETE_ENTITY, "Delete entity", "Scene", ActiveEntity, ""),
     action(
         "set_project_title",
         "Set project title",
@@ -395,6 +482,20 @@ const ACTIONS: &[Action] = &[
         "File",
         Document,
         "settings",
+    ),
+    action(
+        "set_collision_layers",
+        "Set project collision layers",
+        "File",
+        Document,
+        "layers",
+    ),
+    action(
+        "set_nvidia_settings",
+        "Set NVIDIA project configuration",
+        "File",
+        Document,
+        "project_id, configuration",
     ),
     action("set_default_scene", "Set default scene", "Scene", Scene, ""),
     action(
@@ -453,6 +554,13 @@ const ACTIONS: &[Action] = &[
         "Scene",
         Scene,
         "collider",
+    ),
+    action(
+        SET_COLLIDER_FILTER,
+        "Set collider filter",
+        "Scene",
+        Scene,
+        "body, filter",
     ),
     action(
         SET_ALPHA_TO_COVERAGE,
@@ -523,6 +631,11 @@ const ACTIONS: &[Action] = &[
 ];
 
 fn lookup(id: &str) -> Result<Action> {
+    let id = match id {
+        "set_gameplay_integer" => "set_gameplay_value",
+        "set_hud_integer_label" => SET_HUD_GAMEPLAY_LABEL,
+        id => id,
+    };
     ACTIONS
         .iter()
         .find(|action| action.id == id)
@@ -536,7 +649,18 @@ pub(super) fn action_label(id: &str) -> Option<&'static str> {
 
 fn command_action(command: &EditCommand) -> &'static str {
     match command {
+        EditCommand::CreateRuntimeUi { .. } => CREATE_RUNTIME_UI,
+        EditCommand::LinkRuntimeUi { .. } => LINK_RUNTIME_UI,
+        EditCommand::SetDefaultRuntimeUi { .. } => SET_DEFAULT_RUNTIME_UI,
+        EditCommand::SetSceneRuntimeUiMode { .. } => SET_SCENE_RUNTIME_UI_MODE,
+        EditCommand::SetRuntimeUiStartupPage { .. } => SET_RUNTIME_UI_STARTUP_PAGE,
         EditCommand::EditRuntimeUi { .. } => EDIT_RUNTIME_UI,
+        EditCommand::SetGameplayValue { .. } => "set_gameplay_value",
+        EditCommand::SetGameVariable { .. } => "set_game_variable",
+        EditCommand::SetGameplayUiAction { .. } => "set_gameplay_ui_action",
+        EditCommand::SetHudGameplayLabel { .. } => SET_HUD_GAMEPLAY_LABEL,
+        EditCommand::SetWidgetGameplayVisibility { .. } => SET_WIDGET_GAMEPLAY_VISIBILITY,
+        EditCommand::SetScriptWidget { .. } => SET_SCRIPT_WIDGET,
         EditCommand::SetInputMap { .. } => "set_input_map",
         EditCommand::Undo {} => UNDO,
         EditCommand::Redo {} => REDO,
@@ -549,9 +673,11 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetEntityEditorState { .. } => "set_entity_editor_state",
         EditCommand::SetEntityVisual { .. } => "set_entity_visual",
         EditCommand::SetEntityProperty { .. } => "set_entity_property",
-        EditCommand::DeleteEntity { .. } => "delete_entity",
+        EditCommand::DeleteEntity { .. } => DELETE_ENTITY,
         EditCommand::SetProjectTitle { .. } => "set_project_title",
         EditCommand::SetProjectSettings { .. } => "set_project_settings",
+        EditCommand::SetCollisionLayers { .. } => "set_collision_layers",
+        EditCommand::SetNvidiaSettings { .. } => "set_nvidia_settings",
         EditCommand::SetDefaultScene { .. } => "set_default_scene",
         EditCommand::CreateScene { .. } => CREATE_SCENE,
         EditCommand::ConvertDemoGeometry { .. } => CONVERT_DEMO_GEOMETRY,
@@ -569,6 +695,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetPhysicsHinges { .. } => SET_PHYSICS_HINGES,
         EditCommand::SetPhysicsConstraints { .. } => SET_PHYSICS_CONSTRAINTS,
         EditCommand::SetPhysicsCollider { .. } => SET_PHYSICS_COLLIDER,
+        EditCommand::SetColliderFilter { .. } => SET_COLLIDER_FILTER,
         EditCommand::SetSceneAlphaToCoverage { .. } => SET_ALPHA_TO_COVERAGE,
         EditCommand::SetMaterialAnisotropy { .. } => SET_MATERIAL_ANISOTROPY,
         EditCommand::SetVisibilityMaterials { .. } => "set_visibility_materials",
@@ -628,6 +755,38 @@ impl Palette {
 }
 
 impl Editor {
+    pub(super) fn editor_action_ids(&self) -> impl Iterator<Item = &str> {
+        ACTIONS
+            .iter()
+            .map(|action| action.id)
+            .chain(self.extensions.actions().map(|entry| entry.id))
+    }
+
+    pub(super) fn project_search_actions(
+        &self,
+    ) -> impl Iterator<Item = (&str, &str, &str, Option<&str>)> {
+        ACTIONS
+            .iter()
+            .copied()
+            .filter(|action| !matches!(action.id, SEARCH_EVERYWHERE | FIND_IN_FILES))
+            .map(|action| {
+                (
+                    action.id,
+                    action.label,
+                    action.group,
+                    self.unavailable(action, true),
+                )
+            })
+            .chain(self.extensions.actions().map(|entry| {
+                (
+                    entry.id,
+                    entry.label,
+                    "Extensions",
+                    self.extension_unavailable(entry),
+                )
+            }))
+    }
+
     pub(super) fn action_catalog(&self) -> Vec<Value> {
         ACTIONS
             .iter()
@@ -659,6 +818,10 @@ impl Editor {
         if let Err(error) = self.invoke_action(id, Some(command)) {
             self.error = Some(format!("{error:#}"));
         }
+    }
+
+    pub(super) fn action_unavailable(&self, id: &str) -> Option<&'static str> {
+        self.unavailable(lookup(id).ok()?, true)
     }
 
     fn unavailable(&self, action: Action, use_selection: bool) -> Option<&'static str> {
@@ -706,8 +869,30 @@ impl Editor {
             TEST_UI if self.runtime_ui_preview().is_none() => {
                 return Some("Enable runtime UI authoring preview first");
             }
-            EDIT_RUNTIME_UI if document_for_scene(&self.session, &self.selected).is_none() => {
+            CREATE_RUNTIME_UI | LINK_RUNTIME_UI => return self.runtime_ui_creation_unavailable(),
+            EDIT_RUNTIME_UI
+            | SET_RUNTIME_UI_STARTUP_PAGE
+            | SET_HUD_GAMEPLAY_LABEL
+            | SET_WIDGET_GAMEPLAY_VISIBILITY
+            | SET_SCRIPT_WIDGET
+            | "set_gameplay_ui_action"
+                if document_for_scene(&self.session, &self.selected).is_none() =>
+            {
                 return Some("Open a scene with a runtime UI document");
+            }
+            SET_RUNTIME_UI_STARTUP_PAGE
+            | SET_HUD_GAMEPLAY_LABEL
+            | SET_WIDGET_GAMEPLAY_VISIBILITY
+            | SET_SCRIPT_WIDGET
+            | "set_gameplay_ui_action"
+                if self
+                    .session
+                    .inspect_scene(&self.selected)
+                    .is_ok_and(|scene| {
+                        scene.scene.runtime_ui_mode() != RuntimeUiMode::Override
+                    }) =>
+            {
+                return Some("Choose Local UI override in Scene Settings first");
             }
             APPLY_RECIPE | DEFINE_RECIPE if self.session.project().recipes().is_empty() => {
                 return Some("This project has no recipes");
@@ -736,7 +921,10 @@ impl Editor {
             "set_scene_projection" if self.projection().is_none() => {
                 return Some("This scene has no editable camera");
             }
-            SET_PHYSICS_HINGES | SET_PHYSICS_COLLIDER | SET_PHYSICS_CONSTRAINTS
+            SET_PHYSICS_HINGES
+            | SET_PHYSICS_COLLIDER
+            | SET_PHYSICS_CONSTRAINTS
+            | SET_COLLIDER_FILTER
                 if active_hinges(&self.session, &self.selected).is_none() =>
             {
                 return Some("Open a physics scene");
@@ -791,6 +979,9 @@ impl Editor {
             _ => {}
         }
         if matches!(action.scope, EntityScene | ActiveEntity) {
+            if action.id == COPY && self.selected_ui_widget().is_some() {
+                return None;
+            }
             let Some(scene) = scene_entities(&self.session, &self.selected) else {
                 return Some("Open a scene with editable entities");
             };
@@ -798,13 +989,20 @@ impl Editor {
                 let Some(id) = self.entities.selected() else {
                     return Some("Select an entity first");
                 };
-                if action.id == "delete_entity"
-                    && scene
+                if action.id == DELETE_ENTITY {
+                    if self.entities.selection_count() != 1 {
+                        return Some("Select one entity to delete");
+                    }
+                    if scene.editor_state(id).locked || scene.prefab_member(id).is_some() {
+                        return Some("Unlock the entity or detach its prefab first");
+                    }
+                    if scene
                         .entities
                         .iter()
                         .any(|entity| entity.parent.as_deref() == Some(id))
-                {
-                    return Some("Move or delete its children first");
+                    {
+                        return Some("Move or delete its children first");
+                    }
                 }
             }
         }
@@ -875,6 +1073,41 @@ impl Editor {
             SET_BLOOM => args["bloom"] = json!(self.bloom()),
             SET_GRADE => args["grade"] = json!(self.grade()),
             SET_AO => args["ambient_occlusion"] = json!(self.ambient_occlusion()),
+            CREATE_RUNTIME_UI => {
+                args["document"] = json!(format!("ui/{}", default_document_name(&self.selected)));
+                args["font"] = json!(super::assets::STARTER_FONT);
+                args["starter"] = json!({"kind": "hud"});
+            }
+            LINK_RUNTIME_UI => {
+                let source = self
+                    .session
+                    .project()
+                    .scenes
+                    .iter()
+                    .find(|scene| scene.id != self.selected && scene.has_runtime_ui())
+                    .context("No scene has an existing runtime UI document")?;
+                args["source_scene"] = json!(source.id);
+            }
+            SET_DEFAULT_RUNTIME_UI => {
+                let source = self.session.project().scenes.iter().find(|scene| {
+                    scene.id == self.selected && scene.runtime_ui_mode() == RuntimeUiMode::Override
+                });
+                args["source_scene"] = json!(source.map(|scene| &scene.id));
+            }
+            SET_SCENE_RUNTIME_UI_MODE => {
+                let scene = self.session.inspect_scene(&self.selected)?;
+                args["mode"] = json!(scene.scene.runtime_ui_mode());
+            }
+            SET_RUNTIME_UI_STARTUP_PAGE => {
+                let scene = self
+                    .session
+                    .project()
+                    .scenes
+                    .iter()
+                    .find(|scene| scene.id == self.selected)
+                    .context("Choose a scene")?;
+                args["page"] = json!(scene.runtime_ui_startup_page());
+            }
             EDIT_RUNTIME_UI => {
                 let (id, document) = document_for_scene(&self.session, &self.selected)
                     .context("This scene has no runtime UI")?;
@@ -899,6 +1132,106 @@ impl Editor {
                 args["document"] = json!(id);
                 args["operation"] = json!(operation);
             }
+            "set_gameplay_value" => {
+                let values = scene_entities(&self.session, &self.selected)
+                    .context("Open an authored entity scene")?;
+                let (name, value) = values
+                    .gameplay_values
+                    .first_key_value()
+                    .map_or(("score", json!(0)), |(name, value)| {
+                        (name.as_str(), json!(value))
+                    });
+                args["name"] = json!(name);
+                args["value"] = json!(value);
+            }
+            "set_game_variable" => {
+                let (name, value) = self
+                    .session
+                    .project()
+                    .game_variables()
+                    .first_key_value()
+                    .map_or(("score", json!(0)), |(name, value)| {
+                        (name.as_str(), json!(value))
+                    });
+                args["name"] = json!(name);
+                args["value"] = value;
+            }
+            "set_gameplay_ui_action" => {
+                let project = self.session.project();
+                let scene = &project.scenes[project.scene_index(Some(&self.selected))?];
+                let (id, binding) = scene
+                    .gameplay_ui_actions()
+                    .next()
+                    .context("Create a button action in Scene Settings first")?;
+                args["id"] = json!(id);
+                args["binding"] = json!(binding);
+            }
+            SET_HUD_GAMEPLAY_LABEL => {
+                let (_, document) = document_for_scene(&self.session, &self.selected)
+                    .context("This scene has no Runtime UI")?;
+                let definition = self
+                    .session
+                    .project()
+                    .scenes
+                    .iter()
+                    .find(|scene| scene.id == self.selected)
+                    .context("Scene is missing")?;
+                let mut widget = None;
+                let selected = self.selected_ui_widget().map(|selection| selection.widget);
+                document.visit_widgets(|node, layer| {
+                    if layer == zeph_ui::Layer::Hud
+                        && matches!(node.kind, zeph_ui::Widget::Label)
+                        && !definition.hud_label_has_builtin_binding(node.id)
+                        && (widget.is_none() || selected == Some(node.id))
+                    {
+                        widget = Some(node.id);
+                    }
+                })?;
+                let widget = widget.context("Add an ordinary label on the HUD first")?;
+                let binding = definition
+                    .hud_gameplay_label(widget)
+                    .or_else(|| {
+                        let variables = self
+                            .session
+                            .project()
+                            .gameplay_variables_for(definition.entities());
+                        let variable = variables.keys().next()?;
+                        Some(zeph_render::HudGameplayLabelBinding {
+                            variable: variable.clone(),
+                            prefix: String::new(),
+                        })
+                    })
+                    .context(
+                        "Add a gameplay variable in Scene Settings or Project Settings first",
+                    )?;
+                args["widget"] = json!(widget);
+                args["binding"] = json!(binding);
+            }
+            SET_WIDGET_GAMEPLAY_VISIBILITY => {
+                let selection = self
+                    .selected_ui_widget()
+                    .context("Select a UI widget first")?;
+                let project = self.session.project();
+                let scene = &project.scenes[project.scene_index(Some(&self.selected))?];
+                let binding = scene
+                    .gameplay_visibility(selection.widget)
+                    .or_else(|| {
+                        let variables = project.gameplay_variables_for(scene.entities());
+                        variables
+                            .iter()
+                            .find(|(_, value)| {
+                                matches!(value, zeph_render::GameplayValue::Toggle(_))
+                            })
+                            .map(|(name, _)| zeph_render::GameplayVisibilityBinding {
+                                variable: name.clone(),
+                                visible_when: true,
+                            })
+                    })
+                    .context("Add a Toggle in Scene Settings or Project Settings first")?;
+                args["widget"] = json!(selection.widget);
+                args["binding"] = json!(binding);
+            }
+            SET_SCRIPT_WIDGET => bail!("Use Script name in the widget Inspector"),
             "set_input_map" => args["map"] = json!(self.session.project().input_map()),
             "create_entity" => {
                 let scene = scene_entities(&self.session, &self.selected)
@@ -931,6 +1264,18 @@ impl Editor {
             "set_project_settings" => {
                 args["settings"] = json!(self.session.project().default_settings())
             }
+            "set_collision_layers" => {
+                args["layers"] = json!(self.session.project().collision_layers());
+            }
+            "set_nvidia_settings" => {
+                let project = self.session.project();
+                args["project_id"] = json!(
+                    project
+                        .project_id()
+                        .unwrap_or_else(zeph_streamline::Uuid::new_v4)
+                );
+                args["configuration"] = json!(project.nvidia());
+            }
             "set_scene_title" => args["title"] = json!(self.title),
             "set_scene_folder" => {
                 args["folder"] = json!(
@@ -961,6 +1306,15 @@ impl Editor {
                         .and_then(|scene| scene.physics_collider(0))
                 );
             }
+            SET_COLLIDER_FILTER => {
+                args["body"] = json!(0);
+                args["filter"] = json!(
+                    super::lighting::scene(&self.session, &self.selected)
+                        .and_then(|scene| scene.collider_filter(0))
+                        .cloned()
+                        .unwrap_or_default()
+                );
+            }
             "set_visibility_materials" => {
                 args["cooked_materials"] = json!(self.visibility_materials())
             }
@@ -987,12 +1341,13 @@ impl Editor {
             return self.invoke_extension_action(id);
         }
         let action = lookup(id)?;
-        if let Some(reason) = self.unavailable(action, command.is_none()) {
+        let use_selection = command.is_none() && !matches!(id, UNDO | REDO);
+        if let Some(reason) = self.unavailable(action, use_selection) {
             anyhow::bail!("{reason}");
         }
         if let Some(command) = command {
             ensure!(
-                command_action(&command) == id,
+                command_action(&command) == action.id,
                 "Arguments do not match {}",
                 action.label
             );
@@ -1012,6 +1367,14 @@ impl Editor {
         );
         if id == FIND {
             self.open_palette();
+            return Ok(());
+        }
+        if matches!(id, SEARCH_EVERYWHERE | FIND_IN_FILES) {
+            self.search_request = Some(if id == FIND_IN_FILES {
+                super::workspace::SearchMode::Text
+            } else {
+                super::workspace::SearchMode::Named
+            });
             return Ok(());
         }
         if matches!(id, RUN_CURRENT_SCENE | RUN_SPECIFIC_SCENE) {
@@ -1134,15 +1497,39 @@ impl Editor {
         clicked
     }
 
+    pub(super) fn toolbar_action(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        label: &str,
+        icon: impl FnOnce(&mut egui::Ui, &str) -> egui::Response,
+    ) {
+        let action = lookup(id).expect("registered toolbar action");
+        let unavailable = self.unavailable(action, true);
+        let title = self.action_shortcut_text(ui.ctx(), id).map_or_else(
+            || label.to_owned(),
+            |shortcut| format!("{label} ({shortcut})"),
+        );
+        let response = ui
+            .add_enabled_ui(unavailable.is_none(), |ui| icon(ui, label))
+            .inner;
+        let response = if let Some(reason) = unavailable {
+            response.on_disabled_hover_text(format!("{title}\n{reason}"))
+        } else {
+            response.on_hover_text(title)
+        };
+        if response.clicked()
+            && let Err(error) = self.start_action(id, ui.ctx())
+        {
+            self.error = Some(format!("{error:#}"));
+        }
+    }
+
     fn action_row(&self, ui: &mut egui::Ui, action: Action, label: &str) -> egui::Response {
         let unavailable = self.unavailable(action, true);
         let mut button = egui::Button::new(label);
-        if let Some(shortcut) = self
-            .keymap
-            .shortcut(action.id)
-            .or_else(|| super::clipboard::shortcut(action.id))
-        {
-            button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));
+        if let Some(shortcut) = self.action_shortcut_text(ui.ctx(), action.id) {
+            button = button.shortcut_text(shortcut);
         }
         let response = ui.add_enabled(unavailable.is_none(), button);
         if let Some(reason) = unavailable {
@@ -1150,6 +1537,21 @@ impl Editor {
         } else {
             response
         }
+    }
+
+    pub(super) fn action_shortcut_text(&self, ctx: &egui::Context, id: &str) -> Option<String> {
+        let shortcut = self
+            .keymap
+            .shortcut(id)
+            .or_else(|| super::clipboard::shortcut(id))?;
+        let mut label = ctx.format_shortcut(&shortcut);
+        if id == REDO
+            && let Some(alternate) = self.keymap.redo_alternate()
+        {
+            label.push_str(" / ");
+            label.push_str(&ctx.format_shortcut(&alternate));
+        }
+        Some(label)
     }
 
     fn open_palette(&mut self) {
@@ -1160,7 +1562,15 @@ impl Editor {
         };
     }
 
+    pub(super) fn apply_action_arguments(&mut self, id: &str, arguments: &str) -> Result<()> {
+        let command = parse_arguments(lookup(id)?, arguments)?;
+        self.invoke_action(id, Some(command))
+    }
+
     pub(super) fn start_action(&mut self, id: &str, ctx: &egui::Context) -> Result<()> {
+        if matches!(id, UNDO | REDO) {
+            return self.invoke_action(id, None);
+        }
         let action = lookup(id)?;
         if let Some(reason) = self.unavailable(action, true) {
             anyhow::bail!("{reason}");
@@ -1197,7 +1607,7 @@ impl Editor {
             ui.heading("Find Action");
             if let Some((action, arguments)) = &mut state.form {
                 ui.strong(action.label);
-                ui.label(egui::RichText::new(action.arguments).color(MUTED));
+                ui.weak(action.arguments);
                 let input = ui.add(
                     egui::TextEdit::multiline(arguments)
                         .code_editor()
@@ -1210,9 +1620,7 @@ impl Editor {
                 if ui
                     .horizontal(|ui| {
                         if ui.button("Run").clicked() {
-                            match parse_arguments(*action, arguments)
-                                .and_then(|command| self.invoke_action(action.id, Some(command)))
-                            {
+                            match self.apply_action_arguments(action.id, arguments) {
                                 Ok(()) => state.open = false,
                                 Err(error) => state.error = Some(format!("{error:#}")),
                             }
@@ -1246,7 +1654,7 @@ impl Editor {
                             {
                                 continue;
                             }
-                            let label = format!("{} · {}", action.group, action.label);
+                            let label = format!("{}: {}", action.group, action.label);
                             if !self.action_row(ui, action, &label).clicked() {
                                 continue;
                             }
@@ -1296,7 +1704,7 @@ impl Editor {
                     });
             }
             if let Some(error) = &state.error {
-                ui.colored_label(ERROR, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             if ui.button("Close").clicked() {
                 state.open = false;

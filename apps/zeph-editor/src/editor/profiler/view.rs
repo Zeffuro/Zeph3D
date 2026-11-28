@@ -23,6 +23,16 @@ impl Profiler {
         let mut overlay = collider_overlay;
 
         ui.horizontal_wrapped(|ui| {
+            let fps = if let Some((fps, expires)) = self.viewport_fps(std::time::Instant::now()) {
+                ui.ctx().request_repaint_after(expires);
+                format!("Viewport FPS  {fps:.0}")
+            } else {
+                "Viewport FPS  —".to_owned()
+            };
+            ui.strong(fps).on_hover_text(
+                "Rendered viewport frames per second. The editor redraws the scene on demand.",
+            );
+            ui.separator();
             for (page, label) in [
                 (Page::Overview, "Overview"),
                 (Page::RenderGraph, "Render Graph"),
@@ -89,7 +99,7 @@ impl Profiler {
             return;
         }
         ui.weak(format!(
-            "{} frame samples · Newest first",
+            "{} frame samples, Newest first",
             self.samples.len()
         ));
         let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
@@ -107,8 +117,8 @@ impl Profiler {
                         .show_tooltip_when_elided(false),
                 )
                 .on_hover_ui(|ui| {
-                    ui.label(format!("{} · Tick {}", sample.scene, sample.tick));
-                    ui.label(format!("CPU {cpu} · GPU {gpu}"));
+                    ui.label(format!("{}, Tick {}", sample.scene, sample.tick));
+                    ui.label(format!("CPU {cpu}, GPU {gpu}"));
                 });
             }
         });
@@ -121,9 +131,43 @@ impl Profiler {
         };
         let submission = &sample.submission;
         ui.label(format!(
-            "{} · Tick {} · Sample {}",
+            "{}, Tick {}, Sample {}",
             sample.scene, sample.tick, sample.id
         ));
+        if let Some(selection) = submission.authored_batching {
+            ui.label(selection.label());
+        }
+        if let Some(indexed) = submission.indexed_visibility {
+            ui.label(format!(
+                "{} geometry groups, {} draw ranges, {}-bit indices",
+                indexed.geometry_groups, indexed.draw_ranges, indexed.index_bits
+            ));
+            if let Some(reason) = indexed.cpu_fallback {
+                ui.label("CPU visibility, Direct draws");
+                ui.weak(reason.label());
+                if let Some(visible) = indexed.cpu_visible_instances {
+                    ui.label(format!("CPU visibility survivors  {visible}"));
+                }
+            } else {
+                ui.label("GPU frustum culling, Indirect draws");
+            }
+            ui.label(format!(
+                "Indexed mesh transfer  {} staged, {} copied on GPU",
+                format_bytes(indexed.mesh_upload_bytes),
+                format_bytes(indexed.mesh_copy_bytes),
+            ));
+            if let Some(shade) = indexed.hdr_camera_shade {
+                ui.label("Indexed HDR camera shade");
+                ui.label(format!(
+                    "{} submitted ranges, {} CPU-known empty ranges, {} draw calls",
+                    shade.submitted_ranges, shade.empty_ranges, shade.draw_calls,
+                ));
+                ui.label(format!(
+                    "{} pipeline binds, {} material binds",
+                    shade.pipeline_binds, shade.material_binds,
+                ));
+            }
+        }
         ui.label(format!("Draw calls  {}", submission.draw_calls));
         ui.label(format!(
             "Textured draw calls  {}",
@@ -239,6 +283,16 @@ fn show_resources(ui: &mut egui::Ui, resources: Resources) {
 
 fn count_text(count: Option<usize>) -> String {
     count.map_or_else(|| "Unavailable".to_owned(), |count| count.to_string())
+}
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 pub(super) fn duration_text(ns: f64, scale: f64, unit: &str) -> String {

@@ -56,40 +56,45 @@ impl AssetBrowser {
         let mut selected = None;
         let mut load = None;
         let mut thumbnail_slots = THUMBNAILS - 1;
-        egui::ScrollArea::vertical()
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("asset-grid")
-            .auto_shrink([false, true])
-            .show_rows(ui, CARD_HEIGHT, count.div_ceil(columns), |ui, rows| {
-                let width = ((ui.available_width() + gap) / columns as f32 - gap).max(0.0);
-                for row in rows {
-                    let start = row * columns;
-                    let cards = start..(start + columns).min(count);
-                    #[cfg(test)]
-                    {
-                        self.drawn_rows += cards.len();
-                    }
-                    ui.horizontal(|ui| {
-                        for item in cards {
-                            let number = self.displayed()[item];
-                            let preview =
-                                thumbnail_slots > 0 && self.row_thumbnail_key(number).is_some();
-                            if preview {
-                                thumbnail_slots -= 1;
-                                if load.is_none()
-                                    && self.grid_thumbnails.pending.is_none()
-                                    && self.grid_thumbnail_missing(number)
-                                {
-                                    load = Some(number);
-                                }
-                            }
-                            let response = self.show_card(ui, number, width, preview, create);
-                            if response.clicked() || response.double_clicked() {
-                                selected = Some((number, response.double_clicked()));
+            .auto_shrink([false, true]);
+        if let Some(position) = self.take_selection_scroll() {
+            let row = position / columns;
+            scroll = scroll
+                .vertical_scroll_offset(row as f32 * (CARD_HEIGHT + ui.spacing().item_spacing.y));
+        }
+        scroll.show_rows(ui, CARD_HEIGHT, count.div_ceil(columns), |ui, rows| {
+            let width = ((ui.available_width() + gap) / columns as f32 - gap).max(0.0);
+            for row in rows {
+                let start = row * columns;
+                let cards = start..(start + columns).min(count);
+                #[cfg(test)]
+                {
+                    self.drawn_rows += cards.len();
+                }
+                ui.horizontal(|ui| {
+                    for item in cards {
+                        let number = self.displayed()[item];
+                        let preview =
+                            thumbnail_slots > 0 && self.row_thumbnail_key(number).is_some();
+                        if preview {
+                            thumbnail_slots -= 1;
+                            if load.is_none()
+                                && self.grid_thumbnails.pending.is_none()
+                                && self.grid_thumbnail_missing(number)
+                            {
+                                load = Some(number);
                             }
                         }
-                    });
-                }
-            });
+                        let response = self.show_card(ui, number, width, preview, create);
+                        if response.clicked() || response.double_clicked() {
+                            selected = Some((number, response.double_clicked()));
+                        }
+                    }
+                });
+            }
+        });
         if let Some(number) = load {
             self.start_grid_thumbnail(number);
         }
@@ -216,7 +221,7 @@ impl AssetBrowser {
                     Stroke::new(
                         1.4,
                         if selected {
-                            theme::ACCENT
+                            theme::accent(ui)
                         } else {
                             ui.visuals().weak_text_color()
                         },
@@ -342,6 +347,10 @@ fn type_icon(painter: &egui::Painter, center: Pos2, kind: BrowserKind, stroke: S
             outline();
             line(&[(-12., -4.), (12., -4.)]);
             line(&[(-4., -4.), (-4., 9.)]);
+        }
+        BrowserKind::Font => {
+            line(&[(-9., 7.), (0., -9.), (9., 7.)]);
+            line(&[(-5., 1.), (5., 1.)]);
         }
         BrowserKind::Script | BrowserKind::Plugin => {
             line(&[(-7., -5.), (-13., 0.), (-7., 5.)]);

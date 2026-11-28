@@ -187,9 +187,11 @@ fn verify_viewport(
     )?;
     let materials = draws(|texture| viewport.upload_texture(texture))?;
     let input = |mesh, instances, count| {
+        let mut frame = make_frame(mesh, instances, 1., true, true)?;
+        frame.lighting.as_mut().unwrap().uniforms.sun[3] = 1.0;
         Ok::<_, anyhow::Error>(Frame {
             draws: &materials[..count],
-            ..make_frame(mesh, instances, 1., true, true)?
+            ..frame
         })
     };
     crate::gpu_errors(&render.device, "validating indexed blend viewport", || {

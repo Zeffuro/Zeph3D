@@ -95,6 +95,7 @@ impl DrawDescriptors {
                 DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_) => {
                     unreachable!("screen overlay raster texture")
                 }
+                DrawTexture::SolidMaterial { .. } => unreachable!("indexed HDR material"),
                 DrawTexture::Sprite(handle) => [
                     self.sampled_set(gpu, bindings, slots, (handle, draw.sprite_sampler()))?,
                     empty,

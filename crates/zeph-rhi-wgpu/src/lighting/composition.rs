@@ -12,6 +12,7 @@ use super::{
 use crate::{
     gpu_errors,
     render::{VERTEX_ATTRIBUTES, vertex_layout},
+    texture::Textures,
 };
 
 pub(super) fn create_world_guide(
@@ -162,7 +163,7 @@ impl OverlayPipelines {
                         source: wgpu::ShaderSource::Wgsl(HDR_OVERLAY_SHADER.into()),
                     })
                 });
-                let create = |fragment, layouts: &[_], blend| {
+                let create = |vertex, fragment, layouts: &[_], blend, attributes| {
                     let targets = [Some(wgpu::ColorTargetState {
                         format,
                         blend,
@@ -172,20 +173,38 @@ impl OverlayPipelines {
                         device,
                         &shader,
                         layouts,
-                        ("vs_main", &[vertex_layout(&VERTEX_ATTRIBUTES[..3])]),
+                        (vertex, &[vertex_layout(attributes)]),
                         Some((fragment, &targets)),
                         None,
                         1,
                     )
                 };
                 let layouts = [Some(scene_layout), Some(texture_layout)];
-                let solid = solid.then(|| create("fs_solid", &layouts[..1], None));
-                let glyph = glyph.then(|| create("fs_glyph", &layouts, None));
+                let solid = solid.then(|| {
+                    create(
+                        "vs_main",
+                        "fs_solid",
+                        &layouts[..1],
+                        None,
+                        &VERTEX_ATTRIBUTES[..3],
+                    )
+                });
+                let glyph = glyph.then(|| {
+                    create(
+                        "vs_main",
+                        "fs_glyph",
+                        &layouts,
+                        None,
+                        &VERTEX_ATTRIBUTES[..3],
+                    )
+                });
                 let image = image.then(|| {
                     create(
+                        "vs_blend",
                         "fs_image_blend",
                         &layouts,
                         Some(wgpu::BlendState::ALPHA_BLENDING),
+                        &VERTEX_ATTRIBUTES,
                     )
                 });
                 (shader, solid, glyph, image)
@@ -206,10 +225,10 @@ impl OverlayPipelines {
     pub(super) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        geometry: &DrawGeometry<'_>,
+        (vertices, textures): (&wgpu::Buffer, &Textures),
         draws: &[Draw],
     ) {
-        pass.set_vertex_buffer(0, geometry.vertices.slice(..));
+        pass.set_vertex_buffer(0, vertices.slice(..));
         for draw in draws.iter().filter(|draw| draw.is_hdr_overlay()) {
             if let Some(DrawTexture::Sprite(texture)) = draw.raster_texture() {
                 let pipeline = if draw.alpha == AlphaMode::Blend {
@@ -224,8 +243,7 @@ impl OverlayPipelines {
                 );
                 pass.set_bind_group(
                     1,
-                    geometry
-                        .textures
+                    textures
                         .get_sampled(texture, draw.sprite_sampler())
                         .expect("validated wgpu HDR glyph texture"),
                     &[],

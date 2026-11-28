@@ -41,10 +41,10 @@ impl HdrResolve {
                 label: Some("HDR temporal shader"),
                 source: wgpu::ShaderSource::Wgsl(
                     concat!(
-                        include_str!("../reprojection.wgsl"),
-                        include_str!("settings.wgsl"),
-                        include_str!("resolve.wgsl"),
-                        include_str!("hdr/reproject.wgsl"),
+                        include_str!("../../../shaders/viewport/reprojection.wgsl"),
+                        include_str!("../../../shaders/viewport/temporal/settings.wgsl"),
+                        include_str!("../../../shaders/viewport/temporal/resolve.wgsl"),
+                        include_str!("../../../shaders/viewport/temporal/hdr/reproject.wgsl"),
                     )
                     .into(),
                 ),

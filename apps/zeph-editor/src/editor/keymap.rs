@@ -10,44 +10,81 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ERROR, Editor,
+    Editor,
     actions::{
-        CLOSE_ACTIVE_SCENE_TAB, CREATE_SCENE, DUPLICATE, FIND, FRAME_SELECTION, NEXT_SCENE_TAB,
-        PLAY_PAUSE, PLAY_START, PLAY_STEP, PLAY_STOP, PREVIOUS_SCENE_TAB, REDO, RENAME,
-        RUN_CURRENT_SCENE, RUN_SPECIFIC_SCENE, SAVE, SAVE_COPY, TOOL_MOVE, TOOL_ROTATE, TOOL_SCALE,
-        TOOL_SELECT, UNDO, action_label,
+        CLOSE_ACTIVE_SCENE_TAB, CREATE_SCENE, DELETE_ENTITY, DUPLICATE, FIND, FIND_IN_FILES,
+        FRAME_SELECTION, NEXT_SCENE_TAB, PLAY_PAUSE, PLAY_START, PLAY_STEP, PLAY_STOP,
+        PREVIOUS_SCENE_TAB, REDO, RENAME, RUN_CURRENT_SCENE, RUN_SPECIFIC_SCENE, SAVE, SAVE_COPY,
+        SEARCH_EVERYWHERE, TOOL_MOVE, TOOL_ROTATE, TOOL_SCALE, TOOL_SELECT, UNDO, action_label,
     },
 };
+
+mod settings;
 
 const FILE: &str = ".zeph-editor-keymap.json";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 8192;
-const DEFAULTS: [(&str, &str); 22] = [
-    (FIND, "Command+Shift+A"),
-    (PLAY_START, "F5"),
-    (PLAY_STOP, "Shift+F5"),
-    (PLAY_PAUSE, "F6"),
-    (PLAY_STEP, "F7"),
-    (RUN_CURRENT_SCENE, "Shift+F6"),
-    (RUN_SPECIFIC_SCENE, "Ctrl+Shift+F5"),
-    (FRAME_SELECTION, "F"),
-    (UNDO, "Command+Z"),
-    (REDO, "Command+Shift+Z"),
-    (RENAME, "F2"),
-    (DUPLICATE, "Command+D"),
-    (SAVE, "Command+S"),
-    (SAVE_COPY, "Command+Shift+S"),
-    (CREATE_SCENE, "Command+N"),
-    (NEXT_SCENE_TAB, "Ctrl+Tab"),
-    (PREVIOUS_SCENE_TAB, "Ctrl+Shift+Tab"),
-    (CLOSE_ACTIVE_SCENE_TAB, "Command+Shift+W"),
-    (TOOL_SELECT, "Q"),
-    (TOOL_MOVE, "W"),
-    (TOOL_ROTATE, "E"),
-    (TOOL_SCALE, "R"),
+const REDO_ALTERNATE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::Y);
+const GROUPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Search",
+        &[
+            (FIND, "Command+Shift+A"),
+            (SEARCH_EVERYWHERE, "Command+K"),
+            (FIND_IN_FILES, "Command+Shift+F"),
+        ],
+    ),
+    (
+        "Play",
+        &[
+            (PLAY_START, "F5"),
+            (PLAY_STOP, "Shift+F5"),
+            (PLAY_PAUSE, "F6"),
+            (PLAY_STEP, "F7"),
+            (RUN_CURRENT_SCENE, "Shift+F6"),
+            (RUN_SPECIFIC_SCENE, "Ctrl+Shift+F5"),
+        ],
+    ),
+    (
+        "Editing",
+        &[
+            (UNDO, "Command+Z"),
+            (REDO, "Command+Shift+Z"),
+            (RENAME, "F2"),
+            (DELETE_ENTITY, "Delete"),
+            (DUPLICATE, "Command+D"),
+        ],
+    ),
+    (
+        "Scenes",
+        &[
+            (SAVE, "Command+S"),
+            (SAVE_COPY, "Command+Shift+S"),
+            (CREATE_SCENE, "Command+N"),
+            (NEXT_SCENE_TAB, "Ctrl+Tab"),
+            (PREVIOUS_SCENE_TAB, "Ctrl+Shift+Tab"),
+            (CLOSE_ACTIVE_SCENE_TAB, "Command+Shift+W"),
+        ],
+    ),
+    (
+        "Viewport",
+        &[
+            (FRAME_SELECTION, "F"),
+            (TOOL_SELECT, "Q"),
+            (TOOL_MOVE, "W"),
+            (TOOL_ROTATE, "E"),
+            (TOOL_SCALE, "R"),
+        ],
+    ),
 ];
 
-#[derive(Clone, Deserialize, Serialize)]
+fn defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
+    GROUPS
+        .iter()
+        .flat_map(|(_, bindings)| bindings.iter().copied())
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Shortcuts {
     version: u32,
@@ -58,8 +95,7 @@ impl Default for Shortcuts {
     fn default() -> Self {
         Self {
             version: VERSION,
-            bindings: DEFAULTS
-                .into_iter()
+            bindings: defaults()
                 .map(|(action, chord)| (action.to_owned(), chord.to_owned()))
                 .collect(),
         }
@@ -145,6 +181,7 @@ pub(super) struct Keymap {
     current: Shortcuts,
     compiled: BTreeMap<String, KeyboardShortcut>,
     draft: Option<Shortcuts>,
+    query: String,
     error: Option<String>,
 }
 
@@ -153,10 +190,11 @@ impl Keymap {
         let path = root.join(FILE);
         let loaded = Shortcuts::read(&path).and_then(|mut current| {
             let mut compiled = current.compile()?;
-            for (action, chord) in DEFAULTS {
+            for (action, chord) in defaults() {
                 if matches!(
                     action,
                     DUPLICATE
+                        | DELETE_ENTITY
                         | CREATE_SCENE
                         | TOOL_SELECT
                         | TOOL_MOVE
@@ -168,6 +206,8 @@ impl Keymap {
                         | PLAY_STEP
                         | RUN_CURRENT_SCENE
                         | RUN_SPECIFIC_SCENE
+                        | SEARCH_EVERYWHERE
+                        | FIND_IN_FILES
                 ) && !current.bindings.contains_key(action)
                 {
                     let shortcut = parse_chord(chord)?;
@@ -196,6 +236,7 @@ impl Keymap {
                 current,
                 compiled,
                 draft: None,
+                query: String::new(),
                 error: None,
             },
             error,
@@ -206,8 +247,29 @@ impl Keymap {
         self.compiled.get(action).copied()
     }
 
-    pub fn open(&mut self) {
-        self.draft = Some(self.current.clone());
+    pub(super) fn uses_shortcut(&self, key: Key, modifiers: Modifiers) -> bool {
+        self.compiled.values().any(|shortcut| {
+            shortcut.logical_key == key && modifiers.matches_exact(shortcut.modifiers)
+        })
+    }
+
+    pub fn redo_alternate(&self) -> Option<KeyboardShortcut> {
+        self.shortcut(REDO)?;
+        let ctrl = if cfg!(target_os = "macos") {
+            Modifiers::CTRL
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        (!self.compiled.values().any(|shortcut| {
+            shortcut.logical_key == REDO_ALTERNATE.logical_key
+                && ctrl.matches_exact(shortcut.modifiers)
+        }))
+        .then_some(REDO_ALTERNATE)
+    }
+
+    pub fn discard_draft(&mut self) {
+        self.draft = None;
+        self.query.clear();
         self.error = None;
     }
 
@@ -238,69 +300,46 @@ impl Keymap {
                 else {
                     return None;
                 };
-                self.compiled.iter().find_map(|(action, shortcut)| {
-                    (allowed(action)
-                        && *key == shortcut.logical_key
-                        && modifiers.matches_exact(shortcut.modifiers))
-                    .then_some((index, action))
-                })
+                let matches = |shortcut: &KeyboardShortcut| {
+                    *key == shortcut.logical_key && modifiers.matches_exact(shortcut.modifiers)
+                };
+                let action = self
+                    .compiled
+                    .iter()
+                    .find(|(_, shortcut)| matches(shortcut))
+                    .map(|(action, _)| action.as_str())
+                    .or_else(|| {
+                        (matches(&REDO_ALTERNATE) && self.redo_alternate().is_some())
+                            .then_some(REDO)
+                    })?;
+                allowed(action).then_some((index, action))
             })?;
             input.events.remove(index);
-            Some(action.clone())
+            Some(action.to_owned())
         })
-    }
-
-    pub fn show(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.draft.take() else {
-            return;
-        };
-        let mut close = false;
-        let modal = egui::Modal::new(egui::Id::new("editor-keymap")).show(ctx, |ui| {
-            ui.set_width(365.0);
-            ui.heading("Keyboard shortcuts");
-            ui.label("Use Command, Shift or Alt with a key. Leave blank to unbind.");
-            egui::Grid::new("shortcut-rows")
-                .striped(true)
-                .show(ui, |ui| {
-                    for (id, _) in DEFAULTS {
-                        ui.label(action_label(id).expect("registered shortcut"));
-                        ui.add(
-                            egui::TextEdit::singleline(
-                                draft.bindings.entry(id.to_owned()).or_default(),
-                            )
-                            .desired_width(178.0),
-                        );
-                        ui.end_row();
-                    }
-                });
-            if let Some(error) = &self.error {
-                ui.colored_label(ERROR, error);
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Reset defaults").clicked() {
-                    draft = Shortcuts::default();
-                    self.error = None;
-                }
-                if ui.button("Apply").clicked() {
-                    match self.apply(draft.clone()) {
-                        Ok(()) => close = true,
-                        Err(error) => self.error = Some(format!("{error:#}")),
-                    }
-                }
-                close |= ui.button("Cancel").clicked();
-            });
-        });
-        if !close && !modal.should_close() {
-            self.draft = Some(draft);
-        }
     }
 }
 
 impl Editor {
+    pub(super) fn handle_search_shortcut(&mut self, ctx: &egui::Context) {
+        if self.scene_navigation_enabled()
+            && !self.palette.is_open()
+            && !self.navigation.capturing()
+            && !self.terrain_tools.capturing()
+            && !ctx.any_popup_open()
+            && ctx.input(|input| input.focused)
+            && let Some(id) = self
+                .keymap
+                .pressed(ctx, |id| matches!(id, SEARCH_EVERYWHERE | FIND_IN_FILES))
+        {
+            self.invoke_shortcut(&id, ctx);
+        }
+    }
+
     fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
         self.palette.is_open()
-            || self.keymap.draft.is_some()
             || self.session.has_active_transaction()
+            || self.terrain_tools.capturing()
             || ctx.text_edit_focused()
             || self.navigation.capturing()
             || ctx.any_popup_open()
@@ -316,9 +355,18 @@ impl Editor {
         }
         let viewport_focused = self.navigation.focused(ctx);
         let tools_enabled = viewport_focused && self.transform_tools_enabled();
+        let entity_focused = self.entities.hierarchy_focused(ctx)
+            || (viewport_focused && self.runtime_ui_preview().is_none());
+        let can_delete = entity_focused
+            && ctx.input(|input| input.focused)
+            && !self.play.active()
+            && !self.showing_recipe_preview()
+            && self.entities.selected().is_some();
         if let Some(id) = self.keymap.pressed(ctx, |id| match id {
+            SEARCH_EVERYWHERE | FIND_IN_FILES => false,
             FRAME_SELECTION => viewport_focused,
             TOOL_SELECT | TOOL_MOVE | TOOL_ROTATE | TOOL_SCALE => tools_enabled,
+            DELETE_ENTITY => can_delete,
             _ => true,
         }) {
             if id == RENAME && !self.play.active() && self.entities.rename_focused_row(ctx) {
@@ -352,6 +400,85 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::{play, scene_entities};
+    use zeph_render::editing::EditSession;
+
+    #[test]
+    fn focused_delete_keeps_play_and_text_input_safe_and_undoes_one_edit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let manifest = br#"{
+            "version":1,"title":"Project","default_scene":"workshop",
+            "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+                "geometry":{"type":"entities","entities":[{"id":"cube","name":"Cube"}]}}]
+        }"#;
+        let mut editor = Editor::from_session(
+            EditSession::read_manifest(&manifest[..])?,
+            directory.path(),
+            None,
+        );
+        let scene = scene_entities(&editor.session, "workshop").unwrap();
+        editor
+            .entities
+            .select_entity("workshop", scene, Some("cube"), false);
+        let original = editor.session.manifest_json()?;
+        let context = egui::Context::default();
+        let delete = || egui::RawInput {
+            events: [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: Key::Delete,
+                    physical_key: Some(Key::Delete),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let viewport = |ui: &mut egui::Ui, editor: &mut Editor, focus: bool| {
+            let response = ui.allocate_response(egui::vec2(80.0, 50.0), egui::Sense::click());
+            if focus {
+                response.request_focus();
+            }
+            editor.interact_navigation(ui, &response).unwrap();
+        };
+        let text_id = egui::Id::new("delete-test-text");
+        let mut value = String::new();
+        let _ = context.run_ui(Default::default(), |ui| {
+            viewport(ui, &mut editor, true);
+            ui.add(egui::TextEdit::singleline(&mut value).id(text_id))
+                .request_focus();
+        });
+        let _ = context.run_ui(delete(), |ui| {
+            viewport(ui, &mut editor, false);
+            ui.add(egui::TextEdit::singleline(&mut value).id(text_id));
+            editor.handle_shortcut(ui.ctx());
+        });
+        assert_eq!(editor.session.manifest_json()?, original);
+
+        editor.change_play(play::Command::Start)?;
+        let _ = context.run_ui(delete(), |ui| {
+            viewport(ui, &mut editor, true);
+            editor.handle_shortcut(ui.ctx());
+        });
+        assert_eq!(editor.session.manifest_json()?, original);
+        assert!(editor.error.is_none());
+        editor.change_play(play::Command::Stop)?;
+
+        let _ = context.run_ui(delete(), |ui| {
+            viewport(ui, &mut editor, true);
+            editor.handle_shortcut(ui.ctx());
+        });
+        assert!(
+            scene_entities(&editor.session, "workshop")
+                .unwrap()
+                .entities
+                .is_empty()
+        );
+        editor.invoke_action(UNDO, None)?;
+        assert_eq!(editor.session.manifest_json()?, original);
+        assert!(!editor.session.can_undo());
+        Ok(())
+    }
 
     #[test]
     fn new_duplicate_binding_preserves_existing_choices() -> Result<()> {
@@ -412,6 +539,44 @@ mod tests {
         let (keymap, error) = Keymap::load(directory.path());
         assert!(error.is_none());
         assert_eq!(keymap.shortcut(REDO), Some(parse_chord("Command+R")?));
+        Ok(())
+    }
+
+    #[test]
+    fn redo_accepts_both_default_chords_and_respects_custom_bindings() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (mut keymap, error) = Keymap::load(directory.path());
+        assert!(error.is_none());
+        let context = egui::Context::default();
+        let press = |keymap: &Keymap, shortcut: KeyboardShortcut| {
+            let mut action = None;
+            let _ = context.run_ui(
+                egui::RawInput {
+                    events: [true, false]
+                        .map(|pressed| egui::Event::Key {
+                            key: shortcut.logical_key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: shortcut.modifiers,
+                        })
+                        .to_vec(),
+                    ..Default::default()
+                },
+                |ui| action = keymap.pressed(ui.ctx(), |_| true),
+            );
+            action
+        };
+        let primary = parse_chord("Command+Shift+Z")?;
+        let alternate = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::COMMAND, Key::Y);
+        assert_eq!(press(&keymap, primary).as_deref(), Some(REDO));
+        assert_eq!(press(&keymap, alternate).as_deref(), Some(REDO));
+        keymap.set_binding(RENAME.into(), "Command+Y".into())?;
+        assert_eq!(press(&keymap, alternate).as_deref(), Some(RENAME));
+        assert_eq!(press(&keymap, primary).as_deref(), Some(REDO));
+        keymap.set_binding(RENAME.into(), "F2".into())?;
+        keymap.set_binding(REDO.into(), String::new())?;
+        assert_eq!(press(&keymap, alternate), None);
         Ok(())
     }
 }

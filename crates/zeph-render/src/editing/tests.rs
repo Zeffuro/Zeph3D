@@ -11,6 +11,99 @@ fn showcase() -> std::path::PathBuf {
 }
 
 #[test]
+fn named_collision_edits_round_trip_and_reject_removing_a_referenced_layer() -> Result<()> {
+    let manifest = br#"{
+        "version":1,"title":"Collision edit","default_scene":"lab",
+        "scenes":[{
+            "id":"lab","title":"Lab","background":[0,0,0],
+            "geometry":{"type":"physics_2d","gravity":[0,-9.8],
+                "bodies":[{"position":[0,1],"collider":{"type":"ball","radius":0.5},"color":[1,1,1]}]}
+        }]
+    }"#;
+    let mut session = EditSession::read_manifest(manifest.as_slice())?;
+    let initial = session.manifest_json()?;
+    let id = AssetId::parse("collision/floor")?;
+    let layer = CollisionLayer {
+        id: id.clone(),
+        name: "Floor".into(),
+    };
+    let filter = ColliderFilter {
+        membership: Some(vec![id]),
+        mask: Some(Vec::new()),
+        sensor: true,
+    };
+    session.execute(EditCommand::SetCollisionLayers {
+        layers: vec![layer.clone()],
+    })?;
+    let command = EditCommand::SetColliderFilter {
+        scene: "lab".into(),
+        body: 0,
+        filter: filter.clone(),
+    };
+    session.execute(command.clone())?;
+    let revision = session.revision();
+    session.execute(command)?;
+    assert_eq!(session.revision(), revision);
+    let saved = session.manifest_json()?;
+    let read = EditSession::read_manifest(saved.as_slice())?;
+    assert_eq!(read.project().collision_layers(), &[layer]);
+    assert_eq!(read.project().scenes[0].collider_filter(0), Some(&filter));
+    let error = session
+        .execute(EditCommand::SetCollisionLayers { layers: Vec::new() })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("unknown collision layer collision/floor"));
+    assert_eq!(session.manifest_json()?, saved);
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(
+        session.project().scenes[0].collider_filter(0),
+        Some(&ColliderFilter::default())
+    );
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, initial);
+    session.execute(EditCommand::Redo {})?;
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, saved);
+    Ok(())
+}
+
+#[test]
+fn nvidia_configuration_round_trips_and_keeps_title_identity() -> Result<()> {
+    let mut session = EditSession::load(&showcase())?;
+    let initial = session.manifest_json()?;
+    let id = "46de8925-972b-43f3-a192-395b8f5a9142".parse()?;
+    let config = zeph_streamline::Configuration {
+        frame_generation: true,
+        application_id: Some(1234),
+        ..Default::default()
+    };
+    session.execute(EditCommand::SetNvidiaSettings {
+        project_id: id,
+        configuration: Some(config),
+    })?;
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, initial);
+    session.execute(EditCommand::Redo {})?;
+    session.execute(EditCommand::SetProjectTitle {
+        title: "Renamed title".into(),
+    })?;
+    let saved = session.manifest_json()?;
+    let reopened = EditSession::read_manifest(saved.as_slice())?;
+    assert_eq!(reopened.project().project_id(), Some(id));
+    assert_eq!(reopened.project().nvidia(), Some(config));
+    assert_eq!(
+        reopened.project().streamline_identity().application_id,
+        Some(1234)
+    );
+    session.execute(EditCommand::SetNvidiaSettings {
+        project_id: id,
+        configuration: None,
+    })?;
+    assert_eq!(session.project().project_id(), Some(id));
+    assert_eq!(session.project().nvidia(), None);
+    Ok(())
+}
+
+#[test]
 fn showcase_round_trips_semantic_geometry_without_runtime_state() -> Result<()> {
     let session = EditSession::load(&showcase())?;
     let bytes = session.manifest_json()?;
@@ -312,6 +405,10 @@ fn drag_previews_replace_the_previous_batch_and_commit_one_revision() -> Result<
     assert_eq!(session.project().title, original_title);
     let edited = session.manifest_json()?;
     assert!(session.commit_transaction()?);
+    assert_eq!(
+        session.undo_history().next_back(),
+        Some("Transform entities")
+    );
     assert!(session.is_dirty());
     let edited_revision = session.revision();
     session.mark_saved()?;
@@ -416,6 +513,7 @@ fn no_op_compound_preserves_history_and_a_new_committed_branch_clears_redo() -> 
     session.mark_saved()?;
     let saved_revision = session.saved_revision();
     session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.redo_history().next_back(), Some("Rename project"));
 
     session.begin_transaction()?;
     session.preview_transaction([
@@ -434,6 +532,7 @@ fn no_op_compound_preserves_history_and_a_new_committed_branch_clears_redo() -> 
     assert_eq!(session.revision(), original_revision);
     assert!(!session.can_undo());
     assert!(session.can_redo());
+    assert_eq!(session.redo_history().next_back(), Some("Rename project"));
 
     session.begin_transaction()?;
     session.preview_transaction([
@@ -456,6 +555,8 @@ fn no_op_compound_preserves_history_and_a_new_committed_branch_clears_redo() -> 
     assert_ne!(session.revision(), saved_revision);
     assert!(session.is_dirty());
     assert!(!session.can_redo());
+    assert_eq!(session.undo_history().next_back(), Some("Compound edit"));
+    assert_eq!(session.redo_history().len(), 0);
     assert_eq!(session.manifest_json()?, edited);
     session.execute(EditCommand::Undo {})?;
     assert_eq!(session.manifest_json()?, original);

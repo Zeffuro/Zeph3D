@@ -182,10 +182,10 @@ impl Temporal {
                         "{}\n{}",
                         zeph_rhi::SHADER,
                         concat!(
-                            include_str!("reprojection.wgsl"),
-                            include_str!("temporal/settings.wgsl"),
-                            include_str!("temporal/motion.wgsl"),
-                            include_str!("temporal/raster.wgsl"),
+                            include_str!("../../shaders/viewport/reprojection.wgsl"),
+                            include_str!("../../shaders/viewport/temporal/settings.wgsl"),
+                            include_str!("../../shaders/viewport/temporal/motion.wgsl"),
+                            include_str!("../../shaders/viewport/temporal/raster.wgsl"),
                         ),
                     )
                     .into(),
@@ -195,8 +195,8 @@ impl Temporal {
                 label: Some("Viewport temporal resolve and present shader"),
                 source: wgpu::ShaderSource::Wgsl(
                     concat!(
-                        include_str!("temporal/settings.wgsl"),
-                        include_str!("temporal/resolve.wgsl"),
+                        include_str!("../../shaders/viewport/temporal/settings.wgsl"),
+                        include_str!("../../shaders/viewport/temporal/resolve.wgsl"),
                     )
                     .into(),
                 ),

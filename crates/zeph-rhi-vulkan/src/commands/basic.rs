@@ -87,6 +87,25 @@ impl Commands {
                         .record(&self.gpu.device, self.command);
                     self.timer().end_ascii();
                 }
+                RasterStage::AsciiOverlay => {
+                    self.transition(target, plan, transitions, oit);
+                    let mut prepared = self.draw_descriptors.prepared();
+                    let draws = frame.draws.iter().copied().filter_map(|draw| {
+                        let texture = draw
+                            .raster_texture()
+                            .map(|_| prepared.next().expect("draw descriptors were prepared")[0]);
+                        draw.is_screen_overlay().then_some((draw, texture))
+                    });
+                    self.ascii_overlay
+                        .as_ref()
+                        .expect("prepared ASCII overlays")
+                        .record(
+                            target.ascii.expect("prepared ASCII output"),
+                            self.command,
+                            self.vertices.handle(),
+                            draws,
+                        );
+                }
                 RasterStage::Premultiply => unreachable!("viewport output uses wgpu"),
                 RasterStage::Output => {
                     target.record_overlay(&self.gpu.device, self.command);
@@ -189,7 +208,7 @@ impl Commands {
         }];
         let depth = multisample::depth_attachment(
             target.raster.depth.view,
-            if oit.is_some() || overlays || target.samples_depth() {
+            if oit.is_some() || (overlays && target.ascii.is_none()) || target.samples_depth() {
                 vk::AttachmentStoreOp::STORE
             } else {
                 vk::AttachmentStoreOp::DONT_CARE
@@ -291,7 +310,11 @@ impl Commands {
                 let (pipeline, count) = match draw.raster_texture() {
                     None if draw.is_particle() => (target.pipelines.particle(), 0),
                     None => (&target.pipelines.color, 0),
-                    Some(DrawTexture::WorldGuide | DrawTexture::WorldSprite(_)) => {
+                    Some(
+                        DrawTexture::WorldGuide
+                        | DrawTexture::WorldSprite(_)
+                        | DrawTexture::SolidMaterial { .. },
+                    ) => {
                         unreachable!("HDR world draws require an HDR frame")
                     }
                     Some(DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_)) => {

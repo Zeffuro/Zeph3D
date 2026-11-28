@@ -63,12 +63,13 @@ fn sprite_fields(
     opaque: bool,
     current: WorldSprite,
 ) -> bool {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Position");
-        for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(&mut draft.position) {
-            ui.add(
+        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut draft.position) {
+            super::theme::axis_drag(
+                ui,
+                axis,
                 egui::DragValue::new(value)
-                    .prefix(axis)
                     .range(-100.0..=100.0)
                     .speed(0.01),
             );

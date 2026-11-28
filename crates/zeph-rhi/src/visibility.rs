@@ -5,12 +5,15 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{Draw, Frame, MAX_VERTICES, Vertex};
 
+mod authored_vertices;
 mod blend;
 mod groups;
 mod lod;
 mod motion_partition;
 mod shadow_casters;
 mod translation;
+pub use authored_vertices::{AuthoredVertexCopy, AuthoredVertexStream};
+use authored_vertices::{AuthoredVertices, RetainedVertices};
 pub use blend::*;
 use groups::MeshGroups;
 pub use groups::{
@@ -39,6 +42,7 @@ pub struct ResidentVisibilityInstances {
     has_nonopaque: bool,
     motion_slots: Option<Arc<()>>,
     motion_partition: Option<Arc<VisibilityMotionPartition>>,
+    inactive_slots: Option<Arc<[usize]>>,
     group_ends: Option<Arc<Vec<u32>>>,
     camera_distances: Option<Arc<[Option<CameraDistance>]>>,
     camera_distance_filter: bool,
@@ -63,6 +67,7 @@ impl ResidentVisibilityInstances {
             has_nonopaque,
             motion_slots: None,
             motion_partition: None,
+            inactive_slots: None,
             group_ends: None,
             camera_distances: None,
             camera_distance_filter: false,
@@ -100,10 +105,41 @@ impl ResidentVisibilityInstances {
             has_nonopaque: self.has_nonopaque,
             motion_slots: self.motion_slots.clone(),
             motion_partition: self.motion_partition.clone(),
+            inactive_slots: self.inactive_slots.clone(),
             group_ends: self.group_ends.clone(),
             camera_distances: self.camera_distances.clone(),
             camera_distance_filter: self.camera_distance_filter,
         })
+    }
+
+    /// Update the authored rest poses, including camera-distance anchors.
+    pub fn with_moved_rest_instances(&self, instances: Vec<VisibilityInstance>) -> Result<Self> {
+        let mut resident = self.with_moved_instances(instances)?;
+        if let Some(limits) = &self.camera_distances {
+            let center = |instance: &VisibilityInstance| {
+                let [x, y, z, _] = instance.center_half_size;
+                [x, y, z]
+            };
+            if limits
+                .iter()
+                .zip(resident.as_slice())
+                .any(|(limit, pose)| limit.is_some_and(|limit| limit.rest_center != center(pose)))
+            {
+                resident.camera_distances = Some(
+                    limits
+                        .iter()
+                        .zip(resident.as_slice())
+                        .map(|(limit, pose)| {
+                            limit.map(|limit| CameraDistance {
+                                rest_center: center(pose),
+                                ..limit
+                            })
+                        })
+                        .collect(),
+                );
+            }
+        }
+        Ok(resident)
     }
 
     pub fn has_motion_slots(&self) -> bool {
@@ -111,11 +147,15 @@ impl ResidentVisibilityInstances {
     }
 
     pub fn same_motion_slots(&self, other: &Self) -> bool {
+        self.same_motion_layout(other) && self.same_camera_distances(other)
+    }
+
+    /// Compare the identity of moving slots independently of camera distance anchors.
+    pub fn same_motion_layout(&self, other: &Self) -> bool {
         self.motion_slots
             .as_ref()
             .zip(other.motion_slots.as_ref())
             .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-            && self.same_camera_distances(other)
     }
 
     pub fn as_slice(&self) -> &[VisibilityInstance] {
@@ -138,7 +178,9 @@ impl ResidentVisibilityInstances {
     }
 
     pub fn same_allocation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.values, &other.values) && self.same_camera_distances(other)
+        Arc::ptr_eq(&self.values, &other.values)
+            && self.same_camera_distances(other)
+            && self.same_active_slots(other)
     }
 
     fn same_camera_distances(&self, other: &Self) -> bool {
@@ -233,15 +275,17 @@ pub struct VisibilityMaterialVertex {
 enum MeshVertices {
     Shaded(Vec<[f32; 4]>),
     Material(Vec<VisibilityMaterialVertex>),
+    Authored(AuthoredVertices),
 }
 
 #[derive(Clone, Debug)]
 struct MeshData {
     vertices: MeshVertices,
     indices: Vec<u16>,
-    authored_indices: Option<Vec<u32>>,
+    authored_indices: Option<Arc<Vec<u32>>>,
+    retained_vertices: Option<RetainedVertices>,
     lods: MeshLodLayout,
-    groups: Option<MeshGroups>,
+    groups: Option<Arc<MeshGroups>>,
 }
 
 impl VisibilityMesh {
@@ -257,6 +301,7 @@ impl VisibilityMesh {
             vertices: MeshVertices::Shaded(vertices),
             indices,
             authored_indices: None,
+            retained_vertices: None,
             lods: MeshLodLayout::default(),
             groups: None,
         })))
@@ -272,6 +317,7 @@ impl VisibilityMesh {
             vertices: MeshVertices::Material(vertices),
             indices,
             authored_indices: None,
+            retained_vertices: None,
             lods: MeshLodLayout::default(),
             groups: None,
         })))
@@ -318,15 +364,66 @@ impl VisibilityMesh {
     pub fn vertices(&self) -> &[[f32; 4]] {
         match &self.0.vertices {
             MeshVertices::Shaded(vertices) => vertices,
-            MeshVertices::Material(_) => &[],
+            MeshVertices::Material(_) | MeshVertices::Authored(_) => &[],
         }
     }
 
     pub fn material_vertices(&self) -> Option<&[VisibilityMaterialVertex]> {
         match &self.0.vertices {
             MeshVertices::Material(vertices) => Some(vertices),
+            MeshVertices::Authored(vertices) => Some(vertices.as_slice()),
             MeshVertices::Shaded(_) => None,
         }
+    }
+
+    pub fn material_vertex_count(&self) -> Option<usize> {
+        match &self.0.vertices {
+            MeshVertices::Material(vertices) => Some(vertices.len()),
+            MeshVertices::Authored(vertices) => Some(vertices.len()),
+            MeshVertices::Shaded(_) => None,
+        }
+    }
+
+    fn material_vertex_chunk(&self, index: usize) -> Option<(usize, &[VisibilityMaterialVertex])> {
+        match &self.0.vertices {
+            MeshVertices::Material(vertices) => (index < vertices.len()).then_some((0, vertices)),
+            MeshVertices::Authored(vertices) => vertices.chunk(index),
+            MeshVertices::Shaded(_) => None,
+        }
+    }
+
+    pub fn material_vertex_reader<'a>(
+        &'a self,
+    ) -> Option<impl FnMut(usize) -> &'a VisibilityMaterialVertex> {
+        self.material_vertex_count()?;
+        let (mut start, mut chunk) = (0, &[][..]);
+        Some(move |index| {
+            if index < start || index - start >= chunk.len() {
+                (start, chunk) = self
+                    .material_vertex_chunk(index)
+                    .expect("validated mesh vertex index");
+            }
+            &chunk[index - start]
+        })
+    }
+
+    pub fn visit_material_vertex_chunks<'a>(
+        &'a self,
+        range: std::ops::Range<usize>,
+        mut visit: impl FnMut(usize, &'a [VisibilityMaterialVertex]),
+    ) -> Option<()> {
+        match &self.0.vertices {
+            MeshVertices::Material(vertices) => {
+                let start = range.start;
+                let slice = vertices.get(range)?;
+                if !slice.is_empty() {
+                    visit(start, slice);
+                }
+            }
+            MeshVertices::Authored(vertices) => vertices.visit(range, visit)?,
+            MeshVertices::Shaded(_) => return None,
+        }
+        Some(())
     }
 
     pub fn indices(&self) -> &[u16] {
@@ -348,7 +445,7 @@ impl VisibilityMesh {
     }
 
     pub fn wide_indices(&self) -> Option<&[u32]> {
-        self.0.authored_indices.as_deref()
+        self.0.authored_indices.as_deref().map(Vec::as_slice)
     }
 
     pub fn index_count(&self) -> usize {
@@ -456,6 +553,7 @@ pub struct VisibilityFrame<'a> {
     geometry: VisibilityGeometry<'a>,
     transparency: IndexedTransparency,
     lod_view: Option<VisibilityLodView>,
+    overlay_draws: &'a [Draw],
 }
 
 #[derive(Clone, Copy)]
@@ -471,6 +569,7 @@ impl<'a> VisibilityFrame<'a> {
             geometry: VisibilityGeometry::Cubes(instances),
             transparency: IndexedTransparency::Sorted,
             lod_view: None,
+            overlay_draws: &[],
         }
     }
 
@@ -484,7 +583,18 @@ impl<'a> VisibilityFrame<'a> {
             geometry: VisibilityGeometry::Mesh(mesh, instances),
             transparency: IndexedTransparency::Sorted,
             lod_view: None,
+            overlay_draws: &[],
         }
+    }
+
+    /// Bind screen-space draws to the separate HDR frame vertex stream.
+    pub fn with_overlay_draws(mut self, draws: &'a [Draw]) -> Self {
+        self.overlay_draws = draws;
+        self
+    }
+
+    pub(crate) fn overlay_draws(self) -> &'a [Draw] {
+        self.overlay_draws
     }
 
     pub fn with_transparency(mut self, transparency: IndexedTransparency) -> Self {
@@ -525,24 +635,27 @@ impl<'a> VisibilityFrame<'a> {
     }
 
     pub fn camera_contains(&self, slot: usize) -> bool {
-        self.view.contains(&self.instances()[slot])
-            && self
-                .resident_instances()
-                .is_none_or(|resident| resident.camera_distance_visible(slot, self.view.eye()))
+        self.resident_instances().is_none_or(|resident| {
+            resident.slot_active(slot) && resident.camera_distance_visible(slot, self.view.eye())
+        }) && self.view.contains(&self.instances()[slot])
     }
 
     pub fn select_camera(&self, visible: &mut Vec<u32>) {
-        if self
-            .resident_instances()
-            .is_none_or(|resident| !resident.has_camera_distances())
-        {
+        let Some(resident) = self.resident_instances().filter(|resident| {
+            resident.has_camera_distances() || !resident.inactive_slots().is_empty()
+        }) else {
             self.view.select(self.instances(), visible);
             return;
-        }
+        };
+        let instances = resident.as_slice();
         visible.clear();
         visible.extend(
-            (0..self.instance_count())
-                .filter(|&slot| self.camera_contains(slot))
+            resident
+                .active_slots()
+                .filter(|&slot| {
+                    self.view.contains(&instances[slot])
+                        && resident.camera_distance_visible(slot, self.view.eye())
+                })
                 .map(|slot| slot as u32),
         );
     }
@@ -567,7 +680,7 @@ impl<'a> VisibilityFrame<'a> {
     pub(super) fn validate_draws(&self, draws: &[Draw]) -> Result<()> {
         let Some(mesh) = self
             .mesh()
-            .filter(|mesh| mesh.material_vertices().is_some())
+            .filter(|mesh| mesh.material_vertex_count().is_some())
         else {
             ensure!(
                 draws.is_empty(),
@@ -619,6 +732,10 @@ impl<'a> VisibilityFrame<'a> {
             ensure!(
                 !resident.has_camera_distances() || mesh.wide_indices().is_some(),
                 "camera distances require authored indexed geometry"
+            );
+            ensure!(
+                resident.inactive_slots().is_empty() || mesh.wide_indices().is_some(),
+                "inactive visibility slots require authored indexed geometry"
             );
         }
         if let VisibilityGeometry::Cubes(instances) = self.geometry {
@@ -742,43 +859,4 @@ pub const VISIBILITY_INDICES: [u16; 36] = [
 ];
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cube_frustum_accepts_touching_bounds_and_rejects_all_six_outside_planes() -> Result<()> {
-        let view = VisibilityView::new([
-            [1., 0., 0., 0.],
-            [0., 1., 0., 0.],
-            [0., 0., 1., 0.],
-            [0., 0., 0., 1.],
-        ])?;
-        let instance = |center_half_size| VisibilityInstance {
-            center_half_size,
-            color: [1.; 4],
-        };
-        for outside in [
-            [-1.25, 0., 0.5, 0.125],
-            [1.25, 0., 0.5, 0.125],
-            [0., -1.25, 0.5, 0.125],
-            [0., 1.25, 0.5, 0.125],
-            [0., 0., -0.25, 0.125],
-            [0., 0., 1.25, 0.125],
-        ] {
-            assert!(!view.contains(&instance(outside)));
-            let [x, y, z, _] = outside;
-            assert!(view.contains(&instance([x, y, z, 0.25])));
-        }
-        let instances = [
-            instance([0., 0., 0.5, 0.125]),
-            instance([2., 0., 0.5, 0.125]),
-        ];
-        let batch = VisibilityFrame::new(view, &instances);
-        batch.validate()?;
-        batch.with_cpu_draw([0.; 4], |frame| {
-            assert_eq!(frame.vertices.len(), VISIBILITY_INDICES.len());
-            frame.validate()
-        })?;
-        Ok(())
-    }
-}
+mod tests;

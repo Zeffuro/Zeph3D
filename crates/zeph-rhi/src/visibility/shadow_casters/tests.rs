@@ -1,6 +1,9 @@
 use bytemuck::Zeroable;
 
-use crate::LightingUniforms;
+use crate::{
+    Frame, LightingUniforms, LocalShadowCache, VisibilityFrame, VisibilityMaterialVertex,
+    VisibilityMesh,
+};
 
 use super::*;
 
@@ -302,6 +305,60 @@ fn moving_slots_refit_the_tree_and_upload_current_casters() -> anyhow::Result<()
 }
 
 #[test]
+fn fresh_grouped_casters_refit_one_bound_and_rebuild_after_regrouping() -> anyhow::Result<()> {
+    let mut instances: Vec<_> = (0..32)
+        .map(|index| instance([index as f32 * 0.25 - 3.9, 0.0, 0.5], 0.06))
+        .collect();
+    let batch = |instances: &[VisibilityInstance], split| {
+        let (first, second) = instances.split_at(split);
+        ResidentVisibilityInstances::new_authored_groups(vec![first.to_vec(), second.to_vec()])
+    };
+    let mut lighting = LightingFrame {
+        environment: None,
+        vertices: &[],
+        uniforms: LightingUniforms::zeroed(),
+    };
+    lighting.uniforms.light_matrix = translated(0.0);
+    lighting.uniforms.sun[3] = 1.0;
+    let mut casters = IndexedShadowCasters::default();
+    let mut fresh = IndexedShadowCasters::default();
+    casters.prepare(&batch(&instances, 16)?, &lighting);
+    let starting_ids = casters.tree.ids.clone();
+    let starting_revision = casters.tile(0).unwrap().revision;
+
+    instances[31] = instance([-0.4, 0.0, 0.5], 0.25);
+    let moved = batch(&instances, 16)?;
+    casters.prepare(&moved, &lighting);
+    fresh.prepare(&moved, &lighting);
+    assert_eq!(casters.tree.ids, starting_ids);
+    assert_ne!(fresh.tree.ids, starting_ids);
+    let tile = casters.tile(0).unwrap();
+    assert_ne!(tile.revision, starting_revision);
+    assert!(casters.tiles[0].ids.contains(&31));
+    assert_eq!(casters.tiles[0].ids, fresh.tiles[0].ids);
+    assert_eq!(tile.group_ranges, fresh.tile(0).unwrap().group_ranges);
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(tile.instances),
+        bytemuck::cast_slice::<_, u8>(fresh.tile(0).unwrap().instances)
+    );
+
+    let regrouped = batch(&instances, 17)?;
+    casters.prepare(&regrouped, &lighting);
+    assert_eq!(casters.tree.ids, fresh.tree.ids);
+    assert!(!can_refit_grouped_bounds(&moved, &regrouped));
+    instances[0] = instance([0.55, 0.0, 0.5], 0.06);
+    instances[1] = instance([0.45, 0.0, 0.5], 0.06);
+    let moved_twice = batch(&instances, 17)?;
+    assert!(!can_refit_grouped_bounds(&regrouped, &moved_twice));
+    casters.prepare(&moved_twice, &lighting);
+    fresh = IndexedShadowCasters::default();
+    fresh.prepare(&moved_twice, &lighting);
+    assert_eq!(casters.tree.ids, fresh.tree.ids);
+    assert_eq!(casters.tiles[0].ids, fresh.tiles[0].ids);
+    Ok(())
+}
+
+#[test]
 fn pruned_tree_matches_full_plane_selection_after_redistribution() {
     let mut instances: Vec<_> = (0..4096)
         .map(|index| {
@@ -443,6 +500,83 @@ fn local_seed_partitions_all_resident_and_restores_empty_moving_faces() -> anyho
     assert_eq!(casters.tile(2).unwrap().instances.len(), 1);
     casters.prepare(&base, &lighting);
     assert!(casters.tile(2).unwrap().all_resident);
+    Ok(())
+}
+
+#[test]
+fn inactive_slots_invalidate_live_depth_and_preserve_static_local_depth() -> anyhow::Result<()> {
+    let vertex = VisibilityMaterialVertex {
+        color: [1.0; 4],
+        normal_roughness: [0.0, 0.0, 1.0, 1.5],
+        ..Default::default()
+    };
+    let mesh =
+        VisibilityMesh::new_authored(vec![vertex; 3], vec![0, 1, 2, 0, 1, 2], vec![vec![3]; 2])?;
+    let groups = vec![
+        vec![instance([0.0, 0.0, 0.5], 0.1)],
+        vec![instance([0.5, 0.0, 0.5], 0.1)],
+    ];
+    let base = ResidentVisibilityInstances::new_partitioned_authored_groups(groups.clone(), [1])?;
+    let hidden = base.with_inactive_slots(&[1])?;
+    let all_moving = ResidentVisibilityInstances::new_partitioned_authored_groups(groups, [0, 1])?;
+    let all_hidden = all_moving.with_inactive_slots(&[0, 1])?;
+    let clip = translated(0.0);
+    let view = VisibilityView::new(clip)?;
+    let mut lighting = LightingFrame {
+        environment: None,
+        vertices: &[],
+        uniforms: LightingUniforms::zeroed(),
+    };
+    lighting.uniforms.light_matrix = clip;
+    lighting.uniforms.sun[3] = 1.0;
+    lighting.uniforms.local_shadows.counts[0] = 1;
+    lighting.uniforms.local_shadows.matrices[0] = clip;
+    let frame = |resident| Frame {
+        clear: [0.0, 0.0, 0.0, 1.0],
+        vertices: &[],
+        material_details: &[],
+        material_uvs: &[],
+        draws: &[],
+        lighting: Some(lighting),
+        visibility: Some(VisibilityFrame::with_mesh(view, &mesh, resident)),
+    };
+    let mut cache = LocalShadowCache::default();
+    let mut casters = IndexedShadowCasters::default();
+    let update = cache.begin_frame_with_static_depth(frame(&base));
+    assert_eq!(update, LocalShadowUpdate::Seed);
+    casters.prepare_with_local_update(&base, &lighting, None, update);
+    assert!(casters.tile(0).unwrap().all_resident);
+    assert_eq!(casters.static_local_tile(0).unwrap().instances.len(), 1);
+    assert_eq!(casters.tile(2).unwrap().instances.len(), 1);
+    cache.commit();
+
+    let update = cache.begin_frame_with_static_depth(frame(&hidden));
+    assert_eq!(update, LocalShadowUpdate::Restore);
+    casters.prepare_with_local_update(&hidden, &lighting, None, update);
+    let directional = casters.tile(0).unwrap();
+    assert!(!directional.all_resident);
+    assert_eq!(directional.instances.len(), 1);
+    assert_eq!(directional.group_ranges.unwrap().range(1), 1..1);
+    assert!(casters.tile(2).unwrap().instances.is_empty());
+    cache.commit();
+    assert_eq!(
+        cache.begin_frame_with_static_depth(frame(&hidden)),
+        LocalShadowUpdate::Reuse
+    );
+    let update = cache.begin_frame_with_static_depth(frame(&base));
+    assert_eq!(update, LocalShadowUpdate::Restore);
+    casters.prepare_with_local_update(&base, &lighting, None, update);
+    assert_eq!(casters.tile(2).unwrap().instances.len(), 1);
+
+    let mut invalid_frustum = lighting;
+    invalid_frustum.uniforms.local_shadows.matrices[0][0][0] = f32::NAN;
+    casters.prepare(&all_hidden, &invalid_frustum);
+    for tile in [0, 2] {
+        let tile = casters.tile(tile).unwrap();
+        assert!(!tile.all_resident);
+        assert!(tile.instances.is_empty());
+        assert_eq!(tile.group_ranges.unwrap().range(1), 0..0);
+    }
     Ok(())
 }
 

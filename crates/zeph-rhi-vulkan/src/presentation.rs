@@ -65,17 +65,16 @@ impl Presentation {
                 image: image.image,
                 view: image.view,
                 extent: self.extent,
+                format: self.format,
                 pass,
             }),
         }
     }
 
     pub fn scene_extent(&self) -> vk::Extent2D {
-        if self.ascii.is_some() {
-            cell_extent(self.extent)
-        } else {
-            self.extent
-        }
+        self.ascii
+            .as_ref()
+            .map_or(self.extent, |pass| cell_extent(self.extent, pass.source))
     }
 
     pub fn scene_format(&self) -> vk::SurfaceFormatKHR {
@@ -100,7 +99,7 @@ impl Presentation {
             return Ok(AntiAliasing::Off);
         }
         let format = select_format(&gpu.surface_formats()?).context("no Vulkan surface formats")?;
-        let (extent, format) = scene_target(extent, format, ascii.is_some());
+        let (extent, format) = scene_target(extent, format, ascii);
         multisample::negotiate_with_depth_sampling(
             gpu,
             format.format,
@@ -117,6 +116,7 @@ impl Presentation {
         bindings: &TextureBindings,
         requested: AntiAliasing,
         ascii: Option<zeph_rhi::ascii::Source>,
+        present_mode: vk::PresentModeKHR,
     ) -> Result<Option<Self>> {
         let caps = gpu.surface_capabilities()?;
         let extent = surface_extent(&caps, extent);
@@ -124,7 +124,7 @@ impl Presentation {
             return Ok(None);
         }
         let format = select_format(&gpu.surface_formats()?).context("no Vulkan surface formats")?;
-        let (scene_extent, scene_format) = scene_target(extent, format, ascii.is_some());
+        let (scene_extent, scene_format) = scene_target(extent, format, ascii);
         let sampled_depth = ascii == Some(zeph_rhi::ascii::Source::Depth);
         let anti_aliasing = multisample::negotiate_with_depth_sampling(
             &gpu,
@@ -156,11 +156,12 @@ impl Presentation {
             sampled_depth,
         )?;
         let ascii = ascii
-            .map(|_| {
+            .map(|source| {
                 AsciiPass::new(
                     gpu.clone(),
                     scene_extent,
                     format.format,
+                    source,
                     sampled_depth.then_some((raster.depth.view, anti_aliasing)),
                 )
             })
@@ -176,7 +177,7 @@ impl Presentation {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(alpha)
-            .present_mode(vk::PresentModeKHR::FIFO)
+            .present_mode(present_mode)
             .clipped(true)
             .old_swapchain(old);
         let handle = unsafe { gpu.swapchain().create_swapchain(&info, None) }
@@ -238,10 +239,10 @@ impl Presentation {
 fn scene_target(
     extent: vk::Extent2D,
     format: vk::SurfaceFormatKHR,
-    ascii: bool,
+    ascii: Option<zeph_rhi::ascii::Source>,
 ) -> (vk::Extent2D, vk::SurfaceFormatKHR) {
-    if ascii {
-        (cell_extent(extent), CELL_FORMAT)
+    if let Some(source) = ascii {
+        (cell_extent(extent, source), CELL_FORMAT)
     } else {
         (extent, format)
     }

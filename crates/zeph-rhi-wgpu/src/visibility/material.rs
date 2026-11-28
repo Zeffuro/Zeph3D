@@ -107,7 +107,7 @@ impl MaterialPipelines {
                 [
                     MATERIAL_SHADER,
                     VISIBILITY_MATERIAL_SHADER,
-                    include_str!("material.wgsl"),
+                    include_str!("../../shaders/visibility/material.wgsl"),
                 ]
                 .join("\n")
                 .into(),

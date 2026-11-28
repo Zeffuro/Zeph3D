@@ -75,11 +75,15 @@ impl RuntimeInput {
     pub fn sample(
         &mut self,
         response: &egui::Response,
-        menu: Option<&mut Menu>,
+        scene: &mut SceneRenderer,
         dimensions: [f32; 2],
     ) -> Result<(bool, bool)> {
-        self.capture
-            .sample(&mut self.router, response, menu, dimensions)
+        self.capture.sample(
+            &mut self.router,
+            response,
+            capture::MenuTarget::Scene(scene),
+            dimensions,
+        )
     }
 }
 
@@ -168,19 +172,19 @@ impl Editor {
                 for (index, actions) in pending.players.iter().enumerate() {
                     let [x, z] = actions.movement();
                     if x != 0.0 || z != 0.0 {
-                        ui.label(format!("Player {} · X {x:+.0} · Z {z:+.0}", index + 1));
+                        ui.label(format!("Player {}, X {x:+.0}, Z {z:+.0}", index + 1));
                     }
                     let [yaw, pitch, zoom] = actions.camera();
                     if [yaw, pitch, zoom] != [0.0; 3] {
                         ui.label(format!(
-                            "Player {} camera · Orbit {yaw:+.0}, {pitch:+.0} · Zoom {zoom:+.0}",
+                            "Player {} camera, Orbit {yaw:+.0}, {pitch:+.0}, Zoom {zoom:+.0}",
                             index + 1
                         ));
                     }
                 }
                 if let Some(session) = self.play.session.as_ref() {
                     if let Some([x, z]) = session.renderer.input_position() {
-                        ui.label(format!("Position · X {x:.2} · Z {z:.2}"));
+                        ui.label(format!("Position, X {x:.2}, Z {z:.2}"));
                     }
                     if session.renderer.has_duel() {
                         duel_input_history(ui, &session.renderer);
@@ -207,7 +211,7 @@ impl Editor {
         };
         let modal = egui::Modal::new(egui::Id::new("game-input-rebind")).show(ctx, |ui| {
             ui.heading(heading);
-            ui.label(format!("{context:?} · {action:?}"));
+            ui.label(format!("{context:?}, {action:?}"));
             ui.label("Press a key or chord");
             let (bind_escape, cancel) = ui
                 .horizontal(|ui| {

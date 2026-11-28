@@ -83,7 +83,7 @@ pub(super) fn preview(
         (egui::Color32::from_gray(109), egui::Color32::from_gray(52))
     };
     ui.label(format!(
-        "{} × {} cells · {} blocked",
+        "{} × {} cells ({} blocked)",
         data.grid.width,
         data.grid.height,
         data.blocked.len(),
@@ -112,12 +112,12 @@ pub(super) fn preview(
         } else {
             "Open"
         };
-        response.on_hover_text(format!("({x}, {z}) · {state}"));
+        response.on_hover_text(format!("({x}, {z}): {state}"));
     }
     ui.horizontal_wrapped(|ui| {
         swatch(ui, open, "Open");
         swatch(ui, blocked, "Blocked");
-        ui.label("+X right · +Z down");
+        ui.label("+X right, +Z down");
     });
 }
 

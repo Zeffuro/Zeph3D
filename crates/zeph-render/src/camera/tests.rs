@@ -14,10 +14,12 @@ fn finite_perspective_far_preserves_the_lens_and_clips_at_the_requested_distance
         target: [0.0; 3],
         yaw: 0.0,
         pitch: 0.0,
+        roll: 0.0,
         distance: 4.0,
         projection: EditorProjection::Perspective,
         orthographic_depth: 0.0,
         fov_y_degrees: Some(55.0),
+        orthographic_height: None,
     })?;
     let far = 50.0;
     let view = camera
@@ -165,13 +167,18 @@ fn groups_frame_their_drawn_descendants_without_changing_authored_or_player_stat
             &initial
         )?)
     );
-    for scene in &project.scenes {
-        let player = Camera::for_scene(scene);
+    for (index, scene) in project.scenes.iter().enumerate() {
+        let player_view = if let Some(view) = scene.play_camera_view() {
+            SceneRenderer::new(&project, index)?
+                .sampled_camera(scene, view)?
+                .view(SIZE, scene.style)
+        } else {
+            Camera::for_scene(scene).projection(SIZE, scene.style)
+        };
         let editor = EditorCamera::for_scene(scene);
-        let legacy = player.projection(SIZE, scene.style);
         let current = editor.view(SIZE, scene.style);
-        assert_eq!(current.clip, legacy.clip, "{}", scene.id);
-        assert_eq!(current.eye, legacy.eye, "{}", scene.id);
+        assert_eq!(current.clip, player_view.clip, "{}", scene.id);
+        assert_eq!(current.eye, player_view.eye, "{}", scene.id);
     }
 
     camera.frame_selection(&project, index, &["assembly".into()], SIZE)?;

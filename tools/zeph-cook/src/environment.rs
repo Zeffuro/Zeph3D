@@ -1,21 +1,26 @@
-use std::{f32::consts as angle, f64::consts::PI, path::Path};
+use std::{f32::consts as angle, f64::consts::PI, io::Cursor, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3};
 use half::f16;
-use image::{DynamicImage, ImageDecoder, Rgb, Rgb32FImage, codecs::hdr::HdrDecoder};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, Rgb32FImage};
 use zeph_asset::{AssetId, AssetKind, EnvironmentMap, MAX_ENVIRONMENT_WIDTH, encode, read_file};
 
 const MAX_SOURCE_WIDTH: u32 = 4096;
 
 pub fn cook(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
-    ensure!(
-        path.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("hdr")),
-        "environment source must be a Radiance .hdr image"
-    );
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    let format = match extension.to_ascii_lowercase().as_str() {
+        "hdr" => ImageFormat::Hdr,
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        _ => anyhow::bail!("Environment source must be a Radiance HDR, PNG or JPEG panorama"),
+    };
     let bytes = read_file(path)?;
-    let map = decode_source(&bytes)?;
+    let map = decode_source(&bytes, format)?;
     encode(
         id,
         AssetKind::Environment,
@@ -25,16 +30,35 @@ pub fn cook(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
     )
 }
 
-fn decode_source(bytes: &[u8]) -> Result<EnvironmentMap> {
-    let decoder = HdrDecoder::new(bytes).context("read Radiance HDR header")?;
+fn decode_source(bytes: &[u8], format: ImageFormat) -> Result<EnvironmentMap> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_WIDTH);
+    limits.max_image_height = Some(MAX_SOURCE_WIDTH / 2);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .context("read environment image header")?;
     let (width, height) = decoder.dimensions();
     ensure!(
         width <= MAX_SOURCE_WIDTH && height > 0 && height.checked_mul(2) == Some(width),
         "expected a 2:1 equirectangular image up to {MAX_SOURCE_WIDTH} pixels wide"
     );
-    let source = DynamicImage::from_decoder(decoder)
-        .context("decode Radiance HDR pixels")?
+    let mut source = DynamicImage::from_decoder(decoder)
+        .context("decode environment image pixels")?
         .into_rgb32f();
+    if format != ImageFormat::Hdr {
+        for pixel in source.pixels_mut() {
+            for channel in &mut pixel.0 {
+                *channel = if *channel <= 0.04045 {
+                    *channel / 12.92
+                } else {
+                    ((*channel + 0.055) / 1.055).powf(2.4)
+                };
+            }
+        }
+    }
     ensure!(
         source
             .as_raw()
@@ -360,7 +384,7 @@ mod tests {
         let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n".to_vec();
         hdr.extend([128, 64, 32, 134].repeat(4));
         hdr.extend([128, 32, 64, 121].repeat(4));
-        let map = decode_source(&hdr)?;
+        let map = decode_source(&hdr, ImageFormat::Hdr)?;
         assert_eq!(map.dimensions(), [4, 2]);
         assert_eq!(mip_pixel(&map, 0, 0), [32.0, 16.0, 8.0]);
         assert_eq!(
@@ -368,7 +392,26 @@ mod tests {
             [0.00390625, 0.0009765625, 0.001953125]
         );
         assert_eq!(mip_pixel(&map, 2, 0), [16.0, 8.0, 4.0]);
-        assert!(decode_source(&hdr[..hdr.len() - 1]).is_err());
+        assert!(decode_source(&hdr[..hdr.len() - 1], ImageFormat::Hdr).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn image_panorama_cooks_srgb_pixels_to_linear_radiance() -> Result<()> {
+        for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+            let image = image::RgbImage::from_fn(16, 8, |_, _| Rgb([128, 128, 128]));
+            let mut bytes = Cursor::new(Vec::new());
+            image.write_to(&mut bytes, format)?;
+            let map = decode_source(bytes.get_ref(), format)?;
+            assert_eq!(map.dimensions(), [16, 8]);
+            for channel in mip_pixel(&map, 0, 0) {
+                assert!((channel - 0.21586).abs() < 0.004);
+            }
+        }
+        let image = image::RgbImage::new(4, 4);
+        let mut bytes = Cursor::new(Vec::new());
+        image.write_to(&mut bytes, ImageFormat::Png)?;
+        assert!(decode_source(bytes.get_ref(), ImageFormat::Png).is_err());
         Ok(())
     }
 

@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
-    Asset, AssetId, Dependency, DependencyKind, EnvironmentMap, Mesh, SkinAsset, Texture,
-    embedded_texture_id, read_file,
+    Asset, AssetId, Dependency, DependencyKind, EnvironmentMap, FontAsset, Mesh, SkinAsset,
+    Texture, embedded_texture_id, read_file,
 };
 
 const MAX_VISITED: usize = 250_000;
@@ -95,12 +95,26 @@ impl CookedAssetDir {
         })
     }
 
+    pub fn kind(&self, id: &AssetId) -> Result<crate::AssetKind> {
+        let path = self.require(id)?;
+        let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let bytes = file.metadata()?.len();
+        let (actual, kind) = Asset::read_identity(file, bytes)
+            .with_context(|| format!("read asset header {}", path.display()))?;
+        ensure!(&actual == id, "asset {id} declares a different ID {actual}");
+        Ok(kind)
+    }
+
     pub fn load_mesh(&self, id: &AssetId) -> Result<Mesh> {
         self.load(id, Mesh::decode)
     }
 
     pub fn load_texture(&self, id: &AssetId) -> Result<Texture> {
         self.load(id, Texture::decode)
+    }
+
+    pub fn load_font(&self, id: &AssetId) -> Result<FontAsset> {
+        self.load(id, FontAsset::decode)
     }
 
     pub fn load_shared_texture(&self, dependency: &Dependency) -> Result<Texture> {

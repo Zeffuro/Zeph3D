@@ -149,12 +149,30 @@ fn verify(
         draws: &draws,
         ..frame
     };
-    viewport.draw(frame(&old_batch))?;
+    let expected = crate::IndexedShadeSubmission {
+        submitted_ranges: 2,
+        empty_ranges: 0,
+        draw_calls: 2,
+        pipeline_binds: 2,
+        material_binds: 2,
+    };
+    let ordinary_submission = viewport.draw_with_diagnostics(frame(&old_batch), 0)?;
+    assert_eq!(
+        ordinary_submission
+            .indexed_visibility
+            .unwrap()
+            .hdr_camera_shade,
+        Some(expected)
+    );
     let ordinary = display(viewport)?;
     for samples in 1..=TEMPORAL_SAMPLES {
         let report = submit(viewport, frame(&old_batch), samples > 1)?;
         assert_eq!(report.samples, samples);
         let diagnostics = report.diagnostics.unwrap();
+        assert_eq!(
+            diagnostics.indexed_visibility.unwrap().hdr_camera_shade,
+            Some(expected)
+        );
         super::super::assert_prior_pose_upload(
             diagnostics.graph.unwrap(),
             "shade in linear HDR",

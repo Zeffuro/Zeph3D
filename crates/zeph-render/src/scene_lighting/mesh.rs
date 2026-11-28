@@ -289,6 +289,7 @@ impl LightingMesh {
             end: end as u32,
             kind: SurfaceKind::Material(material),
             separate_uvs: true,
+            indexed_solid: false,
         });
     }
 

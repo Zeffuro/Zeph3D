@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use zeph_asset::AssetId;
 use zeph_gameplay::ability::Targeting;
 use zeph_gameplay::character::{
     CameraCast, CameraRig, CameraRigConfig, Interaction, InteractionCandidate, InteractionConfig,
@@ -15,11 +16,17 @@ use zeph_physics::{
 };
 use zeph_scene::{EntityId, FIXED_HZ, Runtime};
 
-use crate::{Entity, EntityScene, Project};
+use crate::{EditorCamera, Entity, EntityScene, Project};
 
+mod checkpoint_shot;
+mod collision;
 mod root_motion;
 mod trial;
+mod trigger_connections;
+mod triggers;
 
+use checkpoint_shot::CheckpointShot;
+pub use collision::CharacterCollisionSettings;
 use root_motion::RootMotion;
 pub use root_motion::{RootMotionSettings, RootMotionSnapshot};
 use trial::Trial;
@@ -27,8 +34,12 @@ pub use trial::{
     ProjectileSnapshot, TrialContactSettings, TrialDelivery, TrialSettings, TrialSnapshot,
     TrialSummary, TrialTargetSettings, TrialTargetSnapshot,
 };
+pub use trigger_connections::{
+    MAX_TRIGGER_CONNECTIONS, TriggerConnection, validate_trigger_connections,
+};
+pub use triggers::{CharacterTriggerEvent, CharacterTriggerPhase};
 
-const TERRAIN: u32 = 1;
+const ALL_COLLIDERS: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +55,11 @@ pub struct CharacterSettings {
     pub actor: String,
     #[serde(default)]
     pub motor: MotorConfig3d,
+    #[serde(
+        default,
+        skip_serializing_if = "CharacterCollisionSettings::is_default"
+    )]
+    pub collision: CharacterCollisionSettings,
     #[serde(default)]
     pub camera: CameraRigConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,7 +82,13 @@ pub struct CharacterSettings {
 pub struct CharacterCollider {
     pub entity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<Vec<AssetId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<PlatformMotion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trigger: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<TriggerConnection>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -150,6 +172,13 @@ impl CharacterSettings {
             );
             if let Some(motion) = collider.motion {
                 motion.validate()?;
+            }
+            if !collider.connections.is_empty() {
+                ensure!(
+                    collider.trigger,
+                    "collider {:?} needs to be a trigger before connecting events",
+                    collider.entity
+                );
             }
         }
         for target in &self.checkpoints {
@@ -235,6 +264,7 @@ pub(super) struct CharacterScene {
     motor: CharacterMotor3d,
     motor_config: MotorConfig3d,
     camera: CameraRig,
+    camera_mask: u32,
     movement_basis: MovementBasis,
     interaction: Interaction,
     respawn: Respawn,
@@ -245,9 +275,12 @@ pub(super) struct CharacterScene {
     zoom: f32,
     tick: u64,
     last_interaction: Option<usize>,
+    checkpoint_shot: Option<CheckpointShot>,
     respawns: u64,
     trial: Option<Trial>,
     root_motion: Option<RootMotion>,
+    triggers: triggers::Triggers,
+    connections: trigger_connections::Connections,
 }
 
 #[derive(Debug, Serialize)]
@@ -265,11 +298,17 @@ pub struct CharacterSnapshot<'a> {
     pub camera_obstructed: bool,
     pub checkpoint: [f32; 3],
     pub last_interaction: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_shot: Option<bool>,
     pub respawns: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trial: Option<TrialSnapshot<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_motion: Option<RootMotionSnapshot>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub trigger_events: &'a [CharacterTriggerEvent],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overlapping_triggers: Vec<&'a str>,
 }
 
 impl CharacterScene {
@@ -290,6 +329,7 @@ impl CharacterScene {
         scene: &EntityScene,
         entities: &HashMap<EntityId, String>,
         runtime: &mut Runtime,
+        checkpoint_camera: Option<(EditorCamera, u16)>,
     ) -> Result<Self> {
         let root_motion = settings
             .root_motion
@@ -303,9 +343,11 @@ impl CharacterScene {
                 .with_context(|| format!("missing runtime entity {name:?}"))
         };
         let dt = 1.0 / FIXED_HZ as f32;
+        let collision = settings.resolve_collision_layers(project.collision_layers())?;
         let mut world = PhysicsWorld3d::new(Vec3::ZERO, dt)?;
+        let mut triggers = triggers::Triggers::new(collision.triggers);
         let mut terrain = Vec::with_capacity(settings.colliders.len());
-        for spec in &settings.colliders {
+        for (spec, membership) in settings.colliders.iter().zip(collision.boxes) {
             let entity = root(scene, &spec.entity)?;
             let transform = entity.transform.local();
             let body = world.insert_body(BodyDesc3d {
@@ -318,13 +360,17 @@ impl CharacterScene {
                 rotation: transform.rotation,
                 ..Default::default()
             })?;
-            world.insert_shape(
+            world.insert_shape_with_sensor(
                 body,
                 Shape3d::Box {
                     half_extents: transform.scale.abs(),
                 },
-                CollisionLayers::new(TERRAIN, TERRAIN),
+                CollisionLayers::new(membership, ALL_COLLIDERS),
+                spec.trigger,
             )?;
+            if spec.trigger {
+                triggers.insert(body, &spec.entity);
+            }
             terrain.push(Terrain {
                 name: spec.entity.clone(),
                 body,
@@ -336,19 +382,25 @@ impl CharacterScene {
         let heightfield = scene
             .terrain
             .as_ref()
-            .map(|terrain| terrain.insert_collider(&mut world, TERRAIN))
+            .map(|terrain| terrain.insert_collider(&mut world, collision.terrain))
             .transpose()?;
         world.step();
         let source = root(scene, &settings.actor)?;
         let authored_rotation = source.transform.local().rotation;
         let original_spawn = feet(source);
-        let motor = spawn_motor(&world, settings.motor, settings.respawn, original_spawn)
+        let motor_config = MotorConfig3d {
+            collision_mask: collision.motor,
+            ..settings.motor
+        };
+        let motor = spawn_motor(&world, motor_config, settings.respawn, original_spawn)
             .context("resolve character spawn")?;
         let state = motor.state();
         let actor = handle_for(&settings.actor)?;
         runtime.publish_translation(actor, state.feet)?;
         let mut camera = CameraRig::new(settings.camera, state.feet)?;
-        camera.snap(state.feet, |cast| camera_cast(&world, cast))?;
+        camera.snap(state.feet, |cast| {
+            camera_cast(&world, cast, collision.camera)
+        })?;
         let targets = settings
             .checkpoints
             .iter()
@@ -372,8 +424,9 @@ impl CharacterScene {
             targets,
             actor,
             motor,
-            motor_config: settings.motor,
+            motor_config,
             camera,
+            camera_mask: collision.camera,
             movement_basis: settings.resolved_movement_basis(),
             interaction: Interaction::new(settings.interaction)?,
             respawn: Respawn::new(settings.respawn, state.feet)?,
@@ -388,14 +441,21 @@ impl CharacterScene {
             zoom: 0.0,
             tick: 0,
             last_interaction: None,
+            checkpoint_shot: checkpoint_camera.map(CheckpointShot::new),
             respawns: 0,
             trial,
             root_motion,
+            triggers,
+            connections: trigger_connections::Connections::new(&settings.colliders),
         })
     }
 
     pub fn camera(&self) -> &CameraRig {
         &self.camera
+    }
+
+    pub fn shot_camera(&self) -> Option<&EditorCamera> {
+        self.checkpoint_shot.as_ref()?.camera_at(self.tick)
     }
 
     pub fn position(&self) -> Vec3 {
@@ -444,7 +504,11 @@ impl CharacterScene {
         }
         let reset = actions.pressed(Action::Reset);
         let restart = reset && self.trial.is_some();
-        let active = !restart && self.trial.as_ref().is_none_or(Trial::active);
+        let shot_active = self
+            .checkpoint_shot
+            .as_ref()
+            .is_some_and(|shot| shot.camera_at(tick).is_some());
+        let active = !restart && !shot_active && self.trial.as_ref().is_none_or(Trial::active);
         let [x, z] = if active { actions.movement() } else { [0.0; 2] };
         let movement = Vec3::new(x, 0.0, z).clamp_length_max(1.0);
         let extract_yaw = self
@@ -490,9 +554,16 @@ impl CharacterScene {
         } else {
             None
         };
-        self.interact(active && actions.pressed(Action::Interact), state.feet)?;
+        self.interact(
+            active && actions.pressed(Action::Interact),
+            state.feet,
+            tick,
+        )?;
         let respawn = self.respawn.destination(state.feet, reset);
         if let Some(destination) = respawn {
+            if let Some(shot) = &mut self.checkpoint_shot {
+                shot.clear();
+            }
             let destination = if restart {
                 self.original_spawn
             } else {
@@ -502,15 +573,20 @@ impl CharacterScene {
                 |feet| spawn_motor(&self.world, self.motor_config, self.respawn.config(), feet);
             self.motor = spawn(destination).or_else(|_| spawn(self.original_spawn))?;
             state = self.motor.state();
-            self.camera
-                .snap(state.feet, |cast| camera_cast(&self.world, cast))?;
+            self.camera.snap(state.feet, |cast| {
+                camera_cast(&self.world, cast, self.camera_mask)
+            })?;
             self.respawns = self.respawns.saturating_add(1);
             if extract_yaw {
                 self.facing = heading_direction(self.authored_rotation);
                 rotation = Some(self.authored_rotation);
             }
         }
-        let [yaw, pitch, zoom] = actions.camera();
+        let [yaw, pitch, zoom] = if shot_active {
+            [0.0; 3]
+        } else {
+            actions.camera()
+        };
         if yaw != 0.0 || pitch != 0.0 {
             self.orbit(
                 yaw * 120.0_f32.to_radians() * dt,
@@ -522,13 +598,14 @@ impl CharacterScene {
         }
         if self.zoom != 0.0 {
             let distance = (self.camera.config().distance + self.zoom).clamp(0.5, 32.0);
-            self.camera
-                .set_distance(distance, state.feet, |cast| camera_cast(&self.world, cast))?;
+            self.camera.set_distance(distance, state.feet, |cast| {
+                camera_cast(&self.world, cast, self.camera_mask)
+            })?;
             self.zoom = 0.0;
         }
         self.camera
             .step(state.feet, std::mem::take(&mut self.orbit), dt, |cast| {
-                camera_cast(&self.world, cast)
+                camera_cast(&self.world, cast, self.camera_mask)
             })?;
         if let Some(rotation) = rotation {
             runtime.publish_rigid_pose(self.actor, state.feet, rotation)?;
@@ -564,6 +641,21 @@ impl CharacterScene {
                 root.commit(step);
             }
         }
+        self.triggers.update(
+            &self.world,
+            &self.motor,
+            active && respawn.is_none() && actions.pressed(Action::Interact),
+        )?;
+        self.connections.dispatch(self.triggers.events(), runtime)?;
+        #[cfg(feature = "luau")]
+        if !self.triggers.events().is_empty() {
+            runtime.publish_script_trigger_events(
+                self.triggers
+                    .events()
+                    .iter()
+                    .map(|event| (event.trigger.as_ref(), event.phase.as_str())),
+            );
+        }
         self.tick = tick;
         Ok(())
     }
@@ -578,7 +670,7 @@ impl CharacterScene {
         }
     }
 
-    fn interact(&mut self, pressed: bool, feet: Vec3) -> Result<()> {
+    fn interact(&mut self, pressed: bool, feet: Vec3, tick: u64) -> Result<()> {
         let origin = feet + Vec3::Y * self.motor_config.height * 0.5;
         let candidates = self
             .targets
@@ -598,7 +690,7 @@ impl CharacterScene {
                     }
                     Ok(self
                         .world
-                        .raycast(from, delta, distance - 1e-4, TERRAIN)?
+                        .raycast_solids(from, delta, distance - 1e-4, ALL_COLLIDERS)?
                         .is_none())
                 })?
         {
@@ -608,6 +700,9 @@ impl CharacterScene {
             {
                 self.respawn.set_checkpoint(probe.state().feet)?;
                 self.last_interaction = Some(id);
+                if let Some(shot) = &mut self.checkpoint_shot {
+                    shot.start(tick);
+                }
             }
         }
         Ok(())
@@ -662,6 +757,7 @@ impl CharacterScene {
 
     pub fn snapshot(&self) -> CharacterSnapshot<'_> {
         let state = self.motor.state();
+        let shot = self.shot_camera().copied();
         CharacterSnapshot {
             tick: self.tick,
             feet: state.feet.to_array(),
@@ -676,13 +772,17 @@ impl CharacterScene {
             }),
             ground_normal: state.ground_normal.to_array(),
             hit_ceiling: state.hit_ceiling,
-            camera_eye: self.camera.eye().to_array(),
-            camera_target: self.camera.target().to_array(),
-            camera_distance: self.camera.distance(),
-            camera_obstructed: self.camera.obstructed(),
+            camera_eye: shot.map_or_else(|| self.camera.eye().to_array(), EditorCamera::eye),
+            camera_target: shot
+                .map_or_else(|| self.camera.target().to_array(), EditorCamera::target),
+            camera_distance: shot.map_or_else(|| self.camera.distance(), EditorCamera::distance),
+            camera_obstructed: shot.is_none() && self.camera.obstructed(),
             checkpoint: self.respawn.checkpoint().to_array(),
             last_interaction: self.last_interaction.map(|id| self.targets[id].id.as_str()),
+            checkpoint_shot: self.checkpoint_shot.as_ref().map(|_| shot.is_some()),
             respawns: self.respawns,
+            trigger_events: self.triggers.events(),
+            overlapping_triggers: self.triggers.overlapping(),
             trial: self
                 .trial
                 .as_ref()
@@ -713,14 +813,18 @@ fn spawn_motor(
     Ok(motor)
 }
 
-fn camera_cast(world: &PhysicsWorld3d, cast: CameraCast) -> Result<Option<f32>, PhysicsError> {
+fn camera_cast(
+    world: &PhysicsWorld3d,
+    cast: CameraCast,
+    mask: u32,
+) -> Result<Option<f32>, PhysicsError> {
     Ok(world
         .sphere_cast(
             cast.origin,
             cast.direction,
             cast.distance,
             cast.radius,
-            TERRAIN,
+            mask,
         )?
         .map(|hit| (hit.distance - 0.02).max(0.0)))
 }

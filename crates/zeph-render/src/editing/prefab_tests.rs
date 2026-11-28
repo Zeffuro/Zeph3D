@@ -93,10 +93,14 @@ fn source_edits_preserve_instance_overrides_and_round_trip_stable_ids() -> Resul
         .unwrap()
         .transform
         .translation = [1.5, 0.4, 0.0];
-    session.execute(EditCommand::DefinePrefab {
-        prefab: "stand".into(),
-        definition: updated.clone(),
-    })?;
+    let effects = session.execute_for_scene(
+        EditCommand::DefinePrefab {
+            prefab: "stand".into(),
+            definition: updated.clone(),
+        },
+        "workshop",
+    )?;
+    assert!(effects.entities);
     assert_eq!(member(&session, "left", "cube").id, left);
     assert_eq!(member(&session, "right", "cube").id, right);
     assert_eq!(
@@ -132,7 +136,11 @@ fn source_edits_preserve_instance_overrides_and_round_trip_stable_ids() -> Resul
         member(&session, "right", "cube").transform.translation,
         [0.75, 0.4, 0.0]
     );
-    session.execute(EditCommand::Undo {})?;
+    assert!(
+        session
+            .execute_for_scene(EditCommand::Undo {}, "workshop")?
+            .entities
+    );
     assert_eq!(session.manifest_json()?, saved);
     session.execute(EditCommand::RevertPrefabOverrides {
         scene: "workshop".into(),

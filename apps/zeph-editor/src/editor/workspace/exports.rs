@@ -59,6 +59,15 @@ impl EditorApp {
                 self.exporter.cancel();
                 Ok(())
             }
+            ExportAction::Launch(_)
+                if self.confirm_close
+                    || self.close_after_export
+                    || self.document_dialog.is_some() =>
+            {
+                Err(anyhow::anyhow!(
+                    "Finish the editor dialog before running a package"
+                ))
+            }
             ExportAction::Launch(request) => self.exporter.launch(request),
             ExportAction::StopPlayer => {
                 self.exporter.stop_player();

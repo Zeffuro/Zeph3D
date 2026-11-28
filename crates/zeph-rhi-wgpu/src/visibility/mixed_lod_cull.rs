@@ -155,10 +155,10 @@ impl MixedLodCull {
             label: Some("Mixed visibility LOD shader"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
-                    include_str!("../visibility_cull.wgsl"),
-                    include_str!("lod_selection.wgsl"),
-                    include_str!("mixed_lod_cull.wgsl"),
-                    include_str!("mixed_lod_translation.wgsl"),
+                    include_str!("../../shaders/visibility/cull.wgsl"),
+                    include_str!("../../shaders/visibility/lod_selection.wgsl"),
+                    include_str!("../../shaders/visibility/mixed_lod_cull.wgsl"),
+                    include_str!("../../shaders/visibility/mixed_lod_translation.wgsl"),
                 )
                 .into(),
             ),

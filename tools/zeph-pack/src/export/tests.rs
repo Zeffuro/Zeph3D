@@ -7,7 +7,9 @@ use zeph_asset::{Dependency, MeshMaterial, MeshPrimitive, MeshVertex, encode, lo
 
 mod runtime_locations;
 mod runtime_ui;
+mod script_assets;
 mod shared_textures;
+mod wasm_scripts;
 mod workflow;
 
 const PROJECT: &str = r#"{
@@ -125,6 +127,46 @@ impl Fixture {
         assert_eq!(names(self.root.path())?, ["player input", "project input"]);
         Ok(())
     }
+}
+
+#[test]
+fn entity_luau_exports_direct_and_prefab_source_references() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let manifest = br#"{
+        "version":1,"title":"Script export","default_scene":"lab",
+        "prefabs":{"idle":{
+            "version":1,"entities":[{"id":"root","name":"Root","components":[
+                {"type":"zeph/luau-script","version":1,"fields":{"source":"script/unused-template"}}
+            ]}]}},
+        "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
+            "type":"entities","entities":[{"id":"beacon","name":"Beacon","visual":{"type":"cube"},
+                "components":[{"type":"zeph/luau-script","version":1,"fields":{"source":"script/lift"}}]}]
+        }}]}"#;
+    fs::write(fixture.project.join(MANIFEST), manifest)?;
+    let directory = fixture.project.join("assets/script");
+    fs::create_dir_all(&directory)?;
+    fs::write(directory.join("lift.luau"), SCRIPT)?;
+    let error = fixture.pack().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("script/unused-template"),
+        "{error:#}"
+    );
+    fixture.assert_absent()?;
+    fs::write(directory.join("unused-template.luau"), SCRIPT)?;
+    fixture.pack()?;
+    assert_eq!(
+        fs::read(fixture.output.join("assets/script/lift.luau"))?,
+        SCRIPT
+    );
+    assert_eq!(
+        fs::read(fixture.output.join("assets/script/unused-template.luau"))?,
+        SCRIPT
+    );
+    assert_eq!(
+        Project::load(&fixture.output)?.script_asset_ids().count(),
+        2
+    );
+    Ok(())
 }
 
 fn mesh(id: &str, dependencies: &[Dependency], width: f32) -> Result<Vec<u8>> {

@@ -258,12 +258,23 @@ impl Recording {
     }
 
     pub fn run(
-        mut self,
+        self,
         project: &Project,
         index: usize,
         scene: &mut SceneRenderer,
         menu_dimensions: [f32; 2],
     ) -> Result<()> {
+        self.run_elapsed(project, index, scene, menu_dimensions)
+            .map(|_| ())
+    }
+
+    pub fn run_elapsed(
+        mut self,
+        project: &Project,
+        index: usize,
+        scene: &mut SceneRenderer,
+        menu_dimensions: [f32; 2],
+    ) -> Result<u32> {
         ensure!(
             self.scene == project.scenes[index].id,
             "action replay was recorded for scene {:?}",
@@ -281,13 +292,16 @@ impl Recording {
             "action replay scene or initial menu configuration differs from the recording"
         );
         if self.action_schema_version == LIVE_VERSION {
-            return self.run_live(scene, menu_dimensions);
+            let ticks = self.ticks;
+            self.run_live(scene, menu_dimensions)?;
+            return Ok(ticks);
         }
         let mut orders = self.navigation.into_iter().peekable();
         let mut frames = self.frames.into_iter().peekable();
         let mut carried = InputFrame::default();
-        let advance_scene = project.scenes[index].has_game_components()
-            || (scene.has_fixed_actor_input() && scene.has_entity_animation_bursts());
+        let advance_scene =
+            project.scenes[index].has_game_components() || scene.requires_input_tick_simulation();
+        let mut scene_tick = 0;
         for tick in 0..self.ticks {
             while let Some(order) = orders.next_if(|order| order.tick == tick) {
                 scene
@@ -297,14 +311,17 @@ impl Recording {
             let frame = frames
                 .next_if(|frame| frame.tick == tick)
                 .map_or(carried, |frame| frame.input);
-            apply_replay_frame(frame, scene)
+            let gameplay = apply_replay_frame(frame, scene)
                 .with_context(|| format!("action frame at tick {tick}"))?;
             carried = frame.without_edges();
-            if advance_scene {
-                advance_replay_tick(scene, tick)?;
+            if gameplay {
+                if advance_scene {
+                    advance_replay_tick(scene, scene_tick)?;
+                }
+                scene_tick += 1;
             }
         }
-        Ok(())
+        Ok(scene_tick)
     }
     fn run_live(self, scene: &mut SceneRenderer, menu_dimensions: [f32; 2]) -> Result<()> {
         let mut events = self.events.into_iter().peekable();
@@ -371,6 +388,7 @@ impl RuntimeInput {
                 if viewport.is_some() {
                     menu.set_pixel_scale(1.0);
                 }
+                scene.dispatch_gameplay_ui_actions()?;
                 Ok(())
             }
             Self::Navigation { command } => scene.navigation_command(command),
@@ -397,13 +415,16 @@ impl RuntimeInput {
     }
 }
 
-pub fn apply_replay_frame(frame: InputFrame, scene: &mut SceneRenderer) -> Result<()> {
+pub fn apply_replay_frame(frame: InputFrame, scene: &mut SceneRenderer) -> Result<bool> {
     if let Some(menu) = scene.menu_mut()
         && menu.route_frame(&frame)?
     {
-        return Ok(());
+        scene.dispatch_gameplay_ui_actions()?;
+        return Ok(false);
     }
-    scene.apply_action_input(frame)
+    let gameplay = frame.context == zeph_input::Context::Gameplay;
+    scene.apply_action_input(frame)?;
+    Ok(gameplay)
 }
 
 impl SceneRenderer {
@@ -430,6 +451,11 @@ fn scenario_hash(project: &Project, scene: &SceneRenderer, index: usize) -> Resu
     let mut authored = serde_json::to_value(definition)?;
     if let Some(geometry) = authored["geometry"].as_object_mut() {
         geometry.remove("editor_states");
+    }
+    if definition.runtime_ui_mode() == crate::RuntimeUiMode::Inherit
+        && let Some(root) = definition.effective_runtime_ui()
+    {
+        authored["runtime_ui"] = serde_json::to_value(root)?;
     }
     fingerprint(&(
         authored,

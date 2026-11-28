@@ -2,19 +2,25 @@ use std::collections::HashMap;
 
 use eframe::egui;
 use zeph_render::editing::{EditCommand, EntityPropertyEdit, EntityTransformField};
-use zeph_render::{Entity, EntityScene, EntityTransform, EntityVisual};
-
-use super::{ACCENT, MUTED};
+use zeph_render::{Entity, EntityScene, EntityTransform};
 
 mod browser;
+mod creation;
+pub(super) use creation::Availability as PresetAvailability;
+#[cfg(test)]
+pub(super) use creation::Preset;
 mod inspector;
 mod selection;
 #[cfg(test)]
 mod tests;
 mod tree;
 
-pub(super) use browser::HierarchyAction;
-pub(super) use inspector::{AnimationAssets, InspectorAssets};
+pub(in crate::editor) use browser::DraggedEntity;
+pub(super) use browser::{HierarchyAction, HierarchyOptions};
+pub(super) use browser::{
+    hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, selectable_hierarchy_row,
+};
+pub(super) use inspector::{AnimationAssets, InspectorAssets, ScriptDetails};
 use selection::Selection;
 use tree::Tree;
 
@@ -28,6 +34,10 @@ pub(super) enum InspectorMode {
 pub(super) enum InspectorEdit {
     Apply(EditCommand),
     ApplyVisuals(Vec<EditCommand>),
+    CreateScript { name: String },
+    CreateRustScript { name: String, create: bool },
+    EditScript(zeph_asset::AssetId),
+    OpenScript(zeph_asset::AssetId),
     Drag { update: DragUpdate, released: bool },
 }
 
@@ -48,6 +58,7 @@ pub(super) struct EntityEditor {
     rename: Option<browser::InlineRename>,
     hierarchy_drag: Option<browser::RowDrag>,
     hierarchy_focus: Option<egui::Id>,
+    creation_catalog: creation::Catalog,
     inspector: inspector::Inspector,
     next_id: u64,
     #[cfg(test)]
@@ -103,6 +114,11 @@ impl EntityEditor {
 
     pub fn selected(&self) -> Option<&str> {
         self.active_selection()?.active()
+    }
+
+    #[cfg(test)]
+    pub fn selected_entity<'a>(&self, scene: &'a EntityScene) -> Option<&'a Entity> {
+        self.tree.entity(scene, self.selected()?)
     }
 
     pub fn is_hidden(&self, id: &str) -> bool {
@@ -360,7 +376,11 @@ impl EntityEditor {
         }
     }
 
-    fn new_entity(&mut self, parent: Option<String>) -> Entity {
+    fn new_entity(
+        &mut self,
+        parent: Option<String>,
+        preset: creation::Preset,
+    ) -> anyhow::Result<Entity> {
         let mut transform = EntityTransform::default();
         if parent.is_some() {
             transform.translation[1] = 1.5;
@@ -369,14 +389,16 @@ impl EntityEditor {
             self.next_id += 1;
             let id = format!("entity-{}", self.next_id);
             if self.tree.index(&id).is_none() {
-                return Entity {
+                let mut entity = Entity {
                     id,
-                    name: format!("Cube {}", self.next_id),
+                    name: String::new(),
                     parent,
                     transform,
-                    visual: Some(EntityVisual::Cube),
+                    visual: None,
                     components: Default::default(),
                 };
+                preset.configure(&mut entity)?;
+                return Ok(entity);
             }
         }
     }

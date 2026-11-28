@@ -1,22 +1,40 @@
-use std::{collections::HashSet, mem};
+use std::{
+    collections::{BTreeMap, HashSet},
+    mem,
+};
 
 use anyhow::Result;
 use zeph_asset::AssetId;
 use zeph_ui::Document;
 
 use crate::{
-    AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, EntityScene,
-    EntityTransform, FogSettings, Geometry, GradeSettings, HdrSettings, HeightFogSettings,
-    LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge, PrefabLibrary, Project,
-    Projection, Scene, VisibilityTransparency, WorldSprite, recipe::RecipeLibrary,
+    AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, ColliderFilter,
+    CollisionLayer, EntityScene, EntityTransform, FogSettings, Geometry, GradeSettings,
+    HdrSettings, HeightFogSettings, LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge,
+    PrefabLibrary, Project, Projection, Scene, VisibilityTransparency, WorldSprite,
+    recipe::RecipeLibrary,
+    runtime_ui::{GameplayLabel, GameplayVisibility},
 };
 
 #[derive(Debug)]
 pub(super) enum Change {
     RuntimeUi(AssetId, Option<Document>),
+    LinkedRuntimeUi(Box<super::runtime_ui::LinkedChange>),
+    GameplayValues(usize, BTreeMap<String, crate::GameplayValue>),
+    GameVariables(BTreeMap<String, crate::GameplayValue>),
+    GameplayUiActions(usize, BTreeMap<String, crate::GameplayUiAction>),
+    HudGameplayLabels(usize, Vec<GameplayLabel>),
+    GameplayVisibility(usize, Vec<GameplayVisibility>),
+    RuntimeUiAttachment(Box<super::runtime_ui::AttachmentChange>),
+    DefaultRuntimeUi(Box<Option<crate::UiRoot>>),
     InputBindings(Option<zeph_input::ActionMap>),
     ProjectTitle(String),
     ProjectSettings(crate::settings::SettingsPatch),
+    CollisionLayers(Vec<CollisionLayer>),
+    NvidiaSettings(
+        Option<zeph_streamline::Uuid>,
+        Option<zeph_streamline::Configuration>,
+    ),
     DefaultScene(String),
     SceneTitle(usize, String),
     SceneFolder(usize, Option<String>),
@@ -26,6 +44,7 @@ pub(super) enum Change {
     PhysicsHinges(usize, Vec<PhysicsHinge>),
     PhysicsConstraints(usize, Vec<PhysicsConstraint>),
     PhysicsCollider(usize, usize, PhysicsCollider),
+    ColliderFilter(usize, usize, ColliderFilter),
     AlphaToCoverage(usize, bool),
     MaterialAnisotropy(usize, u16),
     VisibilityMaterials(usize, bool),
@@ -46,9 +65,17 @@ pub(super) enum Change {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Target<'a> {
     RuntimeUi(&'a AssetId),
+    LinkedRuntimeUi,
+    GameplayValues(usize),
+    GameVariables,
+    GameplayUiActions(usize),
+    HudGameplayLabels(usize),
+    GameplayVisibility(usize),
     InputBindings,
     ProjectTitle,
     ProjectSettings,
+    CollisionLayers,
+    NvidiaSettings,
     DefaultScene,
     SceneTitle(usize),
     SceneFolder(usize),
@@ -58,6 +85,7 @@ enum Target<'a> {
     PhysicsHinges(usize),
     PhysicsConstraints(usize),
     PhysicsCollider(usize, usize),
+    ColliderFilter(usize, usize),
     AlphaToCoverage(usize),
     MaterialAnisotropy(usize),
     VisibilityMaterials(usize),
@@ -72,21 +100,18 @@ enum Target<'a> {
 
 impl Change {
     pub(super) fn validate_scene_dependencies(&self, project: &Project) -> Result<()> {
+        let validate = |scene: &Scene| {
+            scene.validate_light_attachments()?;
+            scene.cameras.validate(scene)
+        };
         match self {
             Self::Entities(scene, _)
             | Self::LightingSettings(scene, _)
-            | Self::ConvertedScene(scene, _) => {
-                let scene = &project.scenes[*scene];
-                scene.validate_light_attachments()?;
-                scene.cameras.validate(scene)
-            }
+            | Self::ConvertedScene(scene, _) => validate(&project.scenes[*scene]),
             Self::Prefabs(_, scenes) => scenes
                 .iter()
-                .try_for_each(|(scene, _)| project.scenes[*scene].validate_light_attachments()),
-            Self::RecipePackages(_) => project
-                .scenes
-                .iter()
-                .try_for_each(Scene::validate_light_attachments),
+                .try_for_each(|(scene, _)| validate(&project.scenes[*scene])),
+            Self::RecipePackages(_) => project.scenes.iter().try_for_each(validate),
             _ => Ok(()),
         }
     }
@@ -94,9 +119,17 @@ impl Change {
     fn target(&self) -> Target<'_> {
         match *self {
             Self::RuntimeUi(ref id, _) => Target::RuntimeUi(id),
+            Self::LinkedRuntimeUi(_) => Target::LinkedRuntimeUi,
+            Self::GameplayValues(scene, _) => Target::GameplayValues(scene),
+            Self::GameVariables(_) => Target::GameVariables,
+            Self::GameplayUiActions(scene, _) => Target::GameplayUiActions(scene),
+            Self::HudGameplayLabels(scene, _) => Target::HudGameplayLabels(scene),
+            Self::GameplayVisibility(scene, _) => Target::GameplayVisibility(scene),
             Self::InputBindings(_) => Target::InputBindings,
             Self::ProjectTitle(_) => Target::ProjectTitle,
             Self::ProjectSettings(_) => Target::ProjectSettings,
+            Self::CollisionLayers(_) => Target::CollisionLayers,
+            Self::NvidiaSettings(..) => Target::NvidiaSettings,
             Self::DefaultScene(_) => Target::DefaultScene,
             Self::SceneTitle(scene, _) => Target::SceneTitle(scene),
             Self::SceneFolder(scene, _) => Target::SceneFolder(scene),
@@ -106,6 +139,7 @@ impl Change {
             Self::PhysicsHinges(scene, _) => Target::PhysicsHinges(scene),
             Self::PhysicsConstraints(scene, _) => Target::PhysicsConstraints(scene),
             Self::PhysicsCollider(scene, body, _) => Target::PhysicsCollider(scene, body),
+            Self::ColliderFilter(scene, body, _) => Target::ColliderFilter(scene, body),
             Self::AlphaToCoverage(scene, _) => Target::AlphaToCoverage(scene),
             Self::MaterialAnisotropy(scene, _) => Target::MaterialAnisotropy(scene),
             Self::VisibilityMaterials(scene, _) => Target::VisibilityMaterials(scene),
@@ -117,6 +151,8 @@ impl Change {
             Self::Entities(scene, _) => Target::Entities(scene),
             Self::Transform(scene, entity, _) => Target::Transform(scene, entity),
             Self::AppendedScene(..)
+            | Self::RuntimeUiAttachment(..)
+            | Self::DefaultRuntimeUi(..)
             | Self::ConvertedScene(..)
             | Self::Prefabs(..)
             | Self::Recipes(..)
@@ -128,15 +164,54 @@ impl Change {
 
     fn swap(&mut self, project: &mut Project) {
         match self {
+            Self::RuntimeUiAttachment(change) => change.swap(project),
+            Self::DefaultRuntimeUi(root) => {
+                mem::swap(root.as_mut(), &mut project.default_runtime_ui);
+                project.refresh_inherited_runtime_ui();
+            }
             Self::RuntimeUi(id, value) => {
                 *value = match value.take() {
                     Some(document) => project.runtime_ui_overrides.insert(id.clone(), document),
                     None => project.runtime_ui_overrides.remove(id),
                 };
             }
+            Self::LinkedRuntimeUi(change) => change.swap(project),
+            Self::GameplayValues(scene, values) => {
+                mem::swap(
+                    &mut entity_scene_mut(project, *scene).gameplay_values,
+                    values,
+                );
+            }
+            Self::GameVariables(values) => mem::swap(&mut project.game_variables, values),
+            Self::GameplayUiActions(scene, actions) => {
+                let ui = project.scenes[*scene]
+                    .runtime_ui
+                    .as_mut()
+                    .expect("scene has Runtime UI");
+                mem::swap(&mut ui.gameplay_actions, actions);
+            }
+            Self::HudGameplayLabels(scene, labels) => {
+                let ui = project.scenes[*scene]
+                    .runtime_ui
+                    .as_mut()
+                    .expect("scene has Runtime UI");
+                mem::swap(&mut ui.gameplay_labels, labels);
+            }
+            Self::GameplayVisibility(scene, bindings) => {
+                let ui = project.scenes[*scene]
+                    .runtime_ui
+                    .as_mut()
+                    .expect("scene has Runtime UI");
+                mem::swap(&mut ui.gameplay_visibility, bindings);
+            }
             Self::InputBindings(map) => mem::swap(&mut project.input_bindings, map),
             Self::ProjectTitle(value) => mem::swap(&mut project.title, value),
             Self::ProjectSettings(value) => mem::swap(&mut project.settings, value),
+            Self::CollisionLayers(value) => mem::swap(&mut project.collision_layers, value),
+            Self::NvidiaSettings(id, config) => {
+                mem::swap(&mut project.project_id, id);
+                mem::swap(&mut project.nvidia, config);
+            }
             Self::DefaultScene(value) => mem::swap(&mut project.default_scene, value),
             Self::SceneTitle(scene, value) => mem::swap(&mut project.scenes[*scene].title, value),
             Self::SceneFolder(scene, value) => {
@@ -166,6 +241,11 @@ impl Change {
             Self::PhysicsCollider(scene, body, collider) => {
                 *collider = project.scenes[*scene]
                     .swap_physics_collider(*body, *collider)
+                    .expect("change targets an existing physics body");
+            }
+            Self::ColliderFilter(scene, body, filter) => {
+                *filter = project.scenes[*scene]
+                    .swap_collider_filter(*body, mem::take(filter))
                     .expect("change targets an existing physics body");
             }
             Self::AlphaToCoverage(scene, value) => {
@@ -251,9 +331,30 @@ impl Change {
                 project.runtime_ui_overrides.get(id),
                 value.as_ref(),
             ),
+            Self::LinkedRuntimeUi(change) => change.differs(project),
+            Self::GameplayValues(scene, values) => {
+                &entity_scene(project, *scene).gameplay_values != values
+            }
+            Self::GameVariables(values) => &project.game_variables != values,
+            Self::GameplayUiActions(scene, actions) => project.scenes[*scene]
+                .runtime_ui
+                .as_ref()
+                .is_none_or(|ui| &ui.gameplay_actions != actions),
+            Self::HudGameplayLabels(scene, labels) => project.scenes[*scene]
+                .runtime_ui
+                .as_ref()
+                .is_none_or(|ui| !same_bindings(&ui.gameplay_labels, labels)),
+            Self::GameplayVisibility(scene, bindings) => project.scenes[*scene]
+                .runtime_ui
+                .as_ref()
+                .is_none_or(|ui| !same_bindings(&ui.gameplay_visibility, bindings)),
             Self::InputBindings(map) => &project.input_bindings != map,
             Self::ProjectTitle(value) => &project.title != value,
             Self::ProjectSettings(value) => &project.settings != value,
+            Self::CollisionLayers(value) => &project.collision_layers != value,
+            Self::NvidiaSettings(id, config) => {
+                (project.project_id, project.nvidia) != (*id, *config)
+            }
             Self::DefaultScene(value) => &project.default_scene != value,
             Self::SceneTitle(scene, value) => &project.scenes[*scene].title != value,
             Self::SceneFolder(scene, value) => &project.scenes[*scene].editor_folder != value,
@@ -276,6 +377,9 @@ impl Change {
             }
             Self::PhysicsCollider(scene, body, collider) => {
                 project.scenes[*scene].physics_collider(*body) != Some(*collider)
+            }
+            Self::ColliderFilter(scene, body, filter) => {
+                project.scenes[*scene].collider_filter(*body) != Some(filter)
             }
             Self::AlphaToCoverage(scene, value) => {
                 project.scenes[*scene].alpha_to_coverage != *value
@@ -320,6 +424,8 @@ impl Change {
                 *value,
             ),
             Self::AppendedScene(..) | Self::ConvertedScene(..) => true,
+            Self::RuntimeUiAttachment(change) => change.differs(project),
+            Self::DefaultRuntimeUi(root) => **root != project.default_runtime_ui,
             Self::Prefabs(library, scenes) => {
                 &project.prefabs != library
                     || scenes
@@ -338,9 +444,39 @@ impl Target<'_> {
             Self::RuntimeUi(id) => {
                 Change::RuntimeUi(id.clone(), project.runtime_ui_overrides.get(id).cloned())
             }
+            Self::LinkedRuntimeUi => {
+                Change::LinkedRuntimeUi(Box::new(super::runtime_ui::LinkedChange::capture(project)))
+            }
+            Self::GameplayValues(scene) => {
+                Change::GameplayValues(scene, entity_scene(project, scene).gameplay_values.clone())
+            }
+            Self::GameVariables => Change::GameVariables(project.game_variables.clone()),
+            Self::GameplayUiActions(scene) => {
+                let ui = project.scenes[scene]
+                    .runtime_ui
+                    .as_ref()
+                    .expect("scene has Runtime UI");
+                Change::GameplayUiActions(scene, ui.gameplay_actions.clone())
+            }
+            Self::HudGameplayLabels(scene) => {
+                let ui = project.scenes[scene]
+                    .runtime_ui
+                    .as_ref()
+                    .expect("scene has Runtime UI");
+                Change::HudGameplayLabels(scene, ui.gameplay_labels.clone())
+            }
+            Self::GameplayVisibility(scene) => {
+                let ui = project.scenes[scene]
+                    .runtime_ui
+                    .as_ref()
+                    .expect("scene has Runtime UI");
+                Change::GameplayVisibility(scene, ui.gameplay_visibility.clone())
+            }
             Self::InputBindings => Change::InputBindings(project.input_bindings.clone()),
             Self::ProjectTitle => Change::ProjectTitle(project.title.clone()),
             Self::ProjectSettings => Change::ProjectSettings(project.settings),
+            Self::CollisionLayers => Change::CollisionLayers(project.collision_layers.clone()),
+            Self::NvidiaSettings => Change::NvidiaSettings(project.project_id, project.nvidia),
             Self::DefaultScene => Change::DefaultScene(project.default_scene.clone()),
             Self::SceneTitle(scene) => {
                 Change::SceneTitle(scene, project.scenes[scene].title.clone())
@@ -374,6 +510,14 @@ impl Target<'_> {
                 body,
                 project.scenes[scene]
                     .physics_collider(body)
+                    .expect("change targets an existing physics body"),
+            ),
+            Self::ColliderFilter(scene, body) => Change::ColliderFilter(
+                scene,
+                body,
+                project.scenes[scene]
+                    .collider_filter(body)
+                    .cloned()
                     .expect("change targets an existing physics body"),
             ),
             Self::AlphaToCoverage(scene) => {
@@ -484,6 +628,10 @@ fn same_vector(a: [f32; 3], b: [f32; 3]) -> bool {
     a.map(f32::to_bits) == b.map(f32::to_bits)
 }
 
+fn same_bindings<T: Eq>(a: &[T], b: &[T]) -> bool {
+    a == b || (a.len() == b.len() && a.iter().all(|binding| b.contains(binding)))
+}
+
 fn same_transform(a: EntityTransform, b: EntityTransform) -> bool {
     same_vector(a.translation, b.translation)
         && same_vector(a.rotation_degrees, b.rotation_degrees)
@@ -515,7 +663,9 @@ pub(super) fn coalesce(project: &mut Project, mut changes: Vec<Change>) -> Vec<C
         .iter()
         .map(Change::target)
         .filter(|target| match *target {
-            Target::Transform(scene, _) => !replaced_scenes.contains(&scene),
+            Target::Transform(scene, _) | Target::GameplayValues(scene) => {
+                !replaced_scenes.contains(&scene)
+            }
             _ => true,
         })
         .filter(|target| seen.insert(*target))

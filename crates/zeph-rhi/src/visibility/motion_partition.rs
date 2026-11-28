@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 
-use super::{ResidentVisibilityInstances, VisibilityInstance};
+use super::{InstanceValues, ResidentVisibilityInstances, VisibilityInstance, validate_instances};
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisibilityMotionPartition {
     moving: Box<[bool]>,
     moving_count: usize,
@@ -55,20 +55,128 @@ impl VisibilityMotionPartition {
 }
 
 impl ResidentVisibilityInstances {
+    /// Replace one authored rest pose while preserving its visibility group and slot flags.
+    pub fn with_rest_bounds(&self, slot: usize, bounds: [f32; 4]) -> Result<Self> {
+        ensure!(self.translation().is_none(), "expected authored rest poses");
+        let current = *self
+            .as_slice()
+            .get(slot)
+            .context("visibility slot out of range")?;
+        if current.center_half_size.map(f32::to_bits) == bounds.map(f32::to_bits) {
+            return Ok(self.clone());
+        }
+        let replacement = VisibilityInstance {
+            center_half_size: bounds,
+            ..current
+        };
+        validate_instances(std::slice::from_ref(&replacement))?;
+        let mut next = self.clone();
+        let mut values = self.as_slice().to_vec();
+        values[slot] = replacement;
+        next.values = Arc::new(InstanceValues::Dense(values.into_boxed_slice()));
+        // A motion partition's identity certifies all static records.
+        if let Some(partition) = &mut next.motion_partition
+            && !partition.is_moving(slot)
+        {
+            let _ = Arc::make_mut(partition);
+            next.motion_slots = Some(Arc::new(()));
+        }
+        if let Some(limits) = &mut next.camera_distances
+            && limits[slot].is_some_and(|limit| limit.rest_center != bounds[..3])
+        {
+            let anchor = Arc::make_mut(limits)[slot].as_mut().unwrap();
+            anchor.rest_center = [bounds[0], bounds[1], bounds[2]];
+        }
+        Ok(next)
+    }
+
     pub fn new_partitioned_authored_groups(
         groups: Vec<Vec<VisibilityInstance>>,
         moving_slots: impl IntoIterator<Item = usize>,
     ) -> Result<Self> {
-        let mut resident = Self::new_moving_authored_groups(groups)?;
-        resident.motion_partition = Some(Arc::new(VisibilityMotionPartition::new(
-            resident.len(),
-            moving_slots,
-        )?));
+        Self::new_moving_authored_groups(groups)?.with_motion_partition(moving_slots)
+    }
+
+    /// Declare the slots allowed to change in subsequent snapshots.
+    pub fn with_motion_partition(
+        &self,
+        moving_slots: impl IntoIterator<Item = usize>,
+    ) -> Result<Self> {
+        let partition = VisibilityMotionPartition::new(self.len(), moving_slots)?;
+        ensure!(
+            self.inactive_slots()
+                .iter()
+                .all(|&slot| partition.is_moving(slot)),
+            "inactive visibility slots must remain moving"
+        );
+        let mut resident = self.clone();
+        resident.motion_slots.get_or_insert_with(|| Arc::new(()));
+        if self.motion_partition() != Some(&partition) {
+            resident.motion_partition = Some(Arc::new(partition));
+        }
         Ok(resident)
     }
 
     pub fn motion_partition(&self) -> Option<&VisibilityMotionPartition> {
         self.motion_partition.as_deref()
+    }
+
+    /// Replace the inactive slots without changing their positions or group layout.
+    pub fn with_inactive_slots(&self, slots: &[usize]) -> Result<Self> {
+        ensure!(
+            slots.is_sorted_by(|a, b| a < b),
+            "inactive slots must be sorted and unique"
+        );
+        ensure!(
+            slots.iter().all(|&slot| {
+                slot < self.len()
+                    && self
+                        .motion_partition()
+                        .is_some_and(|partition| partition.is_moving(slot))
+            }),
+            "only moving visibility slots can be inactive"
+        );
+        let mut resident = self.clone();
+        if slots != self.inactive_slots() {
+            resident.inactive_slots = (!slots.is_empty()).then(|| Arc::from(slots));
+        }
+        Ok(resident)
+    }
+
+    pub fn slot_active(&self, slot: usize) -> bool {
+        slot < self.len() && self.inactive_slots().binary_search(&slot).is_err()
+    }
+
+    pub fn same_active_slots(&self, other: &Self) -> bool {
+        let a = self.inactive_slots();
+        let b = other.inactive_slots();
+        self.len() == other.len() && (std::ptr::eq(a, b) || a == b)
+    }
+
+    pub(super) fn inactive_slots(&self) -> &[usize] {
+        self.inactive_slots.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn active_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.inactive_slots()
+            .iter()
+            .copied()
+            .chain(std::iter::once(self.len()))
+            .scan(0, |start, next| {
+                let active = *start..next;
+                *start = next + 1;
+                Some(active)
+            })
+            .flatten()
+    }
+
+    /// Retire the motion partition once every slot is active.
+    pub fn into_static(mut self) -> Self {
+        if self.inactive_slots().is_empty() {
+            self.motion_slots = None;
+            self.motion_partition = None;
+        }
+        self
     }
 
     /// The partition's identity certifies unchanged static records across its snapshots.
@@ -81,36 +189,4 @@ impl ResidentVisibilityInstances {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::VisibilityTranslationSource;
-
-    #[test]
-    fn static_pose_proof_rejects_bad_slots_and_full_batch_translation() -> Result<()> {
-        let plant = VisibilityInstance {
-            center_half_size: [0.0, 0.0, 0.5, 0.1],
-            color: [1.0; 4],
-        };
-        let groups = vec![vec![plant], vec![plant]];
-        for slots in [vec![], vec![0, 0], vec![2]] {
-            assert!(
-                ResidentVisibilityInstances::new_partitioned_authored_groups(groups.clone(), slots)
-                    .is_err()
-            );
-        }
-        let base = ResidentVisibilityInstances::new_partitioned_authored_groups(groups, [1])?;
-        let mut poses = base.as_slice().to_vec();
-        poses[1].center_half_size[0] = 0.25;
-        let moved = base.with_moved_instances(poses.clone())?;
-        assert!(base.shares_static_poses(&moved));
-        poses[0].center_half_size[1] = -0.0;
-        assert!(base.with_moved_instances(poses).is_err());
-        let translated =
-            VisibilityTranslationSource::new(&base, [false, true])?.translated([1.0, 0.0, 0.0])?;
-        assert!(base.same_motion_slots(&translated));
-        let dense = translated.with_moved_instances(translated.as_slice().to_vec())?;
-        assert!(!base.shares_static_poses(&translated));
-        assert!(!base.shares_static_poses(&dense));
-        Ok(())
-    }
-}
+mod tests;

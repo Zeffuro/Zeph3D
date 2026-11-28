@@ -206,6 +206,7 @@ pub(super) fn append_sprites(
                 end: vertices.len() as u32,
                 kind: SurfaceKind::Sprite(alpha),
                 separate_uvs: false,
+                indexed_solid: false,
             },
             (alpha == AlphaMode::Blend).then_some(position),
         );

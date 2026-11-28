@@ -71,14 +71,14 @@ impl Profiler {
             return;
         };
         ui.label(format!(
-            "{} · Tick {} · Sample {}",
+            "{}, Tick {}, Sample {}",
             sample.scene, sample.tick, sample.id
         ));
         if let Some(output) = graph.resource(graph.output()) {
             ui.label(format!("Graph output  {}", output.name()));
         }
         for (index, pass) in graph.passes().iter().enumerate() {
-            egui::CollapsingHeader::new(format!("{index} · {}", pass.name()))
+            egui::CollapsingHeader::new(format!("{index}, {}", pass.name()))
                 .id_salt(("graph-pass", index, pass.name()))
                 .show(ui, |ui| {
                     access_rows(ui, graph, "Reads", pass.reads());
@@ -107,7 +107,7 @@ impl Profiler {
                     || "external".to_owned(),
                     |life| format!("passes {}–{}", life.first_pass_index, life.last_pass_index),
                 );
-                ui.label(format!("{} · {detail}", resource.name()));
+                ui.label(format!("{}, {detail}", resource.name()));
             }
         });
     }

@@ -31,8 +31,8 @@ struct Key {
 impl CameraPath {
     pub fn load(path: &Path, scene: &Scene) -> Result<Self> {
         ensure!(
-            scene.supports_authored_cameras(),
-            "camera paths require a 3D scene with a static camera"
+            EditorCamera::supports_scene(scene),
+            "camera paths require a 3D scene"
         );
         let load = || {
             let mut document = Vec::new();
@@ -94,10 +94,12 @@ impl PathDocument {
             target,
             yaw: x.atan2(z),
             pitch: -y.atan2(flat),
+            roll: 0.0,
             distance,
             projection: EditorProjection::Perspective,
             orthographic_depth: 0.0,
             fov_y_degrees: Some(self.fov_y_degrees),
+            orthographic_height: None,
         })?;
         self.far
             .map_or(Ok(camera), |far| camera.with_perspective_far(far))
@@ -216,6 +218,27 @@ mod tests {
         let path = CameraPath::decode(document)?;
         assert!((0..=74).all(|tick| path.pose(tick).pose() == path.pose(0).pose()));
         assert_ne!(path.pose(300).pose(), path.pose(74).pose());
+        Ok(())
+    }
+
+    #[test]
+    fn camera_path_overrides_a_gameplay_camera_for_profiling() -> Result<()> {
+        let project = zeph_render::Project::read_manifest(
+            include_bytes!("../../../projects/showcase/waystation.project.json").as_slice(),
+        )?;
+        let scene = &project.scenes[project.scene_index(Some("waystation"))?];
+        assert!(scene.character().is_some());
+        let mut path = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(
+            &mut path,
+            br#"{"version":1,"fov_y_degrees":55,"keys":[
+            {"tick":0,"eye":[0,1.5,2],"target":[0,1.5,-2]},
+            {"tick":5,"eye":[0,1.5,2],"target":[0,1.5,-2]}
+        ]}"#,
+        )?;
+        let path = CameraPath::load(path.path(), scene)?;
+        assert_eq!(path.frame_count(), 6);
+        assert_eq!(path.pose(3).eye(), [0.0, 1.5, 2.0]);
         Ok(())
     }
 }

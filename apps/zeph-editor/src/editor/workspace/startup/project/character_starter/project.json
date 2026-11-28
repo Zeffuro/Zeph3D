@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "default_scene": "course",
+  "collision_layers": [
+    { "id": "world/floor", "name": "Course geometry" },
+    { "id": "world/trigger", "name": "Course triggers" }
+  ],
+  "materials": {
+    "course-gold": { "version": 1, "base_color": [1.0, 0.62, 0.07], "metallic": 0.0, "roughness": 0.44, "emissive": [0.25, 0.10, 0.0] },
+    "course-player": { "version": 1, "base_color": [0.07, 0.75, 0.66], "roughness": 0.56 }
+  },
+  "prefabs": {
+    "course-marker": {
+      "version": 1,
+      "entities": [
+        { "id": "pedestal", "name": "Pedestal", "transform": { "translation": [0, 0.19, 0], "scale": [0.20, 0.19, 0.20] }, "visual": { "type": "cube" } },
+        { "id": "lamp", "name": "Beacon lamp", "transform": { "translation": [0, 0.63, 0], "scale": [0.23, 0.23, 0.23] }, "visual": { "type": "mesh", "asset": "mesh/beacon" } }
+      ]
+    }
+  },
+  "scenes": [
+    {
+      "id": "course",
+      "title": "Checkpoint Course",
+      "background": [0.024, 0.049, 0.087],
+      "runtime_ui": {
+        "document": "ui/course",
+        "font": "texture/canvas-font",
+        "gameplay_labels": [
+          { "widget": 9, "variable": "score", "prefix": "Pickups: " },
+          { "widget": 4, "variable": "course_tip", "prefix": "" }
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "gameplay_values": { "score": 0, "found_pickup": false, "course_tip": "CROSS BOTH PADS" },
+        "entities": [
+          { "id": "player", "name": "Player", "transform": { "translation": [0, 0.02, 2.65] } },
+          { "id": "body", "name": "Player body", "parent": "player", "transform": { "translation": [0, 0.67, 0], "scale": [0.24, 0.37, 0.20] }, "visual": { "type": "cube" } },
+          { "id": "foot-left", "name": "Player left boot", "parent": "player", "transform": { "translation": [-0.13, 0.16, -0.035], "scale": [0.095, 0.16, 0.19] }, "visual": { "type": "cube" } },
+          { "id": "foot-right", "name": "Player right boot", "parent": "player", "transform": { "translation": [0.13, 0.16, -0.035], "scale": [0.095, 0.16, 0.19] }, "visual": { "type": "cube" } },
+          { "id": "head", "name": "Player head", "parent": "player", "transform": { "translation": [0, 1.24, 0], "scale": [0.24, 0.24, 0.24] }, "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "course-player" } },
+          { "id": "deck", "name": "Course deck", "transform": { "translation": [0, -0.24, -0.8], "scale": [3.3, 0.24, 4.65] }, "visual": { "type": "cube" } },
+          { "id": "low-step", "name": "Practice step", "transform": { "translation": [-2.05, 0.13, -2.35], "scale": [0.58, 0.13, 0.88] }, "visual": { "type": "cube" } },
+          { "id": "ramp", "name": "Practice ramp", "transform": { "translation": [2.05, 0.28, -2.35], "rotation_degrees": [16, 0, 0], "scale": [0.58, 0.11, 0.88] }, "visual": { "type": "cube" } },
+          { "id": "first-trigger", "name": "Start pad trigger", "transform": { "translation": [0, 0.51, 0.95], "scale": [1.06, 0.51, 0.54] } },
+          { "id": "second-trigger", "name": "Final pad trigger", "transform": { "translation": [0, 0.51, -1.30], "scale": [1.06, 0.51, 0.54] } },
+          { "id": "first-pad", "name": "Start pad surface", "transform": { "translation": [0, 0.013, 0.95], "scale": [1.06, 0.013, 0.54] }, "visual": { "type": "cube" } },
+          { "id": "second-pad", "name": "Final pad surface", "transform": { "translation": [0, 0.013, -1.30], "scale": [1.06, 0.013, 0.54] }, "visual": { "type": "cube" } },
+          {
+            "id": "first-pickup",
+            "name": "Start pad pickup",
+            "transform": { "translation": [0.67, 0.64, 0.95], "rotation_degrees": [0, 25, 0], "scale": [0.26, 0.25, 0.22] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "course-gold" },
+            "components": [{ "type": "zeph/luau-script", "version": 1, "required": false,
+              "fields": { "source": "script/collect-pickup", "script_property/script/collect-pickup/trigger_id": { "type": "string", "value": "first-trigger" } } }]
+          },
+          {
+            "id": "second-pickup",
+            "name": "Final pad pickup",
+            "transform": { "translation": [-0.67, 0.64, -1.30], "rotation_degrees": [0, -25, 0], "scale": [0.26, 0.25, 0.22] },
+            "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "course-gold" },
+            "components": [{ "type": "zeph/luau-script", "version": 1, "required": false,
+              "fields": { "source": "script/collect-pickup", "script_property/script/collect-pickup/trigger_id": { "type": "string", "value": "second-trigger" } } }]
+          },
+          { "id": "start-left", "name": "Start marker left", "transform": { "translation": [-1.22, 0, 0.95] } },
+          { "id": "start-right", "name": "Start marker right", "transform": { "translation": [1.22, 0, 0.95] } },
+          { "id": "finish-left", "name": "Final marker left", "transform": { "translation": [-1.22, 0, -1.30] } },
+          { "id": "finish-right", "name": "Final marker right", "transform": { "translation": [1.22, 0, -1.30] } },
+          { "id": "checkpoint", "name": "Checkpoint beacon", "transform": { "translation": [0, 0.61, -3.90], "scale": [0.44, 0.44, 0.44] }, "visual": { "type": "mesh", "asset": "mesh/beacon" } },
+          { "id": "checkpoint-sparks", "name": "Checkpoint sparks", "parent": "checkpoint", "transform": { "translation": [0, 1.4, 0] } },
+          { "id": "checkpoint-base", "name": "Checkpoint pedestal", "transform": { "translation": [0, 0.10, -3.90], "scale": [0.44, 0.10, 0.44] }, "visual": { "type": "cube" } },
+          { "id": "checkpoint-spawn", "name": "Checkpoint respawn", "transform": { "translation": [0, 0.02, -3.0] } }
+        ],
+        "prefab_instances": [
+          { "anchor": "start-left", "prefab": "course-marker" },
+          { "anchor": "start-right", "prefab": "course-marker" },
+          { "anchor": "finish-left", "prefab": "course-marker" },
+          { "anchor": "finish-right", "prefab": "course-marker" }
+        ],
+        "character": {
+          "actor": "player",
+          "movement_basis": "camera_yaw",
+          "motor": { "height": 1.55, "radius": 0.28, "step_height": 0.32, "speed": 3.6 },
+          "camera": { "distance": 5.2, "target_height": 1.05, "pitch": 0.49 },
+          "collision": { "motor": ["world/floor"], "camera": ["world/floor"], "triggers": ["world/trigger"] },
+          "interaction": { "range": 1.65 },
+          "respawn": { "kill_plane": -5.0 },
+          "colliders": [
+            { "entity": "deck", "membership": ["world/floor"] },
+            { "entity": "low-step", "membership": ["world/floor"] },
+            { "entity": "ramp", "membership": ["world/floor"] },
+            { "entity": "first-trigger", "membership": ["world/trigger"], "trigger": true,
+              "connections": [{ "event": "entered", "variable": "score", "action": { "type": "add_integer", "amount": 1 }, "once": true }] },
+            { "entity": "second-trigger", "membership": ["world/trigger"], "trigger": true,
+              "connections": [{ "event": "entered", "variable": "score", "action": { "type": "add_integer", "amount": 1 }, "once": true }] }
+          ],
+          "checkpoints": [{ "entity": "checkpoint", "spawn": "checkpoint-spawn" }]
+        },
+        "particle_emitters": {
+          "checkpoint-sparks": {
+            "seed": 91, "rate": 12, "lifetime_ticks": 48, "max_particles": 16,
+            "velocity": [0, 0.9, 0], "velocity_jitter": 0.35,
+            "start_size": 0.09, "end_size": 0.025,
+            "start_color": [0.30, 0.89, 0.98, 0.88], "end_color": [0.16, 0.54, 1.0, 0]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -47,6 +47,7 @@ enum AsciiSource {
     #[default]
     Color,
     Depth,
+    Contour,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +62,10 @@ enum Command {
     CopyEntities {
         scene: Option<String>,
         entities: Option<Vec<String>>,
+    },
+    CopyWidgetBranch {
+        document: zeph_asset::AssetId,
+        widget: zeph_ui::WidgetId,
     },
     SelectScene {
         scene: String,
@@ -215,6 +220,9 @@ enum Command {
     },
     SetUiPreview {
         settings: Option<super::ui_authoring::PreviewSettings>,
+    },
+    SetUiPreviewSectionDefaults {
+        authored: bool,
     },
     SetUiFocusGuides {
         visible: bool,
@@ -398,9 +406,7 @@ impl Controller {
                 request.version
             ))
         };
-        app.editor
-            .profiler
-            .note_status(&app.editor.status, app.editor.error.as_deref());
+        app.editor.note_console_status();
         match result {
             Ok(value) => json!({"version": VERSION, "id": request.id, "result": value}),
             Err(error) => {
@@ -430,6 +436,7 @@ impl Controller {
                     "construction_grid": editor.extensions.current().construction_grid,
                     "grid_plane": editor.construction_grid_plane(),
                     "preview_tick": editor.preview.as_ref().map(Preview::tick),
+                    "particle_preview": editor.particle_preview.as_ref().map(|preview| preview.inspect()),
                     "focused": app.viewport_focused,
                     "ready": self.live && editor.preview_ready && !editor.preview_pending,
                     "camera": editor.camera_state(),
@@ -443,6 +450,7 @@ impl Controller {
                     "ascii_source": editor.viewport_ascii_source().map(|source| match source {
                         zeph_rhi::ascii::Source::Color => "color",
                         zeph_rhi::ascii::Source::Depth => "depth",
+                        zeph_rhi::ascii::Source::Contour => "contour",
                     }),
                     "motion_vectors": editor.preview.as_ref().and_then(Preview::motion_report),
                     "mesh_lods": editor.mesh_lod_reports().collect::<Vec<_>>(),
@@ -483,6 +491,7 @@ impl Controller {
                     "viewport": viewport,
                     "editor_appearance": editor.extensions.current().appearance,
                     "panels": Panel::ALL.into_iter()
+                        .chain(editor.extensions.dock_panels().map(|(id, _)| Panel::Plugin(id)))
                         .map(|panel| {
                             let window = app.tool_windows.contains(panel);
                             json!({
@@ -542,6 +551,11 @@ impl Controller {
             Command::CopyEntities { scene, entities } => {
                 return Ok(serde_json::to_value(
                     editor.copy_entities(scene.as_deref(), entities.as_deref())?,
+                )?);
+            }
+            Command::CopyWidgetBranch { document, widget } => {
+                return Ok(serde_json::to_value(
+                    editor.copy_widget_branch(&document, widget)?,
                 )?);
             }
             Command::SelectScene { scene } => editor.activate_scene_tab(scene)?,
@@ -611,7 +625,7 @@ impl Controller {
                 return Ok(json!({"cleared": editor.clear_recipe_preview()}));
             }
             Command::SelectEntity { entity, additive } => {
-                select(editor, entity.as_deref(), additive)?;
+                select_authored_entity(editor, entity.as_deref(), additive)?;
             }
             Command::Pick { cursor, additive } => {
                 editor.ensure_editing()?;
@@ -630,7 +644,7 @@ impl Controller {
                 );
                 let hit = self.pick(editor, cursor)?;
                 if hit.is_some() || !additive {
-                    select(editor, hit.as_deref(), additive)?;
+                    select_authored_entity(editor, hit.as_deref(), additive)?;
                 }
                 return Ok(json!({"hit": hit, "active_entity": editor.entities.selected()}));
             }
@@ -754,6 +768,9 @@ impl Controller {
             Command::SelectUiWidget { selection } => editor.select_ui_widget(selection)?,
             Command::PickUiWidget { position } => return editor.pick_ui_widget(position),
             Command::SetUiPreview { settings } => editor.set_ui_preview(settings)?,
+            Command::SetUiPreviewSectionDefaults { authored } => {
+                editor.set_ui_preview_section_defaults(authored)?
+            }
             Command::SetUiFocusGuides { visible } => editor.set_ui_focus_guides(visible),
             Command::RuntimeUi { command } => return editor.runtime_ui_command(command),
             Command::GameInput { event } => editor.game_input_event(event)?,
@@ -775,7 +792,7 @@ impl Controller {
             Command::ClearProfilerSamples => editor.profiler.clear_samples(),
             Command::SetColliderView { enabled } => editor.set_collider_view(enabled)?,
             Command::InspectAssets { offset, limit } => {
-                editor.assets.poll();
+                editor.poll_assets();
                 return Ok(serde_json::to_value(
                     editor.assets.inspect(offset, limit.unwrap_or(50)),
                 )?);
@@ -872,6 +889,7 @@ impl Controller {
                 let source = match source {
                     AsciiSource::Color => zeph_rhi::ascii::Source::Color,
                     AsciiSource::Depth => zeph_rhi::ascii::Source::Depth,
+                    AsciiSource::Contour => zeph_rhi::ascii::Source::Contour,
                 };
                 editor.set_ascii_source(enabled.then_some(source))?;
             }
@@ -928,7 +946,11 @@ fn authored_renderer(editor: &Editor) -> Result<SceneRenderer> {
     Ok(renderer)
 }
 
-fn select(editor: &mut Editor, entity: Option<&str>, additive: bool) -> Result<()> {
+pub(super) fn select_authored_entity(
+    editor: &mut Editor,
+    entity: Option<&str>,
+    additive: bool,
+) -> Result<()> {
     editor.ensure_editing()?;
     ensure!(
         !editor.session.has_active_transaction(),
@@ -946,6 +968,7 @@ fn select(editor: &mut Editor, entity: Option<&str>, additive: bool) -> Result<(
             .select_entity(&editor.selected, scene, entity, additive),
         "Entity is unavailable in the active scene"
     );
+    editor.reconcile_particle_preview();
     editor.status =
         entity.map_or_else(|| "Selection cleared".into(), |id| format!("Selected {id}"));
     Ok(())
@@ -1001,7 +1024,7 @@ pub(crate) fn run_control(
     let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
     let mut line = Vec::new();
     while read_request(&mut input, &mut line)? {
-        app.editor.assets.poll();
+        app.editor.poll_assets();
         write_response(&mut output, &controller.respond(&mut app, &line))?;
     }
     Ok(())

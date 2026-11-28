@@ -1,0 +1,147 @@
+{
+  "schema_version": 3,
+  "reference_resolution": [960, 600],
+  "startup_layer": "title",
+  "layers": [
+    {"layer": "title", "focus": 4},
+    {"layer": "settings", "focus": 12},
+    {"layer": "credits", "focus": 17}
+  ],
+  "text_styles": {
+    "game-title": {"font": "proportional", "font_size": 42, "text_format": {"alignment": "center"}},
+    "menu-heading": {"font": "proportional", "font_size": 30, "text_format": {"alignment": "center"}},
+    "menu-body": {"font": "proportional", "font_size": 18, "text_format": {"alignment": "center", "line_spacing": 2}},
+    "menu-button": {"font": "proportional", "font_size": 20, "text_format": {"alignment": "center"}}
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "layer": "title",
+      "kind": {"type": "panel"},
+      "style": "container",
+      "layout": {"anchor": ["stretch", "stretch"], "padding": [16, 16, 16, 16]}
+    },
+    {
+      "id": 2,
+      "parent": 1,
+      "kind": {"type": "panel"},
+      "layout": {
+        "anchor": ["center", "center"], "flow": "column", "size": [432, 364],
+        "padding": [24, 22, 24, 22], "gap": 10, "clip": true, "scroll_y": true
+      }
+    },
+    {
+      "id": 3,
+      "parent": 2,
+      "kind": {"type": "shaped_label", "wrap": true},
+      "text": "Game",
+      "text_style": "game-title",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 96]}
+    },
+    {
+      "id": 4,
+      "parent": 2,
+      "kind": {"type": "button", "intent": "back"},
+      "text": "Start",
+      "text_style": "menu-button",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 44]}
+    },
+    {
+      "id": 5,
+      "parent": 2,
+      "kind": {"type": "button", "intent": "open_settings"},
+      "text": "Settings",
+      "text_style": "menu-button",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 44]}
+    },
+    {
+      "id": 7,
+      "parent": 2,
+      "kind": {"type": "button", "intent": {"open_page": {"page": "credits"}}},
+      "text": "Credits",
+      "text_style": "menu-button",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 44]}
+    },
+    {
+      "id": 6,
+      "parent": 2,
+      "kind": {"type": "button", "intent": {"host_action": {"id": "scene/quit"}}},
+      "text": "Quit",
+      "text_style": "menu-button",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 44]}
+    },
+    {
+      "id": 9,
+      "layer": "settings",
+      "kind": {"type": "panel"},
+      "layout": {
+        "anchor": ["center", "center"], "flow": "column", "size": [432, 288],
+        "padding": [24, 22, 24, 22], "gap": 10, "clip": true, "scroll_y": true
+      }
+    },
+    {
+      "id": 10,
+      "parent": 9,
+      "kind": {"type": "shaped_label"},
+      "text": "Interface settings",
+      "text_style": "menu-heading",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 54]}
+    },
+    {
+      "id": 11,
+      "parent": 9,
+      "kind": {"type": "slider", "setting": "ui_scale", "min": 0.75, "max": 1.5, "step": 0.05, "value": 1.0},
+      "text": "UI scale",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 48]}
+    },
+    {
+      "id": 12,
+      "parent": 9,
+      "kind": {"type": "button", "intent": "accept_settings"},
+      "text": "Apply and return",
+      "text_style": "menu-button",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 44]}
+    },
+    {
+      "id": 13,
+      "parent": 9,
+      "kind": {"type": "button", "intent": "cancel_settings"},
+      "text": "Back",
+      "text_style": "menu-button",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 44]}
+    },
+    {
+      "id": 14,
+      "layer": "credits",
+      "kind": {"type": "panel"},
+      "layout": {
+        "anchor": ["center", "center"], "flow": "column", "size": [432, 228],
+        "padding": [24, 22, 24, 22], "gap": 10, "clip": true, "scroll_y": true
+      }
+    },
+    {
+      "id": 15,
+      "parent": 14,
+      "kind": {"type": "shaped_label"},
+      "text": "Credits",
+      "text_style": "menu-heading",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 52]}
+    },
+    {
+      "id": 16,
+      "parent": 14,
+      "kind": {"type": "shaped_label", "wrap": true},
+      "text": "Your studio or team",
+      "text_style": "menu-body",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 52]}
+    },
+    {
+      "id": 17,
+      "parent": 14,
+      "kind": {"type": "button", "intent": "back"},
+      "text": "Back",
+      "text_style": "menu-button",
+      "layout": {"anchor": ["stretch", "start"], "size": [0, 44]}
+    }
+  ]
+}

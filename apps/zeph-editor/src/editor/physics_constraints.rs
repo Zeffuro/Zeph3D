@@ -146,12 +146,11 @@ fn rotation(ui: &mut egui::Ui, endpoint: &str, angles: &mut [f32; 3], is_3d: boo
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Rotation {endpoint} (degrees)"));
         let first = if is_3d { 0 } else { 2 };
-        for (axis, angle) in ["X ", "Y ", "Z "].into_iter().zip(angles).skip(first) {
-            ui.add(
-                egui::DragValue::new(angle)
-                    .prefix(axis)
-                    .speed(1.0)
-                    .range(-360.0..=360.0),
+        for (axis, angle) in ["X", "Y", "Z"].into_iter().zip(angles).skip(first) {
+            super::theme::axis_drag(
+                ui,
+                axis,
+                egui::DragValue::new(angle).speed(1.0).range(-360.0..=360.0),
             );
         }
     });

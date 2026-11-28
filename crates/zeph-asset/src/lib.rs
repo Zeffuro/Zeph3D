@@ -1,6 +1,8 @@
 mod animation;
 mod container;
 mod environment;
+mod font;
+pub mod gltf_source;
 mod location;
 mod mesh;
 mod runtime_location;
@@ -24,16 +26,18 @@ pub use animation::{
 };
 pub use container::{Asset, AssetKind, Dependency, DependencyKind, encode};
 pub use environment::{EnvironmentMap, MAX_ENVIRONMENT_WIDTH};
+pub use font::FontAsset;
 pub use location::CookedAssetDir;
 pub use mesh::{
     Bounds, ImportedAlphaMode, ImportedMagFilter, ImportedMaterial, ImportedMinFilter,
     ImportedSampler, ImportedWrap, MAX_MESH_LODS, Mesh, MeshLod, MeshMaterial, MeshMaterials,
     MeshPrimitive, MeshSidedness, MeshUvSets, MeshVertex, embedded_texture_id,
+    is_shared_gltf_texture_id,
 };
 pub use runtime_location::{
     RUNTIME_LOCATIONS_FILE, RuntimeAssetDir, runtime_relative_path, validate_runtime_path,
 };
-pub use script::{MAX_WASM_PLUGIN_BYTES, load_script, load_wasm_plugin};
+pub use script::{MAX_SCRIPT_SOURCE_BYTES, MAX_WASM_PLUGIN_BYTES, load_script, load_wasm_plugin};
 pub use texture::{MAX_TEXTURE_DIMENSION, Texture, TexturePixels};
 pub use wave::{load_audio_path, open_wave};
 

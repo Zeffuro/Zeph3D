@@ -1,11 +1,15 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use glam::Vec3;
 use zeph_scene::{LocalTransform, Runtime, Visual};
 
 use crate::{
-    AnimationEventSnapshot, EntityAnimationEventSnapshot, Geometry, Project, Scene,
+    AnimationEventSnapshot, CameraMotion, EditorCamera, EntityAnimationEventSnapshot, Geometry,
+    Project, Scene, SceneCamera,
     character::CharacterScene,
     components::{RuntimeComponentSnapshot, inspect_game_components},
     demo_pose::{HIERARCHY_CHILDREN, spin},
@@ -16,7 +20,102 @@ use crate::{
 
 use super::{EntitySkins, MeshSurfaces, SceneRenderer, duel, navigation, particles::ParticleScene};
 
+#[cfg(test)]
+mod camera_motion_tests;
+mod camera_tracking;
+#[cfg(test)]
+mod placed_camera_tests;
+pub(super) use camera_tracking::attach_camera_tracking;
+
 impl SceneRenderer {
+    fn camera_sample_seconds(&self) -> f64 {
+        self.runtime.as_ref().map_or_else(
+            || self.elapsed.as_secs_f64(),
+            |runtime| runtime.with_render_world(|world| world.sample_seconds()),
+        )
+    }
+
+    pub(super) fn camera_motion_cut(&self, scene: &Scene) -> Option<(u64, usize)> {
+        let view = scene.play_camera_view()?;
+        match scene.cameras.motion(&view.id)? {
+            CameraMotion::Path(path) => Some(path.cut_marker(self.camera_sample_seconds())),
+            CameraMotion::Follow(_) => camera_tracking::cut(self.runtime.as_ref(), view),
+        }
+    }
+
+    pub fn sampled_camera(&self, scene: &Scene, view: &SceneCamera) -> Result<EditorCamera> {
+        match scene.cameras.motion(&view.id) {
+            Some(CameraMotion::Path(path)) => {
+                return path.sample_validated(self.camera_sample_seconds());
+            }
+            Some(CameraMotion::Follow(_)) => {
+                return camera_tracking::sample(self.runtime.as_ref(), scene, view);
+            }
+            None => {}
+        }
+        let mount = view.attached_to.as_deref().and_then(|anchor| {
+            let (entity, _) = self
+                .authored_geometry
+                .as_ref()?
+                .entities()
+                .find(|(_, id)| *id == anchor)?;
+            self.runtime.as_ref()?.extracted_rigid_transform(entity)
+        });
+        if let Some((eye, rotation)) = mount {
+            view.mounted_camera(eye, rotation)
+        } else {
+            view.authored_camera(scene)
+        }
+    }
+
+    pub fn entity_script_faults(&self) -> impl Iterator<Item = (&str, &str)> {
+        #[cfg(feature = "luau")]
+        {
+            self.runtime
+                .iter()
+                .flat_map(Runtime::luau_faults)
+                .filter_map(|(entity, fault)| {
+                    Some((self.authored_geometry.as_ref()?.name(entity)?, fault))
+                })
+        }
+        #[cfg(not(feature = "luau"))]
+        std::iter::empty()
+    }
+
+    pub fn entity_script_fault(&self, _authored_id: &str) -> Option<&str> {
+        #[cfg(feature = "luau")]
+        {
+            let runtime = self.runtime.as_ref()?;
+            let (entity, _) = self
+                .authored_geometry
+                .as_ref()?
+                .entities()
+                .find(|(_, id)| *id == _authored_id)?;
+            runtime.luau_fault(entity)
+        }
+        #[cfg(not(feature = "luau"))]
+        None
+    }
+
+    pub fn entity_wasm_faults(&self) -> impl Iterator<Item = (&str, &str)> {
+        #[cfg(feature = "wasm")]
+        {
+            self.runtime
+                .iter()
+                .flat_map(Runtime::wasm_faults)
+                .filter_map(|(entity, fault)| {
+                    Some((self.authored_geometry.as_ref()?.name(entity)?, fault))
+                })
+        }
+        #[cfg(not(feature = "wasm"))]
+        std::iter::empty()
+    }
+
+    pub fn entity_wasm_fault(&self, authored_id: &str) -> Option<&str> {
+        self.entity_wasm_faults()
+            .find_map(|(id, fault)| (id == authored_id).then_some(fault))
+    }
+
     pub fn runtime_components(&self, authored_id: &str) -> Option<Vec<RuntimeComponentSnapshot>> {
         let runtime = self.runtime.as_ref()?;
         let (entity, _) = self
@@ -35,6 +134,49 @@ impl SceneRenderer {
         self.entity_skins.events.has_bursts()
     }
 
+    pub fn requires_input_tick_simulation(&self) -> bool {
+        if !self.has_fixed_actor_input() {
+            return false;
+        }
+        #[cfg(feature = "luau")]
+        if self.has_character()
+            && self
+                .runtime
+                .as_ref()
+                .is_some_and(Runtime::has_luau_gameplay)
+        {
+            return true;
+        }
+        self.has_entity_animation_bursts()
+    }
+
+    pub fn gameplay_integer(&self, name: &str) -> Option<i32> {
+        self.runtime.as_ref()?.gameplay_integer(name)
+    }
+
+    pub fn gameplay_integer_snapshot(&self) -> Option<BTreeMap<String, i32>> {
+        self.runtime.as_ref()?.gameplay_integer_snapshot()
+    }
+
+    pub fn gameplay_values(
+        &self,
+    ) -> Option<impl std::ops::Deref<Target = BTreeMap<String, crate::GameplayValue>> + '_> {
+        self.runtime.as_ref()?.gameplay_values()
+    }
+
+    pub fn continue_gameplay_from(&mut self, previous: &Self) {
+        if let Some((current, previous)) = self.runtime.as_mut().zip(previous.runtime.as_ref()) {
+            current.continue_gameplay_from(previous);
+            if let Some(ui) = &mut self.runtime_ui {
+                ui.sync_gameplay_state(Some(current));
+            }
+        }
+    }
+
+    pub fn simulation_elapsed(&self) -> Duration {
+        self.elapsed
+    }
+
     pub fn animation_events(&self) -> Option<AnimationEventSnapshot<'_>> {
         let track = self.animation_events.as_ref()?;
         let mut report = track.snapshot();
@@ -51,12 +193,31 @@ impl SceneRenderer {
         self.advance_time(elapsed, true).map(|_| ())
     }
 
+    /// Sample once before drawing multiple views of the same scene time.
+    pub fn sample_current_pose(&mut self, elapsed: Duration) -> Result<()> {
+        self.advance_frame_pose(elapsed, true)?;
+        self.sampled_current_pose = true;
+        Ok(())
+    }
+
+    pub(super) fn advance_frame_pose(
+        &mut self,
+        elapsed: Duration,
+        current_pose: bool,
+    ) -> Result<()> {
+        let update_start = self.frame_update_time.map(|_| std::time::Instant::now());
+        self.advance_time(elapsed, current_pose)?;
+        self.frame_update_time = update_start.map(|start| start.elapsed());
+        Ok(())
+    }
+
     /// Process elapsed simulation before an external gameplay step changes actor poses.
     pub fn prepare_gameplay_time(&mut self, elapsed: Duration) -> Result<bool> {
         Ok(self.advance_time(self.elapsed.max(elapsed), true)? == 0)
     }
 
     pub(super) fn advance_time(&mut self, elapsed: Duration, current_pose: bool) -> Result<u128> {
+        self.sampled_current_pose = false;
         let delta = elapsed
             .checked_sub(self.elapsed)
             .context("scene frame time went backwards")?;
@@ -72,6 +233,9 @@ impl SceneRenderer {
         };
         self.elapsed = elapsed;
         if let Some((runtime, timing)) = tick {
+            if let Some(ui) = &mut self.runtime_ui {
+                ui.sync_gameplay_state(Some(runtime));
+            }
             let tick = timing.time.tick;
             if let Some(track) = &mut self.animation_events {
                 let bursts = self.particles.as_mut().and_then(ParticleScene::bursts_mut);
@@ -107,7 +271,17 @@ pub(super) fn build<'a>(
     entities: Option<&'a crate::EntityScene>,
     play: bool,
 ) -> Result<WorldParts<'a>> {
+    zeph_profile::scope!("Build scene world");
     let mut runtime = Runtime::default();
+    let scene = entities.or_else(|| definition.entities());
+    let local_values = scene.map(|scene| &scene.gameplay_values);
+    if local_values.is_some_and(|values| !values.is_empty()) || !project.game_variables().is_empty()
+    {
+        runtime.set_scoped_gameplay_values(
+            local_values.cloned().unwrap_or_default(),
+            project.game_variables(),
+        )?;
+    }
     let mut authored_geometry = None;
     let mut hidden = HashSet::new();
     let mut surfaces = MeshSurfaces::default();
@@ -125,8 +299,8 @@ pub(super) fn build<'a>(
         | Geometry::InputWorkshop {}
         | Geometry::VisibilityGrid {}
         | Geometry::MeshVisibility(_) => {}
-        Geometry::Physics2d(scene) => scene.spawn(&mut runtime)?,
-        Geometry::Physics3d(scene) => scene.spawn(&mut runtime)?,
+        Geometry::Physics2d(scene) => scene.spawn(&mut runtime, project.collision_layers())?,
+        Geometry::Physics3d(scene) => scene.spawn(&mut runtime, project.collision_layers())?,
         Geometry::Entities(scene) => {
             let scene = entities.unwrap_or(scene);
             if play {
@@ -144,10 +318,15 @@ pub(super) fn build<'a>(
                 &mut entity_skins,
             )?;
             if play {
-                entity_runtime::attach_game_components(&mut runtime, scene, &ids)?;
+                entity_runtime::attach_runtime_components(&mut runtime, project, scene, &ids)?;
             }
-            particles =
-                ParticleScene::new(scene, &ids, &hidden, entity_skins.events.burst_capacity())?;
+            particles = ParticleScene::new(
+                scene,
+                &ids,
+                &hidden,
+                entity_skins.events.burst_capacity(),
+                !play,
+            )?;
             if play && let Some(config) = &scene.character {
                 character = Some(Box::new(CharacterScene::new(
                     project,
@@ -155,6 +334,7 @@ pub(super) fn build<'a>(
                     scene,
                     &ids,
                     &mut runtime,
+                    definition.checkpoint_camera(),
                 )?));
             }
             if let Some(config) = &scene.navigation {

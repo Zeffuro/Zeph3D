@@ -1,9 +1,13 @@
-use anyhow::Result;
-use zeph_render::editing::EditCommand;
+use anyhow::{Context, Result, ensure};
+use zeph_render::{
+    components::{ComponentValue, LUAU_SCRIPT_ID},
+    editing::{EditCommand, EntityPropertyEdit},
+};
 
 use super::{
     Editor, PreviewRestart,
     entities::{DragUpdate, InspectorEdit, InspectorMode},
+    scene_entities,
 };
 
 #[cfg(test)]
@@ -30,15 +34,84 @@ impl Editor {
             }
             Some(InspectorEdit::Apply(command)) if !self.inspector_drag => self.execute(command),
             Some(InspectorEdit::ApplyVisuals(commands)) if !self.inspector_drag => {
-                if let Err(error) = self.apply_inspector_visuals(commands) {
+                if let Err(error) = self.apply_entity_edit_batch(commands, None) {
                     self.error = Some(format!("Inspector: {error:#}"));
+                }
+            }
+            Some(InspectorEdit::CreateScript { name }) if !self.inspector_drag => {
+                if let Err(error) = self.create_entity_script(&name) {
+                    self.error = Some(format!("Create Script: {error:#}"));
+                }
+            }
+            Some(InspectorEdit::CreateRustScript { name, create }) if !self.inspector_drag => {
+                #[cfg(feature = "wasm")]
+                if let Err(error) = self.create_entity_rust_script(&name, create) {
+                    self.error = Some(format!("Create Rust Script: {error:#}"));
+                }
+                #[cfg(not(feature = "wasm"))]
+                {
+                    let _ = (name, create);
+                    self.error =
+                        Some("Rust Script authoring requires Wasm support in the editor".into());
+                }
+            }
+            Some(InspectorEdit::EditScript(id)) if !self.inspector_drag => {
+                match self.script_editor.open(&self.assets, id) {
+                    Ok(()) => self.error = None,
+                    Err(error) => self.error = Some(format!("Edit Script — {error:#}")),
+                }
+            }
+            Some(InspectorEdit::OpenScript(id)) if !self.inspector_drag => {
+                match self.assets.open_script(&id) {
+                    Ok(()) => self.error = None,
+                    Err(error) => self.error = Some(format!("Open Script: {error:#}")),
                 }
             }
             _ => self.cancel_inspector_gesture(),
         }
     }
 
-    fn apply_inspector_visuals(&mut self, commands: Vec<EditCommand>) -> Result<()> {
+    fn create_entity_script(&mut self, name: &str) -> Result<()> {
+        self.ensure_editing()?;
+        ensure!(self.document.is_some(), "Open a project first");
+        ensure!(
+            !self.session.has_active_transaction(),
+            "Finish or cancel the current edit first"
+        );
+        ensure!(
+            self.entities.selection_count() == 1,
+            "Select a single entity"
+        );
+        let id = self.entities.selected().context("Select a single entity")?;
+        let scene =
+            scene_entities(&self.session, &self.selected).context("Open an entity scene")?;
+        let component = scene
+            .entities
+            .iter()
+            .find(|entity| entity.id == id)
+            .and_then(|entity| entity.components.get(LUAU_SCRIPT_ID))
+            .and_then(|record| record.descriptor())
+            .context("Add a Luau Script component first")?;
+        let asset = self.assets.create_script(name)?;
+        self.apply_edit(EditCommand::SetEntityProperty {
+            scene: self.selected.clone(),
+            entities: vec![id.to_owned()],
+            property: EntityPropertyEdit::Component {
+                component: component.id.to_owned(),
+                property: "source".to_owned(),
+                value: Some(ComponentValue::Reference(asset.to_string())),
+            },
+        })
+        .with_context(|| format!("Created {asset}, but could not attach it"))?;
+        self.status = format!("Created and attached {asset}");
+        Ok(())
+    }
+
+    pub(super) fn apply_entity_edit_batch(
+        &mut self,
+        commands: impl IntoIterator<Item = EditCommand>,
+        preferred: Option<&str>,
+    ) -> Result<()> {
         self.ensure_editing()?;
         self.session.begin_transaction()?;
         if let Err(error) = self.session.preview_transaction(commands) {
@@ -46,11 +119,11 @@ impl Editor {
             return Err(error);
         }
         if self.session.commit_transaction()? {
-            self.refresh_entities(None);
+            self.refresh_entities(preferred);
             self.invalidate_inspector_preview();
             self.clear_recipe_preview();
             self.recipe_packages.clear_preview();
-            self.status = format!("{} · edit applied", self.selected);
+            self.status = format!("Edited {}", self.selected);
             self.error = None;
         }
         Ok(())
@@ -110,6 +183,7 @@ impl Editor {
     pub(super) fn cancel_gesture(&mut self) {
         self.cancel_inspector_gesture();
         self.cancel_viewport_gesture();
+        self.cancel_terrain_stroke();
     }
 
     fn invalidate_inspector_preview(&mut self) {

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use zeph_rhi::{AlphaMode, Draw};
 
-use super::{HDR_FORMAT, composition::WorldSprites, pipeline::geometry_pipeline};
+use super::{AoShade, HDR_FORMAT, composition::WorldSprites, pipeline::geometry_pipeline};
 use crate::{gpu_errors, render::MATERIAL_VERTEX_BUFFERS, texture::Textures};
 
 pub(crate) struct DrawGeometry<'a> {
@@ -15,6 +15,7 @@ pub(super) struct MaterialPipelines {
     shadows: [Option<wgpu::RenderPipeline>; 3],
     surface: Option<wgpu::RenderPipeline>,
     shades: [Option<[wgpu::RenderPipeline; 2]>; 2],
+    opaque_depth_shade: Option<wgpu::RenderPipeline>,
     coverage: [Option<wgpu::RenderPipeline>; 2],
 }
 
@@ -36,7 +37,7 @@ pub(super) enum MaterialPass<'a> {
     },
     Surface,
     Shade {
-        ao: bool,
+        ao: AoShade,
         phase: ShadePhase,
         velocity_shade: Option<&'a wgpu::RenderPipeline>,
         world_guides: Option<&'a wgpu::RenderPipeline>,
@@ -53,11 +54,10 @@ impl MaterialPipelines {
         shade_layouts: [Option<&wgpu::BindGroupLayout>; 4],
         cascaded: bool,
         local_shadows: bool,
-        (samples, coverage): (u32, bool),
+        (samples, coverage, ao): (u32, bool, AoShade),
     ) -> Result<()> {
-        let [scene, _, surface, materials] = shade_layouts;
+        let [scene, _, _, materials] = shade_layouts;
         let geometry_layouts = [scene, None, None, materials];
-        let ao = surface.is_some();
         let create = |vertex, fragment, format, layouts: &[_], alpha, samples| {
             geometry_pipeline(
                 device,
@@ -92,7 +92,7 @@ impl MaterialPipelines {
                 )?);
             }
         }
-        if ao && self.surface.is_none() {
+        if ao.enabled() && self.surface.is_none() {
             self.surface = Some(gpu_errors(
                 device,
                 "creating wgpu HDR material AO fill",
@@ -108,6 +108,26 @@ impl MaterialPipelines {
                 },
             )?);
         }
+        if ao == AoShade::OpaqueDepth {
+            if self.opaque_depth_shade.is_none() {
+                self.opaque_depth_shade = Some(gpu_errors(
+                    device,
+                    "creating opaque HDR material AO depth shade",
+                    || {
+                        create(
+                            "vs_hdr_material",
+                            "fs_hdr_material_ao_depth",
+                            Some(HDR_FORMAT),
+                            &shade_layouts,
+                            AlphaMode::Opaque,
+                            1,
+                        )
+                    },
+                )?);
+            }
+            return Ok(());
+        }
+        let ao = ao.enabled();
         let shade = &mut self.shades[usize::from(ao)];
         if shade.is_none() {
             let fragment = if ao {
@@ -226,6 +246,15 @@ impl MaterialPipelines {
             {
                 return None;
             }
+            if ao == AoShade::OpaqueDepth {
+                debug_assert!(alpha == AlphaMode::Opaque);
+                return Some(
+                    self.opaque_depth_shade
+                        .as_ref()
+                        .expect("prepared opaque HDR material AO depth shade"),
+                );
+            }
+            let ao = ao.enabled();
             let [solid, blend] = self.shades[usize::from(ao)]
                 .as_ref()
                 .expect("prepared wgpu HDR material shade");

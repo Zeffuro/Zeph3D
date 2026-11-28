@@ -74,6 +74,30 @@ fn maps_only_the_fitted_image_to_render_pixels() {
 }
 
 #[test]
+fn inspector_request_follows_a_valid_viewport_pick_even_when_reselecting() -> Result<()> {
+    let mut editor = fixture()?;
+    select(&mut editor, &["child"]);
+    assert!(!editor.viewport_tools.inspector_requested_by_pick);
+    editor.select_viewport_entity(Some("child"), false);
+    assert!(std::mem::take(
+        &mut editor.viewport_tools.inspector_requested_by_pick
+    ));
+    assert_eq!(editor.entities.selected(), Some("child"));
+
+    editor.select_viewport_entity(Some("missing"), false);
+    assert!(!editor.viewport_tools.inspector_requested_by_pick);
+    editor.select_viewport_entity(Some("child"), true);
+    assert!(editor.entities.selected().is_none());
+    assert!(!editor.viewport_tools.inspector_requested_by_pick);
+    editor.select_viewport_entity(Some("peer"), false);
+    editor.select_viewport_entity(None, false);
+    assert!(editor.entities.selected().is_none());
+    assert!(!editor.viewport_tools.inspector_requested_by_pick);
+    assert!(!editor.session.is_dirty());
+    Ok(())
+}
+
+#[test]
 fn world_move_converts_through_parent_and_snaps_selected_roots() -> Result<()> {
     let mut editor = fixture()?;
     select(&mut editor, &["child"]);
@@ -293,10 +317,17 @@ fn singular_parent_is_rejected_by_target_resolution() -> Result<()> {
 #[test]
 fn escape_cancels_the_edit_gesture_and_restores_exact_data() -> Result<()> {
     let (mut editor, context, center) = scale_gesture()?;
+    editor.restart_preview = None;
+    editor.preview_pending = false;
     let original = editor.session.manifest_json()?;
     press_and_scale(&mut editor, &context, center)?;
     assert_ne!(editor.session.manifest_json()?, original);
     assert!(editor.has_gesture());
+    assert!(matches!(
+        editor.restart_preview.take(),
+        Some(PreviewRestart::PreserveTick)
+    ));
+    editor.preview_pending = false;
     drive_tool(
         &mut editor,
         &context,
@@ -311,6 +342,11 @@ fn escape_cancels_the_edit_gesture_and_restores_exact_data() -> Result<()> {
     assert!(!editor.has_gesture());
     assert_eq!(editor.session.manifest_json()?, original);
     assert!(!editor.session.can_undo());
+    assert!(editor.preview_pending);
+    assert!(matches!(
+        editor.restart_preview,
+        Some(PreviewRestart::PreserveTick)
+    ));
     Ok(())
 }
 
@@ -356,27 +392,7 @@ fn invalid_pointer_preview_cancels_all_roots() -> Result<()> {
 
 #[test]
 fn move_drag_displays_local_translation_before_release() -> Result<()> {
-    let manifest = br#"{
-        "version":1,"title":"Project","default_scene":"workshop",
-        "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
-            "geometry":{"type":"entities","entities":[
-                {"id":"beacon","name":"Beacon","visual":{"type":"cube"}}
-            ]}}]
-    }"#;
-    let mut editor = Editor::from_session(
-        EditSession::read_manifest(&manifest[..])?,
-        Path::new("."),
-        None,
-    );
-    select(&mut editor, &["beacon"]);
-    editor.set_transform_settings(TransformSettings {
-        tool: TransformTool::Move,
-        snap: SnapSettings {
-            enabled: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    })?;
+    let mut editor = move_fixture()?;
     let viewport = egui::Context::default();
     let center = drive_tool(&mut editor, &viewport, Vec::new())?;
     drive_tool(
@@ -412,10 +428,130 @@ fn move_drag_displays_local_translation_before_release() -> Result<()> {
             .any(|shape| contains_text(&shape.shape, "0.25"))
     );
 
-    drive_tool(&mut editor, &viewport, vec![button(moved, false)])?;
+    let (rect, release) = drive_tool_frame(
+        &mut editor,
+        &viewport,
+        vec![button(moved, false)],
+        Mat4::IDENTITY,
+    )?;
+    let committed_pivot = rect.center() + egui::vec2(rect.width() * 0.125, 0.0);
+    assert!(release.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::LineSegment { points, .. }
+            if points[0].distance(committed_pivot) < 0.01 && points[1].x - points[0].x > 20.0
+    )));
     assert!(editor.session.is_dirty());
     editor.apply_edit(EditCommand::Undo {})?;
     assert_eq!(authored(&editor, "beacon").translation, [0.0; 3]);
+    assert!(!editor.session.can_undo());
+    Ok(())
+}
+
+fn move_fixture() -> Result<Editor> {
+    let manifest = br#"{
+        "version":1,"title":"Project","default_scene":"workshop",
+        "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[
+                {"id":"beacon","name":"Beacon","visual":{"type":"cube"}}
+            ]}}]
+    }"#;
+    let mut editor = Editor::from_session(
+        EditSession::read_manifest(&manifest[..])?,
+        Path::new("."),
+        None,
+    );
+    select(&mut editor, &["beacon"]);
+    editor.set_transform_settings(TransformSettings {
+        tool: TransformTool::Move,
+        snap: SnapSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+    Ok(editor)
+}
+
+#[test]
+fn deferred_move_schedules_one_scene_refresh_on_release_or_cancel() -> Result<()> {
+    for release in [true, false] {
+        let mut editor = move_fixture()?;
+        let viewport = egui::Context::default();
+        let center = drive_tool(&mut editor, &viewport, Vec::new())?;
+        drive_tool(&mut editor, &viewport, vec![button(center, true)])?;
+        let first = center + egui::vec2(25.0, 0.0);
+        drive_tool(
+            &mut editor,
+            &viewport,
+            vec![egui::Event::PointerMoved(first)],
+        )?;
+        editor.viewport_tools.gesture.as_mut().unwrap().preview = GesturePreview::GuideOnly {
+            indexed_move: false,
+        };
+        editor.preview_pending = false;
+        editor.restart_preview = None;
+        let last = center + egui::vec2(50.0, 0.0);
+        drive_tool(
+            &mut editor,
+            &viewport,
+            vec![egui::Event::PointerMoved(last)],
+        )?;
+        assert_eq!(authored(&editor, "beacon").translation, [0.5, 0.0, 0.0]);
+        assert!(!editor.session.can_undo());
+        assert!(!editor.preview_pending);
+        assert!(editor.restart_preview.is_none());
+
+        if release {
+            drive_tool(&mut editor, &viewport, vec![button(last, false)])?;
+            assert!(editor.session.can_undo());
+        } else {
+            editor.cancel_viewport_gesture();
+            assert_eq!(authored(&editor, "beacon").translation, [0.0; 3]);
+            assert!(!editor.session.can_undo());
+        }
+        assert!(editor.preview_pending);
+        assert!(matches!(
+            editor.restart_preview,
+            Some(PreviewRestart::PreserveTick)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn guide_only_scale_updates_the_document_and_defers_the_preview() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut editor = Editor::from_session(EditSession::read_manifest(MANIFEST)?, root.path(), None);
+    editor.set_workspace_preview_options(false, true, true)?;
+    editor.restart_preview = None;
+    editor.preview_pending = false;
+    select(&mut editor, &["parent", "peer"]);
+    editor.set_transform_settings(TransformSettings {
+        tool: TransformTool::Scale,
+        pivot: TransformPivot::Median,
+        snap: SnapSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+    let original = editor.session.manifest_json()?;
+    let viewport = egui::Context::default();
+    let center = drive_tool(&mut editor, &viewport, Vec::new())?;
+    let moved = press_and_scale(&mut editor, &viewport, center)?;
+    assert!(!editor.preview_pending);
+    assert!(editor.restart_preview.is_none());
+    assert!(!editor.session.can_undo());
+    assert_eq!(authored(&editor, "parent").scale, [3.0, 4.5, 1.5]);
+
+    drive_tool(&mut editor, &viewport, vec![button(moved, false)])?;
+    assert!(editor.preview_pending);
+    assert!(matches!(
+        editor.restart_preview,
+        Some(PreviewRestart::PreserveTick)
+    ));
+    editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(editor.session.manifest_json()?, original);
     assert!(!editor.session.can_undo());
     Ok(())
 }
@@ -471,6 +607,15 @@ fn drive_tool_with_clip(
     events: Vec<egui::Event>,
     clip: Mat4,
 ) -> Result<Rect> {
+    drive_tool_frame(editor, context, events, clip).map(|(rect, _)| rect)
+}
+
+fn drive_tool_frame(
+    editor: &mut Editor,
+    context: &egui::Context,
+    events: Vec<egui::Event>,
+    clip: Mat4,
+) -> Result<(Rect, egui::FullOutput)> {
     let input = egui::RawInput {
         focused: true,
         events,
@@ -478,7 +623,7 @@ fn drive_tool_with_clip(
         ..Default::default()
     };
     let mut result = Ok(Rect::NOTHING);
-    let _ = context.run_ui(input, |ui| {
+    let output = context.run_ui(input, |ui| {
         let response =
             ui.allocate_response(egui::vec2(200.0, 200.0), egui::Sense::click_and_drag());
         let view = gizmo::View::new(response.rect, clip.to_cols_array_2d());
@@ -495,5 +640,5 @@ fn drive_tool_with_clip(
         }
         result = interaction.map(|()| response.rect);
     });
-    result
+    result.map(|rect| (rect, output))
 }

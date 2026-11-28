@@ -5,10 +5,12 @@ use ash::vk;
 use zeph_rhi::{AlphaMode, AntiAliasing, Draw, DrawTexture, Frame, LightingPlan, TextureSlots};
 
 use crate::{
+    ascii::AsciiOutput,
     context::Gpu,
     multisample::HDR_FORMAT,
     oit::OitTargets,
     pipeline::{Blend, Graphics, Pipeline, mesh_attributes, mesh_bindings},
+    screen_overlay::AsciiOverlay,
     texture::{Texture, TextureBindings},
     visibility::IndexedVisibility,
 };
@@ -22,9 +24,7 @@ pub(crate) struct DrawKinds {
     world_guides: bool,
     particles: bool,
     sprites: [bool; 2],
-    solid_overlay: bool,
-    glyph_overlay: bool,
-    image_overlay: bool,
+    overlays: bool,
 }
 
 impl DrawKinds {
@@ -34,9 +34,7 @@ impl DrawKinds {
             || self.particles
             || self.sprites[0]
             || self.sprites[1]
-            || self.solid_overlay
-            || self.glyph_overlay
-            || self.image_overlay
+            || self.overlays
     }
 }
 
@@ -47,6 +45,7 @@ pub(crate) struct DrawStreams<'a> {
     pub material_streams: Option<[vk::Buffer; 3]>,
     pub textures: &'a TextureSlots<Texture>,
     pub filtered_overlays: &'a [[vk::DescriptorSet; 3]],
+    pub ascii_overlay: Option<&'a AsciiOverlay>,
     pub indexed: Option<&'a IndexedVisibility>,
     pub oit: Option<&'a OitTargets>,
 }
@@ -58,27 +57,12 @@ impl Lighting {
         slots: &TextureSlots<Texture>,
         textures: &mut TextureBindings,
         indexed_blend: Option<Blend>,
+        ascii: bool,
     ) -> Result<DrawKinds> {
-        if frame.visibility.is_some() {
-            if self.materials.is_none() {
-                self.materials = Some(Materials::new(self.gpu.clone())?);
-            }
-            self.materials
-                .as_mut()
-                .expect("HDR material resources were allocated")
-                .prepare_indexed(
-                    frame,
-                    &self.bindings,
-                    slots,
-                    textures,
-                    self.anti_aliasing,
-                    indexed_blend,
-                )?;
-            return Ok(DrawKinds::default());
-        }
+        let indexed = frame.visibility.is_some();
         let lighting = frame.lighting.expect("lighting frame was selected");
         let mut kinds = DrawKinds::default();
-        for draw in frame.draws {
+        for draw in frame.hdr_composition_draws() {
             if draw.is_hdr_world_guide() {
                 kinds.world_guides |= lighting.shows_world_guides();
             } else if draw.is_particle() {
@@ -90,21 +74,29 @@ impl Lighting {
                 kinds.materials = true;
             } else if lighting.shows_overlay() {
                 kinds.filtered_overlays |= draw.filtered_overlay_texture().is_some();
-                match (draw.raster_texture(), draw.alpha) {
-                    (None, _) => kinds.solid_overlay = true,
-                    (Some(_), AlphaMode::Blend) => kinds.image_overlay = true,
-                    (Some(_), _) => kinds.glyph_overlay = true,
-                }
+                kinds.overlays = true;
             }
         }
-        if kinds.materials {
+        if indexed || kinds.materials {
             if self.materials.is_none() {
                 self.materials = Some(Materials::new(self.gpu.clone())?);
             }
-            self.materials
+            let materials = self
+                .materials
                 .as_mut()
-                .expect("HDR material resources were allocated")
-                .prepare(frame, &self.bindings, slots, textures, self.anti_aliasing)?;
+                .expect("HDR material resources were allocated");
+            if indexed {
+                materials.prepare_indexed(
+                    frame,
+                    &self.bindings,
+                    slots,
+                    textures,
+                    self.anti_aliasing,
+                    indexed_blend,
+                )?;
+            } else {
+                materials.prepare(frame, &self.bindings, slots, textures, self.anti_aliasing)?;
+            }
         }
         if kinds.world_guides && self.world_guide_pipeline.is_none() {
             self.world_guide_pipeline = Some(
@@ -141,46 +133,16 @@ impl Lighting {
                 );
             }
         }
-        let target = self.target.as_mut().expect("lighting target was prepared");
-        if kinds.solid_overlay && target.solid_overlay.is_none() {
-            target.solid_overlay = Some(
-                overlay_pipeline(
-                    self.gpu.clone(),
-                    &layouts[..1],
-                    target.format.format,
-                    c"fs_solid",
-                    Blend::Replace,
-                )
-                .context("create Vulkan HDR solid overlay pipeline")?,
-            );
-        }
-        if kinds.glyph_overlay && target.glyph_overlay.is_none() {
-            target.glyph_overlay = Some(
-                overlay_pipeline(
-                    self.gpu.clone(),
-                    &layouts,
-                    target.format.format,
-                    c"fs_glyph",
-                    Blend::Replace,
-                )
-                .context("create Vulkan HDR glyph overlay pipeline")?,
-            );
-        }
-        if kinds.image_overlay && target.image_overlay.is_none() {
-            ensure!(
-                self.gpu.supports_attachment_blend(target.format.format),
-                "Vulkan destination format does not support UI image blending"
-            );
-            target.image_overlay = Some(
-                overlay_pipeline(
-                    self.gpu.clone(),
-                    &layouts,
-                    target.format.format,
-                    c"fs_image_blend",
-                    Blend::StraightSourceOver,
-                )
-                .context("create Vulkan HDR image overlay pipeline")?,
-            );
+        if kinds.overlays && !ascii {
+            let target = self.target.as_mut().expect("lighting target was prepared");
+            let overlays = frame
+                .hdr_composition_draws()
+                .iter()
+                .copied()
+                .filter(Draw::is_hdr_overlay);
+            target
+                .overlays
+                .prepare(&self.gpu, target.format.format, layouts, overlays)?;
         }
         Ok(kinds)
     }
@@ -342,62 +304,46 @@ impl Lighting {
         cmd: vk::CommandBuffer,
         draws: &[Draw],
         streams: &DrawStreams<'_>,
+        ascii: Option<AsciiOutput<'_>>,
     ) {
-        if !streams.kinds.solid_overlay
-            && !streams.kinds.glyph_overlay
-            && !streams.kinds.image_overlay
-        {
+        if !streams.kinds.overlays {
             return;
         }
-        let target = self.target.as_ref().expect("lighting target was prepared");
-        let device = &self.gpu.device;
-        let bind_point = vk::PipelineBindPoint::GRAPHICS;
-        let mut active_pipeline = vk::Pipeline::null();
         let mut filtered = streams.filtered_overlays.iter();
-        unsafe {
-            device.cmd_bind_vertex_buffers(cmd, 0, &[streams.vertices], &[0]);
-            for draw in draws.iter().filter(|draw| draw.is_hdr_overlay()) {
-                let texture = draw.raster_texture();
-                let pipeline = match (texture, draw.alpha) {
-                    (None, _) => &target.solid_overlay,
-                    (Some(_), AlphaMode::Blend) => &target.image_overlay,
-                    (Some(_), _) => &target.glyph_overlay,
-                }
-                .as_ref()
-                .expect("HDR overlay pipeline was prepared");
-                if active_pipeline != pipeline.handle {
-                    device.cmd_bind_pipeline(cmd, bind_point, pipeline.handle);
-                    device.cmd_bind_descriptor_sets(
-                        cmd,
-                        bind_point,
-                        pipeline.layout,
-                        0,
-                        &[self.bindings.uniform],
-                        &[],
-                    );
-                    active_pipeline = pipeline.handle;
-                }
-                if let Some(DrawTexture::Sprite(handle)) = texture {
-                    let descriptor = if draw.filtered_overlay_texture().is_some() {
-                        filtered.next().expect("prepared filtered overlay")[0]
-                    } else {
+        let draws = draws
+            .iter()
+            .copied()
+            .filter(Draw::is_hdr_overlay)
+            .map(|draw| {
+                let texture = match draw.raster_texture() {
+                    Some(DrawTexture::Sprite(_)) if draw.filtered_overlay_texture().is_some() => {
+                        Some(filtered.next().expect("prepared filtered overlay")[0])
+                    }
+                    Some(DrawTexture::Sprite(handle)) => Some(
                         streams
                             .textures
                             .get(handle)
                             .expect("overlay texture handle was validated")
-                            .descriptor()
-                    };
-                    device.cmd_bind_descriptor_sets(
-                        cmd,
-                        bind_point,
-                        pipeline.layout,
-                        1,
-                        &[descriptor],
-                        &[],
-                    );
-                }
-                device.cmd_draw(cmd, draw.vertex_count, 1, draw.first_vertex, 0);
-            }
+                            .descriptor(),
+                    ),
+                    _ => None,
+                };
+                (draw, texture)
+            });
+        if let Some(output) = ascii {
+            streams
+                .ascii_overlay
+                .expect("prepared ASCII overlays")
+                .record(output, cmd, streams.vertices, draws);
+        } else {
+            let target = self.target.as_ref().expect("lighting target was prepared");
+            target.overlays.record(
+                &self.gpu.device,
+                cmd,
+                streams.vertices,
+                self.bindings.uniform,
+                draws,
+            );
         }
     }
 }
@@ -470,33 +416,6 @@ fn sprite_pipeline(
             depth: true,
             blend,
             anti_aliasing,
-        },
-    )
-}
-
-fn overlay_pipeline(
-    gpu: Rc<Gpu>,
-    layouts: &[vk::DescriptorSetLayout],
-    format: vk::Format,
-    fragment: &std::ffi::CStr,
-    blend: Blend,
-) -> Result<Pipeline> {
-    let bindings = mesh_bindings();
-    let attributes = mesh_attributes();
-    Pipeline::new(
-        gpu,
-        layouts,
-        Graphics {
-            shader: include_bytes!(concat!(env!("OUT_DIR"), "/hdr_overlay.spv")),
-            vertex: c"vs_main",
-            fragment: Some(fragment),
-            input: vk::PipelineVertexInputStateCreateInfo::default()
-                .vertex_binding_descriptions(&bindings[..1])
-                .vertex_attribute_descriptions(&attributes[..3]),
-            colors: &[format],
-            depth: false,
-            blend,
-            anti_aliasing: AntiAliasing::Off,
         },
     )
 }

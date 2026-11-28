@@ -109,6 +109,58 @@ fn transform_axes_share_a_row_and_stack_when_the_inspector_is_narrow() -> anyhow
 }
 
 #[test]
+fn property_search_reveals_collapsed_fields_and_restores_the_expansion_state() -> anyhow::Result<()>
+{
+    let mut replay = Replay::new()?;
+    let selected = replay.editor.entities.selected().map(str::to_owned);
+    let revision = replay.editor.session.revision();
+    replay.click("Transform");
+    for _ in 0..20 {
+        replay.draw(vec![]);
+    }
+    assert!(position(&replay.draw(vec![]), "Rotation (degrees)").is_none());
+    replay.click("Search properties");
+    let results = replay.draw(vec![Event::Text("TRANSFORM degrees".to_owned())]);
+    assert!(position(&results, "Rotation (degrees)").is_some());
+    assert!(position(&results, "Translation").is_none());
+    assert!(position(&results, "Asset").is_none());
+    assert_eq!(replay.editor.entities.selected(), selected.as_deref());
+    assert_eq!(replay.editor.session.revision(), revision);
+
+    replay.draw(vec![Event::Key {
+        key: Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        },
+    }]);
+    replay.press(Key::Backspace);
+    let cleared = replay.draw(vec![]);
+    assert!(position(&cleared, "Search properties").is_some());
+    assert!(position(&cleared, "Rotation (degrees)").is_none());
+    assert!(position(&cleared, "Asset").is_some());
+    Ok(())
+}
+
+#[test]
+fn identity_properties_use_rows_in_wide_docks_and_stack_in_narrow_docks() -> anyhow::Result<()> {
+    let mut replay = Replay::new()?;
+    let wide = replay.draw(vec![]);
+    let parent = position(&wide, "Parent").unwrap();
+    let root = position(&wide, "Root").unwrap();
+    assert!(root.x > parent.x);
+    assert!((root.y - parent.y).abs() < 4.0);
+    replay.width = 185.0;
+    let narrow = replay.draw(vec![]);
+    assert!(position(&narrow, "Root").unwrap().y > position(&narrow, "Parent").unwrap().y);
+    Ok(())
+}
+
+#[test]
 fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Result<()> {
     let mut replay = Replay::new()?;
     let original = replay.editor.session.manifest_json()?;
@@ -121,6 +173,17 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     replay.press(Key::Escape);
     assert!(position(&replay.draw(vec![]), "Search components").is_none());
     assert_eq!(replay.editor.session.manifest_json()?, original);
+
+    replay.width = 185.0;
+    replay.click("Add Component");
+    let categories = replay.draw(vec![]);
+    assert!(position(&categories, "Effects").is_some());
+    assert!(position(&categories, "Rendering").is_some());
+    let filtered = replay.draw(vec![Event::Text("effects particle".to_owned())]);
+    assert!(position(&filtered, "Particle Emitter").is_some());
+    assert!(position(&filtered, "Rendering").is_none());
+    replay.press(Key::Escape);
+    replay.width = 400.0;
 
     replay.click("Add Component");
     replay.draw(vec![]);
@@ -135,6 +198,9 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     assert_eq!(replay.editor.session.manifest_json()?, original);
 
     replay.click("Add Component");
+    replay.draw(vec![]);
+    let filtered = replay.draw(vec![Event::Text("particle".to_owned())]);
+    assert!(position(&filtered, "Visual Offset").is_none());
     replay.click("Particle Emitter");
     assert!(replay.editor.selected_particle_emitter().is_some());
     replay.editor.apply_edit(EditCommand::Undo {})?;
@@ -153,6 +219,7 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     let multiple = replay.draw(vec![]);
     assert!(position(&multiple, "Projected Decal").is_none());
     assert!(position(&multiple, "Particle Emitter").is_none());
+    replay.draw(vec![Event::Text("offset".to_owned())]);
     replay.click("Visual Offset");
     let scene = scene_entities(&replay.editor.session, SCENE).unwrap();
     assert!(

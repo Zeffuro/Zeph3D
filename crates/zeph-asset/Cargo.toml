@@ -10,6 +10,7 @@ basisu.workspace = true
 blake3.workspace = true
 glam.workspace = true
 ktx2.workspace = true
+percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

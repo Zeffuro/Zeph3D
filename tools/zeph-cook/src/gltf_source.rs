@@ -1,11 +1,12 @@
 use std::{
     fmt::Write,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gltf::buffer::Source;
+use zeph_asset::gltf_source::{GltfInput, MAX_BUFFERS, relative_uri};
 use zeph_asset::{AssetId, Dependency, DependencyKind, MAX_FILE_BYTES, content_hash, read_file};
 
 pub struct SourceDocument {
@@ -59,7 +60,7 @@ fn load_buffers(
     let mut all_bytes = 0;
     let mut buffers = Vec::new();
     for buffer in model.buffers() {
-        ensure!(buffer.index() < 1023, "too many glTF buffers");
+        ensure!(buffer.index() < MAX_BUFFERS, "too many glTF buffers");
         let mut data = match buffer.source() {
             Source::Bin => blob.take().context("glTF declares a missing GLB buffer")?,
             Source::Uri(uri) if uri.starts_with("data:") => {
@@ -75,7 +76,7 @@ fn load_buffers(
                     .context("decode embedded glTF buffer")?
             }
             Source::Uri(uri) => {
-                let (data, dependency) = external.read(uri, "buffer", buffer.index())?;
+                let (data, dependency) = external.read(uri, GltfInput::Buffer(buffer.index()))?;
                 dependencies.push(dependency);
                 data
             }
@@ -97,22 +98,11 @@ fn load_buffers(
 }
 
 impl ExternalSources {
-    pub fn read(&self, uri: &str, kind: &str, index: usize) -> Result<(Vec<u8>, Dependency)> {
-        let name = percent_encoding::percent_decode_str(uri)
-            .decode_utf8()
-            .with_context(|| format!("non-UTF-8 glTF {kind} URI"))?;
-        let relative = Path::new(name.as_ref());
-        ensure!(
-            uri.match_indices('%').all(|(index, _)| {
-                uri.as_bytes()
-                    .get(index + 1..index + 3)
-                    .is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit))
-            }) && !name.contains(['\\', ':', '#', '?', '\0'])
-                && relative
-                    .components()
-                    .all(|part| { matches!(part, Component::Normal(_) | Component::CurDir) }),
-            "glTF {kind} URI must be a relative file inside the source directory"
-        );
+    pub fn read(&self, uri: &str, input: GltfInput) -> Result<(Vec<u8>, Dependency)> {
+        let (kind, index) = input.location();
+        let relative = relative_uri(uri).with_context(|| {
+            format!("glTF {kind} URI must be a relative file inside the source directory")
+        })?;
         let path = self
             .root
             .join(relative)
@@ -126,7 +116,7 @@ impl ExternalSources {
         let data = read_file(&path)?;
         let dependency = Dependency {
             kind: DependencyKind::Source,
-            id: AssetId::parse(format!("{}/{kind}-{index}", self.prefix))?,
+            id: AssetId::parse(format!("{}/{input}", self.prefix))?,
             hash: content_hash(&data),
         };
         Ok((data, dependency))

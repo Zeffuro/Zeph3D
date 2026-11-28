@@ -110,7 +110,7 @@ impl PreparedLocalLights {
     }
 }
 
-fn resolve(
+pub(super) fn resolve(
     light: &LocalLight,
     mut uniform: LocalLightUniform,
     transform: Mat4,

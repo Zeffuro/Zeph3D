@@ -127,6 +127,10 @@ fn entity_translation_batch_validates_final_navigation_placement_and_undoes_once
     assert!(
         session.apply_entity_translations(scene, &[("unit-one", second), ("unit-two", first)],)?
     );
+    assert_eq!(
+        session.undo_history().next_back(),
+        Some("Apply entity positions")
+    );
     let swapped = session.manifest_json()?;
     assert_ne!(swapped, original);
     let saved = EditSession::read_manifest(swapped.as_slice())?;

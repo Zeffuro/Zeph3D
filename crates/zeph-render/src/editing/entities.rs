@@ -14,6 +14,9 @@ use crate::{
 
 use super::{Change, EditCommand, EditSession, EntityPropertyEdit, ReparentMode};
 
+#[cfg(test)]
+mod transform_tests;
+
 impl EditSession {
     pub fn copy_entities(&self, scene: &str, ids: &[String]) -> Result<EntityClipboard> {
         ensure!(
@@ -229,7 +232,7 @@ pub(super) fn set_transform(
         return replace(project, scene_index, draft);
     }
     let previous = mem::replace(&mut target.entities[entity].transform, transform);
-    if let Err(error) = target.validate_structure() {
+    if let Err(error) = target.validate_transformed_entity(entity) {
         target.entities[entity].transform = previous;
         return Err(error);
     }

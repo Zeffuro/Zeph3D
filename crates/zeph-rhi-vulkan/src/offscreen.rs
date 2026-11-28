@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use ash::vk;
 use zeph_rhi::{
     AntiAliasing, Extent, Frame, LIGHTING_PASSES, Options, TextureFormat, TextureHandle,
-    TextureSlots, TextureUpload,
+    TextureSlots, TextureUpload, ascii,
 };
 
 use crate::{
@@ -59,18 +59,26 @@ impl VulkanOffscreen {
     pub const MAX_DIMENSION: u32 = 4096;
 
     pub fn new_with_options(extent: Extent, options: Options) -> Result<Self> {
-        Self::open(extent, options, false)
+        Self::open(extent, options, None)
     }
 
     pub fn new_with_ascii_depth(extent: Extent, options: Options) -> Result<Self> {
-        ensure!(
-            options.anti_aliasing != AntiAliasing::Taa && !options.gpu_timing,
-            "ASCII depth readback uses spatial anti-aliasing and does not report per-pass timings"
-        );
-        Self::open(extent, options, true)
+        Self::new_with_ascii_source(extent, options, ascii::Source::Depth)
     }
 
-    fn open(extent: Extent, options: Options, ascii_depth: bool) -> Result<Self> {
+    pub fn new_with_ascii_source(
+        extent: Extent,
+        options: Options,
+        source: ascii::Source,
+    ) -> Result<Self> {
+        ensure!(
+            options.anti_aliasing != AntiAliasing::Taa && !options.gpu_timing,
+            "ASCII readback uses spatial anti-aliasing without per-pass GPU timings"
+        );
+        Self::open(extent, options, Some(source))
+    }
+
+    fn open(extent: Extent, options: Options, ascii: Option<ascii::Source>) -> Result<Self> {
         ensure!(
             extent.has_area(),
             "Vulkan offscreen extent must have nonzero area"
@@ -87,12 +95,11 @@ impl VulkanOffscreen {
             height: extent.height,
         };
         let gpu = Rc::new(Gpu::new_headless(options)?);
-        let (scene_extent, scene_format) = if ascii_depth {
-            (cell_extent(extent), CELL_FORMAT)
-        } else {
-            (extent, FORMAT)
-        };
-        let (raster, anti_aliasing) = if ascii_depth {
+        let (scene_extent, scene_format) = ascii.map_or((extent, FORMAT), |source| {
+            (cell_extent(extent, source), CELL_FORMAT)
+        });
+        let sampled_depth = ascii == Some(ascii::Source::Depth);
+        let (raster, anti_aliasing) = if sampled_depth {
             let mode = multisample::negotiate_with_depth_sampling(
                 &gpu,
                 scene_format.format,
@@ -111,10 +118,14 @@ impl VulkanOffscreen {
                 mode,
             )
         } else {
-            let mode =
-                multisample::negotiate(&gpu, OFFSCREEN_FORMAT, extent, options.anti_aliasing)?;
+            let mode = multisample::negotiate(
+                &gpu,
+                scene_format.format,
+                scene_extent,
+                options.anti_aliasing,
+            )?;
             (
-                RasterTargets::new(gpu.clone(), extent, OFFSCREEN_FORMAT, mode)?,
+                RasterTargets::new(gpu.clone(), scene_extent, scene_format.format, mode)?,
                 mode,
             )
         };
@@ -126,13 +137,14 @@ impl VulkanOffscreen {
             subresource(vk::ImageAspectFlags::COLOR),
         )
         .context("create Vulkan offscreen color image")?;
-        let ascii = ascii_depth
-            .then(|| {
+        let ascii = ascii
+            .map(|source| {
                 AsciiPass::new(
                     gpu.clone(),
                     scene_extent,
                     OFFSCREEN_FORMAT,
-                    Some((raster.depth.view, anti_aliasing)),
+                    source,
+                    sampled_depth.then_some((raster.depth.view, anti_aliasing)),
                 )
             })
             .transpose()?;
@@ -251,7 +263,7 @@ impl VulkanOffscreen {
         self.check_device()?;
         let mut run = |frame: Frame<'_>| {
             frame.validate()?;
-            for texture in frame.draws.iter().flat_map(zeph_rhi::Draw::textures) {
+            for texture in frame.texture_handles() {
                 self.resources
                     .textures
                     .get(texture)
@@ -321,6 +333,7 @@ impl VulkanOffscreen {
                 image: resources.color.handle,
                 view: resources.color.view,
                 extent: self.extent,
+                format: FORMAT,
                 pass,
             }),
             extent: self.scene_extent,

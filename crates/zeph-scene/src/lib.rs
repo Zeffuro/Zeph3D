@@ -5,13 +5,30 @@ use glam::{Mat4, Quat, Vec3};
 use zeph_ecs::{Component, World};
 use zeph_schedule::{Access, FrameTiming, Phase, Resources, Schedule, SystemContext, SystemError};
 
+#[cfg(feature = "luau")]
+mod entity_luau;
+#[cfg(feature = "wasm")]
+mod entity_wasm;
 mod gameplay;
 pub mod physics;
 mod plugin_motion;
+mod pose_tracking;
+mod script_state;
 mod scripted_motion;
+mod static_transforms;
 
+#[cfg(feature = "wasm")]
+pub use entity_wasm::{EntityWasmModule, validate_entity_wasm};
+pub use script_state::validate_gameplay_values;
+pub use static_transforms::StaticTransformEdit;
 pub use zeph_ecs::EntityId;
+#[cfg(feature = "luau")]
+pub use zeph_luau::PropertyValue as LuauPropertyValue;
 pub use zeph_schedule::FIXED_HZ;
+#[cfg(feature = "wasm")]
+pub use zeph_wasm::PropertyValue as WasmPropertyValue;
+
+pub const MAX_ENTITY_SCRIPTS: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalTransform {
@@ -31,10 +48,14 @@ impl Default for LocalTransform {
 }
 
 impl LocalTransform {
+    fn interpolated_rotation(self, next: Self, alpha: f32) -> Quat {
+        self.rotation.slerp(next.rotation, alpha).normalize()
+    }
+
     fn interpolated_matrix(self, next: Self, alpha: f32) -> Mat4 {
         Mat4::from_scale_rotation_translation(
             self.scale.lerp(next.scale, alpha),
-            self.rotation.slerp(next.rotation, alpha).normalize(),
+            self.interpolated_rotation(next, alpha),
             self.translation.lerp(next.translation, alpha),
         )
     }
@@ -130,18 +151,46 @@ struct Node {
     extracted_visible: bool,
 }
 
+impl Node {
+    fn visual_transform(&self, global: Mat4) -> Mat4 {
+        if self.visual_offset == Vec3::ZERO {
+            global
+        } else {
+            global * Mat4::from_translation(self.visual_offset)
+        }
+    }
+}
+
 #[derive(Default)]
 struct Extraction {
     nodes: Vec<Node>,
     indices: HashMap<EntityId, usize>,
     render_world: RenderWorld,
     current_pose: bool,
+    sampled_alpha: Option<f32>,
+}
+
+impl Extraction {
+    fn set_subtree_visible(&mut self, entity: EntityId, visible: bool) -> Result<()> {
+        let index = *self
+            .indices
+            .get(&entity)
+            .context("visibility entity is outside this scene")?;
+        self.nodes[index].visible = visible;
+        Ok(())
+    }
 }
 
 pub struct Runtime {
     world: World,
     resources: Resources,
     schedule: Schedule,
+    #[cfg(feature = "luau")]
+    entity_luau: entity_luau::EntityLuau,
+    #[cfg(feature = "wasm")]
+    entity_wasm: entity_wasm::EntityWasm,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    fixed_started: bool,
 }
 
 impl Default for Runtime {
@@ -165,6 +214,12 @@ impl Default for Runtime {
             world: World::new(),
             resources,
             schedule,
+            #[cfg(feature = "luau")]
+            entity_luau: entity_luau::EntityLuau::default(),
+            #[cfg(feature = "wasm")]
+            entity_wasm: entity_wasm::EntityWasm::default(),
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            fixed_started: false,
         }
     }
 }
@@ -304,16 +359,10 @@ impl Runtime {
 
     /// Hide or restore a subtree at extraction, preserving each descendant's visibility choice.
     pub fn set_subtree_visible(&mut self, entity: EntityId, visible: bool) -> Result<()> {
-        let mut extraction = self
-            .resources
+        self.resources
             .get_mut::<Extraction>()
-            .expect("extraction resource");
-        let index = *extraction
-            .indices
-            .get(&entity)
-            .context("visibility entity is outside this scene")?;
-        extraction.nodes[index].visible = visible;
-        Ok(())
+            .expect("extraction resource")
+            .set_subtree_visible(entity, visible)
     }
 
     pub fn advance_current_pose(&mut self, elapsed: Duration) -> Result<FrameTiming> {
@@ -326,9 +375,14 @@ impl Runtime {
             .get_mut::<Extraction>()
             .expect("extraction resource")
             .current_pose = current_pose;
-        Ok(self
+        let result = self
             .schedule
-            .advance(elapsed, &mut self.world, &mut self.resources)?)
+            .advance(elapsed, &mut self.world, &mut self.resources);
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        {
+            self.fixed_started |= result.as_ref().map_or(true, |timing| timing.time.tick > 0);
+        }
+        Ok(result?)
     }
 
     pub fn with_render_world<T>(&self, read: impl FnOnce(&RenderWorld) -> T) -> T {
@@ -346,6 +400,45 @@ impl Runtime {
             .expect("extraction resource");
         let node = &extraction.nodes[*extraction.indices.get(&entity)?];
         node.extracted_visible.then_some(node.global)
+    }
+
+    pub fn extracted_visual_position(&self, entity: EntityId) -> Option<Vec3> {
+        let extraction = self.resources.get::<Extraction>()?;
+        let node = &extraction.nodes[*extraction.indices.get(&entity)?];
+        (node.extracted_visible && node.visual.is_some())
+            .then(|| node.visual_transform(node.global).w_axis.truncate())
+    }
+
+    /// Sample position with the full parent transform and orientation without inherited scale.
+    pub fn extracted_rigid_transform(&self, entity: EntityId) -> Option<(Vec3, Quat)> {
+        let (transform, rotation) = self.extracted_world_transform(entity)?;
+        Some((transform.w_axis.truncate(), rotation))
+    }
+
+    pub fn extracted_world_transform(&self, entity: EntityId) -> Option<(Mat4, Quat)> {
+        let extraction = self.resources.get::<Extraction>()?;
+        let alpha = extraction.sampled_alpha?;
+        let index = *extraction.indices.get(&entity)?;
+        let node = &extraction.nodes[index];
+        let mut next = Some(index);
+        let mut rotation = Quat::IDENTITY;
+        let mut hidden_transform = Mat4::IDENTITY;
+        while let Some(index) = next {
+            let ancestor = &extraction.nodes[index];
+            let pose = self.world.get::<Pose>(ancestor.entity).ok()?;
+            rotation = pose.previous.interpolated_rotation(pose.current, alpha) * rotation;
+            if !node.extracted_visible {
+                hidden_transform =
+                    pose.previous.interpolated_matrix(pose.current, alpha) * hidden_transform;
+            }
+            next = ancestor.parent;
+        }
+        let transform = if node.extracted_visible {
+            node.global
+        } else {
+            hidden_transform
+        };
+        Some((transform, rotation.normalize()))
     }
 }
 
@@ -366,6 +459,7 @@ fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         nodes,
         render_world,
         current_pose,
+        sampled_alpha,
         ..
     } = &mut *resource;
     let alpha = if *current_pose {
@@ -373,6 +467,7 @@ fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
     } else {
         time.interpolation_alpha as f32
     };
+    *sampled_alpha = Some(alpha);
     render_world.instances.clear();
     render_world.tick = time.tick;
     render_world.sample_seconds = if time.tick == 0 {
@@ -394,14 +489,9 @@ fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         let pose = context.components.get::<Pose>(node.entity)?;
         node.global = parent_global * pose.previous.interpolated_matrix(pose.current, alpha);
         if let Some(visual) = node.visual {
-            let transform = if node.visual_offset == Vec3::ZERO {
-                node.global
-            } else {
-                node.global * Mat4::from_translation(node.visual_offset)
-            };
             render_world.instances.push(DrawInstance {
                 entity: node.entity,
-                transform,
+                transform: node.visual_transform(node.global),
                 visual,
             });
         }

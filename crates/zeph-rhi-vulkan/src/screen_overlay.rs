@@ -1,3 +1,5 @@
+mod runtime;
+
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -11,6 +13,8 @@ use crate::{
     pipeline::{Blend, Graphics, Pipeline},
     target::fullscreen_attachment,
 };
+
+pub(crate) use runtime::{AsciiOverlay, RuntimeOverlays};
 
 pub(crate) struct Overlay {
     pub format: vk::Format,

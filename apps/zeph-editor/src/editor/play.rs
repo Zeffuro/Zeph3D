@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -11,7 +12,6 @@ use zeph_render::action_replay::{Recorder, Recording, RuntimeInput as RecordedIn
 use zeph_render::{Project, SceneRenderer};
 use zeph_rhi::Extent;
 use zeph_schedule::FIXED_HZ;
-use zeph_ui::menu::Command as MenuCommand;
 
 use super::Editor;
 use crate::preview::{PreviewSettings, SIZE, tick_time};
@@ -19,6 +19,7 @@ use crate::preview::{PreviewSettings, SIZE, tick_time};
 mod audio;
 mod positions;
 mod recording;
+mod ui_actions;
 
 const CLOCK_SCALE: u128 = 1_000_000_000;
 const MAX_CATCH_UP: u32 = 4;
@@ -70,10 +71,12 @@ pub(super) struct Session {
     clock: Option<Instant>,
     remainder: u128,
     ui_test: Option<PreviewSettings>,
+    focus_test_view: bool,
     instance: u64,
     position_dialog: Option<positions::PositionDialog>,
     pub(super) input: Option<super::input::RuntimeInput>,
     recording: Option<recording::Capture>,
+    reported_script_faults: HashSet<String>,
 }
 
 impl Play {
@@ -124,9 +127,11 @@ impl Session {
             clock: None,
             remainder: 0,
             ui_test,
+            focus_test_view: false,
             instance: NEXT_PLAY_SESSION.fetch_add(1, Ordering::Relaxed),
             position_dialog: None,
             recording: None,
+            reported_script_faults: HashSet::new(),
             input: project.scenes[scene]
                 .supports_replay()
                 .then(|| {
@@ -176,12 +181,13 @@ impl Session {
     }
 
     fn update_menu(&mut self) -> Result<(bool, bool)> {
-        let outcome = match self.input.as_mut().zip(self.renderer.menu_mut()) {
+        let (owned, changed) = match self.input.as_mut().zip(self.renderer.menu_mut()) {
             Some((input, menu)) => input.update_menu(menu),
             None => Ok((false, false)),
         }?;
+        let gameplay_changed = self.renderer.dispatch_gameplay_ui_actions()?;
         self.collect_menu_input();
-        Ok(outcome)
+        Ok((owned, changed || gameplay_changed))
     }
 
     fn change_view(&mut self, command: ViewCommand) -> Result<()> {
@@ -261,6 +267,7 @@ impl Editor {
                 None
             };
             let mut session = Session::new(project, scene, ui_test)?;
+            session.focus_test_view = ui_test.is_some();
             if matches!(command, Command::StartRecording) {
                 ensure!(
                     session.input.is_some(),
@@ -277,21 +284,14 @@ impl Editor {
                 if self.play.recording_path.is_empty() {
                     self.play.recording_path = "actions.json".into();
                 }
-            }
-            session.renderer.set_collider_debug(self.collider_view);
-            if self.render_state.is_some()
-                && ui_test.is_none()
-                && let Some(audio) = project.scenes[scene].audio()
-            {
-                self.play.audio.begin(project, audio, session.instance);
+            } else {
+                session.allow_scene_actions()?;
             }
             self.clear_recipe_preview();
             self.navigation.abandon_capture();
             self.terrain_tools.enabled = false;
-            self.invalidate_motion_history();
-            self.play.session = Some(session);
-            self.preview_pending = true;
-            self.preview_ready = false;
+            self.particle_preview = None;
+            self.install_play_session(session);
             self.status = if matches!(command, Command::StartRecording) {
                 format!("Recording Play in {}", self.selected)
             } else if ui_test.is_some() {
@@ -299,11 +299,10 @@ impl Editor {
             } else {
                 format!("Playing {}", self.selected)
             };
-            self.error = None;
-            self.sync_play_audio();
             return Ok(());
         }
         if matches!(command, Command::Stop) {
+            self.release_game_input();
             let session = self
                 .play
                 .session
@@ -343,6 +342,10 @@ impl Editor {
                     "Advance from 1 to 240 ticks per request"
                 );
                 let (menu_owns_tick, _) = session.update_menu()?;
+                if self.handle_play_scene_action()? {
+                    return Ok(());
+                }
+                let session = self.play.session.as_mut().expect("active play session");
                 if !menu_owns_tick
                     && let Err(error) = session.advance(self.session.project(), steps)
                 {
@@ -355,6 +358,7 @@ impl Editor {
                 unreachable!()
             }
         }
+        self.note_play_script_faults();
         self.sync_play_audio();
         Ok(())
     }
@@ -373,6 +377,15 @@ impl Editor {
         if changed {
             self.preview_pending = true;
         }
+        match self.handle_play_scene_action() {
+            Ok(true) => {
+                ctx.request_repaint();
+                return Ok(());
+            }
+            Ok(false) => (),
+            Err(error) => self.error = Some(format!("Runtime UI: {error:#}")),
+        }
+        let session = self.play.session.as_mut().expect("active play session");
         if menu_owns_tick || session.paused {
             session.clock = None;
             session.remainder = 0;
@@ -389,9 +402,66 @@ impl Editor {
             session.advance(self.session.project(), steps)?;
             self.preview_pending = true;
         }
+        self.note_play_script_faults();
         self.sync_play_audio();
         ctx.request_repaint_after(delay);
         Ok(())
+    }
+
+    fn note_play_script_faults(&mut self) {
+        let Some(play) = self.play.session.as_mut() else {
+            return;
+        };
+        let scene = &self.session.project().scenes[play.scene];
+        let faults = play
+            .renderer
+            .entity_script_faults()
+            .map(|(entity, fault)| {
+                (
+                    "Luau",
+                    zeph_render::components::LUAU_SCRIPT_ID,
+                    entity,
+                    fault,
+                )
+            })
+            .chain(play.renderer.entity_wasm_faults().map(|(entity, fault)| {
+                (
+                    "Rust",
+                    zeph_render::components::WASM_SCRIPT_ID,
+                    entity,
+                    fault,
+                )
+            }));
+        for (language, component, entity, fault) in faults {
+            if play.reported_script_faults.contains(entity) {
+                continue;
+            }
+            play.reported_script_faults.insert(entity.to_owned());
+            let script = scene
+                .entities()
+                .and_then(|scene| {
+                    scene
+                        .entities
+                        .iter()
+                        .find(|candidate| candidate.id == entity)
+                })
+                .and_then(|entity| entity.components.get(component))
+                .and_then(|record| record.fields().get("source"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| zeph_asset::AssetId::parse(id).ok());
+            use super::profiler::{LogLocation, LogTarget};
+            let location = LogTarget::Entity(LogLocation {
+                scene: scene.id.clone(),
+                entity: entity.to_owned(),
+            });
+            let source = script
+                .as_ref()
+                .map_or_else(String::new, |id| format!(" ({id})"));
+            self.profiler.note_linked_error(
+                &format!("{language} Script on {entity:?}{source}: {fault}"),
+                std::iter::once(location).chain(script.map(LogTarget::Script)),
+            );
+        }
     }
 
     pub(super) fn inspect_runtime_ui(&mut self) -> Result<Value> {
@@ -442,6 +512,21 @@ impl Editor {
                         value["choices"] = json!({"total": rows.total, "active": rows.active,
                             "selected": rows.selected, "visible": visible});
                     }
+                    if let Some(rows) = ui.item_rows(item.id) {
+                        let visible = rows.visible.iter().enumerate().filter_map(|(slot, entry)| {
+                            let rect = rows.content_row_bounds(slot, ui.scale()).intersect(rows.bounds);
+                            (!rect.is_empty()).then(|| json!({"id": entry.id, "label": entry.label, "rect": [rect.min, rect.max]}))
+                        }).collect::<Vec<_>>();
+                        value["item_list"] = json!({"total": rows.total, "first": rows.first,
+                            "active": ui.data_item(item.id, rows.active).map(|entry| &entry.id),
+                            "selected": rows.selected.and_then(|index| ui.data_item(item.id, index)).map(|entry| &entry.id),
+                            "visible": visible,
+                            "scrollbar": rows.scrollbar(ui.scale()).map(|bar| json!({
+                                "track": [bar.track.min, bar.track.max],
+                                "thumb": [bar.thumb.min, bar.thumb.max],
+                                "clip": [bar.clip.min, bar.clip.max],
+                            }))});
+                    }
                     value
                 })
                 .collect::<Vec<_>>();
@@ -455,34 +540,6 @@ impl Editor {
             .runtime_ui_id()
             .and_then(|id| project.runtime_ui(id));
         Ok(json!({"state": null, "document": document, "items": []}))
-    }
-
-    pub(super) fn runtime_ui_command(&mut self, command: MenuCommand) -> Result<Value> {
-        let session = self
-            .play
-            .session
-            .as_mut()
-            .context("Start Play in a runtime UI scene")?;
-        let dimensions = session.dimensions();
-        let menu = session
-            .renderer
-            .menu_mut()
-            .context("This scene has no runtime UI")?;
-        menu.layout(dimensions, [0.0; 4])?;
-        let was_paused = menu.is_paused();
-        let handled = menu.command(command)?;
-        if let Some(input) = &mut session.input {
-            input.sync_menu(menu)?;
-        }
-        if was_paused != menu.is_paused() {
-            session.clock = None;
-            session.remainder = 0;
-        }
-        self.preview_pending = true;
-        let state = menu.snapshot();
-        session.collect_menu_input();
-        self.sync_play_audio();
-        Ok(json!({"handled": handled, "state": state}))
     }
 
     pub(super) fn change_game_view(&mut self, command: ViewCommand) -> Result<()> {
@@ -517,6 +574,9 @@ impl Editor {
         else {
             return;
         };
+        if self.session.project().scenes[session.scene].id != self.selected {
+            return;
+        }
         let Some(components) = session.renderer.runtime_components(entity) else {
             return;
         };
@@ -573,6 +633,7 @@ impl Editor {
             hash.finalize().to_hex().to_string()
         });
         let mut report = json!({
+            "scene": self.session.project().scenes[session.scene].id,
             "tick": session.tick,
             "vertices": frame.vertex_count(),
             "particles": frame.particle_count(),
@@ -585,6 +646,12 @@ impl Editor {
         });
         if let Some(events) = session.renderer.entity_animation_events() {
             report["entity_animation_events"] = serde_json::to_value(events)?;
+        }
+        if let Some(values) = session.renderer.gameplay_integer_snapshot() {
+            report["gameplay_integers"] = serde_json::to_value(values)?;
+        }
+        if let Some(values) = session.renderer.gameplay_values() {
+            report["gameplay_values"] = serde_json::to_value(&*values)?;
         }
         Ok(report)
     }
@@ -632,23 +699,23 @@ impl Editor {
                     .menu()
                     .is_some_and(zeph_ui::menu::Menu::captures_gameplay);
                 let navigation = session.renderer.has_navigation();
-                if navigation
-                    && !menu_had_input
-                    && response.clicked_by(egui::PointerButton::Secondary)
+                if std::mem::take(&mut session.focus_test_view)
+                    || (navigation
+                        && !menu_had_input
+                        && response.clicked_by(egui::PointerButton::Secondary))
                 {
                     response.request_focus();
                 }
-                let scroll_used =
-                    match input.sample(response, session.renderer.menu_mut(), dimensions) {
-                        Ok((changed, scroll_used)) => {
-                            self.preview_pending |= changed;
-                            scroll_used
-                        }
-                        Err(error) => {
-                            self.error = Some(format!("Game view: {error:#}"));
-                            false
-                        }
-                    };
+                let scroll_used = match input.sample(response, &mut session.renderer, dimensions) {
+                    Ok((changed, scroll_used)) => {
+                        self.preview_pending |= changed;
+                        scroll_used
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Game view: {error:#}"));
+                        false
+                    }
+                };
                 session.collect_menu_input();
                 if navigation
                     && response.hovered()
@@ -795,6 +862,25 @@ impl Editor {
     pub(super) fn fail_play(&mut self) {
         self.play.session = None;
         self.return_to_editing();
+    }
+
+    fn install_play_session(&mut self, mut session: Session) {
+        self.release_game_input();
+        self.play.audio.clear();
+        session.renderer.set_collider_debug(self.collider_view);
+        let project = self.session.project();
+        if self.render_state.is_some()
+            && session.ui_test.is_none()
+            && let Some(audio) = project.scenes[session.scene].audio()
+        {
+            self.play.audio.begin(project, audio, session.instance);
+        }
+        self.play.session = Some(session);
+        self.invalidate_motion_history();
+        self.preview_pending = true;
+        self.preview_ready = false;
+        self.error = None;
+        self.sync_play_audio();
     }
 
     fn return_to_editing(&mut self) {

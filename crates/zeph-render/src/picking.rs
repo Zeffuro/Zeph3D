@@ -6,7 +6,7 @@ use zeph_scene::EntityId;
 
 use crate::{materials::View, presenter::authored_indexed::AuthoredIndexed};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewportProjection {
     extent: Extent,
     clip: Mat4,
@@ -104,11 +104,17 @@ impl AuthoredGeometry {
         &'a self,
         extent: Extent,
         batch: &'a AuthoredIndexed,
+        flat: &'a [LightingVertex],
     ) -> Option<AuthoredPickFrame<'a>> {
         let view = self.view.filter(|view| view.extent == extent)?;
         Some(AuthoredPickFrame {
             geometry: self,
-            source: PickSource::Indexed(batch, self.hdr_view?),
+            source: PickSource::Hdr {
+                flat,
+                material: &[],
+                camera: self.hdr_view?,
+                indexed: Some(batch),
+            },
             view,
         })
     }
@@ -169,6 +175,7 @@ impl AuthoredGeometry {
                     flat,
                     material,
                     camera: self.hdr_view?,
+                    indexed: None,
                 },
                 None => PickSource::Clip(vertices),
             },
@@ -185,11 +192,11 @@ pub struct AuthoredPickFrame<'a> {
 
 enum PickSource<'a> {
     Clip(&'a [Vertex]),
-    Indexed(&'a AuthoredIndexed, View),
     Hdr {
         flat: &'a [LightingVertex],
         material: &'a [Vertex],
         camera: View,
+        indexed: Option<&'a AuthoredIndexed>,
     },
 }
 
@@ -200,25 +207,58 @@ impl<'a> AuthoredPickFrame<'a> {
 
     /// The cursor uses render pixels measured from the top left.
     pub fn pick(&self, cursor: [f64; 2]) -> Option<&'a str> {
-        if let PickSource::Indexed(batch, camera) = self.source {
-            return self
-                .geometry
-                .name(batch.pick(camera, self.view.extent, cursor)?);
-        }
-        let point = cursor_ndc(self.view.extent, cursor)?;
-        let mut best = 0.0;
+        self.geometry.name(self.pick_depth(cursor)?.0)
+    }
+
+    pub fn surface_hit(&self, cursor: [f64; 2]) -> Option<[f32; 3]> {
+        let (_, depth) = self.pick_depth(cursor)?;
+        let point = unproject(
+            self.view.clip.as_dmat4().inverse(),
+            cursor_ndc(self.view.extent, cursor)?,
+            f64::from(depth),
+        )?
+        .as_vec3();
+        point.is_finite().then(|| point.to_array())
+    }
+
+    fn pick_depth(&self, cursor: [f64; 2]) -> Option<(EntityId, f32)> {
         let mut selected = None;
+        self.visit_hits(cursor, |entity, depth| {
+            if selected.is_none_or(|(_, best)| depth > best) {
+                selected = Some((entity, depth));
+            }
+        })?;
+        selected
+    }
+
+    pub fn overlapping(&self, cursor: [f64; 2]) -> Vec<&'a str> {
+        let mut nearest = HashMap::<EntityId, f32>::new();
+        let _ = self.visit_hits(cursor, |entity, depth| {
+            let best = nearest.entry(entity).or_default();
+            *best = best.max(depth);
+        });
+        let mut hits: Vec<_> = nearest
+            .into_iter()
+            .filter_map(|(entity, depth)| Some((self.geometry.name(entity)?, depth)))
+            .collect();
+        hits.sort_unstable_by(|(left_id, left), (right_id, right)| {
+            right.total_cmp(left).then_with(|| left_id.cmp(right_id))
+        });
+        hits.into_iter().map(|(id, _)| id).collect()
+    }
+
+    fn visit_hits(&self, cursor: [f64; 2], mut hit: impl FnMut(EntityId, f32)) -> Option<()> {
+        let point = cursor_ndc(self.view.extent, cursor)?;
         for draw in &self.geometry.draws {
+            let mut best = 0.0;
             let mut record = |clip| {
                 if let Some(depth) = depth_at(clip, point)
                     && depth > best
                 {
                     best = depth;
-                    selected = Some(draw.entity);
                 }
             };
             match self.source {
-                PickSource::Indexed(..) => unreachable!("indexed pick handled above"),
                 PickSource::Clip(vertices) => {
                     for triangle in vertices[draw.flat.clone()].as_chunks::<3>().0 {
                         record(triangle.map(|vertex| Vec4::from_array(vertex.clip_position)));
@@ -228,6 +268,7 @@ impl<'a> AuthoredPickFrame<'a> {
                     flat,
                     material,
                     camera,
+                    ..
                 } => {
                     for triangle in flat[draw.flat.clone()].as_chunks::<3>().0 {
                         record(triangle.map(|vertex| {
@@ -243,8 +284,19 @@ impl<'a> AuthoredPickFrame<'a> {
                     }
                 }
             }
+            if best > 0.0 {
+                hit(draw.entity, best);
+            }
         }
-        self.geometry.ids.get(&selected?).map(String::as_str)
+        if let PickSource::Hdr {
+            camera,
+            indexed: Some(batch),
+            ..
+        } = self.source
+        {
+            batch.visit_hits(camera, self.view.extent, cursor, hit)?;
+        }
+        Some(())
     }
 
     /// Eligibility is evaluated after depth testing so a visible locked entity still occludes.
@@ -337,8 +389,14 @@ mod tests {
                     .project(pose.world.w_axis.truncate().to_array())
                     .context("pivot was clipped")?;
                 assert_eq!(frame.pick(pixel), Some(id), "pixel {pixel:?} in {extent:?}");
+                let hit = frame
+                    .surface_hit(pixel)
+                    .context("missing placement surface")?;
+                let projected = frame.view().project(hit).context("clipped placement hit")?;
+                assert!(DVec2::from_array(projected).distance(DVec2::from_array(pixel)) < 0.001);
             }
             assert_eq!(frame.pick([0.5, 0.5]), None);
+            assert_eq!(frame.surface_hit([0.5, 0.5]), None);
             assert_eq!(frame.pick([f64::from(extent.width), 0.0]), None);
             assert_eq!(frame.pick([f64::NAN, 1.0]), None);
             let displayed = frame.view().clip_from_world();
@@ -382,9 +440,11 @@ mod tests {
             .authored_pick_frame(SIZE)
             .context("missing pick frame")?;
         assert_eq!(frame.pick([480.0, 300.0]), Some("first"));
+        assert_eq!(frame.overlapping([480.0, 300.0]), ["first", "tie", "back"]);
         assert_eq!(frame.pick_if([480.0, 300.0], |id| id != "first"), None);
         assert_eq!(frame.pick([650.0, 300.0]), Some("back"));
         assert_eq!(frame.pick([900.0, 300.0]), None);
+        assert!(frame.overlapping([900.0, 300.0]).is_empty());
 
         scene.frame_at_current_pose(&project, Extent::default(), Duration::ZERO)?;
         assert!(scene.authored_pick_frame(SIZE).is_none());

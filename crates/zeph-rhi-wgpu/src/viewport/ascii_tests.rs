@@ -1,5 +1,10 @@
 use anyhow::Result;
-use zeph_rhi::{AlphaMode, Draw, Extent, Frame, Vertex, ascii};
+use zeph_rhi::{
+    AlphaMode, AntiAliasing, Draw, DrawTexture, Extent, Frame, Options, TextureFormat,
+    TextureUpload, Vertex, ascii,
+};
+
+use crate::WgpuOffscreen;
 
 use super::{WgpuViewport, temporal::tests::display};
 
@@ -110,5 +115,123 @@ fn live_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
         "draw"
     );
     assert_eq!(display(&viewport)?, ordinary);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native wgpu adapter with FXAA and 4x MSAA"]
+fn native_ascii_keeps_full_resolution_screen_overlays() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let extent = Extent {
+        width: 27,
+        height: 17,
+    };
+    let quad = |left: f32, top: f32, right: f32, bottom: f32, depth, color| {
+        [
+            [left, top],
+            [right, top],
+            [right, bottom],
+            [left, top],
+            [right, bottom],
+            [left, bottom],
+        ]
+        .map(|[x, y]| Vertex {
+            clip_position: [
+                2.0 * x / extent.width as f32 - 1.0,
+                1.0 - 2.0 * y / extent.height as f32,
+                depth,
+                1.0,
+            ],
+            color,
+            uv: [0.5; 2],
+            ..Vertex::default()
+        })
+    };
+    let vertices = [
+        quad(0.0, 0.0, 14.0, 17.0, 0.5, [1.0, 0.0, 0.0, 1.0]),
+        quad(2.0, 4.0, 15.0, 13.0, 0.8, [0.0, 0.0, 1.0, 1.0]),
+        quad(4.0, 6.0, 5.0, 12.0, 0.9, [0.0, 1.0, 0.0, 1.0]),
+        quad(8.0, 6.0, 9.0, 12.0, 0.95, [1.0, 1.0, 0.0, 1.0]),
+    ];
+    let render = |target: &mut WgpuOffscreen| -> Result<_> {
+        let atlas = target.upload_texture(TextureUpload {
+            extent: Extent {
+                width: 1,
+                height: 1,
+            },
+            format: TextureFormat::Rgba8Srgb,
+            mips: &[vec![255, 255, 255, 128]],
+        })?;
+        let draws = [
+            (None, AlphaMode::Opaque),
+            (Some(DrawTexture::ScreenOverlay(None)), AlphaMode::Opaque),
+            (
+                Some(DrawTexture::ScreenOverlay(Some(atlas))),
+                AlphaMode::Opaque,
+            ),
+            (
+                Some(DrawTexture::FilteredScreenOverlay(atlas)),
+                AlphaMode::Blend,
+            ),
+        ];
+        let draws = std::array::from_fn::<_, 4, _>(|index| Draw {
+            first_vertex: index as u32 * 6,
+            vertex_count: 6,
+            texture: draws[index].0,
+            alpha: draws[index].1,
+        });
+        let frame = Frame {
+            clear: [0.0, 0.0, 0.0, 1.0],
+            vertices: vertices.as_flattened(),
+            material_details: &[],
+            material_uvs: &[],
+            draws: &draws,
+            lighting: None,
+            visibility: None,
+        };
+        Ok((
+            target.draw_rgba8(frame)?,
+            target.draw_rgba8(Frame {
+                vertices: &vertices[0],
+                draws: &draws[..1],
+                ..frame
+            })?,
+        ))
+    };
+    for anti_aliasing in [AntiAliasing::Off, AntiAliasing::Fxaa, AntiAliasing::Msaa4x] {
+        let options = Options {
+            anti_aliasing,
+            validation: true,
+            ..Default::default()
+        };
+        let mut ordinary = WgpuOffscreen::new_with_options(extent, options)?;
+        assert_eq!(ordinary.anti_aliasing(), anti_aliasing);
+        let (ordinary, _) = render(&mut ordinary)?;
+        for source in [
+            ascii::Source::Color,
+            ascii::Source::Depth,
+            ascii::Source::Contour,
+        ] {
+            let mut glyphs = WgpuOffscreen::new_with_ascii_source(extent, options, source)?;
+            assert_eq!(glyphs.anti_aliasing(), anti_aliasing);
+            let (composed, world) = render(&mut glyphs)?;
+            for (index, rgba) in composed.as_chunks::<4>().0.iter().enumerate() {
+                let x = index as u32 % extent.width;
+                let y = index as u32 / extent.width;
+                let expected = if (2..15).contains(&x) && (4..13).contains(&y) {
+                    &ordinary
+                } else {
+                    &world
+                };
+                assert_eq!(
+                    rgba,
+                    &expected[index * 4..index * 4 + 4],
+                    "{source:?} {anti_aliasing:?} at {x},{y}"
+                );
+            }
+        }
+    }
     Ok(())
 }

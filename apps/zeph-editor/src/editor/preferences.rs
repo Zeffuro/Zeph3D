@@ -18,6 +18,30 @@ use super::viewport::ResolutionMode;
 const FILE: &str = ".zeph-editor-preferences.json";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: usize = 64 * 1024;
+pub(super) const DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS: u16 = 500;
+const MAX_SCRIPT_DIAGNOSTIC_DELAY_MS: u16 = 2000;
+
+fn default_bracket_colors(enabled: &bool) -> bool {
+    *enabled
+}
+
+fn default_script_diagnostic_delay(delay_ms: &u16) -> bool {
+    *delay_ms == DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ConsoleTimestamps {
+    #[default]
+    WallClock,
+    Elapsed,
+}
+
+impl ConsoleTimestamps {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -25,6 +49,22 @@ pub(super) struct Values {
     pub viewport_anti_aliasing: String,
     pub viewport_resolution: ResolutionMode,
     pub construction_grid: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lightweight_preview: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_indexed_drag: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_asset_drop_preview: bool,
+    #[serde(skip_serializing_if = "ConsoleTimestamps::is_default")]
+    pub console_timestamps: ConsoleTimestamps,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub search_double_shift: bool,
+    #[serde(skip_serializing_if = "default_script_diagnostic_delay")]
+    pub script_diagnostic_delay_ms: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rust_incremental: bool,
+    #[serde(skip_serializing_if = "default_bracket_colors")]
+    pub script_bracket_colors: bool,
     #[serde(skip_serializing_if = "super::appearance::Settings::is_default")]
     pub appearance: super::appearance::Settings,
     #[serde(deserialize_with = "unique_map")]
@@ -37,6 +77,14 @@ impl Default for Values {
             viewport_anti_aliasing: "off".to_owned(),
             viewport_resolution: ResolutionMode::default(),
             construction_grid: false,
+            lightweight_preview: false,
+            fast_indexed_drag: None,
+            hide_asset_drop_preview: false,
+            console_timestamps: ConsoleTimestamps::default(),
+            search_double_shift: false,
+            script_diagnostic_delay_ms: DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS,
+            rust_incremental: false,
+            script_bracket_colors: true,
             appearance: Default::default(),
             enabled_extensions: BTreeMap::new(),
         }
@@ -44,12 +92,20 @@ impl Default for Values {
 }
 
 impl Values {
+    pub fn fast_indexed_drag(&self) -> bool {
+        self.fast_indexed_drag.unwrap_or(self.lightweight_preview)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.viewport_anti_aliasing
                 .parse::<zeph_rhi::AntiAliasing>()
                 .is_ok(),
             "Unsupported viewport anti-aliasing setting"
+        );
+        ensure!(
+            self.script_diagnostic_delay_ms <= MAX_SCRIPT_DIAGNOSTIC_DELAY_MS,
+            "Script diagnostics delay must be 0–{MAX_SCRIPT_DIAGNOSTIC_DELAY_MS} ms"
         );
         Ok(())
     }

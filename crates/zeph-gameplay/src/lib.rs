@@ -7,11 +7,22 @@ mod dynamic;
 pub mod lane;
 mod logic;
 pub mod navigation;
+mod ui_widgets;
+mod values;
 
 use std::fmt;
 
 pub use abi::*;
 pub use logic::{INITIAL_POSITION, Logic};
+mod items;
+pub use items::{GameplayItem, GameplayItems, MAX_GAMEPLAY_ITEMS, MAX_GAMEPLAY_ITEMS_JSON_BYTES};
+pub use ui_widgets::{UiActivation, UiWidgetPatch, UiWidgetPatches, UiWidgetState, UiWidgetStates};
+
+pub use values::{
+    GAME_VARIABLE_PREFIX, GameplayNumber, GameplayNumberOperation, GameplayValue,
+    GameplayValueAction, MAX_GAMEPLAY_TEXT_BYTES, qualified_game_variables, valid_gameplay_name,
+    valid_gameplay_reference, valid_gameplay_text,
+};
 
 #[derive(Debug)]
 #[non_exhaustive]

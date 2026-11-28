@@ -1,19 +1,26 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
-use eframe::egui::{self, RichText};
+use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_editor::extensions::Registry;
 use zeph_render::editing::{EditCommand, EntityPropertyEdit, ReparentMode};
 use zeph_render::{Entity, EntityScene, MaterialLibrary, Project};
 
-use super::{ACCENT, DragUpdate, EntityEditor, InspectorEdit, InspectorMode, Tree};
-use crate::editor::theme;
+use super::{DragUpdate, EntityEditor, InspectorEdit, InspectorMode, Tree};
+use crate::editor::{
+    assets::AssetBrowser,
+    workbench_inspector::{
+        inspector_identity, inspector_toolbar, matches_property_filter as matches_filter,
+        property_row, property_section,
+    },
+};
 
 mod components;
 mod number_drag;
 #[cfg(test)]
 mod tests;
 mod transform;
+mod trigger_connections;
 mod visual;
 
 use number_drag::NumberDrag;
@@ -26,6 +33,7 @@ pub(super) struct Inspector {
     filter: String,
     visual: visual::VisualInspector,
     components: components::ComponentInspector,
+    triggers: trigger_connections::Draft,
     drag: Option<NumberDrag>,
     block_drag_until_release: bool,
     primary_press_frame: Option<u64>,
@@ -33,10 +41,21 @@ pub(super) struct Inspector {
 }
 
 pub(in crate::editor) struct InspectorAssets<'a> {
+    pub project: Option<&'a Project>,
+    pub project_root: Option<&'a Path>,
     pub meshes: &'a Arc<[AssetId]>,
+    pub scripts: Option<&'a Arc<[AssetId]>>,
+    pub plugins: Option<&'a Arc<[AssetId]>>,
+    pub script_details: Option<ScriptDetails<'a>>,
     pub materials: &'a MaterialLibrary,
     pub animation: Option<AnimationAssets<'a>>,
     pub extensions: Option<&'a Registry>,
+}
+
+pub(in crate::editor) struct ScriptDetails<'a> {
+    pub assets: &'a AssetBrowser,
+    pub luau_fault: Option<&'a str>,
+    pub wasm_fault: Option<&'a str>,
 }
 
 pub(in crate::editor) struct AnimationAssets<'a> {
@@ -47,7 +66,9 @@ pub(in crate::editor) struct AnimationAssets<'a> {
 
 struct SelectionView<'a> {
     scene: &'a str,
+    entity_drag_scope: Arc<()>,
     authored: &'a EntityScene,
+    tree: &'a Tree,
     active: &'a Entity,
     entities: Vec<&'a Entity>,
     linked: bool,
@@ -58,12 +79,14 @@ impl<'a> SelectionView<'a> {
         scene: &'a str,
         authored: &'a EntityScene,
         active: &'a Entity,
-        tree: &Tree,
+        tree: &'a Tree,
         selected: &[String],
     ) -> Option<Self> {
         Some(Self {
             scene,
+            entity_drag_scope: Arc::clone(&tree.drag_scope),
             authored,
+            tree,
             active,
             entities: selected
                 .iter()
@@ -71,6 +94,10 @@ impl<'a> SelectionView<'a> {
                 .collect::<Option<_>>()?,
             linked: authored.prefab_member(&active.id).is_some(),
         })
+    }
+
+    fn entity(&self, id: &str) -> Option<&'a Entity> {
+        self.tree.entity(self.authored, id)
     }
 
     fn edit(&self, property: EntityPropertyEdit) -> EditCommand {
@@ -104,66 +131,37 @@ impl EntityEditor {
         let Some(active) = self.selected().and_then(|id| self.tree.entity(scene, id)) else {
             return (false, None);
         };
-        let name = &active.name;
-        ui.add(egui::Label::new(RichText::new(name).heading()).truncate())
-            .on_hover_text(name);
-        ui.horizontal(|ui| {
-            let count = self.selection_count();
-            if count > 1 {
-                ui.weak(format!("{count} entities selected"))
-                    .on_hover_text(&active.id);
-            } else {
-                ui.add(
-                    egui::Label::new(RichText::new(&active.id).monospace().color(ACCENT))
-                        .truncate(),
-                )
-                .on_hover_text(&active.id);
-            }
-            if mode != InspectorMode::Idle {
-                ui.colored_label(theme::EDITING, "Preview");
-            }
-        });
+        let count = self.selection_count();
+        let summary = (count > 1).then(|| format!("{count} entities selected"));
+        inspector_identity(
+            ui,
+            &active.name,
+            &active.id,
+            &active.id,
+            summary.as_deref(),
+            mode != InspectorMode::Idle,
+        );
         let editable = editable && mode == InspectorMode::Idle;
         let selected = self
             .draft
             .as_ref()
             .map_or(&[][..], |draft| draft.selection.as_slice());
-        let available = ui.available_width();
-        let mut bounds = ui.available_rect_before_wrap();
-        let layout = if available >= 240.0 {
-            bounds.set_height(ui.spacing().interact_size.y);
-            egui::Layout::left_to_right(egui::Align::Center)
-        } else {
-            egui::Layout::top_down(egui::Align::Min)
-        };
-        let search_width = if layout.is_horizontal() {
-            available - 116.0
-        } else {
-            available
-        };
-        let edit = ui
-            .scope_builder(
-                egui::UiBuilder::new()
-                    .id_salt(("inspector-header", scene_id))
-                    .max_rect(bounds)
-                    .layout(layout),
-                |ui| {
-                    ui.add_enabled(
-                        editable,
-                        egui::TextEdit::singleline(&mut self.inspector.filter)
-                            .id_salt("inspector-search")
-                            .hint_text("Search properties")
-                            .desired_width(search_width),
-                    );
-                    ui.push_id((&active.id, selected), |ui| {
-                        self.inspector.components.picker(ui, editable, || {
-                            SelectionView::new(scene_id, scene, active, &self.tree, selected)
-                        })
+        let button_width = components::add_button_width(ui);
+        let edit = inspector_toolbar(
+            ui,
+            ("inspector-header", scene_id),
+            &mut self.inspector.filter,
+            editable,
+            button_width,
+            |ui| {
+                ui.push_id((&active.id, selected), |ui| {
+                    self.inspector.components.picker(ui, editable, || {
+                        SelectionView::new(scene_id, scene, active, &self.tree, selected)
                     })
-                    .inner
-                },
-            )
-            .inner;
+                })
+                .inner
+            },
+        );
         (true, edit)
     }
 
@@ -183,6 +181,14 @@ impl EntityEditor {
                 "color",
             ],
         )
+    }
+
+    pub fn searching_properties(&self) -> bool {
+        !self.inspector.filter.trim().is_empty()
+    }
+
+    pub fn matches_property(&self, labels: &[&str]) -> bool {
+        matches_filter(&self.inspector.filter.to_lowercase(), labels)
     }
 
     pub fn inspector(
@@ -235,16 +241,16 @@ impl EntityEditor {
         let event = ui
             .push_id((scene_id, &active.id, &draft.selection), |ui| {
                 let mut command = None;
-                let filter = self.inspector.filter.trim().to_ascii_lowercase();
+                let filter = self.inspector.filter.trim().to_lowercase();
 
-                if matches_filter(&filter, &["transform", "translation", "rotation", "scale"]) {
-                    command = section(ui, "Transform", |ui| {
+                if transform::matches_transform(&filter) {
+                    command = section(ui, &filter, "Transform", |ui| {
                         self.inspector
                             .transform(ui, &filter, &selection, &draft.transform, mode)
                     });
                 }
                 if matches_filter(&filter, &["entity", "name", "parent", "delete"]) {
-                    let identity = section(ui, "Entity", |ui| {
+                    let identity = section(ui, &filter, "Entity", |ui| {
                         ui.add_enabled_ui(!previewing, |ui| {
                             identity(
                                 ui,
@@ -260,35 +266,24 @@ impl EntityEditor {
                     });
                     command = identity.or(command);
                 }
-                if matches_filter(
-                    &filter,
-                    &[
-                        "visual",
-                        "cube",
-                        "mesh",
-                        "asset",
-                        "material",
-                        "skinned",
-                        "animation playback",
-                        "clip",
-                        "blend weight",
-                        "speed",
-                        "loop clips",
-                        "animation markers",
-                        "particle burst",
-                    ],
-                ) {
-                    let visual = section(ui, "Visual", |ui| {
+                let visual_fields = visual::Fields::matching(&filter, &selection, &assets);
+                if visual_fields.any() {
+                    let visual = section(ui, &filter, "Visual", |ui| {
                         ui.add_enabled_ui(!previewing, |ui| {
-                            self.inspector
-                                .visual
-                                .show(ui, &selection, &assets, previewing)
+                            self.inspector.visual.show(
+                                ui,
+                                &selection,
+                                &assets,
+                                visual_fields,
+                                previewing,
+                            )
                         })
                         .inner
                     });
                     command = visual.or(command);
                 }
-                self.inspector
+                let components = self
+                    .inspector
                     .components
                     .show(
                         ui,
@@ -298,7 +293,31 @@ impl EntityEditor {
                         mode,
                         &mut self.inspector.drag,
                     )
-                    .or(command)
+                    .or(command);
+                let triggers = matches_filter(
+                    &filter,
+                    &[
+                        "trigger",
+                        "trigger events",
+                        "connections",
+                        "entered",
+                        "exited",
+                        "interact",
+                        "variable",
+                        "action",
+                    ],
+                )
+                .then(|| {
+                    self.inspector.triggers.show(
+                        ui,
+                        &selection,
+                        assets.project,
+                        &filter,
+                        previewing,
+                    )
+                })
+                .flatten();
+                triggers.or(components)
             })
             .inner;
         if !matches!(
@@ -318,6 +337,7 @@ impl Inspector {
     pub(super) fn clear_edit(&mut self) {
         self.visual.clear_edit();
         self.components = Default::default();
+        self.triggers = Default::default();
         self.cancel_drag();
         self.invalid_number = None;
     }
@@ -327,22 +347,13 @@ impl Inspector {
     }
 }
 
-fn matches_filter(filter: &str, labels: &[&str]) -> bool {
-    labels.iter().any(|label| label.contains(filter))
-}
-
 fn section<T>(
     ui: &mut egui::Ui,
+    filter: &str,
     title: &str,
     contents: impl FnOnce(&mut egui::Ui) -> Option<T>,
 ) -> Option<T> {
-    let response = egui::CollapsingHeader::new(title)
-        .default_open(true)
-        .show(ui, contents);
-    if response.header_response.changed() {
-        return None;
-    }
-    response.body_returned.flatten()
+    property_section(ui, title, true, !filter.is_empty(), contents).flatten()
 }
 
 fn identity(
@@ -368,49 +379,55 @@ fn identity(
             draft_name
         };
         let placeholder = if mixed { "Mixed values" } else { "" };
-        ui.label("Name");
-        let response = ui.add(egui::TextEdit::singleline(name).hint_text(placeholder));
-        let changed = if mixed {
-            !name.is_empty()
-        } else {
-            *name != active.name
-        };
-        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let rename = ui
-            .horizontal(|ui| {
-                let rename = ui
-                    .add_enabled(changed, egui::Button::new("Rename"))
-                    .clicked();
-                if ui
-                    .add_enabled(changed, egui::Button::new("Revert"))
-                    .clicked()
-                {
-                    if mixed {
-                        name.clear();
-                    } else {
-                        name.clone_from(&active.name);
+        command = property_row(ui, "Name", |ui, label| {
+            let response = ui
+                .add(egui::TextEdit::singleline(name).hint_text(placeholder))
+                .labelled_by(label);
+            let changed = if mixed {
+                !name.is_empty()
+            } else {
+                *name != active.name
+            };
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let rename = ui
+                .horizontal(|ui| {
+                    let rename = ui
+                        .add_enabled(changed, egui::Button::new("Rename"))
+                        .clicked();
+                    if ui
+                        .add_enabled(changed, egui::Button::new("Revert"))
+                        .clicked()
+                    {
+                        if mixed {
+                            name.clear();
+                        } else {
+                            name.clone_from(&active.name);
+                        }
                     }
-                }
-                rename
+                    rename
+                })
+                .inner;
+            (changed && (rename || enter)).then(|| {
+                selection.edit(EntityPropertyEdit::Name {
+                    value: name.clone(),
+                })
             })
-            .inner;
-        if changed && (rename || enter) {
-            command = Some(selection.edit(EntityPropertyEdit::Name {
-                value: name.clone(),
-            }));
-        }
+        });
     }
     if selection.entities.len() == 1 {
         let node = tree.index(&active.id)?;
         if matches_filter(filter, &["entity", "parent"]) {
-            ui.label("Parent");
-            let parent = ui.add_enabled_ui(!selection.linked, |ui| {
-                choose_parent(ui, tree, node, active)
+            let parent = property_row(ui, "Parent", |ui, label| {
+                let options = ui.add_enabled_ui(!selection.linked, |ui| {
+                    choose_parent(ui, tree, node, active, label)
+                });
+                options.response.on_disabled_hover_text(
+                    "Detach the prefab before reparenting a linked entity.",
+                );
+                options.inner
             });
-            parent
-                .response
-                .on_disabled_hover_text("Detach the prefab before reparenting a linked entity.");
-            if let Some((parent, mode)) = parent.inner {
+            if let Some((parent, mode)) = parent {
                 command = Some(EditCommand::ReparentEntity {
                     scene: selection.scene.to_owned(),
                     entity: active.id.clone(),
@@ -446,6 +463,7 @@ fn choose_parent(
     tree: &Tree,
     node: usize,
     entity: &Entity,
+    label: egui::Id,
 ) -> Option<(Option<String>, ReparentMode)> {
     let current = entity.parent.as_deref();
     let current_name = tree.parent(node).map_or("Root", |parent| tree.name(parent));
@@ -461,7 +479,9 @@ fn choose_parent(
                         .on_hover_text(id);
                 }
             }
-        });
+        })
+        .response
+        .labelled_by(label);
     let mode_id = ui.make_persistent_id("reparent-mode");
     let mut mode = ui
         .data(|data| data.get_temp::<ReparentMode>(mode_id))

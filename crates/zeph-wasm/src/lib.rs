@@ -1,12 +1,18 @@
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use wasmtime::{
     Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
 };
 use zeph_asset::MAX_WASM_PLUGIN_BYTES;
+use zeph_gameplay::{GameplayValue, UiActivation, UiWidgetPatches, UiWidgetStates};
 
+mod gameplay;
 mod imports;
+mod properties;
+mod ui_widgets;
+
+pub use properties::PropertyValue;
 
 const FUEL: u64 = 20_000;
 const MEMORY_BYTES: usize = 2 * 1024 * 1024;
@@ -55,19 +61,57 @@ impl PluginEngine {
             .map_err(|error| guest_error("compile Wasm plugin", error))?;
         let mut linker = Linker::new(&self.0);
         imports::link(&mut linker)?;
+        properties::link(&mut linker)?;
+        let uses_gameplay = module
+            .imports()
+            .any(|import| import.module() == gameplay::NAMESPACE);
+        if uses_gameplay {
+            gameplay::link(&mut linker)?;
+        }
+        let uses_ui = module
+            .imports()
+            .any(|import| import.module() == ui_widgets::NAMESPACE);
+        if uses_ui {
+            ui_widgets::link(&mut linker)?;
+        }
+        let uses_ui_events = module.imports().any(|import| {
+            import.module() == ui_widgets::NAMESPACE
+                && matches!(import.name(), "event_count" | "read_event_name")
+        });
         let instance = linker
             .instantiate_pre(&module)
             .map_err(|error| guest_error("link Wasm plugin", error))?;
-        Ok(PluginModule(instance))
+        Ok(PluginModule {
+            instance,
+            uses_gameplay,
+            uses_ui,
+            uses_ui_events,
+        })
     }
 }
 
-pub struct PluginModule(InstancePre<Host>);
+pub struct PluginModule {
+    instance: InstancePre<Host>,
+    uses_gameplay: bool,
+    uses_ui: bool,
+    uses_ui_events: bool,
+}
 
 impl PluginModule {
     pub fn instantiate(&self, capabilities: Capabilities) -> Result<Plugin> {
+        self.instantiate_with_properties(capabilities, None)
+    }
+
+    pub fn instantiate_with_properties(
+        &self,
+        capabilities: Capabilities,
+        properties: Option<BTreeMap<String, PropertyValue>>,
+    ) -> Result<Plugin> {
+        if let Some(properties) = &properties {
+            properties::validate(properties)?;
+        }
         let mut store = Store::new(
-            self.0.module().engine(),
+            self.instance.module().engine(),
             Host {
                 limits: StoreLimitsBuilder::new()
                     .memory_size(MEMORY_BYTES)
@@ -78,15 +122,21 @@ impl PluginModule {
                     .trap_on_grow_failure(true)
                     .build(),
                 capabilities,
+                properties,
                 actors: Vec::new(),
                 commands: Vec::new(),
+                scene_values: None,
+                gameplay_writes: BTreeMap::new(),
+                ui_widgets: None,
+                ui_events: Vec::new(),
+                ui_writes: UiWidgetPatches::new(),
                 updating: false,
             },
         );
         store.limiter(|host| &mut host.limits);
         store.set_fuel(FUEL)?;
         let instance = self
-            .0
+            .instance
             .instantiate(&mut store)
             .map_err(|error| guest_error("start Wasm plugin", error))?;
         let abi_version = instance
@@ -105,6 +155,9 @@ impl PluginModule {
         Ok(Plugin {
             store,
             update,
+            uses_gameplay: self.uses_gameplay,
+            uses_ui: self.uses_ui,
+            uses_ui_events: self.uses_ui_events,
             faulted: false,
         })
     }
@@ -113,6 +166,9 @@ impl PluginModule {
 pub struct Plugin {
     store: Store<Host>,
     update: TypedFunc<i64, ()>,
+    uses_gameplay: bool,
+    uses_ui: bool,
+    uses_ui_events: bool,
     faulted: bool,
 }
 
@@ -127,6 +183,53 @@ impl Plugin {
     }
 
     pub fn step(&mut self, tick: u64, actors: &[Actor]) -> Result<&[Command]> {
+        Ok(&self.step_inner(tick, actors, None, None, &[])?.commands)
+    }
+
+    pub fn step_with_gameplay(
+        &mut self,
+        tick: u64,
+        actors: &[Actor],
+        values: &mut BTreeMap<String, GameplayValue>,
+    ) -> Result<(&[Command], BTreeMap<String, GameplayValue>)> {
+        let host = self.step_inner(tick, actors, Some(values), None, &[])?;
+        Ok((&host.commands, std::mem::take(&mut host.gameplay_writes)))
+    }
+
+    pub fn step_with_gameplay_ui(
+        &mut self,
+        tick: u64,
+        actors: &[Actor],
+        values: &mut BTreeMap<String, GameplayValue>,
+        ui: &mut UiWidgetStates,
+    ) -> Result<(&[Command], BTreeMap<String, GameplayValue>, UiWidgetPatches)> {
+        self.step_with_ui_events(tick, actors, values, ui, &[])
+    }
+
+    pub fn step_with_ui_events(
+        &mut self,
+        tick: u64,
+        actors: &[Actor],
+        values: &mut BTreeMap<String, GameplayValue>,
+        ui: &mut UiWidgetStates,
+        events: &[UiActivation],
+    ) -> Result<(&[Command], BTreeMap<String, GameplayValue>, UiWidgetPatches)> {
+        let host = self.step_inner(tick, actors, Some(values), Some(ui), events)?;
+        Ok((
+            &host.commands,
+            std::mem::take(&mut host.gameplay_writes),
+            std::mem::take(&mut host.ui_writes),
+        ))
+    }
+
+    fn step_inner(
+        &mut self,
+        tick: u64,
+        actors: &[Actor],
+        mut values: Option<&mut BTreeMap<String, GameplayValue>>,
+        mut ui: Option<&mut UiWidgetStates>,
+        events: &[UiActivation],
+    ) -> Result<&mut Host> {
         ensure!(!self.faulted, "Wasm plugin instance faulted");
         ensure!(actors.len() <= MAX_ACTORS, "too many Wasm plugin actors");
         let tick = i64::try_from(tick).context("Wasm plugin tick exceeds ABI range")?;
@@ -146,26 +249,50 @@ impl Plugin {
         let host = self.store.data_mut();
         host.actors.extend_from_slice(actors);
         host.commands.clear();
+        if self.uses_gameplay {
+            host.scene_values = values.as_deref_mut().map(std::mem::take);
+        }
+        if self.uses_ui {
+            host.ui_widgets = ui.as_deref_mut().map(std::mem::take);
+        }
+        if self.uses_ui_events {
+            host.ui_events.extend_from_slice(events);
+        }
         host.updating = true;
         let result = self.update.call(&mut self.store, tick);
         let host = self.store.data_mut();
         host.updating = false;
         host.actors.clear();
+        host.ui_events.clear();
+        if let Some(scene_values) = host.scene_values.take() {
+            *values.expect("scene variable storage was moved into the host") = scene_values;
+        }
+        if let Some(widgets) = host.ui_widgets.take() {
+            *ui.expect("UI widget storage was moved into the host") = widgets;
+        }
         if let Err(error) = result {
             host.commands.clear();
+            host.gameplay_writes.clear();
+            host.ui_writes.clear();
             // A trapped guest may have changed its own memory or globals.
             self.faulted = true;
             return Err(guest_error("update Wasm plugin", error));
         }
-        Ok(&host.commands)
+        Ok(host)
     }
 }
 
 struct Host {
     limits: StoreLimits,
     capabilities: Capabilities,
+    properties: Option<BTreeMap<String, PropertyValue>>,
     actors: Vec<Actor>,
     commands: Vec<Command>,
+    scene_values: Option<BTreeMap<String, GameplayValue>>,
+    gameplay_writes: BTreeMap<String, GameplayValue>,
+    ui_widgets: Option<UiWidgetStates>,
+    ui_events: Vec<UiActivation>,
+    ui_writes: UiWidgetPatches,
     updating: bool,
 }
 

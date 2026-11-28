@@ -77,7 +77,7 @@ impl Editor {
             ui.heading("Migrate component schemas");
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 for step in dialog.migration.steps() {
-                    ui.label(format!("{} · v{} → v{} · {} upgrades", step.component, step.from_version, step.to_version, step.upgraded()));
+                    ui.label(format!("{}, v{} → v{}, {} upgrades", step.component, step.from_version, step.to_version, step.upgraded()));
                     if step.upgraded() > 0 {
                         ui.weak(format!("{} scene entities, {} prefab entities, {} instance overrides, {} recipe overrides", step.scene_entities, step.prefab_entities, step.instance_overrides, step.recipe_overrides));
                     }

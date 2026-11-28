@@ -3,6 +3,14 @@ use std::{env, error::Error, process::Command};
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=RUSTC");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Vulkan adapter discovery in wgpu's debug build can exceed the linker default.
+        match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => println!("cargo:rustc-link-arg-bin=zeph-player=/STACK:4194304"),
+            Ok("gnu") => println!("cargo:rustc-link-arg-bin=zeph-player=-Wl,--stack,4194304"),
+            _ => {}
+        }
+    }
     let rustc = Command::new(env::var_os("RUSTC").ok_or("Cargo omitted RUSTC")?)
         .arg("--version")
         .output()?;

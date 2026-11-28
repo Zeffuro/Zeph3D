@@ -42,7 +42,9 @@ impl TranslationFill {
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Indexed visibility translation shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("translation.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../shaders/visibility/translation.wgsl").into(),
+            ),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Translate indexed visibility candidates"),

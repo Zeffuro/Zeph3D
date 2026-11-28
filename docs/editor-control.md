@@ -1,0 +1,186 @@
+# Editor automation
+
+An AI assistant or local integration can inspect and edit a project in the visible Zeph3D editor. The same typed edits also work in windowless sessions and batch jobs.
+
+[Documentation](README.md) · [Zeph3D](../README.md)
+
+## Type commands in the editor
+
+Open **Console** and enter `help` in the command field. Try `scenes workshop`, `scene entity-workshop`, `entities beacon`, `select beacon`, and `frame`. The entity list links to the matching objects. Enter runs the command, and Up and Down recall commands during the current session.
+
+Type part of a command or entity name for suggestions. **Tab** fills the first suggestion, and clicking a suggestion fills that choice. **Escape** dismisses the list. Use `clear` or `cls` to clear messages.
+
+Move the selection with `move 1 0 0`, rotate it with `rotate y 45`, or scale it with `scale 1.5` or `scale 1 2 1`. These commands use the viewport's active space, pivot, and snap settings. Add `@entity-id` before the numbers or axis to edit a different object while keeping your selection. For example, `move @beacon 1 0 0` moves `beacon` using its own transform and pivot. Use `set translation.x 4` for a local coordinate, `set name Ridge Beacon` for a name, or `set zeph/visual-offset.x 2` for a component field. Component and visual values accept JSON, including `null` to reset a component field or clear the visual.
+
+Use `actions <filter>` to find editor and enabled extension action IDs. Type an ID to open its usual controls or run an action that takes no arguments. Use `edit <action-id> {arguments}` to submit explicit authoring arguments through the same schema used in Find Action. For example, `edit set_scene_title {"scene":"main","title":"Arrival"}` changes the title of the scene with ID `main`. For Play, use `play`, `pause`, `step` or `stop`. Authoring actions use the editor's normal validation and Undo.
+
+## Control a visible editor
+
+Have the client launch `zeph-editor --control-live PROJECT` with stdin and stdout connected to the client. Pass a project directory or manifest as `PROJECT`. The window stays available for ordinary editing while the client reads state, opens panels, selects objects, edits, and runs Play. To enable the connection for a project you already opened through the shortcut, reopen it through the client. The connection uses the launched process's local pipes.
+
+Send one JSON object per line and read one response per request. Each request carries a protocol version and an ID. The response echoes the ID and contains a `result` or `error`. For example, when launching the Showcase:
+
+```jsonl
+{"version":1,"id":1,"command":{"kind":"inspect"}}
+{"version":1,"id":2,"command":{"kind":"actions"}}
+{"version":1,"id":3,"command":{"kind":"select_scene","scene":"entity-workshop"}}
+{"version":1,"id":4,"command":{"kind":"select_entity","entity":"beacon"}}
+{"version":1,"id":5,"command":{"kind":"activate_panel","panel":"inspector"}}
+```
+
+Start with `inspect` to discover scene and entity IDs and `actions` to list actions and their availability. Send authored edits through `invoke` with the matching action ID and edit object. Changes go through editor validation and history, so you can inspect them in the viewport or Undo them. Use the editor's Save command when you want to write them to the project.
+
+## Apply a batch with zeph-edit
+
+Save the commands in a JSON file and run `zeph-edit apply PROJECT COMMANDS.json --output MANIFEST.json`.
+
+```json
+[
+  {
+    "command": "set_entity_transform",
+    "scene": "entity-workshop",
+    "entity": "beacon",
+    "transform": { "translation": [0, 0.8, 0], "scale": [0.62, 0.62, 0.62] }
+  }
+]
+```
+
+## Windowless control and command reference
+
+Launch `zeph-editor --control-stdio PROJECT` for a windowless session using the same protocol. The examples below show the contents of the request's `command` field.
+
+Use `{"kind":"set_motion_vectors","enabled":true}` to toggle the motion diagnostic. `inspect` reports `viewport.motion_vectors_requested` and the live `viewport.motion_vectors` sample when available. Indexed HDR scenes report `indexed_candidates` and `indexed_template_indices` in the sample.
+
+Use `{"kind":"set_anti_aliasing","mode":"taa"}` to select Temporal AA. The live `viewport.temporal_aa_samples` reports the accumulated sequence length when supported. Select `off`, `fxaa`, or `msaa4x` to resume the usual viewport mode.
+
+Set **Viewport resolution** in **Editor Preferences** to Adaptive to reduce render size in smaller docks. The same workspace setting is available through `{"kind":"set_viewport_resolution","mode":"adaptive"}` or `"mode":"fixed"`. In `inspect`, `viewport.width` and `viewport.height` are the coordinate bounds for input. `viewport.render_width` and `viewport.render_height` report the texture size once the live viewport exists.
+
+Use `{"kind":"set_ascii_view","enabled":true,"source":"depth"}` to show depth glyphs. Omit `source` to use color. `inspect` reports `viewport.ascii_view` and `viewport.ascii_source`.
+
+Use `{"kind":"preview_demo_conversion","scene":"hierarchy","tick":30}` to review a proposed conversion. Apply it through `invoke` with action `convert_demo_geometry` and edit `{"command":"convert_demo_geometry","scene":"hierarchy","tick":30}`. The same edit works in a `zeph-edit apply` command array.
+
+Use `inspect_recipe_packages` for installed versions and `preview_recipe_package` with a `package` object to validate one manifest. `preview_recipe_package_file` accepts a `path` relative to the project. Invoke `install_recipe_package` with the typed `{"command":"install_recipe_package","package":…}` edit to install or upgrade one package. For a coordinated upgrade, `preview_recipe_package_files` and `install_recipe_package_files` take a `paths` array. Use `preview_recipe_packages` with a `packages` array or invoke `install_recipe_packages` with the matching edit to submit manifests directly. `zeph-edit apply` accepts both edit forms and can open a project directory or a saved manifest.
+
+On HDR scenes, invoke `set_ambient_occlusion` with a `scene` and an `ambient_occlusion` object containing `enabled`, `radius` and `intensity`. Use null to remove the settings. Send `set_lighting_preview` with `view` set to `ambient_occlusion` or `linear_depth` and an `enabled` flag to toggle diagnostics.
+
+Invoke `set_height_fog` with a `scene` and `height_fog` settings containing `enabled`, `color`, `density`, `base_height` and `half_height`, or null to remove them. Use `set_fog_preview` to toggle the fog-factor diagnostic.
+
+Invoke `set_shadow_cascades` with a `scene` and `shadow_cascades` settings containing `enabled`, `split_depth`, `blend_width` and `far_depth`, or null to restore the single shadow map. Pass `shadow_cascades` or `shadow` to `set_lighting_preview` for the diagnostic views.
+
+Use `inspect_materials` to list authored materials. The `set_entity_property` action accepts a Visual edit with `value:{"type":"mesh","asset":"mesh/material-swatch","material":"swatch-both"}`. Omit `material` to use the materials stored in the cooked mesh.
+
+```jsonl
+{"version":1,"id":1,"command":{"kind":"select_scene","scene":"entity-workshop"}}
+{"version":1,"id":2,"command":{"kind":"select_entity","entity":"beacon"}}
+{"version":1,"id":3,"command":{"kind":"inspect"}}
+{"version":1,"id":4,"command":{"kind":"actions"}}
+```
+
+Use `invoke` with an action ID and optional typed `edit` arguments, or use `begin_edit`, `preview_edit` with an `edits` array, `commit_edit`, and `cancel_edit` for a gesture. Use `pick` with a `cursor` in render pixels. A live pick requires a current viewport frame. Layout controls include `set_panel`, `focus_viewport`, `reset_layout`, and `save_layout`.
+
+Use `set_transform_settings` followed by `transform_selection` to apply the same pivot, axis and snap rules as the viewport. The `navigate` command accepts camera operations such as `{"operation":"frame_selection"}` and `{"operation":"axis_view","view":"top"}`. The current alignment appears in `viewport.camera.axis_view` in `inspect`. Use `save_as` and `open_document` for document changes. An open request with unsaved edits requires an explicit `unsaved` choice of `"save"` or `"discard"`.
+
+Use `{"kind":"set_construction_grid","enabled":true}` to toggle the grid for the workspace. `inspect` reports its setting in `viewport.construction_grid` and the current plane in `viewport.grid_plane`.
+
+Use the `set_entity_property` action to assign one property to an explicit list of entities. For example, a local X edit uses `"property":{"field":"transform","property":"translation","axis":"x","value":1.25}` in the edit command.
+
+Use `inspect_components` to read registered types, schema versions, field ranges, and defaults. Set a component field with `"property":{"field":"component","component":"zeph/visual-offset","property":"x","value":1.75}`. Use `null` to reset the field, or `"property":{"field":"component_presence","component":"zeph/visual-offset","present":true}` to attach the component. Unavailable component data survives Save As. Required unavailable types prevent Play and export until the type is supported or the component is removed.
+
+Use `"property":{"field":"component_fields","component":"zeph/visual-offset","fields":{"x":null,"y":1.25}}` to edit several fields as one action. Omitted fields keep their values. The editor and `zeph-edit apply` validate every selected entity before committing.
+
+Shared Visual v2 uses `source_entity` for a scene entity ID and `mesh_asset` for a cooked `mesh/` asset ID. The property action also accepts the v1 names `entity` and `mesh`. Pass `null` to clear either reference.
+
+Use `preview_component_migration` to get an upgrade summary and a preview token. Pass its `revision` and `preview` values with an `output` path to `write_component_migration` to create the new manifest. Use `cancel_component_migration` to close the editor dialog.
+
+Use `select_scene`, `close_scene_tab`, and `move_scene_tab` to manage scene tabs. The move takes a scene ID in `scene` and a zero-based destination `index`. The `inspect` response includes their order. Use `inspect_prefabs` with an optional `prefab` ID to read its source, or omit the ID to list definitions and active scene instances. The result includes resolved member IDs. Use `select_prefab` to choose a definition in the dock. The action catalog includes scene creation, prefab capture, definition edits, instantiation, revert, apply, and detach.
+
+Use `inspect_recipes` with an optional `recipe` ID to read recipe parameters and dependencies. Send `preview_recipe` with a `request` containing `recipe`, `scene`, `instance`, and optional `parent`, `transform`, `mode`, and `parameters`. The mode is `linked` or `detached`. For `preview_recipe_refresh`, supply `scene`, `instance`, and an optional replacement `parameters` map. Use `inspect_recipe_preview`, `apply_recipe_preview`, or `cancel_recipe_preview` to manage the staged result. The action catalog also exposes `define_recipe`, `apply_recipe`, and `refresh_recipe`.
+
+Send `{"kind":"play","command":{"operation":"start"}}` to start play. The same command accepts `pause`, `resume`, `step`, `advance` with `ticks`, and `stop`. The windowless session advances through explicit steps while paused. Use `inspect_play_frame` to sample projected geometry and read `indexed_instance_pose_hash` for indexed scenes. Use `game_view` for runtime camera changes.
+
+Use `{"kind":"inspect_play_audio"}` to read the live audio state, applied emitter position, and device frame count. While `pending` is true, the last applied sample may precede the requested transport change. Send `{"kind":"set_play_audio_muted","muted":true}` to mute Play audio. Windowless editor control opens no audio device.
+
+While paused, send `{"kind":"inspect_play_positions"}` to review changed local positions by entity ID. Pass the returned `sample` and the desired entity IDs in `{"kind":"apply_play_positions","sample":"SAMPLE","entities":["actor"]}`. A stale sample requires a fresh inspection. Successful apply returns to Edit.
+
+Use `activate_panel` with `panel:"input"` to show the input dock. `inspect_game_input` returns the project map, pending actions and the previous fixed tick. Send `game_input` with an `event` such as `{"type":"button","device":{"kind":"keyboard","id":200},"control":{"keyboard":"d"},"pressed":true}`. Use `set_input_map` through the action registry to change the project map. The `apply_input_preset` command accepts `all_devices`, `keyboard`, `gamepad` or `touch` in its `preset` field. The standalone player accepts `--scene input-workshop --input-replay TRACE.json` with a `ticks` count and an ordered `events` array of `{tick,event}` entries. Add `--capture FILE.png` to render the resulting pose.
+
+Add `--record-action-replay ACTIONS.json` when running a physical input trace to save its resolved action frames. Play the recording with `--input-replay ACTIONS.json` in the same scene. The recording uses the original action values after bindings change and retains ordered navigation commands.
+
+To record directly in the editor, select an action-input scene and open **Project → Input Map → Record Play**. Stop Play, enter a new filename in the Input dock, then select **Save replay**. The player opens it with the same `--input-replay` option. Direct control uses `play` with `operation:"start_recording"`, followed by `save_play_recording` after Stop.
+
+To record a standalone run, launch an action-input scene with `--scene character-course --record-action-replay ACTIONS.json` and close its window normally to save. Launch the same scene with `--input-replay ACTIONS.json` to replay it.
+
+For `character-course`, `inspect_play_frame` includes the actor, ground, camera, and checkpoint state. The same replay format drives the standalone player, which prints a `Character` snapshot. Invoke `set_character` with a scene ID and the desired `character` settings from `inspect` to edit the authored configuration.
+
+Define collision layers in **Project Settings → Collision Layers**. Under **Character**, assign memberships to boxes and terrain in **World colliders**. The **Motor → Collision mask** selects surfaces the capsule can stand on or hit. **Camera rig → Obstruction mask** selects surfaces that can push the camera closer. The Showcase course assigns the wall behind the spawn to the camera alone. A custom selection with every checkbox clear matches no layers.
+
+For ability trials, `inspect_play_frame` and the standalone `Character` snapshot include target health, cooldown, result, and restart count. Set the trial's `delivery` to `{"kind":"projectile","speed":9.0}` through `set_character` to make a Ray ability travel. The snapshot reports active positions under `projectiles` and the latest termination tick under `last_impact_tick`. Use `set_input_map` to edit the `ability` and `reset` actions.
+
+For `navigation-course`, invoke `set_navigation` with the scene ID and the desired `navigation` settings from `inspect`. During Play, send `navigation_order` with a `command` such as `{"type":"select_all"}` or `{"type":"move","destination":{"x":12,"z":7},"queued":false}`. The command also accepts `select` by authored IDs, `cancel`, and `set_unit_enabled`. Use `navigation_pointer` with a render-pixel `position` and an `intent` of `{"type":"select","additive":false}` or `{"type":"move","queued":false}`. The `navigation` snapshot in `inspect_play_frame` lists units, routes, selection, and rejected moves. For standalone replay, include the board's authored `seed` and wrap each typed order as `{"tick":0,"event":{"navigation":{"type":"select_all"}}}`. The player prints the final `Navigation` snapshot.
+
+**Crowd Navigation Passing Bay** demonstrates exclusive cells and passing on flat or baked RTS boards. In Play, send the west unit toward the east unit's cell `(7, 1)`, then send the east unit toward `(1, 1)`. The first unit backs into the bay so the opposing unit can pass. Toggle the feature under **Inspector → Navigation board → Crowd avoidance** or set `crowd_avoidance` through `set_navigation`. The Play snapshot reports whether units are waiting and which cells they reserved.
+
+For `lane-battle`, use the same commands to author the nested `navigation.lane` settings and move the hero. Send `game_input` for the bound ability and restart actions. Replay files can mix those input events with typed navigation orders. The `navigation.lane` snapshot includes hero health, energy, cooldown, objective health, wave count, result, and each unit's gameplay visibility. Combat controls wave-unit selection eligibility and lifetimes.
+
+**Lane Battle with Crowd Avoidance** enables the same **Crowd avoidance** setting for lane waves. A claimed spawn cell defers its unit until a later wave. Move the hero into an incoming spawn lane to see a unit wait, then clear the cell. The Play snapshot reports deferred spawns with the lane state.
+
+For `duel-lab`, `set_duel` applies the scene's authored `duel` settings from `inspect`. Send `game_input` using keyboard device IDs 0 and 1 for the two seats. `inspect_play_frame` returns the combat snapshot, a BLAKE3 hash, and current collision boxes under `duel`. Pause Play before passing a matching snapshot to `restore_duel`. The standalone `--input-replay` path prints the same `Duel` report after the last tick.
+
+Use `inspect_runtime_ui` to read the scene's UI document, active layer, focus, bounds, and scale settings. Send `runtime_ui` with a `command` such as `{"operation":"navigate","direction":"down"}`. The control also accepts `pause`, `back`, `activate`, `set_scale` with a `value`, and `pointer` with `id`, `phase`, and render-pixel `position`. Send `game_input` to drive the same menu through the project's action map. Runtime UI documents are versioned JSON assets under `assets/ui` and travel with a standalone export.
+
+For an Item list, `inspect_runtime_ui` includes `item_list` with the total record count, first row position, active and selected IDs, and visible record bounds. Its `scrollbar` gives the track, thumb, and clipping rectangle when needed. Scroll with pointer input on the track or thumb, or use `{"operation":"scroll","position":[240,160],"rows":3}`. Runtime game values appear in `inspect_play_frame`. Item list values use `{"items":[{"id":"relay-key","label":"Relay key"}]}`.
+
+Use `inspect_ui_authoring` to read the effective UI document, editor selection, clipped bounds, and directional focus links. Use `select_ui_widget` with a `selection` containing the `document` asset ID and `widget` ID, or use `pick_ui_widget` with a render-pixel `position`. Set the preview through `set_ui_preview` with `settings` containing `width`, `height`, `insets` in left/top/right/bottom order, and `layer`. Enable overlays through `set_ui_focus_guides`, or invoke `test_runtime_ui` to run a menu test at the chosen dimensions. Invoke the `edit_runtime_ui` action with a typed edit. For example, `{"command":"edit_runtime_ui","document":"ui/workshop","operation":{"operation":"set_text","widget":24,"text":"KEEP SCALE"}}`.
+
+For a selected widget, `inspect_ui_authoring` includes its `script_widget_name`. Set this through the `set_script_widget` action with `{"command":"set_script_widget","scene":"main","widget":24,"name":"inventory-panel"}`. Pass `null` as the name to clear the reference before deleting the widget.
+
+Button host actions accept names such as `widget/toggle-visibility/inventory-panel` and `ui-signal/confirm-deploy`. A shared document must have the target Script name in each attached scene that uses the widget operation.
+
+A button `intent` can also contain an ordered list of one to eight widget operations, gameplay variable actions, or signals. For example, `{"action_list":{"actions":["widget/show/inventory-panel","ui-signal/inventory-opened"]}}`.
+
+The preview includes its effective layout `scale`. The `set_reference_resolution` edit takes a `resolution` array such as `[1920, 1080]` to enable fit scaling. Pass `null` to use window DPI scaling.
+
+Use `copy_widget_branch` with `document` and a root `widget` ID to capture a group. Pass the returned object as `branch` in a `paste_widget_branch` edit with a destination `page` and optional `parent` widget ID. Use `duplicate_widget_branch` with `widget` to copy the group in its current container.
+
+Use `define_component` with `name` and source root `widget`, and `insert_component` with `name`, destination `page`, and optional `parent`. Edits to the source propagate in the same undo step. Use `reset_component_widget` to clear the selected widget's local overrides, `make_component_independent` to keep the expanded branch as regular widgets, or `remove_component_source` to unregister a source without linked instances. The last three edits take `widget`.
+The Assets dock refreshes automatically after filesystem changes under `source/` and `assets/`. **Refresh** starts a scan on demand. Use `inspect_assets` with optional `offset` and `limit` to query the index, job status, watcher state, and `scan_generation`. Use `filter_assets` with `query` and optional `asset_kind`, `select_asset` with a project-relative `path`, and `refresh_assets` to rescan. Send `import_asset` with `request` containing `kind`, `source`, `id`, and optional absolute `cooker` path. Use `cancel_asset_job` to cancel the active worker job.
+
+Send `move_asset` with a `request` containing the asset `id` and a project-relative `destination`. Use forward slashes. Wait for the `moved` outcome and a null `job` in `inspect_assets` before using the refreshed index. If `move_warning` is present, the location change succeeded and the old path needs attention.
+
+Use `inspect_extensions` to get activation status and contribution IDs, and `set_extension_enabled` with an `owner` and `enabled` to change them. Registered actions run through `invoke`. Send `set_extension_property` with a `contribution` and a numeric `value` to edit the active matching entity. Send `import_extension_asset` with a `contribution` and the same `request` shape as `import_asset`. `inspect_preferences` and `reset_preferences` operate on the workspace settings. Use `activate_panel` with `preferences` or `extension_tools` to open the corresponding dock.
+
+Use `activate_panel` with `panel:"profiler"` in the visible editor. `inspect_profiler` returns timings, submission counters, resources and recent messages. Pass `limit` to bound the returned rows. `set_profiler_capture` and `set_collider_view` take `enabled`. `clear_profiler_samples` resets the sample history. GPU timing values are null until a supported query completes.
+
+Invoke `set_physics_hinges` with `scene` and `joints` to replace the list shown under `inspect.scene.geometry.joints`. Each hinge uses two zero-based `bodies` indices and two `local_anchors` as XYZ triples. Set Z to zero in 2D. In 3D, optional `local_axes` are normalized and default to +Z on both bodies. The same edit works in a `zeph-edit apply` command array.
+
+`set_physics_collider` takes `scene`, a zero-based `body` index, and a `collider` object. Capsules and cylinders use `type`, `half_height`, and `radius`. A 2D box edit takes XYZ `half_extents` with zero Z. Its saved scene definition uses XY extents. The command also works with `zeph-edit apply`.
+
+`set_physics_constraints` replaces `inspect.scene.geometry.constraints` for the supplied `scene`. Each joint takes two zero-based `bodies` indices, two XYZ `local_anchors`, optional `local_euler_degrees`, and a `motion` object with `type` set to `fixed` or `slider`. A slider accepts optional `limits` along the first frame's local X axis. In 2D use XY anchors and Z rotation. The same edit works with `zeph-edit apply`.
+
+For GPU-culled draws, **GPU frustum survivors** shows how many candidates passed the camera frustum test. `inspect_profiler` returns the count in each frame's `submission.gpu_visible_instances`. The field is `null` when the count is pending, skipped, or unavailable, and `0` when the GPU culled every candidate.
+
+**Render Graph → Latest submission** shows the scene's batching decision and why indexed geometry uses CPU or GPU visibility. Indexed samples include geometry groups, draw ranges, index width, and bytes staged or copied on the GPU for mesh buffers. The same information is available in `submission.authored_batching` and `submission.indexed_visibility`.
+
+When available, **Indexed HDR camera shade** reports opaque and masked camera shading, including the scene pass before ASCII resolve. It excludes blended draws, shadows, UI, and the motion-vector visualization. In `submission.indexed_visibility.hdr_camera_shade`, `submitted_ranges` counts ranges covered by at least one encoded draw call. `draw_calls` counts each encoded call once, including each multi-draw call. `empty_ranges` counts ranges skipped because the CPU knew they were empty. GPU indirect draws can still submit ranges with no visible instances. `pipeline_binds` and `material_binds` count only the binds for indexed mesh shading.
+
+Expand **Render Graph** in Profiler to see the captured frame's planned reads, writes, transitions and transient resource lifetimes. `inspect_render_graph` returns the latest captured graph or the graph for a retained `sample` ID. The response uses array indices for resource references and returns `null` when the requested graph is unavailable.
+
+**Upload frame vertices** shows streamed raster inputs. With LDR Temporal AA, **Upload temporal frame inputs** also shows temporal settings, motion vertices and active indexed camera or history data. **Upload HDR frame inputs** shows lighting uniforms, HDR geometry and the inputs for the selected reprojection path. The control response reports these writes as `upload` transitions.
+
+For opaque indexed geometry, the graph shows fresh uploads and resident instance buffers. GPU visibility shows the camera and candidate count feeding the frustum cull, followed by the draw's reads of visible instance IDs and indirect counts.
+
+Open **Indexed HDR Workshop** to inspect sun and local shadow caster buffers. **Crossing Glass Workshop** shows translucent instance reads in HDR shading or later in **HDR temporal composition** when Temporal AA is enabled.
+
+With **FXAA** selected, the graph shows the unfiltered color attachment feeding the **FXAA** pass. LDR screen overlays follow filtering in a depth-tested pass. HDR overlays draw at the end of the filter pass, after tone mapping.
+
+For **4× MSAA** draws with a hardware color resolve, the graph shows multisampled camera attachments and the resolve destination in the same pass. HDR bloom and tone mapping sample the resolved linear color.
+
+In **Crossing Glass Workshop**, the graph shows weighted transparency accumulation, its read-only camera depth, and the three color images sampled by the resolve.
+
+With ASCII glyphs enabled, the graph shows the reduced cell color and the **ASCII glyph resolve** that writes the full viewport image. Depth mode also shows the sampled camera depth input.
+
+For a straight-alpha viewport, **premultiply viewport alpha** runs after rasterization, any FXAA filtering, and any screen overlays. It writes the image sampled by the editor compositor.
+
+In **Profiler → GPU memory**, select **Sample GPU memory** to read the wgpu allocator totals and the driver process budget where available. `inspect_gpu_memory` takes a fresh snapshot in the visible editor. `inspect_profiler` returns the cached snapshot under `gpu_memory`, and `clear_profiler_samples` clears it.
+
+Use `start_export` with a `request` containing a `player` path and a `mode` object. Use `{"kind":"preflight"}` to validate, or `{"kind":"export","output":"standalone","profile":"checked"}` to export. Relative paths resolve from the project directory. Use `inspect_export` for progress and the installed package receipt, and `cancel_export` to stop before installation. Use `launch_export` with optional `scene`, `frames` and `mute` inside its `request`. Use `stop_export_player` to end the editor-launched session.

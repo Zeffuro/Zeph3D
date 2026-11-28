@@ -6,6 +6,7 @@ use zeph_rhi::{
 
 use super::*;
 
+mod ascii_overlay;
 mod bloom;
 mod coverage;
 mod fxaa;

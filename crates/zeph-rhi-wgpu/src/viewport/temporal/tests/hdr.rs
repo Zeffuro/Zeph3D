@@ -8,8 +8,10 @@ use zeph_rhi::{
 use super::*;
 use crate::{WgpuOffscreen, viewport::TemporalSubmission};
 
+mod ao_depth;
 mod debug;
 mod indexed_motion;
+mod mixed_flat;
 mod velocity;
 
 #[test]

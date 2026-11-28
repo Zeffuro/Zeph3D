@@ -1,11 +1,18 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Result, ensure};
 use zeph_rhi::{MAX_VERTICES, Vertex};
 use zeph_ui::{
-    ChoiceRows, Document, MAX_ENTRY_BYTES, Node, Rect, ScrollPanel, TextView, Ui, Widget, WidgetId,
+    Document, ImageFit, Layer, MAX_ENTRY_BYTES, Node, Rect, Rows, ScrollPanel, TextView, Ui,
+    Widget, WidgetId,
 };
 
-use super::{FONT_CELL, FONT_GRID, images, labels::Labels};
+use super::{FONT_CELL, FONT_GRID, images, labels::Labels, text_effects};
 use crate::geometry::QUAD_VERTICES;
+
+mod captions;
+
+use captions::Caption;
 
 const PANEL: [f32; 4] = [0.026, 0.045, 0.072, 1.0];
 const CONTROL: [f32; 4] = [0.055, 0.105, 0.145, 1.0];
@@ -21,35 +28,17 @@ pub(super) fn validate_budget(
     world_vertices: usize,
     glyph_reserve: impl Fn(WidgetId) -> usize,
 ) -> Result<()> {
-    let quads: usize = document
-        .nodes
-        .iter()
-        .map(|node| {
-            let fills = match node.kind {
-                Widget::Panel => {
-                    usize::from(draws_panel(node)) + 2 * usize::from(node.layout.scroll_y)
-                }
-                Widget::Button { .. } => 1,
-                Widget::Image => 1,
-                Widget::TextEntry => return 4 + (2 * MAX_ENTRY_BYTES).max(glyph_count(&node.text)),
-                Widget::Slider { .. } | Widget::Toggle { .. } => 3,
-                Widget::ChoiceList { rows, .. } => {
-                    let visible = usize::from(rows).min(node.choices.len());
-                    let longest = node
-                        .choices
-                        .iter()
-                        .map(|choice| glyph_count(&choice.label))
-                        .max()
-                        .unwrap_or(0);
-                    return 3 + visible * (1 + longest);
-                }
-                Widget::Label => 0,
-                Widget::ShapedLabel { .. } => return 2 * node.text.len(),
-            };
-            let authored_glyphs = glyph_count(&node.text);
-            fills + authored_glyphs.max(glyph_reserve(node.id))
-        })
-        .sum();
+    let mut legacy_quads = 0;
+    let mut page_quads = BTreeMap::<Layer, usize>::new();
+    document.visit_widgets(|node, layer| {
+        let quads = widget_quads(&document.styled_node(node), &glyph_reserve);
+        if matches!(layer, Layer::Named(_)) {
+            *page_quads.entry(layer).or_default() += quads;
+        } else {
+            legacy_quads += quads;
+        }
+    })?;
+    let quads = page_quads.into_values().fold(legacy_quads, usize::max);
     ensure!(
         world_vertices + quads * QUAD_VERTICES <= MAX_VERTICES,
         "runtime UI and scene exceed the vertex submission limit"
@@ -57,12 +46,60 @@ pub(super) fn validate_budget(
     Ok(())
 }
 
+fn widget_quads(node: &Node, glyph_reserve: &impl Fn(WidgetId) -> usize) -> usize {
+    let image_quads = node.image.as_ref().map_or(0, |image| match image.fit {
+        ImageFit::NineSlice(slice) => 8 + usize::from(slice.draw_center),
+        _ => 1,
+    });
+    let fills = match node.kind {
+        Widget::Panel => {
+            image_quads + usize::from(draws_panel(node)) + 2 * usize::from(node.layout.scroll_y)
+        }
+        Widget::Button { .. } => 1,
+        Widget::Section { .. } => 2,
+        Widget::Image => return image_quads,
+        Widget::ProgressBar { .. } => return 2,
+        Widget::TextEntry => return 4 + (2 * MAX_ENTRY_BYTES).max(glyph_count(&node.text)),
+        Widget::Slider { .. } | Widget::Toggle { .. } => 3,
+        Widget::ChoiceList { rows, .. } => {
+            let visible = usize::from(rows).min(node.choices.len());
+            let longest = node
+                .choices
+                .iter()
+                .map(|choice| glyph_count(&choice.label))
+                .max()
+                .unwrap_or(0);
+            return 3 + visible * (1 + longest);
+        }
+        Widget::ItemList { rows, .. } => {
+            return 3 + usize::from(rows)
+                * (1 + crate::MAX_GAMEPLAY_TEXT_BYTES * node.text_effects.draw_layers());
+        }
+        Widget::Label => 0,
+        Widget::ShapedLabel { .. } => return 2 * node.text.len() * node.text_effects.draw_layers(),
+    };
+    let authored_glyphs = glyph_count(&node.text);
+    let authored_glyphs = if node.typeface.is_some() {
+        authored_glyphs.max(2 * node.text.len())
+    } else if node.uses_proportional_text() {
+        authored_glyphs.max(zeph_text::layout(&node.text, f32::MAX, f32::MAX, false).len())
+    } else {
+        authored_glyphs
+    };
+    fills + authored_glyphs.max(glyph_reserve(node.id)) * node.text_effects.draw_layers()
+}
+
 fn glyph_count(text: &str) -> usize {
     text.bytes().filter(u8::is_ascii_graphic).count()
 }
 
 fn draws_panel(node: &Node) -> bool {
-    node.style != "container"
+    node.image.is_none() && node.style != "container"
+}
+
+pub(super) struct Overrides<'a> {
+    pub text: Option<(WidgetId, &'a str)>,
+    pub progress: &'a super::progress::Values,
 }
 
 pub(super) fn append(
@@ -72,6 +109,7 @@ pub(super) fn append(
     glyphs: &mut Vec<Vertex>,
     images: &mut images::Paint,
     labels: &mut Labels,
+    overrides: Overrides<'_>,
 ) -> Result<()> {
     let mut batch = Batch {
         size,
@@ -87,7 +125,14 @@ pub(super) fn append(
             continue;
         }
         let node = &ui.document().nodes[item.node_index];
+        let text = overrides
+            .text
+            .filter(|(id, _)| *id == item.id)
+            .map_or(node.text.as_str(), |(_, text)| text);
         let depth = 0.99 + index as f32 * depth_step;
+        if let Some(image) = node.image.as_deref() {
+            images.push(item, image, depth, size, scale);
+        }
         let control = match (item.enabled, ui.focus(), ui.hover()) {
             (true, Some(id), _) if id == item.id => FOCUS,
             (true, _, Some(id)) if id == item.id => HOVER,
@@ -107,16 +152,43 @@ pub(super) fn append(
                 }
             }
             Widget::Button { .. } => batch.quad(item.rect, clip, depth, control, None)?,
-            Widget::Image => {
-                if let Some(image) = node.image.as_ref() {
-                    images.push(item.node_index, image, item.rect, clip, depth, size);
+            Widget::Section { .. } => {
+                batch.quad(item.rect, clip, depth, control, None)?;
+                let center = f32::midpoint(item.rect.min[1], item.rect.max[1]);
+                let [left, right] = [item.rect.min[0], item.rect.max[0]];
+                let size = 10.0 * scale;
+                let symbol = if ui.section_open(item.id) == Some(true) {
+                    "-"
+                } else {
+                    "+"
+                };
+                if right - left >= 24.0 * scale {
+                    batch.bitmap_text(
+                        symbol,
+                        [right - 18.0 * scale, center - size * 0.5],
+                        (size, size),
+                        clip,
+                        text_effects::Layer::foreground(
+                            depth + depth_step * 0.75,
+                            if item.enabled { TEXT } else { MUTED },
+                        ),
+                    )?;
                 }
+                label_clip.max[0] = label_clip.max[0].min(right - 24.0 * scale);
+            }
+            Widget::ProgressBar { ref bar } => {
+                let bar = overrides.progress.bar(item.id, bar);
+                let rgba = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
+                batch.quad(item.rect, clip, depth, rgba(bar.track), None)?;
+                let filled = overrides.progress.filled(item.id, bar, item.rect);
+                batch.quad(filled, clip, depth + depth_step * 0.5, rgba(bar.fill), None)?;
                 continue;
             }
+            Widget::Image => continue,
             Widget::TextEntry => {
                 batch.quad(item.rect, clip, depth, control, None)?;
                 if let Some(view) = ui.text_view(item.id) {
-                    batch.entry(view, &node.text, clip, depth, depth_step)?;
+                    batch.entry(view, text, clip, depth, depth_step)?;
                 }
                 continue;
             }
@@ -182,66 +254,114 @@ pub(super) fn append(
                         depth_step,
                         item.enabled,
                         ui.focus() == Some(item.id),
+                        |choice| &choice.label,
                     )?;
                 }
                 continue;
             }
-            Widget::Label => {}
-            Widget::ShapedLabel { wrap } => {
-                let (size, color) = label_style(node, item.enabled);
-                let em = size * scale;
-                for glyph in labels.layout(
-                    item.id,
-                    &node.text,
-                    item.rect.size().map(|px| px / em),
-                    wrap,
-                ) {
-                    batch.quad_with_texels(
-                        Rect {
-                            min: std::array::from_fn(|axis| {
-                                item.rect.min[axis] + glyph.min[axis] * em
-                            }),
-                            max: std::array::from_fn(|axis| {
-                                item.rect.min[axis] + glyph.max[axis] * em
-                            }),
-                        },
-                        clip,
-                        depth + depth_step * 0.75,
-                        color,
-                        Some(glyph.texels),
-                    )?;
+            Widget::ItemList { .. } => {
+                if let Some(rows) = ui.item_rows(item.id) {
+                    batch.item_list(ui, item, node, rows, images, labels, depth, depth_step)?;
                 }
                 continue;
             }
+            Widget::Label | Widget::ShapedLabel { .. } => {}
         }
-        let (glyph_size, label_color) = label_style(node, item.enabled);
-        let glyph_size = glyph_size * scale;
+        let proportional = node.uses_proportional_text() && labels.is_shaped();
+        let label_color = if proportional
+            && matches!(node.style.as_str(), "" | "shaped")
+            && !matches!(node.kind, Widget::ShapedLabel { .. })
+        {
+            if item.enabled { TEXT } else { MUTED }
+        } else {
+            label_color(node, item.enabled)
+        };
+        let font_size = node.resolved_font_size(labels.is_shaped());
+        let glyph_size = font_size * scale;
+        let layers = text_effects::layers(node.text_effects, depth, depth_step, label_color, scale);
+        let is_section = matches!(node.kind, Widget::Section { .. });
+        let label_right = if is_section {
+            item.rect.max[0] - 24.0 * scale
+        } else {
+            item.rect.max[0]
+        };
+        let shaped = match node.kind {
+            Widget::ShapedLabel { wrap } => Some((item.rect, wrap)),
+            Widget::Button { .. } | Widget::Section { .. } | Widget::Label if proportional => {
+                let [width, height] = item.rect.size();
+                let pad = if matches!(node.kind, Widget::Button { .. } | Widget::Section { .. }) {
+                    (10.0 * scale).min(width * 0.5)
+                } else {
+                    0.0
+                };
+                let top = ((height - glyph_size) * 0.5).max(0.0);
+                Some((
+                    Rect {
+                        min: [item.rect.min[0] + pad, item.rect.min[1] + top],
+                        max: [(item.rect.max[0] - pad).min(label_right), item.rect.max[1]],
+                    },
+                    false,
+                ))
+            }
+            _ => None,
+        };
+        if let Some((rect, wrap)) = shaped {
+            if rect.is_empty() {
+                continue;
+            }
+            batch.shaped_caption(
+                item,
+                node,
+                text,
+                Caption {
+                    rect,
+                    clip: label_clip,
+                    font_size,
+                    glyph_size,
+                    wrap,
+                },
+                None,
+                labels,
+                images,
+                layers,
+            )?;
+            continue;
+        }
         let mut origin = item.rect.min;
         let height = item.rect.max[1] - origin[1];
         let pad = match node.kind {
-            Widget::Button { .. } | Widget::Slider { .. } | Widget::Toggle { .. } => 10.0 * scale,
+            Widget::Button { .. }
+            | Widget::Section { .. }
+            | Widget::Slider { .. }
+            | Widget::Toggle { .. } => 10.0 * scale,
             _ => 0.0,
         };
         origin[0] += pad;
         origin[1] += ((height - glyph_size) * 0.5).max(0.0);
-        batch.text(
-            &node.text,
-            origin,
-            glyph_size,
-            label_clip,
-            depth + depth_step * 0.75,
-            label_color,
-        )?;
+        let advance = (glyph_size + node.text_format.letter_spacing * scale).max(0.0);
+        let width = if text.is_empty() {
+            0.0
+        } else {
+            (text.len() - 1) as f32 * advance + glyph_size
+        };
+        origin[0] += node.text_format.alignment.layout().offset(
+            (item.rect.max[0] - pad).min(label_right) - origin[0] - width,
+            false,
+        );
+        for layer in layers {
+            batch.bitmap_text(text, origin, (glyph_size, advance), label_clip, layer)?;
+        }
     }
     Ok(())
 }
 
-fn label_style(node: &Node, enabled: bool) -> (f32, [f32; 4]) {
+fn label_color(node: &Node, enabled: bool) -> [f32; 4] {
     match node.style.as_str() {
-        "title" => (16.0, ACCENT),
-        "hint" => (10.0, MUTED),
-        _ if !enabled => (12.0, MUTED),
-        _ => (12.0, TEXT),
+        "display" => TEXT,
+        "title" => ACCENT,
+        "hint" => MUTED,
+        _ if !enabled => MUTED,
+        _ => TEXT,
     }
 }
 
@@ -328,14 +448,15 @@ impl Batch<'_> {
         self.quad(handle, clip, depth + step * 0.5, MUTED, None)
     }
 
-    fn choices(
+    fn choices<T>(
         &mut self,
-        rows: ChoiceRows<'_>,
+        rows: Rows<'_, T>,
         scale: f32,
         depth: f32,
         step: f32,
         enabled: bool,
         focused: bool,
+        caption: impl Fn(&T) -> &str,
     ) -> Result<()> {
         let viewport = rows.bounds;
         let scrolling = rows.visible.len() < rows.total;
@@ -350,32 +471,21 @@ impl Batch<'_> {
                 ..rect
             };
             let selected = rows.selected == Some(index);
-            let color = match (enabled, focused && rows.active == index, selected) {
-                (true, true, _) => FOCUS,
-                (true, false, true) => HOVER,
-                (true, false, false) => CONTROL,
-                (false, _, _) => PANEL,
-            };
-            self.quad(fill, viewport, depth + step * 0.25, color, None)?;
+            let (background, foreground) =
+                row_colors(enabled, focused && rows.active == index, selected);
+            self.quad(fill, viewport, depth + step * 0.25, background, None)?;
             let size = (12.0 * scale).min(fill.size()[1]);
             let origin = [
                 rect.min[0] + 8.0 * scale,
                 rect.min[1] + (fill.size()[1] - size) * 0.5,
             ];
-            let color = if !enabled {
-                MUTED
-            } else if selected {
-                ACCENT
-            } else {
-                TEXT
-            };
             self.text(
-                &choice.label,
+                caption(choice),
                 origin,
                 size,
-                fill,
+                fill.intersect(viewport),
                 depth + step * 0.75,
-                color,
+                foreground,
             )?;
         }
         if scrolling {
@@ -406,6 +516,23 @@ impl Batch<'_> {
         depth: f32,
         color: [f32; 4],
     ) -> Result<()> {
+        self.bitmap_text(
+            text,
+            origin,
+            (size, size),
+            clip,
+            text_effects::Layer::foreground(depth, color),
+        )
+    }
+
+    fn bitmap_text(
+        &mut self,
+        text: &str,
+        origin: [f32; 2],
+        (size, advance): (f32, f32),
+        clip: Rect,
+        layer: text_effects::Layer,
+    ) -> Result<()> {
         if size <= 0.0 || clip.is_empty() {
             return Ok(());
         }
@@ -413,18 +540,43 @@ impl Batch<'_> {
             if !character.is_ascii_graphic() {
                 continue;
             }
-            let x = origin[0] + index as f32 * size;
-            if x >= clip.max[0] {
+            let x = origin[0] + index as f32 * advance;
+            if x + layer.offset[0] - layer.radius >= clip.max[0] {
                 break;
             }
             let rect = Rect {
                 min: [x, origin[1]],
                 max: [x + size, origin[1] + size],
             };
-            self.quad(rect, clip, depth, color, Some(u32::from(character - b'!')))?;
+            self.glyph(
+                rect,
+                clip,
+                layer,
+                bitmap_texels(u32::from(character - b'!')),
+            )?;
         }
         Ok(())
     }
+    fn glyph(
+        &mut self,
+        rect: Rect,
+        clip: Rect,
+        layer: text_effects::Layer,
+        texels: [[f32; 2]; 2],
+    ) -> Result<()> {
+        let glyph = layer.paint(rect, texels, self.atlas_size);
+        let start = self.glyphs.len();
+        self.quad_with_texels(
+            glyph.rect,
+            clip,
+            layer.depth,
+            layer.color,
+            Some(glyph.texels),
+        )?;
+        glyph.encode(&mut self.glyphs[start..]);
+        Ok(())
+    }
+
     fn quad(
         &mut self,
         rect: Rect,
@@ -433,11 +585,7 @@ impl Batch<'_> {
         color: [f32; 4],
         tile: Option<u32>,
     ) -> Result<()> {
-        let texels = tile.map(|tile| {
-            let min = [tile % FONT_GRID[0], tile / FONT_GRID[0]]
-                .map(|cell| (cell * FONT_CELL) as f32 + 0.5);
-            [min, min.map(|pixel| pixel + (FONT_CELL - 1) as f32)]
-        });
+        let texels = tile.map(bitmap_texels);
         self.quad_with_texels(rect, clip, depth, color, texels)
     }
 
@@ -490,9 +638,45 @@ impl Batch<'_> {
     }
 }
 
+fn row_colors(enabled: bool, active: bool, selected: bool) -> ([f32; 4], [f32; 4]) {
+    match (enabled, active, selected) {
+        (false, _, _) => (PANEL, MUTED),
+        (true, true, true) => (FOCUS, ACCENT),
+        (true, true, false) => (FOCUS, TEXT),
+        (true, false, true) => (HOVER, ACCENT),
+        (true, false, false) => (CONTROL, TEXT),
+    }
+}
+
+fn bitmap_texels(tile: u32) -> [[f32; 2]; 2] {
+    let min =
+        [tile % FONT_GRID[0], tile / FONT_GRID[0]].map(|cell| (cell * FONT_CELL) as f32 + 0.5);
+    [min, min.map(|pixel| pixel + (FONT_CELL - 1) as f32)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_pages_share_the_overlay_budget_one_page_at_a_time() -> Result<()> {
+        let text = "X".repeat(220);
+        let pages = serde_json::json!({
+            "schema_version":3,"startup_layer":"inventory",
+            "layers":[{"layer":"inventory"},{"layer":"map"}],
+            "nodes":[
+                {"id":1,"layer":"inventory","kind":{"type":"panel"}},
+                {"id":2,"parent":1,"kind":{"type":"shaped_label"},"text":text},
+                {"id":3,"layer":"map","kind":{"type":"panel"}},
+                {"id":4,"parent":3,"kind":{"type":"shaped_label"},"text":text}
+            ]
+        });
+        let mut document = Document::from_json(&serde_json::to_vec(&pages)?)?;
+        validate_budget(&document, 0, |_| 0)?;
+        document.nodes[2].layer = Some(Layer::named("inventory")?);
+        assert!(validate_budget(&document, 0, |_| 0).is_err());
+        Ok(())
+    }
 
     #[test]
     fn clipped_glyph_uses_matching_subregion_of_its_atlas_cell() -> Result<()> {

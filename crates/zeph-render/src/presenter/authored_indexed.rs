@@ -8,28 +8,54 @@ use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat3, Mat4, Vec3};
 use zeph_asset::{MeshMaterial, MeshSidedness, MeshVertex};
 use zeph_rhi::{
-    MAX_AUTHORED_DRAW_COUNT, MAX_AUTHORED_GROUPS, MAX_AUTHORED_INDEX_COUNT,
-    MAX_AUTHORED_VERTEX_BYTES, MAX_RESIDENT_VISIBILITY_INSTANCES, MaterialUvVertex,
-    ResidentVisibilityInstances, VisibilityInstance, VisibilityMaterialVertex, VisibilityMesh,
+    AuthoredVertexStream, MAX_AUTHORED_DRAW_COUNT, MAX_AUTHORED_GROUPS, MAX_AUTHORED_INDEX_COUNT,
+    MAX_RESIDENT_VISIBILITY_INSTANCES, MaterialUvVertex, ResidentVisibilityInstances,
+    VisibilityInstance, VisibilityMaterialVertex, VisibilityMesh,
 };
 use zeph_scene::{DrawInstance, EntityId, Visual};
 
 use crate::{
-    AuthoredMaterial, Project, components::FoliageWind, geometry, material_detail,
+    AuthoredMaterial, EntityScene, Project, components::FoliageWind, geometry, material_detail,
     material_library::SurfaceMaterial, materials::mesh_normalization,
 };
 
 use super::{SurfaceKind, SurfaceRange};
 
+mod deformation;
+mod indices;
 mod pick;
+mod reuse;
+mod runtime_motion;
+mod singleton;
 #[cfg(test)]
 mod tests;
+mod translation;
 mod wind;
 
-pub(super) use wind::Sway;
+pub(super) use deformation::Deformation;
+pub(super) use reuse::GeometryReuse;
+use wind::Sway;
 
-const MAX_PACKED_VERTICES: usize =
-    MAX_AUTHORED_VERTEX_BYTES / size_of::<VisibilityMaterialVertex>();
+type Foliage = (Option<Sway>, Option<f32>);
+
+pub(super) fn scene_foliage(scene: &EntityScene) -> HashMap<&str, Foliage> {
+    scene
+        .entities
+        .iter()
+        .filter_map(|entity| {
+            let id = entity.id.as_str();
+            let sway = entity
+                .components
+                .foliage_wind()
+                .map(|wind| Sway::new(wind, id));
+            let distance = entity
+                .components
+                .foliage_density()
+                .and_then(|density| density.distance_limit(id));
+            (sway.is_some() || distance.is_some()).then_some((id, (sway, distance)))
+        })
+        .collect()
+}
 
 pub(crate) struct AuthoredIndexed {
     pub(super) mesh: VisibilityMesh,
@@ -38,13 +64,18 @@ pub(crate) struct AuthoredIndexed {
     pub(super) ranges: Vec<SurfaceRange>,
     pub(super) picks: Vec<IndexedPick>,
     caster_bounds: [Vec3; 2],
-    wind: Option<wind::WindMotion>,
+    wind: wind::WindMotion,
+    runtime_motion: Option<runtime_motion::RuntimeMotion>,
+    translation: Option<translation::Translation>,
+    bake: Option<reuse::Bake>,
 }
 
 pub(super) struct IndexedPick {
     pub(super) entity: EntityId,
     slot: usize,
     pub(super) indices: Range<usize>,
+    geometry_center: Vec3,
+    sway_extent: Vec3,
 }
 
 impl AuthoredIndexed {
@@ -53,13 +84,19 @@ impl AuthoredIndexed {
         authored_materials: &[SurfaceMaterial],
         instances: &[DrawInstance],
         source_mesh_coordinates: bool,
-        mut foliage: impl FnMut(EntityId) -> (Option<Sway>, Option<f32>),
+        reuse: GeometryReuse<'_>,
+        mut foliage: impl FnMut(EntityId) -> Foliage,
     ) -> Result<Self> {
+        zeph_profile::scope!("Pack authored indexed geometry");
         ensure!(
             !instances.is_empty() && instances.len() <= MAX_RESIDENT_VISIBILITY_INSTANCES,
             "authored indexed scene requires 1..={MAX_RESIDENT_VISIBILITY_INSTANCES} instances"
         );
-        let mut builder = Geometry::default();
+        let (previous, mut bake) = reuse.prepare(project, source_mesh_coordinates);
+        let mut builder = Geometry {
+            indices: indices::PackedIndices::new(previous.map(|batch| &batch.mesh)),
+            ..Geometry::default()
+        };
         let mut groups = Vec::<Group>::new();
         let mut by_geometry = HashMap::new();
         let mut picks = Vec::with_capacity(instances.len());
@@ -76,13 +113,24 @@ impl AuthoredIndexed {
                         groups.len() < MAX_AUTHORED_GROUPS,
                         "too many authored indexed groups"
                     );
-                    let group = builder.append_group(
-                        project,
-                        authored_materials,
-                        shape,
-                        linear,
-                        source_mesh_coordinates,
-                    )?;
+                    let start = (builder.vertices.len(), builder.ranges.len());
+                    let reused = previous
+                        .map(|previous| builder.append_reused(previous, key, authored_materials))
+                        .transpose()?
+                        .flatten();
+                    let group = match reused {
+                        Some(group) => group,
+                        None => builder.append_group(
+                            project,
+                            authored_materials,
+                            shape,
+                            linear,
+                            source_mesh_coordinates,
+                        )?,
+                    };
+                    if let Some(bake) = &mut bake {
+                        bake.record(key, start, &builder, &group);
+                    }
                     let index = groups.len();
                     groups.push(group);
                     *entry.insert(index)
@@ -92,13 +140,8 @@ impl AuthoredIndexed {
             let center = translation + geometry.center;
             let half = Vec3::splat(geometry.half_size);
             let (sway, distance) = foliage(instance.entity);
-            let extent = half + sway.map_or(Vec3::ZERO, |sway| sway.amplitude().abs());
-            ensure!(
-                (center - extent).is_finite() && (center + extent).is_finite(),
-                "nonfinite authored indexed instance bounds"
-            );
-            caster_bounds.include(center - extent);
-            caster_bounds.include(center + extent);
+            let sway_extent = sway.map_or(Vec3::ZERO, |sway| sway.amplitude().abs());
+            caster_bounds.include_instance(center, half + sway_extent)?;
             let placement = VisibilityInstance {
                 center_half_size: center.extend(geometry.half_size).to_array(),
                 color: [1.0; 4],
@@ -117,6 +160,8 @@ impl AuthoredIndexed {
                     entity: instance.entity,
                     slot: local,
                     indices: geometry.indices.clone(),
+                    geometry_center: geometry.center,
+                    sway_extent,
                 },
             ));
         }
@@ -162,13 +207,14 @@ impl AuthoredIndexed {
             }
             instances.with_camera_distances(distances)?
         };
-        let wind = moving.then(|| wind::WindMotion::new(instances.clone(), wind_slots));
+        let wind = wind::WindMotion::new(instances.clone(), wind_slots);
+        if let Some(bake) = &mut bake {
+            bake.material_keys = builder.material_keys;
+        }
         Ok(Self {
-            mesh: VisibilityMesh::new_authored(
-                builder.vertices,
-                builder.indices,
-                builder.draw_groups,
-            )?,
+            mesh: builder
+                .indices
+                .into_mesh(builder.vertices, builder.draw_groups)?,
             instances,
             materials: builder.materials,
             ranges: builder.ranges,
@@ -181,6 +227,9 @@ impl AuthoredIndexed {
                 .collect(),
             caster_bounds: [caster_bounds.min, caster_bounds.max],
             wind,
+            runtime_motion: None,
+            translation: None,
+            bake,
         })
     }
 
@@ -189,17 +238,12 @@ impl AuthoredIndexed {
     }
 
     pub(super) fn set_camera_distance_filter(&mut self, enabled: bool) -> bool {
-        if let Some(wind) = &mut self.wind {
-            wind.set_camera_distance_filter(enabled);
-        }
+        self.wind.set_camera_distance_filter(enabled);
         self.instances.set_camera_distance_filter(enabled)
     }
 
     pub(super) fn sample_wind(&mut self, elapsed: Duration) -> Result<()> {
-        if let Some(wind) = &mut self.wind {
-            wind.sample(elapsed, &mut self.instances)?;
-        }
-        Ok(())
+        self.wind.sample(elapsed, &mut self.instances)
     }
 }
 
@@ -241,12 +285,13 @@ struct Group {
 }
 
 #[derive(Default)]
-struct Geometry {
-    vertices: Vec<VisibilityMaterialVertex>,
-    indices: Vec<u32>,
+struct Geometry<'a> {
+    vertices: AuthoredVertexStream,
+    indices: indices::PackedIndices<'a>,
     draw_groups: Vec<Vec<u32>>,
     materials: Vec<SurfaceMaterial>,
     material_indices: HashMap<MaterialKey, usize>,
+    material_keys: Vec<MaterialKey>,
     ranges: Vec<SurfaceRange>,
 }
 
@@ -257,7 +302,7 @@ enum MaterialKey {
     Constant { metallic: u32, roughness: u32 },
 }
 
-impl Geometry {
+impl Geometry<'_> {
     fn append_group(
         &mut self,
         project: &Project,
@@ -286,8 +331,9 @@ impl Geometry {
                 )?;
             }
         }
+        self.indices.finish_group()?;
         let mut bounds = Bounds::empty();
-        let group_vertices = &mut self.vertices[vertex_start..];
+        let group_vertices = self.vertices.tail_mut(vertex_start)?;
         for vertex in group_vertices.iter() {
             let point = Vec3::from_array(vertex.position);
             ensure!(
@@ -385,6 +431,9 @@ impl Geometry {
                 primitive.sidedness
             };
             let material = VertexMaterial::new(definition, sidedness);
+            let solid = definition.alpha_mode == zeph_rhi::AlphaMode::Opaque
+                && sidedness != MeshSidedness::Front
+                && definition.texture_ids().next().is_none();
             let tangents = definition.uses_normal_map().then(|| {
                 let all = if authored_slot.is_some() {
                     project.tangents(mesh_index as usize)
@@ -415,14 +464,15 @@ impl Geometry {
                             vertex.position = position.to_array();
                             let coords = material_detail::coordinates(source, vertex.uv, uv_sets);
                             *entry.insert(
-                                self.push_vertex(material.vertex(basis, vertex, tangent, coords))?,
+                                self.vertices
+                                    .push(material.vertex(basis, vertex, tangent, coords))?,
                             )
                         }
                     };
                     self.indices.push(vertex_index);
                 }
             }
-            self.finish_draw(start, slot);
+            self.finish_draw(start, slot, solid);
             corner_base += primitive.indices.len();
         }
         Ok(())
@@ -448,7 +498,7 @@ impl Geometry {
                     uv: [0.0; 2],
                     color: [r, g, b, 1.0],
                 };
-                self.push_vertex(material.vertex(
+                self.vertices.push(material.vertex(
                     basis,
                     vertex,
                     [0.0; 4],
@@ -460,7 +510,7 @@ impl Geometry {
                     .extend(basis.winding.map(|corner| first + triangle[corner] as u32));
             }
         }
-        self.finish_draw(start, slot);
+        self.finish_draw(start, slot, true);
         Ok(())
     }
 
@@ -478,6 +528,7 @@ impl Geometry {
         *self.material_indices.entry(key).or_insert_with(|| {
             let index = self.materials.len();
             self.materials.push(surface());
+            self.material_keys.push(key);
             index
         })
     }
@@ -487,34 +538,18 @@ impl Geometry {
             self.ranges.len() < MAX_AUTHORED_DRAW_COUNT,
             "too many authored indexed draws"
         );
-        reserve(
-            &mut self.indices,
-            indices,
-            MAX_AUTHORED_INDEX_COUNT,
-            "authored indexed triangle indices",
-        )?;
+        self.indices.reserve(indices)?;
         Ok(self.indices.len() as u32)
     }
 
-    fn finish_draw(&mut self, start: u32, material: usize) {
+    fn finish_draw(&mut self, start: u32, material: usize, indexed_solid: bool) {
         self.ranges.push(SurfaceRange {
             start,
             end: self.indices.len() as u32,
             kind: SurfaceKind::Material(material),
             separate_uvs: true,
+            indexed_solid,
         });
-    }
-
-    fn push_vertex(&mut self, vertex: VisibilityMaterialVertex) -> Result<u32> {
-        reserve(
-            &mut self.vertices,
-            1,
-            MAX_PACKED_VERTICES,
-            "authored indexed material vertices",
-        )?;
-        let index = self.vertices.len() as u32;
-        self.vertices.push(vertex);
-        Ok(index)
     }
 }
 
@@ -605,6 +640,7 @@ impl VertexMaterial {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Bounds {
     min: Vec3,
     max: Vec3,
@@ -621,6 +657,18 @@ impl Bounds {
     fn include(&mut self, point: Vec3) {
         self.min = self.min.min(point);
         self.max = self.max.max(point);
+    }
+
+    fn include_instance(&mut self, center: Vec3, extent: Vec3) -> Result<()> {
+        let min = center - extent;
+        let max = center + extent;
+        ensure!(
+            min.is_finite() && max.is_finite(),
+            "nonfinite authored indexed instance bounds"
+        );
+        self.include(min);
+        self.include(max);
+        Ok(())
     }
 }
 

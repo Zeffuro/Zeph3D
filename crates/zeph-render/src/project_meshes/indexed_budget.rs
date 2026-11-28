@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
 use glam::Mat3;
+use zeph_asset::SkinAsset;
 
 use super::{
     CUBE_VERTICES, EntityScene, EntityVisual, MAX_AUTHORED_INDEX_COUNT, MAX_VERTICES,
     PendingEntityAssets, Project, Result, check_entity_vertex_count, ensure, expanded_vertices,
-    has_foliage_density, has_foliage_wind, supports_authored_indexed,
+    has_foliage_density, has_foliage_wind,
 };
 
 // Every placement contributes raster work even when its mesh indices are shared.
@@ -19,11 +20,12 @@ impl Project {
         hdr: Option<&crate::HdrSettings>,
         vertices: usize,
         pending: &PendingEntityAssets,
+        avatar: Option<&SkinAsset>,
     ) -> Result<()> {
-        let indexed = supports_authored_indexed(definition, scene, hdr);
+        let indexed = self.supports_authored_indexed(scene, hdr, pending, avatar);
         ensure!(
             !definition.source_mesh_coordinates || indexed,
-            "source mesh coordinates require a static HDR entity scene"
+            "source mesh coordinates require an indexed HDR entity scene"
         );
         ensure!(
             indexed || !has_foliage_wind(scene),

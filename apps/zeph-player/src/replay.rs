@@ -83,7 +83,7 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
     if let Some(menu) = scene.menu_mut() {
         menu.layout([CANVAS.width as f32, CANVAS.height as f32], [0.0; 4])?;
     }
-    match replay {
+    let scene_ticks = match replay {
         ReplayFile::Physical(replay) => {
             if let Some(output) = &args.record_action_replay {
                 ensure!(
@@ -97,24 +97,25 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
                 .as_ref()
                 .map(|_| Recorder::new(project, &scene, index, ticks, seed))
                 .transpose()?;
-            replay.run(project, &mut scene, recorder.as_mut())?;
+            let scene_ticks = replay.run(project, &mut scene, recorder.as_mut())?;
             if let Some((recorder, output)) = recorder.zip(args.record_action_replay.as_deref()) {
                 save_recording(&recorder.finish(), output)?;
             }
+            scene_ticks
         }
         ReplayFile::Actions(replay) => {
             ensure!(
                 args.record_action_replay.is_none(),
                 "--record-action-replay expects a physical event replay"
             );
-            replay.run(
+            replay.run_elapsed(
                 project,
                 index,
                 &mut scene,
                 [CANVAS.width as f32, CANVAS.height as f32],
-            )?;
+            )?
         }
-    }
+    };
     if let Some(board) = scene.navigation_snapshot() {
         println!("Navigation {}", serde_json::to_string(&board)?);
     } else if let Some(duel) = scene.duel_report()? {
@@ -131,17 +132,19 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
     if let Some(character) = scene.character_snapshot() {
         println!("Character {}", serde_json::to_string(&character)?);
     }
+    if let Some(values) = scene.gameplay_integer_snapshot() {
+        println!("Gameplay {}", serde_json::to_string(&values)?);
+    }
+    if let Some(values) = scene.gameplay_values() {
+        println!("GameplayValues {}", serde_json::to_string(&*values)?);
+    }
     if let Some(menu) = scene.menu() {
         println!("Runtime UI {}", serde_json::to_string(&menu.snapshot())?);
     }
-    Ok(Playback { scene, ticks })
-}
-
-fn finish_tick(scene: &mut SceneRenderer, advance_scene: bool, tick: u32) -> Result<()> {
-    if advance_scene {
-        advance_replay_tick(scene, tick)?;
-    }
-    Ok(())
+    Ok(Playback {
+        scene,
+        ticks: scene_ticks,
+    })
 }
 
 pub(super) fn save_recording(recording: &Recording, path: &Path) -> Result<()> {
@@ -188,7 +191,7 @@ impl Replay {
         project: &Project,
         scene: &mut SceneRenderer,
         mut recorder: Option<&mut Recorder>,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         let mut router = if scene.has_duel() {
             Router::for_local_duel(project.input_map())?
         } else {
@@ -196,7 +199,8 @@ impl Replay {
         };
         let mut events = self.events.into_iter().peekable();
         let advance_scene = project.scenes[scene.scene_index()].has_game_components()
-            || (scene.has_fixed_actor_input() && scene.has_entity_animation_bursts());
+            || scene.requires_input_tick_simulation();
+        let mut scene_tick = 0;
         for tick in 0..self.ticks {
             while let Some(event) = events.next_if(|event| event.tick == tick) {
                 match event.event {
@@ -210,13 +214,18 @@ impl Replay {
                 }
                 .with_context(|| format!("input replay event at tick {tick}"))?;
             }
-            let input = apply_tick(&mut router, scene)?;
+            let (input, gameplay) = apply_tick(&mut router, scene)?;
             if let Some(recorder) = &mut recorder {
                 recorder.push_frame(tick, input);
             }
-            finish_tick(scene, advance_scene, tick)?;
+            if gameplay {
+                if advance_scene {
+                    advance_replay_tick(scene, scene_tick)?;
+                }
+                scene_tick += 1;
+            }
         }
-        Ok(())
+        Ok(scene_tick)
     }
 
     fn parse(bytes: &[u8]) -> Result<Self> {

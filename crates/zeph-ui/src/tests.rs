@@ -2,9 +2,12 @@ use super::*;
 
 fn document(nodes: Vec<Node>) -> Document {
     Document {
+        startup_layer: Layer::Hud,
         schema_version: SCHEMA_VERSION,
+        reference_resolution: None,
         nodes,
         layers: Vec::new(),
+        text_styles: Default::default(),
     }
 }
 
@@ -42,6 +45,34 @@ fn slider(id: WidgetId, parent: WidgetId) -> Node {
         },
         ..Default::default()
     }
+}
+
+#[test]
+fn logical_anchor_offsets_scale_and_keep_linear_sibling_slots() -> anyhow::Result<()> {
+    let mut group = panel(1, Layer::Hud, Flow::Row);
+    group.layout.size = Some([200.0, 40.0]);
+    group.layout.offset = [3.0, -2.0];
+    let mut first = button(2, Some(1), Intent::Pause);
+    first.layout.size = Some([40.0, 20.0]);
+    first.layout.offset = [4.0, 6.0];
+    let mut second = button(3, Some(1), Intent::Pause);
+    second.layout.size = Some([40.0, 20.0]);
+    let source = document(vec![group, first, second]);
+    let mut ui = Ui::new(source.clone())?;
+    ui.layout([800.0, 600.0], 2.0, [20.0; 4])?;
+    assert_eq!(rectangle(&ui, 1).min, [26.0, 16.0]);
+    assert_eq!(rectangle(&ui, 2).min, [34.0, 28.0]);
+    assert_eq!(rectangle(&ui, 3).min, [106.0, 16.0]);
+    let json = serde_json::to_value(&source)?;
+    assert_eq!(
+        json["nodes"][1]["layout"]["offset"],
+        serde_json::json!([4.0, 6.0])
+    );
+    assert!(json["nodes"][2]["layout"].get("offset").is_none());
+    let mut invalid = source;
+    invalid.nodes[0].layout.offset[0] = Layout::MAX_OFFSET + 1.0;
+    assert!(Ui::new(invalid).is_err());
+    Ok(())
 }
 
 fn rectangle(ui: &Ui, id: WidgetId) -> Rect {
@@ -291,7 +322,7 @@ fn serialization_round_trip_enforces_version_bounds_and_references() {
         doc
     );
     let mut invalid = doc.clone();
-    invalid.schema_version += 1;
+    invalid.schema_version = SCHEMA_VERSION + 1;
     assert!(invalid.validate().is_err());
     invalid = doc.clone();
     invalid.nodes.push(invalid.nodes[0].clone());

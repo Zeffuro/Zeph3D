@@ -1,10 +1,16 @@
-use std::{collections::HashSet, f32::consts::FRAC_PI_2};
+use std::{
+    collections::{BTreeMap, HashSet},
+    f32::consts::FRAC_PI_2,
+};
 
-use anyhow::{Result, ensure};
-use glam::Vec3;
+use anyhow::{Context, Result, ensure};
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use super::{Camera, EditorCamera, EditorProjection, MAX_DISTANCE, MIN_DISTANCE};
+use super::{
+    Camera, CameraFollow, CameraPath, EditorCamera, EditorProjection, FollowSample, MAX_DISTANCE,
+    MIN_DISTANCE,
+};
 use crate::{Projection, Scene};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -14,6 +20,7 @@ pub enum CameraDisplay {
     Scene,
     AsciiColor,
     AsciiDepth,
+    AsciiContour,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -22,11 +29,15 @@ pub struct CameraPose {
     pub target: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
+    #[serde(default, skip_serializing_if = "zero_rotation")]
+    pub roll: f32,
     pub distance: f32,
     pub projection: EditorProjection,
     pub orthographic_depth: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fov_y_degrees: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orthographic_height: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -35,8 +46,17 @@ pub struct SceneCamera {
     pub id: String,
     pub name: String,
     pub pose: CameraPose,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_to: Option<String>,
     #[serde(default)]
     pub display: CameraDisplay,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CameraMotion {
+    Follow(CameraFollow),
+    Path(CameraPath),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -45,17 +65,80 @@ pub struct SceneCameras {
     pub views: Vec<SceneCamera>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_shot: Option<CheckpointShot>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    motion: BTreeMap<String, CameraMotion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointShot {
+    camera: String,
+    ticks: u16,
 }
 
 impl SceneCameras {
     pub const MAX_VIEWS: usize = 16;
+    pub const MAX_SHOT_TICKS: u16 = 600;
 
     pub fn is_empty(&self) -> bool {
-        self.views.is_empty() && self.play.is_none()
+        self.views.is_empty()
+            && self.play.is_none()
+            && self.checkpoint_shot.is_none()
+            && self.motion.is_empty()
     }
 
     pub fn find(&self, id: &str) -> Option<&SceneCamera> {
         self.views.iter().find(|view| view.id == id)
+    }
+
+    pub fn motion(&self, id: &str) -> Option<&CameraMotion> {
+        self.motion.get(id)
+    }
+
+    pub fn set_motion(&mut self, id: String, motion: Option<CameraMotion>) {
+        if let Some(motion) = motion {
+            self.motion.insert(id, motion);
+        } else {
+            self.motion.remove(&id);
+        }
+    }
+
+    pub(crate) fn validate_entity_targets(&self, entities: &crate::EntityScene) -> Result<()> {
+        let controller = entities.character.is_some()
+            || entities.navigation.is_some()
+            || entities.duel.is_some();
+        ensure!(
+            !controller
+                || (self.play.is_none()
+                    && self.motion.is_empty()
+                    && self.views.iter().all(|view| view.attached_to.is_none())),
+            "Clear the Play camera, camera motion, and placed cameras before adding a gameplay camera controller"
+        );
+        for view in &self.views {
+            if let Some(id) = &view.attached_to {
+                ensure!(
+                    entities.entities.iter().any(|entity| &entity.id == id),
+                    "Camera {:?} references missing entity {id:?}. Detach or remove the camera first.",
+                    view.name
+                );
+            }
+            if let Some(CameraMotion::Follow(follow)) = self.motion(&view.id) {
+                follow.validate_targets(entities, view)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint_shot(&self) -> Option<(&str, u16)> {
+        self.checkpoint_shot
+            .as_ref()
+            .map(|shot| (shot.camera.as_str(), shot.ticks))
+    }
+
+    pub fn set_checkpoint_shot(&mut self, camera: Option<String>, ticks: u16) {
+        self.checkpoint_shot = camera.map(|camera| CheckpointShot { camera, ticks });
     }
 
     pub(crate) fn validate(&self, scene: &Scene) -> Result<()> {
@@ -63,8 +146,8 @@ impl SceneCameras {
             return Ok(());
         }
         ensure!(
-            scene.supports_authored_cameras(),
-            "Scene cameras require a 3D scene with a static camera"
+            scene.supports_authored_cameras() || scene.character().is_some(),
+            "Scene cameras require a static 3D scene or a character scene"
         );
         ensure!(
             self.views.len() <= Self::MAX_VIEWS,
@@ -72,6 +155,7 @@ impl SceneCameras {
             Self::MAX_VIEWS
         );
         let mut ids = HashSet::with_capacity(self.views.len());
+        let mut anchors = HashSet::new();
         for view in &self.views {
             crate::validate_scene_id(&view.id)?;
             ensure!(
@@ -85,12 +169,127 @@ impl SceneCameras {
                 "Enter a camera name up to 120 bytes"
             );
             view.pose.validate()?;
+            if let Some(entity) = &view.attached_to {
+                ensure!(
+                    anchors.insert(entity.as_str()),
+                    "Entity {entity:?} already anchors a scene camera"
+                );
+                view.validate_attachment(scene, entity)?;
+            }
+        }
+        for (id, motion) in &self.motion {
+            let view = self
+                .find(id)
+                .with_context(|| format!("Motion references missing camera {id:?}"))?;
+            ensure!(
+                scene.supports_authored_cameras(),
+                "Camera motion requires a scene without a gameplay camera controller"
+            );
+            match motion {
+                CameraMotion::Follow(follow) => follow.validate(scene, view)?,
+                CameraMotion::Path(path) => path.validate()?,
+            }
         }
         ensure!(
-            self.play.as_deref().is_none_or(|id| ids.contains(id)),
-            "Play camera must refer to a camera in the scene"
+            self.play
+                .as_deref()
+                .is_none_or(|id| scene.supports_authored_cameras() && ids.contains(id)),
+            "A default Play camera requires a static 3D scene and a camera in that scene"
+        );
+        if let Some((id, ticks)) = self.checkpoint_shot() {
+            ensure!(
+                scene
+                    .character()
+                    .is_some_and(|character| !character.checkpoints.is_empty()),
+                "A checkpoint shot requires a character checkpoint"
+            );
+            ensure!(
+                (1..=Self::MAX_SHOT_TICKS).contains(&ticks),
+                "A checkpoint shot must last 1 to {} ticks",
+                Self::MAX_SHOT_TICKS
+            );
+            ensure!(
+                self.find(id).is_some_and(|view| {
+                    view.display == CameraDisplay::Scene
+                        && view.pose.projection == EditorProjection::Perspective
+                }),
+                "A checkpoint shot requires a saved perspective camera with Scene display"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn zero_rotation(value: &f32) -> bool {
+    *value == 0.0
+}
+
+impl SceneCamera {
+    fn validate_attachment(&self, scene: &Scene, entity: &str) -> Result<()> {
+        ensure!(
+            scene.supports_placed_cameras(),
+            "Placed cameras require an authored 3D scene without a gameplay camera controller"
+        );
+        ensure!(
+            scene.entities().is_some_and(|entities| entities
+                .entities
+                .iter()
+                .any(|candidate| candidate.id == entity)),
+            "Camera {:?} references missing entity {entity:?}. Detach or remove the camera first.",
+            self.name
         );
         Ok(())
+    }
+
+    pub fn authored_camera(&self, scene: &Scene) -> Result<EditorCamera> {
+        self.preview_camera(scene, 0.0)
+    }
+
+    pub fn preview_camera(&self, scene: &Scene, seconds: f64) -> Result<EditorCamera> {
+        match scene.cameras.motion(&self.id) {
+            Some(CameraMotion::Path(path)) => path.sample(seconds),
+            Some(CameraMotion::Follow(follow)) => {
+                let base = self.base_camera(scene)?;
+                let entity = |id: &str| scene.entities()?.world_rigid_transform(id).ok().flatten();
+                let target = follow.follow.as_deref().and_then(entity);
+                let aim = follow.look_at.as_deref().and_then(entity);
+                let obstacles = if follow.collision.is_some() {
+                    let entities = scene
+                        .entities()
+                        .context("Camera collision requires an entity scene")?;
+                    let obstacles = super::SceneObstacles::new(entities)?;
+                    let boxes = obstacles.authored_boxes();
+                    obstacles
+                        .blockers(follow.follow.as_deref(), self.attached_to.as_deref())
+                        .into_iter()
+                        .map(|index| boxes[index])
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                FollowSample::new(base, follow, target, aim, |origin, delta, radius| {
+                    super::sweep_boxes(obstacles.into_iter(), origin, delta, radius)
+                })
+                .camera(base)
+            }
+            None => self.base_camera(scene),
+        }
+    }
+
+    pub(crate) fn base_camera(&self, scene: &Scene) -> Result<EditorCamera> {
+        let Some(entity) = &self.attached_to else {
+            return EditorCamera::from_pose(self.pose);
+        };
+        let (eye, rotation) = scene
+            .entities()
+            .context("Placed camera requires an authored entity scene")?
+            .world_rigid_transform(entity)?
+            .with_context(|| format!("Missing camera entity {entity:?}"))?;
+        self.mounted_camera(eye, rotation)
+    }
+
+    pub(crate) fn mounted_camera(&self, eye: Vec3, rotation: Quat) -> Result<EditorCamera> {
+        EditorCamera::from_pose(self.pose)?.with_mount_pose(eye, rotation)
     }
 }
 
@@ -102,11 +301,15 @@ impl CameraPose {
                 .all(|value| (-MAX_DISTANCE..=MAX_DISTANCE).contains(value))
                 && self.yaw.is_finite()
                 && (-FRAC_PI_2..=FRAC_PI_2).contains(&self.pitch)
+                && self.roll.is_finite()
                 && (MIN_DISTANCE..=MAX_DISTANCE).contains(&self.distance)
                 && (0.0..=MAX_DISTANCE).contains(&self.orthographic_depth)
                 && self
                     .fov_y_degrees
-                    .is_none_or(|fov| (5.0..=150.0).contains(&fov)),
+                    .is_none_or(|fov| (5.0..=150.0).contains(&fov))
+                && self.orthographic_height.is_none_or(|height| {
+                    (super::MIN_ORTHOGRAPHIC_HEIGHT..=MAX_DISTANCE).contains(&height)
+                }),
             "Invalid scene camera pose"
         );
         Ok(())
@@ -119,10 +322,12 @@ impl EditorCamera {
             target: self.target(),
             yaw: self.yaw(),
             pitch: self.pitch(),
+            roll: self.camera.roll,
             distance: self.distance(),
             projection: self.projection(),
             orthographic_depth: self.orthographic_depth,
             fov_y_degrees: self.camera.fov_y_degrees,
+            orthographic_height: self.camera.orthographic_height,
         }
     }
 
@@ -138,9 +343,12 @@ impl EditorCamera {
                 target,
                 yaw: pose.yaw,
                 pitch: pose.pitch,
+                roll: pose.roll,
                 distance: pose.distance,
                 framing_radius: pose.orthographic_depth,
                 fov_y_degrees: pose.fov_y_degrees,
+                orthographic_height: pose.orthographic_height,
+                mount: None,
                 projection: match pose.projection {
                     EditorProjection::Perspective => Projection::Perspective,
                     EditorProjection::Orthographic => Projection::Isometric,
@@ -161,11 +369,26 @@ impl Scene {
             && self.duel().is_none()
     }
 
+    pub fn supports_placed_cameras(&self) -> bool {
+        self.entities().is_some() && self.supports_authored_cameras()
+    }
+
+    pub(crate) fn play_camera_view(&self) -> Option<&SceneCamera> {
+        self.cameras.find(self.cameras.play.as_deref()?)
+    }
+
     pub(crate) fn play_camera(&self) -> Option<EditorCamera> {
-        let view = self.cameras.find(self.cameras.play.as_deref()?)?;
-        Some(EditorCamera::authored(view.pose))
+        self.play_camera_view()?.authored_camera(self).ok()
+    }
+
+    pub(crate) fn checkpoint_camera(&self) -> Option<(EditorCamera, u16)> {
+        let (id, ticks) = self.cameras.checkpoint_shot()?;
+        Some((EditorCamera::authored(self.cameras.find(id)?.pose), ticks))
     }
 }
+
+#[cfg(test)]
+mod placed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -196,16 +419,19 @@ mod tests {
                     id: "near".into(),
                     name: "Near".into(),
                     pose: near,
+                    attached_to: None,
                     display: CameraDisplay::Scene,
                 },
                 SceneCamera {
                     id: "far".into(),
                     name: "Far".into(),
                     pose: far,
+                    attached_to: None,
                     display: CameraDisplay::AsciiDepth,
                 },
             ],
             play: Some("far".into()),
+            ..SceneCameras::default()
         };
         let set = |cameras: SceneCameras| EditCommand::SetSceneCameras {
             scene: "room".into(),

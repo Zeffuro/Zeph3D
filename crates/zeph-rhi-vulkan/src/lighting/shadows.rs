@@ -149,6 +149,11 @@ impl Shadows {
 }
 
 impl Lighting {
+    #[cfg(test)]
+    pub(crate) fn local_shadow_update(&self) -> LocalShadowUpdate {
+        self.shadows.local_update
+    }
+
     pub fn prepare_local_shadow_update(&mut self, frame: Frame<'_>) -> Result<LocalShadowUpdate> {
         let shadows = &mut self.shadows;
         let mut update = if shadows.copy_local {
@@ -235,6 +240,7 @@ impl Lighting {
             .render_area(vk::Rect2D::default().extent(target.extent))
             .layer_count(1)
             .depth_attachment(&depth);
+        let vertices = frame.vertices.len() as u32;
         unsafe { device.cmd_begin_rendering(cmd, &info) };
         for tile in 0..tiles {
             let (pipeline, pass, instance) = if local {
@@ -245,25 +251,31 @@ impl Lighting {
                 (&target.pipeline, GeometryPass::ShadowFar, 0)
             };
             shadow_tile(device, cmd, columns, tile_size, tile);
-            unsafe {
-                if streams.indexed.is_some() {
-                    self.record_indexed(cmd, pass, &uniform, streams, tile);
-                    continue;
-                }
+            if vertices > 0 {
                 let bind_point = vk::PipelineBindPoint::GRAPHICS;
-                device.cmd_bind_pipeline(cmd, bind_point, pipeline.handle);
-                device.cmd_bind_descriptor_sets(cmd, bind_point, pipeline.layout, 0, &uniform, &[]);
-                device.cmd_bind_vertex_buffers(
-                    cmd,
-                    0,
-                    &[self.inputs.buffer.handle()],
-                    &[VERTEX_OFFSET],
-                );
-                device.cmd_draw(cmd, frame.vertices.len() as u32, 1, 0, instance);
+                unsafe {
+                    device.cmd_bind_pipeline(cmd, bind_point, pipeline.handle);
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        bind_point,
+                        pipeline.layout,
+                        0,
+                        &uniform,
+                        &[],
+                    );
+                    device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[self.inputs.buffer.handle()],
+                        &[VERTEX_OFFSET],
+                    );
+                    device.cmd_draw(cmd, vertices, 1, 0, instance);
+                }
             }
             if let Some((materials, buffers)) = materials {
                 materials.record_batch(cmd, pass, &uniform, buffers, false, instance);
             }
+            self.record_indexed(cmd, pass, &uniform, streams, tile);
         }
         unsafe { device.cmd_end_rendering(cmd) };
         timer.end(slot);

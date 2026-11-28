@@ -70,7 +70,7 @@ impl Editor {
                 name.request_focus();
             }
             if let Some(error) = &draft.error {
-                ui.colored_label(theme::ERROR, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
@@ -131,7 +131,7 @@ impl Editor {
         !self.play.active() && !self.session.has_active_transaction()
     }
 
-    fn ensure_scene_navigation(&self) -> Result<()> {
+    pub(super) fn ensure_scene_navigation(&self) -> Result<()> {
         self.ensure_editing()?;
         ensure!(
             !self.session.has_active_transaction(),
@@ -272,7 +272,7 @@ impl Editor {
                                                     )
                                                     .on_hover_ui(|ui| {
                                                         ui.strong(title);
-                                                        ui.weak(format!("Scene ID · {id}"));
+                                                        ui.weak(format!("Scene ID: {id}"));
                                                     })
                                                 })
                                                 .inner;
@@ -330,7 +330,7 @@ impl Editor {
                             let rect = tab.response.rect;
                             if ui.is_rect_visible(rect) {
                                 let stroke = if active {
-                                    egui::Stroke::new(2.0, theme::ACCENT)
+                                    egui::Stroke::new(2.0, theme::accent(ui))
                                 } else {
                                     ui.visuals().widgets.noninteractive.bg_stroke
                                 };
@@ -350,7 +350,7 @@ impl Editor {
                                 ui.painter().vline(
                                     edge,
                                     rect.y_range(),
-                                    egui::Stroke::new(2.0, theme::ACCENT),
+                                    egui::Stroke::new(2.0, theme::accent(ui)),
                                 );
                                 if let Some(payload) =
                                     tab.inner.response.dnd_release_payload::<DraggedScene>()
@@ -375,6 +375,11 @@ impl Editor {
             self.error = Some(format!("{error:#}"));
         }
         let result = match action {
+            Some(TabAction::Activate(_) | TabAction::Close(_))
+                if !self.finish_ui_widget_input(ui.ctx()) =>
+            {
+                Ok(())
+            }
             Some(TabAction::Activate(id)) => self.activate_scene_tab(id),
             Some(TabAction::Close(id)) => self.close_scene_tab(&id),
             Some(TabAction::Move { id, index }) => self.move_scene_tab(&id, index),

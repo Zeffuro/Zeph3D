@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize, Serializer};
 use zeph_asset::AssetId;
+use zeph_gameplay::GameplayValue;
 use zeph_scene::LocalTransform;
 
 use crate::{
@@ -33,6 +34,12 @@ pub struct EntityScene {
     pub duel: Option<Box<crate::DuelSettings>>,
     #[serde(default, deserialize_with = "crate::recipe::deserialize_unique_map")]
     pub particle_emitters: BTreeMap<String, crate::ParticleEmitterSettings>,
+    #[serde(
+        default,
+        alias = "gameplay_integers",
+        deserialize_with = "crate::recipe::deserialize_unique_map"
+    )]
+    pub gameplay_values: BTreeMap<String, GameplayValue>,
     #[serde(default)]
     pub terrain: Option<crate::TerrainSettings>,
     #[serde(default, deserialize_with = "crate::recipe::deserialize_unique_map")]
@@ -58,6 +65,8 @@ impl Serialize for EntityScene {
             duel: &'a Option<Box<crate::DuelSettings>>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             particle_emitters: &'a BTreeMap<String, crate::ParticleEmitterSettings>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            gameplay_values: &'a BTreeMap<String, GameplayValue>,
             #[serde(skip_serializing_if = "Option::is_none")]
             terrain: &'a Option<crate::TerrainSettings>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -77,6 +86,7 @@ impl Serialize for EntityScene {
             navigation: &self.navigation,
             duel: &self.duel,
             particle_emitters: &self.particle_emitters,
+            gameplay_values: &self.gameplay_values,
             terrain: &self.terrain,
             editor_states: &self.editor_states,
         }
@@ -222,6 +232,42 @@ impl EntityScene {
         Ok(None)
     }
 
+    /// Scale affects inherited translation. Rigid orientation composes only authored rotations.
+    pub fn world_rigid_transform(&self, id: &str) -> Result<Option<(Vec3, Quat)>> {
+        let mut lookup = self.entity_lookup();
+        let Some(entity) = lookup(id) else {
+            return Ok(None);
+        };
+        let path = self.path_to_root(entity, lookup)?;
+        let mut matrix = None;
+        let mut rotation = Quat::IDENTITY;
+        for entity in path.into_iter().rev() {
+            matrix = Some(world_matrix(entity, matrix)?);
+            rotation *= entity.transform.local().rotation;
+        }
+        Ok(Some((
+            matrix.expect("at least one entity").w_axis.truncate(),
+            rotation.normalize(),
+        )))
+    }
+
+    fn path_to_root<'a>(
+        &'a self,
+        mut entity: &'a Entity,
+        mut lookup: impl FnMut(&str) -> Option<&'a Entity>,
+    ) -> Result<Vec<&'a Entity>> {
+        let mut path = vec![entity];
+        while let Some(parent) = entity.parent.as_deref() {
+            ensure!(
+                path.len() < self.entities.len(),
+                "entity hierarchy contains a cycle"
+            );
+            entity = lookup(parent).with_context(|| format!("missing parent {parent:?}"))?;
+            path.push(entity);
+        }
+        Ok(path)
+    }
+
     pub(crate) fn visit_selected_visuals(
         &self,
         ids: &[String],
@@ -264,15 +310,16 @@ impl EntityScene {
         self.validate_structure()?;
         let mut lookup = self.entity_lookup();
         for entity in &self.entities {
-            if let Some(source) = entity.components.shared_visual_source() {
+            for reference in entity.components.entity_references() {
+                let source = reference.target;
                 ensure!(
-                    source != entity.id,
-                    "entity {:?} cannot use itself as a Shared Visual source",
+                    reference.allows_self() || source != entity.id,
+                    "entity {:?} cannot use itself as a {reference}",
                     entity.id
                 );
                 ensure!(
                     lookup(source).is_some(),
-                    "missing Shared Visual source {source:?} for entity {:?}",
+                    "missing {reference} {source:?} for entity {:?}",
                     entity.id
                 );
             }
@@ -281,8 +328,11 @@ impl EntityScene {
     }
 
     pub(crate) fn validate_structure(&self) -> Result<()> {
+        zeph_scene::validate_gameplay_values(&self.gameplay_values)?;
         let (order, parents) = self.layout()?;
         let mut world = vec![Mat4::IDENTITY; self.entities.len()];
+        let mut luau_scripts = 0;
+        let mut wasm_scripts = 0;
         for index in order {
             let entity = &self.entities[index];
             ensure!(
@@ -294,6 +344,29 @@ impl EntityScene {
                 .components
                 .validate()
                 .with_context(|| format!("components of entity {:?}", entity.id))?;
+            if let Some((source, _)) = entity.components.active_luau() {
+                luau_scripts += 1;
+                ensure!(
+                    luau_scripts <= zeph_scene::MAX_ENTITY_SCRIPTS,
+                    "scene supports up to {} enabled Luau scripts",
+                    zeph_scene::MAX_ENTITY_SCRIPTS
+                );
+                self.validate_script_owner(entity, "Luau Script", source)?;
+            }
+            if let Some(source) = entity.components.active_wasm() {
+                wasm_scripts += 1;
+                ensure!(
+                    wasm_scripts <= zeph_scene::MAX_ENTITY_SCRIPTS,
+                    "scene supports up to {} enabled Rust scripts",
+                    zeph_scene::MAX_ENTITY_SCRIPTS
+                );
+                ensure!(
+                    entity.components.active_luau().is_none(),
+                    "entity {:?} cannot use Rust Script and Luau Script together",
+                    entity.id
+                );
+                self.validate_script_owner(entity, "Rust Script", source)?;
+            }
             if let Some(EntityVisual::Skinned {
                 asset,
                 playback,
@@ -335,6 +408,38 @@ impl EntityScene {
             .any(|entity| entity.components.game_components().next().is_some())
     }
 
+    pub(crate) fn has_luau_scripts(&self) -> bool {
+        self.entities
+            .iter()
+            .any(|entity| entity.components.active_luau().is_some())
+    }
+
+    pub(crate) fn has_wasm_scripts(&self) -> bool {
+        self.entities
+            .iter()
+            .any(|entity| entity.components.active_wasm().is_some())
+    }
+
+    fn validate_script_owner(&self, entity: &Entity, label: &str, source: &AssetId) -> Result<()> {
+        let id = &entity.id;
+        let controlled = self.character.as_ref().is_some_and(|settings| {
+            &settings.actor == id || settings.colliders.iter().any(|body| &body.entity == id)
+        }) || self
+            .navigation
+            .as_ref()
+            .is_some_and(|settings| settings.units.contains(id))
+            || self
+                .duel
+                .as_ref()
+                .is_some_and(|settings| settings.fighters.contains(id))
+            || entity.components.game_components().next().is_some();
+        ensure!(
+            !controlled,
+            "{label} on {id:?} ({source}) needs an entity without a gameplay or physics controller"
+        );
+        Ok(())
+    }
+
     pub(crate) fn validate_runtime_components(&self) -> Result<()> {
         for entity in &self.entities {
             entity
@@ -347,12 +452,14 @@ impl EntityScene {
 
     pub(crate) fn validate_reference_subset(&self, retained: &HashSet<&str>) -> Result<()> {
         for entity in &self.entities {
-            if retained.contains(entity.id.as_str())
-                && let Some(source) = entity.components.shared_visual_source()
-            {
+            if !retained.contains(entity.id.as_str()) {
+                continue;
+            }
+            for reference in entity.components.entity_references() {
+                let source = reference.target;
                 ensure!(
                     retained.contains(source),
-                    "Include Shared Visual source {source:?} referenced by entity {:?}",
+                    "Include {reference} {source:?} referenced by entity {:?}",
                     entity.id
                 );
             }
@@ -413,7 +520,7 @@ impl EntityScene {
         }
     }
 
-    fn layout(&self) -> Result<(Vec<usize>, Vec<Option<usize>>)> {
+    pub(crate) fn layout(&self) -> Result<(Vec<usize>, Vec<Option<usize>>)> {
         let count = self.entities.len();
         ensure!(
             count <= MAX_SCENE_ENTITIES,

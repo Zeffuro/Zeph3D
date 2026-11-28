@@ -1,7 +1,7 @@
 use zeph_rhi::{
-    AoUniform, LocalLightUniform, LocalShadowUniform, ResidentVisibilityInstances,
-    ShadowCascadeUniform, VisibilityFrame, VisibilityInstance, VisibilityMaterialVertex,
-    VisibilityMesh, VisibilityView,
+    AoUniform, LocalLightUniform, LocalShadowUniform, LocalShadowUpdate,
+    ResidentVisibilityInstances, ShadowCascadeUniform, VisibilityFrame, VisibilityInstance,
+    VisibilityMaterialVertex, VisibilityMesh, VisibilityView,
 };
 
 use super::*;
@@ -145,6 +145,20 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
             }),
             visibility: Some(VisibilityFrame::with_mesh(view, &mesh, active)),
         };
+        let flat_quad = |x, y: f32, depth| {
+            quad(x, depth, [1.0; 4]).map(|vertex| LightingVertex {
+                position: [
+                    vertex.clip_position[0],
+                    vertex.clip_position[1] * (2.0 * y) - y,
+                    depth,
+                ],
+                normal: [1.0, 0.0, 0.0],
+                albedo_metallic: [1.0, 1.0, 1.0, 0.0],
+                roughness: 0.6,
+                emission: 0.0,
+            })
+        };
+        let flat_caster = flat_quad([1.12, 1.58], 0.23, 0.75);
         let sample = |pixels: &[u8], x, y| {
             let i = ((y * extent.width + x) * 4) as usize;
             <[u8; 4]>::try_from(&pixels[i..i + 4]).unwrap()
@@ -152,6 +166,14 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
         let sites = |pixels: &[u8]| [79, 94].map(|x| sample(pixels, x, 36)[1]);
         let binding =
             |target: &VulkanOffscreen, tile| target.resources.commands.indexed_shadow_binding(tile);
+        let local_update = |target: &VulkanOffscreen| {
+            target
+                .resources
+                .lighting
+                .as_ref()
+                .unwrap()
+                .local_shadow_update()
+        };
         let mut far = uniforms;
         far.view_depth[3] = 3.0;
         far.light_matrix = identity;
@@ -185,7 +207,22 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
             ("spot face", 2, local(true)),
             ("point face 5", 7, local(false)),
         ] {
-            let baseline = target.draw_rgba8(frame(&only_receiver, &masked, mode))?;
+            let receiver_frame = frame(&only_receiver, &masked, mode);
+            let baseline = target.draw_rgba8(receiver_frame)?;
+            assert_eq!(target.draw_rgba8(receiver_frame)?, baseline);
+            let mixed_frame = with_flat(receiver_frame, &flat_caster);
+            let mixed = target.draw_rgba8(mixed_frame)?;
+            assert!(sites(&baseline)[1].saturating_sub(sites(&mixed)[1]) > 20);
+            if tile >= 2 {
+                assert_eq!(local_update(&target), LocalShadowUpdate::Redraw);
+                assert!(target.last_lighting_timings().unwrap()[5] > 0.0);
+            }
+            assert_eq!(target.draw_rgba8(mixed_frame)?, mixed);
+            if tile >= 2 {
+                assert_eq!(local_update(&target), LocalShadowUpdate::Reuse);
+                assert_eq!(target.last_lighting_timings().unwrap()[5], 0.0);
+            }
+            assert_eq!(target.draw_rgba8(receiver_frame)?, baseline);
             let cutout = target.draw_rgba8(frame(&both, &masked, mode))?;
             let solid = target.draw_rgba8(frame(&both, &opaque, mode))?;
             let [baseline_hole, baseline_shadow] = sites(&baseline);
@@ -256,6 +293,11 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
         let full = ResidentVisibilityInstances::new_authored_groups(vec![vec![receiver, caster]])?;
         let full_departed =
             ResidentVisibilityInstances::new_authored_groups(vec![vec![receiver, excluded]])?;
+        let flat_left = flat_quad([1.12, 1.32], 0.23, 0.75);
+        let edited_flat = flat_left.map(|mut vertex| {
+            vertex.position[2] = 0.15;
+            vertex
+        });
         for (face, mode) in [(2, local(true)), (7, local(false))] {
             let baseline = target.draw_rgba8(grouped_frame(&full, &masked, mode))?;
             let fallback = target.draw_rgba8(grouped_frame(&full_departed, &masked, mode))?;
@@ -283,6 +325,34 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
                 target.draw_rgba8(grouped_frame(&full, &opaque, mode))?,
                 replaced_material
             );
+
+            let flat_frame = |active, flat| with_flat(grouped_frame(active, &masked, mode), flat);
+            let both_shadows = target.draw_rgba8(flat_frame(&full, &flat_left))?;
+            assert_eq!(local_update(&target), LocalShadowUpdate::Redraw);
+            let flat_shadow = target.draw_rgba8(flat_frame(&full_departed, &flat_left))?;
+            assert_eq!(local_update(&target), LocalShadowUpdate::Redraw);
+            let sculpted = target.draw_rgba8(flat_frame(&full_departed, &edited_flat))?;
+            assert_eq!(local_update(&target), LocalShadowUpdate::Redraw);
+            assert_eq!(sculpted, fallback);
+            assert!(sites(&fallback)[0].saturating_sub(sites(&flat_shadow)[0]) > 20);
+            assert!(sites(&flat_shadow)[1].saturating_sub(sites(&both_shadows)[1]) > 20);
+
+            for (case, frame, expected) in [
+                (
+                    "initial",
+                    flat_frame(&partitioned, &flat_left),
+                    &both_shadows,
+                ),
+                ("moved", flat_frame(&departed, &flat_left), &flat_shadow),
+                ("sculpted", flat_frame(&departed, &edited_flat), &sculpted),
+            ] {
+                assert_eq!(&target.draw_rgba8(frame)?, expected, "{case}");
+                assert_eq!(local_update(&target), LocalShadowUpdate::Redraw, "{case}");
+                assert!(target.last_lighting_timings().unwrap()[5] > 0.0, "{case}");
+                assert_eq!(&target.draw_rgba8(frame)?, expected, "{case}");
+                assert_eq!(local_update(&target), LocalShadowUpdate::Reuse, "{case}");
+                assert_eq!(target.last_lighting_timings().unwrap()[5], 0.0, "{case}");
+            }
         }
 
         let mut single = uniforms;
@@ -323,6 +393,97 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
                 .all(|pixel| *pixel == [0, 0, 0, 255])
         );
         assert_eq!(target.draw_rgba8(frame(&both, &masked, ao))?, combined);
+
+        let front = flat_quad([0.2, 0.6], 0.3, 0.55);
+        let back = flat_quad([0.2, 0.6], 0.3, 0.15);
+        let mut normals = uniforms;
+        normals.settings[2] = 2.0;
+        let world = frame(&only_receiver, &masked, normals);
+        let indexed_pixels = target.draw_rgba8(world)?;
+        let flat_pixels = target.draw_rgba8(with_flat(frame(&empty, &masked, normals), &front))?;
+        let mixed_pixels = target.draw_rgba8(with_flat(world, &front))?;
+        assert_ne!(
+            sample(&indexed_pixels, 84, 36),
+            sample(&flat_pixels, 84, 36)
+        );
+        assert_eq!(sample(&mixed_pixels, 84, 36), sample(&flat_pixels, 84, 36));
+        assert_eq!(
+            sample(&mixed_pixels, 104, 36),
+            sample(&indexed_pixels, 104, 36)
+        );
+        assert_eq!(target.draw_rgba8(with_flat(world, &back))?, indexed_pixels);
+
+        let mut ao_debug = ao;
+        ao_debug.settings[2] = 9.0;
+        let world = frame(&only_receiver, &masked, ao_debug);
+        let indexed_ao = target.draw_rgba8(world)?;
+        let mixed_ao = target.draw_rgba8(with_flat(world, &front))?;
+        assert!((64..71).any(|x| (24..48).any(|y| {
+            sample(&indexed_ao, x, y)[0].saturating_sub(sample(&mixed_ao, x, y)[0]) > 10
+        })));
+
+        let hud_texture = upload_texel(&mut target, TextureFormat::Rgba8Srgb, [0, 255, 0, 255])?;
+        let hud_vertices = [
+            quad([-0.5, 0.5], 0.9, [1.0, 0.0, 0.0, 1.0]),
+            quad([0.0, 0.5], 0.8, [1.0; 4]),
+        ]
+        .concat();
+        let hud_draws = [
+            Draw {
+                first_vertex: 0,
+                vertex_count: 6,
+                texture: Some(DrawTexture::ScreenOverlay(None)),
+                alpha: AlphaMode::Opaque,
+            },
+            Draw {
+                first_vertex: 6,
+                vertex_count: 6,
+                texture: Some(DrawTexture::FilteredScreenOverlay(hud_texture)),
+                alpha: AlphaMode::Blend,
+            },
+        ];
+        let world = frame(&both, &masked, ao);
+        let with_hud = Frame {
+            vertices: &hud_vertices,
+            visibility: world
+                .visibility
+                .map(|batch| batch.with_overlay_draws(&hud_draws)),
+            ..world
+        };
+        let pixels = target.draw_rgba8(with_hud)?;
+        assert_eq!(sample(&pixels, 45, 12), [255, 0, 0, 255]);
+        assert_eq!(sample(&pixels, 75, 12), [0, 255, 0, 255]);
+        assert_eq!(sample(&pixels, 36, 64), sample(&combined, 36, 64));
+        assert_eq!(target.draw_rgba8(world)?, combined);
+        let mut linear = ao;
+        linear.settings[2] = 3.0;
+        let isolated = frame(&both, &masked, linear);
+        assert_eq!(
+            target.draw_rgba8(Frame {
+                lighting: isolated.lighting,
+                ..with_hud
+            })?,
+            target.draw_rgba8(isolated)?
+        );
+        target.unload_texture(hud_texture)?;
+        assert!(
+            target
+                .draw_rgba8(with_hud)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid Vulkan texture handle")
+        );
+        assert_eq!(target.draw_rgba8(world)?, combined);
     }
     Ok(())
+}
+
+fn with_flat<'a>(world: Frame<'a>, vertices: &'a [LightingVertex]) -> Frame<'a> {
+    Frame {
+        lighting: world.lighting.map(|lighting| LightingFrame {
+            vertices,
+            ..lighting
+        }),
+        ..world
+    }
 }

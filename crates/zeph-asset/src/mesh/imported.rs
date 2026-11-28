@@ -208,7 +208,7 @@ impl MeshMaterials {
                     } else {
                         let dependency = declared
                             .get(id)
-                            .filter(|_| is_shared_texture_id(id))
+                            .filter(|_| is_shared_gltf_texture_id(id))
                             .with_context(|| format!("imported {role} texture {id} is missing"))?;
                         shared.insert(id, (*dependency).clone());
                     }
@@ -303,7 +303,7 @@ impl MeshMaterials {
     }
 }
 
-fn is_shared_texture_id(id: &AssetId) -> bool {
+pub fn is_shared_gltf_texture_id(id: &AssetId) -> bool {
     id.as_str()
         .strip_prefix("texture/gltf/")
         .is_some_and(|digest| {

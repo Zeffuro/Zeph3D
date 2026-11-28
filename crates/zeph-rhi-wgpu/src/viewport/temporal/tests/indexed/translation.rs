@@ -64,14 +64,18 @@ fn native_indexed_translation_matches_dense_upload_and_preserves_history() -> Re
     let view = VisibilityView::new(IDENTITY)?;
     let still = ResidentVisibilityInstances::new(Vec::new())?;
     let moving = ResidentVisibilityInstances::new_moving(Vec::new())?;
-    let supported = |batch| {
-        crate::visibility::supports_compute_batch(
+    let compute_limit = |batch| {
+        crate::visibility::compute_batch_limit(
             &limited_device,
             VisibilityFrame::with_mesh(view, &mesh, batch),
             &[],
         )
     };
-    assert!(supported(&still) && !supported(&moving));
+    assert_eq!(compute_limit(&still), None);
+    assert_eq!(
+        compute_limit(&moving),
+        Some(crate::VisibilityComputeLimit::BatchLayout)
+    );
     Ok(())
 }
 
@@ -142,6 +146,25 @@ fn verify_translation(
         let snapshot = frame.visibility.unwrap().resident_instances().unwrap();
         let report = viewport.draw_with_diagnostics(frame, 1)?;
         assert_eq!(report.gpu_visibility, compute);
+        let indexed = report
+            .indexed_visibility
+            .context("missing visibility report")?;
+        assert_eq!(
+            (
+                indexed.geometry_groups,
+                indexed.draw_ranges,
+                indexed.index_bits
+            ),
+            (1, 1, 16)
+        );
+        assert_eq!(
+            indexed.cpu_fallback,
+            (!compute).then_some(crate::VisibilityComputeLimit::DeviceSupport)
+        );
+        assert_eq!(
+            indexed.cpu_visible_instances,
+            (!compute).then_some(if snapshot.is_empty() { 0 } else { 3 })
+        );
         if compute {
             let inputs = viewport.render.visibility_inputs(frame).camera;
             if let Some(expected) = fill {
@@ -207,7 +230,7 @@ fn verify_translation(
     );
     if compute {
         let render = &mut viewport.render;
-        render.prepare_offscreen(EXTENT, frame(&inverse))?;
+        render.prepare_offscreen(EXTENT, frame(&inverse), zeph_rhi::FrameOutput::Color)?;
         assert!(matches!(
             render.visibility_inputs(frame(&inverse)).camera,
             VisibilityInputs::TranslatedIndirect {

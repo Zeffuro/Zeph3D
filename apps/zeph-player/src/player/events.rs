@@ -1,3 +1,4 @@
+use std::time::Instant;
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
@@ -15,19 +16,22 @@ use super::{Animation, Player, RecordedInput, as_extent, ui};
 
 impl ApplicationHandler for Player {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let now = Instant::now();
         if let Some((settings, output)) = self.settings.as_mut().zip(self.output.as_ref()) {
-            settings.expire(
-                &mut self.scene,
-                &self.args,
-                &output.window,
-                std::time::Instant::now(),
-            );
-            events.set_control_flow(
-                settings
-                    .deadline()
-                    .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
-            );
+            settings.expire(&mut self.scene, &self.args, &output.window, now);
         }
+        let mut wake_at = self
+            .settings
+            .as_ref()
+            .and_then(super::settings::Screen::deadline);
+        if let Some((deadline, output)) = self.pacer.deadline().zip(self.output.as_ref()) {
+            if deadline > now {
+                wake_at = Some(wake_at.map_or(deadline, |other| deadline.min(other)));
+            } else {
+                output.window.request_redraw();
+            }
+        }
+        events.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn resumed(&mut self, events: &ActiveEventLoop) {
@@ -62,6 +66,7 @@ impl ApplicationHandler for Player {
     fn suspended(&mut self, _events: &ActiveEventLoop) {
         self.audio.pause();
         self.suspended = true;
+        self.pacer.clear();
         self.stats.reset();
         self.invalidate_temporal();
         self.refresh_input();
@@ -133,6 +138,7 @@ impl ApplicationHandler for Player {
             WindowEvent::Occluded(hidden) => {
                 output.occluded = hidden;
                 if hidden {
+                    self.pacer.clear();
                     self.stats.reset();
                     if let Some(history) = &mut self.temporal {
                         history.invalidate();

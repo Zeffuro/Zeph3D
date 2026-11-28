@@ -82,10 +82,10 @@ pub fn encode(image: &RgbaImage, srgb: bool) -> Vec<u8> {
 }
 
 pub fn check_size(width: u32, height: u32, budget: usize) -> Result<()> {
-    ensure!(width > 0 && height > 0, "glTF image has empty dimensions");
+    ensure!(width > 0 && height > 0, "image has empty dimensions");
     ensure!(
         size(width, height) <= budget,
-        "glTF image {}×{} mip chain exceeds the cooked mesh size limit",
+        "image {}×{} mip chain exceeds the cooked asset size limit",
         width,
         height
     );

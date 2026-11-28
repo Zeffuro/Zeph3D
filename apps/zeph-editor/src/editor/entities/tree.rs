@@ -259,6 +259,19 @@ impl Tree {
         self.rebuild_rows();
     }
 
+    pub fn set_all_collapsed(&mut self, collapsed: bool) {
+        let mut changed = false;
+        for node in &mut self.nodes {
+            if !node.children.is_empty() && node.collapsed != collapsed {
+                node.collapsed = collapsed;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_rows();
+        }
+    }
+
     pub fn reveal(&mut self, id: &str) {
         let Some(mut node) = self.index(id) else {
             return;

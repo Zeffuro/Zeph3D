@@ -7,11 +7,11 @@ use zeph_render::editing::{CameraProjection, EditCommand, EditSession};
 use zeph_render::{
     AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, EntityScene,
     FogSettings, GradeSettings, HdrSettings, HeightFogSettings, LightingView, LocalLight,
-    PhysicsCollider, PhysicsConstraint, PhysicsHinge, ShadowCascadeSettings,
+    PhysicsConstraint, PhysicsHinge, ShadowCascadeSettings,
 };
 use zeph_rhi::{AntiAliasing, TEMPORAL_SAMPLES};
 
-use crate::preview::{MotionMode, Preview};
+use crate::preview::{CameraMonitor, MotionMode, Preview};
 
 mod actions;
 mod animation;
@@ -23,11 +23,13 @@ mod clipboard;
 mod component_migration;
 mod control;
 mod demo_conversion;
+mod dock_drag;
 mod document;
 mod duel;
 mod entities;
 mod exporter;
 mod extensions;
+mod gameplay_fields;
 mod input;
 mod inspector_session;
 mod keymap;
@@ -45,14 +47,22 @@ mod physics_preview_tests;
 mod play;
 mod prefabs;
 mod preferences;
+#[cfg(test)]
+mod preview_history_tests;
 mod profiler;
+#[cfg(feature = "wasm")]
+mod project_rust;
 mod project_settings;
 mod recipes;
 #[cfg(test)]
 mod scale;
 mod scene_browser;
 mod scene_cameras;
+mod scene_settings;
 mod scene_tabs;
+mod script_authoring;
+mod script_editor;
+mod script_properties_ui;
 mod sprites;
 mod telemetry;
 mod terrain;
@@ -64,10 +74,8 @@ mod workspace;
 
 pub(crate) use control::run_control;
 pub(crate) use document::Document;
-use entities::{EntityEditor, HierarchyAction};
-pub(crate) use workspace::{EditorApp, default_state_directory};
-
-use theme::{ACCENT, ERROR, MUTED};
+use entities::{EntityEditor, HierarchyAction, HierarchyOptions, PresetAvailability};
+pub(crate) use workspace::{EditorApp, LaunchApp, default_state_directory};
 
 pub(super) struct Editor {
     session: EditSession,
@@ -87,6 +95,7 @@ pub(super) struct Editor {
     motion_vectors: bool,
     ascii_source: Option<zeph_rhi::ascii::Source>,
     camera_settings: scene_cameras::Settings,
+    camera_monitor: CameraMonitor,
     temporal_aa: bool,
     temporal_refinement: u8,
     restart_preview: Option<PreviewRestart>,
@@ -101,7 +110,11 @@ pub(super) struct Editor {
     navigation: navigation::Navigation,
     play: play::Play,
     scene_run_action: Option<workspace::SceneRunAction>,
+    search_request: Option<workspace::SearchMode>,
     assets: assets::AssetBrowser,
+    script_editor: script_editor::ScriptEditor,
+    #[cfg(feature = "wasm")]
+    project_rust: project_rust::Projects,
     prefab_browser: prefabs::Browser,
     recipe_packages: packages::Browser,
     recipes: recipes::Recipes,
@@ -123,6 +136,7 @@ pub(super) struct Editor {
     collider_draft: lighting::Draft<physics_colliders::ColliderDraft>,
     constraint_draft: lighting::Draft<Vec<PhysicsConstraint>>,
     particle_draft: particles::Draft,
+    particle_preview: Option<particles::Preview>,
     terrain_tools: terrain::Tools,
     hdr_draft: lighting::Draft<HdrSettings>,
     environment_picker: assets::AssetPicker,
@@ -143,28 +157,17 @@ enum PreviewRestart {
     PreserveTick,
 }
 
-#[derive(PartialEq)]
-struct PhysicsPreviewState {
-    colliders: Vec<PhysicsCollider>,
-    hinges: Vec<PhysicsHinge>,
-    constraints: Vec<PhysicsConstraint>,
-}
-
 impl Editor {
     pub fn new(
-        context: &eframe::CreationContext<'_>,
+        context: &egui::Context,
+        render_state: Option<egui_wgpu::RenderState>,
         document: Document,
         session: EditSession,
         root: &Path,
     ) -> Self {
-        let mut editor = Self::open_session(
-            session,
-            root,
-            context.wgpu_render_state.clone(),
-            Some(context.egui_ctx.clone()),
-        );
+        let mut editor = Self::open_session(session, root, render_state, Some(context.clone()));
         editor.document = Some(document);
-        editor.sync_appearance(&context.egui_ctx);
+        editor.sync_appearance(context);
         editor
     }
 
@@ -216,7 +219,10 @@ impl Editor {
             entities: EntityEditor::default(),
             title: String::new(),
             background: [0.0; 3],
-            save_path: root.join("project.edited.json").display().to_string(),
+            save_path: root
+                .join("project.edited.zephproject")
+                .display()
+                .to_string(),
             save_copy_dialog: None,
             status: String::from("Project loaded"),
             error: preferences_error
@@ -232,6 +238,7 @@ impl Editor {
             motion_vectors: false,
             ascii_source: None,
             camera_settings: Default::default(),
+            camera_monitor: Default::default(),
             temporal_aa: false,
             temporal_refinement: 0,
             restart_preview: Some(PreviewRestart::Reset),
@@ -246,7 +253,11 @@ impl Editor {
             navigation: navigation::Navigation::default(),
             play: play::Play::default(),
             scene_run_action: None,
+            search_request: None,
             assets,
+            script_editor: script_editor::ScriptEditor::default(),
+            #[cfg(feature = "wasm")]
+            project_rust: project_rust::Projects::default(),
             prefab_browser: prefabs::Browser::default(),
             recipe_packages: packages::Browser::default(),
             recipes: recipes::Recipes::default(),
@@ -263,6 +274,7 @@ impl Editor {
             collider_draft: lighting::Draft::default(),
             constraint_draft: lighting::Draft::default(),
             particle_draft: particles::Draft::default(),
+            particle_preview: None,
             terrain_tools: terrain::Tools::default(),
             hdr_draft: lighting::Draft::default(),
             environment_picker: assets::AssetPicker::default(),
@@ -309,11 +321,16 @@ impl Editor {
         self.hdr_draft = lighting::Draft::default();
         self.environment_picker = assets::AssetPicker::default();
         self.particle_draft = particles::Draft::default();
+        self.particle_preview = None;
         self.terrain_tools.leave_scene();
+        let changed_scene = self.selected != id;
         self.selected = id;
         self.scene_tabs.remember(&self.selected);
         self.reload_inspector();
         self.refresh_entities(None);
+        if changed_scene {
+            self.use_scene_ui_startup_in_preview();
+        }
         self.invalidate_ui_authoring();
         self.preview_ready = false;
         self.error = None;
@@ -341,26 +358,32 @@ impl Editor {
             scene_entities(&self.session, &self.selected),
             preferred,
         );
+        self.reconcile_particle_preview();
     }
 
     fn apply_edit(&mut self, command: EditCommand) -> Result<()> {
         self.ensure_editing()?;
+        if !self.session.has_active_transaction()
+            && match command {
+                EditCommand::Undo {} => !self.session.can_undo(),
+                EditCommand::Redo {} => !self.session.can_redo(),
+                _ => false,
+            }
+        {
+            return Ok(());
+        }
+        if let EditCommand::CreateRuntimeUi {
+            scene,
+            document,
+            font,
+            starter,
+        } = &command
+        {
+            self.prepare_runtime_ui_creation(scene, document, font, starter)?;
+        }
         let projection = self.projection();
         let visibility_materials = self.visibility_materials();
         let history = matches!(command, EditCommand::Undo {} | EditCommand::Redo {});
-        let tracks_physics = history
-            || matches!(
-                &command,
-                EditCommand::SetPhysicsCollider { scene, .. }
-                    | EditCommand::SetPhysicsHinges { scene, .. }
-                    | EditCommand::SetPhysicsConstraints { scene, .. }
-                    if scene == &self.selected
-            );
-        let prior_physics = if tracks_physics {
-            self.physics_preview_state()
-        } else {
-            None
-        };
         let tracks_animation = history
             || matches!(
                 &command,
@@ -370,78 +393,18 @@ impl Editor {
         let camera_edit = matches!(&command, EditCommand::SetSceneCameras { scene, .. } if scene == &self.selected);
         let prior_camera =
             (history || camera_edit).then(|| (self.editor_camera(), self.viewport_ascii_source()));
-        let particle_edit = matches!(
-            &command,
-            EditCommand::SetParticleEmitter { scene, .. } if scene == &self.selected
-        );
-        let prior_terrain = history.then(|| self.terrain().cloned());
-        let terrain_edit = matches!(
-            &command,
-            EditCommand::SetTerrain { scene, .. } | EditCommand::SculptTerrain { scene, .. }
-                if scene == &self.selected
-        );
-        let prior_lighting = history.then(|| {
-            (
-                self.hdr().cloned(),
-                self.local_lights().map(|lights| lights.to_vec()),
-                self.shadow_cascades(),
-                self.fog(),
-                self.height_fog(),
-                self.bloom(),
-                self.grade(),
-                self.ambient_occlusion(),
-            )
-        });
-        let lighting_edit = matches!(
-            &command,
-            EditCommand::SetEntityHdr { scene, .. }
-                | EditCommand::SetLocalLights { scene, .. } | EditCommand::SetFog { scene, .. }
-                | EditCommand::SetShadowCascades { scene, .. }
-                | EditCommand::SetHeightFog { scene, .. }
-                | EditCommand::SetBloom { scene, .. }
-                | EditCommand::SetGrade { scene, .. }
-                | EditCommand::SetAmbientOcclusion { scene, .. }
-                if scene == &self.selected
-        );
-        let ui_edit = ui_authoring::document_for_scene(&self.session, &self.selected)
-            .is_some_and(|(active, _)| {
-                history || matches!(&command, EditCommand::EditRuntimeUi { document, .. } if document == active)
-            });
-        let replaces_linked_content = matches!(
+        let updates_scene_only = matches!(
             command,
-            EditCommand::DefinePrefab { .. }
-                | EditCommand::ApplyPrefabOverrides { .. }
-                | EditCommand::InstallRecipePackage { .. }
-                | EditCommand::InstallRecipePackages { .. }
+            EditCommand::SetParticleEmitter { .. }
+                | EditCommand::SetTerrain { .. }
+                | EditCommand::SculptTerrain { .. }
         );
-        let before = if history || replaces_linked_content {
-            scene_entities(&self.session, &self.selected).cloned()
-        } else {
-            None
-        };
-        let entity_edit = match &command {
-            EditCommand::ConvertDemoGeometry { scene, .. }
-            | EditCommand::CreateEntity { scene, .. }
-            | EditCommand::DuplicateEntities { scene, .. }
-            | EditCommand::PasteEntities { scene, .. }
-            | EditCommand::DeleteEntity { scene, .. }
-            | EditCommand::RenameEntity { scene, .. }
-            | EditCommand::SetEntityTransform { scene, .. }
-            | EditCommand::ReparentEntity { scene, .. }
-            | EditCommand::SetEntityEditorState { scene, .. }
-            | EditCommand::SetEntityVisual { scene, .. }
-            | EditCommand::SetEntityProperty { scene, .. }
-            | EditCommand::SetCharacter { scene, .. }
-            | EditCommand::SetNavigation { scene, .. }
-            | EditCommand::BakeNavigation { scene }
-            | EditCommand::SetDuel { scene, .. }
-            | EditCommand::InstantiatePrefab { scene, .. }
-            | EditCommand::RevertPrefabOverrides { scene, .. }
-            | EditCommand::DetachPrefab { scene, .. } => scene == &self.selected,
-            EditCommand::ApplyRecipe { request } => request.scene == self.selected,
-            EditCommand::RefreshRecipe { request } => request.scene == self.selected,
-            _ => false,
-        };
+        let prior_ui = self.ui_attachment();
+        let opens_ui = matches!(
+            &command,
+            EditCommand::CreateRuntimeUi { scene, .. } | EditCommand::LinkRuntimeUi { scene, .. }
+                if scene == &self.selected
+        );
         let copy_before = if matches!(&command, EditCommand::DuplicateEntities { scene, .. } | EditCommand::PasteEntities { scene, .. } if scene == &self.selected)
         {
             scene_entities(&self.session, &self.selected).map(|scene| {
@@ -491,7 +454,7 @@ impl Editor {
         };
         let ui_command = matches!(command, EditCommand::EditRuntimeUi { .. });
         let revision = self.session.revision();
-        self.session.execute(command)?;
+        let effects = self.session.execute_for_scene(command, &self.selected)?;
         if self.session.revision() != revision {
             self.clear_recipe_preview();
             self.recipe_packages.clear_preview();
@@ -503,13 +466,12 @@ impl Editor {
             self.select(id);
             return Ok(());
         }
-        let entity_history = (history || replaces_linked_content)
-            && scene_entities(&self.session, &self.selected) != before.as_ref();
         if history {
             self.reconcile_scene_tabs();
             self.reload_inspector();
         }
-        if entity_edit || entity_history {
+        let refresh_hierarchy = (effects.entities && !updates_scene_only) || selection.is_some();
+        if refresh_hierarchy {
             self.refresh_entities(selection.as_ref().and_then(|id| id.as_deref()));
             if let Some(before) = copy_before
                 && let Some(scene) = scene_entities(&self.session, &self.selected)
@@ -531,8 +493,6 @@ impl Editor {
                     );
                 }
             }
-            self.restart_preview
-                .get_or_insert(PreviewRestart::PreserveTick);
         } else if self.projection() != projection {
             self.restart_preview = Some(PreviewRestart::Reset);
         }
@@ -540,43 +500,28 @@ impl Editor {
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
         }
-        if ui_edit {
+        let ui_attachment_changed = self.update_ui_attachment(prior_ui, opens_ui);
+        if effects.runtime_ui || ui_attachment_changed {
             self.invalidate_ui_authoring();
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
         }
-        if tracks_physics && prior_physics != self.physics_preview_state() {
+        if effects.physics {
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
         }
-        if (particle_edit && self.session.revision() != revision)
-            || prior_animation.is_some_and(|prior| prior != self.animation_playback())
-        {
+        if prior_animation.is_some_and(|prior| prior != self.animation_playback()) {
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
         }
-        if (terrain_edit && self.session.revision() != revision)
-            || prior_terrain.is_some_and(|prior| prior.as_ref() != self.terrain())
-        {
+        if effects.entities || refresh_hierarchy {
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
-            if self.terrain().is_none() {
+            if self.terrain_tools.enabled && self.terrain().is_none() {
                 self.terrain_tools.enabled = false;
             }
         }
-        let lighting_history = prior_lighting.is_some_and(
-            |(hdr, lights, shadows, fog, height_fog, bloom, grade, ao)| {
-                hdr.as_ref() != self.hdr()
-                    || lights.as_deref() != self.local_lights()
-                    || shadows != self.shadow_cascades()
-                    || fog != self.fog()
-                    || height_fog != self.height_fog()
-                    || bloom != self.bloom()
-                    || grade != self.grade()
-                    || ao != self.ambient_occlusion()
-            },
-        );
-        if (lighting_edit && self.session.revision() != revision) || lighting_history {
+        if effects.lighting {
             self.hdr_draft = lighting::Draft::default();
             if self.local_lights().is_none() {
                 self.lighting_preview = None;
@@ -592,20 +537,8 @@ impl Editor {
         }
         self.preview_pending = true;
         self.error = None;
-        self.status = format!("{} · edit applied", self.selected);
+        self.status = format!("Edited {}", self.selected);
         Ok(())
-    }
-
-    fn physics_preview_state(&self) -> Option<PhysicsPreviewState> {
-        let scene = lighting::scene(&self.session, &self.selected)?;
-        let hinges = scene.physics_hinges()?;
-        Some(PhysicsPreviewState {
-            colliders: (0..hinges.body_count)
-                .filter_map(|body| scene.physics_collider(body))
-                .collect(),
-            hinges: hinges.joints.to_vec(),
-            constraints: scene.physics_constraints()?.constraints.to_vec(),
-        })
     }
 
     fn invalidate_motion_history(&mut self) {
@@ -615,16 +548,26 @@ impl Editor {
     }
 
     fn update_preview(&mut self) {
+        self.reconcile_particle_preview();
         let changed = std::mem::take(&mut self.preview_pending);
-        if !changed && self.temporal_refinement == 0 {
+        let now = std::time::Instant::now();
+        let monitor_due = self.camera_monitor.delay(now) == Some(std::time::Duration::ZERO);
+        let particle_due = !self.has_gesture()
+            && self
+                .particle_preview
+                .as_ref()
+                .is_some_and(|preview| preview.due(now));
+        if !changed && self.temporal_refinement == 0 && !monitor_due && !particle_due {
             return;
         }
         let mode = self.preview_motion_mode();
         let ascii = self.viewport_ascii_source();
         let camera = self
             .preview_scene_camera()
-            .and_then(|view| zeph_render::EditorCamera::from_pose(view.pose).ok())
+            .zip(self.camera_scene())
+            .and_then(|(view, scene)| self.scrubbed_scene_camera(scene, view).ok())
             .or_else(|| self.navigation.camera(&self.selected))
+            .or_else(|| self.terrain_stroke_camera())
             .or_else(|| {
                 self.camera_scene()
                     .filter(|scene| scene.cameras.play.is_some())
@@ -642,9 +585,37 @@ impl Editor {
             .active()
             .then(|| (self.profiler.next_id(), std::time::Instant::now()));
         let ui_preview = self.runtime_ui_preview();
-        let capture_projection = self.construction_grid_requested();
+        let ui_section_defaults = self.ui_preview_section_defaults();
+        let ui_text = self
+            .ui_preview_text()
+            .map(|(id, text)| (id, text.to_owned()));
+        let ui_progress = self
+            .ui_progress_preview()
+            .map(|(id, bar)| (id, bar.clone()));
+        let scene_effects = self.viewport_scene_effects();
+        let capture_projection =
+            self.construction_grid_requested() || self.entity_guide_requested();
+        let monitor = self.monitor_camera().cloned();
+        let monitor_path = self
+            .camera_scene()
+            .zip(monitor.as_ref())
+            .and_then(|(scene, view)| {
+                matches!(
+                    scene.cameras.motion(&view.id),
+                    Some(zeph_render::CameraMotion::Path(_))
+                )
+                .then(|| self.scrubbed_scene_camera(scene, view).ok())
+                .flatten()
+            });
         let logical_extent = self.preview_extent();
         let render_extent = self.preview_render_extent(logical_extent);
+        let anti_aliasing = self.preview_spatial_aa();
+        let indexed_update = self.viewport_tools.pending_indexed_update.take();
+        let particle_sample = self
+            .particle_preview
+            .as_ref()
+            .map(|preview| preview.sample(now));
+        let mut particle_available = true;
         let result = (|| {
             let state = self
                 .render_state
@@ -652,12 +623,10 @@ impl Editor {
                 .context("eframe wgpu render state unavailable")?;
             let preview = match &mut self.preview {
                 Some(preview) => {
-                    preview.set_anti_aliasing(state, self.anti_aliasing)?;
+                    preview.set_anti_aliasing(state, anti_aliasing)?;
                     preview
                 }
-                slot @ None => {
-                    slot.insert(Preview::for_egui(state, self.anti_aliasing, render_extent)?)
-                }
+                slot @ None => slot.insert(Preview::for_egui(state, anti_aliasing, render_extent)?),
             };
             preview.set_extents(state, render_extent, logical_extent)?;
             preview.set_ascii_source(ascii)?;
@@ -692,22 +661,75 @@ impl Editor {
                     }
                 }
                 self.restart_preview = None;
+            } else if let Some(update) = indexed_update {
+                match update {
+                    viewport::IndexedPreviewUpdate::Move => {
+                        preview.update_indexed_translation(project, false)?;
+                    }
+                    viewport::IndexedPreviewUpdate::Deform { finish } => {
+                        if !preview.update_indexed_deformation(project, finish) {
+                            self.viewport_tools.use_transform_rebuild();
+                            preview.rebuild(project, index)?;
+                        }
+                    }
+                }
             }
             preview.set_graphics_preview(self.project_settings.preview_settings(project));
+            if let Some((authored, draft)) = scene_effects {
+                preview.set_scene_effects(authored, draft);
+            }
             if project.scenes[index].is_lighting()
                 && let Some(view) = self.lighting_preview
             {
                 preview.set_lighting_view(view)?;
             }
-            preview.set_ui_preview(ui_preview)?;
+            preview.set_ui_preview(ui_preview, ui_section_defaults)?;
             preview.set_collider_view(self.collider_view);
+            if let Some(renderer) = preview.scene_renderer_mut() {
+                renderer
+                    .set_ui_preview_text(ui_text.as_ref().map(|(id, text)| (*id, text.as_str())));
+                renderer.set_ui_progress_preview(ui_progress.as_ref().map(|(id, bar)| (*id, bar)));
+                particle_available = renderer.set_particle_preview(particle_sample);
+            }
+            let particle_active = particle_available && particle_sample.is_some();
+            let mut reuse = false;
+            if let Some(view) = monitor.as_ref()
+                && self
+                    .camera_monitor
+                    .needs_render(&self.selected, &view.id, changed)
+            {
+                preview.sample_editor_pose()?;
+                self.camera_monitor.render(
+                    state,
+                    preview,
+                    project,
+                    index,
+                    view,
+                    scene_cameras::display_source(view.display),
+                    monitor_path,
+                );
+                reuse = true;
+            }
+            if particle_active && !reuse && changed {
+                preview.sample_editor_pose()?;
+            }
             preview.capture_viewport_projection(capture_projection);
-            if let Some(camera) = camera {
-                preview.render_with_camera(project, index, Some(&camera))
+            if reuse || particle_active {
+                preview.render_editor_pose(project, index, camera.as_ref(), true)
+            } else if let Some(camera) = camera.as_ref() {
+                preview.render_with_camera(project, index, Some(camera))
             } else {
                 preview.render(project, index)
             }
         })();
+        if !particle_available {
+            self.particle_preview = None;
+            self.status = "The selected emitter is unavailable in this preview".into();
+        } else if result.is_err() {
+            self.particle_preview = None;
+        } else if let Some(preview) = &mut self.particle_preview {
+            preview.record_sample(now);
+        }
         if let Some((id, start)) = sample
             && result.is_ok()
         {
@@ -726,6 +748,16 @@ impl Editor {
             self.temporal_refinement = 0;
         }
         if let Err(error) = result {
+            if matches!(
+                indexed_update,
+                Some(viewport::IndexedPreviewUpdate::Deform { .. })
+            ) {
+                self.viewport_tools.use_transform_rebuild();
+                self.invalidate_transform_preview();
+            }
+            if indexed_update.is_some() {
+                self.cancel_viewport_gesture();
+            }
             if self.play.active() {
                 self.fail_play();
             }
@@ -734,51 +766,103 @@ impl Editor {
     }
 
     fn project_header(&self, ui: &mut egui::Ui, viewport_focused: bool) -> bool {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         ui.label(
             RichText::new("Zeph3D")
                 .size(theme::BRAND_SIZE)
                 .strong()
-                .color(ACCENT),
+                .color(theme::accent(ui)),
         );
         ui.separator();
         let title = &self.session.project().title;
-        ui.add(
-            egui::Label::new(
-                RichText::new(title)
-                    .size(theme::PROJECT_TITLE_SIZE)
-                    .strong(),
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(theme::PROJECT_TITLE_SIZE)
+                        .strong(),
+                )
+                .truncate(),
             )
-            .truncate(),
-        )
-        .on_hover_text(title);
+            .on_hover_text(title);
+        });
         if self.session.is_dirty() {
-            ui.colored_label(theme::UNSAVED, "Unsaved");
+            ui.colored_label(theme::unsaved(ui), "Unsaved");
         }
         if self.session.has_active_transaction() {
-            ui.colored_label(theme::EDITING, "Editing");
+            ui.colored_label(theme::editing(ui), "Editing");
         }
         match self.play.mode() {
             play::Mode::Playing => {
-                ui.colored_label(theme::PLAY, "Playing");
+                ui.colored_label(theme::play(ui), "Playing");
             }
             play::Mode::Paused => {
-                ui.colored_label(theme::PLAY, "Play paused");
+                ui.colored_label(theme::play(ui), "Play paused");
             }
             play::Mode::Editing => {}
         }
         if viewport_focused || self.navigation.focused(ui.ctx()) {
-            ui.colored_label(theme::FOCUS, "Focused viewport");
+            ui.colored_label(theme::accent(ui), "Focused viewport");
         }
         self.error.as_deref().is_some_and(|error| {
-            ui.small_button(RichText::new("Error").color(ERROR))
+            ui.small_button(RichText::new("Error").color(ui.visuals().error_fg_color))
                 .on_hover_text(error)
                 .clicked()
         })
     }
 
-    fn hierarchy(&mut self, ui: &mut egui::Ui) {
+    fn hierarchy(&mut self, ui: &mut egui::Ui) -> bool {
         if let Some(scene) = scene_entities(&self.session, &self.selected) {
-            let result = match self.entities.browser(ui, &self.selected, scene) {
+            if self.document.is_some()
+                && let Ok(scene) = self.session.inspect_scene(&self.selected)
+            {
+                let summary = ui_authoring::attachment::summary(scene.scene);
+                ui.add(egui::Label::new(egui::RichText::new(&summary).weak()).truncate())
+                    .on_hover_text(summary);
+            }
+            let availability = PresetAvailability::for_editor(self);
+            let widgets = ui_authoring::hierarchy_widgets(
+                &self.session,
+                &self.selected,
+                self.assets.textures(),
+                self.selected_ui_widget(),
+                self.hierarchy_ui_page(),
+            );
+            let create_ui_document = widgets.is_none()
+                && self.scene_navigation_enabled()
+                && self.runtime_ui_creation_unavailable().is_none();
+            let script_drop_root = if !self.play.active() && !self.session.has_active_transaction()
+            {
+                self.document.as_ref().map(Document::root)
+            } else {
+                None
+            };
+            let action = self.entities.browser_with_widgets(
+                ui,
+                &self.selected,
+                scene,
+                availability,
+                widgets,
+                HierarchyOptions {
+                    create_ui_document,
+                    script_drop_root,
+                },
+            );
+            if matches!(
+                &action,
+                Some(
+                    HierarchyAction::Edit(_)
+                        | HierarchyAction::Create(..)
+                        | HierarchyAction::AttachScript { .. }
+                        | HierarchyAction::SceneSettings
+                        | HierarchyAction::SelectionChanged
+                )
+            ) && !self.finish_ui_widget_input(ui.ctx())
+            {
+                self.entities.clear_selection();
+                return false;
+            }
+            let result = match action {
                 Some(HierarchyAction::Edit(command)) => {
                     let reparenting =
                         matches!(command.as_ref(), EditCommand::ReparentEntity { .. });
@@ -786,18 +870,53 @@ impl Editor {
                     if reparenting && let Some(message) = &self.error {
                         EntityEditor::report_drop_error(ui, &self.selected, message.clone());
                     }
-                    Ok(())
+                    if self.entities.selected().is_some() && self.selected_ui_widget().is_some() {
+                        Self::request_ui_inspector(ui.ctx());
+                        self.select_ui_widget(None)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Some(HierarchyAction::Create(preset, parent)) => {
+                    self.create_entity_preset(preset, parent).and_then(|()| {
+                        Self::request_ui_inspector(ui.ctx());
+                        self.select_ui_widget(None)
+                    })
                 }
                 Some(HierarchyAction::Copy(entity)) => {
                     self.copy_branches_to_clipboard(ui.ctx(), Some(&[entity]))
                 }
+                Some(HierarchyAction::SavePrefab(entity)) => self.open_prefab_capture(vec![entity]),
                 Some(HierarchyAction::PasteAtRoot) => self.start_action(actions::PASTE, ui.ctx()),
+                Some(HierarchyAction::SceneSettings) => return true,
+                Some(HierarchyAction::SelectionChanged) => {
+                    Self::request_ui_inspector(ui.ctx());
+                    self.select_ui_widget(None)
+                }
+                Some(HierarchyAction::Widget(action)) => {
+                    self.apply_widget_hierarchy_action(ui.ctx(), action)
+                }
+                Some(HierarchyAction::AttachScript { entity, asset }) => {
+                    self.attach_dropped_script(&entity, &asset).and_then(|()| {
+                        Self::request_ui_inspector(ui.ctx());
+                        self.select_ui_widget(None)
+                    })
+                }
+                Some(HierarchyAction::CreateUiDocument) => {
+                    self.entities.clear_selection();
+                    self.inspect_new_ui_document();
+                    Self::request_ui_inspector(ui.ctx());
+                    Ok(())
+                }
                 None => Ok(()),
             };
             if let Err(error) = result {
                 self.error = Some(format!("{error:#}"));
             }
         } else {
+            if ui.button("Scene Settings").clicked() {
+                return true;
+            }
             if self.can_convert_selected_demo() {
                 ui.weak("This scene generates its objects. Convert it to edit them individually.");
                 self.tool_action(ui, actions::CONVERT_DEMO_GEOMETRY, None);
@@ -805,19 +924,63 @@ impl Editor {
                 ui.weak("This scene generates its objects during preview. Move, Rotate, and Scale act on authored entities.");
             }
         }
+        false
     }
 
-    fn diagnostics(&mut self, ui: &mut egui::Ui) {
+    fn diagnostics(&mut self, ui: &mut egui::Ui) -> Option<profiler::LogTarget> {
         if let Some(preview) = &self.preview
             && self.preview_ready
-            && self.anti_aliasing != preview.anti_aliasing()
+            && self.preview_spatial_aa() != preview.anti_aliasing()
         {
-            ui.colored_label(theme::WARNING, "MSAA 4× unavailable on this device");
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "MSAA 4× unavailable on this device",
+            );
         }
-        self.profiler.show_console(
-            ui,
-            self.preview.as_ref().map(|preview| preview.adapter_name()),
+        self.show_interactive_console(ui)
+    }
+
+    fn note_console_status(&mut self) {
+        self.profiler
+            .note_scene_status(&self.status, self.error.as_deref(), Some(&self.selected));
+    }
+
+    fn select_console_entity(&mut self, location: profiler::LogLocation) -> Result<()> {
+        anyhow::ensure!(
+            !self.session.has_active_transaction(),
+            "Finish or cancel the current edit first"
         );
+        let scene = scene_entities(&self.session, &location.scene)
+            .context("The Console entry's scene is unavailable")?;
+        anyhow::ensure!(
+            scene
+                .entities
+                .iter()
+                .any(|entity| entity.id == location.entity),
+            "Entity {} is no longer in scene {}",
+            location.entity,
+            location.scene
+        );
+        anyhow::ensure!(
+            !scene.editor_state(&location.entity).locked,
+            "Selection is locked for this entity"
+        );
+        if self.selected != location.scene {
+            self.ensure_editing()?;
+            self.select(location.scene);
+        }
+        anyhow::ensure!(
+            self.entities.select_entity(
+                &self.selected,
+                scene_entities(&self.session, &self.selected)
+                    .context("This scene has no authored entities")?,
+                Some(&location.entity),
+                false,
+            ),
+            "Entity is unavailable in the active scene"
+        );
+        self.status = format!("Selected {}", location.entity);
+        Ok(())
     }
 }
 
@@ -833,7 +996,14 @@ fn save_manifest(session: &EditSession, path: &Path) -> Result<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     session.validate_runtime_ui_sources(parent)?;
-    document::install_copy(path, &session.manifest_json()?)
+    let independent = zeph_render::SceneDocuments::default();
+    let prepared = session.prepare_manifest(
+        parent,
+        zeph_render::is_project_descriptor(path).then_some(&independent),
+    )?;
+    document::install_copy(path, prepared.bytes())?;
+    prepared.commit();
+    Ok(())
 }
 
 #[cfg(test)]

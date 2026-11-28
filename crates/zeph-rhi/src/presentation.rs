@@ -9,6 +9,9 @@ use crate::{
     weighted_graph::WeightedAttachments,
 };
 
+#[cfg(test)]
+mod ascii_tests;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PresentationStage {
     Cull,
@@ -43,17 +46,17 @@ impl FrameOutput {
         match (self, source) {
             (Self::Surface | Self::AsciiSurface | Self::AsciiDepthSurface, source) => {
                 match source {
-                    ascii::Source::Color => Self::AsciiSurface,
+                    ascii::Source::Color | ascii::Source::Contour => Self::AsciiSurface,
                     ascii::Source::Depth => Self::AsciiDepthSurface,
                 }
             }
             (Self::Color | Self::AsciiColor | Self::AsciiDepthColor, source) => match source {
-                ascii::Source::Color => Self::AsciiColor,
+                ascii::Source::Color | ascii::Source::Contour => Self::AsciiColor,
                 ascii::Source::Depth => Self::AsciiDepthColor,
             },
             (Self::Readback | Self::AsciiReadback | Self::AsciiDepthReadback, source) => {
                 match source {
-                    ascii::Source::Color => Self::AsciiReadback,
+                    ascii::Source::Color | ascii::Source::Contour => Self::AsciiReadback,
                     ascii::Source::Depth => Self::AsciiDepthReadback,
                 }
             }
@@ -142,6 +145,7 @@ pub struct RasterPlan {
     overlay: Option<PassId>,
     premultiply: Option<PassId>,
     ascii: Option<PassId>,
+    ascii_overlay: Option<PassId>,
     ascii_cells: Option<ResourceId>,
     ascii_depth: Option<ResourceId>,
     fxaa_source: Option<ResourceId>,
@@ -164,6 +168,7 @@ pub fn presentation_steps(
                 | RasterStage::Overlay
                 | RasterStage::Premultiply
                 | RasterStage::Ascii
+                | RasterStage::AsciiOverlay
                 | RasterStage::WeightedAccumulation
                 | RasterStage::WeightedResolve => {
                     unreachable!("legacy raster plan has no post-processing")
@@ -189,6 +194,7 @@ pub fn offscreen_steps(
                 | RasterStage::Overlay
                 | RasterStage::Premultiply
                 | RasterStage::Ascii
+                | RasterStage::AsciiOverlay
                 | RasterStage::WeightedAccumulation
                 | RasterStage::WeightedResolve => {
                     unreachable!("legacy raster plan has no post-processing")
@@ -209,6 +215,7 @@ pub enum RasterStage {
     Overlay,
     Premultiply,
     Ascii,
+    AsciiOverlay,
     Output,
 }
 
@@ -240,10 +247,22 @@ enum RasterFilter {
     Overlay,
     TexturedOverlay,
     Msaa4x,
+    AsciiOverlay,
+    FxaaAsciiOverlay,
+    Msaa4xAsciiOverlay,
 }
 
 impl RasterFilter {
-    fn for_frame(frame: Frame<'_>, aa: RasterAa) -> Self {
+    const VARIANTS: usize = Self::Msaa4xAsciiOverlay as usize + 1;
+
+    fn for_frame(frame: Frame<'_>, aa: RasterAa, destination: FrameOutput) -> Self {
+        if destination.is_ascii() && frame.draws.iter().any(|draw| draw.is_screen_overlay()) {
+            return match aa {
+                RasterAa::Off => Self::AsciiOverlay,
+                RasterAa::Fxaa => Self::FxaaAsciiOverlay,
+                RasterAa::Msaa4x => Self::Msaa4xAsciiOverlay,
+            };
+        }
         match aa {
             RasterAa::Off => return Self::Off,
             RasterAa::Msaa4x => return Self::Msaa4x,
@@ -261,12 +280,26 @@ impl RasterFilter {
         filter
     }
 
-    fn has_overlay(self) -> bool {
+    fn overlays_before_ascii(self) -> bool {
         matches!(self, Self::Overlay | Self::TexturedOverlay)
     }
 
+    fn overlays_after_ascii(self) -> bool {
+        matches!(
+            self,
+            Self::AsciiOverlay | Self::FxaaAsciiOverlay | Self::Msaa4xAsciiOverlay
+        )
+    }
+
     fn fxaa(self) -> bool {
-        matches!(self, Self::Fxaa | Self::Overlay | Self::TexturedOverlay)
+        matches!(
+            self,
+            Self::Fxaa | Self::Overlay | Self::TexturedOverlay | Self::FxaaAsciiOverlay
+        )
+    }
+
+    fn msaa(self) -> bool {
+        matches!(self, Self::Msaa4x | Self::Msaa4xAsciiOverlay)
     }
 }
 
@@ -297,7 +330,7 @@ pub fn raster_plan_for_frame(
         destination,
         VertexStreams::from_frame(frame),
         IndexedFrameInputs::default(),
-        RasterFilter::Off,
+        RasterFilter::for_frame(frame, RasterAa::Off, destination),
         false,
     )
 }
@@ -314,7 +347,7 @@ pub fn raster_plan_with_visibility(
         destination,
         VertexStreams::from_frame(frame),
         indexed,
-        RasterFilter::for_frame(frame, aa),
+        RasterFilter::for_frame(frame, aa, destination),
         false,
     )
 }
@@ -330,7 +363,7 @@ pub fn premultiplied_viewport_plan(
         FrameOutput::Color,
         VertexStreams::from_frame(frame),
         indexed,
-        RasterFilter::for_frame(frame, aa),
+        RasterFilter::for_frame(frame, aa, FrameOutput::Color),
         true,
     )
 }
@@ -347,7 +380,7 @@ fn plan(
     const BASE: usize = 4 * VertexStreams::VARIANTS;
     const INDEXED: usize = VisibilityInputs::VARIANTS * IndexedFrameInputs::BLEND_VARIANTS;
     const BASE_VARIANTS: usize = BASE + 2 * (INDEXED - 1);
-    const VARIANTS: usize = 5 * BASE_VARIANTS;
+    const VARIANTS: usize = RasterFilter::VARIANTS * BASE_VARIANTS;
     const DESTINATIONS: usize = FrameOutput::VARIANTS + 1;
     static PLANS: [[OnceLock<Box<RasterPlan>>; VARIANTS]; DESTINATIONS] =
         [const { [const { OnceLock::new() }; VARIANTS] }; DESTINATIONS];
@@ -367,7 +400,7 @@ fn plan(
     PLANS[destination_key][key + BASE_VARIANTS * filter as usize].get_or_init(|| {
         let mut graph = RenderGraph::default();
         let (color, display) = destination.graph_colors(&mut graph, "offscreen color");
-        let depth_label = match (destination.is_ascii(), filter == RasterFilter::Msaa4x) {
+        let depth_label = match (destination.is_ascii(), filter.msaa()) {
             (true, true) => "ASCII multisampled cell depth",
             (true, false) => "ASCII cell depth",
             (false, true) => "multisampled depth",
@@ -440,7 +473,7 @@ fn plan(
         let weighted = indexed
             .weighted
             .then(|| WeightedAttachments::new(&mut graph));
-        let multisampled_color = (filter == RasterFilter::Msaa4x && weighted.is_none())
+        let multisampled_color = (filter.msaa() && weighted.is_none())
             .then(|| graph.transient_resource("multisampled color", ResourceKind::ColorTexture));
         let raster_color = fxaa_source.unwrap_or(scene_color);
         let color_usage = if multisampled_color.is_some() {
@@ -465,20 +498,19 @@ fn plan(
                 &[(scene_color, Usage::ColorAttachment)],
             )
         });
-        let overlay = filter.has_overlay().then(|| {
-            let mut reads = Vec::new();
-            reads.extend(
-                inputs
-                    .iter()
-                    .filter(|(stream, _)| *stream == crate::VertexStream::Vertices)
-                    .map(|&(_, id)| (id, Usage::Vertex)),
-            );
-            if filter == RasterFilter::TexturedOverlay {
-                reads.extend(texture.map(|id| (id, Usage::Sampled)));
-            }
+        let overlay_reads = |textured| {
+            let mut reads: Vec<_> = inputs
+                .iter()
+                .filter(|(stream, _)| *stream == crate::VertexStream::Vertices)
+                .map(|&(_, id)| (id, Usage::Vertex))
+                .collect();
+            reads.extend(texture.filter(|_| textured).map(|id| (id, Usage::Sampled)));
+            reads
+        };
+        let overlay = filter.overlays_before_ascii().then(|| {
             graph.add_pass(
                 "screen overlays",
-                &reads,
+                &overlay_reads(filter == RasterFilter::TexturedOverlay),
                 &[
                     (scene_color, Usage::ColorAttachment),
                     (depth, Usage::DepthAttachment),
@@ -493,6 +525,13 @@ fn plan(
             )
         });
         let ascii = destination.add_ascii(&mut graph, color, depth, display);
+        let ascii_overlay = filter.overlays_after_ascii().then(|| {
+            graph.add_pass(
+                "full-resolution screen overlays",
+                &overlay_reads(true),
+                &[(display, Usage::ColorAttachment)],
+            )
+        });
         let output = match destination {
             FrameOutput::Readback
             | FrameOutput::AsciiReadback
@@ -521,6 +560,7 @@ fn plan(
             overlay,
             premultiply,
             ascii,
+            ascii_overlay,
             ascii_cells: ascii.map(|_| color),
             ascii_depth: destination.samples_ascii_depth().then_some(depth),
             fxaa_source,
@@ -564,7 +604,7 @@ impl RasterPlan {
     }
 
     pub fn has_overlay(&self) -> bool {
-        self.overlay.is_some()
+        self.overlay.is_some() || self.ascii_overlay.is_some()
     }
 
     pub fn steps(&self) -> impl Iterator<Item = (RasterStage, &[Transition])> {
@@ -593,6 +633,8 @@ impl RasterPlan {
                 RasterStage::Premultiply
             } else if Some(pass.id()) == self.ascii {
                 RasterStage::Ascii
+            } else if Some(pass.id()) == self.ascii_overlay {
+                RasterStage::AsciiOverlay
             } else {
                 RasterStage::Output
             };
@@ -602,190 +644,4 @@ impl RasterPlan {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ascii_surface_resolves_cells_into_the_presented_image() {
-        let destination = FrameOutput::AsciiSurface;
-        let raster = raster_plan(false, false, destination);
-        let lighting =
-            crate::lighting_plan(destination, true, true, false, crate::LightingTemporal::Off);
-        for graph in [raster.graph(), lighting.graph()] {
-            let [.., scene, glyphs, present] = graph.passes() else {
-                panic!("expected scene rendering, glyph resolve and present");
-            };
-            assert_eq!(glyphs.name(), "ASCII glyph resolve");
-            let &[(cells, Usage::Sampled), (rows, Usage::Uniform)] = glyphs.reads() else {
-                panic!("expected cell color and glyph rows");
-            };
-            assert_eq!(graph.resource(cells).unwrap().name(), "ASCII cell color");
-            assert_eq!(
-                graph.resource(rows).unwrap().initial_usage(),
-                Some(Usage::Uniform)
-            );
-            assert!(scene.writes().contains(&(cells, Usage::ColorAttachment)));
-            assert_ne!(cells, graph.output());
-            assert_eq!(glyphs.writes(), &[(graph.output(), Usage::ColorAttachment)]);
-            assert_eq!(present.reads(), &[(graph.output(), Usage::Present)]);
-        }
-    }
-
-    #[test]
-    fn ascii_depth_readback_samples_camera_depth_and_copies_the_glyph_image() {
-        let destination = FrameOutput::Readback.ascii(ascii::Source::Depth);
-        let raster = raster_plan(false, false, destination);
-        let lighting =
-            crate::lighting_plan(destination, true, true, false, crate::LightingTemporal::Off);
-        for graph in [raster.graph(), lighting.graph()] {
-            let [.., glyphs, readback] = graph.passes() else {
-                panic!("expected glyph resolve and readback");
-            };
-            assert_eq!(glyphs.name(), "ASCII glyph resolve");
-            let &(depth, Usage::Sampled) = glyphs.reads().last().unwrap() else {
-                panic!("expected a sampled depth input");
-            };
-            assert_eq!(graph.resource(depth).unwrap().name(), "ASCII cell depth");
-            assert!(glyphs.transitions().iter().any(|transition| {
-                transition.resource == depth
-                    && transition.before == Some(Usage::DepthAttachment)
-                    && transition.after == Usage::Sampled
-            }));
-            let &[(display, Usage::ColorAttachment)] = glyphs.writes() else {
-                panic!("expected glyph output");
-            };
-            assert_eq!(readback.reads(), &[(display, Usage::TransferSource)]);
-        }
-    }
-
-    #[test]
-    fn fxaa_delivers_the_filtered_image_to_present_and_readback() {
-        let frame = Frame {
-            clear: [0.0, 0.0, 0.0, 1.0],
-            vertices: &[],
-            material_details: &[],
-            material_uvs: &[],
-            draws: &[],
-            lighting: None,
-            visibility: None,
-        };
-        for (destination, final_usage) in [
-            (FrameOutput::Surface, Usage::Present),
-            (FrameOutput::Readback, Usage::TransferSource),
-        ] {
-            let plan = raster_plan_with_visibility(
-                frame,
-                destination,
-                IndexedFrameInputs::default(),
-                RasterAa::Fxaa,
-            );
-            let [draw, fxaa, output] = plan.graph().passes() else {
-                panic!("expected draw, FXAA and output");
-            };
-            let source = plan.fxaa_source().unwrap();
-            assert!(draw.writes().contains(&(source, Usage::ColorAttachment)));
-            assert_eq!(fxaa.reads(), &[(source, Usage::Sampled)]);
-            let filtered = fxaa.writes()[0].0;
-            assert_ne!(source, filtered);
-            assert_eq!(output.reads(), &[(filtered, final_usage)]);
-        }
-    }
-
-    #[test]
-    fn premultiplied_viewport_delivers_display_color_after_raster_and_filtering() {
-        let frame = Frame {
-            clear: [0.1, 0.2, 0.3, 0.5],
-            vertices: &[],
-            material_details: &[],
-            material_uvs: &[],
-            draws: &[],
-            lighting: None,
-            visibility: None,
-        };
-        for aa in [RasterAa::Off, RasterAa::Fxaa, RasterAa::Msaa4x] {
-            let plan = premultiplied_viewport_plan(frame, IndexedFrameInputs::default(), aa);
-            let graph = plan.graph();
-            let [.., producer, premultiply] = graph.passes() else {
-                panic!("expected straight-alpha color and premultiplication passes");
-            };
-            assert_eq!(
-                producer.name(),
-                if aa == RasterAa::Fxaa { "FXAA" } else { "draw" }
-            );
-            let &[(source, Usage::Sampled)] = premultiply.reads() else {
-                panic!("expected one sampled straight-alpha attachment");
-            };
-            assert_ne!(source, graph.output());
-            let write = if aa == RasterAa::Msaa4x {
-                Usage::ResolveDestination
-            } else {
-                Usage::ColorAttachment
-            };
-            assert!(producer.writes().contains(&(source, write)));
-            assert!(premultiply.transitions().contains(&Transition {
-                resource: source,
-                before: Some(write),
-                after: Usage::Sampled,
-            }));
-            assert_eq!(
-                premultiply.writes(),
-                &[(graph.output(), Usage::ColorAttachment)]
-            );
-            assert!(matches!(
-                plan.steps().last(),
-                Some((RasterStage::Premultiply, _))
-            ));
-        }
-    }
-
-    #[test]
-    fn offscreen_draw_transfers_the_color_target_into_readback() {
-        let mut steps = offscreen_steps(true, false);
-        let Some((OffscreenStage::Draw, draw)) = steps.next() else {
-            panic!("expected a draw before readback");
-        };
-        let color = draw
-            .iter()
-            .find(|transition| transition.after == Usage::ColorAttachment)
-            .unwrap();
-        let Some((OffscreenStage::Readback, transfer)) = steps.next() else {
-            panic!("expected readback after drawing");
-        };
-        assert!(transfer.contains(&Transition {
-            resource: color.resource,
-            before: Some(Usage::ColorAttachment),
-            after: Usage::TransferSource
-        }));
-        assert!(
-            transfer
-                .iter()
-                .any(|resource| resource.after == Usage::TransferDestination)
-        );
-        assert!(steps.next().is_none());
-    }
-
-    #[test]
-    fn visibility_stages_feed_the_draw_and_readback() {
-        for textured in [false, true] {
-            let mut steps = offscreen_steps(textured, true);
-            let Some((OffscreenStage::Cull, cull)) = steps.next() else {
-                panic!("expected cull");
-            };
-            let Some((OffscreenStage::Draw, draw)) = steps.next() else {
-                panic!("expected draw after cull");
-            };
-            for after in [Usage::StorageRead, Usage::Indirect] {
-                assert!(draw.iter().any(|transition| {
-                    transition.after == after
-                        && transition.before == Some(Usage::StorageWrite)
-                        && cull.iter().any(|write| {
-                            write.resource == transition.resource
-                                && write.after == Usage::StorageWrite
-                        })
-                }));
-            }
-            assert!(matches!(steps.next(), Some((OffscreenStage::Readback, _))));
-            assert!(steps.next().is_none());
-        }
-    }
-}
+mod tests;

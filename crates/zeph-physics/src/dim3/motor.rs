@@ -31,7 +31,12 @@ pub struct MotorConfig3d {
     pub step_min_width: f32,
     pub ground_snap: f32,
     pub skin: f32,
+    #[serde(skip_serializing_if = "is_full_collision_mask")]
     pub collision_mask: u32,
+}
+
+fn is_full_collision_mask(mask: &u32) -> bool {
+    *mask == u32::MAX
 }
 
 impl Default for MotorConfig3d {
@@ -151,6 +156,24 @@ impl CharacterMotor3d {
 
     pub fn state(&self) -> MotorState3d {
         self.state
+    }
+
+    /// Visit sensor shapes that overlap the current capsule within the supplied layer mask.
+    pub fn visit_sensor_overlaps(
+        &self,
+        world: &PhysicsWorld3d,
+        mask: u32,
+        mut visit: impl FnMut(BodyHandle),
+    ) -> Result<(), PhysicsError> {
+        let pose = self.capsule_pose(self.state.feet)?;
+        world.with_sensor_queries(mask, |queries| {
+            for (handle, _) in queries.intersect_shape(pose, &self.capsule) {
+                if let Some((_, body)) = world.query_participant(handle) {
+                    visit(body);
+                }
+            }
+        });
+        Ok(())
     }
 
     /// Reset to a valid spawn pose. Slight overlaps are repaired within a fixed budget.

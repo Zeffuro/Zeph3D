@@ -15,9 +15,10 @@ use serde::Serialize;
 use zeph_asset::{
     Asset, AssetId, ContentHash, Dependency, DependencyKind, RuntimeAssetDir, read_file,
 };
+use zeph_render::script_properties::ScriptAssetKind;
 
 use super::{
-    BrowserKind,
+    AssetBrowser, BrowserKind,
     jobs::{JobProgress, project_root},
     source,
     watch::Changes,
@@ -37,8 +38,14 @@ pub(super) struct Index {
     pub files: Vec<Arc<IndexedFile>>,
     pub meshes: Arc<[AssetId]>,
     pub animations: Arc<[AssetId]>,
+    reference_meshes: Arc<[AssetId]>,
+    reference_animations: Arc<[AssetId]>,
+    pub scripts: Arc<[AssetId]>,
+    pub plugins: Arc<[AssetId]>,
     pub environments: Arc<[AssetId]>,
     pub textures: Arc<[AssetId]>,
+    pub fonts: Arc<[AssetId]>,
+    audio: Arc<[AssetId]>,
     pub problems: Vec<usize>,
     pub diagnostics: Vec<String>,
     pub skipped_diagnostics: usize,
@@ -52,6 +59,32 @@ pub(super) struct Index {
     identity_errors: Vec<Option<&'static str>>,
     source_hashes: HashMap<ContentHash, Option<usize>>,
     source_stems: HashMap<BrowserKind, HashMap<String, Option<usize>>>,
+}
+
+impl AssetBrowser {
+    pub fn script_reference_assets(&self, kind: ScriptAssetKind) -> &Arc<[AssetId]> {
+        match kind {
+            ScriptAssetKind::Mesh => &self.index.reference_meshes,
+            ScriptAssetKind::Texture => &self.index.textures,
+            ScriptAssetKind::Animation => &self.index.reference_animations,
+            ScriptAssetKind::Environment => &self.index.environments,
+            ScriptAssetKind::Font => &self.index.fonts,
+            ScriptAssetKind::Audio => &self.index.audio,
+        }
+    }
+}
+
+impl From<ScriptAssetKind> for BrowserKind {
+    fn from(kind: ScriptAssetKind) -> Self {
+        match kind {
+            ScriptAssetKind::Mesh => Self::Mesh,
+            ScriptAssetKind::Texture => Self::Texture,
+            ScriptAssetKind::Animation => Self::Animation,
+            ScriptAssetKind::Environment => Self::Environment,
+            ScriptAssetKind::Font => Self::Font,
+            ScriptAssetKind::Audio => Self::Audio,
+        }
+    }
 }
 
 pub(super) struct IndexedFile {
@@ -583,10 +616,29 @@ impl Index {
         }
         let mut meshes = Vec::new();
         let mut animations = Vec::new();
+        let mut scripts = Vec::new();
+        let mut plugins = Vec::new();
         let mut environments = Vec::new();
         let mut textures = Vec::new();
+        let mut fonts = Vec::new();
+        let mut audio = Vec::new();
         for (row, file) in self.files.iter().enumerate() {
             progress.check()?;
+            if !file.source
+                && file.error.is_none()
+                && let Some(id) = &file.id
+            {
+                match file.kind {
+                    BrowserKind::Script => scripts.push(id.clone()),
+                    BrowserKind::Plugin => plugins.push(id.clone()),
+                    BrowserKind::Audio
+                        if ScriptAssetKind::of(id) == Some(ScriptAssetKind::Audio) =>
+                    {
+                        audio.push(id.clone());
+                    }
+                    _ => {}
+                }
+            }
             let issue = file.id.as_ref().and_then(|id| {
                 if file.source || !file.kind.is_cooked() || file.error.is_some() {
                     return None;
@@ -606,6 +658,9 @@ impl Index {
                         if file.kind == BrowserKind::Texture && id.as_str().starts_with("texture/") {
                             textures.push(id.clone());
                         }
+                        if file.kind == BrowserKind::Font && id.as_str().starts_with("font/") {
+                            fonts.push(id.clone());
+                        }
                         None
                     }
                     Match::Found(_) => Some("The canonical asset path takes precedence for this ID."),
@@ -623,18 +678,37 @@ impl Index {
         }
         meshes.sort_unstable();
         self.meshes = meshes.into();
+        self.reference_meshes = reference_catalog(&self.meshes, ScriptAssetKind::Mesh);
         animations.sort_unstable();
         self.animations = animations.into();
+        self.reference_animations = reference_catalog(&self.animations, ScriptAssetKind::Animation);
+        scripts.sort_unstable();
+        self.scripts = scripts.into();
+        plugins.sort_unstable();
+        self.plugins = plugins.into();
         environments.sort_unstable();
         self.environments = environments.into();
         textures.sort_unstable();
         self.textures = textures.into();
+        fonts.sort_unstable();
+        self.fonts = fonts.into();
+        audio.sort_unstable();
+        self.audio = audio.into();
         Ok(())
     }
 
     #[cfg(test)]
     pub(super) fn scale_fixture(count: usize) -> Result<Self> {
         scale::fixture(count)
+    }
+}
+
+fn reference_catalog(catalog: &Arc<[AssetId]>, kind: ScriptAssetKind) -> Arc<[AssetId]> {
+    let eligible = |id: &AssetId| ScriptAssetKind::of(id) == Some(kind);
+    if catalog.iter().all(eligible) {
+        Arc::clone(catalog)
+    } else {
+        catalog.iter().filter(|id| eligible(id)).cloned().collect()
     }
 }
 
@@ -645,14 +719,12 @@ fn classify(path: &Path, extension: &str, source: bool) -> Option<BrowserKind> {
         (false, "luau") => BrowserKind::Script,
         (false, "wasm") => BrowserKind::Plugin,
         (false, "json") if path.starts_with("assets/ui") => BrowserKind::RuntimeUi,
-        (true, "gltf" | "glb") => BrowserKind::Mesh,
-        (true, "png" | "ktx2") => BrowserKind::Texture,
-        (true, "hdr") => BrowserKind::Environment,
-        (true, "json") => BrowserKind::Animation,
         (true, "wav") => BrowserKind::Audio,
         (true, "luau") => BrowserKind::Script,
         (true, "wasm" | "wat") => BrowserKind::Plugin,
-        (true, _) => BrowserKind::Source,
+        (true, _) => {
+            BrowserKind::import_kind_for_extension(extension).unwrap_or(BrowserKind::Source)
+        }
         _ => return None,
     })
 }
@@ -786,7 +858,13 @@ fn retained_estimate(file: &IndexedFile) -> usize {
         + file.searchable.len()
         + file.id.as_ref().map_or(0, |id| {
             let bytes = id.as_str().len() * 2;
-            if file.kind == BrowserKind::Mesh {
+            if matches!(
+                file.kind,
+                BrowserKind::Mesh
+                    | BrowserKind::Animation
+                    | BrowserKind::Script
+                    | BrowserKind::Audio
+            ) {
                 bytes + size_of::<AssetId>() + id.as_str().len()
             } else {
                 bytes

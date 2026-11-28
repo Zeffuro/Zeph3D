@@ -27,7 +27,7 @@ impl Profiler {
                     value: |sample| Some(sample.viewport_cpu_ns as f64),
                     scale: 1e6,
                     unit: "ms",
-                    color: theme::ACCENT,
+                    color: theme::accent(ui),
                 },
             );
         };
@@ -50,7 +50,7 @@ impl Profiler {
                     value: |sample| sample.gpu_viewport_ns,
                     scale: 1e3,
                     unit: "µs",
-                    color: theme::PLAY,
+                    color: theme::play(ui),
                 },
             );
         };
@@ -178,7 +178,7 @@ impl History<'_> {
                 },
             );
             response.on_hover_text(format!(
-                "Sample #{} · {duration}\nPlot range 0–{}",
+                "Sample #{}, {duration}\nPlot range 0–{}",
                 sample.id,
                 self.format(peak),
             ));

@@ -1,12 +1,59 @@
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use rapier::geometry::BroadPhaseBvh;
 use rapier::math::Pose;
-use rapier::parry::{query::ShapeCastOptions, shape::Ball};
+use rapier::parry::{
+    query::{ShapeCastOptions, cast_shapes},
+    shape::{Ball, Cuboid},
+};
 use rapier::pipeline::{QueryFilter, QueryPipeline};
 
 use super::world::{in_query_mask, query_direction};
 use super::{PhysicsWorld3d, RayHit3d, from_backend, rapier, to_backend};
 use crate::PhysicsError;
+
+/// Return the fraction of a sphere sweep before it contacts a stationary box.
+pub fn sphere_cast_box(
+    origin: Vec3,
+    delta: Vec3,
+    radius: f32,
+    box_center: Vec3,
+    box_rotation: Quat,
+    half_extents: Vec3,
+) -> Option<f32> {
+    if !origin.is_finite()
+        || !delta.is_finite()
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !box_center.is_finite()
+        || !box_rotation.is_normalized()
+        || !half_extents.is_finite()
+        || half_extents.min_element() <= 0.0
+    {
+        return None;
+    }
+    let local_center = box_rotation.conjugate() * (origin - box_center);
+    let local_delta = box_rotation.conjugate() * delta;
+    let local_end = local_center + local_delta;
+    let expanded = half_extents + Vec3::splat(radius);
+    if local_center.min(local_end).cmpgt(expanded).any()
+        || local_center.max(local_end).cmplt(-expanded).any()
+    {
+        return None;
+    }
+    let hit = cast_shapes(
+        &Pose::from_translation(to_backend(local_center)),
+        to_backend(local_delta),
+        &Ball::new(radius),
+        &Pose::IDENTITY,
+        rapier::math::Vector::ZERO,
+        &Cuboid::new(to_backend(half_extents)),
+        ShapeCastOptions::with_max_time_of_impact(1.0),
+    )
+    .ok()??;
+    (0.0..=1.0)
+        .contains(&hit.time_of_impact)
+        .then_some(hit.time_of_impact)
+}
 
 impl PhysicsWorld3d {
     /// Sweep a sphere against the given membership mask. The hit position is the sphere center.
@@ -64,6 +111,26 @@ impl PhysicsWorld3d {
         let filter = QueryFilter::default()
             .exclude_sensors()
             .predicate(&included);
+        self.with_query_filter(filter, query)
+    }
+
+    pub(super) fn with_sensor_queries<T>(
+        &self,
+        mask: u32,
+        query: impl FnOnce(QueryPipeline<'_>) -> T,
+    ) -> T {
+        let included = |_, collider: &_| in_query_mask(collider, mask);
+        self.with_query_filter(
+            QueryFilter::default().exclude_solids().predicate(&included),
+            query,
+        )
+    }
+
+    fn with_query_filter<T>(
+        &self,
+        filter: QueryFilter<'_>,
+        query: impl FnOnce(QueryPipeline<'_>) -> T,
+    ) -> T {
         if !self.query_dirty {
             return query(self.backend.query_pipeline_with_filter(filter));
         }

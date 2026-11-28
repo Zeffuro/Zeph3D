@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
     io::{Read, Write},
@@ -7,6 +8,7 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
+use zeph_asset::AssetId;
 use zeph_input::{Action, Context, Event, InputFrame, PlayerActions, Router};
 
 use crate::{
@@ -172,10 +174,14 @@ pub struct Menu {
     path: Option<PathBuf>,
     pixel_scale: f32,
     authoring_preview: Option<(Layer, [f32; 4])>,
+    preview_expanded_sections: bool,
     test_insets: Option<[f32; 4]>,
+    settings_return: Option<Layer>,
     confirm_return: Layer,
+    page_history: Vec<Layer>,
     recorded_input: Option<Vec<RecordedInput>>,
-    host_actions: Option<Vec<(Layer, u16)>>,
+    host_actions: Vec<(Layer, AssetId)>,
+    allowed_host_actions: Option<HashSet<AssetId>>,
 }
 
 fn captures_actions(frame: &InputFrame) -> bool {
@@ -244,13 +250,14 @@ impl Menu {
                     node.id
                 );
             }
-            if let Widget::Button { intent } = node.kind {
+            if let Widget::Button { intent } = &node.kind {
                 let expected = match intent {
-                    Intent::HostAction { id } => {
-                        ensure!(id != 0, "host action requires a nonzero ID");
-                        layer
-                    }
+                    Intent::HostAction { .. }
+                    | Intent::ActionList { .. }
+                    | Intent::OpenPage { .. }
+                    | Intent::Back => layer,
                     Intent::Pause => Layer::Hud,
+                    Intent::OpenSettings if matches!(layer, Layer::Named(_)) => layer,
                     Intent::Resume | Intent::OpenSettings => Layer::Pause,
                     Intent::AcceptSettings | Intent::CancelSettings | Intent::OpenConfirm => {
                         Layer::Settings
@@ -258,7 +265,7 @@ impl Menu {
                     Intent::SetSetting {
                         setting: Setting::UiScale,
                         value,
-                    } if SCALE_RANGE.contains(&value) => Layer::Settings,
+                    } if SCALE_RANGE.contains(value) => Layer::Settings,
                     Intent::Confirm | Intent::CancelConfirm => Layer::Confirm,
                     Intent::SetSetting { .. } | Intent::SetToggle { .. } => {
                         anyhow::bail!("unsupported setting on widget {}", node.id)
@@ -275,8 +282,10 @@ impl Menu {
     }
 
     pub fn new(document: Document) -> Result<Self> {
-        let ui = Ui::new(document)?;
+        let startup_layer = document.startup_layer;
+        let mut ui = Ui::new(document)?;
         Self::validate_menu(ui.document(), &ui.index.layers)?;
+        ui.set_layer(startup_layer);
         let mut menu = Self {
             ui,
             saved: Settings::default(),
@@ -284,10 +293,14 @@ impl Menu {
             path: None,
             pixel_scale: 1.0,
             authoring_preview: None,
+            preview_expanded_sections: true,
             test_insets: None,
+            settings_return: None,
             confirm_return: Layer::Settings,
+            page_history: Vec::new(),
             recorded_input: None,
-            host_actions: None,
+            host_actions: Vec::new(),
+            allowed_host_actions: Some(HashSet::new()),
         };
         menu.update_widgets()?;
         Ok(menu)
@@ -309,19 +322,57 @@ impl Menu {
         self.ui.set_hidden(id, hidden)
     }
 
+    pub fn set_runtime_hidden(&mut self, hidden: &[WidgetId]) {
+        self.ui.set_runtime_hidden(hidden);
+    }
+
     pub fn set_disabled(&mut self, id: WidgetId, disabled: bool) -> Result<()> {
         self.ui.set_disabled(id, disabled)
     }
 
-    pub fn enable_host_actions(&mut self) {
-        self.host_actions.get_or_insert_with(Vec::new);
+    pub fn bind_script_widget_flags(&mut self, flags: &[(WidgetId, bool, bool)]) -> Result<()> {
+        self.ui.bind_script_widget_flags(flags)
     }
 
-    pub fn drain_host_actions(&mut self) -> Vec<(Layer, u16)> {
-        self.host_actions
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default()
+    pub fn apply_script_widget_flags(
+        &mut self,
+        flags: impl IntoIterator<Item = (WidgetId, bool, bool)>,
+    ) {
+        self.ui.apply_script_widget_flags(flags);
+    }
+
+    pub fn set_gameplay_items(
+        &mut self,
+        id: WidgetId,
+        items: &zeph_gameplay::GameplayItems,
+        selection: Option<&str>,
+    ) {
+        self.ui.set_gameplay_items(id, items, selection);
+    }
+
+    pub fn drain_item_selections(&mut self) -> Vec<(WidgetId, String)> {
+        std::mem::take(&mut self.ui.item_selections)
+    }
+
+    pub fn enable_host_actions(&mut self) {
+        self.allowed_host_actions = None;
+    }
+
+    pub fn allow_host_actions(&mut self, actions: impl IntoIterator<Item = AssetId>) {
+        if let Some(allowed) = &mut self.allowed_host_actions {
+            allowed.extend(actions);
+        }
+    }
+
+    pub fn drain_host_actions(&mut self) -> Vec<(Layer, AssetId)> {
+        std::mem::take(&mut self.host_actions)
+    }
+
+    pub fn drain_host_actions_matching(
+        &mut self,
+        mut matches: impl FnMut(&AssetId) -> bool,
+    ) -> impl Iterator<Item = (Layer, AssetId)> {
+        self.host_actions.extract_if(.., move |(_, id)| matches(id))
     }
 
     pub fn request_confirmation(&mut self) -> Result<()> {
@@ -340,6 +391,10 @@ impl Menu {
             effective: self.effective().clone(),
             paused: self.is_paused(),
         }
+    }
+
+    pub fn is_previewing_settings(&self) -> bool {
+        self.preview.is_some()
     }
 
     pub fn configure(&mut self, path: PathBuf) -> Result<()> {
@@ -364,9 +419,17 @@ impl Menu {
     }
 
     pub fn layout(&mut self, extent: [f32; 2], insets: [f32; 4]) -> Result<()> {
-        let scale = self.effective().ui_scale * self.pixel_scale;
+        let base = match self.ui.document().reference_resolution {
+            Some([width, height]) => {
+                let [x, y] = extent.map(|dimension| dimension.max(1.0));
+                (x / width as f32).min(y / height as f32)
+            }
+            None => self.pixel_scale,
+        };
+        let scale = (self.effective().ui_scale * base).min(crate::layout::Viewport::MAX_SCALE);
         if let Some((layer, insets)) = self.authoring_preview {
-            self.ui.layout_preview(extent, scale, insets, layer)
+            self.ui
+                .layout_preview(extent, scale, insets, layer, self.preview_expanded_sections)
         } else {
             self.ui
                 .layout(extent, scale, self.test_insets.unwrap_or(insets))
@@ -379,9 +442,22 @@ impl Menu {
 
     pub fn set_preview(&mut self, preview: Option<(Layer, [f32; 4])>) {
         if preview.is_none() && self.authoring_preview.is_some() {
-            self.ui.set_layer(Layer::Hud);
+            self.page_history.clear();
+            self.settings_return = None;
+            self.ui.set_layer(self.ui.document().startup_layer);
         }
         self.authoring_preview = preview;
+    }
+
+    pub fn is_authoring_preview(&self) -> bool {
+        self.authoring_preview.is_some()
+    }
+
+    pub fn set_preview_expanded_sections(&mut self, expanded: bool) {
+        self.preview_expanded_sections = expanded;
+        if self.is_authoring_preview() {
+            self.ui.set_preview_expanded_sections(expanded);
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -590,6 +666,16 @@ impl Menu {
                 };
                 let handled = captured || self.ui.captures(id) || intent.is_some();
                 if let Some(intent) = intent {
+                    if matches!(phase, PointerPhase::Up)
+                        && matches!(intent, Intent::OpenPage { .. } | Intent::OpenSettings)
+                        && let Some(item) = self
+                            .ui
+                            .hit_test(position)
+                            .and_then(|id| self.ui.item(id))
+                            .copied()
+                    {
+                        self.ui.change_focus(item.layer, item.id);
+                    }
                     self.dispatch(intent)?;
                 }
                 return Ok(handled);
@@ -654,6 +740,17 @@ impl Menu {
         Ok(())
     }
 
+    fn return_from_settings(&mut self) {
+        let page = self
+            .settings_return
+            .take()
+            .unwrap_or(match self.ui.document().startup_layer {
+                page @ Layer::Named(_) => page,
+                _ => Layer::Pause,
+            });
+        self.ui.set_layer(page);
+    }
+
     fn back(&mut self) -> Result<()> {
         if self.ui.editing_text() {
             if !self.ui.cancel_text_composition() {
@@ -666,6 +763,12 @@ impl Menu {
             Layer::Pause => Intent::Resume,
             Layer::Settings => Intent::CancelSettings,
             Layer::Confirm => Intent::CancelConfirm,
+            Layer::Named(_) => {
+                if let Some(page) = self.page_history.pop() {
+                    self.ui.set_layer(page);
+                }
+                return Ok(());
+            }
         };
         self.dispatch(intent)
     }
@@ -673,16 +776,40 @@ impl Menu {
     fn dispatch(&mut self, intent: Intent) -> Result<()> {
         let layer = self.ui.layer();
         match intent {
-            Intent::HostAction { id } => {
-                if let Some(actions) = &mut self.host_actions {
-                    ensure!(actions.len() < 16, "too many queued runtime UI actions");
-                    actions.push((layer, id));
+            Intent::HostAction { id } => self.queue_host_actions(layer, [id])?,
+            Intent::ActionList { actions } => self.queue_host_actions(layer, actions)?,
+            Intent::OpenPage { page } => {
+                if page != layer {
+                    if let Some(index) = self
+                        .page_history
+                        .iter()
+                        .position(|previous| *previous == page)
+                    {
+                        self.page_history.truncate(index);
+                    } else {
+                        self.page_history.push(layer);
+                    }
+                    self.ui.set_layer(page);
                 }
             }
+            Intent::Back => self.back()?,
             Intent::Pause if layer == Layer::Hud => self.ui.set_layer(Layer::Pause),
-            Intent::Resume if layer == Layer::Pause => self.ui.set_layer(Layer::Hud),
-            Intent::OpenSettings if layer == Layer::Pause => {
-                self.preview = Some(self.saved.clone());
+            Intent::Resume if layer == Layer::Pause => {
+                if self.ui.document().startup_layer == Layer::Hud {
+                    self.ui.set_layer(Layer::Hud);
+                }
+            }
+            Intent::OpenSettings if matches!(layer, Layer::Pause | Layer::Named(_)) => {
+                if let Some(index) = self
+                    .page_history
+                    .iter()
+                    .position(|previous| matches!(previous, Layer::Settings | Layer::Confirm))
+                {
+                    self.page_history.truncate(index);
+                } else {
+                    self.preview = Some(self.saved.clone());
+                    self.settings_return = Some(layer);
+                }
                 self.ui.set_layer(Layer::Settings);
             }
             Intent::SetSetting {
@@ -719,12 +846,12 @@ impl Menu {
                     candidate.save(path)?;
                 }
                 self.saved = self.preview.take().expect("preview was checked");
-                self.ui.set_layer(Layer::Pause);
+                self.return_from_settings();
             }
             Intent::CancelSettings if layer == Layer::Settings => {
                 self.preview = None;
                 self.update_widgets()?;
-                self.ui.set_layer(Layer::Pause);
+                self.return_from_settings();
             }
             Intent::OpenConfirm if layer == Layer::Settings => {
                 self.confirm_return = layer;
@@ -743,6 +870,27 @@ impl Menu {
             }
             _ => anyhow::bail!("runtime UI intent {intent:?} is unavailable on {layer:?}"),
         }
+        Ok(())
+    }
+
+    fn queue_host_actions(
+        &mut self,
+        layer: Layer,
+        actions: impl AsRef<[AssetId]> + IntoIterator<Item = AssetId>,
+    ) -> Result<()> {
+        if self
+            .allowed_host_actions
+            .as_ref()
+            .is_some_and(|allowed| !actions.as_ref().iter().all(|id| allowed.contains(id)))
+        {
+            return Ok(());
+        }
+        ensure!(
+            self.host_actions.len() + actions.as_ref().len() <= 16,
+            "too many queued runtime UI actions"
+        );
+        self.host_actions
+            .extend(actions.into_iter().map(|id| (layer, id)));
         Ok(())
     }
 }

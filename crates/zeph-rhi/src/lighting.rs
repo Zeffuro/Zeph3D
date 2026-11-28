@@ -6,12 +6,15 @@ pub const MAX_LIGHTING_VERTICES: usize = 8192;
 pub const MAX_LOCAL_LIGHTS: usize = 8;
 pub const LIGHTING_PASSES: usize = 6;
 pub const LIGHTING_SHADER: &str = concat!(
-    include_str!("coverage.wgsl"),
-    include_str!("lighting.wgsl"),
-    include_str!("lighting/local_shadow.wgsl"),
+    include_str!("../shaders/geometry/coverage.wgsl"),
+    include_str!("../shaders/lighting/lighting.wgsl"),
+    include_str!("../shaders/lighting/local_shadow.wgsl"),
 );
-pub const TONEMAP_SHADER: &str = include_str!("tonemap.wgsl");
-pub const HDR_OVERLAY_SHADER: &str = include_str!("hdr_overlay.wgsl");
+pub const TONEMAP_SHADER: &str = include_str!("../shaders/post_process/tonemap.wgsl");
+pub const HDR_OVERLAY_SHADER: &str = concat!(
+    include_str!("../shaders/composition/glyph_outline.wgsl"),
+    include_str!("../shaders/composition/hdr_overlay.wgsl")
+);
 
 mod cascades;
 mod environment;
@@ -46,6 +49,7 @@ pub struct LightingUniforms {
     pub sun: [f32; 4],
     // Exposure EV, environment selector (built-in 0/1, imported 2/3), view mode, manual sRGB.
     pub settings: [f32; 4],
+    // Local light count, disable shadows, then padding.
     pub local_light_count: [u32; 4],
     pub local_lights: [LocalLightUniform; MAX_LOCAL_LIGHTS],
     pub fog: FogUniform,
@@ -216,7 +220,8 @@ pub struct LightingFrame<'a> {
 
 impl LightingFrame<'_> {
     pub fn needs_directional_shadow_depth(&self) -> bool {
-        self.uniforms.sun[3] != 0.0 || matches!(self.uniforms.settings[2], 1.0 | 11.0)
+        self.uniforms.local_light_count[1] == 0
+            && (self.uniforms.sun[3] != 0.0 || matches!(self.uniforms.settings[2], 1.0 | 11.0))
     }
 
     pub fn shows_sky(&self) -> bool {
@@ -330,10 +335,10 @@ impl LightingFrame<'_> {
                 "invalid environment irradiance uniforms"
             );
         }
-        let [count, pad0, pad1, pad2] = u.local_light_count;
+        let [count, disable_shadows, pad1, pad2] = u.local_light_count;
         let count = count as usize;
         ensure!(
-            count <= MAX_LOCAL_LIGHTS && [pad0, pad1, pad2] == [0; 3],
+            count <= MAX_LOCAL_LIGHTS && disable_shadows <= 1 && [pad1, pad2] == [0; 2],
             "invalid local lighting count"
         );
         for light in &u.local_lights[..count] {

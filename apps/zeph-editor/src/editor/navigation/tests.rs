@@ -34,10 +34,14 @@ fn pointer(kind: Gesture, pos: Pos2, pressed: bool) -> Event {
 }
 
 fn key(key: Key) -> Event {
+    key_state(key, true)
+}
+
+fn key_state(key: Key, pressed: bool) -> Event {
     Event::Key {
         key,
         physical_key: Some(key),
-        pressed: true,
+        pressed,
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     }
@@ -50,8 +54,19 @@ fn frame(
     time: f64,
     focused: bool,
 ) -> Result<bool> {
+    Ok(frame_with_modifiers(editor, ctx, events, time, focused, egui::Modifiers::NONE)?.0)
+}
+
+fn frame_with_modifiers(
+    editor: &mut Editor,
+    ctx: &egui::Context,
+    events: Vec<Event>,
+    time: f64,
+    focused: bool,
+    modifiers: egui::Modifiers,
+) -> Result<(bool, Vec<egui::ViewportCommand>)> {
     let mut consumed = Ok(false);
-    let _ = ctx.run_ui(
+    let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
@@ -60,6 +75,7 @@ fn frame(
             events,
             time: Some(time),
             focused,
+            modifiers,
             ..Default::default()
         },
         |ui| {
@@ -70,7 +86,14 @@ fn frame(
             });
         },
     );
-    consumed
+    let commands = std::mem::take(
+        &mut output
+            .viewport_output
+            .get_mut(&egui::ViewportId::ROOT)
+            .expect("test viewport")
+            .commands,
+    );
+    Ok((consumed?, commands))
 }
 
 #[test]
@@ -116,7 +139,21 @@ fn navigation_applies_coalesced_drags_and_samples_the_release_position() -> Resu
                 pointer(kind, OUTSIDE, false),
                 Event::PointerMoved(egui::pos2(800.0, 450.0)),
             ]);
-            assert!(frame(&mut editor, &ctx, input, 0.02, true)?);
+            let (consumed, commands) =
+                frame_with_modifiers(&mut editor, &ctx, input, 0.02, true, egui::Modifiers::NONE)?;
+            assert!(consumed);
+            let grabs: Vec<_> = commands
+                .into_iter()
+                .filter_map(|command| match command {
+                    egui::ViewportCommand::CursorGrab(mode) => Some(mode),
+                    _ => None,
+                })
+                .collect();
+            if coalesced {
+                assert!(grabs.is_empty());
+            } else {
+                assert_eq!(grabs, [egui::viewport::CursorGrab::None]);
+            }
             assert!(!editor.navigation.capturing());
             assert_eq!(editor.camera_state(), expected.camera_state());
             assert_eq!(editor.session.manifest_json()?, manifest);
@@ -128,7 +165,14 @@ fn navigation_applies_coalesced_drags_and_samples_the_release_position() -> Resu
 
 #[test]
 fn fly_releases_on_focus_loss_and_escape_without_reacquiring_a_held_button() -> Result<()> {
-    for focused in [false, true] {
+    for (focused, cancellation) in [
+        (false, vec![Event::WindowFocused(false)]),
+        (true, vec![key(Key::Escape)]),
+        (
+            true,
+            vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+        ),
+    ] {
         let mut editor = editor()?;
         let ctx = egui::Context::default();
         let kind = Gesture::Fly;
@@ -146,12 +190,19 @@ fn fly_releases_on_focus_loss_and_escape_without_reacquiring_a_held_button() -> 
         assert_ne!(moved, start);
         assert!(editor.navigation.capturing());
         let mut cancel = vec![Event::PointerMoved(OUTSIDE)];
-        cancel.push(if focused {
-            key(Key::Escape)
-        } else {
-            Event::WindowFocused(false)
-        });
-        assert!(frame(&mut editor, &ctx, cancel, 0.05, focused)?);
+        cancel.extend(cancellation);
+        let (consumed, commands) = frame_with_modifiers(
+            &mut editor,
+            &ctx,
+            cancel,
+            0.05,
+            focused,
+            egui::Modifiers::NONE,
+        )?;
+        assert!(consumed);
+        assert!(commands.contains(&egui::ViewportCommand::CursorGrab(
+            egui::viewport::CursorGrab::None
+        )));
         assert!(!editor.navigation.capturing());
         assert_eq!(editor.camera_state(), moved);
         assert!(!frame(
@@ -163,6 +214,145 @@ fn fly_releases_on_focus_loss_and_escape_without_reacquiring_a_held_button() -> 
         )?);
         assert!(!editor.navigation.capturing());
         assert_eq!(editor.camera_state(), moved);
+    }
+    Ok(())
+}
+
+#[test]
+fn navigation_prefers_relative_motion_during_native_grab_and_stops_at_release() -> Result<()> {
+    use egui::{ViewportCommand, viewport::CursorGrab};
+
+    let mut actual = editor()?;
+    let ctx = egui::Context::default();
+    frame(&mut actual, &ctx, vec![], 0.0, true)?;
+    let (_, commands) = frame_with_modifiers(
+        &mut actual,
+        &ctx,
+        vec![pointer(Gesture::Fly, START, true)],
+        0.01,
+        true,
+        egui::Modifiers::NONE,
+    )?;
+    let expected_grab = if cfg!(any(windows, target_os = "macos")) {
+        CursorGrab::Locked
+    } else {
+        CursorGrab::Confined
+    };
+    assert!(commands.contains(&ViewportCommand::CursorGrab(expected_grab)));
+
+    let (consumed, commands) = frame_with_modifiers(
+        &mut actual,
+        &ctx,
+        vec![
+            Event::PointerMoved(OUTSIDE),
+            Event::MouseMoved(egui::vec2(12.0, -5.0)),
+            Event::MouseMoved(egui::vec2(3.0, 3.0)),
+            pointer(Gesture::Fly, OUTSIDE, false),
+            Event::MouseMoved(egui::vec2(200.0, 200.0)),
+        ],
+        0.02,
+        true,
+        egui::Modifiers::NONE,
+    )?;
+    assert!(consumed);
+    assert!(!actual.navigation.capturing());
+    assert!(commands.contains(&ViewportCommand::CursorGrab(CursorGrab::None)));
+
+    let mut expected = editor()?;
+    expected.navigate(CameraCommand::Fly {
+        look: [-0.005 * 15.0, -0.005 * -2.0],
+        movement: [0.0; 3],
+    })?;
+    assert_eq!(actual.camera_state(), expected.camera_state());
+    Ok(())
+}
+
+#[test]
+fn shifting_during_flight_boosts_normalized_wasd_movement_only_while_held() -> Result<()> {
+    let mut editor = editor()?;
+    let ctx = egui::Context::default();
+    let eye = |editor: &Editor| glam::Vec3::from_array(editor.editor_camera().unwrap().eye());
+    let start = eye(&editor);
+    frame(&mut editor, &ctx, vec![], 0.0, true)?;
+    frame(
+        &mut editor,
+        &ctx,
+        vec![pointer(Gesture::Fly, START, true)],
+        0.01,
+        true,
+    )?;
+    assert!(editor.navigation.capturing());
+    frame(&mut editor, &ctx, vec![key(Key::W), key(Key::D)], 1.0, true)?;
+    assert_eq!(eye(&editor), start);
+    frame(&mut editor, &ctx, vec![], 1.02, true)?;
+    let regular = eye(&editor);
+    frame_with_modifiers(
+        &mut editor,
+        &ctx,
+        vec![],
+        1.04,
+        true,
+        egui::Modifiers::SHIFT,
+    )?;
+    let boosted = eye(&editor);
+    assert!(((regular - start).length() - 0.02 * editor.fly_speed()).abs() < 1e-5);
+    assert!(((boosted - regular).length() - FLY_BOOST * (regular - start).length()).abs() < 1e-5);
+    frame_with_modifiers(
+        &mut editor,
+        &ctx,
+        vec![key_state(Key::W, false), key_state(Key::D, false)],
+        1.06,
+        true,
+        egui::Modifiers::SHIFT,
+    )?;
+    assert_eq!(eye(&editor), boosted);
+    frame_with_modifiers(
+        &mut editor,
+        &ctx,
+        vec![key(Key::W)],
+        2.0,
+        true,
+        egui::Modifiers::SHIFT,
+    )?;
+    assert_eq!(eye(&editor), boosted);
+    frame(&mut editor, &ctx, vec![], 2.02, true)?;
+    let normal_again = eye(&editor);
+    assert!(((normal_again - boosted).length() - (regular - start).length()).abs() < 1e-5);
+    frame_with_modifiers(
+        &mut editor,
+        &ctx,
+        vec![pointer(Gesture::Fly, START, false)],
+        2.04,
+        true,
+        egui::Modifiers::SHIFT,
+    )?;
+    assert_eq!(eye(&editor), normal_again);
+    Ok(())
+}
+
+#[test]
+fn alt_secondary_is_available_to_viewport_selection() -> Result<()> {
+    for coalesced in [false, true] {
+        let mut editor = editor()?;
+        let ctx = egui::Context::default();
+        let original = editor.camera_state();
+        frame(&mut editor, &ctx, vec![], 0.0, true)?;
+        let mut events = vec![Event::PointerButton {
+            pos: START,
+            button: PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::ALT,
+        }];
+        let release = pointer(Gesture::Fly, OUTSIDE, false);
+        if coalesced {
+            events.push(release.clone());
+        }
+        assert!(!frame(&mut editor, &ctx, events, 0.01, true)?);
+        if !coalesced {
+            assert!(!frame(&mut editor, &ctx, vec![release], 0.02, true)?);
+        }
+        assert!(!editor.navigation.capturing());
+        assert_eq!(editor.camera_state(), original);
     }
     Ok(())
 }

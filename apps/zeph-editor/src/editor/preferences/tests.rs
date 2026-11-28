@@ -1,6 +1,22 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn drag_feedback_and_preview_quality_are_separate_for_new_preferences() {
+    let legacy = Document::parse(br#"{"version":1,"lightweight_preview":true}"#).unwrap();
+    assert!(legacy.values.fast_indexed_drag());
+
+    let current =
+        Document::parse(br#"{"version":1,"lightweight_preview":true,"fast_indexed_drag":false}"#)
+            .unwrap();
+    assert!(current.values.lightweight_preview);
+    assert!(!current.values.fast_indexed_drag());
+
+    let current = Document::parse(br#"{"version":1,"fast_indexed_drag":true}"#).unwrap();
+    assert!(!current.values.lightweight_preview);
+    assert!(current.values.fast_indexed_drag());
+}
+
 fn changed() -> Values {
     Values {
         viewport_anti_aliasing: "msaa4x".to_owned(),
@@ -22,6 +38,15 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     assert_eq!(prefs.current().viewport_anti_aliasing, "off");
     assert_eq!(prefs.current().viewport_resolution, ResolutionMode::Fixed);
     assert!(!prefs.current().construction_grid);
+    assert!(!prefs.current().rust_incremental);
+    assert_eq!(
+        prefs.current().script_diagnostic_delay_ms,
+        DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS
+    );
+    assert_eq!(
+        prefs.current().console_timestamps,
+        ConsoleTimestamps::WallClock
+    );
     prefs.apply(prefs.current().clone()).unwrap();
     assert_eq!(fs::read(&path).unwrap(), before);
 
@@ -29,22 +54,34 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     values.viewport_anti_aliasing = "msaa4x".to_owned();
     values.viewport_resolution = ResolutionMode::Adaptive;
     values.construction_grid = true;
+    values.console_timestamps = ConsoleTimestamps::Elapsed;
+    values.script_diagnostic_delay_ms = 750;
+    values.rust_incremental = true;
     values
         .enabled_extensions
         .insert("example.extension".to_owned(), false);
     prefs.apply(values.clone()).unwrap();
     let exported: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(exported["version"], 1);
+    assert_eq!(exported["console_timestamps"], "elapsed");
+    assert_eq!(exported["script_diagnostic_delay_ms"], 750);
+    assert_eq!(exported["rust_incremental"], true);
     assert_eq!(exported["future"], json!({"mode": ["a", 3]}));
     let (restored, error) = Preferences::load(root.path());
     assert!(error.is_none(), "{error:?}");
     assert_eq!(restored.current(), &values);
 
     values.viewport_anti_aliasing = "off".to_owned();
+    values.console_timestamps = ConsoleTimestamps::WallClock;
+    values.script_diagnostic_delay_ms = DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS;
+    values.rust_incremental = false;
     values.enabled_extensions.remove("example.extension");
     prefs.reset(values.clone()).unwrap();
     let exported: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(exported["future"], json!({"mode": ["a", 3]}));
+    assert!(exported.get("console_timestamps").is_none());
+    assert!(exported.get("script_diagnostic_delay_ms").is_none());
+    assert!(exported.get("rust_incremental").is_none());
     assert_eq!(
         exported["enabled_extensions"],
         json!({"missing.extension": true})

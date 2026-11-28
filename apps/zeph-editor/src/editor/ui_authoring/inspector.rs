@@ -1,16 +1,19 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use eframe::egui;
-use zeph_asset::AssetId;
 use zeph_render::editing::RuntimeUiEdit;
-use zeph_ui::{
-    Anchor, Choice, Document, Flow, Image, ImageAlpha, ImageFit, Intent, Layer, Node,
-    ToggleSetting, Widget, WidgetId,
-};
+use zeph_render::{Project, Scene};
+use zeph_ui::{Document, Flow, Layer, Node, ToggleSetting, Widget, WidgetId};
 
-use super::{AssetPicker, LAYERS, PreviewSettings};
+use crate::editor::workbench_inspector::{matches_property_filter, property_row, property_section};
 
-pub(super) fn preview_controls(
+use super::PreviewSettings;
+
+mod behavior;
+pub(super) use behavior::ActionListDraft;
+mod layout;
+
+pub(super) fn preview_guides(
     ui: &mut egui::Ui,
     mut settings: PreviewSettings,
     enabled: bool,
@@ -18,30 +21,6 @@ pub(super) fn preview_controls(
 ) -> Option<PreviewSettings> {
     let mut changed = false;
     ui.add_enabled_ui(enabled, |ui| {
-        egui::ComboBox::from_id_salt("ui-preview-layer")
-            .selected_text(layer_label(settings.layer))
-            .show_ui(ui, |ui| {
-                for layer in LAYERS {
-                    changed |= ui
-                        .selectable_value(&mut settings.layer, layer, layer_label(layer))
-                        .changed();
-                }
-            });
-        egui::ComboBox::from_id_salt("ui-preview-resolution")
-            .selected_text(format!("{} × {}", settings.width, settings.height))
-            .show_ui(ui, |ui| {
-                for [width, height] in [[960, 600], [1280, 720], [640, 960], [1920, 1080]] {
-                    let active = width == settings.width && height == settings.height;
-                    if ui
-                        .selectable_label(active, format!("{width} × {height}"))
-                        .clicked()
-                        && !active
-                    {
-                        [settings.width, settings.height] = [width, height];
-                        changed = true;
-                    }
-                }
-            });
         egui::CollapsingHeader::new("Safe area").show(ui, |ui| {
             for (index, label) in ["Left", "Top", "Right", "Bottom"].into_iter().enumerate() {
                 let full = if index % 2 == 0 {
@@ -63,32 +42,49 @@ pub(super) fn preview_controls(
     changed.then_some(settings)
 }
 
-pub(super) fn layer_label(layer: Layer) -> &'static str {
+pub(super) fn layer_label(layer: Layer) -> String {
     match layer {
         Layer::Hud => "HUD",
         Layer::Pause => "Pause",
         Layer::Settings => "Settings",
         Layer::Confirm => "Confirmation",
+        Layer::Named(ref id) => id.as_str(),
     }
+    .into()
 }
 
-pub(super) fn widget_label(node: &Node) -> String {
-    let kind = match node.kind {
-        Widget::Panel => "Panel",
+pub(in crate::editor) fn widget_kind(node: &Node) -> &'static str {
+    match node.kind {
+        Widget::Panel => match node.layout.flow {
+            Flow::Overlay => "Panel",
+            Flow::Row => "Row",
+            Flow::Column => "Column",
+            Flow::Grid => "Grid",
+        },
+        Widget::Section { .. } => "Collapsible Section",
         Widget::Label => "Label",
         Widget::ShapedLabel { .. } => "Unicode label",
         Widget::Image => "Image",
         Widget::TextEntry => "Profile name",
         Widget::Button { .. } => "Button",
         Widget::Slider { .. } => "Slider",
+        Widget::ProgressBar { .. } => "Progress Bar",
         Widget::Toggle { .. } => "Toggle",
         Widget::ChoiceList { .. } => "Choice list",
-    };
-    if node.text.is_empty() {
-        format!("{kind} · {}", node.id)
-    } else {
-        format!("{} · {}", node.text, node.id)
+        Widget::ItemList { .. } => "Item list",
     }
+}
+
+pub(super) fn widget_name(node: &Node) -> &str {
+    if node.text.is_empty() {
+        widget_kind(node)
+    } else {
+        &node.text
+    }
+}
+
+pub(super) fn widget_label(node: &Node) -> String {
+    format!("{} ({})", widget_name(node), node.id)
 }
 
 struct DocumentTree<'a> {
@@ -121,83 +117,357 @@ impl<'a> DocumentTree<'a> {
     }
 }
 
-pub(super) fn widget(ui: &mut egui::Ui, document: &Document, layer: Layer, node: &mut Node) {
-    ui.heading(widget_label(node));
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut node.disabled, "Disabled");
-        ui.checkbox(&mut node.hidden, "Hidden");
-    });
-    let mut needs_hints = node.visible_if == Some(ToggleSetting::ControlHints);
-    if ui
-        .checkbox(&mut needs_hints, "Visible when control hints are on")
-        .changed()
+pub(super) struct WidgetInputs<'a> {
+    pub(super) active: Option<egui::Id>,
+    pub(super) dragging: bool,
+    pub(super) focus_text: bool,
+    pub(super) named_action: &'a mut Option<String>,
+    pub(super) action_list: &'a mut Option<ActionListDraft>,
+}
+
+impl WidgetInputs<'_> {
+    fn text(&mut self, response: &egui::Response) {
+        if std::mem::take(&mut self.focus_text) {
+            response.scroll_to_me(None);
+            response.request_focus();
+        }
+        self.track(response);
+    }
+
+    fn track(&mut self, response: &egui::Response) {
+        if response.enabled() && !self.dragging && response.has_focus() {
+            self.active = Some(response.id);
+        }
+    }
+
+    pub(super) fn number(&mut self, ui: &mut egui::Ui, value: egui::DragValue<'_>) {
+        self.formatted_number(ui, value, |number| (number as f32).to_string());
+    }
+
+    pub(super) fn number_f64(&mut self, ui: &mut egui::Ui, value: egui::DragValue<'_>) {
+        self.formatted_number(ui, value, |number| number.to_string());
+    }
+
+    fn formatted_number(
+        &mut self,
+        ui: &mut egui::Ui,
+        value: egui::DragValue<'_>,
+        format: impl Fn(f64) -> String + 'static,
+    ) {
+        let value = value.clamp_existing_to_range(false);
+        let id = ui.next_auto_id();
+        let value = if ui.memory(|memory| memory.has_focus(id)) {
+            // DragValue parses its edit buffer on blur, even when it was never changed.
+            value.custom_formatter(move |number, _| format(number))
+        } else {
+            value
+        };
+        let response = ui.add(value);
+        if response.enabled() && response.dragged() {
+            self.dragging = true;
+            self.active = Some(response.id);
+        } else {
+            self.track(&response);
+        }
+    }
+}
+
+pub(super) struct Sections<'a> {
+    filter: &'a str,
+    matched: bool,
+}
+
+impl Sections<'_> {
+    pub(super) fn show<T>(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        default_open: bool,
+        labels: &[&str],
+        controls: impl FnOnce(&mut egui::Ui) -> T,
+    ) -> Option<T> {
+        let matches = self.filter.split_whitespace().all(|word| {
+            matches_property_filter(word, &[title]) || matches_property_filter(word, labels)
+        });
+        if !matches {
+            return None;
+        }
+        self.matched = true;
+        property_section(ui, title, default_open, !self.filter.is_empty(), controls)
+    }
+
+    pub(super) fn searching(&self) -> bool {
+        !self.filter.is_empty()
+    }
+}
+
+pub(super) fn widget(
+    ui: &mut egui::Ui,
+    document: &Document,
+    scene: &Scene,
+    project: &Project,
+    layer: Layer,
+    node: &mut Node,
+    inputs: &mut WidgetInputs<'_>,
+    filter: &str,
+    content_controls: impl FnOnce(&mut egui::Ui, &mut Sections<'_>, &mut Node, &mut WidgetInputs<'_>),
+) {
+    let mut sections = Sections {
+        filter,
+        matched: false,
+    };
+    let tree = DocumentTree::new(document);
+    sections.show(
+        ui,
+        "Widget",
+        true,
+        &[
+            "text",
+            "header",
+            "wrap",
+            "parent",
+            "disabled",
+            "hidden",
+            "control hints",
+            "initially expanded",
+        ],
+        |ui| {
+            widget_fields(ui, node, inputs);
+            let parents = document.nodes.iter().filter(|candidate| {
+                candidate.kind.is_container()
+                    && tree.layer(candidate) == layer
+                    && !tree
+                        .ancestry(candidate)
+                        .any(|ancestor| ancestor.id == node.id)
+            });
+            if widget_choice(ui, "Parent", &mut node.parent, parents, "Page root") {
+                node.layer = node.parent.is_none().then_some(layer);
+            }
+        },
+    );
+    let behavior_labels = match node.kind {
+        Widget::Button { .. } => &[
+            "action",
+            "action ID",
+            "action list",
+            "signal name",
+            "widget operations",
+            "target",
+        ][..],
+        Widget::Slider { .. } => &["minimum", "maximum", "step"],
+        Widget::Toggle { .. } => &["setting", "control hints"],
+        Widget::ChoiceList { .. } => &["visible rows", "scale presets"],
+        _ => &[],
+    };
+    if !behavior_labels.is_empty() {
+        let searching = sections.searching();
+        sections.show(ui, "Behavior", true, behavior_labels, |ui| {
+            behavior::controls(
+                ui,
+                document,
+                scene,
+                &project.scenes,
+                layer,
+                node.id,
+                &mut node.kind,
+                inputs,
+            );
+            if let Widget::ChoiceList { rows, .. } = &mut node.kind {
+                behavior::choices(ui, rows, &mut node.choices, inputs, searching);
+            }
+        });
+    }
+    if let Widget::ProgressBar { bar } = &mut node.kind {
+        sections.show(
+            ui,
+            "Progress Bar",
+            true,
+            &[
+                "value",
+                "minimum",
+                "maximum",
+                "direction",
+                "fill",
+                "track",
+                "design preview",
+                "variable",
+            ],
+            |ui| super::progress::controls(ui, project, scene, bar, inputs),
+        );
+    }
+    if let Widget::ItemList {
+        rows,
+        variable,
+        selection,
+    } = &mut node.kind
     {
+        sections.show(
+            ui,
+            "Item list",
+            true,
+            &["items variable", "selected ID", "visible rows"],
+            |ui| {
+                super::item_list::controls(ui, project, scene, rows, variable, selection, inputs);
+            },
+        );
+    }
+    content_controls(ui, &mut sections, node, inputs);
+    layout::show(ui, &mut sections, &mut node.layout, &node.kind, inputs);
+    if node.kind.interactive() {
+        sections.show(
+            ui,
+            "Focus links",
+            false,
+            &["up", "down", "left", "right"],
+            |ui| {
+                for (label, target) in [
+                    ("Up", &mut node.navigation.up),
+                    ("Down", &mut node.navigation.down),
+                    ("Left", &mut node.navigation.left),
+                    ("Right", &mut node.navigation.right),
+                ] {
+                    widget_choice(
+                        ui,
+                        label,
+                        target,
+                        tree.focusable(layer)
+                            .filter(|candidate| candidate.id != node.id),
+                        "Automatic",
+                    );
+                }
+            },
+        );
+    }
+    if !sections.matched {
+        ui.weak("No matching properties");
+    }
+}
+
+pub(super) fn linked_widget(
+    ui: &mut egui::Ui,
+    node: &mut Node,
+    inputs: &mut WidgetInputs<'_>,
+    filter: &str,
+    content_controls: impl FnOnce(&mut egui::Ui, &mut Sections<'_>),
+) {
+    let mut sections = Sections {
+        filter,
+        matched: false,
+    };
+    sections.show(
+        ui,
+        "Local overrides",
+        true,
+        &[
+            "text", "header", "layout", "size", "offset", "width", "height",
+        ],
+        |ui| {
+            caption(ui, node, inputs);
+            layout::size_and_offset(
+                ui,
+                &mut node.layout,
+                matches!(node.kind, Widget::Section { .. }),
+                inputs,
+            );
+        },
+    );
+    content_controls(ui, &mut sections);
+    if !sections.matched {
+        ui.weak("No matching properties");
+    }
+}
+
+fn caption(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>) {
+    if matches!(node.kind, Widget::ShapedLabel { .. }) {
+        property_row(ui, "Text", |ui, row| {
+            let text = ui
+                .text_edit_multiline(&mut node.text)
+                .labelled_by(row)
+                .on_hover_text(
+                    "Enter or Shift+Enter adds a line. Click away or press Ctrl+Enter to apply.",
+                );
+            if text.has_focus()
+                && ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                })
+            {
+                text.surrender_focus();
+            }
+            inputs.text(&text);
+        });
+    } else if !matches!(
+        node.kind,
+        Widget::ChoiceList { .. }
+            | Widget::ItemList { .. }
+            | Widget::Image
+            | Widget::ProgressBar { .. }
+    ) {
+        let label = if matches!(node.kind, Widget::Section { .. }) {
+            "Header text"
+        } else {
+            "Text"
+        };
+        property_row(ui, label, |ui, row| {
+            inputs.text(&ui.text_edit_singleline(&mut node.text).labelled_by(row));
+        });
+    }
+}
+
+fn widget_fields(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>) {
+    caption(ui, node, inputs);
+    if let Widget::ShapedLabel { wrap } = &mut node.kind {
+        property_row(ui, "Wrap text", |ui, row| {
+            ui.checkbox(wrap, "").labelled_by(row);
+        });
+    }
+    for (label, value) in [
+        ("Disabled", &mut node.disabled),
+        ("Hidden", &mut node.hidden),
+    ] {
+        property_row(ui, label, |ui, row| {
+            ui.checkbox(value, "").labelled_by(row);
+        });
+    }
+    let mut needs_hints = node.visible_if == Some(ToggleSetting::ControlHints);
+    if property_row(ui, "Control hints only", |ui, row| {
+        ui.checkbox(&mut needs_hints, "")
+            .labelled_by(row)
+            .on_hover_text("Show this widget when control hints are enabled.")
+            .changed()
+    }) {
         node.visible_if = needs_hints.then_some(ToggleSetting::ControlHints);
     }
-    if let Widget::ShapedLabel { wrap } = &mut node.kind {
-        ui.label("Text");
-        ui.text_edit_multiline(&mut node.text);
-        ui.checkbox(wrap, "Wrap text");
-    } else if !matches!(node.kind, Widget::ChoiceList { .. } | Widget::Image) {
-        ui.label("Text");
-        ui.text_edit_singleline(&mut node.text);
-    }
-    egui::ComboBox::from_id_salt("ui-widget-style")
-        .selected_text(if node.style.is_empty() {
-            "Default style"
-        } else {
-            &node.style
-        })
-        .show_ui(ui, |ui| {
-            for (style, label) in [
-                ("", "Default style"),
-                ("container", "Container"),
-                ("title", "Title"),
-                ("hint", "Hint"),
-            ] {
-                ui.selectable_value(&mut node.style, style.to_owned(), label);
-            }
+    if let Widget::Section { initially_open } = &mut node.kind {
+        property_row(ui, "Initially expanded", |ui, row| {
+            ui.checkbox(initially_open, "").labelled_by(row);
         });
+    }
+}
 
-    let tree = DocumentTree::new(document);
-    let parents = document.nodes.iter().filter(|candidate| {
-        candidate.kind == Widget::Panel
-            && tree.layer(candidate) == layer
-            && !tree
-                .ancestry(candidate)
-                .any(|ancestor| ancestor.id == node.id)
+pub(super) fn widget_style(ui: &mut egui::Ui, node: &mut Node) {
+    property_row(ui, "Style", |ui, row| {
+        egui::ComboBox::from_id_salt("ui-widget-style")
+            .selected_text(if matches!(node.style.as_str(), "" | "shaped") {
+                "Default style"
+            } else {
+                &node.style
+            })
+            .show_ui(ui, |ui| {
+                for (style, label) in [
+                    ("", "Default style"),
+                    ("container", "Container"),
+                    ("title", "Title"),
+                    ("hint", "Hint"),
+                ] {
+                    ui.selectable_value(&mut node.style, style.to_owned(), label);
+                }
+                if matches!(node.kind, Widget::ShapedLabel { .. }) {
+                    ui.selectable_value(&mut node.style, "display".to_owned(), "Display");
+                }
+            })
+            .response
+            .labelled_by(row);
     });
-    if widget_choice(ui, "Parent", &mut node.parent, parents, "Layer root") {
-        node.layer = node.parent.is_none().then_some(layer);
-    }
-    behavior(ui, layer, &mut node.kind);
-    if let Widget::ChoiceList { rows, .. } = &mut node.kind {
-        choices(ui, rows, &mut node.choices);
-    }
-    egui::CollapsingHeader::new("Layout")
-        .default_open(true)
-        .show(ui, |ui| {
-            layout(ui, &mut node.layout, node.kind == Widget::Panel);
-        });
-    if node.kind.interactive() {
-        egui::CollapsingHeader::new("Focus links").show(ui, |ui| {
-            for (label, target) in [
-                ("Up", &mut node.navigation.up),
-                ("Down", &mut node.navigation.down),
-                ("Left", &mut node.navigation.left),
-                ("Right", &mut node.navigation.right),
-            ] {
-                widget_choice(
-                    ui,
-                    label,
-                    target,
-                    tree.focusable(layer)
-                        .filter(|candidate| candidate.id != node.id),
-                    "Automatic",
-                );
-            }
-        });
-    }
 }
 
 pub(super) fn layer_focus(
@@ -235,285 +505,20 @@ fn widget_choice<'a>(
             || value.map_or_else(|| none.to_owned(), |id| format!("Widget {id}")),
             |node| widget_label(node),
         );
-    let mut changed = false;
-    ui.label(label);
-    egui::ComboBox::from_id_salt(("ui-widget-choice", label))
-        .selected_text(caption)
-        .show_ui(ui, |ui| {
-            changed |= ui.selectable_value(value, None, none).changed();
-            for node in choices {
-                changed |= ui
-                    .selectable_value(value, Some(node.id), widget_label(node))
-                    .changed();
-            }
-        });
-    changed
-}
-
-fn behavior(ui: &mut egui::Ui, layer: Layer, kind: &mut Widget) {
-    match kind {
-        Widget::Button { intent } => {
-            let options: &[Intent] = match layer {
-                Layer::Hud => &[Intent::Pause],
-                Layer::Pause => &[Intent::Resume, Intent::OpenSettings],
-                Layer::Settings => &[
-                    Intent::AcceptSettings,
-                    Intent::CancelSettings,
-                    Intent::OpenConfirm,
-                ],
-                Layer::Confirm => &[Intent::Confirm, Intent::CancelConfirm],
-            };
-            ui.label("Action");
-            egui::ComboBox::from_id_salt("ui-intent")
-                .selected_text(intent_label(*intent))
-                .show_ui(ui, |ui| {
-                    for &option in options {
-                        ui.selectable_value(intent, option, intent_label(option));
-                    }
-                });
-        }
-        Widget::Slider {
-            min,
-            max,
-            step,
-            value,
-            ..
-        } => {
-            for (label, field, range) in [
-                ("Minimum", &mut *min, 0.75..=1.5),
-                ("Maximum", &mut *max, 0.75..=1.5),
-                ("Step", step, 0.001..=0.75),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(label);
-                    ui.add(egui::DragValue::new(field).speed(0.005).range(range));
-                });
-            }
-            if *min <= *max {
-                *value = (*value).clamp(*min, *max);
-            }
-        }
-        Widget::Toggle {
-            setting: ToggleSetting::ControlHints,
-        } => {
-            ui.label("Setting  Control hints");
-        }
-        Widget::Label
-        | Widget::ShapedLabel { .. }
-        | Widget::Image
-        | Widget::Panel
-        | Widget::ChoiceList { .. }
-        | Widget::TextEntry => {}
-    }
-}
-
-fn choices(ui: &mut egui::Ui, rows: &mut u8, choices: &mut Vec<Choice>) {
-    ui.add(
-        egui::DragValue::new(rows)
-            .range(1..=zeph_ui::MAX_VISIBLE_CHOICES)
-            .prefix("Visible rows "),
-    );
-    egui::CollapsingHeader::new("Scale presets")
-        .default_open(true)
-        .show(ui, |ui| {
-            let count = choices.len();
-            let mut remove = None;
-            let mut swap = None;
-            for (index, choice) in choices.iter_mut().enumerate() {
-                ui.push_id(index, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut choice.label).desired_width(95.0));
-                        ui.add(
-                            egui::DragValue::new(&mut choice.value)
-                                .speed(0.005)
-                                .range(0.75..=1.5),
-                        );
-                        if ui.add_enabled(index > 0, egui::Button::new("↑")).clicked() {
-                            swap = Some((index, index - 1));
-                        }
-                        if ui
-                            .add_enabled(index + 1 < count, egui::Button::new("↓"))
-                            .clicked()
-                        {
-                            swap = Some((index, index + 1));
-                        }
-                        if ui
-                            .add_enabled(count > 1, egui::Button::new("Remove"))
-                            .clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
-                });
-            }
-            if let Some(index) = remove {
-                choices.remove(index);
-            } else if let Some((from, to)) = swap {
-                choices.swap(from, to);
-            }
-            if ui
-                .add_enabled(
-                    choices.len() < zeph_ui::MAX_CHOICES,
-                    egui::Button::new("Add preset"),
-                )
-                .clicked()
-                && let Some(value) = (750..=1500)
-                    .step_by(5)
-                    .map(|value| value as f32 / 1000.0)
-                    .find(|value| choices.iter().all(|choice| choice.value != *value))
-            {
-                choices.push(Choice {
-                    label: format!("{:.1}%", value * 100.0),
-                    value,
-                });
-            }
-        });
-}
-
-fn intent_label(intent: Intent) -> &'static str {
-    match intent {
-        Intent::Pause => "Pause",
-        Intent::Resume => "Resume",
-        Intent::OpenSettings => "Open settings",
-        Intent::AcceptSettings => "Apply settings",
-        Intent::CancelSettings => "Cancel settings",
-        Intent::OpenConfirm => "Open confirmation",
-        Intent::Confirm => "Confirm",
-        Intent::CancelConfirm => "Cancel confirmation",
-        Intent::HostAction { .. } => "Host action",
-        Intent::SetSetting { .. } => "Set scale",
-        Intent::SetToggle { .. } => "Set toggle",
-    }
-}
-
-pub(super) fn image(
-    ui: &mut egui::Ui,
-    image: &mut Image,
-    picker: &mut AssetPicker,
-    textures: &Arc<[AssetId]>,
-) {
-    let label = ui.label("Texture");
-    egui::ComboBox::from_id_salt("ui-image-texture")
-        .selected_text(image.texture.as_str())
-        .truncate()
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show_ui(ui, |ui| {
-            if let Some(id) = picker.choose(ui, textures, Some(&image.texture), "textures") {
-                image.texture = id;
-            }
-        })
-        .response
-        .labelled_by(label.id);
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Fit");
-        for (fit, label) in [
-            (ImageFit::Contain, "Contain"),
-            (ImageFit::Cover, "Cover"),
-            (ImageFit::Stretch, "Stretch"),
-        ] {
-            ui.selectable_value(&mut image.fit, fit, label);
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Transparency");
-        ui.selectable_value(&mut image.alpha, ImageAlpha::Cutout, "Cutout");
-        ui.selectable_value(&mut image.alpha, ImageAlpha::Blend, "Alpha Blend");
-    });
-}
-
-fn layout(ui: &mut egui::Ui, layout: &mut zeph_ui::Layout, panel: bool) {
-    ui.label("Child layout");
-    egui::ComboBox::from_id_salt("ui-layout-flow")
-        .selected_text(format!("{:?}", layout.flow))
-        .show_ui(ui, |ui| {
-            for (flow, label) in [
-                (Flow::Overlay, "Overlay"),
-                (Flow::Row, "Row"),
-                (Flow::Column, "Column"),
-                (Flow::Grid, "Grid"),
-            ] {
-                ui.selectable_value(&mut layout.flow, flow, label);
-            }
-        });
-    if layout.flow == Flow::Grid {
-        ui.add(
-            egui::DragValue::new(&mut layout.columns)
-                .range(1..=32)
-                .prefix("Columns "),
-        );
-    }
-    for (index, label) in ["Horizontal anchor", "Vertical anchor"]
-        .into_iter()
-        .enumerate()
-    {
-        ui.label(label);
-        egui::ComboBox::from_id_salt(("ui-anchor", index))
-            .selected_text(format!("{:?}", layout.anchor[index]))
+    property_row(ui, label, |ui, row| {
+        let mut changed = false;
+        egui::ComboBox::from_id_salt("ui-widget-choice")
+            .selected_text(caption)
             .show_ui(ui, |ui| {
-                for (anchor, label) in [
-                    (Anchor::Start, "Start"),
-                    (Anchor::Center, "Center"),
-                    (Anchor::End, "End"),
-                    (Anchor::Stretch, "Stretch"),
-                ] {
-                    ui.selectable_value(&mut layout.anchor[index], anchor, label);
+                changed |= ui.selectable_value(value, None, none).changed();
+                for node in choices {
+                    changed |= ui
+                        .selectable_value(value, Some(node.id), widget_label(node))
+                        .changed();
                 }
-            });
-    }
-    optional_size(ui, "Use fixed size", &mut layout.size, [160.0, 36.0]);
-    ui.label("Minimum size");
-    dimensions(ui, &mut layout.min_size);
-    optional_size(
-        ui,
-        "Limit maximum size",
-        &mut layout.max_size,
-        [960.0, 600.0],
-    );
-    ui.add(
-        egui::DragValue::new(&mut layout.gap)
-            .range(0.0..=16384.0)
-            .prefix("Gap "),
-    );
-    for (label, value) in [
-        "Left padding",
-        "Top padding",
-        "Right padding",
-        "Bottom padding",
-    ]
-    .into_iter()
-    .zip(&mut layout.padding)
-    {
-        ui.horizontal(|ui| {
-            ui.label(label);
-            ui.add(egui::DragValue::new(value).range(0.0..=16384.0));
-        });
-    }
-    ui.checkbox(&mut layout.clip, "Clip children");
-    if panel && layout.flow == Flow::Column {
-        ui.checkbox(&mut layout.scroll_y, "Scroll vertically");
-    } else {
-        layout.scroll_y = false;
-    }
-}
-
-fn optional_size(ui: &mut egui::Ui, label: &str, size: &mut Option<[f32; 2]>, fallback: [f32; 2]) {
-    let mut active = size.is_some();
-    if ui.checkbox(&mut active, label).changed() {
-        *size = active.then_some(fallback);
-    }
-    if let Some(size) = size {
-        dimensions(ui, size);
-    }
-}
-
-fn dimensions(ui: &mut egui::Ui, size: &mut [f32; 2]) {
-    ui.horizontal_wrapped(|ui| {
-        for (label, value) in ["Width ", "Height "].into_iter().zip(size) {
-            ui.add(
-                egui::DragValue::new(value)
-                    .range(0.0..=16384.0)
-                    .prefix(label),
-            );
-        }
-    });
+            })
+            .response
+            .labelled_by(row);
+        changed
+    })
 }

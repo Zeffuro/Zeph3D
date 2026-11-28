@@ -154,6 +154,7 @@ impl Lighting {
             shadow_tile(pass, x, y, LOCAL_SHADOW_TILE_SIZE);
             if vertices != 0 {
                 pass.set_pipeline(&local.pipeline);
+                pass.set_bind_group(0, &self.scene_group, &[]);
                 pass.set_vertex_buffer(0, self.vertices.slice(..));
                 pass.draw(0..vertices, face..face + 1);
             }
@@ -163,6 +164,7 @@ impl Lighting {
                     geometry,
                     frame.draws,
                     MaterialPass::LocalShadow { face, static_seed },
+                    None,
                 );
             }
         }

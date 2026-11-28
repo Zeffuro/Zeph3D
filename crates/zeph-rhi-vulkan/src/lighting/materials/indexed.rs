@@ -9,6 +9,13 @@ use super::*;
 
 const FACE_STAGE: vk::ShaderStageFlags = vk::ShaderStageFlags::VERTEX;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum IndexedShade {
+    Material,
+    Solid,
+    Weighted,
+}
+
 impl Materials {
     pub(in crate::lighting) fn prepare_indexed(
         &mut self,
@@ -34,16 +41,27 @@ impl Materials {
                 .then_some((GeometryPass::Surface, AntiAliasing::Off)),
             Some((GeometryPass::shade(frame.uses_ao()), anti_aliasing)),
         ];
-        for alpha in [AlphaMode::Opaque, AlphaMode::Mask, AlphaMode::Coverage] {
-            if self.draws.iter().any(|draw| draw.alpha == alpha) {
+        for (alpha, solid) in [
+            (AlphaMode::Opaque, false),
+            (AlphaMode::Opaque, true),
+            (AlphaMode::Mask, false),
+            (AlphaMode::Coverage, false),
+        ] {
+            if self
+                .draws
+                .iter()
+                .any(|draw| draw.alpha == alpha && draw.solid == solid)
+            {
                 for (pass, mode) in passes.into_iter().flatten() {
                     let alpha = alpha.for_samples(samples(mode).as_raw());
+                    let shade = indexed_shade(pass, solid);
                     self.prepare_indexed_pipeline(
                         lighting,
                         pass,
                         alpha,
                         mode,
                         Blend::from_alpha(alpha),
+                        shade,
                     )?;
                 }
             }
@@ -55,6 +73,7 @@ impl Materials {
                 AlphaMode::Blend,
                 anti_aliasing,
                 blend,
+                blend_shade(blend == Blend::Additive),
             )?;
         }
         Ok(())
@@ -67,9 +86,9 @@ impl Materials {
         alpha: AlphaMode,
         anti_aliasing: AntiAliasing,
         blend: Blend,
+        shade: IndexedShade,
     ) -> Result<()> {
-        let weighted = blend == Blend::Additive;
-        let Entry::Vacant(entry) = self.indexed_pipelines.entry((pass, alpha, weighted)) else {
+        let Entry::Vacant(entry) = self.indexed_pipelines.entry((pass, alpha, shade)) else {
             return Ok(());
         };
         ensure!(
@@ -93,8 +112,18 @@ impl Materials {
             GeometryPass::ShadowFar => (c"vs_hdr_indexed_shadow_far", shadow_fragment),
             GeometryPass::LocalShadow => (c"vs_hdr_indexed_local_shadow", shadow_fragment),
             GeometryPass::Surface => (material_vertex, c"fs_hdr_surface"),
-            GeometryPass::Shade if weighted => (material_vertex, c"fs_hdr_indexed_weighted"),
-            GeometryPass::ShadeAo if weighted => (material_vertex, c"fs_hdr_indexed_weighted_ao"),
+            GeometryPass::Shade if shade == IndexedShade::Weighted => {
+                (material_vertex, c"fs_hdr_indexed_weighted")
+            }
+            GeometryPass::ShadeAo if shade == IndexedShade::Weighted => {
+                (material_vertex, c"fs_hdr_indexed_weighted_ao")
+            }
+            GeometryPass::Shade if shade == IndexedShade::Solid => {
+                (material_vertex, c"fs_hdr_indexed_solid")
+            }
+            GeometryPass::ShadeAo if shade == IndexedShade::Solid => {
+                (material_vertex, c"fs_hdr_indexed_solid_ao")
+            }
             GeometryPass::Shade if alpha == AlphaMode::Coverage => {
                 (material_vertex, c"fs_hdr_coverage")
             }
@@ -109,7 +138,7 @@ impl Materials {
                 .stage_flags(FACE_STAGE)
                 .size(size_of::<u32>() as u32)
         });
-        let colors: &[vk::Format] = if weighted {
+        let colors: &[vk::Format] = if shade == IndexedShade::Weighted {
             &ACCUMULATION_FORMATS[..]
         } else if pass.is_shadow() {
             &[]
@@ -138,7 +167,7 @@ impl Materials {
             },
             face.as_slice(),
         )
-        .with_context(|| format!("create Vulkan indexed HDR pipeline for {pass:?}"))?;
+        .with_context(|| format!("create Vulkan indexed HDR pipeline for {pass:?} ({shade:?})"))?;
         entry.insert(pipeline);
         Ok(())
     }
@@ -170,7 +199,8 @@ impl Materials {
             } else {
                 draw.alpha.for_samples(1)
             };
-            let pipeline = &self.indexed_pipelines[&(pass, alpha, false)];
+            let shade = indexed_shade(pass, draw.solid);
+            let pipeline = &self.indexed_pipelines[&(pass, alpha, shade)];
             unsafe {
                 if active != pipeline.handle {
                     device.cmd_bind_pipeline(cmd, bind_point, pipeline.handle);
@@ -188,7 +218,7 @@ impl Materials {
                     material = None;
                 }
             }
-            if material != Some(draw.set) {
+            if shade != IndexedShade::Solid && material != Some(draw.set) {
                 self.bind_indexed_material(cmd, pipeline, draw);
                 material = Some(draw.set);
             }
@@ -207,7 +237,7 @@ impl Materials {
     ) {
         let device = &self.gpu.device;
         let bind_point = vk::PipelineBindPoint::GRAPHICS;
-        let pipeline = &self.indexed_pipelines[&(pass, AlphaMode::Blend, weighted)];
+        let pipeline = &self.indexed_pipelines[&(pass, AlphaMode::Blend, blend_shade(weighted))];
         geometry.bind(device, cmd);
         unsafe {
             device.cmd_bind_pipeline(cmd, bind_point, pipeline.handle);
@@ -247,6 +277,22 @@ impl Materials {
                 &[],
             );
         }
+    }
+}
+
+fn indexed_shade(pass: GeometryPass, solid: bool) -> IndexedShade {
+    if solid && pass.is_shade() {
+        IndexedShade::Solid
+    } else {
+        IndexedShade::Material
+    }
+}
+
+fn blend_shade(weighted: bool) -> IndexedShade {
+    if weighted {
+        IndexedShade::Weighted
+    } else {
+        IndexedShade::Material
     }
 }
 

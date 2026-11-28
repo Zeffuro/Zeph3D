@@ -17,6 +17,11 @@ mod clipboard;
 pub(super) use clipboard::{Clipboard, Shortcut as ClipboardShortcut};
 
 pub(super) fn configure_default(args: &Args, scene: &mut SceneRenderer) {
+    if args.interactive_settings()
+        && let Some(menu) = scene.menu_mut()
+    {
+        menu.enable_host_actions();
+    }
     if args.ui_settings.is_none()
         && let Some(menu) = scene.menu_mut()
         && let Some(path) = settings_path()

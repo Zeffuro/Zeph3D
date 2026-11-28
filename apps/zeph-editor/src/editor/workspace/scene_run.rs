@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
+use zeph_render::settings::GraphicsPreset;
 
 use super::EditorApp;
 use crate::editor::actions::{RUN_CURRENT_SCENE, RUN_SPECIFIC_SCENE, SAVE};
+use crate::editor::exporter::PlayBackend;
 
 pub(in crate::editor) enum SceneRunAction {
     Current,
@@ -18,6 +20,39 @@ impl EditorApp {
     pub(super) fn scene_run_menu(&mut self, ui: &mut egui::Ui) {
         let running = self.exporter.player_running();
         ui.add_enabled_ui(!running, |ui| {
+            if cfg!(all(windows, target_arch = "x86_64")) {
+                ui.label("Standalone Play backend");
+                ui.radio_value(
+                    &mut self.exporter.source_backend,
+                    PlayBackend::ProjectDefault,
+                    "Project default",
+                );
+                ui.radio_value(
+                    &mut self.exporter.source_backend,
+                    PlayBackend::NativeVulkan,
+                    "Native Vulkan",
+                );
+                ui.radio_value(
+                    &mut self.exporter.source_backend,
+                    PlayBackend::Direct3d12,
+                    "Direct3D 12 (wgpu)",
+                );
+                ui.separator();
+            }
+            egui::ComboBox::from_id_salt("external-run-graphics")
+                .selected_text(self.exporter.source_preset.label())
+                .show_ui(ui, |ui| {
+                    for preset in GraphicsPreset::ALL {
+                        ui.selectable_value(
+                            &mut self.exporter.source_preset,
+                            preset,
+                            preset.label(),
+                        );
+                    }
+                })
+                .response
+                .on_hover_text("Graphics preset for this standalone launch");
+            ui.separator();
             self.editor.action_button(ui, RUN_CURRENT_SCENE);
             self.editor.action_button(ui, RUN_SPECIFIC_SCENE);
         });
@@ -72,7 +107,7 @@ impl EditorApp {
                                     continue;
                                 }
                                 if ui
-                                    .button(format!("{} · {}", scene.title, scene.id))
+                                    .button(format!("{} ({})", scene.title, scene.id))
                                     .clicked()
                                 {
                                     picked = Some(scene.id.clone());
@@ -143,9 +178,15 @@ impl EditorApp {
         document
             .check_source()
             .context("Reopen the project before running it")?;
-        self.exporter
-            .launch_source(document.path(), scene.clone())?;
-        self.editor.status = format!("Started standalone player for {scene}");
+        let notice = self.exporter.launch_source(
+            document.path(),
+            scene.clone(),
+            self.editor.session.project().nvidia(),
+        )?;
+        self.editor.status = notice.map_or_else(
+            || format!("Started standalone player for {scene}"),
+            |notice| format!("Started standalone player for {scene}. {notice}"),
+        );
         self.editor.error = None;
         Ok(())
     }

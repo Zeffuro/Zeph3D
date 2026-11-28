@@ -5,27 +5,32 @@ use winit::{
     dpi::{LogicalSize, PhysicalSize},
     window::{Fullscreen, Window},
 };
+use zeph_asset::AssetId;
 use zeph_render::{
     PlayerSettingsLabels, Project, SceneRenderer,
-    settings::{Capabilities, Category, ResolvedSettings, SettingsPatch, Upscaling, WindowMode},
+    settings::{
+        Capabilities, Category, ResolvedSettings, SettingsPatch, SettingsUiAction, VSync,
+        WindowMode,
+    },
 };
-use zeph_rhi::{AntiAliasing, Extent, Renderer};
+use zeph_rhi::Extent;
 use zeph_ui::{Intent, Layer, Widget, WidgetId, menu::Menu};
 
 use crate::{args::Args, preferences};
 
+mod graphics;
 mod widgets;
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct Screen {
     labels: PlayerSettingsLabels,
-    widgets: Vec<(WidgetId, u16)>,
+    widgets: Vec<(WidgetId, SettingsUiAction)>,
     scene_capabilities: Capabilities,
     category: Category,
     draft: SettingsPatch,
-    effective_aa: AntiAliasing,
-    effective_upscaling: Upscaling,
+    graphics: graphics::State,
+    availability: Option<graphics::Availability>,
     msaa4x: Option<(PhysicalSize<u32>, bool)>,
     status: String,
     pending: Option<Trial>,
@@ -35,6 +40,7 @@ struct Trial {
     original_size: PhysicalSize<u32>,
     before: ResolvedSettings,
     after: ResolvedSettings,
+    expected_vsync: Option<bool>,
     deadline: Instant,
     presented: Option<Extent>,
 }
@@ -44,6 +50,7 @@ impl Trial {
         extent.has_area()
             && borderless == (self.after.window_mode.value == WindowMode::Borderless)
             && (borderless
+                || !window_changed(self.before, self.after)
                 || self
                     .after
                     .resolution
@@ -99,11 +106,11 @@ impl Screen {
             .filter_map(|node| {
                 let Widget::Button {
                     intent: Intent::HostAction { id },
-                } = node.kind
+                } = &node.kind
                 else {
                     return None;
                 };
-                Some((node.id, id))
+                Some((node.id, SettingsUiAction::from_id(id.as_str())?))
             })
             .collect();
         Self {
@@ -112,16 +119,12 @@ impl Screen {
             scene_capabilities,
             category: Category::Display,
             draft: saved,
-            effective_aa: AntiAliasing::Off,
-            effective_upscaling: Upscaling::Off,
+            graphics: graphics::State::default(),
+            availability: None,
             msaa4x: None,
             status: String::new(),
             pending: None,
         }
-    }
-
-    pub fn set_effective_upscaling(&mut self, mode: Upscaling) {
-        self.effective_upscaling = mode;
     }
 
     pub fn has_trial(&self) -> bool {
@@ -132,11 +135,18 @@ impl Screen {
         self.pending.as_ref().map(|trial| trial.deadline)
     }
 
-    pub fn mark_presented(&mut self, window: &Window, extent: Extent) {
+    pub fn trial_vsync(&self) -> Option<VSync> {
+        self.pending.as_ref().map(|trial| trial.after.vsync.value)
+    }
+
+    pub fn mark_presented(&mut self, window: &Window, extent: Extent, vsync_enabled: bool) {
         if let Some(trial) = &mut self.pending {
             let size = window.inner_size();
             trial.presented = (size.width == extent.width
                 && size.height == extent.height
+                && trial
+                    .expected_vsync
+                    .is_none_or(|value| value == vsync_enabled)
                 && trial.matches(extent, window.fullscreen().is_some()))
             .then_some(extent);
         }
@@ -163,20 +173,27 @@ impl Screen {
 
     pub fn update(
         &mut self,
+        actions: &[(Layer, AssetId)],
         args: &mut Args,
         project: &Project,
         scene: &mut SceneRenderer,
-        window: &Window,
-        renderer: &dyn Renderer,
+        output: &super::Output,
         now: Instant,
     ) -> Result<()> {
+        let window = &output.window;
+        let renderer = output.renderer.as_ref();
         self.expire(scene, args, window, now);
         let menu = scene
             .menu_mut()
             .context("settings screen has no runtime menu")?;
         let layer = menu.ui().layer();
-        self.effective_aa = renderer.anti_aliasing();
+        let previewing_settings = menu.is_previewing_settings();
+        if matches!(layer, Layer::Settings | Layer::Confirm) {
+            self.graphics = graphics::State::read(renderer, output.upscaling);
+        }
         if layer == Layer::Settings {
+            self.availability
+                .get_or_insert_with(|| graphics::Availability::detect(args));
             let size = window.inner_size();
             if self.msaa4x.is_none_or(|(checked, _)| checked != size) {
                 self.msaa4x = Some((size, renderer.supports_msaa4x()));
@@ -184,21 +201,23 @@ impl Screen {
         } else {
             self.msaa4x = None;
         }
-        let actions = menu.drain_host_actions();
         if layer != Layer::Confirm && self.has_trial() {
             self.rollback(scene, window);
             self.draft = args.user_settings;
             self.status = "Display settings reverted".into();
         }
-        if matches!(layer, Layer::Pause | Layer::Hud) {
+        if !matches!(layer, Layer::Settings | Layer::Confirm) && !previewing_settings {
             self.draft = args.user_settings;
             self.status.clear();
         }
         for (origin, id) in actions {
-            if origin != scene.menu().unwrap().ui().layer() {
+            let Some(action) = SettingsUiAction::from_id(id.as_str()) else {
+                continue;
+            };
+            if *origin != scene.menu().unwrap().ui().layer() || *origin != action.layer() {
                 continue;
             }
-            if let Err(error) = self.action(origin, id, args, project, scene, window, now) {
+            if let Err(error) = self.action(action, args, project, scene, window, now) {
                 eprintln!("Player settings: {error:#}");
                 self.status = error.to_string().chars().take(100).collect();
             }
@@ -206,34 +225,35 @@ impl Screen {
         self.update_widgets(args, project, scene.menu_mut().unwrap(), now)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn action(
         &mut self,
-        layer: Layer,
-        id: u16,
+        action: SettingsUiAction,
         args: &mut Args,
         project: &Project,
         scene: &mut SceneRenderer,
         window: &Window,
         now: Instant,
     ) -> Result<()> {
-        match (layer, id) {
-            (Layer::Settings, widgets::DISPLAY) => self.category = Category::Display,
-            (Layer::Settings, widgets::GRAPHICS) => self.category = Category::Graphics,
-            (Layer::Settings, widgets::RESET_CATEGORY) => self.reset(args, Some(self.category)),
-            (Layer::Settings, widgets::RESET_ALL) => self.reset(args, None),
-            (Layer::Settings, widgets::APPLY) => {
+        match action {
+            SettingsUiAction::Category(category) => self.category = category,
+            SettingsUiAction::ResetCategory => self.reset(args, Some(self.category)),
+            SettingsUiAction::ResetAll => self.reset(args, None),
+            SettingsUiAction::Apply => {
                 if self.draft == args.user_settings {
                     return Ok(());
                 }
                 let before = args.settings_for_user(project, &args.user_settings);
                 let after = args.settings_for_user(project, &self.draft);
-                if display_changed(before, after) {
+                let expected_vsync = (before.vsync.value != after.vsync.value
+                    && self.graphics.vsync_off_unavailable().is_none())
+                .then_some(after.vsync.value == VSync::On);
+                if window_changed(before, after) || expected_vsync.is_some() {
                     scene.menu_mut().unwrap().request_confirmation()?;
                     self.pending = Some(Trial {
                         original_size: window.inner_size(),
                         before,
                         after,
+                        expected_vsync,
                         deadline: now + CONFIRM_TIMEOUT,
                         presented: None,
                     });
@@ -243,7 +263,7 @@ impl Screen {
                     self.commit(args, scene, after)?;
                 }
             }
-            (Layer::Confirm, widgets::KEEP) => {
+            SettingsUiAction::Keep => {
                 let trial = self.pending.as_ref().context("No display change to keep")?;
                 ensure!(
                     trial.ready(window),
@@ -258,18 +278,14 @@ impl Screen {
                 self.pending = None;
                 scene.menu_mut().unwrap().close_confirmation()?;
             }
-            (Layer::Confirm, widgets::REVERT) => {
+            SettingsUiAction::Revert => {
                 self.rollback(scene, window);
                 self.draft = args.user_settings;
                 self.status = "Display settings reverted".into();
             }
-            (Layer::Settings, id) => {
-                let Some(setting) = widgets::setting(id) else {
-                    return Ok(());
-                };
+            SettingsUiAction::Change(setting) => {
                 self.cycle(setting, args, project);
             }
-            _ => {}
         }
         Ok(())
     }
@@ -289,10 +305,12 @@ impl Screen {
         args.user_settings = self.draft;
         args.runtime_settings = Some(after);
         scene.apply_runtime_effects(after);
-        self.status = if after.upscaling.value != self.effective_upscaling {
-            "Saved. Restart to apply upscaling".into()
-        } else if after.anti_aliasing.value != args.graphics.anti_aliasing {
-            "Saved. Restart to apply anti-aliasing".into()
+        self.status = if args.startup_settings().is_some_and(|startup| {
+            zeph_render::settings::SettingId::ALL
+                .into_iter()
+                .any(|id| graphics::needs_relaunch(id, startup, after))
+        }) {
+            "Saved. Relaunch to apply graphics changes".into()
         } else {
             "Settings saved".into()
         };
@@ -302,7 +320,9 @@ impl Screen {
     fn rollback(&mut self, scene: &mut SceneRenderer, window: &Window) {
         if let Some(trial) = self.pending.take() {
             set_display(window, trial.after, trial.before);
-            if trial.before.window_mode.value == WindowMode::Windowed {
+            if window_changed(trial.before, trial.after)
+                && trial.before.window_mode.value == WindowMode::Windowed
+            {
                 let _ = window.request_inner_size(trial.original_size);
             }
             scene.apply_runtime_effects(trial.before);
@@ -316,13 +336,16 @@ impl Screen {
     }
 }
 
-fn display_changed(before: ResolvedSettings, after: ResolvedSettings) -> bool {
+fn window_changed(before: ResolvedSettings, after: ResolvedSettings) -> bool {
     before.window_mode.value != after.window_mode.value
         || (after.window_mode.value == WindowMode::Windowed
             && before.resolution.value != after.resolution.value)
 }
 
 fn set_display(window: &Window, before: ResolvedSettings, after: ResolvedSettings) {
+    if !window_changed(before, after) {
+        return;
+    }
     if before.window_mode.value != after.window_mode.value {
         window.set_fullscreen(match after.window_mode.value {
             WindowMode::Windowed => None,
@@ -336,5 +359,50 @@ fn set_display(window: &Window, before: ResolvedSettings, after: ResolvedSetting
         } else if before.resolution.value.is_some() {
             let _ = window.request_inner_size(LogicalSize::new(960.0, 600.0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeph_render::settings::{FrameLimit, Resolution, SettingsLayers};
+
+    #[test]
+    fn vsync_only_trial_accepts_a_manually_resized_window() -> Result<()> {
+        let patch = SettingsPatch {
+            resolution: Some(Resolution::new(960, 600)?),
+            ..SettingsPatch::default()
+        };
+        let resolve = |patch: &SettingsPatch| {
+            SettingsLayers {
+                user: Some(patch),
+                ..SettingsLayers::default()
+            }
+            .effective()
+        };
+        let before = resolve(&patch);
+        let after = resolve(&SettingsPatch {
+            vsync: Some(VSync::Off),
+            ..patch
+        });
+        let size = PhysicalSize::new(1024, 768);
+        let trial = Trial {
+            original_size: size,
+            before,
+            after,
+            expected_vsync: Some(false),
+            deadline: Instant::now() + CONFIRM_TIMEOUT,
+            presented: None,
+        };
+        assert!(!window_changed(before, after));
+        assert!(trial.matches(super::super::as_extent(size), false));
+        assert!(!trial.matches(super::super::as_extent(size), true));
+
+        let after = resolve(&SettingsPatch {
+            frame_limit: Some(FrameLimit::Fps60),
+            ..patch
+        });
+        assert!(!window_changed(before, after));
+        Ok(())
     }
 }

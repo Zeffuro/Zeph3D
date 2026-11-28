@@ -143,7 +143,9 @@ impl Culler {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Frustum visibility shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../visibility_cull.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../../shaders/visibility/cull.wgsl").into(),
+            ),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Frustum visibility pass"),
@@ -302,7 +304,7 @@ impl Culler {
                     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("Visibility material count shader"),
                         source: wgpu::ShaderSource::Wgsl(
-                            include_str!("../visibility_cull.wgsl").into(),
+                            include_str!("../../shaders/visibility/cull.wgsl").into(),
                         ),
                     });
                     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

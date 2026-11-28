@@ -362,7 +362,7 @@ impl Editor {
         if let Some(prepared) = &self.recipes.prepared {
             let summary = &prepared.preview.summary;
             ui.label(format!(
-                "{} · {} entities",
+                "{}, {} entities",
                 summary.title,
                 summary.rows.len()
             ));
@@ -374,7 +374,7 @@ impl Editor {
             if !summary.conflicts.is_empty() {
                 ui.label("Local edits retained");
                 for conflict in &summary.conflicts {
-                    ui.label(format!("{} · {}", conflict.source, conflict.field));
+                    ui.label(format!("{}, {}", conflict.source, conflict.field));
                 }
             }
             ui.horizontal_wrapped(|ui| {
@@ -440,13 +440,13 @@ impl Form {
             )
             .changed();
         ui.horizontal_wrapped(|ui| {
-            for (axis, coordinate) in ["X ", "Y ", "Z "]
+            for (axis, coordinate) in ["X", "Y", "Z"]
                 .into_iter()
                 .zip(&mut self.transform.translation)
             {
-                changed |= ui
-                    .add(egui::DragValue::new(coordinate).speed(0.05).prefix(axis))
-                    .changed();
+                changed |=
+                    super::theme::axis_drag(ui, axis, egui::DragValue::new(coordinate).speed(0.05))
+                        .changed();
             }
         });
         changed
@@ -497,11 +497,11 @@ fn draw_parameters(
 }
 
 fn draw_dependencies(ui: &mut egui::Ui, details: &RecipeInspection) {
-    ui.label(format!("Prefab · {}", details.prefab));
+    ui.label(format!("Prefab, {}", details.prefab));
     for module in &details.requires {
         let missing = details.missing_modules.contains(module);
         ui.label(if missing {
-            format!("Missing module · {module}")
+            format!("Missing module, {module}")
         } else {
             module.clone()
         });
@@ -509,15 +509,15 @@ fn draw_dependencies(ui: &mut egui::Ui, details: &RecipeInspection) {
     for asset in &details.assets {
         let missing = details.missing_assets.contains(asset);
         ui.label(if missing {
-            format!("Missing asset · {asset}")
+            format!("Missing asset, {asset}")
         } else {
             asset.to_string()
         });
     }
     for prefab in &details.missing_prefabs {
-        ui.label(format!("Missing prefab · {prefab}"));
+        ui.label(format!("Missing prefab, {prefab}"));
     }
     for member in &details.missing_members {
-        ui.label(format!("Missing prefab member · {member}"));
+        ui.label(format!("Missing prefab member, {member}"));
     }
 }

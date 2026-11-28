@@ -69,19 +69,15 @@ fn run() -> Result<ExitCode> {
 
 fn run_scene(config: &Config) -> Result<()> {
     let output_parent = receipt_directory(&config.output)?;
-    let fingerprint = || {
-        inputs::fingerprint(
-            &config.player,
-            &config.project,
-            config.camera_path.as_deref(),
-        )
-    };
+    let manifest = zeph_fs::project_manifest_path(&config.project);
+    let fingerprint =
+        || inputs::fingerprint(&config.player, &manifest, config.camera_path.as_deref());
     let inputs_before = fingerprint()?;
     let machine = machine::collect();
     let temp = tempfile::tempdir().context("create player timing directory")?;
     let timing_path = temp.path().join("timing.json");
 
-    let timing = run_player(config, &timing_path)?;
+    let timing = run_player(config, &manifest, &timing_path)?;
     let inputs_after = fingerprint()?;
     ensure!(
         inputs_after == inputs_before,
@@ -93,11 +89,11 @@ fn run_scene(config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn run_player(config: &Config, timing_path: &Path) -> Result<PlayerTiming> {
+fn run_player(config: &Config, manifest: &Path, timing_path: &Path) -> Result<PlayerTiming> {
     let mut command = Command::new(&config.player);
     command
         .arg("--project")
-        .arg(&config.project)
+        .arg(manifest)
         .arg("--scene")
         .arg(&config.scene)
         .arg("--backend")

@@ -1,10 +1,15 @@
-use eframe::egui::{self, RichText};
+use std::path::Path;
+
+use eframe::egui;
+use zeph_asset::AssetId;
 use zeph_render::editing::{EditCommand, ReparentMode};
 use zeph_render::{EntityEditorState, EntityScene};
 
-use super::{ACCENT, EntityEditor, MUTED};
+use super::EntityEditor;
+use super::creation::{Availability, Preset};
 
 mod pointer;
+pub(in crate::editor) use pointer::DraggedEntity;
 mod row;
 mod state;
 #[cfg(test)]
@@ -13,14 +18,21 @@ mod tests;
 use pointer::PointerFrame;
 pub(super) use pointer::RowDrag;
 use row::RowFrame;
+pub(in crate::editor) use row::{
+    hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, selectable_hierarchy_row,
+};
 
 enum RowAction {
     Select(String),
     Toggle(usize),
-    AddChild(String),
+    AddChild {
+        parent: String,
+        preset: Preset,
+    },
     BeginRename(String),
     Duplicate(String),
     Copy(String),
+    SavePrefab(String),
     Delete(String),
     EndRename,
     Rename {
@@ -31,6 +43,10 @@ enum RowAction {
         entity: String,
         state: EntityEditorState,
     },
+    AttachScript {
+        entity: String,
+        asset: AssetId,
+    },
     Reparent {
         entity: String,
         parent: Option<String>,
@@ -38,10 +54,28 @@ enum RowAction {
     },
 }
 
-pub enum HierarchyAction {
+enum Navigation {
+    Entity,
+    Widget(usize),
+}
+
+pub(in crate::editor) enum HierarchyAction {
     Edit(Box<EditCommand>),
+    Create(Preset, Option<String>),
     Copy(String),
+    SavePrefab(String),
     PasteAtRoot,
+    SceneSettings,
+    SelectionChanged,
+    CreateUiDocument,
+    AttachScript { entity: String, asset: AssetId },
+    Widget(crate::editor::ui_authoring::PanelAction),
+}
+
+#[derive(Default)]
+pub(in crate::editor) struct HierarchyOptions<'a> {
+    pub create_ui_document: bool,
+    pub script_drop_root: Option<&'a Path>,
 }
 
 impl HierarchyAction {
@@ -108,11 +142,13 @@ impl EntityEditor {
         ui.ctx().request_repaint();
     }
 
+    pub fn hierarchy_focused(&self, ctx: &egui::Context) -> bool {
+        self.hierarchy_focus
+            .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+    }
+
     pub fn rename_focused_row(&mut self, ctx: &egui::Context) -> bool {
-        if self
-            .hierarchy_focus
-            .is_none_or(|id| !ctx.memory(|memory| memory.has_focus(id)))
-        {
+        if !self.hierarchy_focused(ctx) {
             return false;
         }
         let Some(entity) = self
@@ -143,11 +179,32 @@ impl EntityEditor {
         true
     }
 
+    #[cfg(test)]
     pub fn browser(
         &mut self,
         ui: &mut egui::Ui,
         scene_id: &str,
         scene: &EntityScene,
+        availability: Availability,
+    ) -> Option<HierarchyAction> {
+        self.browser_with_widgets(
+            ui,
+            scene_id,
+            scene,
+            availability,
+            None,
+            HierarchyOptions::default(),
+        )
+    }
+
+    pub(in crate::editor) fn browser_with_widgets(
+        &mut self,
+        ui: &mut egui::Ui,
+        scene_id: &str,
+        scene: &EntityScene,
+        availability: Availability,
+        mut widgets: Option<crate::editor::ui_authoring::HierarchyWidgets<'_>>,
+        options: HierarchyOptions<'_>,
     ) -> Option<HierarchyAction> {
         #[cfg(test)]
         {
@@ -157,13 +214,13 @@ impl EntityEditor {
         self.ensure_scene(scene_id, scene);
         let mut pointer = PointerFrame::read(ui, self.hierarchy_drag.take(), &self.tree.drag_scope);
         let mut paste_at_root = false;
-        let (add_root, add_child) = ui
+        let (create, scene_settings, ui_action, reveal_widget) = ui
             .horizontal_wrapped(|ui| {
                 let root = ui
                     .push_id(("hierarchy-root", scene_id), |ui| ui.button("Add root"))
                     .inner
                     .on_hover_text(
-                        "Add a root entity. Drop here to move an entity to the scene root and Keep World. Hold Alt to Keep Local.",
+                        "Choose a root entity preset. Drop here to move an existing entity to the scene root.",
                     );
                 root.context_menu(|ui| {
                     if ui.button("Paste at scene root").clicked() {
@@ -179,35 +236,44 @@ impl EntityEditor {
                         false,
                     );
                 }
-                let selected = self.selected();
+                let selected = self.selected().map(str::to_owned);
                 let child = ui
-                    .add_enabled(selected.is_some(), egui::Button::new("Add child"))
+                    .add_enabled(selected.is_some(), egui::Button::new("Add child"));
+                let root_choice = self.creation_catalog.show(ui, &root, None, availability);
+                let child_choice =
+                    self.creation_catalog.show(ui, &child, selected.as_deref(), availability);
+                let widget_selected = widgets.as_ref().is_some_and(|widgets| widgets.has_selection());
+                let reveal = ui
+                    .add_enabled(selected.is_some() || widget_selected, egui::Button::new("Reveal"))
                     .clicked();
-                if ui
-                    .add_enabled(selected.is_some(), egui::Button::new("Reveal"))
-                    .clicked()
-                {
+                if reveal && !widget_selected {
                     self.reveal_selected();
                 }
-                if ui
-                    .add_enabled(self.selected().is_some(), egui::Button::new("Clear"))
+                let settings = ui
+                    .button("Scene Settings")
                     .clicked()
-                {
-                    self.select_entity(scene_id, scene, None, false);
-                    ui.ctx().request_repaint();
-                }
-                (root.clicked(), child)
+                    .then_some(HierarchyAction::SceneSettings);
+                let widget = widgets.as_ref().and_then(|widgets| widgets.add_menu(ui))
+                    .map(HierarchyAction::Widget);
+                let ui_action = widget.or_else(|| {
+                    (options.create_ui_document
+                        && ui
+                            .button("Attach UI…")
+                            .on_hover_text("Create a UI document or share one from another scene")
+                            .clicked())
+                        .then_some(HierarchyAction::CreateUiDocument)
+                });
+                (root_choice.or(child_choice), settings, ui_action, reveal && widget_selected)
             })
             .inner;
         if paste_at_root {
             return Some(HierarchyAction::PasteAtRoot);
         }
-        if add_root || add_child {
-            let parent = self.selected().filter(|_| add_child).map(str::to_owned);
-            return Some(HierarchyAction::edit(EditCommand::CreateEntity {
-                scene: scene_id.to_owned(),
-                entity: self.new_entity(parent),
-            }));
+        if let Some((preset, parent)) = create {
+            return Some(HierarchyAction::Create(preset, parent));
+        }
+        if ui_action.is_some() {
+            return ui_action;
         }
         let notice = ui.make_persistent_id(("hierarchy-drop-error", scene_id));
         if let Some(message) = ui.data(|data| data.get_temp::<String>(notice)) {
@@ -219,24 +285,82 @@ impl EntityEditor {
             });
         }
 
-        if scene.entities.is_empty() {
-            ui.label(RichText::new("No entities").color(MUTED));
-            return None;
+        if scene.entities.is_empty() && widgets.is_none() {
+            ui.weak("No entities");
+            return self
+                .hierarchy_background(
+                    ui,
+                    ui.available_rect_before_wrap(),
+                    scene_id,
+                    availability,
+                    None,
+                )
+                .or(scene_settings);
         }
-        if ui
+        let filter_changed = ui
             .add(
                 egui::TextEdit::singleline(self.tree.filter_mut())
                     .id_salt(("entity-filter", scene_id))
-                    .hint_text("Filter entities")
+                    .hint_text(if widgets.is_some() {
+                        "Filter hierarchy"
+                    } else {
+                        "Filter entities"
+                    })
                     .desired_width(f32::INFINITY),
             )
-            .changed()
-        {
+            .changed();
+        if filter_changed {
             self.tree.rebuild_rows();
         }
-        if self.tree.rows().is_empty() {
-            ui.label(RichText::new("No matching entities").color(MUTED));
-            return None;
+        let mut collapse_widgets = None;
+        ui.add_enabled_ui(!self.tree.filtered(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (label, collapsed) in [("Expand all", false), ("Collapse all", true)] {
+                    if ui
+                        .button(label)
+                        .on_disabled_hover_text("Clear the entity filter to change disclosure.")
+                        .clicked()
+                    {
+                        self.tree.set_all_collapsed(collapsed);
+                        collapse_widgets = Some(collapsed);
+                        pointer = None;
+                        if self
+                            .rename
+                            .as_ref()
+                            .is_some_and(|rename| self.tree.row_index(&rename.entity).is_none())
+                        {
+                            self.rename = None;
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+        });
+        if let Some(widgets) = widgets.as_mut() {
+            if reveal_widget {
+                self.tree.filter_mut().clear();
+                self.tree.rebuild_rows();
+                widgets.reveal(ui);
+            } else {
+                widgets.rebuild(ui, self.tree.filter_mut());
+                if let Some(collapsed) = collapse_widgets {
+                    widgets.set_all_collapsed(ui, collapsed);
+                    widgets.rebuild(ui, self.tree.filter_mut());
+                }
+            }
+        }
+        let widget_rows = widgets.as_ref().map_or(0, |widgets| widgets.len());
+        if self.tree.rows().is_empty() && widget_rows == 0 {
+            ui.weak("No matching items");
+            return self
+                .hierarchy_background(
+                    ui,
+                    ui.available_rect_before_wrap(),
+                    scene_id,
+                    availability,
+                    widgets.as_ref(),
+                )
+                .or(scene_settings);
         }
 
         let focus = ui.interact(
@@ -245,52 +369,77 @@ impl EntityEditor {
             egui::Sense::focusable_noninteractive(),
         );
         self.hierarchy_focus = ui.is_enabled().then_some(focus.id);
-        if focus.has_focus() {
-            self.navigate(ui, &focus, scene);
-        }
-        let reveal = self.reveal.take().and_then(|id| self.tree.row_index(&id));
-        let row_height = ui.spacing().interact_size.y.max(22.0);
+        let navigation = focus
+            .has_focus()
+            .then(|| self.navigate(ui, &focus, scene, widgets.as_ref()))
+            .flatten();
+        let selection_changed = matches!(navigation, Some(Navigation::Entity));
+        let widget_navigation = match navigation {
+            Some(Navigation::Widget(index)) => Some(index),
+            _ => None,
+        };
+        let entity_rows = self.tree.rows().len();
+        let row_count = entity_rows + widget_rows;
+        let reveal = widget_navigation
+            .or_else(|| {
+                reveal_widget
+                    .then(|| widgets.as_ref()?.active_index())
+                    .flatten()
+            })
+            .map(|index| entity_rows + index)
+            .or_else(|| self.reveal.take().and_then(|id| self.tree.row_index(&id)));
+        let row_height = hierarchy_row_height(ui);
         let mut rename = self.rename.take().filter(|_| ui.is_enabled());
         // Keep the scrollbar hit area clear of the row controls.
         ui.spacing_mut().scroll.floating = false;
-        let output = egui::ScrollArea::vertical()
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("entity-tree", scene_id))
-            .animated(false)
-            .show_rows(ui, row_height, self.tree.rows().len(), |ui, visible| {
-                if let Some(position) = reveal {
-                    let pitch = row_height + ui.spacing().item_spacing.y;
-                    let top =
-                        ui.max_rect().top() + (position as f32 - visible.start as f32) * pitch;
-                    let rect = egui::Rect::from_min_size(
-                        egui::pos2(ui.max_rect().left(), top),
-                        egui::vec2(0.0, row_height),
-                    );
-                    ui.scroll_to_rect(rect, None);
-                }
-                #[cfg(test)]
-                let drawn = visible.clone();
-                let mut action = None;
-                let mut frame = RowFrame {
-                    height: row_height,
-                    rename: &mut rename,
-                    pointer: pointer.as_mut(),
-                    paints: Vec::with_capacity(visible.len()),
-                };
-                for row in &self.tree.rows()[visible] {
-                    if let Some(event) = self.show_row(ui, scene, *row, &mut frame) {
+            .animated(false);
+        if filter_changed {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        let output = scroll.show_rows(ui, row_height, row_count, |ui, visible| {
+            if let Some(position) = reveal {
+                let pitch = row_height + ui.spacing().item_spacing.y;
+                let top = ui.max_rect().top() + (position as f32 - visible.start as f32) * pitch;
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(ui.max_rect().left(), top),
+                    egui::vec2(0.0, row_height),
+                );
+                ui.scroll_to_rect(rect, None);
+            }
+            #[cfg(test)]
+            let drawn = visible.clone();
+            let mut action = None;
+            let mut widget_action = None;
+            let mut frame = RowFrame {
+                height: row_height,
+                rename: &mut rename,
+                pointer: pointer.as_mut(),
+                paints: Vec::with_capacity(visible.len()),
+                script_drop_root: options.script_drop_root,
+            };
+            for index in visible {
+                if let Some(row) = self.tree.rows().get(index).copied() {
+                    if let Some(event) = self.show_row(ui, scene, row, &mut frame, availability) {
                         action = Some(event);
                     }
+                } else if let Some(widgets) = &widgets {
+                    widget_action = widgets.show_row(ui, index - entity_rows).or(widget_action);
                 }
-                #[cfg(test)]
-                {
-                    self.rows_drawn = drawn;
-                }
-                (action, frame.paints)
-            });
-        let (row_action, paints) = output.inner;
+            }
+            #[cfg(test)]
+            {
+                self.rows_drawn = drawn;
+            }
+            (action, frame.paints, widget_action)
+        });
+        let mut blank = focus.rect;
+        blank.min.y = output.inner_rect.top() + output.content_size.y - output.state.offset.y;
+        let (row_action, paints, widget_action) = output.inner;
         self.rename = rename;
         let action = if let Some(frame) = pointer {
-            let result = frame.finish(ui, &self.tree, scene);
+            let result = frame.finish(ui, &self.tree, scene_id, scene);
             self.hierarchy_drag = result.capture;
             if let Some(message) = result.rejected {
                 Self::report_drop_error(ui, scene_id, message.to_owned());
@@ -317,16 +466,18 @@ impl EntityEditor {
         for row in paints {
             row.paint(self);
         }
+        let selection_changed = selection_changed
+            || matches!(
+                &action,
+                Some(RowAction::Select(_) | RowAction::BeginRename(_))
+            );
         if let Some(action) = action {
             focus.request_focus();
             match action {
                 RowAction::Select(_) | RowAction::BeginRename(_) | RowAction::EndRename => {}
                 RowAction::Toggle(node) => self.tree.toggle(node),
-                RowAction::AddChild(parent) => {
-                    return Some(HierarchyAction::edit(EditCommand::CreateEntity {
-                        scene: scene_id.to_owned(),
-                        entity: self.new_entity(Some(parent)),
-                    }));
+                RowAction::AddChild { parent, preset } => {
+                    return Some(HierarchyAction::Create(preset, Some(parent)));
                 }
                 RowAction::Rename { entity, name } => {
                     return Some(HierarchyAction::edit(EditCommand::RenameEntity {
@@ -342,6 +493,10 @@ impl EntityEditor {
                     }));
                 }
                 RowAction::Copy(entity) => return Some(HierarchyAction::Copy(entity)),
+                RowAction::AttachScript { entity, asset } => {
+                    return Some(HierarchyAction::AttachScript { entity, asset });
+                }
+                RowAction::SavePrefab(entity) => return Some(HierarchyAction::SavePrefab(entity)),
                 RowAction::Delete(entity) => {
                     return Some(HierarchyAction::edit(EditCommand::DeleteEntity {
                         scene: scene_id.to_owned(),
@@ -371,10 +526,73 @@ impl EntityEditor {
             }
             ui.ctx().request_repaint();
         }
-        None
+        if let Some(widgets) = &widgets
+            && let Some(action) =
+                widget_action.or_else(|| widget_navigation.map(|index| widgets.selection(index)))
+        {
+            focus.request_focus();
+            return Some(HierarchyAction::Widget(action));
+        }
+        self.hierarchy_background(ui, blank, scene_id, availability, widgets.as_ref())
+            .or(scene_settings)
+            .or(selection_changed.then_some(HierarchyAction::SelectionChanged))
     }
 
-    fn navigate(&mut self, ui: &mut egui::Ui, focus: &egui::Response, scene: &EntityScene) {
+    fn hierarchy_background(
+        &mut self,
+        ui: &egui::Ui,
+        bounds: egui::Rect,
+        scene: &str,
+        availability: Availability,
+        widgets: Option<&crate::editor::ui_authoring::HierarchyWidgets<'_>>,
+    ) -> Option<HierarchyAction> {
+        let bounds = bounds.intersect(ui.clip_rect());
+        if !bounds.is_positive() {
+            return None;
+        }
+        let surface = ui.interact(
+            bounds,
+            ui.make_persistent_id(("empty-hierarchy", scene)),
+            egui::Sense::click(),
+        );
+        let Some(widgets) = widgets else {
+            return self
+                .creation_catalog
+                .context_menu(&surface, availability)
+                .map(|preset| HierarchyAction::Create(preset, None));
+        };
+        let opening = surface.secondary_clicked();
+        let mode = surface.id.with("create-widget");
+        egui::Popup::context_menu(&surface)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let mut show_widgets =
+                    !opening && ui.data(|data| data.get_temp(mode)).unwrap_or(false);
+                let prior = show_widgets;
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut show_widgets, false, "Entity");
+                    ui.selectable_value(&mut show_widgets, true, "UI control");
+                });
+                ui.data_mut(|data| data.insert_temp(mode, show_widgets));
+                ui.separator();
+                if show_widgets {
+                    widgets.root_choices(ui).map(HierarchyAction::Widget)
+                } else {
+                    self.creation_catalog
+                        .search(ui, opening || prior, availability)
+                        .map(|preset| HierarchyAction::Create(preset, None))
+                }
+            })
+            .and_then(|popup| popup.inner)
+    }
+
+    fn navigate(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: &egui::Response,
+        scene: &EntityScene,
+        widgets: Option<&crate::editor::ui_authoring::HierarchyWidgets<'_>>,
+    ) -> Option<Navigation> {
         use egui::Key;
 
         ui.memory_mut(|memory| {
@@ -390,7 +608,7 @@ impl EntityEditor {
         });
         let modifiers = ui.input(|input| input.modifiers);
         if modifiers.alt || modifiers.command {
-            return;
+            return None;
         }
         let key = ui.input_mut(|input| {
             [
@@ -405,25 +623,34 @@ impl EntityEditor {
             .into_iter()
             .find(|key| input.consume_key(modifiers, *key))
         });
-        let Some(key) = key else {
-            return;
-        };
+        let key = key?;
         if key == Key::Escape {
             self.clear_selection();
             ui.ctx().request_repaint();
-            return;
+            return Some(Navigation::Entity);
         }
 
         let rows = self.tree.rows();
-        let active = self.selected().and_then(|id| self.tree.row_index(id));
-        let selectable = |&index: &usize| !self.tree.is_locked(rows[index].node);
+        let entity_rows = rows.len();
+        let row_count = entity_rows + widgets.map_or(0, |widgets| widgets.len());
+        let active = widgets
+            .and_then(|widgets| widgets.active_index())
+            .map(|index| entity_rows + index)
+            .or_else(|| self.selected().and_then(|id| self.tree.row_index(id)));
+        let selectable = |&index: &usize| {
+            rows.get(index)
+                .is_none_or(|row| !self.tree.is_locked(row.node))
+        };
         let position = match (key, active) {
-            (Key::End, _) => (0..rows.len()).rev().find(selectable),
+            (Key::End, _) => (0..row_count).rev().find(selectable),
             (Key::Home, _) | (Key::ArrowUp | Key::ArrowDown, None) => {
-                (0..rows.len()).find(selectable)
+                (0..row_count).find(selectable)
             }
             (Key::ArrowUp, Some(index)) => (0..index).rev().find(selectable),
-            (Key::ArrowDown, Some(index)) => (index + 1..rows.len()).find(selectable),
+            (Key::ArrowDown, Some(index)) => (index + 1..row_count).find(selectable),
+            (Key::ArrowLeft | Key::ArrowRight, Some(index)) if index >= entity_rows => widgets?
+                .navigate_branch(ui, index - entity_rows, key == Key::ArrowRight)
+                .map(|widget| entity_rows + widget),
             (Key::ArrowLeft | Key::ArrowRight, Some(index)) => {
                 let node = rows[index].node;
                 let right = key == Key::ArrowRight;
@@ -433,7 +660,7 @@ impl EntityEditor {
                 {
                     self.tree.toggle(node);
                     ui.ctx().request_repaint();
-                    return;
+                    return None;
                 }
                 if right {
                     (index + 1..rows.len())
@@ -451,11 +678,14 @@ impl EntityEditor {
             }
             _ => None,
         };
-        if let Some(position) = position {
-            let id = self.tree.id(rows[position].node).to_owned();
-            self.select_row(scene, &id, false, modifiers.shift);
-            self.reveal_selected();
-            ui.ctx().request_repaint();
+        let position = position?;
+        if position >= entity_rows {
+            return Some(Navigation::Widget(position - entity_rows));
         }
+        let id = self.tree.id(rows[position].node).to_owned();
+        self.select_row(scene, &id, false, modifiers.shift);
+        self.reveal_selected();
+        ui.ctx().request_repaint();
+        Some(Navigation::Entity)
     }
 }

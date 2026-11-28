@@ -4,7 +4,10 @@ use zeph_rhi::{
     Draw, DrawTexture, Extent, Frame, HdrMotion, IndexedTransparency, MotionVertex, TemporalInput,
 };
 
-use crate::{render::RenderDevice, visibility::IndexedTemporalPass};
+use crate::{
+    render::RenderDevice,
+    visibility::{IndexedShadeSubmission, IndexedTemporalPass},
+};
 
 use super::{
     EncodedTemporal, HdrInput, HdrReprojection, Input, Temporal, depth_copy_supported,
@@ -103,21 +106,32 @@ impl<'a> PreparedTemporal<'a> {
             (if hdr { 0 } else { frame.vertices.len() }) == vertices.len(),
             "unpaired temporal vertices"
         );
+        let indexed = frame.visibility.is_some();
         if let Some(motion) = hdr_motion {
             ensure!(
-                frame.visibility.is_none()
-                    && frame
-                        .lighting
-                        .is_some_and(|lighting| motion.flat.len() == lighting.vertices.len())
-                    && motion.materials.len() == frame.material_details.len(),
+                frame
+                    .lighting
+                    .is_some_and(|lighting| motion.flat.len() == lighting.vertices.len())
+                    && motion.materials.len() == frame.material_details.len()
+                    && (!indexed || motion.materials.is_empty()),
                 "unpaired HDR temporal vertices"
             );
         }
-        let hdr_motion = hdr_motion.filter(|_| render.hdr_velocity_supported(frame));
-        let indexed = frame.visibility.is_some();
-        let reprojection = if hdr_motion.is_some() {
+        let hdr_motion = hdr_motion.filter(|motion| {
+            if indexed {
+                !motion.flat.is_empty()
+            } else {
+                render.hdr_velocity_supported(frame)
+            }
+        });
+        let reprojection = if indexed && hdr_motion.is_some() {
+            if !render.indexed_hdr_motion_supported(frame, true) {
+                return Ok(None);
+            }
+            HdrReprojection::Mixed
+        } else if hdr_motion.is_some() {
             HdrReprojection::Stream
-        } else if hdr && indexed && render.indexed_hdr_motion_supported(frame) {
+        } else if hdr && indexed && render.indexed_hdr_motion_supported(frame, false) {
             HdrReprojection::Indexed
         } else {
             HdrReprojection::Camera
@@ -143,17 +157,24 @@ impl<'a> PreparedTemporal<'a> {
         let temporal = slot.as_mut().unwrap();
         if !hdr {
             render.release_static_local_shadows();
+            render.release_opaque_ao_depth();
         }
         if visualize_motion {
             temporal.prepare_motion_display(&render.device)?;
         }
         let transparency = if hdr {
             let transparency = temporal.prepare_hdr(render, frame, visualize_motion)?;
-            if let Some(motion) = hdr_motion {
+            if reprojection == HdrReprojection::Stream
+                && let Some(motion) = hdr_motion
+            {
                 temporal.prepare_hdr_motion(render, frame, motion)?;
             }
-            if reprojection == HdrReprojection::Indexed {
-                temporal.prepare_indexed_hdr_motion(render, frame)?;
+            if reprojection.writes_shade_motion() {
+                temporal.prepare_indexed_hdr_motion(
+                    render,
+                    frame,
+                    reprojection == HdrReprojection::Mixed,
+                )?;
             }
             Some(transparency)
         } else if indexed {
@@ -183,6 +204,7 @@ impl<'a> PreparedTemporal<'a> {
         render: &RenderDevice,
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
+        shade_submission: Option<&mut Option<IndexedShadeSubmission>>,
     ) -> Result<EncodedTemporal> {
         let TemporalRequest {
             frame,
@@ -204,6 +226,7 @@ impl<'a> PreparedTemporal<'a> {
                     reprojection: self.reprojection,
                     visualize_motion,
                 },
+                shade_submission.filter(|_| !visualize_motion),
             )
         } else {
             temporal.encode(

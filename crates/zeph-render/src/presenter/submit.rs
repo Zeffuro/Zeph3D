@@ -5,8 +5,8 @@ use glam::{Mat4, Vec3, Vec4};
 use zeph_asset::AssetId;
 use zeph_rhi::{
     AlphaMode, Draw, DrawTexture, Frame, FrameStatus, LightingFrame, MaterialDetailVertex,
-    MaterialUvVertex, Renderer, TextureHandle, Vertex, VisibilityFrame, VisibilityInstance,
-    VisibilityView,
+    MaterialUvVertex, Renderer, TextureHandle, UI_TEXT_EFFECT, Vertex, VisibilityFrame,
+    VisibilityInstance, VisibilityView,
 };
 
 use crate::{
@@ -28,19 +28,37 @@ mod sampling_tests;
 impl super::SceneRenderer {
     pub(super) fn frame_authored_indexed(
         &mut self,
-        scene: &Scene,
+        project: &Project,
         extent: zeph_rhi::Extent,
         camera: View,
         elapsed: Duration,
+        motion: Option<&mut super::MotionHistory>,
     ) -> Result<SceneFrame<'_>> {
+        let scene = &project.scenes[self.scene];
+        let terrain_count = self
+            .terrain
+            .as_ref()
+            .map_or(0, crate::terrain::TerrainMesh::lighting_vertex_count);
+        let mixed = self.avatar.is_some();
+        if mixed {
+            self.append_indexed_avatar(project, extent, camera, terrain_count, motion)?;
+        }
         let batch = self
             .authored_indexed
             .as_mut()
             .expect("prepared indexed entities");
-        batch.sample_wind(elapsed)?;
-        let lighting = self.lighting.as_ref().expect("indexed entity lighting");
+        let lighting = self.lighting.as_mut().expect("indexed entity lighting");
+        let runtime = self.runtime.as_ref().expect("indexed entity runtime");
+        if batch.sample_indexed_motion(runtime, elapsed)? || mixed {
+            lighting.set_mixed_indexed_caster_bounds(batch.caster_bounds(), terrain_count);
+        }
+        lighting.update_attached_lights(runtime);
+        let projection = crate::picking::ViewportProjection::new(extent, camera.clip);
+        if self.terrain.is_some() {
+            self.terrain_pick = Some((projection, 0..terrain_count));
+        }
         if let Some(authored) = &mut self.authored_geometry {
-            authored.view = Some(crate::picking::ViewportProjection::new(extent, camera.clip));
+            authored.view = Some(projection);
             authored.hdr_view = Some(camera);
         }
         let view = VisibilityView::with_eye(
@@ -52,6 +70,22 @@ impl super::SceneRenderer {
         )?;
         let mut frame =
             SceneFrame::from_lighting(scene, lighting, camera, elapsed, &mut self.draws);
+        if let Some(ui) = &mut self.runtime_ui {
+            super::gameplay_draw::update_hud(
+                ui,
+                scene,
+                self.character.as_deref(),
+                None,
+                None,
+                Some(runtime),
+            )?;
+            frame.textured_start = ui.append_overlay(extent, &mut self.vertices)? as u32;
+            frame.vertices = &self.vertices;
+            frame.screen_images = ui.image_draws();
+            frame.font_blend = scene.uses_shaped_ui_font();
+            frame.font_effects = ui.has_text_effects();
+            frame.indexed_overlay_draws = Some(&mut self.overlay_draws);
+        }
         frame.materials = &batch.materials;
         frame.surface_ranges = &batch.ranges;
         frame.visibility = Some(VisibilityFrame::with_mesh(
@@ -130,6 +164,7 @@ pub(crate) struct SurfaceRange {
     pub end: u32,
     pub kind: SurfaceKind,
     pub separate_uvs: bool,
+    pub indexed_solid: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,6 +194,7 @@ pub struct SceneFrame<'a> {
     pub(super) textured_start: u32,
     pub(super) screen_overlay_start: Option<u32>,
     pub(super) font_blend: bool,
+    pub(super) font_effects: bool,
     pub(super) screen_images: Option<images::Draws<'a>>,
     pub(super) guide_end: Option<u32>,
     pub(super) materials: &'a [SurfaceMaterial],
@@ -166,6 +202,7 @@ pub struct SceneFrame<'a> {
     pub(super) surface_ranges: &'a [SurfaceRange],
     pub(super) blend_order: &'a [(usize, f32)],
     pub(super) draws: &'a mut Vec<Draw>,
+    pub(super) indexed_overlay_draws: Option<&'a mut Vec<Draw>>,
     pub(super) lighting: Option<LightingFrame<'a>>,
     pub(super) environment_asset: Option<&'a AssetId>,
     pub(super) visibility: Option<VisibilityFrame<'a>>,
@@ -190,6 +227,7 @@ impl<'a> SceneFrame<'a> {
             textured_start: mesh.vertices.len() as u32,
             screen_overlay_start: None,
             font_blend: false,
+            font_effects: false,
             screen_images: None,
             guide_end: None,
             materials: &mesh.materials,
@@ -197,6 +235,7 @@ impl<'a> SceneFrame<'a> {
             surface_ranges: &mesh.ranges,
             blend_order: &mesh.blend_order,
             draws,
+            indexed_overlay_draws: None,
             lighting: Some(lighting.frame(camera, elapsed.as_secs_f32())),
             environment_asset: lighting.environment_asset(),
             visibility: None,
@@ -300,7 +339,7 @@ impl<'a> SceneFrame<'a> {
     }
 
     fn with_draws<T>(
-        self,
+        mut self,
         sprite: Option<TextureHandle>,
         material: impl Fn(&SurfaceMaterial, bool) -> Result<DrawTexture>,
         image: impl Fn(&AssetId) -> Result<TextureHandle>,
@@ -318,9 +357,24 @@ impl<'a> SceneFrame<'a> {
             let fixed_ranges = visibility.mesh().is_some_and(|mesh| {
                 !mesh.draw_group_ends().is_empty() || mesh.lod_level_count() > 1
             });
+            // Keep a single opaque pipeline for texture-heavy batches.
+            let use_solid = self.lighting.is_some()
+                && self.surface_ranges.iter().all(|range| {
+                    range.indexed_solid
+                        || self.materials[range.kind.material()].definition.alpha_mode
+                            != AlphaMode::Opaque
+                });
             for range in self.surface_ranges {
                 let surface = &self.materials[range.kind.material()];
-                let texture = Some(material(surface, true)?);
+                let mapped = material(surface, true)?;
+                let texture = Some(match mapped {
+                    DrawTexture::DetailedMaterial { base_color, .. }
+                        if use_solid && range.indexed_solid =>
+                    {
+                        DrawTexture::SolidMaterial { white: base_color }
+                    }
+                    _ => mapped,
+                });
                 let alpha = alpha(surface.definition.alpha_mode);
                 if fixed_ranges || alpha == AlphaMode::Blend {
                     self.draws.push(Draw {
@@ -333,14 +387,30 @@ impl<'a> SceneFrame<'a> {
                     append(self.draws, range.start, range.end, texture, alpha);
                 }
             }
+            let (visibility, vertices) = if let Some(draws) = self.indexed_overlay_draws.take() {
+                let font = self.overlay_font(sprite)?;
+                draws.clear();
+                append_ordered_ui(
+                    draws,
+                    self.vertices,
+                    0,
+                    self.textured_start,
+                    font,
+                    self.screen_images,
+                    image,
+                )?;
+                (visibility.with_overlay_draws(draws), self.vertices)
+            } else {
+                (visibility, &[][..])
+            };
             return use_frame(Frame {
                 clear: self.clear,
-                vertices: &[],
+                vertices,
                 material_details: &[],
                 material_uvs: &[],
                 draws: self.draws,
                 lighting: self.lighting,
-                visibility: self.visibility,
+                visibility: Some(visibility),
             });
         }
         let total = self.vertices.len() as u32;
@@ -390,7 +460,7 @@ impl<'a> SceneFrame<'a> {
             start = range.end;
         }
         let overlay_start = self.guide_end.unwrap_or(start);
-        let ordered_ui = self.font_blend && glyph_end > self.textured_start
+        let ordered_ui = (self.font_blend || self.font_effects) && glyph_end > self.textured_start
             || self.screen_images.is_some_and(|images| images.blended);
         if hdr {
             append(
@@ -470,8 +540,7 @@ impl<'a> SceneFrame<'a> {
             if let Some(images) = self.screen_images {
                 for index in 0..images.len() {
                     let start = glyph_end + index as u32 * quad;
-                    let texture =
-                        DrawTexture::ScreenOverlay(Some(image(&images.image(index).texture)?));
+                    let texture = DrawTexture::ScreenOverlay(Some(image(images.texture(index))?));
                     append(
                         self.draws,
                         start,
@@ -491,6 +560,27 @@ impl<'a> SceneFrame<'a> {
             lighting: self.lighting,
             visibility: self.visibility,
         })
+    }
+
+    fn overlay_font(
+        &self,
+        font: Option<TextureHandle>,
+    ) -> Result<(Option<TextureHandle>, AlphaMode)> {
+        let image_vertices = self
+            .screen_images
+            .map_or(0, |images| images.len() * QUAD_VERTICES);
+        ensure!(
+            font.is_some() || self.textured_start as usize == self.vertices.len() - image_vertices,
+            "scene texture was not uploaded"
+        );
+        Ok((
+            font,
+            if self.font_blend {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            },
+        ))
     }
 }
 
@@ -530,23 +620,35 @@ fn append_ordered_ui(
         } else if glyph_depth <= image_depth {
             let start = glyph;
             glyph += quad;
-            let texture =
-                if font.1 == AlphaMode::Blend && is_shaped_glyph(vertices[start as usize].uv[1]) {
-                    DrawTexture::FilteredScreenOverlay(font.0.expect("shaped UI font was prepared"))
-                } else {
-                    DrawTexture::ScreenOverlay(font.0)
-                };
-            (start, texture, font.1)
+            let vertex = &vertices[start as usize];
+            let effect = vertex.view_metallic[3] == UI_TEXT_EFFECT;
+            let atlas_v = if effect {
+                vertex.normal_roughness[1]
+            } else {
+                vertex.uv[1]
+            };
+            let texture = if font.1 == AlphaMode::Blend && is_shaped_glyph(atlas_v) {
+                DrawTexture::FilteredScreenOverlay(font.0.expect("shaped UI font was prepared"))
+            } else {
+                DrawTexture::ScreenOverlay(font.0)
+            };
+            (
+                start,
+                texture,
+                if effect { AlphaMode::Blend } else { font.1 },
+            )
         } else {
             let index = ((image - glyph_end) / quad) as usize;
             let images = images.expect("image range is present");
             let start = image;
             image += quad;
-            (
-                start,
-                DrawTexture::ScreenOverlay(Some(resolve(&images.image(index).texture)?)),
-                images.alpha(index),
-            )
+            let handle = resolve(images.texture(index))?;
+            let texture = if images.is_typeface(index) {
+                DrawTexture::FilteredScreenOverlay(handle)
+            } else {
+                DrawTexture::ScreenOverlay(Some(handle))
+            };
+            (start, texture, images.alpha(index))
         };
         append(draws, start, start + quad, Some(texture), alpha);
     }

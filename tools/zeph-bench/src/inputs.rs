@@ -50,12 +50,11 @@ pub(crate) fn fingerprint(
     camera_path: Option<&Path>,
 ) -> Result<Inputs> {
     let player_blake3 = hash_file(player)?;
-    let (manifest, root) = if project.is_dir() {
-        (project.join("project.json"), project)
-    } else {
-        let root = project.parent().filter(|p| !p.as_os_str().is_empty());
-        (project.to_owned(), root.unwrap_or_else(|| Path::new(".")))
-    };
+    let manifest = zeph_fs::project_manifest_path(project);
+    let root = manifest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let project_blake3 = hash_file(&manifest)?;
     let camera_path_blake3 = camera_path.map(hash_file).transpose()?;
     Ok(Inputs {
@@ -204,6 +203,31 @@ mod tests {
         );
         fs::write(assets.join("a.zasset"), b"ab").unwrap();
         assert!(fingerprint(&player, &project, None).unwrap() != before);
+    }
+
+    #[test]
+    fn project_folder_fingerprints_use_the_preferred_descriptor_and_scene_index() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let player = root.join("player");
+        let legacy = root.join("project.json");
+        let descriptor = root.join("project.zephproject");
+        let descriptor_bytes = br#"{"scene_files":[{"id":"room","path":"scenes/room.json"}]}"#;
+        fs::create_dir(root.join("scenes"))?;
+        fs::write(&player, b"player")?;
+        fs::write(&legacy, b"{}")?;
+        fs::write(&descriptor, descriptor_bytes)?;
+        fs::write(root.join("scenes/room.json"), b"room")?;
+
+        let input = fingerprint(&player, root, None)?;
+        assert!(input == fingerprint(&player, &descriptor, None)?);
+        assert_eq!(
+            input.project_blake3,
+            blake3::hash(descriptor_bytes).to_hex().as_str()
+        );
+        assert_eq!(input.scene_documents[0].path, "scenes/room.json");
+        assert!(input != fingerprint(&player, &legacy, None)?);
+        Ok(())
     }
 
     #[test]

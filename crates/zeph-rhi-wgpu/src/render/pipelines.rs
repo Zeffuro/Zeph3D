@@ -41,6 +41,25 @@ impl Pipelines {
         texture_layout: &wgpu::BindGroupLayout,
         samples: u32,
     ) -> Self {
+        Self::with_samples(device, format, texture_layout, Some(samples))
+    }
+
+    pub(crate) fn new_ascii_overlay(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        texture_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let mut pipelines = Self::with_samples(device, format, texture_layout, None);
+        pipelines.blended_sprite = Some(pipelines.create_blended_sprite(device, format, None));
+        pipelines
+    }
+
+    fn with_samples(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        texture_layout: &wgpu::BindGroupLayout,
+        samples: Option<u32>,
+    ) -> Self {
         let [position, color, _, normal, view] = VERTEX_ATTRIBUTES;
         let color_attributes = [position, color, normal, view];
         let mut bind_group_layouts = [None; TEXTURE_SET as usize + 1];
@@ -80,15 +99,15 @@ impl Pipelines {
         &self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        samples: u32,
+        samples: Option<u32>,
     ) -> wgpu::RenderPipeline {
         create_pipeline(
             device,
             format,
             TEXTURE_SHADER,
-            ("vs_main", "fs_blend"),
+            ("vs_blend", "fs_blend"),
             Some(&self.sprite_layout),
-            &[vertex_layout(&VERTEX_ATTRIBUTES[..3])],
+            &[vertex_layout(&VERTEX_ATTRIBUTES)],
             (samples, false, Some(wgpu::BlendState::ALPHA_BLENDING)),
         )
     }
@@ -136,7 +155,7 @@ pub(super) fn create_particle_pipeline(
         None,
         &[vertex_layout(&VERTEX_ATTRIBUTES[..3])],
         (
-            samples,
+            Some(samples),
             false,
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         ),
@@ -206,7 +225,7 @@ pub(super) fn create_material_pipeline(
         Some(&layout),
         &buffers[..buffer_count],
         (
-            samples,
+            Some(samples),
             alpha == AlphaMode::Coverage,
             (alpha == AlphaMode::Blend).then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         ),
@@ -230,7 +249,7 @@ fn create_pipeline(
     (vertex_entry, fragment_entry): (&str, &str),
     layout: Option<&wgpu::PipelineLayout>,
     buffers: &[wgpu::VertexBufferLayout<'_>],
-    (samples, coverage, blend): (u32, bool, Option<wgpu::BlendState>),
+    (samples, coverage, blend): (Option<u32>, bool, Option<wgpu::BlendState>),
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Showcase shader"),
@@ -247,7 +266,7 @@ fn create_pipeline(
             buffers,
         },
         primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: Some(wgpu::DepthStencilState {
+        depth_stencil: samples.map(|_| wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(blend.is_none()),
             depth_compare: Some(wgpu::CompareFunction::Greater),
@@ -255,7 +274,7 @@ fn create_pipeline(
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState {
-            count: samples,
+            count: samples.unwrap_or(1),
             alpha_to_coverage_enabled: coverage,
             ..Default::default()
         },

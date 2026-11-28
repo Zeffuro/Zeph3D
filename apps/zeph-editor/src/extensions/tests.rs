@@ -9,10 +9,14 @@ const EMPTY: Descriptor = Descriptor {
     capabilities: &[],
     contributions: &[],
 };
+fn empty_panel(_: &mut egui::Ui, _: PanelContext<'_>) -> Option<&'static str> {
+    None
+}
+
 const BASE_PANEL: Contribution = Contribution {
     id: "base/panel",
     label: "Base panel",
-    role: ContributionRole::Panel,
+    role: ContributionRole::Panel { draw: empty_panel },
 };
 const PANEL_EXTENSION: Descriptor = Descriptor {
     capabilities: &[Capability::Panel],
@@ -140,9 +144,10 @@ fn incompatible_registrations_report_why_they_cannot_activate() {
         },
     ];
     let registry = Registry::new(DESCRIPTORS, &[], &BTreeMap::new()).unwrap();
+    let newer_api = format!("extension API v{}", API_VERSION + 1);
 
     for (status, diagnostic) in registry.status().iter().zip([
-        "extension API v2",
+        newer_api.as_str(),
         "does not support capability Panel",
         "Missing dependency uninstalled v1",
         "requires v2, found v1",
@@ -284,7 +289,7 @@ fn contributions_require_declared_capabilities_and_owned_recipe_targets() {
         contributions: &[
             ACTION,
             Contribution {
-                role: ContributionRole::Panel,
+                role: ContributionRole::Panel { draw: empty_panel },
                 ..RECIPE
             },
         ],

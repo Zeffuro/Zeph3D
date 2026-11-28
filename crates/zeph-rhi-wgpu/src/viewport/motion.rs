@@ -51,9 +51,9 @@ impl MotionDebug {
                 label: Some("Viewport motion shader"),
                 source: wgpu::ShaderSource::Wgsl(
                     concat!(
-                        include_str!("reprojection.wgsl"),
-                        include_str!("motion.wgsl"),
-                        include_str!("motion_display.wgsl"),
+                        include_str!("../../shaders/viewport/reprojection.wgsl"),
+                        include_str!("../../shaders/viewport/motion.wgsl"),
+                        include_str!("../../shaders/viewport/motion_display.wgsl"),
                     )
                     .into(),
                 ),
@@ -377,6 +377,7 @@ impl ViewportSubmission {
             AntiAliasing::Off,
             (false, gpu_sampled),
         );
+        report.indexed_visibility = render.indexed_visibility(frame, None);
         report.graph = graph;
         report.passes = &[];
         report.motion_vectors = true;
@@ -384,7 +385,7 @@ impl ViewportSubmission {
         if let Some(lighting) = frame.lighting {
             let (motion_draws, motion_vertices) = match reprojection {
                 HdrReprojection::Camera => (1, 3),
-                HdrReprojection::Indexed => (0, 0),
+                HdrReprojection::Indexed | HdrReprojection::Mixed => (0, 0),
                 HdrReprojection::Stream => {
                     let flat = motion.expect("prepared HDR motion stream").flat;
                     (

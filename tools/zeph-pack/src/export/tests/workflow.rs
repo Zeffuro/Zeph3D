@@ -33,6 +33,48 @@ impl Fixture {
     }
 }
 
+#[test]
+fn unavailable_nvidia_export_never_replaces_a_working_package() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let selected = PROJECT.replace(
+        "\"default_scene\": \"beacon\",",
+        "\"default_scene\": \"beacon\", \"project_id\": \"47e483b9-cded-4bec-aebc-0dfc5c00eca4\", \"nvidia\": {\"version\": \"2.14.16\"},",
+    );
+    let run = |policy, mode| {
+        execute_with_nvidia(
+            Request {
+                project_root: &fixture.project,
+                manifest: selected.as_bytes(),
+                player: &fixture.player,
+                mode,
+            },
+            NvidiaExport {
+                policy,
+                cache: Some(&fixture.project.join("absent-runtime")),
+            },
+            |_| Ok(()),
+        )
+    };
+    let optional = run(
+        zeph_streamline::ExportPolicy::IfAvailable,
+        fixture.export(false),
+    )?;
+    assert!(matches!(optional.nvidia, NvidiaReceipt::Unavailable { .. }));
+    assert!(!fixture.output.join("streamline").exists());
+    let saved_player = fs::read(optional.player.unwrap())?;
+    let saved_manifest = fs::read(fixture.output.join(MANIFEST))?;
+    let error = run(zeph_streamline::ExportPolicy::Require, fixture.replace()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Required NVIDIA runtime is unavailable")
+    );
+    assert_eq!(fs::read(fixture.output.join(player_name()))?, saved_player);
+    assert_eq!(fs::read(fixture.output.join(MANIFEST))?, saved_manifest);
+    Ok(())
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 fn explicit_replacement_keeps_the_complete_previous_package() -> Result<()> {

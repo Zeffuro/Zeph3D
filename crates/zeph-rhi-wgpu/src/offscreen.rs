@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use zeph_rhi::{
     AntiAliasing, Extent, Frame, FrameOutput, LIGHTING_PASSES, Options, PresentedLightingTimings,
-    TemporalInput, TextureFormat, TextureHandle, TextureUpload,
+    TemporalInput, TextureFormat, TextureHandle, TextureUpload, ascii,
 };
 
 use crate::{
@@ -59,15 +59,23 @@ impl WgpuOffscreen {
     }
 
     pub fn new_with_options(extent: Extent, options: Options) -> Result<Self> {
-        Self::open(extent, options, false, false)
+        Self::open(extent, options, None, false)
     }
 
     pub fn new_with_ascii_depth(extent: Extent, options: Options) -> Result<Self> {
+        Self::new_with_ascii_source(extent, options, ascii::Source::Depth)
+    }
+
+    pub fn new_with_ascii_source(
+        extent: Extent,
+        options: Options,
+        source: ascii::Source,
+    ) -> Result<Self> {
         ensure!(
             options.anti_aliasing != AntiAliasing::Taa && !options.gpu_timing,
-            "ASCII depth readback uses spatial anti-aliasing and does not report per-pass timings"
+            "ASCII readback uses spatial anti-aliasing without per-pass GPU timings"
         );
-        Self::open(extent, options, true, false)
+        Self::open(extent, options, Some(source), false)
     }
 
     pub fn new_with_ray_shadows(extent: Extent, options: Options) -> Result<Self> {
@@ -75,7 +83,7 @@ impl WgpuOffscreen {
             options.anti_aliasing == AntiAliasing::Taa,
             "ray shadows require Temporal AA"
         );
-        Self::open(extent, options, false, true)
+        Self::open(extent, options, None, true)
     }
 
     pub fn ray_shadows_active(&self) -> bool {
@@ -85,7 +93,7 @@ impl WgpuOffscreen {
     fn open(
         extent: Extent,
         options: Options,
-        ascii_depth: bool,
+        ascii: Option<ascii::Source>,
         ray_shadows: bool,
     ) -> Result<Self> {
         let Extent { width, height } = extent;
@@ -116,8 +124,8 @@ impl WgpuOffscreen {
         } else {
             RenderDevice::new(adapter, FORMAT, options, false)?
         };
-        if ascii_depth {
-            let ascii = AsciiPass::new(&render, zeph_rhi::ascii::Source::Depth)?;
+        if let Some(source) = ascii {
+            let ascii = AsciiPass::new(&render, source)?;
             Self::with_target(extent, render, RasterTarget::Ascii(ascii))
         } else {
             Self::from_render(extent, render)
@@ -238,6 +246,11 @@ impl WgpuOffscreen {
 
     pub fn renderer_prepare_time(&self) -> Option<Duration> {
         self.renderer_prepare_time
+    }
+
+    /// Bytes staged by the most recent indexed mesh preparation.
+    pub fn indexed_mesh_upload_bytes(&self) -> usize {
+        self.render.visibility.mesh_upload_bytes
     }
 
     pub fn last_visibility_timings(&self) -> Option<[f64; 2]> {
@@ -468,10 +481,15 @@ impl WgpuOffscreen {
             width: self.size.width,
             height: self.size.height,
         };
-        let prepare_start = (!pixels && timed).then(Instant::now);
+        let prepare_start = (timed || pixels && self.render.timing.is_some()).then(Instant::now);
         match &mut self.raster {
-            RasterTarget::Scene(_) => self.render.prepare_offscreen(extent, frame)?,
-            RasterTarget::Ascii(pass) => pass.prepare(&mut self.render, extent, frame)?,
+            RasterTarget::Scene(_) => {
+                self.render
+                    .prepare_offscreen(extent, frame, FrameOutput::Readback)?
+            }
+            RasterTarget::Ascii(pass) => {
+                pass.prepare(&mut self.render, extent, frame, FrameOutput::Readback)?
+            }
         }
         self.renderer_prepare_time = prepare_start.map(|start| start.elapsed());
         let encode_start = (!pixels && timed && self.render.visibility.upload_diagnostic.is_some())
@@ -490,6 +508,7 @@ impl WgpuOffscreen {
                         FrameTarget::new(&self.view, depth, FrameOutput::Readback),
                         frame,
                         None,
+                        None,
                     )?,
                     RasterTarget::Ascii(pass) => pass.encode(
                         &self.render,
@@ -497,6 +516,7 @@ impl WgpuOffscreen {
                         &self.view,
                         frame,
                         FrameOutput::Readback,
+                        None,
                     )?,
                 };
                 if let Some(timing) = self.render.timing.as_ref().filter(|_| timed) {

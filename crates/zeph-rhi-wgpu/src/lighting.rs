@@ -30,7 +30,7 @@ pub(super) use materials::DrawGeometry;
 use materials::{MaterialPass, MaterialPipelines, ShadePhase};
 use pipeline::pipeline;
 use ray_shadows::{RayShadows, lighting_source};
-use surface::Surface;
+use surface::{AoShade, Surface};
 use velocity::HdrVelocity;
 pub(super) use velocity::opaque_material;
 
@@ -411,23 +411,49 @@ impl Lighting {
         Ok(())
     }
 
-    pub(super) fn prepare_surface(&mut self, device: &wgpu::Device, samples: u32) -> Result<()> {
+    pub(super) fn prepare_surface(
+        &mut self,
+        device: &wgpu::Device,
+        samples: u32,
+        opaque_depth: bool,
+    ) -> Result<()> {
         let extent = self.targets.extent;
-        if let Some(surface) = &mut self.surface {
-            return surface.resize(device, extent);
+        let sampled_depth = self.ray_shadows.is_some() || opaque_depth;
+        if self.surface.is_none() {
+            self.surface = Some(gpu_errors(device, "creating wgpu AO resources", || {
+                Surface::new(
+                    device,
+                    extent,
+                    samples,
+                    &self.geometry,
+                    &self.scene_layout,
+                    &self.shade_layout,
+                    sampled_depth,
+                )
+            })?);
         }
-        self.surface = Some(gpu_errors(device, "creating wgpu AO resources", || {
-            Surface::new(
+        let surface = self.surface.as_mut().unwrap();
+        if opaque_depth {
+            surface.prepare_opaque_shade(
                 device,
-                extent,
-                samples,
                 &self.geometry,
                 &self.scene_layout,
                 &self.shade_layout,
-                self.ray_shadows.is_some(),
-            )
-        })?);
-        Ok(())
+            )?;
+        }
+        surface.prepare_targets(device, extent, sampled_depth, opaque_depth)
+    }
+
+    pub(super) fn uses_opaque_ao_depth(&self) -> bool {
+        self.surface
+            .as_ref()
+            .is_some_and(|surface| surface.shade_mode() == AoShade::OpaqueDepth)
+    }
+
+    pub(super) fn release_opaque_ao_depth(&mut self) {
+        if let Some(surface) = &mut self.surface {
+            surface.release_opaque_depth(self.ray_shadows.is_some());
+        }
     }
 
     pub(super) fn prepare_materials(
@@ -437,25 +463,22 @@ impl Lighting {
         lighting: LightingFrame<'_>,
         samples: (u32, bool),
     ) -> Result<()> {
-        let ao_layout = lighting.uses_ao().then(|| {
-            &self
-                .surface
-                .as_ref()
-                .expect("AO resources were prepared")
-                .layout
-        });
+        let surface = lighting
+            .uses_ao()
+            .then(|| self.surface.as_ref().expect("AO resources were prepared"));
+        let ao = surface.map_or(AoShade::Off, Surface::shade_mode);
         self.materials.prepare(
             device,
             &self.geometry,
             [
                 Some(&self.scene_layout),
                 Some(&self.shade_layout),
-                ao_layout,
+                surface.map(|surface| surface.shade_layout(ao)),
                 Some(material_layout),
             ],
             lighting.uses_cascaded_shadows(),
             lighting.uses_local_shadows(),
-            samples,
+            (samples.0, samples.1, ao),
         )
     }
 

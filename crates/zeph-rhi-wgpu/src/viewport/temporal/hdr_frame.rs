@@ -3,13 +3,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use glam::Mat4;
 use zeph_rhi::{
-    AlphaMode, Draw, Extent, Frame, HdrMotion, HdrTemporalInputs, LightingStage, TextureHandle,
-    Vertex, VisibilityInstance,
+    AlphaMode, Draw, Extent, Frame, HdrMotion, HdrTemporalInputs, LightingStage,
+    ResidentVisibilityInstances, TextureHandle, Vertex,
 };
 
 use crate::{
     lighting::HdrTemporalPass,
     render::{FrameTarget, RenderDevice},
+    visibility::IndexedShadeSubmission,
 };
 
 use super::{
@@ -68,11 +69,13 @@ impl Temporal {
         &mut self,
         render: &mut RenderDevice,
         frame: Frame<'_>,
+        explicit_flat: bool,
     ) -> Result<()> {
         render.prepare_temporal_indexed_hdr_motion(
             frame,
             &self.settings,
             self.history.each_ref().map(|slot| &slot.depth),
+            explicit_flat,
         )
     }
 
@@ -82,6 +85,7 @@ impl Temporal {
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
         input: HdrInput<'_>,
+        shade_submission: Option<&mut Option<IndexedShadeSubmission>>,
     ) -> Result<super::EncodedTemporal> {
         let HdrInput {
             mut frame,
@@ -91,6 +95,7 @@ impl Temporal {
             reprojection,
             visualize_motion,
         } = input;
+        let explicit_flat = reprojection == HdrReprojection::Mixed;
         self.pending = None;
         let prior = self
             .committed
@@ -117,7 +122,9 @@ impl Temporal {
                             })
                     }
                     HdrReprojection::Stream => true,
-                    HdrReprojection::Indexed => pose.moving_slots_from(old).is_some(),
+                    HdrReprojection::Indexed | HdrReprojection::Mixed => {
+                        pose.indexed_slots_from(old, explicit_flat).is_some()
+                    }
                 }
         });
         let old_sample = previous.map(|(sample, _)| sample);
@@ -134,10 +141,13 @@ impl Temporal {
         #[cfg(windows)]
         let (phase, jitter) = if native_upscale {
             render
-                .fsr
+                .native
+                .dx12_upscaler
                 .borrow()
                 .as_ref()
-                .and_then(|fsr| fsr.jitter(old_sample.map_or(0, |sample| sample.phase + 1)))
+                .and_then(|upscaler| {
+                    upscaler.jitter(old_sample.map_or(0, |sample| sample.phase + 1))
+                })
                 .unwrap_or((phase, jitter))
         } else {
             (phase, jitter)
@@ -155,10 +165,12 @@ impl Temporal {
                     old.jittered_clip(sample.jitter, self.extent) * current.inverse()
                 })
             }
-            HdrReprojection::Indexed => {
+            HdrReprojection::Indexed | HdrReprojection::Mixed => {
                 self.prior_instance_poses.clear();
                 let clip = previous.map_or(Mat4::IDENTITY, |(sample, old)| {
-                    let poses = pose.moving_slots_from(old).expect("matching indexed slots");
+                    let poses = pose
+                        .indexed_slots_from(old, explicit_flat)
+                        .expect("matching indexed slots");
                     render.pack_previous_indexed_poses(
                         frame,
                         poses,
@@ -169,8 +181,12 @@ impl Temporal {
                     );
                     old.jittered_clip(sample.jitter, self.extent)
                 });
-                temporal_inputs = HdrTemporalInputs::Indexed {
-                    upload_history: !self.prior_instance_poses.is_empty(),
+                let upload_history = !self.prior_instance_poses.is_empty()
+                    || !explicit_flat && previous.is_some() && pose.indexed_flat.is_some();
+                temporal_inputs = if explicit_flat {
+                    HdrTemporalInputs::Mixed { upload_history }
+                } else {
+                    HdrTemporalInputs::Indexed { upload_history }
                 };
                 clip
             }
@@ -196,6 +212,17 @@ impl Temporal {
                 HdrTemporalInputs::Indexed {
                     upload_history: false,
                 } => {}
+                HdrTemporalInputs::Mixed { upload_history } => {
+                    render.write_temporal_mixed_hdr_motion(
+                        motion.expect("prepared flat HDR motion").flat,
+                    );
+                    if upload_history {
+                        render.write_temporal_indexed_hdr_motion(
+                            transform,
+                            &self.prior_instance_poses,
+                        );
+                    }
+                }
             }
         };
         frame.lighting.as_mut().unwrap().uniforms.camera_matrix = current.to_cols_array_2d();
@@ -241,7 +268,9 @@ impl Temporal {
                 LightingStage::MotionReproject => match reprojection {
                     HdrReprojection::Camera => hdr.reproject_depth(encoder, self.write),
                     HdrReprojection::Stream => encode_velocity(encoder),
-                    HdrReprojection::Indexed => unreachable!("indexed HDR shade writes motion"),
+                    HdrReprojection::Indexed | HdrReprojection::Mixed => {
+                        unreachable!("indexed HDR shade writes motion")
+                    }
                 },
                 LightingStage::MotionDisplay => debug
                     .expect("prepared motion visualization")
@@ -268,7 +297,8 @@ impl Temporal {
             inputs: temporal_inputs,
             upload: &upload,
             velocity: reprojection == HdrReprojection::Stream,
-            indexed_motion: (reprojection == HdrReprojection::Indexed)
+            indexed_motion: reprojection
+                .writes_shade_motion()
                 .then_some((&self.motion, self.write ^ 1)),
             visualize_motion,
         };
@@ -277,6 +307,7 @@ impl Temporal {
             FrameTarget::new(output, current_depth, zeph_rhi::FrameOutput::Color),
             frame,
             Some(&pass),
+            shade_submission,
         )?;
         let samples = next_samples(old_sample);
         self.pending = Some(Sample {
@@ -295,6 +326,7 @@ impl Temporal {
 
 pub(super) struct HdrPose {
     geometry: HdrGeometry,
+    indexed_flat: Option<Arc<[u8]>>,
     clip: Mat4,
     eye: [f32; 4],
     environment: Option<(TextureHandle, bool)>,
@@ -312,6 +344,15 @@ struct StreamGeometry {
 
 impl HdrPose {
     pub(super) fn new(frame: Frame<'_>, clip: Mat4, previous: Option<&Self>) -> Self {
+        let lighting = frame.lighting.unwrap();
+        let indexed_flat =
+            (frame.visibility.is_some() && !lighting.vertices.is_empty()).then(|| {
+                let bytes = bytemuck::cast_slice(lighting.vertices);
+                previous
+                    .and_then(|pose| pose.indexed_flat.as_ref())
+                    .filter(|old| old.as_ref() == bytes)
+                    .map_or_else(|| Arc::from(bytes), Arc::clone)
+            });
         let geometry = if let Some(batch) = frame.visibility {
             let previous = previous.and_then(|pose| match &pose.geometry {
                 HdrGeometry::Indexed(indexed) => Some(indexed),
@@ -332,9 +373,9 @@ impl HdrPose {
                 cached.unwrap_or_else(|| Arc::new(StreamGeometry::capture(frame, draws))),
             )
         };
-        let lighting = frame.lighting.unwrap();
         Self {
             geometry,
+            indexed_flat,
             clip,
             eye: lighting.uniforms.eye,
             environment: lighting
@@ -344,6 +385,9 @@ impl HdrPose {
     }
 
     pub(super) fn same_geometry(&self, other: &Self) -> bool {
+        if !self.same_indexed_flat(other) {
+            return false;
+        }
         match (&self.geometry, &other.geometry) {
             (HdrGeometry::Indexed(a), HdrGeometry::Indexed(b)) => a.same_geometry(b),
             (HdrGeometry::Stream(a), HdrGeometry::Stream(b)) => Arc::ptr_eq(a, b),
@@ -351,12 +395,27 @@ impl HdrPose {
         }
     }
 
-    fn moving_slots_from<'a>(&self, previous: &'a Self) -> Option<&'a [VisibilityInstance]> {
+    fn indexed_slots_from<'a>(
+        &self,
+        previous: &'a Self,
+        explicit_flat: bool,
+    ) -> Option<&'a ResidentVisibilityInstances> {
+        if !explicit_flat && !self.same_indexed_flat(previous) {
+            return None;
+        }
         match (&self.geometry, &previous.geometry) {
             (HdrGeometry::Indexed(current), HdrGeometry::Indexed(old)) => {
-                current.moving_slots_from(old)
+                current.slots_from(old, explicit_flat)
             }
             _ => None,
+        }
+    }
+
+    fn same_indexed_flat(&self, previous: &Self) -> bool {
+        match (&self.indexed_flat, &previous.indexed_flat) {
+            (Some(current), Some(old)) => Arc::ptr_eq(current, old),
+            (None, None) => true,
+            _ => false,
         }
     }
 

@@ -59,6 +59,13 @@ impl View {
             .map(|hit| hit.to_array())
     }
 
+    pub(super) fn focus_plane_hit(self, pointer: Pos2, focus: [f32; 3]) -> Option<[f32; 3]> {
+        let normal = self.ray(self.rect.center())?.direction;
+        self.ray(pointer)?
+            .intersect_plane(Vec3::from_array(focus), normal)
+            .map(|hit| hit.to_array())
+    }
+
     pub fn overlay(self, pivot: DVec3, basis: DMat3, tool: TransformTool) -> Option<Overlay> {
         let pivot = pivot.as_vec3();
         let clip = self.clip * pivot.extend(1.0);
@@ -264,6 +271,13 @@ pub(super) struct Overlay {
 }
 
 impl Overlay {
+    pub(super) fn draw_pending_move(&self, painter: &egui::Painter, origin: &Self, color: Color32) {
+        if self.center != origin.center {
+            painter.line_segment([origin.center, self.center], Stroke::new(1.0, color));
+            painter.circle_stroke(self.center, 13.0, Stroke::new(1.5, color));
+        }
+    }
+
     fn plane(&self, a: usize, b: usize) -> Option<[Pos2; 4]> {
         let (u, v) = (self.axes[a], self.axes[b]);
         let area = cross(u, v).abs();
@@ -344,6 +358,16 @@ impl Overlay {
         let axis = self.axes[index];
         let tip = self.center + axis;
         (self.hit(tip) == Some(Handle::Axis(index))).then_some((tip, axis))
+    }
+
+    #[cfg(test)]
+    pub(super) fn ring_path(&self, axis: usize) -> Option<[Pos2; RING_SEGMENTS]> {
+        let mut points = self.ring(axis).points();
+        let start = points
+            .iter()
+            .position(|&point| self.hit(point) == Some(Handle::Axis(axis)))?;
+        points.rotate_left(start);
+        Some(points)
     }
 
     pub fn draw(

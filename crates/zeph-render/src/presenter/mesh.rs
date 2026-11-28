@@ -236,6 +236,7 @@ impl SurfaceFrame {
                 end,
                 kind: SurfaceKind::Material(material),
                 separate_uvs,
+                indexed_solid: false,
             },
             blend_depth,
         );

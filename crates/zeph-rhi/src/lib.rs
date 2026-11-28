@@ -36,10 +36,10 @@ pub use lighting::{
     LocalShadowUpdate, MAX_LIGHTING_VERTICES, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES,
     SHADOW_SIZE, ShadowCascadeUniform, TONEMAP_SHADER, bloom_extent, environment_brdf_bytes,
     environment_bytes, lighting_motion_plan, lighting_plan, lighting_plan_for_frame,
-    lighting_plan_with_visibility, lighting_resource, lighting_resource_for,
-    lighting_resource_for_effects, lighting_resource_for_passes, lighting_resource_for_temporal,
-    lighting_steps, lighting_steps_for, lighting_steps_for_effects, lighting_steps_for_passes,
-    lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
+    lighting_plan_with_opaque_ao_depth, lighting_plan_with_visibility, lighting_resource,
+    lighting_resource_for, lighting_resource_for_effects, lighting_resource_for_passes,
+    lighting_resource_for_temporal, lighting_steps, lighting_steps_for, lighting_steps_for_effects,
+    lighting_steps_for_passes, lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
 };
 pub use lighting_material::LightingMaterialBindings;
 pub use mesh_upload::{MeshUploadLayout, MeshUploadPlan, MeshUploadStage, mesh_upload_plan};
@@ -63,14 +63,14 @@ pub use texture::{
     texture_upload_plan,
 };
 pub use visibility::{
-    INDEXED_SHADOW_TILES, IndexedBlend, IndexedBlendRun, IndexedShadowCasters,
-    IndexedShadowCastersTile, IndexedTransparency, MAX_AUTHORED_DRAW_COUNT, MAX_AUTHORED_GROUPS,
-    MAX_AUTHORED_INDEX_COUNT, MAX_AUTHORED_VERTEX_BYTES, MAX_INDEXED_BLEND_INSTANCES,
-    MAX_RESIDENT_VISIBILITY_INSTANCES, MAX_VISIBILITY_MESH_GROUPS, ResidentVisibilityInstances,
-    VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame, VisibilityGroupRanges,
-    VisibilityInstance, VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView,
-    VisibilityMaterialVertex, VisibilityMesh, VisibilityMotionPartition,
-    VisibilityTranslationSource, VisibilityView,
+    AuthoredVertexCopy, AuthoredVertexStream, INDEXED_SHADOW_TILES, IndexedBlend, IndexedBlendRun,
+    IndexedShadowCasters, IndexedShadowCastersTile, IndexedTransparency, MAX_AUTHORED_DRAW_COUNT,
+    MAX_AUTHORED_GROUPS, MAX_AUTHORED_INDEX_COUNT, MAX_AUTHORED_VERTEX_BYTES,
+    MAX_INDEXED_BLEND_INSTANCES, MAX_RESIDENT_VISIBILITY_INSTANCES, MAX_VISIBILITY_MESH_GROUPS,
+    ResidentVisibilityInstances, VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame,
+    VisibilityGroupRanges, VisibilityInstance, VisibilityLod, VisibilityLodBins,
+    VisibilityLodRanges, VisibilityLodView, VisibilityMaterialVertex, VisibilityMesh,
+    VisibilityMotionPartition, VisibilityTranslationSource, VisibilityView,
 };
 pub use visibility_inputs::{
     BufferUpdate, FullShadowBuffer, IndexedFrameInputs, IndexedShadowInputs, VisibilityInputs,
@@ -79,33 +79,38 @@ pub use weighted_graph::WeightedResource;
 pub use zeph_render_graph::{ResourceId, Transition, Usage};
 
 pub const SHADER: &str = concat!(
-    include_str!("coverage.wgsl"),
-    include_str!("vertex_color.wgsl")
+    include_str!("../shaders/geometry/coverage.wgsl"),
+    include_str!("../shaders/geometry/vertex_color.wgsl")
 );
 pub const MATERIAL_SHADER: &str = SHADER;
-pub const PARTICLE_SHADER: &str = include_str!("particle.wgsl");
-pub const HDR_WORLD_GUIDE_SHADER: &str = include_str!("hdr_world_guide.wgsl");
-pub const HDR_WORLD_SPRITE_SHADER: &str = include_str!("hdr_world_sprite.wgsl");
-pub const FXAA_SHADER: &str = include_str!("fxaa.wgsl");
+pub const PARTICLE_SHADER: &str = include_str!("../shaders/composition/particle.wgsl");
+pub const HDR_WORLD_GUIDE_SHADER: &str =
+    include_str!("../shaders/composition/hdr_world_guide.wgsl");
+pub const HDR_WORLD_SPRITE_SHADER: &str =
+    include_str!("../shaders/composition/hdr_world_sprite.wgsl");
+pub const FXAA_SHADER: &str = include_str!("../shaders/post_process/fxaa.wgsl");
 pub const VISIBILITY_MATERIAL_SHADER: &str = concat!(
-    include_str!("visibility_input.wgsl"),
-    include_str!("visibility/oit_accumulate.wgsl"),
-    include_str!("visibility_material.wgsl"),
+    include_str!("../shaders/visibility/input.wgsl"),
+    include_str!("../shaders/visibility/oit_accumulate.wgsl"),
+    include_str!("../shaders/visibility/material.wgsl"),
 );
 pub const INDEXED_HDR_WGSL: &str = concat!(
-    include_str!("visibility_input.wgsl"),
-    include_str!("visibility/oit_accumulate.wgsl"),
-    include_str!("lighting/indexed.wgsl"),
+    include_str!("../shaders/visibility/input.wgsl"),
+    include_str!("../shaders/visibility/oit_accumulate.wgsl"),
+    include_str!("../shaders/visibility/indexed_hdr.wgsl"),
 );
 pub const INDEXED_OIT_RESOLVE_WGSL: &str = concat!(
-    include_str!("visibility/oit_resolve.wgsl"),
-    include_str!("visibility/oit_resolve_single.wgsl"),
+    include_str!("../shaders/visibility/oit_resolve.wgsl"),
+    include_str!("../shaders/visibility/oit_resolve_single.wgsl"),
 );
 pub const INDEXED_OIT_RESOLVE_MSAA_WGSL: &str = concat!(
-    include_str!("visibility/oit_resolve.wgsl"),
-    include_str!("visibility/oit_resolve_msaa.wgsl"),
+    include_str!("../shaders/visibility/oit_resolve.wgsl"),
+    include_str!("../shaders/visibility/oit_resolve_msaa.wgsl"),
 );
-pub const TEXTURE_SHADER: &str = include_str!("texture.wgsl");
+pub const TEXTURE_SHADER: &str = concat!(
+    include_str!("../shaders/composition/glyph_outline.wgsl"),
+    include_str!("../shaders/geometry/texture.wgsl")
+);
 const ALBEDO: (&str, u32, u32) = texture_bindings::SLOTS[0];
 const SAMPLER: (&str, u32, u32) = texture_bindings::SLOTS[1];
 pub const TEXTURE_SET: u32 = ALBEDO.1;
@@ -140,6 +145,9 @@ pub struct Vertex {
     pub normal_roughness: [f32; 4],
     pub view_metallic: [f32; 4],
 }
+
+/// Marks UI glyph effects in the overlay vertex's view_metallic.w lane.
+pub const UI_TEXT_EFFECT: f32 = 2.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -227,6 +235,11 @@ pub enum DrawTexture {
     ScreenOverlay(Option<TextureHandle>),
     /// A runtime UI coverage atlas sampled linearly at its base mip.
     FilteredScreenOverlay(TextureHandle),
+    /// An opaque, untextured indexed HDR material with legacy or double-sided coverage.
+    /// Other passes use the neutral white texture in their shared material layout.
+    SolidMaterial {
+        white: TextureHandle,
+    },
     Material {
         base_color: TextureHandle,
         metallic_roughness: TextureHandle,
@@ -343,7 +356,8 @@ impl Draw {
                 DrawTexture::Sprite(handle)
                 | DrawTexture::WorldSprite(handle)
                 | DrawTexture::ScreenOverlay(Some(handle))
-                | DrawTexture::FilteredScreenOverlay(handle),
+                | DrawTexture::FilteredScreenOverlay(handle)
+                | DrawTexture::SolidMaterial { white: handle },
             ) => [Some(handle), None, None, None, None],
             Some(DrawTexture::Material {
                 base_color,
@@ -364,7 +378,23 @@ impl Draw {
     }
 }
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
+    pub fn hdr_composition_draws(&self) -> &'a [Draw] {
+        self.visibility
+            .map_or(self.draws, VisibilityFrame::overlay_draws)
+    }
+
+    pub fn texture_handles(&self) -> impl Iterator<Item = TextureHandle> {
+        self.draws
+            .iter()
+            .chain(
+                self.visibility
+                    .into_iter()
+                    .flat_map(VisibilityFrame::overlay_draws),
+            )
+            .flat_map(Draw::textures)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.clear[3] == 1.0
@@ -376,10 +406,8 @@ impl Frame<'_> {
         );
         if let Some(visibility) = self.visibility {
             ensure!(
-                self.vertices.is_empty()
-                    && self.material_details.is_empty()
-                    && self.material_uvs.is_empty(),
-                "visibility and other draws need separate submissions"
+                self.material_details.is_empty() && self.material_uvs.is_empty(),
+                "indexed frames cannot include streamed material attributes"
             );
             ensure!(
                 self.clear.iter().all(|value| (0.0..=1.0).contains(value)),
@@ -387,6 +415,11 @@ impl Frame<'_> {
             );
             visibility.validate()?;
             visibility.validate_draws(self.draws)?;
+            ensure!(
+                self.draws.iter().all(|draw| !draw.is_solid_hdr_material()
+                    || (self.lighting.is_some() && draw.alpha == AlphaMode::Opaque)),
+                "solid materials require opaque indexed HDR draws"
+            );
             let blended = self
                 .draws
                 .iter()
@@ -402,17 +435,37 @@ impl Frame<'_> {
             );
             if let Some(lighting) = self.lighting {
                 ensure!(
-                    lighting.vertices.is_empty()
-                        && visibility
-                            .mesh()
-                            .is_some_and(|mesh| mesh.material_vertices().is_some()),
-                    "indexed HDR requires a cooked material mesh without streamed geometry"
+                    visibility
+                        .mesh()
+                        .is_some_and(|mesh| mesh.material_vertex_count().is_some()),
+                    "indexed HDR requires a cooked material mesh"
                 );
                 ensure!(
                     &lighting.uniforms.camera_matrix == visibility.view.clip_from_world(),
                     "indexed HDR lighting and visibility require the same camera"
                 );
                 lighting.validate()?;
+                let overlay = visibility.overlay_draws();
+                ensure!(
+                    overlay
+                        .iter()
+                        .all(|draw| draw.is_screen_overlay() && draw.is_hdr_overlay()),
+                    "indexed HDR composition accepts only screen overlays"
+                );
+                if !overlay.is_empty() || !self.vertices.is_empty() {
+                    lighting_material::validate(
+                        &Frame {
+                            draws: overlay,
+                            ..*self
+                        },
+                        0,
+                    )?;
+                }
+            } else {
+                ensure!(
+                    self.vertices.is_empty() && visibility.overlay_draws().is_empty(),
+                    "visibility and other draws need separate submissions outside HDR"
+                );
             }
             return Ok(());
         }
@@ -451,8 +504,10 @@ impl Frame<'_> {
         let mut separate_uvs = false;
         for draw in self.draws {
             ensure!(
-                draw.texture != Some(DrawTexture::WorldGuide) && draw.hdr_world_sprite().is_none(),
-                "world guide and HDR world sprite draws require HDR"
+                draw.texture != Some(DrawTexture::WorldGuide)
+                    && draw.hdr_world_sprite().is_none()
+                    && !draw.is_solid_hdr_material(),
+                "world guides, HDR world sprites and solid materials require HDR"
             );
             ensure!(
                 draw.first_vertex.is_multiple_of(3)
@@ -622,7 +677,7 @@ pub struct PresentedLightingTimings {
     pub visibility_compute_ns: Option<f64>,
 }
 
-pub const SCREEN_OVERLAY_SHADER: &str = include_str!("screen_overlay.wgsl");
+pub const SCREEN_OVERLAY_SHADER: &str = include_str!("../shaders/composition/screen_overlay.wgsl");
 pub const MAX_SCREEN_OVERLAY_VERTICES: usize = 49_152;
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -640,6 +695,13 @@ pub enum TemporalInput<'a> {
 
 pub trait Renderer {
     fn adapter_name(&self) -> &str;
+    fn vsync_enabled(&self) -> bool {
+        true
+    }
+    fn vsync_off_unavailable(&self) -> Option<&'static str> {
+        Some("Immediate presentation unavailable")
+    }
+    fn set_vsync(&mut self, _enabled: bool) {}
     fn anti_aliasing(&self) -> AntiAliasing {
         AntiAliasing::Off
     }
@@ -662,6 +724,10 @@ pub trait Renderer {
         None
     }
     fn generated_frames(&self) -> Option<u64> {
+        None
+    }
+    fn set_frame_generation_allowed(&mut self, _allowed: bool) {}
+    fn last_gameplay_frame_generated(&self) -> Option<bool> {
         None
     }
     fn driver_info(&self) -> Option<&str> {

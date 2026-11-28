@@ -21,28 +21,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("hdr_world_sprite", zeph_rhi::HDR_WORLD_SPRITE_SHADER),
     ];
     for (name, _) in shaders {
-        println!("cargo::rerun-if-changed=../zeph-rhi/src/{name}.wgsl");
-        println!("cargo::rerun-if-changed=../zeph-rhi/src/{name}.slang");
+        println!("cargo::rerun-if-changed=../zeph-rhi/shaders/geometry/{name}.wgsl");
+        println!("cargo::rerun-if-changed=../zeph-rhi/shaders/geometry/{name}.slang");
     }
-    for (name, _) in shared_wgsl {
-        println!("cargo::rerun-if-changed=../zeph-rhi/src/{name}.wgsl");
+    for path in [
+        "geometry/coverage.wgsl",
+        "lighting/lighting.wgsl",
+        "lighting/local_shadow.wgsl",
+        "post_process/tonemap.wgsl",
+        "post_process/fxaa.wgsl",
+        "ascii/resolve.wgsl",
+        "composition/particle.wgsl",
+        "composition/screen_overlay.wgsl",
+        "composition/hdr_overlay.wgsl",
+        "composition/glyph_outline.wgsl",
+        "composition/hdr_world_guide.wgsl",
+        "composition/hdr_world_sprite.wgsl",
+    ] {
+        println!("cargo::rerun-if-changed=../zeph-rhi/shaders/{path}");
     }
-    println!("cargo::rerun-if-changed=../zeph-rhi/src/coverage.wgsl");
-    println!("cargo::rerun-if-changed=../zeph-rhi/src/lighting/local_shadow.wgsl");
-    println!("cargo::rerun-if-changed=../zeph-rhi/src/lighting/indexed.wgsl");
-    println!("cargo::rerun-if-changed=../zeph-rhi/src/visibility_input.wgsl");
-    println!("cargo::rerun-if-changed=src/lighting/indexed.wgsl");
+    println!("cargo::rerun-if-changed=../zeph-rhi/shaders/visibility/indexed_hdr.wgsl");
+    println!("cargo::rerun-if-changed=../zeph-rhi/shaders/visibility/input.wgsl");
+    println!("cargo::rerun-if-changed=shaders/visibility/indexed_hdr.wgsl");
     println!("cargo::rerun-if-env-changed=SLANGC");
-    println!("cargo::rerun-if-changed=src/visibility.wgsl");
-    println!("cargo::rerun-if-changed=src/visibility_material.wgsl");
-    println!("cargo::rerun-if-changed=../zeph-rhi/src/visibility_material.wgsl");
+    println!("cargo::rerun-if-changed=shaders/visibility/draw.wgsl");
+    println!("cargo::rerun-if-changed=shaders/visibility/material.wgsl");
+    println!("cargo::rerun-if-changed=../zeph-rhi/shaders/visibility/material.wgsl");
     for name in [
         "oit_accumulate",
         "oit_resolve",
         "oit_resolve_single",
         "oit_resolve_msaa",
     ] {
-        println!("cargo::rerun-if-changed=../zeph-rhi/src/visibility/{name}.wgsl");
+        println!("cargo::rerun-if-changed=../zeph-rhi/shaders/visibility/{name}.wgsl");
     }
     if !matches!(
         env::var("CARGO_CFG_TARGET_OS")?.as_str(),
@@ -52,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is missing")?);
     if env::var_os("CARGO_FEATURE_RENDER_BENCH").is_some() {
-        println!("cargo::rerun-if-changed=../zeph-rhi/src/render_bench.wgsl");
+        println!("cargo::rerun-if-changed=../zeph-rhi/shaders/benchmark/render_bench.wgsl");
         let source = zeph_rhi::render_bench::SHADER;
         compile_wgsl(
             &output,
@@ -67,18 +78,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         for (name, _) in shaders {
             let mut command = Command::new(&compiler);
-            command.arg(format!("../zeph-rhi/src/{name}.slang")).args([
-                "-target",
-                "spirv",
-                "-profile",
-                "spirv_1_5",
-                "-entry",
-                "vs_main",
-                "-entry",
-                "fs_main",
-            ]);
+            command
+                .arg(format!("../zeph-rhi/shaders/geometry/{name}.slang"))
+                .args([
+                    "-target",
+                    "spirv",
+                    "-profile",
+                    "spirv_1_5",
+                    "-entry",
+                    "vs_main",
+                    "-entry",
+                    "fs_main",
+                ]);
             if name == "texture" {
-                command.args(["-entry", "fs_blend"]);
+                command.args(["-entry", "vs_blend", "-entry", "fs_blend"]);
             }
             let status = command
                 .args(["-fvk-use-entrypoint-name", "-fvk-invert-y", "-o"])
@@ -98,17 +111,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}\n{}\n{}",
         zeph_rhi::MATERIAL_SHADER,
         zeph_rhi::VISIBILITY_MATERIAL_SHADER,
-        include_str!("src/visibility_material.wgsl")
+        include_str!("shaders/visibility/material.wgsl")
     );
     let indexed_lighting = format!(
         "{}\n{}\n{}",
         zeph_rhi::LIGHTING_SHADER,
         zeph_rhi::INDEXED_HDR_WGSL,
-        include_str!("src/lighting/indexed.wgsl")
+        include_str!("shaders/visibility/indexed_hdr.wgsl")
     );
     let remaining = [
         ("material", zeph_rhi::MATERIAL_SHADER),
-        ("visibility", include_str!("src/visibility.wgsl")),
+        ("visibility", include_str!("shaders/visibility/draw.wgsl")),
         ("visibility_material", visibility_material.as_str()),
         ("indexed_lighting", indexed_lighting.as_str()),
         ("oit_resolve", zeph_rhi::INDEXED_OIT_RESOLVE_WGSL),

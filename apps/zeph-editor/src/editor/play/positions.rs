@@ -43,10 +43,11 @@ impl Editor {
         if play.ui_test.is_some() {
             return Some("Runtime UI tests have no positions to apply");
         }
-        if self.session.project().scenes[play.scene]
-            .entities()
-            .is_none()
-        {
+        let scene = &self.session.project().scenes[play.scene];
+        if scene.id != self.selected {
+            return Some("Play is in a different scene from the editor");
+        }
+        if scene.entities().is_none() {
             return Some("This scene has no authored entities");
         }
         None

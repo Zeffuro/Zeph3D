@@ -15,12 +15,14 @@ mod ascii_tests;
 mod diagnostics;
 mod motion;
 pub(super) mod premultiply;
+mod prepared;
 pub(super) mod temporal;
 #[cfg(test)]
 mod visibility_tests;
 
 use diagnostics::GpuDiagnostics;
 pub use diagnostics::{ViewportGpuSample, ViewportSubmission};
+pub use prepared::PreparedWgpuViewport;
 
 const DISPLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const RENDER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -178,7 +180,7 @@ impl WgpuViewport {
         self.draw_temporal_frame(frame, vertices, None, continuous, sample, false)
     }
 
-    /// Supplies source-matched vertices for the flat and material HDR geometry streams.
+    /// Supplies source-matched vertices for HDR geometry. Indexed frames accept flat motion.
     pub fn draw_temporal_hdr_motion(
         &mut self,
         frame: Frame<'_>,
@@ -187,8 +189,8 @@ impl WgpuViewport {
         sample: Option<u64>,
     ) -> Result<Option<TemporalSubmission>> {
         ensure!(
-            frame.lighting.is_some() && frame.visibility.is_none(),
-            "HDR motion requires streamed lighting geometry"
+            frame.lighting.is_some(),
+            "HDR motion requires lighting geometry"
         );
         self.draw_temporal_frame(frame, &[], Some(motion), continuous, sample, false)
     }
@@ -240,7 +242,14 @@ impl WgpuViewport {
         } else {
             &self.targets.color.render
         };
-        let encoded = prepared.encode(temporal, render, &mut encoder, output)?;
+        let mut shade_submission = None;
+        let encoded = prepared.encode(
+            temporal,
+            render,
+            &mut encoder,
+            output,
+            sample.map(|_| &mut shade_submission),
+        )?;
         let gpu_visibility_sampled = readback.is_some() && indirect.is_some();
         let gpu_sampled = readback
             .as_ref()
@@ -287,16 +296,14 @@ impl WgpuViewport {
                     AntiAliasing::Off,
                     (false, gpu_sampled),
                 );
+                base.indexed_visibility = render.indexed_visibility(frame, shade_submission);
                 base.graph = encoded.graph;
                 base.gpu_visibility_sampled = gpu_visibility_sampled;
                 if hdr {
-                    let motion_overhead = if reprojection == temporal::HdrReprojection::Indexed {
+                    let (motion_draws, motion_vertices) = if reprojection.writes_shade_motion() {
                         (0, 0)
                     } else {
-                        (1, 3)
-                    };
-                    let (motion_draws, motion_vertices) =
-                        hdr_motion.map_or(motion_overhead, |motion| {
+                        hdr_motion.map_or((1, 3), |motion| {
                             frame
                                 .draws
                                 .iter()
@@ -310,7 +317,8 @@ impl WgpuViewport {
                                         (draws + 1, vertices + draw.vertex_count as usize)
                                     },
                                 )
-                        });
+                        })
+                    };
                     return ViewportSubmission {
                         passes: diagnostics::temporal_hdr_passes(
                             frame,
@@ -418,9 +426,10 @@ impl WgpuViewport {
             });
         }
         if let Some(ascii) = &mut self.ascii {
-            ascii.prepare(&mut self.render, self.extent, frame)?;
+            ascii.prepare(&mut self.render, self.extent, frame, FrameOutput::Color)?;
         } else {
-            self.render.prepare_offscreen(self.extent, frame)?;
+            self.render
+                .prepare_offscreen(self.extent, frame, FrameOutput::Color)?;
         }
         let device = &self.render.device;
         let premultiply = if self.ascii.is_none() && premultiply::required(frame) {
@@ -455,6 +464,8 @@ impl WgpuViewport {
             None
         };
         let output = &self.targets.color.render;
+        let mut shade_submission = None;
+        let shade_capture = DIAGNOSTICS.then_some(&mut shade_submission);
         let graph = if let Some(ascii) = &self.ascii {
             ascii.encode(
                 &self.render,
@@ -462,6 +473,7 @@ impl WgpuViewport {
                 output,
                 frame,
                 FrameOutput::Color,
+                shade_capture,
             )?
         } else {
             self.render.encode_target(
@@ -469,6 +481,7 @@ impl WgpuViewport {
                 FrameTarget::new(output, &self.targets.depth, FrameOutput::Color),
                 frame,
                 premultiply.as_ref(),
+                shade_capture,
             )?
         };
         let gpu_visibility_sampled = readback.is_some() && indirect.is_some();
@@ -487,6 +500,7 @@ impl WgpuViewport {
             temporal.invalidate();
         }
         if DIAGNOSTICS {
+            zeph_profile::scope!("wgpu viewport submission diagnostics");
             let mut submission = ViewportSubmission::record(
                 frame,
                 visibility_candidates,
@@ -496,6 +510,7 @@ impl WgpuViewport {
                 self.render.anti_aliasing,
                 (premultiply.is_some(), gpu_sampled),
             );
+            submission.indexed_visibility = self.render.indexed_visibility(frame, shade_submission);
             submission.graph = graph;
             submission.gpu_visibility_sampled = gpu_visibility_sampled;
             if self.ascii.is_some() {

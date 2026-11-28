@@ -1,5 +1,6 @@
 use super::*;
 use zeph_render::editing::{EditCommand, EditSession, RuntimeUiEdit};
+use zeph_render::{GameplayValue, RuntimeUiMode};
 
 const PROJECT: &str = r#"{
     "version": 1,
@@ -64,6 +65,133 @@ fn exports_shared_runtime_ui_document_and_font_once() -> Result<()> {
 }
 
 #[test]
+fn exports_project_default_runtime_ui_with_scene_override_and_opt_out() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let source = br#"{
+        "version":1,"title":"Project UI","default_scene":"title",
+        "game_variables":{"score":7},
+        "default_runtime_ui":{"document":"ui/hud","font":"texture/canvas-font",
+            "gameplay_labels":[{"widget":1,"variable":"game/score","prefix":"Score "}]},
+        "scenes":[
+            {"id":"title","title":"Title","background":[0,0,0],
+             "geometry":{"type":"entities","entities":[]},
+             "runtime_ui":{"document":"ui/title","font":"texture/canvas-font"}},
+            {"id":"level-one","title":"Level One","background":[0,0,0],
+             "geometry":{"type":"entities","entities":[]}},
+            {"id":"cutscene","title":"Cutscene","background":[0,0,0],
+             "geometry":{"type":"entities","entities":[]}}
+        ]
+    }"#;
+    let hud = br#"{"schema_version":1,"nodes":[
+        {"id":1,"kind":{"type":"label"},"text":"Score"},
+        {"id":2,"kind":{"type":"image"},"image":{"texture":"texture/checker"},
+         "layout":{"size":[32,32]}}
+    ]}"#;
+    let title = br#"{"schema_version":2,"startup_layer":"pause",
+        "layers":[{"layer":"pause","focus":1}],"nodes":[
+            {"id":1,"layer":"pause","kind":{"type":"button",
+             "intent":{"host_action":{"id":"scene/start/level-two"}}},"text":"Start"}
+        ]}"#;
+    let ui_dir = fixture.project.join("assets/ui");
+    fs::create_dir_all(&ui_dir)?;
+    fs::write(ui_dir.join("hud.json"), hud)?;
+    fs::write(ui_dir.join("title.json"), title)?;
+    fixture.write_asset("texture/canvas-font", FONT)?;
+
+    let mut session = EditSession::read_manifest(source.as_slice())?;
+    session.execute(EditCommand::CreateScene {
+        id: "level-two".into(),
+        title: "Level Two".into(),
+    })?;
+    session.execute(EditCommand::SetSceneRuntimeUiMode {
+        scene: "cutscene".into(),
+        mode: RuntimeUiMode::Disabled,
+    })?;
+    fs::write(fixture.project.join(MANIFEST), session.manifest_json()?)?;
+
+    let error = fixture.pack().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("texture/checker"),
+        "{error:#}"
+    );
+    fixture.assert_absent()?;
+    fixture.write_asset("texture/checker", CHECKER)?;
+    fixture.pack()?;
+
+    let manifest = fs::read_to_string(fixture.output.join(MANIFEST))?;
+    assert_eq!(manifest.matches("\"default_runtime_ui\"").count(), 1);
+    assert_eq!(manifest.matches("\"runtime_ui\"").count(), 1);
+    assert_eq!(
+        names(&fixture.output.join("assets/ui"))?,
+        ["hud.json", "title.json"]
+    );
+    assert_eq!(
+        names(&fixture.output.join("assets/texture"))?,
+        ["canvas-font.zasset", "checker.zasset"]
+    );
+    assert_eq!(fs::read(fixture.output.join("assets/ui/hud.json"))?, hud);
+    assert_eq!(
+        fs::read(fixture.output.join("assets/ui/title.json"))?,
+        title
+    );
+
+    let package = Project::load(&fixture.output)?;
+    let hud = AssetId::parse("ui/hud")?;
+    let title = AssetId::parse("ui/title")?;
+    assert_eq!(package.default_runtime_ui_id(), Some(&hud));
+    assert_eq!(
+        package.game_variables().get("score"),
+        Some(&GameplayValue::Integer(7))
+    );
+    for (scene, mode, document) in [
+        ("title", RuntimeUiMode::Override, Some(&title)),
+        ("level-one", RuntimeUiMode::Inherit, Some(&hud)),
+        ("cutscene", RuntimeUiMode::Disabled, None),
+        ("level-two", RuntimeUiMode::Inherit, Some(&hud)),
+    ] {
+        let scene = &package.scenes[package.scene_index(Some(scene))?];
+        assert_eq!(scene.runtime_ui_mode(), mode);
+        assert_eq!(scene.runtime_ui_id(), document);
+        assert_eq!(
+            scene.hud_gameplay_label(1).map(|label| label.variable),
+            (document == Some(&hud)).then(|| "game/score".to_owned())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn exports_runtime_ui_with_named_full_screen_pages() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.project.join(MANIFEST), PROJECT)?;
+    fixture.write_asset("texture/canvas-font", FONT)?;
+    let source = fixture.project.join(UI_PATH);
+    fs::create_dir_all(source.parent().unwrap())?;
+    let document = br#"{
+        "schema_version":3,"startup_layer":"main-menu",
+        "layers":[{"layer":"main-menu","focus":2},{"layer":"credits","focus":4}],
+        "nodes":[
+            {"id":1,"layer":"main-menu","kind":{"type":"panel"},"layout":{"anchor":["stretch","stretch"]}},
+            {"id":2,"parent":1,"kind":{"type":"button","intent":{"open_page":{"page":"credits"}}},"text":"Credits"},
+            {"id":3,"layer":"credits","kind":{"type":"panel"},"layout":{"anchor":["stretch","stretch"]}},
+            {"id":4,"parent":3,"kind":{"type":"button","intent":"back"},"text":"Return"}
+        ]
+    }"#;
+    fs::write(source, document)?;
+    fixture.pack()?;
+
+    let package = Project::load(&fixture.output)?;
+    let id = AssetId::parse("ui/workshop")?;
+    let ui = package
+        .runtime_ui(&id)
+        .context("Missing packaged UI document")?;
+    assert_eq!(ui.startup_layer.as_str(), "main-menu");
+    assert_eq!(ui.named_pages().count(), 2);
+    assert_eq!(fs::read(fixture.output.join(UI_PATH))?, document);
+    Ok(())
+}
+
+#[test]
 fn authored_runtime_ui_snapshot_exports_without_the_overridden_source() -> Result<()> {
     let fixture = Fixture::new()?;
     fs::write(fixture.project.join(MANIFEST), PROJECT)?;
@@ -118,7 +246,7 @@ fn invalid_or_unreferenced_manifest_overrides_leave_no_package() -> Result<()> {
         .join(",");
     for (id, version, nodes, expected) in [
         ("ui/unused", 1, "", "is not referenced by any scene"),
-        ("ui/workshop", 2, "", "unsupported UI schema version 2"),
+        ("ui/workshop", 0, "", "unsupported UI schema version 0"),
         (
             "ui/workshop",
             1,
@@ -151,7 +279,7 @@ fn missing_invalid_or_mismatched_runtime_ui_assets_leave_no_package() -> Result<
     fs::create_dir_all(fixture.project.join("assets/ui"))?;
     fs::write(
         fixture.project.join(UI_PATH),
-        br#"{"schema_version":2,"nodes":[]}"#,
+        br#"{"schema_version":0,"nodes":[]}"#,
     )?;
     let error = fixture.pack().unwrap_err();
     assert!(format!("{error:#}").contains("validate runtime UI document ui/workshop"));

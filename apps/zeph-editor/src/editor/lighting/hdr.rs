@@ -2,6 +2,7 @@ use eframe::egui;
 use zeph_render::{HdrSettings, LightingEnvironment, Scene, editing::EditCommand};
 
 use super::{Editor, number, scene};
+use crate::editor::assets::{AssetPicker, BrowserKind};
 
 pub(in crate::editor) const SET_ENTITY_HDR: &str = "set_entity_hdr";
 
@@ -65,13 +66,19 @@ impl Editor {
                 if let Some(direction) = &mut draft.sun_direction {
                     ui.horizontal_wrapped(|ui| {
                         for (axis, value) in ["X", "Y", "Z"].into_iter().zip(direction) {
-                            number(ui, axis, value, -1.0..=1.0, 0.01);
+                            crate::editor::theme::axis_drag(
+                                ui,
+                                axis,
+                                egui::DragValue::new(value).speed(0.01).range(-1.0..=1.0),
+                            );
                         }
                     });
                 }
                 ui.horizontal(|ui| {
-                    let label = ui.label("Environment");
-                    egui::ComboBox::from_id_salt("hdr-environment")
+                    let label = ui.label("Environment").on_hover_text(
+                        "Controls ambient light and reflections. An imported HDR, PNG or JPEG panorama also draws the visible sky.",
+                    );
+                    let response = egui::ComboBox::from_id_salt("hdr-environment")
                         .selected_text(draft.environment_map.as_ref().map_or_else(
                             || environment_name(draft.environment),
                             zeph_asset::AssetId::as_str,
@@ -106,6 +113,14 @@ impl Editor {
                         })
                         .response
                         .labelled_by(label.id);
+                    if let Some(asset) = AssetPicker::drop_on(
+                        ui,
+                        &response,
+                        self.document.as_ref().map(crate::editor::Document::root),
+                        |drop| drop.kind == BrowserKind::Environment && self.assets.environments().contains(&drop.id),
+                    ) {
+                        draft.environment_map = Some(asset);
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     let changed = draft != current;

@@ -16,13 +16,14 @@ use crate::{
 };
 
 const MOTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const FLAT_MOTION_BYTES: u64 = (MAX_LIGHTING_VERTICES * size_of::<MotionVertex>()) as u64;
+pub(super) const FLAT_MOTION_BYTES: u64 =
+    (MAX_LIGHTING_VERTICES * size_of::<MotionVertex>()) as u64;
 const MATERIAL_MOTION_BYTES: u64 = (MAX_VERTICES * size_of::<MotionVertex>()) as u64;
 const INDEX_COUNT: u32 = (MAX_LIGHTING_VERTICES / 3 * 3) as u32;
 const DEPTH_BINDING: u32 = 4;
 const SETTINGS_BINDING: u32 = 5;
 
-const MOTION_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+pub(super) const MOTION_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: size_of::<MotionVertex>() as u64,
     step_mode: wgpu::VertexStepMode::Vertex,
     attributes: &[
@@ -367,10 +368,10 @@ pub(crate) fn opaque_material(draw: &Draw) -> Option<zeph_rhi::LightingMaterialB
 
 fn velocity_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
     let temporal = concat!(
-        include_str!("../viewport/reprojection.wgsl"),
-        include_str!("../viewport/temporal/settings.wgsl"),
-        include_str!("../viewport/temporal/motion.wgsl"),
-        include_str!("velocity.wgsl"),
+        include_str!("../../shaders/viewport/reprojection.wgsl"),
+        include_str!("../../shaders/viewport/temporal/settings.wgsl"),
+        include_str!("../../shaders/viewport/temporal/motion.wgsl"),
+        include_str!("../../shaders/lighting/velocity.wgsl"),
     );
     let lighting = LIGHTING_SHADER.replace("/* invariant with HDR velocity */", "@invariant");
     device.create_shader_module(wgpu::ShaderModuleDescriptor {

@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use eframe::egui;
 use zeph_render::{
     AmbientOcclusionSettings, BloomSettings, FogSettings, GradeSettings, HeightFogSettings,
-    LightingView, LocalLight, Scene, ShadowCascadeSettings,
+    LightingView, LocalLight, Scene, SceneEffects, ShadowCascadeSettings,
     editing::{EditCommand, EditSession},
 };
 
@@ -12,6 +12,7 @@ mod hdr;
 mod local_lights;
 mod transparency;
 pub(super) use hdr::SET_ENTITY_HDR;
+pub(super) use local_lights::{default_local_light, default_spot_cone};
 pub(super) use transparency::{
     SET_ALPHA_TO_COVERAGE, SET_VISIBILITY_TRANSPARENCY, transparency_label,
 };
@@ -40,6 +41,14 @@ impl<T> Draft<T> {
             .map(|(_, _, draft)| draft)
     }
 
+    pub(super) fn carry_revision(&mut self, previous: u64, revision: u64) {
+        if let Some((_, at, _)) = &mut self.0
+            && *at == previous
+        {
+            *at = revision;
+        }
+    }
+
     pub(super) fn value(
         &mut self,
         scene: &str,
@@ -54,6 +63,13 @@ impl<T> Draft<T> {
             self.0 = Some((scene.to_owned(), revision, initial()));
         }
         &mut self.0.as_mut().expect("settings draft initialized").2
+    }
+
+    fn at_revision(&self, scene: &str, revision: u64) -> Option<&T> {
+        self.0
+            .as_ref()
+            .filter(|(id, at, _)| id == scene && *at == revision)
+            .map(|(_, _, value)| value)
     }
 }
 
@@ -84,6 +100,40 @@ impl Editor {
 
     pub(super) fn ambient_occlusion(&self) -> Option<AmbientOcclusionSettings> {
         scene(&self.session, &self.selected)?.ambient_occlusion()
+    }
+
+    pub(super) fn viewport_scene_effects(&self) -> Option<(SceneEffects, SceneEffects)> {
+        let authored = SceneEffects::from_scene(scene(&self.session, &self.selected)?)?;
+        let id = &self.selected;
+        let revision = self.session.revision();
+        let draft = SceneEffects {
+            fog: self
+                .fog_draft
+                .at_revision(id, revision)
+                .copied()
+                .unwrap_or(authored.fog),
+            height_fog: self
+                .height_fog_draft
+                .at_revision(id, revision)
+                .copied()
+                .unwrap_or(authored.height_fog),
+            bloom: self
+                .bloom_draft
+                .at_revision(id, revision)
+                .copied()
+                .unwrap_or(authored.bloom),
+            grade: self
+                .grade_draft
+                .at_revision(id, revision)
+                .copied()
+                .unwrap_or(authored.grade),
+            ambient_occlusion: self
+                .ao_draft
+                .at_revision(id, revision)
+                .copied()
+                .unwrap_or(authored.ambient_occlusion),
+        };
+        Some((authored, draft))
     }
 
     pub(super) fn set_lighting_preview(&mut self, view: LightingView, enabled: bool) -> Result<()> {
@@ -193,6 +243,7 @@ impl Editor {
         let current = self.fog();
         let revision = self.session.revision();
         let draft = self.fog_draft.value(&self.selected, revision, || current);
+        let previous = *draft;
         let editable = !self.play.active() && !self.session.has_active_transaction();
         let current_preview = self.lighting_preview == Some(LightingView::Fog);
         let mut preview = current_preview;
@@ -237,6 +288,7 @@ impl Editor {
                     });
                 });
             });
+        self.preview_pending |= *draft != previous;
         if preview != current_preview
             && let Err(error) = self.set_lighting_preview(LightingView::Fog, preview)
         {
@@ -258,6 +310,7 @@ impl Editor {
         let draft = self
             .height_fog_draft
             .value(&self.selected, self.session.revision(), || current);
+        let previous = *draft;
         let editable = !self.play.active() && !self.session.has_active_transaction();
         let current_preview = self.lighting_preview == Some(LightingView::Fog);
         let mut preview = current_preview;
@@ -308,6 +361,7 @@ impl Editor {
                     });
                 });
             });
+        self.preview_pending |= *draft != previous;
         if preview != current_preview
             && let Err(error) = self.set_lighting_preview(LightingView::Fog, preview)
         {
@@ -328,6 +382,7 @@ impl Editor {
         let current = self.bloom();
         let revision = self.session.revision();
         let draft = self.bloom_draft.value(&self.selected, revision, || current);
+        let previous = *draft;
         let editable = !self.play.active() && !self.session.has_active_transaction();
         let current_preview = self.lighting_preview == Some(LightingView::Bloom);
         let mut preview = current_preview;
@@ -368,6 +423,7 @@ impl Editor {
                     });
                 });
             });
+        self.preview_pending |= *draft != previous;
         if preview != current_preview
             && let Err(error) = self.set_lighting_preview(LightingView::Bloom, preview)
         {
@@ -388,6 +444,7 @@ impl Editor {
         let current = self.grade();
         let revision = self.session.revision();
         let draft = self.grade_draft.value(&self.selected, revision, || current);
+        let previous = *draft;
         let editable = !self.play.active() && !self.session.has_active_transaction();
         let current_preview = self.lighting_preview == Some(LightingView::Ungraded);
         let mut preview = current_preview;
@@ -430,6 +487,7 @@ impl Editor {
                     });
                 });
             });
+        self.preview_pending |= *draft != previous;
         if preview != current_preview
             && let Err(error) = self.set_lighting_preview(LightingView::Ungraded, preview)
         {
@@ -451,6 +509,7 @@ impl Editor {
         let draft = self
             .ao_draft
             .value(&self.selected, self.session.revision(), || current);
+        let previous = *draft;
         let editable = !self.play.active() && !self.session.has_active_transaction();
         let mut preview = None;
         let mut apply = None;
@@ -495,6 +554,7 @@ impl Editor {
                     });
                 });
             });
+        self.preview_pending |= *draft != previous;
         if let Some((view, enabled)) = preview
             && let Err(error) = self.set_lighting_preview(view, enabled)
         {
@@ -516,10 +576,14 @@ pub(super) fn scene<'a>(session: &'a EditSession, id: &str) -> Option<&'a Scene>
 
 fn edit_color(ui: &mut egui::Ui, color: &mut [f32; 3]) {
     ui.horizontal(|ui| {
-        ui.label("Color");
+        let label = effect_label(ui, "Color");
         // The picker's RGB/HSV round trip can change bits with no input.
         let mut candidate = *color;
-        if ui.color_edit_button_rgb(&mut candidate).changed() {
+        if ui
+            .color_edit_button_rgb(&mut candidate)
+            .labelled_by(label.id)
+            .changed()
+        {
             *color = candidate;
         }
     });
@@ -533,9 +597,19 @@ fn number(
     speed: f32,
 ) {
     ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value).speed(speed).range(bounds));
+        let label = effect_label(ui, label);
+        ui.add(egui::DragValue::new(value).speed(speed).range(bounds))
+            .labelled_by(label.id);
     });
+}
+
+fn effect_label(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let width = (ui.available_width() * 0.53).min(118.0);
+    ui.add_sized(
+        [width, ui.spacing().interact_size.y],
+        egui::Label::new(label).truncate(),
+    )
+    .on_hover_text(label)
 }
 
 #[cfg(test)]
@@ -544,6 +618,43 @@ mod tests {
 
     use super::*;
     use crate::editor::actions::{REDO, UNDO};
+
+    #[test]
+    fn grade_draft_is_previewed_only_for_its_revision() -> Result<()> {
+        let manifest = br#"{
+            "version":1,"title":"Project","default_scene":"workshop",
+            "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+                "hdr":{"grade":{"saturation":0.8}},
+                "geometry":{"type":"entities","entities":[{"id":"cube","name":"Cube","visual":{"type":"cube"}}]}}]
+        }"#;
+        let mut editor = Editor::from_session(
+            EditSession::read_manifest(&manifest[..])?,
+            Path::new("."),
+            None,
+        );
+        let original = editor.session.manifest_json()?;
+        let (authored, _) = editor.viewport_scene_effects().unwrap();
+        let grade = GradeSettings {
+            saturation: 0.25,
+            ..authored.grade.unwrap()
+        };
+        *editor
+            .grade_draft
+            .value(&editor.selected, editor.session.revision(), || {
+                authored.grade
+            }) = Some(grade);
+        assert_eq!(
+            editor.viewport_scene_effects().unwrap().1.grade,
+            Some(grade)
+        );
+        assert_eq!(editor.session.manifest_json()?, original);
+
+        editor.apply_edit(EditCommand::SetProjectTitle {
+            title: "Revised".into(),
+        })?;
+        assert_eq!(editor.viewport_scene_effects(), Some((authored, authored)));
+        Ok(())
+    }
 
     #[test]
     fn idle_fog_inspector_preserves_authored_color() -> Result<()> {

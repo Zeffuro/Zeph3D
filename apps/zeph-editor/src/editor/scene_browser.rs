@@ -159,9 +159,9 @@ impl SceneBrowser {
                         .on_hover_ui(|ui| {
                             ui.strong(&scene.title);
                             if let Some(folder) = &scene.editor_folder {
-                                ui.label(format!("Folder · {folder}"));
+                                ui.label(format!("Folder: {folder}"));
                             }
-                            ui.weak(format!("Scene ID · {}", scene.id));
+                            ui.weak(format!("Scene ID: {}", scene.id));
                         });
                     response.context_menu(|ui| {
                         if ui.button("Move to folder…").clicked() {
@@ -227,7 +227,7 @@ impl Editor {
             }
             ui.weak("Use / for subfolders. Leave blank for the project root.");
             if let Some(error) = &draft.error {
-                ui.colored_label(super::theme::ERROR, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal(|ui| {
                 let apply = ui.button("Move").clicked()

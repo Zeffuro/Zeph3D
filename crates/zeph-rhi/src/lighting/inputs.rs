@@ -23,6 +23,7 @@ pub struct LightingInputs(u16);
 
 impl LightingInputs {
     pub(super) const VARIANTS: usize = UNIFORMS as usize + 1;
+    pub(super) const INDEXED_VARIANTS: usize = 4;
 
     pub(super) fn for_frame(frame: Frame<'_>, temporal: Option<HdrTemporalInputs>) -> Self {
         let lighting = frame.lighting.expect("HDR graph requires lighting inputs");
@@ -30,7 +31,10 @@ impl LightingInputs {
         if !lighting.vertices.is_empty() {
             flags |= u16::from(FLAT);
         }
-        if matches!(temporal, Some(HdrTemporalInputs::Stream)) {
+        if matches!(
+            temporal,
+            Some(HdrTemporalInputs::Stream | HdrTemporalInputs::Mixed { .. })
+        ) {
             flags |= u16::from(STREAM_VELOCITY);
             if !frame.material_details.is_empty() {
                 flags |= u16::from(MATERIAL_MOTION);
@@ -38,13 +42,20 @@ impl LightingInputs {
         }
         if matches!(
             temporal,
-            Some(HdrTemporalInputs::Indexed {
-                upload_history: true
-            })
+            Some(
+                HdrTemporalInputs::Indexed {
+                    upload_history: true
+                } | HdrTemporalInputs::Mixed {
+                    upload_history: true
+                }
+            )
         ) {
             flags |= u16::from(WRITE_INDEXED_HISTORY);
         }
         if frame.visibility.is_some() {
+            if lighting.shows_overlay() && !frame.hdr_composition_draws().is_empty() {
+                flags |= u16::from(OVERLAY);
+            }
             return Self(flags);
         }
         for &draw in frame.draws {
@@ -69,6 +80,10 @@ impl LightingInputs {
         self.includes(FLAT)
     }
 
+    pub(super) fn has_overlay(self) -> bool {
+        self.includes(OVERLAY)
+    }
+
     pub(super) fn streams_velocity(self) -> bool {
         self.includes(STREAM_VELOCITY)
     }
@@ -91,8 +106,19 @@ impl LightingInputs {
     }
 
     pub(super) fn indexed_key(self) -> usize {
-        debug_assert_eq!(self.0 & !(WRITE_INDEXED_HISTORY as u16), UNIFORMS);
-        usize::from(self.includes(WRITE_INDEXED_HISTORY))
+        debug_assert_eq!(
+            self.0 & !u16::from(WRITE_INDEXED_HISTORY | OVERLAY | FLAT | STREAM_VELOCITY),
+            UNIFORMS
+        );
+        usize::from(self.includes(WRITE_INDEXED_HISTORY)) + 2 * usize::from(self.includes(OVERLAY))
+    }
+
+    pub(super) fn indexed_flat_key(self) -> usize {
+        if self.streams_velocity() {
+            2
+        } else {
+            usize::from(self.uploads_flat_vertices())
+        }
     }
 
     const fn includes(self, flags: u8) -> bool {
@@ -104,7 +130,7 @@ impl LightingInputs {
         graph: &mut RenderGraph,
         mode: LightingTemporal,
         indexed: IndexedFrameInputs,
-        fxaa: bool,
+        overlay_stage: LightingStage,
     ) -> (Option<PassId>, InputResources) {
         let mut buffer = |name| graph.import_resource(name, ResourceKind::Buffer, None);
         let uniforms = self.has_upload().then(|| buffer("HDR lighting uniforms"));
@@ -131,7 +157,7 @@ impl LightingInputs {
                 streams,
                 temporal,
                 visibility,
-                fxaa,
+                overlay_stage,
                 weighted: indexed.weighted,
             },
         )
@@ -155,7 +181,7 @@ pub(super) struct InputResources {
     streams: Vec<(VertexStream, ResourceId)>,
     temporal: TemporalResources,
     pub(super) visibility: VisibilityResources,
-    fxaa: bool,
+    overlay_stage: LightingStage,
     weighted: bool,
 }
 
@@ -167,6 +193,7 @@ impl InputResources {
     ) -> Vec<(ResourceId, Usage)> {
         use LightingStage::*;
         let layout = self.layout;
+        let screen_overlay = stage == self.overlay_stage && layout.has_overlay();
         let (uniform, flat, materials, layer) = match stage {
             Shadow | LocalShadow | Surface => (true, true, layout.includes(SOLID_MATERIAL), false),
             Shade if mode == LightingTemporal::Off => (
@@ -185,8 +212,8 @@ impl InputResources {
                 layout.includes(BLENDED_MATERIAL),
                 layout.includes(WORLD_LAYERS),
             ),
-            ToneMap => (true, false, false, layout.includes(OVERLAY) && !self.fxaa),
-            Fxaa if layout.includes(OVERLAY) => (true, false, false, true),
+            ToneMap => (true, false, false, screen_overlay),
+            Fxaa | AsciiOverlay if screen_overlay => (true, false, false, true),
             Bloom => (true, false, false, false),
             WeightedAccumulation => (true, false, false, false),
             _ => (false, false, false, false),
@@ -259,6 +286,9 @@ impl TemporalResources {
             let resident = !inputs.includes(WRITE_INDEXED_HISTORY);
             return Self {
                 settings,
+                flat_motion: inputs
+                    .streams_velocity()
+                    .then(|| upload("HDR flat motion vertices", None)),
                 indexed_clip: Some(upload(
                     "previous HDR camera",
                     resident.then_some(Usage::Uniform),
@@ -292,6 +322,7 @@ impl TemporalResources {
             reads.extend(self.settings.map(|id| (id, Usage::Uniform)));
             reads.extend(self.indexed_clip.map(|id| (id, Usage::Uniform)));
             reads.extend(self.indexed_poses.map(|id| (id, Usage::StorageRead)));
+            reads.extend(self.flat_motion.map(|id| (id, Usage::Vertex)));
         } else if stage == LightingStage::TemporalResolve {
             reads.extend(self.settings.map(|id| (id, Usage::Uniform)));
         } else if stage == LightingStage::MotionReproject {

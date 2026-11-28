@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::{Document, Item, Rect, Ui, WidgetId};
 
 const ROW_PIXELS: f32 = 28.0;
-const BAR_WIDTH: f32 = 8.0;
+pub(crate) const BAR_WIDTH: f32 = 8.0;
 
 pub struct ScrollPanel {
     pub viewport: Rect,
@@ -19,12 +19,23 @@ impl ScrollPanel {
         }
         let length = self.track.size()[1];
         let page = length / scale;
-        let height = (length * page / (page + self.maximum)).max((8.0 * scale).min(length));
-        let top = self.track.min[1] + (length - height) * self.offset / self.maximum;
-        Some(Rect {
-            min: [self.track.min[0], top],
-            max: [self.track.max[0], top + height],
-        })
+        Some(thumb_rect(
+            self.track,
+            page,
+            self.maximum,
+            self.offset,
+            scale,
+        ))
+    }
+}
+
+pub(crate) fn thumb_rect(track: Rect, page: f32, maximum: f32, offset: f32, scale: f32) -> Rect {
+    let length = track.size()[1];
+    let height = (length * page / (page + maximum)).max((8.0 * scale).min(length));
+    let top = track.min[1] + (length - height) * offset / maximum;
+    Rect {
+        min: [track.min[0], top],
+        max: [track.max[0], top + height],
     }
 }
 
@@ -307,7 +318,14 @@ impl Ui {
             return;
         };
         let mut cursor = self.index.scroll_parent(item.node_index);
-        let mut bounds = item.rect;
+        let mut bounds = self
+            .lists
+            .item_view(&item, &self.document.nodes[item.node_index])
+            .and_then(|rows| {
+                let slot = rows.active.checked_sub(rows.first)?;
+                (slot < rows.visible.len()).then(|| rows.row_bounds(slot))
+            })
+            .unwrap_or(item.rect);
         let scale = self.scale();
         let mut changed = false;
         while let Some(panel) = cursor {

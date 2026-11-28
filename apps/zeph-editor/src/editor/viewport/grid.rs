@@ -136,6 +136,15 @@ fn for_grid_lines(
     }
 }
 
+pub(super) fn screen_segment(rect: Rect, clip: DMat4, from: DVec3, to: DVec3) -> Option<[Pos2; 2]> {
+    Some(project_segment(clip, from, to)?.map(|ndc| {
+        Pos2::new(
+            rect.left() + (ndc.x as f32 * 0.5 + 0.5) * rect.width(),
+            rect.top() + (0.5 - ndc.y as f32 * 0.5) * rect.height(),
+        )
+    }))
+}
+
 fn project_segment(clip: DMat4, from: DVec3, to: DVec3) -> Option<[DVec2; 2]> {
     let from = clip * from.extend(1.0);
     let to = clip * to.extend(1.0);

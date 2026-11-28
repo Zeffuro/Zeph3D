@@ -1,8 +1,11 @@
+mod camera_obstacle;
 mod decal;
 mod foliage;
 mod foliage_density;
 mod game;
+mod luau;
 mod references;
+mod wasm;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
@@ -11,7 +14,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+use zeph_asset::AssetId;
 
+use crate::script_properties::{self, MAX_PROPERTIES, OVERRIDE_PREFIX, ScriptValue};
+
+pub use camera_obstacle::CAMERA_OBSTACLE_ID;
 pub use decal::PROJECTED_DECAL_ID;
 pub(crate) use decal::ProjectedDecal;
 pub(crate) use foliage::FoliageWind;
@@ -19,8 +26,11 @@ use foliage_density::FoliageDensity;
 pub use game::{
     GameComponent, GameComponentRegistration, RuntimeComponentSnapshot, register_game_components,
 };
+pub use luau::LUAU_SCRIPT_ID;
 pub use references::SHARED_VISUAL_ID;
+pub(crate) use references::validate_entity_reference_path;
 use references::{SHARED_VISUAL_DESCRIPTOR, SHARED_VISUAL_V1, SharedVisual};
+pub use wasm::WASM_SCRIPT_ID;
 
 pub const VISUAL_OFFSET_ID: &str = "zeph/visual-offset";
 const MAX_ID_BYTES: usize = 96;
@@ -35,6 +45,7 @@ pub enum ComponentValue {
     Bool(bool),
     Number(f32),
     Reference(String),
+    Script(ScriptValue),
     Unset,
 }
 
@@ -100,7 +111,7 @@ const VISUAL_OFFSET_FIELDS: [ComponentField; 4] = [
     axis("z", "Z"),
 ];
 
-static DESCRIPTORS: [ComponentDescriptor; 5] = [
+static DESCRIPTORS: [ComponentDescriptor; 8] = [
     ComponentDescriptor {
         id: VISUAL_OFFSET_ID,
         version: 1,
@@ -110,9 +121,12 @@ static DESCRIPTORS: [ComponentDescriptor; 5] = [
         migrate_from: None,
     },
     SHARED_VISUAL_DESCRIPTOR,
+    camera_obstacle::DESCRIPTOR,
     decal::DESCRIPTOR,
     foliage::DESCRIPTOR,
     foliage_density::DESCRIPTOR,
+    luau::DESCRIPTOR,
+    wasm::DESCRIPTOR,
 ];
 
 pub fn descriptors() -> &'static [ComponentDescriptor] {
@@ -154,9 +168,12 @@ enum DecodedComponent {
     Game,
     VisualOffset([f32; 3]),
     SharedVisual(Arc<SharedVisual>),
+    CameraObstacle(Option<glam::Vec3>),
     ProjectedDecal(Arc<ProjectedDecal>),
     FoliageWind(FoliageWind),
     FoliageDensity(FoliageDensity),
+    Luau(Arc<luau::Binding>),
+    Wasm(Arc<wasm::Binding>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -358,6 +375,14 @@ impl<'de> Deserialize<'de> for ComponentSet {
 }
 
 impl ComponentSet {
+    pub(crate) fn script_property_assets(&self) -> impl Iterator<Item = &AssetId> {
+        self.0.iter().flat_map(|record| match &record.decoded {
+            DecodedComponent::Luau(binding) => binding.property_assets.as_slice(),
+            DecodedComponent::Wasm(binding) => binding.property_assets.as_slice(),
+            _ => &[],
+        })
+    }
+
     pub(crate) fn game_components(&self) -> impl Iterator<Item = &ComponentRecord> {
         self.iter()
             .filter(|record| record.decoded == DecodedComponent::Game)
@@ -393,6 +418,22 @@ impl ComponentSet {
     }
 
     pub fn validate_runtime(&self) -> Result<()> {
+        #[cfg(not(feature = "luau"))]
+        if self
+            .get(LUAU_SCRIPT_ID)
+            .is_some_and(ComponentRecord::required)
+            && let Some((source, _)) = self.active_luau()
+        {
+            bail!("script {source} requires a Luau-enabled build");
+        }
+        #[cfg(not(feature = "wasm"))]
+        if self
+            .get(WASM_SCRIPT_ID)
+            .is_some_and(ComponentRecord::required)
+            && let Some(source) = self.active_wasm()
+        {
+            bail!("Rust Script {source} requires a Wasm-enabled build");
+        }
         for record in self.iter() {
             if record.required() && record.decoded == DecodedComponent::Opaque {
                 bail!(
@@ -469,10 +510,15 @@ impl ComponentSet {
                 record.version()
             )
         })?;
+        let script_namespace = match id {
+            LUAU_SCRIPT_ID => Some("script"),
+            WASM_SCRIPT_ID => Some("plugin"),
+            _ => None,
+        };
+        let max_edits = schema.fields.len() + script_namespace.map_or(0, |_| MAX_PROPERTIES);
         ensure!(
-            edits.len() != 0 && edits.len() <= schema.fields.len(),
-            "component {id:?} expects 1 to {} field edits",
-            schema.fields.len()
+            edits.len() != 0 && edits.len() <= max_edits,
+            "component {id:?} expects 1 to {max_edits} field edits"
         );
         let mut seen = (edits.len() > 1).then(HashSet::new);
         let mut authored = None;
@@ -482,31 +528,39 @@ impl ComponentSet {
                 seen.as_mut().is_none_or(|seen| seen.insert(field_id)),
                 "component {id:?} edits field {field_id:?} more than once"
             );
-            let field = schema
-                .fields
-                .iter()
-                .find(|field| field.id == field_id)
-                .with_context(|| format!("unknown field {requested:?} on component {id:?}"))?;
-            let replacement = if let Some(value) = value {
-                ensure!(
-                    !matches!(value, ComponentValue::Number(number) if !number.is_finite()),
-                    "component {id:?}: field {field_id:?} must have a finite value"
-                );
-                let json = serde_json::to_value(value)?;
-                field
-                    .decode(&json)
-                    .map_err(|error| anyhow::anyhow!("component {id:?}: {error}"))?;
-                if matches!(value, ComponentValue::Unset) {
-                    None
-                } else if record.field(field) == *value {
-                    continue;
-                } else {
-                    Some(json)
+            let json = value
+                .map(|value| {
+                    ensure!(
+                        !matches!(value, ComponentValue::Number(number) if !number.is_finite()),
+                        "component {id:?}: field {field_id:?} must have a finite value"
+                    );
+                    Ok::<_, anyhow::Error>(serde_json::to_value(value)?)
+                })
+                .transpose()?;
+            if field_id.starts_with(OVERRIDE_PREFIX)
+                && let Some(namespace) = script_namespace
+            {
+                script_properties::validate_override_key(field_id, namespace)?;
+                if let Some(value) = &json {
+                    script_properties::decode_value(value)?;
                 }
             } else {
-                None
-            };
-            if replacement.is_none() && !record.has_authored_field(field_id) {
+                let field = schema
+                    .fields
+                    .iter()
+                    .find(|field| field.id == field_id)
+                    .with_context(|| format!("unknown field {requested:?} on component {id:?}"))?;
+                if let (Some(value), Some(json)) = (value, &json) {
+                    field
+                        .decode(json)
+                        .map_err(|error| anyhow::anyhow!("component {id:?}: {error}"))?;
+                    if !matches!(value, ComponentValue::Unset) && record.field(field) == *value {
+                        continue;
+                    }
+                }
+            }
+            let replacement = json.filter(|value| !value.is_null());
+            if record.fields().get(field_id) == replacement.as_ref() {
                 continue;
             }
             let draft = authored.get_or_insert_with(|| (*record.authored).clone());
@@ -547,6 +601,21 @@ impl ComponentSet {
             })
             .unwrap_or([0.0; 3])
     }
+}
+
+fn decode_script_override_asset(
+    id: &str,
+    value: &Value,
+    script_namespace: &str,
+) -> Result<Option<AssetId>> {
+    let decode = || -> Result<Option<AssetId>> {
+        script_properties::validate_override_key(id, script_namespace)?;
+        match script_properties::decode_value(value)? {
+            ComponentValue::Script(ScriptValue::Asset(asset)) => Ok(asset),
+            _ => Ok(None),
+        }
+    };
+    decode().with_context(|| format!("script property {id:?}"))
 }
 
 pub(crate) use game::{attach_game_component, inspect_game_components};

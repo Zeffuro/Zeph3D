@@ -5,7 +5,10 @@ use eframe::egui;
 use serde::Serialize;
 use zeph_render::EntityScene;
 
-use super::{assets::AssetBrowser, entities::EntityEditor};
+use super::{
+    assets::AssetBrowser,
+    entities::{EntityEditor, HierarchyAction},
+};
 
 mod allocation;
 
@@ -33,7 +36,10 @@ impl Panel {
         egui::CentralPanel::default().show(ui, |ui| match self {
             Self::Hierarchy(fixture) => {
                 let (editor, scene) = fixture.as_mut();
-                assert!(editor.browser(ui, FIXTURE_SCENE, scene).is_none());
+                assert!(matches!(
+                    editor.browser(ui, FIXTURE_SCENE, scene, Default::default()),
+                    Some(HierarchyAction::SelectionChanged) | None
+                ));
             }
             Self::Assets(browser) => browser.show(ui),
         });

@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Vec3};
 use zeph_asset::{MeshSidedness, MeshVertex, SkinAsset};
-use zeph_rhi::{Extent, LightingVertex};
+use zeph_rhi::{Extent, LightingVertex, MAX_LIGHTING_VERTICES};
 use zeph_scene::Visual;
 
 use crate::{
@@ -19,6 +19,81 @@ use crate::presenter::{
 };
 
 impl SceneRenderer {
+    pub(in crate::presenter) fn append_indexed_avatar(
+        &mut self,
+        project: &Project,
+        extent: Extent,
+        camera: View,
+        terrain_count: usize,
+        mut motion: Option<&mut MotionHistory>,
+    ) -> Result<()> {
+        let lighting = self
+            .lighting
+            .as_mut()
+            .context("missing indexed HDR lighting")?;
+        lighting.vertices.truncate(terrain_count);
+        if let Some(history) = &mut motion {
+            history.begin_hdr_view(
+                extent,
+                camera,
+                source_id(&self.motion_source),
+                source_id(&project.motion_source),
+            );
+            history.record_hdr_terrain(&lighting.vertices);
+        }
+        let runtime = self
+            .runtime
+            .as_ref()
+            .context("missing indexed entity world")?;
+        let Some(instance) = runtime.with_render_world(|world| {
+            world
+                .instances()
+                .iter()
+                .find(|instance| instance.visual == Visual::Skinned)
+                .copied()
+        }) else {
+            return Ok(());
+        };
+        let avatar = self.avatar.as_ref().context("missing indexed avatar")?;
+        let draw = self
+            .skinning
+            .as_mut()
+            .context("missing indexed avatar sampler")?;
+        let (sample, model) = avatar.pose(self.character.as_deref(), instance.transform);
+        draw.append_hdr(
+            &avatar.asset,
+            sample,
+            model,
+            (&mut lighting.vertices, &mut lighting.material_mesh),
+            motion.as_deref_mut().map(MotionHistory::hdr_corners),
+        )?;
+        ensure!(
+            lighting.vertices.len() <= MAX_LIGHTING_VERTICES,
+            "indexed avatar and terrain exceed the lighting vertex limit"
+        );
+        if let Some(authored) = &mut self.authored_geometry {
+            authored.append_hdr(
+                instance.entity,
+                terrain_count..lighting.vertices.len(),
+                0..0,
+            );
+        }
+        if let Some(history) = motion {
+            history.record_hdr(
+                instance.entity,
+                MotionSource::from_visual(
+                    instance.visual,
+                    &project.scenes[self.scene],
+                    &[],
+                    Some(&avatar.asset),
+                ),
+                (terrain_count, 0),
+                (&lighting.vertices, &[]),
+            );
+        }
+        Ok(())
+    }
+
     pub(in crate::presenter) fn frame_skinned_hdr(
         &mut self,
         project: &Project,

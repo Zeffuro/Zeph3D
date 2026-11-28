@@ -4,36 +4,16 @@ use anyhow::Result;
 use zeph_render::{
     Project,
     settings::{
-        Capabilities, Category, FoliageDensityMode, Resolution, ResolvedSettings, SceneEffect,
-        SettingId, SettingsPatch, Upscaling, WindowMode,
+        Capabilities, Category, DlssModel, FoliageDensityMode, FrameGeneration, FrameLimit,
+        GraphicsPreset, RenderScale, Resolution, ResolvedSettings, SceneEffect, SettingId,
+        SettingsPatch, SettingsUiAction, Upscaling, VSync, WindowMode,
     },
 };
-use zeph_rhi::AntiAliasing;
+use zeph_rhi::{AntiAliasing, ReflexMode};
 use zeph_ui::{Layer, menu::Menu};
 
-use super::Screen;
+use super::{Screen, graphics};
 use crate::args::Args;
-
-pub(super) const DISPLAY: u16 = 1;
-pub(super) const GRAPHICS: u16 = 2;
-pub(super) const RESET_CATEGORY: u16 = 3;
-pub(super) const RESET_ALL: u16 = 4;
-pub(super) const APPLY: u16 = 5;
-pub(super) const KEEP: u16 = 6;
-pub(super) const REVERT: u16 = 7;
-pub(super) fn setting(action: u16) -> Option<SettingId> {
-    Some(match action {
-        16 => SettingId::WindowMode,
-        17 => SettingId::Resolution,
-        18 => SettingId::AntiAliasing,
-        19 => SettingId::AmbientOcclusion,
-        20 => SettingId::Fog,
-        21 => SettingId::Bloom,
-        22 => SettingId::FoliageDensity,
-        23 => SettingId::Upscaling,
-        _ => return None,
-    })
-}
 
 fn unavailable(
     id: SettingId,
@@ -44,10 +24,23 @@ fn unavailable(
     if overridden(id, &args.launch_settings) {
         return Some("From CLI");
     }
+    if args.launch_preset == GraphicsPreset::EngineDefaults
+        || (args.launch_preset == GraphicsPreset::Highest
+            && overridden(id, &SettingsPatch::default().highest_graphics()))
+    {
+        return Some("From launch preset");
+    }
     if id == SettingId::Resolution && settings.window_mode.value == WindowMode::Borderless {
         return Some("Uses monitor size");
     }
-    if id != SettingId::AntiAliasing {
+    if !matches!(
+        id,
+        SettingId::AntiAliasing
+            | SettingId::Upscaling
+            | SettingId::RenderScale
+            | SettingId::Reflex
+            | SettingId::FrameGeneration
+    ) {
         return id.unavailable(settings, caps).map(|reason| match id {
             SettingId::AmbientOcclusion | SettingId::Fog | SettingId::Bloom => "None in this scene",
             _ => reason,
@@ -64,8 +57,15 @@ fn overridden(id: SettingId, patch: &SettingsPatch) -> bool {
         SettingId::AmbientOcclusion => patch.ambient_occlusion.is_some(),
         SettingId::Fog => patch.fog.is_some(),
         SettingId::Bloom => patch.bloom.is_some(),
+        SettingId::Shadows => patch.shadows.is_some(),
         SettingId::FoliageDensity => patch.foliage_density.is_some(),
         SettingId::Upscaling => patch.upscaling.is_some(),
+        SettingId::RenderScale => patch.render_scale.is_some(),
+        SettingId::DlssModel => patch.dlss_model.is_some(),
+        SettingId::Reflex => patch.reflex.is_some(),
+        SettingId::FrameGeneration => patch.frame_generation.is_some(),
+        SettingId::FrameLimit => patch.frame_limit.is_some(),
+        SettingId::VSync => patch.vsync.is_some(),
     }
 }
 
@@ -86,10 +86,71 @@ impl Screen {
             windowed: true,
             taa: args.can_request_taa(),
             msaa4x: self.msaa4x.is_some_and(|(_, supported)| supported),
-            dlss: self.scene_capabilities.dlss && args.can_request_upscaling(),
-            fsr: self.scene_capabilities.fsr && args.can_request_upscaling(),
             ..self.scene_capabilities
         }
+    }
+
+    fn graphics_unavailable(
+        &self,
+        id: SettingId,
+        settings: ResolvedSettings,
+    ) -> Option<&'static str> {
+        let availability = self.availability.unwrap_or_default();
+        match id {
+            SettingId::Upscaling if settings.upscaling.value == Upscaling::FsrQuality => {
+                availability.fsr(self.scene_capabilities.fsr)
+            }
+            SettingId::Upscaling if settings.upscaling.value.is_xess() => {
+                availability.xess(self.scene_capabilities.xess)
+            }
+            SettingId::Upscaling
+                if matches!(
+                    settings.upscaling.value,
+                    Upscaling::DlssBalanced | Upscaling::DlssPerformance
+                ) =>
+            {
+                availability.dlss_options(self.scene_capabilities.dlss)
+            }
+            SettingId::Upscaling
+                if settings.upscaling.value == Upscaling::Off
+                    && self.upscaling_choices().count() > 1 =>
+            {
+                None
+            }
+            SettingId::Upscaling => availability.dlss(self.scene_capabilities.dlss),
+            SettingId::RenderScale if settings.upscaling.value.is_xess() => {
+                availability.xess(self.scene_capabilities.xess)
+            }
+            SettingId::RenderScale | SettingId::DlssModel if settings.upscaling.value.is_dlss() => {
+                availability.dlss_options(self.scene_capabilities.dlss)
+            }
+            SettingId::RenderScale => Some("Requires DLSS or XeSS"),
+            SettingId::DlssModel => Some("Requires DLSS"),
+            SettingId::Reflex => availability.reflex(),
+            SettingId::FrameGeneration => {
+                availability.frame_generation(settings, self.scene_capabilities.dlss)
+            }
+            SettingId::VSync => self.graphics.vsync_off_unavailable(),
+            _ => None,
+        }
+    }
+
+    fn upscaling_choices(&self) -> impl Iterator<Item = Upscaling> {
+        let availability = self.availability.unwrap_or_default();
+        Upscaling::DLSS
+            .into_iter()
+            .chain([Upscaling::FsrQuality])
+            .chain(Upscaling::XESS)
+            .chain([Upscaling::Off])
+            .filter(move |choice| match choice {
+                Upscaling::DlssQuality => availability.dlss(self.scene_capabilities.dlss).is_none(),
+                Upscaling::DlssBalanced | Upscaling::DlssPerformance => availability
+                    .dlss_options(self.scene_capabilities.dlss)
+                    .is_none(),
+                Upscaling::FsrQuality => availability.fsr(self.scene_capabilities.fsr).is_none(),
+                Upscaling::Off => true,
+                _ => availability.xess(self.scene_capabilities.xess).is_none(),
+            })
     }
 
     pub(super) fn reset(&mut self, args: &Args, category: Option<Category>) {
@@ -106,8 +167,15 @@ impl Screen {
                 SettingId::AmbientOcclusion => self.draft.ambient_occlusion = None,
                 SettingId::Fog => self.draft.fog = None,
                 SettingId::Bloom => self.draft.bloom = None,
+                SettingId::Shadows => self.draft.shadows = None,
                 SettingId::FoliageDensity => self.draft.foliage_density = None,
                 SettingId::Upscaling => self.draft.upscaling = None,
+                SettingId::RenderScale => self.draft.render_scale = None,
+                SettingId::DlssModel => self.draft.dlss_model = None,
+                SettingId::Reflex => self.draft.reflex = None,
+                SettingId::FrameGeneration => self.draft.frame_generation = None,
+                SettingId::FrameLimit => self.draft.frame_limit = None,
+                SettingId::VSync => self.draft.vsync = None,
             }
         }
         self.status.clear();
@@ -119,6 +187,7 @@ impl Screen {
         if unavailable(id, args, &resolved, caps).is_some() {
             return;
         }
+        let graphics_unavailable = self.graphics_unavailable(id, resolved).is_some();
         let effects = [SceneEffect::Off, SceneEffect::Authored];
         match id {
             SettingId::WindowMode => {
@@ -148,6 +217,7 @@ impl Screen {
             }
             SettingId::Fog => self.draft.fog = next(self.draft.fog, &effects),
             SettingId::Bloom => self.draft.bloom = next(self.draft.bloom, &effects),
+            SettingId::Shadows => self.draft.shadows = next(self.draft.shadows, &effects),
             SettingId::FoliageDensity => {
                 self.draft.foliage_density = next(
                     self.draft.foliage_density,
@@ -155,17 +225,64 @@ impl Screen {
                 );
             }
             SettingId::Upscaling => {
-                let choices: &[Upscaling] = match (caps.dlss, caps.fsr) {
-                    (true, true) => &[
-                        Upscaling::DlssQuality,
-                        Upscaling::FsrQuality,
-                        Upscaling::Off,
-                    ],
-                    (true, false) => &[Upscaling::DlssQuality, Upscaling::Off],
-                    (false, true) => &[Upscaling::FsrQuality, Upscaling::Off],
-                    (false, false) => &[Upscaling::Off],
+                let choices = self.upscaling_choices().collect::<Vec<_>>();
+                self.draft.upscaling = if choices.contains(&resolved.upscaling.value) {
+                    next(self.draft.upscaling, &choices)
+                } else {
+                    Some(Upscaling::Off)
                 };
-                self.draft.upscaling = next(self.draft.upscaling, choices);
+            }
+            SettingId::RenderScale if graphics_unavailable => return,
+            SettingId::RenderScale => {
+                let percent = resolved.render_scale.value.percent().unwrap_or(0);
+                let next = [50, 59, 67, 75, 85, 100]
+                    .into_iter()
+                    .find(|&choice| choice > percent);
+                self.draft.render_scale = Some(next.map_or(RenderScale::RECOMMENDED, |percent| {
+                    RenderScale::from_percent(percent).unwrap()
+                }));
+            }
+            SettingId::DlssModel if graphics_unavailable => return,
+            SettingId::DlssModel => {
+                self.draft.dlss_model = Some(
+                    next(Some(resolved.dlss_model.value), &DlssModel::ALL).unwrap_or_default(),
+                );
+            }
+            SettingId::Reflex => {
+                self.draft.reflex = if graphics_unavailable {
+                    Some(ReflexMode::Off)
+                } else {
+                    next(
+                        self.draft.reflex,
+                        &[ReflexMode::On, ReflexMode::Boost, ReflexMode::Off],
+                    )
+                };
+            }
+            SettingId::FrameGeneration => {
+                self.draft.frame_generation = if graphics_unavailable {
+                    Some(FrameGeneration::Off)
+                } else {
+                    next(
+                        self.draft.frame_generation,
+                        &[FrameGeneration::On, FrameGeneration::Off],
+                    )
+                };
+            }
+            SettingId::FrameLimit => {
+                let current = resolved.frame_limit.value;
+                let choices = FrameLimit::ALL;
+                let index = choices
+                    .iter()
+                    .position(|choice| *choice == current)
+                    .unwrap();
+                self.draft.frame_limit = Some(choices[(index + 1) % choices.len()]);
+            }
+            SettingId::VSync => {
+                self.draft.vsync = match resolved.vsync.value {
+                    VSync::Off => Some(VSync::On),
+                    VSync::On if !graphics_unavailable => Some(VSync::Off),
+                    VSync::On => return,
+                };
             }
         }
         self.status.clear();
@@ -184,33 +301,74 @@ impl Screen {
         }
         let values = args.settings_for_user(project, &self.draft);
         let caps = self.capabilities(args);
-        let mut detail = "Select a setting to change its value";
+        let mut detail = "";
+        let actual_mode = args.window_mode();
         for &(widget, action) in &self.widgets {
-            if let Some(id) = setting(action) {
+            if let SettingsUiAction::Change(id) = action {
                 let metadata = id.metadata();
                 menu.set_hidden(widget, metadata.category != self.category)?;
-                let reason = unavailable(id, args, &values, caps);
-                menu.set_disabled(widget, reason.is_some())?;
+                let locked = unavailable(id, args, &values, caps);
+                let unavailable = self.graphics_unavailable(id, values);
+                let disabled = locked.is_some()
+                    || unavailable.is_some()
+                        && match id {
+                            SettingId::Upscaling => {
+                                values.upscaling.value == Upscaling::Off
+                                    && self.upscaling_choices().count() == 1
+                            }
+                            SettingId::RenderScale | SettingId::DlssModel => true,
+                            SettingId::Reflex => values.reflex.value == ReflexMode::Off,
+                            SettingId::FrameGeneration => {
+                                values.frame_generation.value == FrameGeneration::Off
+                            }
+                            SettingId::VSync => values.vsync.value == VSync::On,
+                            _ => false,
+                        };
+                menu.set_disabled(widget, disabled)?;
                 let mut value = value_text(id, values);
-                if id == SettingId::AntiAliasing && values.anti_aliasing.value != self.effective_aa
-                {
-                    value.push_str(&format!(
-                        " / {} active",
-                        self.effective_aa.as_str().to_ascii_uppercase()
-                    ));
+                let active = self.graphics.active(id, actual_mode);
+                let changed_active = active.as_ref().filter(|active| **active != value);
+                if let Some(active) = changed_active {
+                    value.push_str(&format!(" / {active}"));
                 }
-                if id == SettingId::Upscaling && values.upscaling.value != self.effective_upscaling
-                {
-                    value.push_str(&format!(" / {} active", self.effective_upscaling.label()));
-                }
+                let relaunch = args
+                    .startup_settings()
+                    .is_some_and(|startup| graphics::needs_relaunch(id, startup, values));
+                let inactive = self.graphics.inactive_reason(id, values);
+                let reason = locked
+                    .or(unavailable)
+                    .or(relaunch.then_some("Relaunch"))
+                    .or(inactive);
+                let short_reason = match reason {
+                    Some(
+                        "Suspended for this menu"
+                        | "Last gameplay frame added no frames"
+                        | "Awaiting eligible gameplay",
+                    ) => None,
+                    Some("Runtime or adapter failed initialization") => Some("Could not start"),
+                    Some("Needs a perspective HDR view" | "Needs a perspective HDR scene") => {
+                        Some("Needs HDR view")
+                    }
+                    Some("Frame Generation runtime missing" | "Reflex runtime missing") => {
+                        Some("Runtime missing")
+                    }
+                    Some("Immediate presentation unavailable") => Some("Off unavailable"),
+                    Some("Streamline requires VSync") => Some("Required by Streamline"),
+                    reason => reason,
+                };
                 let title = metadata.label;
-                let label = if let Some(reason) = reason {
-                    if overridden(id, &args.launch_settings) {
+                let label = if let Some(reason) =
+                    short_reason.filter(|reason| changed_active.is_none() || *reason == "Relaunch")
+                {
+                    if active.is_some()
+                        || matches!(id, SettingId::RenderScale | SettingId::DlssModel)
+                        || overridden(id, &args.launch_settings)
+                    {
                         format!("{title}: {value} ({reason})")
                     } else {
                         format!("{title}: {reason}")
                     }
-                } else if !overridden(id, &self.draft) {
+                } else if changed_active.is_none() && !overridden(id, &self.draft) {
                     format!("{title}: {value} (default)")
                 } else {
                     format!("{title}: {value}")
@@ -219,7 +377,7 @@ impl Screen {
                 if menu.ui().focus() == Some(widget) {
                     detail = reason.unwrap_or(metadata.help);
                 }
-            } else if action == KEEP {
+            } else if action == SettingsUiAction::Keep {
                 menu.set_disabled(
                     widget,
                     !self
@@ -227,11 +385,11 @@ impl Screen {
                         .as_ref()
                         .is_some_and(|trial| trial.presented.is_some()),
                 )?;
-            } else if action == APPLY {
+            } else if action == SettingsUiAction::Apply {
                 menu.set_disabled(widget, self.draft == args.user_settings)?;
-            } else if action == DISPLAY || action == GRAPHICS {
-                let active = (action == DISPLAY) == (self.category == Category::Display);
-                let name = if action == DISPLAY {
+            } else if let SettingsUiAction::Category(category) = action {
+                let active = category == self.category;
+                let name = if category == Category::Display {
                     "Display"
                 } else {
                     "Graphics"
@@ -299,8 +457,15 @@ fn value_text(id: SettingId, values: ResolvedSettings) -> String {
         SettingId::AmbientOcclusion => effect(values.ambient_occlusion.value).into(),
         SettingId::Fog => effect(values.fog.value).into(),
         SettingId::Bloom => effect(values.bloom.value).into(),
+        SettingId::Shadows => effect(values.shadows.value).into(),
         SettingId::FoliageDensity => values.foliage_density.value.label().into(),
         SettingId::Upscaling => values.upscaling.value.label().into(),
+        SettingId::RenderScale => values.render_scale.value.label(),
+        SettingId::DlssModel => values.dlss_model.value.label().into(),
+        SettingId::Reflex => graphics::reflex_label(values.reflex.value).into(),
+        SettingId::FrameGeneration => values.frame_generation.value.label().into(),
+        SettingId::FrameLimit => values.frame_limit.value.label().into(),
+        SettingId::VSync => values.vsync.value.label().into(),
     }
 }
 

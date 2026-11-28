@@ -3,11 +3,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, ensure};
 use eframe::egui;
 use serde::Serialize;
+use zeph_render::Project;
 use zeph_render::components::{
     ComponentFieldEdits, ComponentRecord, descriptor as component_schema,
 };
 
-pub const API_VERSION: u32 = 1;
+mod panel_id;
+pub use panel_id::PanelId;
+
+pub const API_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,13 +55,52 @@ pub struct ComponentWidgetContext<'a> {
 pub type DrawComponentWidget =
     fn(&mut egui::Ui, ComponentWidgetContext<'_>) -> Option<ComponentFieldEdits>;
 
+pub struct PanelContext<'a> {
+    pub project: &'a Project,
+    pub scene: &'a str,
+    pub selected_entity: Option<&'a str>,
+    pub action: &'a dyn Fn(&str) -> Option<PanelAction>,
+}
+
+pub struct PanelAction {
+    pub label: &'static str,
+    pub unavailable: Option<&'static str>,
+}
+
+impl PanelContext<'_> {
+    pub fn action_button(&self, ui: &mut egui::Ui, id: &str) -> bool {
+        let Some(action) = (self.action)(id) else {
+            return false;
+        };
+        let response = ui.add_enabled(
+            action.unavailable.is_none(),
+            egui::Button::new(action.label),
+        );
+        if let Some(reason) = action.unavailable {
+            response.on_disabled_hover_text(reason);
+            false
+        } else {
+            response.clicked()
+        }
+    }
+}
+
+pub type DrawPanel = fn(&mut egui::Ui, PanelContext<'_>) -> Option<&'static str>;
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContributionRole {
     Action {
         operation: ActionOperation,
     },
-    Panel,
+    Panel {
+        #[serde(skip)]
+        draw: DrawPanel,
+    },
+    DockPanel {
+        #[serde(skip)]
+        draw: DrawPanel,
+    },
     UniformScale {
         entity_prefix: &'static str,
     },
@@ -78,7 +121,7 @@ impl ContributionRole {
     fn capability(self) -> Capability {
         match self {
             Self::Action { .. } => Capability::Action,
-            Self::Panel => Capability::Panel,
+            Self::Panel { .. } | Self::DockPanel { .. } => Capability::Panel,
             Self::UniformScale { .. } | Self::ComponentWidget { .. } => Capability::PropertyEditor,
             Self::GlbMeshImporter => Capability::Importer,
             Self::Recipe { .. } => Capability::Recipe,
@@ -249,6 +292,12 @@ fn validate(descriptors: &[Descriptor]) -> Result<BTreeMap<&'static str, usize>>
                 capabilities.contains(&capability),
                 "contribution {id} requires undeclared capability {capability:?}"
             );
+            if matches!(contribution.role, ContributionRole::DockPanel { .. }) {
+                ensure!(
+                    PanelId::new(id).is_some(),
+                    "dock panel ID {id:?} cannot be stored in a layout"
+                );
+            }
             if let ContributionRole::ComponentWidget {
                 component,
                 schema_version,

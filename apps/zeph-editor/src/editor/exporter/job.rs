@@ -198,12 +198,16 @@ fn execute(
             }
         }
     };
-    zeph_pack::execute(
+    zeph_pack::execute_with_nvidia(
         zeph_pack::Request {
             project_root: root,
             manifest,
             player: &player,
             mode,
+        },
+        zeph_pack::NvidiaExport {
+            policy: snapshot.nvidia,
+            cache: None,
         },
         |progress| shared.advance(progress),
     )

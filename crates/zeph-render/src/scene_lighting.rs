@@ -5,9 +5,8 @@ use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use zeph_asset::AssetId;
 use zeph_rhi::{
-    AoUniform, FogUniform, GradeUniform, HeightFogUniform, LightingFrame, LightingUniforms,
-    LightingVertex, LocalLightUniform, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES,
-    ShadowCascadeUniform,
+    AoUniform, FogUniform, LightingFrame, LightingUniforms, LightingVertex, LocalLightUniform,
+    MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, ShadowCascadeUniform,
 };
 use zeph_scene::{EntityId, Runtime};
 
@@ -16,6 +15,7 @@ use crate::{Geometry, Project, Scene, ViewStyle, materials::View};
 mod ambient_occlusion;
 mod boxes;
 mod cascades;
+mod effects;
 mod grade;
 mod height_fog;
 mod local_lights;
@@ -26,6 +26,7 @@ pub use ambient_occlusion::AmbientOcclusionSettings;
 use boxes::LightingBox;
 pub use cascades::ShadowCascadeSettings;
 use cascades::{CasterBounds, ShadowCascades, sun_up};
+pub use effects::SceneEffects;
 pub use grade::GradeSettings;
 pub use height_fog::HeightFogSettings;
 use local_lights::PreparedLocalLights;
@@ -180,6 +181,20 @@ impl FogSettings {
 }
 
 impl LocalLight {
+    pub fn validate_list(lights: &[Self]) -> Result<()> {
+        validate_local_lights(lights)
+    }
+
+    pub fn attached_world_pose(&self, world_from_anchor: Mat4) -> Option<(Vec3, Option<Vec3>)> {
+        let uniform = local_lights::resolve(self, self.uniform(), world_from_anchor)?;
+        let [x, y, z, _] = uniform.position_range;
+        let [dx, dy, dz, _] = uniform.direction_inner_cos;
+        Some((
+            Vec3::new(x, y, z),
+            self.spot.as_ref().map(|_| Vec3::new(dx, dy, dz)),
+        ))
+    }
+
     pub(super) fn same_authored_value(&self, other: &Self) -> bool {
         self.name == other.name
             && self.attached_to == other.attached_to
@@ -581,12 +596,8 @@ pub(super) struct PreparedLighting {
     sun_intensity: f32,
     sun_direction: Option<Vec3>,
     local_lights: PreparedLocalLights,
-    fog: Option<FogSettings>,
-    height_fog: HeightFogUniform,
+    effects: SceneEffects,
     shadow_cascades: Option<ShadowCascades>,
-    bloom: [f32; 4],
-    grade: GradeUniform,
-    ao: [f32; 4],
     runtime_effects: RuntimeEffects,
 }
 
@@ -595,11 +606,13 @@ struct RuntimeEffects {
     occlusion: crate::settings::SceneEffect,
     fog: crate::settings::SceneEffect,
     bloom: crate::settings::SceneEffect,
+    shadows: crate::settings::SceneEffect,
 }
 
 struct GeometryShadow {
     settings: Option<ShadowCascadeSettings>,
     bounds: CasterBounds,
+    indexed_flat_bounds: Option<[Vec3; 2]>,
 }
 
 impl PreparedLighting {
@@ -656,15 +669,57 @@ impl PreparedLighting {
             Some(GeometryShadow {
                 settings: settings.shadow_cascades.filter(|settings| settings.enabled),
                 bounds: CasterBounds::default(),
+                indexed_flat_bounds: None,
             }),
             entity_id,
         )
     }
 
-    pub(super) fn for_indexed(settings: &HdrSettings, style: ViewStyle, bounds: [Vec3; 2]) -> Self {
-        let mut lighting = Self::for_geometry(settings, style, Vec::new(), |_| None);
-        lighting.geometry_shadow.as_mut().unwrap().bounds = CasterBounds::new(bounds);
+    pub(super) fn for_indexed(
+        settings: &HdrSettings,
+        style: ViewStyle,
+        bounds: [Vec3; 2],
+        flat: Vec<LightingVertex>,
+        entity_id: impl Fn(&str) -> Option<EntityId>,
+    ) -> Self {
+        let mut lighting = Self::for_geometry(settings, style, Vec::new(), entity_id);
+        if let Some(first) = flat.first() {
+            let first = Vec3::from_array(first.position);
+            let bounds = flat.iter().skip(1).fold([first; 2], |[min, max], vertex| {
+                let position = Vec3::from_array(vertex.position);
+                [min.min(position), max.max(position)]
+            });
+            lighting
+                .geometry_shadow
+                .as_mut()
+                .unwrap()
+                .indexed_flat_bounds = Some(bounds);
+        }
+        lighting.vertices = flat;
+        lighting.set_indexed_caster_bounds(bounds);
         lighting
+    }
+
+    pub(super) fn set_indexed_caster_bounds(&mut self, bounds: [Vec3; 2]) {
+        self.set_mixed_indexed_caster_bounds(bounds, self.vertices.len());
+    }
+
+    pub(super) fn set_mixed_indexed_caster_bounds(
+        &mut self,
+        bounds: [Vec3; 2],
+        static_count: usize,
+    ) {
+        let shadow = self.geometry_shadow.as_mut().unwrap();
+        shadow.bounds = CasterBounds::new(
+            bounds
+                .into_iter()
+                .chain(shadow.indexed_flat_bounds.into_iter().flatten())
+                .chain(
+                    self.vertices[static_count..]
+                        .iter()
+                        .map(|vertex| Vec3::from_array(vertex.position)),
+                ),
+        );
     }
 
     fn from_settings(
@@ -703,27 +758,21 @@ impl PreparedLighting {
             local_lights,
             runtime_effects: RuntimeEffects::default(),
             shadow_cascades,
-            fog: settings.fog.filter(|fog| fog.enabled && fog.strength > 0.0),
-            height_fog: settings
-                .height_fog
-                .filter(|fog| fog.enabled && fog.density > 0.0)
-                .map(HeightFogSettings::uniform)
-                .unwrap_or_default(),
-            bloom: settings
-                .bloom
-                .filter(|bloom| bloom.enabled)
-                .map_or([0.0; 4], |bloom| {
-                    [bloom.threshold, bloom.intensity, 0.0, 0.0]
-                }),
-            grade: settings
-                .grade
-                .map(GradeSettings::uniform)
-                .unwrap_or_default(),
-            ao: settings
-                .ambient_occlusion
-                .filter(|ao| ao.enabled)
-                .map_or([0.0; 4], |ao| [ao.radius, ao.intensity, 0.0, 0.0]),
+            effects: SceneEffects::from_settings(settings),
         }
+    }
+
+    pub(super) fn set_effect_preview(
+        &mut self,
+        authored: SceneEffects,
+        draft: SceneEffects,
+    ) -> bool {
+        let next = draft.validated_or(authored);
+        if self.effects == next {
+            return false;
+        }
+        self.effects = next;
+        true
     }
 
     pub(super) fn prepare_environment(&mut self, project: &Project) -> Result<()> {
@@ -773,6 +822,7 @@ impl PreparedLighting {
             occlusion: settings.ambient_occlusion.value,
             fog: settings.fog.value,
             bloom: settings.bloom.value,
+            shadows: settings.shadows.value,
         };
         if self.runtime_effects == effects {
             return false;
@@ -785,6 +835,13 @@ impl PreparedLighting {
         use crate::settings::SceneEffect::Authored;
 
         let packed = &self.local_lights.packed;
+        let shadows = self.runtime_effects.shadows == Authored;
+        let mut local_lights = packed.lights;
+        if !shadows {
+            for light in &mut local_lights[..packed.count as usize] {
+                light.cone[2] = 0.0;
+            }
+        }
         let (environment, environment_irradiance) = self.environment.uniforms();
         let sun_time = if self.geometry_shadow.is_some() {
             0.0
@@ -829,32 +886,50 @@ impl PreparedLighting {
                     .to_array(),
                 sun: sun.extend(self.sun_intensity).to_array(),
                 settings: [self.exposure_ev, environment, self.view.code(), 0.0],
-                local_light_count: [packed.count, 0, 0, 0],
-                local_lights: packed.lights,
+                local_light_count: [packed.count, u32::from(!shadows), 0, 0],
+                local_lights,
                 fog: self
+                    .effects
                     .fog
-                    .filter(|_| self.runtime_effects.fog == Authored)
+                    .filter(|fog| {
+                        fog.enabled && fog.strength > 0.0 && self.runtime_effects.fog == Authored
+                    })
                     .map(|fog| fog.uniform(camera))
                     .unwrap_or_default(),
-                bloom: if self.runtime_effects.bloom == Authored {
-                    self.bloom
-                } else {
-                    [0.0; 4]
-                },
-                grade: self.grade,
-                ao: if self.runtime_effects.occlusion == Authored {
-                    AoUniform { settings: self.ao }
-                } else {
-                    AoUniform::default()
+                bloom: self
+                    .effects
+                    .bloom
+                    .filter(|bloom| bloom.enabled && self.runtime_effects.bloom == Authored)
+                    .map_or([0.0; 4], |bloom| {
+                        [bloom.threshold, bloom.intensity, 0.0, 0.0]
+                    }),
+                grade: self
+                    .effects
+                    .grade
+                    .map(GradeSettings::uniform)
+                    .unwrap_or_default(),
+                ao: AoUniform {
+                    settings: self
+                        .effects
+                        .ambient_occlusion
+                        .filter(|ao| ao.enabled && self.runtime_effects.occlusion == Authored)
+                        .map_or([0.0; 4], |ao| [ao.radius, ao.intensity, 0.0, 0.0]),
                 },
                 view_depth: camera.view_depth.to_array(),
-                height_fog: if self.runtime_effects.fog == Authored {
-                    self.height_fog
-                } else {
-                    HeightFogUniform::default()
-                },
+                height_fog: self
+                    .effects
+                    .height_fog
+                    .filter(|fog| {
+                        fog.enabled && fog.density > 0.0 && self.runtime_effects.fog == Authored
+                    })
+                    .map(HeightFogSettings::uniform)
+                    .unwrap_or_default(),
                 shadow_cascades,
-                local_shadows: packed.shadows,
+                local_shadows: if shadows {
+                    packed.shadows
+                } else {
+                    Default::default()
+                },
                 sky_matrix: [[0.0; 4]; 4],
                 environment_irradiance,
             },

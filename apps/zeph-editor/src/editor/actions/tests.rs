@@ -68,7 +68,7 @@ fn argument_and_widget_dispatch_share_history_and_reject_wrong_actions() -> Resu
     let mut editor =
         Editor::from_session(EditSession::read_manifest(PROJECT)?, Path::new("."), None);
     let original = editor.session.manifest_json()?;
-    assert!(editor.invoke_action(UNDO, None).is_err());
+    editor.invoke_action(UNDO, None)?;
     let action = lookup("set_project_title")?;
     let command = parse_arguments(action, r#"{"title":"Updated"}"#)?;
     assert!(editor.invoke_action(UNDO, Some(command.clone())).is_err());
@@ -81,6 +81,59 @@ fn argument_and_widget_dispatch_share_history_and_reject_wrong_actions() -> Resu
     editor.invoke_action(action.id, Some(command))?;
     assert_eq!(editor.session.manifest_json()?, edited);
     assert!(!editor.session.can_redo());
+    Ok(())
+}
+
+#[test]
+fn editor_undo_and_redo_at_history_limits_leave_the_scene_quiet() -> Result<()> {
+    use zeph_render::editing::EditSession;
+
+    let root = tempfile::tempdir()?;
+    let session = EditSession::read_manifest(&br#"{
+        "version":1,"title":"Project","default_scene":"triangle",
+        "scenes":[{"id":"triangle","title":"Triangle","background":[0,0,0],"geometry":{"type":"triangle"}}]
+    }"#[..])?;
+    let mut editor = Editor::from_session(session, root.path(), None);
+    let original = editor.session.manifest_json()?;
+    let revision = editor.session.revision();
+    editor.restart_preview = None;
+    let context = egui::Context::default();
+    let modifiers = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    for _ in 0..5 {
+        for key in [egui::Key::Z, egui::Key::Y] {
+            let input = egui::RawInput {
+                focused: true,
+                modifiers,
+                events: [true, false]
+                    .map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    })
+                    .to_vec(),
+                ..Default::default()
+            };
+            let _ = context.run_ui(input, |ui| editor.handle_shortcut(ui.ctx()));
+        }
+    }
+    editor.execute(EditCommand::Undo {});
+    editor.execute(EditCommand::Redo {});
+    assert!(editor.error.is_none());
+    assert!(editor.restart_preview.is_none());
+    assert_eq!(editor.session.revision(), revision);
+    assert_eq!(editor.session.manifest_json()?, original);
+    assert!(editor.unavailable(lookup(UNDO)?, true).is_some());
+    assert!(editor.unavailable(lookup(REDO)?, true).is_some());
+    editor.session.begin_transaction()?;
+    assert!(editor.invoke_action(UNDO, None).is_err());
+    assert!(editor.invoke_action(REDO, None).is_err());
+    editor.session.cancel_transaction()?;
     Ok(())
 }
 

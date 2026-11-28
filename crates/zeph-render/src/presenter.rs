@@ -5,8 +5,9 @@ use zeph_rhi::{Draw, Extent, Vertex};
 use zeph_scene::{Runtime, Visual};
 
 use crate::{
-    EditorCamera, Geometry, PickTarget, Project, Projection, colliders, geometry, hybrid,
-    materials, scene_gameplay, scene_plugin, scene_scripted, scene_visibility,
+    AuthoredBatching, EditorCamera, Geometry, PickTarget, Project, Projection, SceneEffects,
+    colliders, geometry, hybrid, materials, scene_gameplay, scene_plugin, scene_scripted,
+    scene_visibility,
 };
 use crate::{
     camera::Camera,
@@ -65,6 +66,13 @@ struct ProjectionCapture {
     view: Option<ViewportProjection>,
 }
 
+#[derive(Clone, Copy)]
+enum FramePose {
+    Interpolated,
+    Current,
+    Sampled,
+}
+
 pub struct SceneRenderer {
     scene: usize,
     motion_source: OnceLock<u64>,
@@ -73,7 +81,9 @@ pub struct SceneRenderer {
     surfaces: MeshSurfaces,
     mesh_lod_samples: Vec<mesh_lod::Sample>,
     draws: Vec<Draw>,
+    overlay_draws: Vec<Draw>,
     elapsed: Duration,
+    sampled_current_pose: bool,
     frame_update_time: Option<Duration>,
     camera: Camera,
     projection_capture: Option<ProjectionCapture>,
@@ -88,7 +98,11 @@ pub struct SceneRenderer {
     animation_events: Option<Box<crate::skinned::EventTrack>>,
     lighting: Option<PreparedLighting>,
     hdr_meshes: Option<HdrMeshes>,
+    authored_batching: Option<AuthoredBatching>,
     authored_indexed: Option<authored_indexed::AuthoredIndexed>,
+    allows_indexed_translation: bool,
+    indexed_deformation_scene: Option<String>,
+    indexed_deformation: Option<authored_indexed::Deformation>,
     mesh_visibility: Option<scene_visibility::MeshBatch>,
     visibility_view: Option<(materials::View, Extent)>,
     input_workshop: Option<crate::input_workshop::Workshop>,
@@ -106,11 +120,19 @@ pub struct SceneRenderer {
 
 impl SceneRenderer {
     pub fn new(project: &Project, scene: usize) -> Result<Self> {
-        Self::build(project, scene, None, true)
+        Self::build(project, scene, None, true, None)
     }
 
     pub fn authored(project: &Project, scene: usize) -> Result<Self> {
-        Self::build(project, scene, None, false)
+        Self::build(project, scene, None, false, None)
+    }
+
+    pub fn rebuild_authored(&self, project: &Project, scene: usize) -> Result<Self> {
+        let previous = self
+            .authored_indexed
+            .as_ref()
+            .filter(|_| self.scene == scene && self.allows_indexed_translation);
+        Self::build(project, scene, None, false, previous)
     }
 
     pub fn preview_entities(
@@ -118,7 +140,7 @@ impl SceneRenderer {
         scene: usize,
         entities: &crate::EntityScene,
     ) -> Result<Self> {
-        Self::build(project, scene, Some(entities), false)
+        Self::build(project, scene, Some(entities), false, None)
     }
 
     fn build(
@@ -126,7 +148,9 @@ impl SceneRenderer {
         scene: usize,
         entities: Option<&crate::EntityScene>,
         play: bool,
+        previous: Option<&authored_indexed::AuthoredIndexed>,
     ) -> Result<Self> {
+        zeph_profile::scope!("Prepare scene renderer");
         let definition = project
             .scenes
             .get(scene)
@@ -160,6 +184,14 @@ impl SceneRenderer {
         } else {
             world::build(definition, project, entities, play)?
         };
+        if let Some((runtime, geometry)) = runtime.as_mut().zip(authored_geometry.as_ref()) {
+            world::attach_camera_tracking(definition, runtime, geometry, entities)?;
+        }
+        if play && runtime.is_none() && !project.game_variables().is_empty() {
+            let mut state = zeph_scene::Runtime::default();
+            state.set_scoped_gameplay_values(Default::default(), project.game_variables())?;
+            runtime = Some(state);
+        }
         let camera = Camera::for_scene(definition);
         let decals = entities
             .or_else(|| definition.entities())
@@ -172,15 +204,44 @@ impl SceneRenderer {
             .map(TerrainMesh::new)
             .transpose()?;
         let runtime_ui = definition
-            .runtime_ui
-            .as_ref()
+            .effective_runtime_ui()
             .map(|root| -> Result<_> {
                 let id = root.document();
-                let document = project
+                let mut document = project
                     .runtime_ui(id)
-                    .with_context(|| format!("missing runtime UI document {id}"))?;
-                let mut ui =
-                    RuntimeUi::new(document.clone(), &project.textures, root.shaped_font())?;
+                    .with_context(|| format!("missing runtime UI document {id}"))?
+                    .clone();
+                if let Some(page) = root.startup_page {
+                    document.startup_layer = page;
+                }
+                let mut ui = RuntimeUi::with_typefaces(
+                    document,
+                    &project.textures,
+                    &project.ui_typefaces,
+                    root.shaped_font(),
+                )?;
+                if play {
+                    if !root.script_widgets.is_empty()
+                        && let Some(runtime) = &mut runtime
+                    {
+                        ui.bind_script_widgets(&root.script_widgets, runtime)?;
+                    }
+                    ui.bind_gameplay_actions(&root.gameplay_actions)?;
+                    if ui.bind_ui_button_actions()? {
+                        runtime
+                            .as_mut()
+                            .context("UI signals require a scene runtime")?
+                            .enable_ui_activations()?;
+                    }
+                    ui.bind_gameplay_visibility(&root.gameplay_visibility, runtime.as_ref());
+                } else if crate::runtime_ui::item_lists::bindings(ui.menu.ui().document())
+                    .next()
+                    .is_some()
+                {
+                    ui.preview_item_lists(
+                        &project.gameplay_variables_for(entities.or_else(|| definition.entities())),
+                    );
+                }
                 if let Some((labels, kind)) = root.combat_hud() {
                     if entities
                         .or_else(|| definition.entities())
@@ -214,35 +275,52 @@ impl SceneRenderer {
         } else {
             None
         };
-        let authored_indexed = if let Some(entities) = entities.or_else(|| definition.entities())
-            && project.uses_authored_indexed(scene, entities)?
+        let allows_indexed_translation = !play
+            && entities.is_none()
+            && !definition.cameras.views.iter().any(|camera| {
+                matches!(
+                    definition.cameras.motion(&camera.id),
+                    Some(crate::CameraMotion::Follow(follow)) if follow.collision.is_some()
+                )
+            });
+        let authored_entities = entities.or_else(|| definition.entities());
+        let mut authored_batching = authored_entities
+            .map(|entities| project.authored_batching(scene, entities))
+            .transpose()?;
+        let authored_indexed = if authored_batching == Some(AuthoredBatching::Indexed)
+            && let Some(entities) = authored_entities
             && let Some(runtime) = &mut runtime
         {
-            let foliage = entities
-                .entities
-                .iter()
-                .filter_map(|entity| {
-                    let id = entity.id.as_str();
-                    let sway = entity
-                        .components
-                        .foliage_wind()
-                        .map(|wind| authored_indexed::Sway::new(wind, id));
-                    let distance = entity
-                        .components
-                        .foliage_density()
-                        .and_then(|density| density.distance_limit(id));
-                    (sway.is_some() || distance.is_some()).then_some((id, (sway, distance)))
-                })
-                .collect::<std::collections::HashMap<_, _>>();
-            runtime.advance_current_pose(Duration::ZERO)?;
+            let foliage = authored_indexed::scene_foliage(entities);
+            {
+                zeph_profile::scope!("Extract initial indexed pose");
+                runtime.advance_current_pose(Duration::ZERO)?;
+            }
             runtime.with_render_world(|world| {
-                (!world.instances().is_empty())
+                let static_world;
+                let instances = if avatar.is_some() {
+                    static_world = world
+                        .instances()
+                        .iter()
+                        .copied()
+                        .filter(|instance| instance.visual != Visual::Skinned)
+                        .collect::<Vec<_>>();
+                    static_world.as_slice()
+                } else {
+                    world.instances()
+                };
+                (!instances.is_empty())
                     .then(|| {
-                        authored_indexed::AuthoredIndexed::new(
+                        let mut batch = authored_indexed::AuthoredIndexed::new(
                             project,
                             &surfaces.materials,
-                            world.instances(),
+                            instances,
                             definition.source_mesh_coordinates,
+                            if allows_indexed_translation {
+                                authored_indexed::GeometryReuse::Retain(previous)
+                            } else {
+                                authored_indexed::GeometryReuse::Discard
+                            },
                             |entity| {
                                 authored_geometry
                                     .as_ref()
@@ -251,13 +329,23 @@ impl SceneRenderer {
                                     .copied()
                                     .unwrap_or_default()
                             },
-                        )
+                        )?;
+                        if play {
+                            batch.prepare_script_motion(
+                                entities,
+                                authored_geometry.as_ref().expect("authored entities"),
+                            )?;
+                        }
+                        Ok::<_, anyhow::Error>(batch)
                     })
                     .transpose()
             })?
         } else {
             None
         };
+        if authored_batching == Some(AuthoredBatching::Indexed) && authored_indexed.is_none() {
+            authored_batching = Some(AuthoredBatching::NoVisibleCompatibleGeometry);
+        }
         let settings = crate::settings::SettingsLayers {
             project: Some(project.default_settings()),
             ..Default::default()
@@ -271,23 +359,40 @@ impl SceneRenderer {
             Some(PreparedLighting::new(project, scene, definition.style)?)
         } else {
             definition.hdr().map(|settings| {
-                if let Some(batch) = &mesh_visibility {
-                    PreparedLighting::for_indexed(settings, definition.style, batch.caster_bounds())
-                } else if let Some(batch) = &authored_indexed {
-                    PreparedLighting::for_indexed(settings, definition.style, batch.caster_bounds())
+                let entity_id = |id: &str| {
+                    let authored = authored_geometry
+                        .as_ref()
+                        .filter(|_| !hidden.contains(id))?;
+                    authored
+                        .entities()
+                        .find_map(|(entity, name)| (name == id).then_some(entity))
+                };
+                let bounds = mesh_visibility
+                    .as_ref()
+                    .map(scene_visibility::MeshBatch::caster_bounds)
+                    .or_else(|| {
+                        authored_indexed
+                            .as_ref()
+                            .map(authored_indexed::AuthoredIndexed::caster_bounds)
+                    });
+                if let Some(bounds) = bounds {
+                    let mut flat = Vec::new();
+                    if let Some(terrain) = &terrain {
+                        terrain.append_lighting(&mut flat);
+                    }
+                    PreparedLighting::for_indexed(
+                        settings,
+                        definition.style,
+                        bounds,
+                        flat,
+                        entity_id,
+                    )
                 } else {
                     PreparedLighting::for_geometry(
                         settings,
                         definition.style,
                         std::mem::take(&mut surfaces.materials),
-                        |id| {
-                            let authored = authored_geometry
-                                .as_ref()
-                                .filter(|_| !hidden.contains(id))?;
-                            authored
-                                .entities()
-                                .find_map(|(entity, name)| (name == id).then_some(entity))
-                        },
+                        entity_id,
                     )
                 }
             })
@@ -296,6 +401,8 @@ impl SceneRenderer {
             lighting.prepare_environment(project)?;
             lighting.apply_runtime_effects(settings);
         }
+        let indexed_deformation_scene = (allows_indexed_translation && authored_indexed.is_some())
+            .then(|| definition.id.clone());
         Ok(Self {
             scene,
             motion_source: OnceLock::new(),
@@ -305,7 +412,9 @@ impl SceneRenderer {
             mesh_lod_samples: Vec::new(),
             decals,
             draws: Vec::new(),
+            overlay_draws: Vec::new(),
             elapsed: Duration::ZERO,
+            sampled_current_pose: false,
             frame_update_time: None,
             camera,
             projection_capture: None,
@@ -326,7 +435,11 @@ impl SceneRenderer {
                 && definition.hdr().is_some()
                 && (definition.entities().is_some() || matches!(geometry, Geometry::Hybrid(_))))
             .then(HdrMeshes::default),
+            authored_batching,
             authored_indexed,
+            allows_indexed_translation,
+            indexed_deformation_scene,
+            indexed_deformation: None,
             mesh_visibility,
             visibility_view: None,
             input_workshop: matches!(geometry, Geometry::InputWorkshop {}).then(Default::default),
@@ -354,6 +467,41 @@ impl SceneRenderer {
         self.runtime_ui.as_mut().map(|ui| &mut ui.menu)
     }
 
+    pub fn set_ui_preview_text(&mut self, text: Option<(zeph_ui::WidgetId, &str)>) {
+        if let Some(ui) = &mut self.runtime_ui {
+            ui.set_preview_text(text);
+        }
+    }
+
+    pub fn set_ui_progress_preview(
+        &mut self,
+        draft: Option<(zeph_ui::WidgetId, &zeph_ui::ProgressBar)>,
+    ) {
+        if let Some(ui) = &mut self.runtime_ui {
+            ui.set_progress_preview(draft);
+        }
+    }
+
+    pub fn dispatch_gameplay_ui_actions(&mut self) -> Result<bool> {
+        match self.runtime_ui.as_mut().zip(self.runtime.as_mut()) {
+            Some((ui, runtime)) => {
+                let changed = ui.dispatch_gameplay_actions(runtime)?
+                    | ui.dispatch_item_selections(runtime)?;
+                if changed {
+                    ui.sync_gameplay_state(Some(runtime));
+                }
+                Ok(changed)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub fn needs_immediate_ui_dispatch(&self) -> bool {
+        self.runtime_ui
+            .as_ref()
+            .is_some_and(RuntimeUi::needs_immediate_ui_dispatch)
+    }
+
     pub fn configure_lighting(&mut self, settings: LightingOverrides) -> Result<()> {
         if !settings.is_empty() {
             self.lighting
@@ -378,10 +526,24 @@ impl SceneRenderer {
         lighting || density
     }
 
+    pub fn set_effect_preview(&mut self, authored: SceneEffects, draft: SceneEffects) -> bool {
+        self.lighting
+            .as_mut()
+            .is_some_and(|lighting| lighting.set_effect_preview(authored, draft))
+    }
+
     pub fn supports_foliage_density(&self) -> bool {
         self.authored_indexed
             .as_ref()
             .is_some_and(|batch| batch.instances.supports_camera_distance_filter())
+    }
+
+    pub fn uses_indexed_entities(&self) -> bool {
+        self.authored_indexed.is_some()
+    }
+
+    pub fn authored_batching(&self) -> Option<AuthoredBatching> {
+        self.authored_batching
     }
 
     pub fn cycle_lighting_view(&mut self) {
@@ -550,7 +712,7 @@ impl SceneRenderer {
     pub fn authored_pick_frame(&self, extent: Extent) -> Option<AuthoredPickFrame<'_>> {
         let authored = self.authored_geometry.as_ref()?;
         if let Some(batch) = &self.authored_indexed {
-            return authored.indexed_frame(extent, batch);
+            return authored.indexed_frame(extent, batch, &self.lighting.as_ref()?.vertices);
         }
         let lighting = self.lighting.as_ref().map(|lighting| {
             (
@@ -579,7 +741,14 @@ impl SceneRenderer {
         extent: Extent,
         elapsed: Duration,
     ) -> Result<SceneFrame<'a>> {
-        self.frame_sampled::<false>(project, extent, elapsed, false, None, None)
+        self.frame_sampled::<false>(
+            project,
+            extent,
+            elapsed,
+            FramePose::Interpolated,
+            None,
+            None,
+        )
     }
 
     pub fn measure_frame_updates(&mut self) {
@@ -596,7 +765,7 @@ impl SceneRenderer {
         extent: Extent,
         elapsed: Duration,
     ) -> Result<SceneFrame<'a>> {
-        self.frame_sampled::<false>(project, extent, elapsed, true, None, None)
+        self.frame_sampled::<false>(project, extent, elapsed, FramePose::Current, None, None)
     }
 
     pub fn frame_with_motion<'a, 'b>(
@@ -606,11 +775,14 @@ impl SceneRenderer {
         elapsed: Duration,
         history: &'b mut MotionHistory,
     ) -> Result<(SceneFrame<'a>, Option<MotionFrame<'b>>)> {
-        history.begin_attempt();
-        let frame =
-            self.frame_sampled::<true>(project, extent, elapsed, false, None, Some(history))?;
-        let motion = history.finish(&frame);
-        Ok((frame, motion))
+        self.frame_motion(
+            project,
+            extent,
+            elapsed,
+            FramePose::Interpolated,
+            None,
+            history,
+        )
     }
 
     pub fn frame_at_current_pose_with_camera<'a>(
@@ -620,7 +792,14 @@ impl SceneRenderer {
         elapsed: Duration,
         camera: &EditorCamera,
     ) -> Result<SceneFrame<'a>> {
-        self.frame_sampled::<false>(project, extent, elapsed, true, Some(camera), None)
+        self.frame_sampled::<false>(
+            project,
+            extent,
+            elapsed,
+            FramePose::Current,
+            Some(camera),
+            None,
+        )
     }
 
     pub fn frame_at_current_pose_with_motion<'a, 'b>(
@@ -631,9 +810,56 @@ impl SceneRenderer {
         camera: Option<&EditorCamera>,
         history: &'b mut MotionHistory,
     ) -> Result<(SceneFrame<'a>, Option<MotionFrame<'b>>)> {
+        self.frame_motion(
+            project,
+            extent,
+            elapsed,
+            FramePose::Current,
+            camera,
+            history,
+        )
+    }
+
+    pub fn frame_from_sampled_pose<'a>(
+        &'a mut self,
+        project: &Project,
+        extent: Extent,
+        elapsed: Duration,
+        camera: Option<&EditorCamera>,
+    ) -> Result<SceneFrame<'a>> {
+        self.frame_sampled::<false>(project, extent, elapsed, FramePose::Sampled, camera, None)
+    }
+
+    pub fn frame_from_sampled_pose_with_motion<'a, 'b>(
+        &'a mut self,
+        project: &Project,
+        extent: Extent,
+        elapsed: Duration,
+        camera: Option<&EditorCamera>,
+        history: &'b mut MotionHistory,
+    ) -> Result<(SceneFrame<'a>, Option<MotionFrame<'b>>)> {
+        self.frame_motion(
+            project,
+            extent,
+            elapsed,
+            FramePose::Sampled,
+            camera,
+            history,
+        )
+    }
+
+    fn frame_motion<'a, 'b>(
+        &'a mut self,
+        project: &Project,
+        extent: Extent,
+        elapsed: Duration,
+        pose: FramePose,
+        camera: Option<&EditorCamera>,
+        history: &'b mut MotionHistory,
+    ) -> Result<(SceneFrame<'a>, Option<MotionFrame<'b>>)> {
         history.begin_attempt();
         let frame =
-            self.frame_sampled::<true>(project, extent, elapsed, true, camera, Some(history))?;
+            self.frame_sampled::<true>(project, extent, elapsed, pose, camera, Some(history))?;
         let motion = history.finish(&frame);
         Ok((frame, motion))
     }
@@ -668,17 +894,25 @@ impl SceneRenderer {
         project: &Project,
         extent: Extent,
         elapsed: Duration,
-        current_pose: bool,
+        pose: FramePose,
         editor_camera: Option<&EditorCamera>,
-        motion: Option<&mut MotionHistory>,
+        mut motion: Option<&mut MotionHistory>,
     ) -> Result<SceneFrame<'a>> {
         zeph_profile::scope!("Scene advance and extraction");
+        if matches!(pose, FramePose::Sampled) {
+            ensure!(
+                self.sampled_current_pose && elapsed == self.elapsed,
+                "sample the current scene pose at this elapsed time before drawing"
+            );
+        }
         if let Some(authored) = &mut self.authored_geometry {
             authored.reset();
         }
-        let update_start = self.frame_update_time.map(|_| std::time::Instant::now());
-        self.advance_time(elapsed, current_pose)?;
-        self.frame_update_time = update_start.map(|start| start.elapsed());
+        match pose {
+            FramePose::Interpolated => self.advance_frame_pose(elapsed, false)?,
+            FramePose::Current => self.advance_frame_pose(elapsed, true)?,
+            FramePose::Sampled => {}
+        }
         self.vertices.clear();
         self.mesh_lod_samples.clear();
         self.surfaces.frame.clear();
@@ -689,12 +923,32 @@ impl SceneRenderer {
             .scenes
             .get(self.scene)
             .context("scene index outside project")?;
+        if let Some(ui) = &mut self.runtime_ui {
+            ui.sync_progress_bars(self.runtime.as_ref());
+        }
         let play_camera = if editor_camera.is_none() {
-            scene.play_camera()
+            scene
+                .play_camera_view()
+                .map(|view| self.sampled_camera(scene, view))
+                .transpose()?
         } else {
             None
         };
-        let editor_camera = editor_camera.or(play_camera.as_ref());
+        let shot_camera = self
+            .character
+            .as_deref()
+            .and_then(CharacterScene::shot_camera)
+            .copied();
+        let using_shot_camera = editor_camera.is_none() && shot_camera.is_some();
+        if let Some(history) = motion.as_deref_mut() {
+            history.use_checkpoint_shot(using_shot_camera);
+            if play_camera.is_some() && !using_shot_camera {
+                history.use_camera_motion_cut(self.camera_motion_cut(scene));
+            }
+        }
+        let editor_camera = editor_camera
+            .or(shot_camera.as_ref())
+            .or(play_camera.as_ref());
         let mut player_camera = self.camera;
         if let Geometry::MeshVisibility(grid) = &scene.geometry {
             player_camera.yaw += grid.orbit_at(elapsed);
@@ -728,8 +982,7 @@ impl SceneRenderer {
         let mut authored_view = None;
         if extent.has_area() {
             if self.authored_indexed.is_some() {
-                let camera = view();
-                return self.frame_authored_indexed(scene, extent, camera, elapsed);
+                return self.frame_authored_indexed(project, extent, view(), elapsed, motion);
             }
             if self.hdr_meshes.is_some() {
                 let camera = view();
@@ -1045,6 +1298,7 @@ impl SceneRenderer {
                     self.character.as_deref(),
                     self.navigation.as_deref(),
                     duel,
+                    self.runtime.as_ref(),
                 )?;
             }
             ui.append(extent, &mut self.vertices)?
@@ -1112,6 +1366,10 @@ impl SceneRenderer {
             textured_start: textured_start as u32,
             screen_overlay_start,
             font_blend: scene.uses_shaped_ui_font(),
+            font_effects: self
+                .runtime_ui
+                .as_ref()
+                .is_some_and(RuntimeUi::has_text_effects),
             screen_images: self
                 .runtime_ui
                 .as_ref()
@@ -1123,6 +1381,7 @@ impl SceneRenderer {
             surface_ranges: surface_data.map_or(&self.surfaces.frame.ranges, |(_, ranges)| ranges),
             blend_order: &self.surfaces.frame.blend_order,
             draws: &mut self.draws,
+            indexed_overlay_draws: None,
             lighting,
             environment_asset,
             visibility,

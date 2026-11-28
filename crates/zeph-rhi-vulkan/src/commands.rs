@@ -21,6 +21,7 @@ use crate::{
     oit::OitCache,
     pipeline::Blend,
     presentation::subresource,
+    screen_overlay::AsciiOverlay,
     target::{Destination, DrawTarget},
     texture::{Texture, TextureBindings},
     visibility::IndexedVisibility,
@@ -86,6 +87,7 @@ pub(crate) struct Commands {
     mesh_staging: Option<HostBuffer>,
     oit: OitCache,
     fxaa: Option<Fxaa>,
+    ascii_overlay: Option<AsciiOverlay>,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
     timestamps: vk::QueryPool,
@@ -116,6 +118,7 @@ impl Commands {
             mesh_staging: None,
             oit: OitCache::default(),
             fxaa: None,
+            ascii_overlay: None,
             pool: vk::CommandPool::null(),
             command: vk::CommandBuffer::null(),
             timestamps: vk::QueryPool::null(),
@@ -283,6 +286,33 @@ impl Commands {
         let aa = RasterAa::new(anti_aliasing);
         visibility_inputs.weighted = weighted;
         self.timed_ascii = target.ascii.is_some();
+        if let Some(output) = target.ascii {
+            let mut draws = frame
+                .hdr_composition_draws()
+                .iter()
+                .copied()
+                .filter(|draw| {
+                    if let Some(lighting) = frame.lighting {
+                        lighting.shows_overlay() && draw.is_hdr_overlay()
+                    } else {
+                        draw.is_screen_overlay()
+                    }
+                })
+                .peekable();
+            if draws.peek().is_some() {
+                if self
+                    .ascii_overlay
+                    .as_ref()
+                    .is_none_or(|overlay| overlay.format != output.format)
+                {
+                    self.ascii_overlay = Some(AsciiOverlay::new(self.gpu.clone(), output.format)?);
+                }
+                self.ascii_overlay
+                    .as_mut()
+                    .expect("ASCII overlay was allocated")
+                    .prepare(bindings.layout, draws)?;
+            }
+        }
         if let Some(frame_lighting) = frame.lighting {
             let bloom = frame_lighting.uses_bloom();
             let ao = frame_lighting.uses_ao();
@@ -307,13 +337,19 @@ impl Commands {
                 aa,
             );
             lighting.prepare_effects(frame_lighting, plan)?;
-            let kinds = lighting.prepare_draws(frame, textures, bindings, indexed_blend)?;
+            let kinds = lighting.prepare_draws(
+                frame,
+                textures,
+                bindings,
+                indexed_blend,
+                self.timed_ascii,
+            )?;
             if kinds.filtered_overlays {
                 self.draw_descriptors.prepare_filtered_overlays(
                     &self.gpu,
                     bindings,
                     textures,
-                    frame.draws,
+                    frame.hdr_composition_draws(),
                 )?;
             }
             let inputs = plan.inputs();
@@ -342,6 +378,7 @@ impl Commands {
                 }),
                 textures,
                 filtered_overlays: self.draw_descriptors.prepared_sets(),
+                ascii_overlay: self.ascii_overlay.as_ref(),
                 kinds,
                 indexed: frame.visibility.as_ref().map(|_| &self.visibility),
                 oit: weighted.then(|| self.oit.targets()),

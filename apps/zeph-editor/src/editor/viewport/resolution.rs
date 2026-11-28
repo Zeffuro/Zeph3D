@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use zeph_rhi::Extent;
+use zeph_rhi::{AntiAliasing, Extent};
 
 use crate::preview::SIZE;
 
@@ -12,6 +12,16 @@ const WIDTH_STEP: u32 = 64;
 const MIN_WIDTH: u32 = 320;
 const SHRINK_MARGIN: f32 = 16.0;
 const SETTLE_SECONDS: f64 = 0.15;
+
+pub(in crate::editor) fn reduced_extent(extent: Extent) -> Extent {
+    if extent.width <= 640 {
+        return extent;
+    }
+    Extent {
+        width: 640,
+        height: 640 * extent.height / extent.width,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +103,22 @@ impl AdaptiveResolution {
 }
 
 impl Editor {
+    pub(in super::super) fn lightweight_preview_active(&self) -> bool {
+        self.extensions.current().lightweight_preview
+            && !self.play.active()
+            && !self.motion_vectors
+            && self.viewport_ascii_source().is_none()
+            && self.runtime_ui_preview().is_none()
+    }
+
+    pub(in super::super) fn preview_spatial_aa(&self) -> AntiAliasing {
+        if self.lightweight_preview_active() {
+            AntiAliasing::Off
+        } else {
+            self.anti_aliasing
+        }
+    }
+
     fn adaptive_viewport_enabled(&self) -> bool {
         self.extensions.current().viewport_resolution == ResolutionMode::Adaptive
             && self.runtime_ui_preview().is_none()
@@ -104,10 +130,15 @@ impl Editor {
     }
 
     pub(in super::super) fn preview_render_extent(&self, logical: Extent) -> Extent {
-        if self.adaptive_viewport_enabled() {
+        let extent = if self.adaptive_viewport_enabled() {
             self.viewport_resolution.extent()
         } else {
             logical
+        };
+        if self.lightweight_preview_active() {
+            reduced_extent(extent)
+        } else {
+            extent
         }
     }
 

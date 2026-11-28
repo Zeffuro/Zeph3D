@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{
     SceneRenderer,
-    components::{ComponentValue, SHARED_VISUAL_ID, VISUAL_OFFSET_ID},
+    components::{
+        ComponentValue, LUAU_SCRIPT_ID, SHARED_VISUAL_ID, VISUAL_OFFSET_ID, WASM_SCRIPT_ID,
+    },
+    script_properties::ScriptValue,
 };
 
 #[test]
@@ -494,6 +497,180 @@ fn shared_visual_nested_prefab_paths_and_local_override_promotion_round_trip() -
             .components
             .shared_visual_source(),
         Some(source.as_str())
+    );
+    assert_via_export(&reopened)
+}
+
+#[test]
+fn script_entity_links_validate_and_remap_through_editing_and_exports() -> Result<()> {
+    for (component, field) in [
+        (LUAU_SCRIPT_ID, "script_property/script/door/target"),
+        (WASM_SCRIPT_ID, "script_property/plugin/door/target"),
+    ] {
+        let mut editor = session(&project(json!([
+            {"id":"owner","name":"Owner","components":[{"type":component,"version":1}]},
+            {"id":"door","name":"Door"}
+        ])))?;
+        let assign = |target: Option<&str>| {
+            property(
+                &["owner"],
+                EntityPropertyEdit::Component {
+                    component: component.into(),
+                    property: field.into(),
+                    value: target
+                        .map(|id| ComponentValue::Script(ScriptValue::Entity(Some(id.into())))),
+                },
+            )
+        };
+        let target = |editor: &EditSession, entity: &str| {
+            let scene = editor.project().scenes[0].entities().unwrap();
+            scene
+                .entities
+                .iter()
+                .find(|row| row.id == entity)
+                .unwrap()
+                .components
+                .get(component)
+                .unwrap()
+                .fields()
+                .get(field)
+                .cloned()
+        };
+        let start = editor.manifest_json()?;
+        assert!(editor.execute(assign(Some("other-scene"))).is_err());
+        assert!(!editor.can_undo());
+        assert_eq!(editor.manifest_json()?, start);
+        editor.execute(assign(Some("owner")))?;
+        editor.execute(assign(Some("door")))?;
+        let linked = editor.manifest_json()?;
+        let encoded = |id| Some(json!({"type":"entity","value":id}));
+        assert_eq!(target(&editor, "owner"), encoded("door"));
+        assert!(editor.copy_entities("workshop", &["owner".into()]).is_err());
+        let delete = || EditCommand::DeleteEntity {
+            scene: "workshop".into(),
+            entity: "door".into(),
+        };
+        let error = editor.execute(delete()).unwrap_err();
+        assert!(format!("{error:#}").contains("script property \"target\""));
+        assert_eq!(editor.manifest_json()?, linked);
+
+        editor.execute(EditCommand::RenameEntity {
+            scene: "workshop".into(),
+            entity: "door".into(),
+            name: "New Door".into(),
+        })?;
+        assert_eq!(target(&editor, "owner"), encoded("door"));
+        editor.execute(EditCommand::Undo {})?;
+        let both = vec!["owner".into(), "door".into()];
+        let clipboard = editor.copy_entities("workshop", &both)?;
+        for (command, expected) in [
+            (
+                EditCommand::DuplicateEntities {
+                    scene: "workshop".into(),
+                    entities: vec!["owner".into()],
+                },
+                "door",
+            ),
+            (
+                EditCommand::DuplicateEntities {
+                    scene: "workshop".into(),
+                    entities: both,
+                },
+                "door-copy",
+            ),
+            (
+                EditCommand::PasteEntities {
+                    scene: "workshop".into(),
+                    parent: None,
+                    clipboard: Box::new(clipboard),
+                },
+                "door-copy",
+            ),
+        ] {
+            editor.execute(command)?;
+            assert_eq!(target(&editor, "owner-copy"), encoded(expected));
+            editor.execute(EditCommand::Undo {})?;
+            assert_eq!(editor.manifest_json()?, linked);
+        }
+        let reopened = EditSession::read_manifest(&linked[..])?;
+        assert_eq!(target(&reopened, "owner"), encoded("door"));
+        assert_via_export(&reopened)?;
+        editor.execute(assign(None))?;
+        editor.execute(delete())?;
+        editor.execute(EditCommand::Undo {})?;
+        editor.execute(EditCommand::Undo {})?;
+        assert_eq!(editor.manifest_json()?, linked);
+    }
+    Ok(())
+}
+
+#[test]
+fn script_entity_prefab_overrides_promote_local_paths_and_keep_scene_ids_on_detach() -> Result<()> {
+    const FIELD: &str = "script_property/script/door/target";
+    let mut document = project(json!([
+        {"id":"placed","name":"Placed"}, {"id":"external","name":"External"}
+    ]));
+    document["prefabs"] = json!({
+        "inner":{"version":1,"entities":[{"id":"door","name":"Nested door"}]},
+        "outer":{"version":1,"entities":[
+            {"id":"nested","name":"Nested"},
+            {"id":"owner","name":"Owner","components":[{"type":LUAU_SCRIPT_ID,"version":1}]}
+        ],"instances":[{"anchor":"nested","prefab":"inner"}]}
+    });
+    document["scenes"][0]["geometry"]["prefab_instances"] =
+        json!([{"anchor":"placed","prefab":"outer"}]);
+    let mut editor = session(&document)?;
+    let scene = editor.project().scenes[0].entities().unwrap();
+    let id = |name| {
+        scene
+            .entities
+            .iter()
+            .find(|entity| entity.name == name)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (owner, door) = (id("Owner"), id("Nested door"));
+    let assign = |id: &str| {
+        property(
+            &[&owner],
+            EntityPropertyEdit::Component {
+                component: LUAU_SCRIPT_ID.into(),
+                property: FIELD.into(),
+                value: Some(ComponentValue::Script(ScriptValue::Entity(Some(id.into())))),
+            },
+        )
+    };
+    let promote = || EditCommand::ApplyPrefabOverrides {
+        scene: "workshop".into(),
+        instance: "placed".into(),
+    };
+    editor.execute(assign("external"))?;
+    let external = editor.manifest_json()?;
+    assert!(editor.execute(promote()).is_err());
+    assert_eq!(editor.manifest_json()?, external);
+    editor.execute(assign(&door))?;
+    editor.execute(promote())?;
+    let local_path = &editor.project().prefabs["outer"].entities[1]
+        .components
+        .get(LUAU_SCRIPT_ID)
+        .unwrap()
+        .fields()[FIELD];
+    assert_eq!(*local_path, json!({"type":"entity","value":"nested/door"}));
+    let mut reopened = EditSession::read_manifest(&editor.manifest_json()?[..])?;
+    reopened.execute(EditCommand::DetachPrefab {
+        scene: "workshop".into(),
+        instance: "placed".into(),
+    })?;
+    let scene = reopened.project().scenes[0].entities().unwrap();
+    let detached = scene
+        .entities
+        .iter()
+        .find(|entity| entity.id == owner)
+        .unwrap();
+    assert_eq!(
+        detached.components.get(LUAU_SCRIPT_ID).unwrap().fields()[FIELD],
+        json!({"type":"entity","value":door})
     );
     assert_via_export(&reopened)
 }

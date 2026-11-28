@@ -461,6 +461,15 @@ impl Gpu {
         }?)
     }
 
+    pub fn supports_immediate_presentation(&self) -> Result<bool> {
+        let modes = unsafe {
+            self.surface()
+                .loader
+                .get_physical_device_surface_present_modes(self.physical, self.surface_handle())
+        }?;
+        Ok(modes.contains(&vk::PresentModeKHR::IMMEDIATE))
+    }
+
     pub fn memory_type(&self, compatible: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         (0..self.memory.memory_type_count)
             .find(|&index| {

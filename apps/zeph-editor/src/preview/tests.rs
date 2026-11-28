@@ -6,6 +6,11 @@ use zeph_render::settings::{SceneEffect, SettingsLayers, SettingsPatch};
 use zeph_rhi_wgpu::WgpuOffscreen;
 use zeph_ui::{Direction, menu::Command};
 
+mod indexed_lights;
+#[cfg(feature = "luau")]
+mod indexed_scripts;
+mod village_drag;
+
 struct OffscreenTarget {
     gpu: WgpuOffscreen,
     extent: Extent,
@@ -33,6 +38,24 @@ impl PreviewTarget for OffscreenTarget {
             [self.extent.width as usize, self.extent.height as usize],
             &pixels,
         ))
+    }
+
+    fn draw_temporal(
+        &mut self,
+        frame: Frame<'_>,
+        input: TemporalInput<'_>,
+        continuous: bool,
+    ) -> Result<Option<(Self::Output, u8)>> {
+        let (pixels, samples) =
+            self.gpu
+                .draw_with_temporal(frame, Some(input), continuous, true)?;
+        Ok(pixels.zip(samples).map(|(pixels, samples)| {
+            let size = [self.extent.width as usize, self.extent.height as usize];
+            (
+                egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
+                samples,
+            )
+        }))
     }
 
     fn supports_texture_format(&self, format: TextureFormat) -> bool {
@@ -286,7 +309,7 @@ fn authored_menu_matches_play_and_applies_safe_area_to_the_rendered_pixels() -> 
     preview.select(&project, index)?;
     let hud = preview.render(&project, index)?;
 
-    preview.set_ui_preview(Some(settings))?;
+    preview.set_ui_preview(Some(settings), false)?;
     let authored = preview.render(&project, index)?;
     assert_ne!(authored.pixels, hud.pixels);
 
@@ -305,12 +328,15 @@ fn authored_menu_matches_play_and_applies_safe_area_to_the_rendered_pixels() -> 
         authored.pixels
     );
 
-    preview.set_ui_preview(Some(PreviewSettings {
-        insets: [0.0; 4],
-        ..settings
-    }))?;
+    preview.set_ui_preview(
+        Some(PreviewSettings {
+            insets: [0.0; 4],
+            ..settings
+        }),
+        false,
+    )?;
     assert_ne!(preview.render(&project, index)?.pixels, authored.pixels);
-    preview.set_ui_preview(None)?;
+    preview.set_ui_preview(None, false)?;
     assert_eq!(preview.render(&project, index)?.pixels, hud.pixels);
     Ok(())
 }

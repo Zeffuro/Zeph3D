@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeph_pack::Receipt;
+use zeph_streamline::{Configuration, ExportPolicy};
 
 use self::{
     job::{Job, JobInspection},
@@ -41,6 +42,16 @@ pub(super) struct Request {
     #[serde(default)]
     pub player: PathBuf,
     pub mode: Mode,
+    #[serde(default)]
+    pub nvidia: ExportPolicy,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PlayBackend {
+    #[default]
+    ProjectDefault,
+    NativeVulkan,
+    Direct3d12,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -50,6 +61,8 @@ pub(super) struct LaunchRequest {
     pub frames: Option<u32>,
     #[serde(default)]
     pub mute: bool,
+    #[serde(default)]
+    pub graphics_preset: zeph_render::settings::GraphicsPreset,
 }
 
 pub(super) enum Action {
@@ -64,6 +77,7 @@ struct Snapshot {
     source: PathBuf,
     revision: u64,
     mode: Mode,
+    nvidia: ExportPolicy,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -107,6 +121,8 @@ pub(super) struct Exporter {
     player: Player,
     error: Option<String>,
     form: Form,
+    pub source_backend: PlayBackend,
+    pub source_preset: zeph_render::settings::GraphicsPreset,
 }
 
 impl Exporter {
@@ -137,6 +153,7 @@ impl Exporter {
             source,
             revision,
             mode: request.mode,
+            nvidia: request.nvidia,
         };
         self.job = Some(Job::start(snapshot, manifest, request.player)?);
         self.result = None;
@@ -184,8 +201,23 @@ impl Exporter {
         Ok(())
     }
 
-    pub fn launch_source(&mut self, project: &Path, scene: String) -> Result<()> {
-        self.player.launch_source(project, scene)
+    pub fn launch_source(
+        &mut self,
+        project: &Path,
+        scene: String,
+        config: Option<Configuration>,
+    ) -> Result<Option<String>> {
+        let backend = match self.source_backend {
+            PlayBackend::ProjectDefault
+                if cfg!(all(windows, target_arch = "x86_64")) && config.is_some() =>
+            {
+                PlayBackend::Direct3d12
+            }
+            PlayBackend::ProjectDefault => PlayBackend::NativeVulkan,
+            selected => selected,
+        };
+        self.player
+            .launch_source(project, scene, backend, self.source_preset, config)
     }
 
     pub fn source_player_error(&self) -> Option<&str> {

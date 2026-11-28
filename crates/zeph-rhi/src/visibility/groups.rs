@@ -5,8 +5,8 @@ use anyhow::{Result, ensure};
 use crate::MAX_VERTICES;
 
 use super::{
-    MAX_RESIDENT_VISIBILITY_INSTANCES, MeshData, MeshVertices, ResidentVisibilityInstances,
-    VisibilityInstance, VisibilityMaterialVertex, VisibilityMesh,
+    AuthoredVertexStream, MAX_RESIDENT_VISIBILITY_INSTANCES, MeshData, MeshVertices,
+    ResidentVisibilityInstances, VisibilityInstance, VisibilityMaterialVertex, VisibilityMesh,
     lod::{LEVELS, MeshLodLayout},
 };
 
@@ -15,6 +15,8 @@ pub const MAX_AUTHORED_GROUPS: usize = 10_000;
 pub const MAX_AUTHORED_DRAW_COUNT: usize = 65_536;
 pub const MAX_AUTHORED_INDEX_COUNT: usize = 8_000_000;
 pub const MAX_AUTHORED_VERTEX_BYTES: usize = 224 * 1024 * 1024;
+pub(super) const MAX_AUTHORED_VERTICES: usize =
+    MAX_AUTHORED_VERTEX_BYTES / size_of::<VisibilityMaterialVertex>();
 
 #[derive(Clone, Debug)]
 pub(super) struct MeshGroups {
@@ -25,17 +27,98 @@ pub(super) struct MeshGroups {
     pub(super) levels: usize,
 }
 
+impl MeshGroups {
+    fn matches_draw_groups(&self, groups: &[Vec<u32>]) -> bool {
+        if self.draw_ends.len() != groups.len() {
+            return false;
+        }
+        let mut start = 0;
+        for (&end, group) in self.draw_ends.iter().zip(groups) {
+            let end = end as usize;
+            if self.draw_counts[start..end] != *group {
+                return false;
+            }
+            start = end;
+        }
+        true
+    }
+}
+
 impl VisibilityMesh {
     pub fn new_authored(
         vertices: Vec<VisibilityMaterialVertex>,
         indices: Vec<u32>,
         draw_groups: Vec<Vec<u32>>,
     ) -> Result<Self> {
+        Self::from_authored_stream(
+            AuthoredVertexStream::from_vertices(vertices),
+            indices,
+            draw_groups,
+        )
+    }
+
+    pub fn from_authored_stream(
+        vertices: AuthoredVertexStream,
+        indices: Vec<u32>,
+        draw_groups: Vec<Vec<u32>>,
+    ) -> Result<Self> {
+        Self::from_authored_index_data(vertices, Arc::new(indices), draw_groups, 0)
+    }
+
+    pub fn from_authored_stream_reusing_indices(
+        vertices: AuthoredVertexStream,
+        source: &Self,
+        draw_groups: Vec<Vec<u32>>,
+    ) -> Result<Self> {
+        zeph_profile::scope!("Reuse authored index buffer");
+        let Some(indices) = &source.0.authored_indices else {
+            anyhow::bail!("index reuse requires an authored mesh");
+        };
+        let validated_vertex_count = source.material_vertex_count().unwrap();
+        if vertices.retains_mesh(source, validated_vertex_count)
+            && source
+                .0
+                .groups
+                .as_ref()
+                .is_some_and(|groups| groups.matches_draw_groups(&draw_groups))
+        {
+            return Ok(source.clone());
+        }
+        Self::from_authored_index_data(
+            vertices,
+            indices.clone(),
+            draw_groups,
+            validated_vertex_count,
+        )
+    }
+
+    /// Replace vertices without changing index or draw layout.
+    pub fn with_authored_vertices(&self, vertices: AuthoredVertexStream) -> Result<Self> {
+        let count = vertices.len();
+        ensure!(
+            self.0.authored_indices.is_some() && self.material_vertex_count() == Some(count),
+            "authored vertex replacement requires the original vertex count"
+        );
+        if vertices.retains_mesh(self, count) {
+            return Ok(self.clone());
+        }
+        let (vertices, retained_vertices) = vertices.finish()?;
+        let mut data = self.0.as_ref().clone();
+        data.vertices = MeshVertices::Authored(vertices);
+        data.retained_vertices = retained_vertices;
+        Ok(Self(Arc::new(data)))
+    }
+
+    fn from_authored_index_data(
+        vertices: AuthoredVertexStream,
+        indices: Arc<Vec<u32>>,
+        draw_groups: Vec<Vec<u32>>,
+        validated_vertex_count: usize,
+    ) -> Result<Self> {
+        zeph_profile::scope!("Validate authored indexed streams");
         validate_authored_group_count(draw_groups.len())?;
         ensure!(
-            !vertices.is_empty()
-                && vertices.len()
-                    <= MAX_AUTHORED_VERTEX_BYTES / size_of::<VisibilityMaterialVertex>(),
+            !vertices.is_empty() && vertices.len() <= MAX_AUTHORED_VERTICES,
             "authored indexed vertices exceed the {MAX_AUTHORED_VERTEX_BYTES}-byte limit"
         );
         ensure!(
@@ -65,25 +148,27 @@ impl VisibilityMesh {
             "authored indexed draws must cover the mesh"
         );
         ensure!(
-            indices
-                .iter()
-                .all(|&index| (index as usize) < vertices.len()),
+            (validated_vertex_count != 0 && vertices.len() >= validated_vertex_count)
+                || indices
+                    .iter()
+                    .all(|&index| (index as usize) < vertices.len()),
             "authored mesh index is outside the vertex stream"
         );
-        Self::validate_material_vertices(&vertices)?;
+        let (vertices, retained_vertices) = vertices.finish()?;
         let base_index_count = indices.len();
         Ok(Self(Arc::new(MeshData {
-            vertices: MeshVertices::Material(vertices),
+            vertices: MeshVertices::Authored(vertices),
             indices: Vec::new(),
             authored_indices: Some(indices),
+            retained_vertices,
             lods: MeshLodLayout::default(),
-            groups: Some(MeshGroups {
+            groups: Some(Arc::new(MeshGroups {
                 draw_ends: draw_ends.into(),
                 draw_counts: draw_counts.into(),
                 base_index_count,
                 lods: Box::default(),
                 levels: 1,
-            }),
+            })),
         })))
     }
 
@@ -152,13 +237,13 @@ impl VisibilityMesh {
         let mut packed = Self::new_textured(vertices, indices)?;
         let data = Arc::get_mut(&mut packed.0).unwrap();
         data.indices.extend(detail_indices);
-        data.groups = Some(MeshGroups {
+        data.groups = Some(Arc::new(MeshGroups {
             draw_ends: draw_ends.into(),
             draw_counts: draw_counts.into(),
             base_index_count,
             lods: lods.into(),
             levels,
-        });
+        }));
         Ok(packed)
     }
 

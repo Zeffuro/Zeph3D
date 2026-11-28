@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use crate::{
-    Draw, Frame, MAX_LOCAL_SHADOW_FACES, ResidentVisibilityInstances, TextureHandle, VisibilityMesh,
+    Draw, Frame, LightingVertex, MAX_LOCAL_SHADOW_FACES, ResidentVisibilityInstances,
+    TextureHandle, VisibilityMesh,
 };
 
 type Matrix = [[f32; 4]; 4];
@@ -27,6 +30,14 @@ struct AtlasKey {
     instances: ResidentVisibilityInstances,
     draws: Box<[Draw]>,
     matrices: Box<[Matrix]>,
+    flat_positions: Option<Arc<[[f32; 3]]>>,
+}
+
+struct AtlasInputs<'a> {
+    mesh: &'a VisibilityMesh,
+    instances: &'a ResidentVisibilityInstances,
+    matrices: &'a [Matrix],
+    flat: &'a [LightingVertex],
 }
 
 impl LocalShadowCache {
@@ -42,15 +53,34 @@ impl LocalShadowCache {
     fn begin(&mut self, frame: Frame<'_>, allow_static: bool) -> LocalShadowUpdate {
         self.pending = None;
         self.pending_static = false;
-        if let Some((mesh, instances, matrices)) = atlas_inputs(&frame) {
+        if let Some(AtlasInputs {
+            mesh,
+            instances,
+            matrices,
+            flat,
+        }) = atlas_inputs(&frame)
+        {
             let geometry_matches = |atlas: &AtlasKey| {
                 atlas.mesh.same_allocation(mesh)
                     && atlas.draws.as_ref() == frame.draws
                     && bytemuck::cast_slice::<Matrix, u8>(&atlas.matrices)
                         == bytemuck::cast_slice::<Matrix, u8>(matrices)
             };
+            let matching_flat = self
+                .atlas
+                .as_ref()
+                .and_then(|atlas| atlas.flat_positions.as_ref())
+                .filter(|positions| {
+                    positions.len() == flat.len()
+                        && positions.iter().zip(flat).all(|(cached, vertex)| {
+                            bytemuck::bytes_of(cached) == bytemuck::bytes_of(&vertex.position)
+                        })
+                });
             if self.atlas.as_ref().is_some_and(|atlas| {
-                geometry_matches(atlas) && atlas.instances.same_allocation(instances)
+                atlas.instances.same_allocation(instances)
+                    && geometry_matches(atlas)
+                    && (matching_flat.is_some()
+                        || (flat.is_empty() && atlas.flat_positions.is_none()))
             }) {
                 return LocalShadowUpdate::Reuse;
             }
@@ -59,9 +89,14 @@ impl LocalShadowCache {
                 instances: instances.clone(),
                 draws: frame.draws.into(),
                 matrices: matrices.into(),
+                flat_positions: matching_flat.cloned().or_else(|| {
+                    (!flat.is_empty()).then(|| flat.iter().map(|vertex| vertex.position).collect())
+                }),
             });
             self.atlas = None;
+            // Copying the atlas can cost more than rasterizing the terrain.
             if allow_static
+                && flat.is_empty()
                 && instances
                     .motion_partition()
                     .is_some_and(|partition| partition.has_static_casters())
@@ -117,24 +152,19 @@ impl LocalShadowCache {
     }
 }
 
-fn atlas_inputs<'a>(
-    frame: &'a Frame<'_>,
-) -> Option<(
-    &'a VisibilityMesh,
-    &'a ResidentVisibilityInstances,
-    &'a [Matrix],
-)> {
+fn atlas_inputs<'a>(frame: &'a Frame<'_>) -> Option<AtlasInputs<'a>> {
     let lighting = frame.lighting.as_ref()?;
     let visibility = frame.visibility?;
     let faces = lighting.local_shadow_face_count() as usize;
-    if faces == 0 || !lighting.vertices.is_empty() || faces > MAX_LOCAL_SHADOW_FACES {
+    if faces == 0 || faces > MAX_LOCAL_SHADOW_FACES {
         return None;
     }
-    Some((
-        visibility.mesh()?,
-        visibility.resident_instances()?,
-        &lighting.uniforms.local_shadows.matrices[..faces],
-    ))
+    Some(AtlasInputs {
+        mesh: visibility.mesh()?,
+        instances: visibility.resident_instances()?,
+        matrices: &lighting.uniforms.local_shadows.matrices[..faces],
+        flat: lighting.vertices,
+    })
 }
 
 #[cfg(test)]
@@ -289,6 +319,112 @@ mod tests {
         assert_eq!(cache.begin_frame_with_static_depth(no_light), Redraw);
         cache.commit();
         assert_eq!(cache.begin_frame_with_static_depth(changed_light), Seed);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_atlas_reuses_exact_flat_positions_and_invalidates_geometry_changes()
+    -> anyhow::Result<()> {
+        use LocalShadowUpdate::*;
+
+        let mesh = VisibilityMesh::new(
+            vec![[0., 0., 0., 1.], [1., 0., 0., 1.], [0., 1., 0., 1.]],
+            vec![0, 1, 2],
+        )?;
+        let instance = VisibilityInstance {
+            center_half_size: [0.0, 0.0, 0.5, 0.1],
+            color: [1.0; 4],
+        };
+        let original = ResidentVisibilityInstances::new_partitioned_authored_groups(
+            vec![vec![instance]],
+            [0],
+        )?;
+        let moved = original.with_moved_instances(vec![VisibilityInstance {
+            center_half_size: [0.5, 0.0, 0.5, 0.1],
+            ..instance
+        }])?;
+        let hidden = moved.with_inactive_slots(&[0])?;
+        let flat = [
+            LightingVertex {
+                position: [0., 0., 0.],
+                ..Default::default()
+            },
+            LightingVertex {
+                position: [1., 0., 0.],
+                ..Default::default()
+            },
+            LightingVertex {
+                position: [0., 1., 0.],
+                ..Default::default()
+            },
+        ];
+        let mut sculpted = flat;
+        sculpted[0].position[2] = 0.2;
+        let mut shaded = flat;
+        shaded[0].albedo_metallic[0] = 1.0;
+        let mut uniforms = LightingUniforms::zeroed();
+        uniforms.local_shadows.counts[0] = 1;
+        let identity = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j)));
+        uniforms.local_shadows.matrices[0] = identity;
+        let view = VisibilityView::new(identity)?;
+        let frame = |instances, vertices| Frame {
+            clear: [0.; 4],
+            vertices: &[],
+            material_details: &[],
+            material_uvs: &[],
+            draws: &[],
+            lighting: Some(LightingFrame {
+                uniforms,
+                vertices,
+                environment: None,
+            }),
+            visibility: Some(VisibilityFrame::with_mesh(view, &mesh, instances)),
+        };
+        let mut cache = LocalShadowCache::default();
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&original, &[])),
+            Redraw
+        );
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&original, &flat)),
+            Redraw
+        );
+        cache.commit();
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&original, &shaded)),
+            Reuse
+        );
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&moved, &flat)),
+            Redraw
+        );
+        cache.commit();
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&hidden, &flat)),
+            Redraw
+        );
+        cache.commit();
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&hidden, &sculpted)),
+            Redraw
+        );
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&hidden, &sculpted)),
+            Redraw
+        );
+        cache.commit();
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&hidden, &sculpted)),
+            Reuse
+        );
+        assert_eq!(
+            cache.begin_frame_with_static_depth(frame(&hidden, &flat)),
+            Redraw
+        );
+        assert!(!cache.begin_frame(frame(&hidden, &flat)));
+        cache.commit();
+        assert!(cache.begin_frame(frame(&hidden, &flat)));
+        assert!(!cache.begin_frame(frame(&hidden, &[])));
         Ok(())
     }
 }

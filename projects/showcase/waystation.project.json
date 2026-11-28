@@ -1,0 +1,172 @@
+{
+  "version": 1,
+  "title": "Waystation",
+  "project_id": "36eda088-f944-42b0-8d81-f867187d2a4d",
+  "default_scene": "waystation",
+  "materials": {
+    "slate": {"version": 1, "base_color": [0.105, 0.135, 0.146], "roughness": 0.8},
+    "teal": {"version": 1, "base_color": [0.15, 0.27, 0.265], "roughness": 0.8},
+    "sandstone": {"version": 1, "base_color": [0.36, 0.295, 0.22], "roughness": 0.8},
+    "ochre": {"version": 1, "base_color": [0.75, 0.43, 0.1], "roughness": 0.8},
+    "basalt": {"version": 1, "base_color": [0.18, 0.21, 0.23], "roughness": 0.8},
+    "lamp": {"version": 1, "base_color": [0.9, 0.6, 0.33], "roughness": 0.4, "emissive": [1.0, 0.65, 0.22]},
+    "signal": {"version": 1, "base_color": [0.27, 0.63, 0.76], "roughness": 0.3, "emissive": [0.22, 0.86, 1.0]},
+    "relay": {"version": 1, "base_color": [0.55, 0.68, 0.5], "roughness": 0.5, "emissive": [0.65, 1.0, 0.35]}
+  },
+  "prefabs": {"relay": {"version": 1, "entities": [{"id": "housing", "name": "Relay housing", "transform": {"scale": [0.31, 0.31, 0.31]}, "visual": {"type": "mesh", "asset": "mesh/waystation-relay", "material": "relay"}}]}},
+  "scenes": [
+    {
+      "id": "waystation",
+      "title": "Waystation Ridge",
+      "background": [0.03, 0.047, 0.065],
+      "cameras": {
+        "views": [
+          { "id": "relay-overlook", "name": "Relay Overlook", "display": "scene",
+            "pose": { "target": [0.0, 1.65, -7.3], "yaw": 2.44144, "pitch": -0.33295,
+              "distance": 8.86015, "projection": "perspective", "orthographic_depth": 0.0, "fov_y_degrees": 54.0 } }
+        ],
+        "checkpoint_shot": { "camera": "relay-overlook", "ticks": 150 }
+      },
+      "runtime_ui": { "document": "ui/waystation", "font": "texture/shaped-ui-font", "shaped_font": true,
+        "player_settings": { "detail": 31, "status": 32, "confirmation": 43, "preset": 37 } },
+      "hdr": {
+        "environment": "courtyard", "environment_map": "environment/dawn", "exposure_ev": -0.35,
+        "sun_intensity": 0.0,
+        "ambient_occlusion": { "radius": 0.47, "intensity": 0.78 },
+        "bloom": { "threshold": 0.92, "intensity": 0.22 },
+        "fog": { "color": [0.21, 0.27, 0.33], "near": 12, "far": 32, "strength": 0.42 },
+        "local_lights": [
+          {"name": "Entry work lamp", "position": [1.72, 2.64, 2.7], "color": [1.0, 0.6, 0.31], "intensity": 22, "range": 4.7},
+          {"name": "Bench work lamp", "position": [-1.52, 2.66, -1.05], "color": [1.0, 0.71, 0.44], "intensity": 17, "range": 4.6},
+          {"name": "Door spill", "position": [0, 2.35, -3.18], "color": [0.39, 0.73, 1.0], "intensity": 17, "range": 5.2, "casts_shadows": true, "spot": {"direction": [0, -0.58, -0.81], "inner_degrees": 25, "outer_degrees": 53}},
+          {"name": "Ridge relay light", "attached_to": "ridge-relay", "position": [0, 0.32, 0], "color": [0.59, 1.0, 0.56], "intensity": 15, "range": 4.8},
+          {"name": "Dawn ridge fill", "position": [3, 5, -12], "color": [1.0, 0.85, 0.72], "intensity": 50, "range": 19}
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {"id": "scout", "name": "Survey scout", "transform": {"translation": [0, 0.08, 1.78]}},
+          {"id": "scout-avatar", "name": "Stride robot", "parent": "scout"},
+          {"id": "floor", "name": "Concrete floor", "transform": {"translation": [0, -0.08, 1], "scale": [3.3, 0.12, 4]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}},
+          {"id": "threshold", "name": "Door threshold", "transform": {"translation": [0, -0.055, -3.32], "scale": [1.32, 0.09, 0.34]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "sandstone"}},
+          {"id": "roof", "name": "Corrugated canopy", "transform": {"translation": [0, 3.01, 0.9], "scale": [3.54, 0.17, 4.38]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}},
+          {"id": "rear-wall", "name": "Rear insulated wall", "transform": {"translation": [0, 1.48, 5], "scale": [3.3, 1.48, 0.14]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "teal"}},
+          {"id": "east-wall", "name": "East insulated wall", "transform": {"translation": [3.18, 1.48, 1], "scale": [0.14, 1.48, 4]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "teal"}},
+          {"id": "west-sill", "name": "West window sill", "transform": {"translation": [-3.18, 0.45, 1], "scale": [0.14, 0.45, 4]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "teal"}},
+          {"id": "west-beam", "name": "West upper beam", "transform": {"translation": [-3.18, 2.67, 1], "scale": [0.14, 0.31, 4]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "teal"}},
+          {"id": "window-frame-1", "name": "West window frame", "transform": {"translation": [-3.18, 1.68, -2.2], "scale": [0.16, 0.78, 0.1]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}},
+          {"id": "window-frame-2", "name": "West window frame", "transform": {"translation": [-3.18, 1.68, 0.3], "scale": [0.16, 0.78, 0.1]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}},
+          {"id": "window-frame-3", "name": "West window frame", "transform": {"translation": [-3.18, 1.68, 2.8], "scale": [0.16, 0.78, 0.1]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}},
+          {"id": "facade-west", "name": "West doorway wall", "transform": {"translation": [-2.28, 1.48, -3], "scale": [1.05, 1.48, 0.14]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "teal"}},
+          {"id": "facade-east", "name": "East doorway wall", "transform": {"translation": [2.28, 1.48, -3], "scale": [1.05, 1.48, 0.14]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "teal"}},
+          {"id": "lintel", "name": "Door lintel", "transform": {"translation": [0, 2.77, -3], "scale": [1.24, 0.21, 0.17]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}},
+          {"id": "door-left", "name": "Left yellow door frame", "transform": {"translation": [-1.22, 1.27, -3.13], "scale": [0.08, 1.23, 0.17]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "door-right", "name": "Right yellow door frame", "transform": {"translation": [1.22, 1.27, -3.13], "scale": [0.08, 1.23, 0.17]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "door-cap", "name": "Door header", "transform": {"translation": [0, 2.52, -3.15], "scale": [1.3, 0.1, 0.18]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "door-light", "name": "Cool doorway lamp", "transform": {"translation": [0, 2.4, -3.19], "scale": [0.42, 0.026, 0.075]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "signal"}},
+          {"id": "lamp-1", "name": "Warm strip lamp", "transform": {"translation": [1.72, 2.82, -0.9], "scale": [0.64, 0.03, 0.06]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "lamp"}},
+          {"id": "lamp-2", "name": "Warm strip lamp", "transform": {"translation": [1.72, 2.82, 2.7], "scale": [0.64, 0.03, 0.06]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "lamp"}},
+          {"id": "lane-west", "name": "Floor route stripe", "transform": {"translation": [-0.8, 0.044, 0.63], "scale": [0.036, 0.004, 3.38]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "lane-east", "name": "Floor route stripe", "transform": {"translation": [0.8, 0.044, 0.63], "scale": [0.036, 0.004, 3.38]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "crate-1", "name": "Field supply case", "transform": {"translation": [2.18, 0.41, -1.32], "scale": [0.46, 0.36, 0.51], "rotation_degrees": [0, 12, 0]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}},
+          {"id": "crate-band-1", "name": "Case identification strip", "transform": {"translation": [2.18, 0.78, -1.32], "scale": [0.41, 0.012, 0.04], "rotation_degrees": [0, 12, 0]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "trail-post-1", "name": "Ridge route marker", "transform": {"translation": [-1.35, 0.26, -4.8], "scale": [0.075, 0.29, 0.075]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "trail-post-2", "name": "Ridge route marker", "transform": {"translation": [1.23, 1.031, -6.5], "scale": [0.075, 0.29, 0.075]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "trail-post-3", "name": "Ridge route marker", "transform": {"translation": [-1.13, 1.356, -8.5], "scale": [0.075, 0.29, 0.075]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "trail-post-4", "name": "Ridge route marker", "transform": {"translation": [1.23, 1.246, -10.25], "scale": [0.075, 0.29, 0.075]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "stone-1", "name": "Basalt outcrop", "transform": {"translation": [-4.2, 0.817, -8.7], "scale": [0.79, 0.36, 0.6320000000000001], "rotation_degrees": [0, 0, 0]}, "visual": {"type": "mesh", "asset": "mesh/beacon", "material": "basalt"}},
+          {"id": "relay-plinth", "name": "Ridge relay foundation", "transform": {"translation": [0, 1.683, -12], "scale": [0.76, 0.24, 0.66]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}},
+          {"id": "ridge-relay", "name": "Ridge relay checkpoint", "transform": {"translation": [0, 2.483, -12]}},
+          {"id": "ridge-spawn", "name": "Ridge recovery point", "transform": {"translation": [0, 1.443, -10]}},
+          {"id": "shelter-relay", "name": "Spare relay on bench", "transform": {"translation": [-2, 0.85, -1.95], "rotation_degrees": [0, -17, 0]}},
+          {"id": "bench", "name": "Relay workbench", "transform": {"translation": [-2, 0.39, -1.95], "scale": [0.73, 0.39, 0.51]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "slate"}}
+        ],
+        "prefab_instances": [
+          {"anchor": "shelter-relay", "prefab": "relay", "overrides": {"housing": {"name": "Raised test relay", "transform": {"translation": [null, 0.18, null]}, "visual": {"type": "mesh", "asset": "mesh/waystation-relay", "material": "lamp"}}}},
+          {"anchor": "ridge-relay", "prefab": "relay", "overrides": {"housing": {"transform": {"scale": [0.42, 0.42, 0.42]}}}}
+        ],
+        "character": {
+          "actor": "scout",
+          "motor": {"height": 1.5, "radius": 0.27, "step_height": 0.27, "speed": 3.6},
+          "camera": {"distance": 3.8, "target_height": 0.98, "pitch": 0.26, "collision_radius": 0.16},
+          "movement_basis": "camera_yaw",
+          "interaction": {"range": 2.0},
+          "respawn": {"kill_plane": -5.0},
+          "colliders": [{"entity": "floor"}, {"entity": "threshold"}, {"entity": "roof"}, {"entity": "rear-wall"}, {"entity": "east-wall"}, {"entity": "west-sill"}, {"entity": "west-beam"}, {"entity": "window-frame-1"}, {"entity": "window-frame-2"}, {"entity": "window-frame-3"}, {"entity": "facade-west"}, {"entity": "facade-east"}, {"entity": "lintel"}, {"entity": "door-left"}, {"entity": "door-right"}, {"entity": "crate-1"}, {"entity": "relay-plinth"}, {"entity": "bench"}],
+          "checkpoints": [{"entity": "ridge-relay", "spawn": "ridge-spawn"}],
+          "root_motion": {"asset": "anim/root-stride", "clip": 0, "joint": 0, "speed": 1.0, "scale": 1.45, "looping": true, "avatar": "scout-avatar"}
+        },
+        "terrain": {
+          "origin": [-8, -0.08, -16], "cell_size": 2, "width": 9, "depth": 12,
+          "low_color": [0.105, 0.215, 0.157], "high_color": [0.45, 0.36, 0.25],
+          "heights": [
+            2.065, 2.615, 2.198, 2.118, 2.263, 2.578, 2.039, 2.188, 2.425,
+            1.805, 2.106, 2.282, 2.051, 1.806, 2.305, 2.168, 1.932, 1.928,
+            1.805, 1.337, 1.88, 1.802, 1.623, 1.441, 2.007, 1.669, 1.526,
+            1.555, 1.194, 1.111, 1.441, 1.483, 1.032, 1.285, 1.496, 1.329,
+            0.896, 1.229, 0.626, 0.875, 1.031, 1.073, 0.557, 1.048, 1.048,
+            0.349, 0.59, 0.57, 0.327, 0.434, 0.656, 0.432, 0.342, 0.538,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+          ]
+        }
+      }
+    },
+    {
+      "id": "ridge-survey",
+      "title": "Ridge Survey Drone",
+      "background": [0.03, 0.047, 0.065],
+      "hdr": {"exposure_ev": 0.0, "environment": "courtyard", "environment_map": "environment/dawn", "sun_intensity": 1.85},
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {"id": "drone", "name": "Survey drone", "transform": {"translation": [-5.0, 1.457, -11.0]}},
+          {"id": "chassis", "name": "Survey drone chassis", "parent": "drone", "transform": {"translation": [0.0, 0.18, 0.0], "rotation_degrees": [0.0, 0.0, 0.0], "scale": [0.27, 0.18, 0.25]}, "visual": {"type": "mesh", "asset": "mesh/waystation-block", "material": "ochre"}},
+          {"id": "antenna", "name": "Survey drone antenna", "parent": "drone", "transform": {"translation": [0.0, 0.5, 0.0], "rotation_degrees": [0.0, 0.0, 0.0], "scale": [0.19, 0.19, 0.19]}, "visual": {"type": "mesh", "asset": "mesh/waystation-relay", "material": "signal"}},
+          {"id": "outcrop", "name": "Basalt navigation obstacle", "transform": {"translation": [-1.0, 0.99, -10.7], "rotation_degrees": [0.0, 0.0, 0.0], "scale": [0.7, 0.61, 2.15]}, "visual": {"type": "cube"}},
+          {"id": "survey-relay", "name": "Survey route destination", "transform": {"translation": [0.0, 2.5, -12.0], "rotation_degrees": [0.0, 0.0, 0.0], "scale": [0.42, 0.42, 0.42]}, "visual": {"type": "mesh", "asset": "mesh/waystation-relay", "material": "relay"}}
+        ],
+        "terrain": {
+          "origin": [-8.0, -0.08, -16.0],
+          "cell_size": 2.0,
+          "width": 9,
+          "depth": 7,
+          "low_color": [0.105, 0.215, 0.157],
+          "high_color": [0.45, 0.36, 0.25],
+          "heights": [
+            2.065, 2.615, 2.198, 2.118, 2.263, 2.578, 2.039, 2.188, 2.425,
+            1.805, 2.106, 2.282, 2.051, 1.806, 2.305, 2.168, 1.932, 1.928,
+            1.805, 1.337, 1.88, 1.802, 1.623, 1.441, 2.007, 1.669, 1.526,
+            1.555, 1.194, 1.111, 1.441, 1.483, 1.032, 1.285, 1.496, 1.329,
+            0.896, 1.229, 0.626, 0.875, 1.031, 1.073, 0.557, 1.048, 1.048,
+            0.349, 0.59, 0.57, 0.327, 0.434, 0.656, 0.432, 0.342, 0.538,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+          ]
+        },
+        "navigation": {
+          "grid": {"width": 8, "height": 6, "cell_size": 2.0, "origin": [-8.0, -16.0]},
+          "obstacles": ["outcrop"],
+          "units": ["drone"],
+          "speed": 3.8,
+          "seed": 2720183,
+          "bake": {
+            "max_slope_degrees": 25.0,
+            "agent_radius": 0.32,
+            "data": {
+              "version": 1,
+              "grid": {"width": 8, "height": 6, "cell_size": 2.0, "origin": [-8.0, -16.0]},
+              "blocked": [{"x": 2, "z": 1}, {"x": 3, "z": 1}, {"x": 4, "z": 1}, {"x": 2, "z": 2}, {"x": 3, "z": 2}, {"x": 4, "z": 2}, {"x": 2, "z": 3}, {"x": 3, "z": 3}, {"x": 4, "z": 3}],
+              "source_fingerprint": "b4e65bda68b44d27e38f39bb92f24408b1a5d127b9c6e1ce69a8c0db9380a9a4",
+              "checksum": "cd9b863e64ba8c144a658be5420594dd22ad69f4d8883a57058d3fae328715fe"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

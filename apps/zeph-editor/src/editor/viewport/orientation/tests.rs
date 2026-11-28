@@ -1,0 +1,191 @@
+use std::path::Path;
+
+use anyhow::Result;
+use eframe::egui::{Modifiers, PointerButton, Pos2, RawInput};
+use zeph_render::{EditorAxisView, editing::EditSession};
+
+use super::*;
+
+const SCENE: &[u8] = br#"{
+    "version":1,"title":"Project","default_scene":"main",
+    "scenes":[{"id":"main","title":"Main","background":[0,0,0],
+        "geometry":{"type":"entities","entities":[]}}]
+}"#;
+
+fn frame(
+    editor: &mut Editor,
+    context: &egui::Context,
+    events: Vec<Event>,
+) -> (egui::FullOutput, bool) {
+    let mut blocked = false;
+    let output = context.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(430.0, 330.0))),
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            let response = ui.allocate_response(vec2(390.0, 300.0), egui::Sense::click_and_drag());
+            blocked = editor.viewport_orientation(ui, &response);
+            if !blocked {
+                editor.interact_in_viewport(ui, &response).unwrap();
+            }
+        },
+    );
+    (output, blocked)
+}
+
+fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn target(output: &egui::FullOutput, label: &str) -> Pos2 {
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing orientation target {label}"))
+}
+
+#[test]
+fn orientation_overlay_dispatches_all_axes_and_projection_without_a_scene_edit() -> Result<()> {
+    let context = egui::Context::default();
+    let mut editor = Editor::from_session(EditSession::read_manifest(SCENE)?, Path::new("."), None);
+    let manifest = editor.session.manifest_json()?;
+    let camera_start = editor.editor_camera().unwrap();
+    frame(&mut editor, &context, vec![]);
+    let click = |editor: &mut Editor, label| {
+        let (output, _) = frame(editor, &context, vec![]);
+        let pos = target(&output, label);
+        for pressed in [true, false] {
+            assert!(
+                frame(
+                    editor,
+                    &context,
+                    vec![
+                        Event::PointerMoved(pos),
+                        button(pos, PointerButton::Primary, pressed)
+                    ],
+                )
+                .1
+            );
+        }
+    };
+    for (label, axis) in [
+        ("+X", EditorAxisView::Right),
+        ("-X", EditorAxisView::Left),
+        ("+Y", EditorAxisView::Top),
+        ("-Y", EditorAxisView::Bottom),
+        ("+Z", EditorAxisView::Front),
+        ("-Z", EditorAxisView::Back),
+    ] {
+        click(&mut editor, label);
+        let camera = editor.editor_camera().unwrap();
+        assert_eq!(camera.axis_view(), Some(axis));
+        assert_eq!(camera.target(), camera_start.target());
+        assert_eq!(camera.distance(), camera_start.distance());
+    }
+    click(&mut editor, "Orthographic");
+    let camera = editor.editor_camera().unwrap();
+    assert_eq!(camera.projection(), EditorProjection::Perspective);
+    assert_eq!(camera.axis_view(), None);
+    assert_eq!(editor.session.manifest_json()?, manifest);
+    assert!(!editor.session.is_dirty());
+    Ok(())
+}
+
+#[test]
+fn orientation_overlay_owns_a_press_until_release_outside_and_blocks_camera_capture() -> Result<()>
+{
+    let context = egui::Context::default();
+    let mut editor = Editor::from_session(EditSession::read_manifest(SCENE)?, Path::new("."), None);
+    let camera = editor.editor_camera();
+    frame(&mut editor, &context, vec![]);
+    let (output, _) = frame(&mut editor, &context, vec![]);
+    let on_overlay = target(&output, "+Y");
+    let on_scene = Pos2::new(110.0, 210.0);
+    for (events, should_block) in [
+        (
+            vec![
+                Event::PointerMoved(on_overlay),
+                button(on_overlay, PointerButton::Secondary, true),
+            ],
+            true,
+        ),
+        (vec![Event::PointerMoved(on_scene)], true),
+        (
+            vec![button(on_scene, PointerButton::Secondary, false)],
+            true,
+        ),
+        (vec![Event::PointerMoved(on_scene)], false),
+    ] {
+        assert_eq!(frame(&mut editor, &context, events).1, should_block);
+        assert!(!editor.navigation.capturing());
+        assert_eq!(editor.editor_camera(), camera);
+    }
+    Ok(())
+}
+
+#[test]
+fn orientation_overlay_fits_the_image_without_taking_toolbar_space() {
+    let scene = Rect::from_min_size(Pos2::new(12.0, 40.0), vec2(180.0, 145.0));
+    let widget = widget_bounds(scene).unwrap();
+    assert!(scene.contains_rect(widget));
+    assert_eq!(widget.right(), scene.right() - MARGIN);
+    assert_eq!(widget.top(), scene.top() + MARGIN);
+    assert!(widget_bounds(Rect::from_min_size(scene.min, vec2(75.0, 145.0))).is_none());
+}
+
+#[test]
+fn orientation_center_orbits_and_releases_without_editing_the_scene() -> Result<()> {
+    let context = egui::Context::default();
+    let mut editor = Editor::from_session(EditSession::read_manifest(SCENE)?, Path::new("."), None);
+    editor.navigate(CameraCommand::Orthographic)?;
+    let before = editor.editor_camera().unwrap();
+    let manifest = editor.session.manifest_json()?;
+    frame(&mut editor, &context, vec![]);
+    let (output, _) = frame(&mut editor, &context, vec![]);
+    let center = target(&output, "Orthographic") - vec2(0.0, 54.0);
+    let outside = center + vec2(-126.0, 32.0);
+    assert!(
+        frame(
+            &mut editor,
+            &context,
+            vec![
+                Event::PointerMoved(center),
+                button(center, PointerButton::Primary, true),
+            ]
+        )
+        .1
+    );
+    assert!(editor.navigation.capturing());
+    assert!(frame(&mut editor, &context, vec![Event::PointerMoved(outside)]).1);
+    let during = editor.editor_camera().unwrap();
+    assert_ne!(before.yaw(), during.yaw());
+    assert_ne!(before.pitch(), during.pitch());
+    assert_eq!(before.target(), during.target());
+    assert_eq!(before.distance(), during.distance());
+    assert_eq!(during.projection(), EditorProjection::Orthographic);
+    assert!(
+        frame(
+            &mut editor,
+            &context,
+            vec![button(outside, PointerButton::Primary, false)]
+        )
+        .1
+    );
+    assert!(!editor.navigation.capturing());
+    assert_eq!(editor.session.manifest_json()?, manifest);
+    assert!(!editor.session.is_dirty());
+    Ok(())
+}

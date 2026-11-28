@@ -10,25 +10,37 @@ use zeph_render::editing::EditSession;
 
 use super::{
     Document, Editor,
-    actions::{
-        APPLY_PLAY_POSITIONS, COPY, CREATE_SCENE, DUPLICATE, FIND, FRAME_SELECTION, PASTE,
-        PLAY_PAUSE, PLAY_START, PLAY_STEP, PLAY_STOP, REDO, RENAME, RESTORE_DRAFT, SAVE, SAVE_COPY,
-        UNDO, WRITE_DRAFT,
-    },
+    actions::SAVE,
     control::LiveControl,
     exporter::{Action as ExportAction, Exporter},
     layout::{Layout, Panel},
+    profiler::LogTarget,
     theme,
 };
 
 pub(super) mod documents;
+mod edit_history;
 mod exports;
+mod git;
+mod help;
+mod menu;
+#[cfg(test)]
+mod prefab_drag_tests;
 mod recents;
 mod scene_run;
+mod search;
+mod source_control;
+mod startup;
+#[cfg(test)]
+mod tests_workbench_modes;
 pub(in crate::editor) mod tool_windows;
+mod toolbar;
+mod ui_design;
 pub(crate) use recents::default_state_directory;
 pub(super) use scene_run::SceneRunAction;
 use scene_run::SceneRunDialog;
+pub(super) use search::Mode as SearchMode;
+pub(crate) use startup::LaunchApp;
 use tool_windows::{Operation as WindowOperation, ToolWindows};
 
 pub(crate) struct EditorApp {
@@ -37,35 +49,52 @@ pub(crate) struct EditorApp {
     pub(super) viewport_focused: bool,
     pub(super) exporter: Exporter,
     pub(super) tool_windows: ToolWindows,
+    source_control: source_control::SourceControl,
+    help: help::Help,
+    search: search::Search,
     confirm_close: bool,
     allow_close: bool,
     control: Option<LiveControl>,
     document_dialog: Option<documents::Dialog>,
+    document_open: Option<documents::DocumentOpen>,
+    project_viewport: Option<startup::ProjectActivity>,
     recent_projects: recents::RecentProjects,
     close_after_export: bool,
+    return_to_projects: bool,
     scene_run_dialog: Option<SceneRunDialog>,
 }
 
 impl EditorApp {
-    pub fn new(
-        context: &eframe::CreationContext<'_>,
+    fn new(
+        context: &egui::Context,
+        render_state: Option<eframe::egui_wgpu::RenderState>,
         document: Document,
         session: EditSession,
         root: &Path,
-        state_directory: Option<PathBuf>,
+        recent_projects: recents::RecentProjects,
     ) -> Self {
-        Self::from_editor(
-            Editor::new(context, document, session, root),
+        Self::with_recent_projects(
+            Editor::new(context, render_state, document, session, root),
             root,
-            state_directory,
+            recent_projects,
         )
     }
 
     pub(super) fn from_editor(
-        mut editor: Editor,
+        editor: Editor,
         root: &Path,
         state_directory: Option<PathBuf>,
     ) -> Self {
+        Self::with_recent_projects(editor, root, recents::RecentProjects::load(state_directory))
+    }
+
+    fn with_recent_projects(
+        mut editor: Editor,
+        root: &Path,
+        recent_projects: recents::RecentProjects,
+    ) -> Self {
+        #[cfg(feature = "wasm")]
+        editor.set_rust_state_directory(recent_projects.state_directory().map(Path::to_owned));
         let (layout, error) = Layout::load(root);
         if let Some(error) = error {
             editor.error = Some(format!("Default layout restored: {error:#}"));
@@ -76,12 +105,18 @@ impl EditorApp {
             viewport_focused: false,
             exporter: Exporter::default(),
             tool_windows: ToolWindows::default(),
+            source_control: source_control::SourceControl::default(),
+            help: help::Help::default(),
+            search: search::Search::default(),
             confirm_close: false,
             allow_close: false,
             control: None,
             document_dialog: None,
-            recent_projects: recents::RecentProjects::load(state_directory),
+            document_open: None,
+            project_viewport: None,
+            recent_projects,
             close_after_export: false,
+            return_to_projects: false,
             scene_run_dialog: None,
         };
         app.record_recent_project();
@@ -90,17 +125,47 @@ impl EditorApp {
     }
 
     pub(super) fn sync_extension_panels(&mut self) {
-        if !self.editor.extensions.has_panels() {
+        self.editor.extensions.take_panel_sync();
+        if !self.editor.extensions.has_shared_panels() {
             self.layout.set_panel_visible(Panel::ExtensionTools, false);
+        }
+        let unavailable: Vec<_> = self
+            .layout
+            .plugin_panels()
+            .filter(|&id| self.editor.extensions.dock_panel(id).is_none())
+            .collect();
+        for id in unavailable {
+            self.layout.set_panel_visible(Panel::Plugin(id), false);
         }
     }
 
     pub(super) fn ensure_panel_available(&self, panel: Panel) -> Result<()> {
-        ensure!(
-            panel != Panel::ExtensionTools || self.editor.extensions.has_panels(),
-            "No enabled extension panels"
-        );
+        match panel {
+            Panel::ExtensionTools => ensure!(
+                self.editor.extensions.has_shared_panels(),
+                "No active plugins provide tools"
+            ),
+            Panel::Plugin(id) => ensure!(
+                self.editor.extensions.dock_panel(id).is_some(),
+                "Plugin panel {} is unavailable",
+                id.as_str()
+            ),
+            _ => {}
+        }
         Ok(())
+    }
+
+    pub(super) fn open_console_target(&mut self, target: LogTarget) -> Result<()> {
+        match target {
+            LogTarget::Entity(location) => {
+                self.editor.select_console_entity(location)?;
+                self.activate_panel(Panel::Hierarchy)?;
+                self.activate_panel(Panel::Inspector)
+            }
+            LogTarget::Script(source) => {
+                self.editor.script_editor.open(&self.editor.assets, source)
+            }
+        }
     }
 
     pub fn enable_stdio_control(&mut self, ctx: egui::Context) {
@@ -133,7 +198,8 @@ impl eframe::App for EditorApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.editor
             .suspend_play_audio(ctx.input(|input| input.viewport().minimized == Some(true)));
-        if let Some(mut control) = self.control.take()
+        if self.document_open.is_none()
+            && let Some(mut control) = self.control.take()
             && control.poll(self, ctx)
         {
             self.control = Some(control);
@@ -142,14 +208,24 @@ impl eframe::App for EditorApp {
         self.poll_export(ctx);
         if ctx.input(|input| !input.focused || input.viewport().minimized == Some(true)) {
             self.editor.cancel_inspector_gesture();
+            self.editor.cancel_viewport_gesture();
+            self.editor.cancel_terrain_stroke();
+            self.editor.navigation.abandon_capture();
         }
-        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.document_open.take().is_some() {
+                self.document_dialog = None;
+            }
+            self.editor.navigation.abandon_capture();
+            if self.allow_close {
+                return;
+            }
             self.editor.cancel_gesture();
             if self.exporter.is_busy() {
                 self.exporter.cancel();
                 self.close_after_export = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            } else if self.editor.session.is_dirty() {
+            } else if self.has_unsaved_changes() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if ctx.input(|input| input.viewport().minimized == Some(true)) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -157,14 +233,35 @@ impl eframe::App for EditorApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 self.confirm_close = true;
             }
+        } else {
+            self.poll_document_open(ctx);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.editor.terrain_tools.enabled = false;
+        #[cfg(windows)]
+        self.editor.set_viewport_window(_frame);
+        if self.document_open.is_none() {
+            self.open_dropped_project(ui.ctx());
         }
-        self.editor.assets.poll();
+        if !self.confirm_close && self.show_project_opening(ui) {
+            self.show_tool_windows(ui.ctx());
+            return;
+        }
+        self.route_project_search_shortcut(ui.ctx());
+        if !self.project_search_open() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.editor.terrain_tools.enabled = false;
+            self.editor.cancel_terrain_stroke();
+        }
+        if self.editor.poll_assets() {
+            Editor::request_ui_inspector(ui.ctx());
+        }
+        #[cfg(feature = "wasm")]
+        if self.editor.poll_rust_build(ui.ctx())
+            && let Err(error) = self.layout.activate_panel(Panel::Viewport)
+        {
+            self.editor.error = Some(format!("Open viewport: {error:#}"));
+        }
         if self.editor.assets.is_busy() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
@@ -172,6 +269,7 @@ impl eframe::App for EditorApp {
             ui.ctx(),
             (self.viewport_focused || self.layout.panel_active(Panel::Viewport))
                 && self.document_dialog.is_none()
+                && !self.help.is_open()
                 && !self.confirm_close,
         );
         if let Err(error) = self.editor.drive_play(ui.ctx()) {
@@ -185,21 +283,23 @@ impl eframe::App for EditorApp {
                     .inner_margin(egui::Margin::symmetric(8, 2)),
             )
             .show(ui, |ui| self.menu_bar(ui));
+        if self.return_to_projects {
+            return;
+        }
+        if !self.confirm_close && self.show_project_opening(ui) {
+            self.show_tool_windows(ui.ctx());
+            return;
+        }
+        if self.document_dialog.is_some() || self.confirm_close {
+            self.editor.navigation.abandon_capture();
+        }
         let show_error = egui::Panel::top("editor-toolbar")
             .frame(
                 egui::Frame::new()
                     .fill(theme::chrome(ui))
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let show_error = self.editor.project_header(ui, self.viewport_focused);
-                    ui.separator();
-                    ui.menu_button("External Run", |ui| self.scene_run_menu(ui));
-                    show_error
-                })
-                .inner
-            })
+            .show(ui, |ui| self.workbench_toolbar(ui))
             .inner;
         if show_error {
             self.viewport_focused = false;
@@ -212,19 +312,29 @@ impl eframe::App for EditorApp {
         if minimized || !self.profiler_visible() {
             self.editor.sync_profiler_visibility(false);
         }
-        self.editor
-            .profiler
-            .note_status(&self.editor.status, self.editor.error.as_deref());
+        self.editor.note_console_status();
         self.editor.entities.clear_hierarchy_focus();
+        super::dock_drag::begin(
+            ui.ctx(),
+            !minimized
+                && !self.viewport_focused
+                && self.document_dialog.is_none()
+                && self.scene_run_dialog.is_none()
+                && !self.help.is_open()
+                && !self.confirm_close,
+        );
         let mut tabs = EditorTabs {
             editor: &mut self.editor,
             exporter: &mut self.exporter,
+            source_control: &mut self.source_control,
             export_action: None,
             export_starts_allowed: !self.close_after_export && !self.confirm_close,
             viewport_drawn: false,
             inspector_drawn: false,
             profiler_drawn: false,
             scene_opened: false,
+            scene_settings_opened: false,
+            console_target: None,
             detach: None,
         };
         egui::CentralPanel::default()
@@ -233,7 +343,7 @@ impl eframe::App for EditorApp {
                 if self.viewport_focused {
                     egui::Frame::new()
                         .inner_margin(10)
-                        .stroke(egui::Stroke::new(1.0, theme::FOCUS))
+                        .stroke(egui::Stroke::new(1.0, theme::accent(ui)))
                         .show(ui, |ui| {
                             tabs.viewport_drawn = show_viewport(ui, tabs.editor);
                         });
@@ -258,9 +368,33 @@ impl eframe::App for EditorApp {
         let inspector_drawn = tabs.inspector_drawn;
         let profiler_drawn = tabs.profiler_drawn;
         let scene_opened = tabs.scene_opened;
+        let scene_settings_opened = tabs.scene_settings_opened;
         let detach = tabs.detach;
-        if let Some(action) = tabs.export_action {
+        let open_git_panel = tabs.source_control.open_panel.take();
+        let console_target = tabs.console_target.take();
+        let export_action = tabs.export_action;
+        if let Some(target) = console_target {
+            if let Err(error) = self.open_console_target(target) {
+                self.editor.error = Some(format!("Open Console link: {error:#}"));
+            } else {
+                self.editor.error = None;
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(action) = export_action {
             self.dispatch_export_action(action);
+        }
+        if Editor::take_ui_inspector_request(ui.ctx()) {
+            if let Err(error) = self.activate_panel(Panel::Inspector) {
+                self.editor.error = Some(format!("Open Inspector: {error:#}"));
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(panel) = open_git_panel {
+            if let Err(error) = self.activate_panel(panel) {
+                self.editor.error = Some(format!("Open {}: {error:#}", panel.label()));
+            }
+            ui.ctx().request_repaint();
         }
         if let Some(panel) = detach
             && let Err(error) = self.tool_window(panel, WindowOperation::Open)
@@ -273,12 +407,49 @@ impl eframe::App for EditorApp {
             }
             ui.ctx().request_repaint();
         }
-        self.sync_extension_panels();
+        let lighting_requested = Editor::take_scene_lighting_request(ui.ctx());
+        let variables_requested = Editor::take_gameplay_variables_request(ui.ctx());
+        let picked_entity =
+            std::mem::take(&mut self.editor.viewport_tools.inspector_requested_by_pick);
+        if scene_settings_opened || lighting_requested || variables_requested {
+            if let Err(error) = self.activate_panel(Panel::SceneSettings) {
+                self.editor.error = Some(format!("Open Scene Settings: {error:#}"));
+            } else if variables_requested {
+                self.editor.focus_gameplay_variables(ui.ctx());
+            }
+            ui.ctx().request_repaint();
+        } else if picked_entity {
+            match self.layout.show_inspector_over_scene_settings() {
+                Ok(true) => ui.ctx().request_repaint(),
+                Ok(false) => {}
+                Err(error) => self.editor.error = Some(format!("Open Inspector: {error:#}")),
+            }
+        }
+        if Editor::take_collision_layer_settings_request(ui.ctx()) {
+            if let Err(error) = self.open_tool(Panel::ProjectSettings) {
+                self.editor.error = Some(format!("Open Collision Layers: {error:#}"));
+            } else {
+                self.editor.show_project_collision_layers();
+            }
+            ui.ctx().request_repaint();
+        }
+        if self.editor.script_editor.take_focus_request() {
+            if let Err(error) = self.activate_panel(Panel::ScriptEditor) {
+                self.editor.error = Some(format!("Open Scripts — {error:#}"));
+            }
+            ui.ctx().request_repaint();
+        }
+        if self.editor.extensions.take_panel_sync() {
+            self.sync_extension_panels();
+        }
         if !inspector_drawn {
             self.editor.cancel_inspector_gesture();
         }
+        self.editor.reconcile_particle_preview();
         if !viewport_drawn {
+            self.editor.camera_monitor.request(None);
             self.editor.cancel_viewport_gesture();
+            self.editor.cancel_terrain_stroke();
             self.editor.navigation.abandon_capture();
             self.editor.release_game_input();
         }
@@ -307,6 +478,12 @@ impl eframe::App for EditorApp {
             }
             return;
         }
+        if let Some(saved) = self.editor.show_prefab_capture(ui.ctx()) {
+            if saved && let Err(error) = self.activate_panel(Panel::Prefabs) {
+                self.editor.error = Some(format!("Open Prefabs: {error:#}"));
+            }
+            return;
+        }
         if self.editor.show_save_copy_dialog(ui.ctx()) || self.editor.show_camera_settings(ui.ctx())
         {
             return;
@@ -326,9 +503,24 @@ impl eframe::App for EditorApp {
         if self.show_scene_run_dialog(ui.ctx()) {
             return;
         }
+        if !self.editor.play.active() && help::Help::shortcut(ui) {
+            self.project_search_blocked();
+            self.open_help(ui.ctx());
+        }
+        if self.help.is_open() {
+            self.show_help(ui.ctx());
+            return;
+        }
+        if self.show_project_search(ui.ctx()) {
+            return;
+        }
+        if self.should_open_search(ui.ctx()) {
+            self.editor.search_request = Some(SearchMode::Named);
+        }
         self.editor.handle_shortcut(ui.ctx());
         self.editor.action_palette(ui);
-        self.editor.keymap.show(ui.ctx());
+        self.open_requested_search(ui.ctx());
+        self.show_project_search(ui.ctx());
         self.dispatch_scene_run_action(ui.ctx());
     }
 
@@ -340,199 +532,21 @@ impl eframe::App for EditorApp {
 }
 
 impl EditorApp {
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            main_menu(ui, "File", |ui| {
-                self.editor.action_button(ui, CREATE_SCENE);
-                if ui.button("Open project…").clicked() {
-                    self.start_document_dialog(documents::Operation::Open);
-                    ui.close();
-                }
-                self.recent_projects_menu(ui);
-                ui.separator();
-                self.editor.action_button(ui, SAVE);
-                if ui.button("Save As…").clicked() {
-                    self.start_document_dialog(documents::Operation::SaveAs);
-                    ui.close();
-                }
-                self.editor.action_button(ui, SAVE_COPY);
-                self.editor.action_button(ui, super::actions::MIGRATE_COMPONENTS);
-                ui.separator();
-                self.editor.action_button(ui, WRITE_DRAFT);
-                self.editor.action_button(ui, RESTORE_DRAFT);
-                ui.separator();
-                if ui.button("Export project…").clicked() {
-                    if let Err(error) = self.layout.activate_panel(Panel::Export) {
-                        self.editor.error = Some(format!("Open export: {error:#}"));
-                    }
-                    self.viewport_focused = false;
-                    ui.close();
-                }
-            });
-            main_menu(ui, "Edit", |ui| {
-                self.editor.action_button(ui, UNDO);
-                self.editor.action_button(ui, REDO);
-                ui.separator();
-                self.editor.action_button(ui, COPY);
-                self.editor.action_button(ui, PASTE);
-                self.editor.action_button(ui, RENAME);
-                self.editor.action_button(ui, DUPLICATE);
-                if ui.button("Keyboard shortcuts").clicked() {
-                    self.editor.keymap.open();
-                    ui.close();
-                }
-            });
-            main_menu(ui, "View", |ui| {
-                if ui
-                    .selectable_label(self.viewport_focused, "Focus viewport")
-                    .clicked()
-                {
-                    self.viewport_focused = !self.viewport_focused;
-                    ui.close();
-                }
-                ui.menu_button("Panels", |ui| {
-                    for panel in Panel::ALL {
-                        if self.ensure_panel_available(panel).is_err() {
-                            continue;
-                        }
-                        if tool_windows::PANELS.contains(&panel) {
-                            continue;
-                        }
-                        let visible = self.layout.panel_visible(panel);
-                        if ui.selectable_label(visible, panel.label()).clicked()
-                            && let Err(error) = self.set_panel_visible(panel, !visible)
-                        {
-                            self.editor.error = Some(format!("{}: {error:#}", panel.label()));
-                        }
-                    }
-                });
-                if ui.button("Profiler").clicked() {
-                    if let Err(error) = self.layout.activate_panel(Panel::Profiler) {
-                        self.editor.error = Some(format!("Open profiler: {error:#}"));
-                    }
-                    self.viewport_focused = false;
-                    ui.close();
-                }
-                ui.separator();
-                self.editor.action_button(ui, FRAME_SELECTION);
-                self.editor.navigation_menu(ui);
-                let mut grid = self.editor.extensions.current().construction_grid;
-                if ui
-                    .checkbox(&mut grid, "Construction grid")
-                    .on_hover_text("Show world axes and the move snap grid in Edit")
-                    .changed()
-                    && let Err(error) = self.editor.set_workspace_construction_grid(grid)
-                {
-                    self.editor.error = Some(format!("Construction grid: {error:#}"));
-                }
-                let mut motion_vectors = self.editor.motion_vectors;
-                if ui
-                    .checkbox(&mut motion_vectors, "Motion vectors")
-                    .on_hover_text(
-                        "Gray is stationary. Red and green show signed motion. Magenta marks rejected history.",
-                    )
-                    .changed()
-                {
-                    self.editor.set_motion_vectors(motion_vectors);
-                }
-                if ui.button("Restore default layout").clicked() {
-                    self.close_tool_windows();
-                    self.layout.reset();
-                    self.viewport_focused = false;
-                    ui.close();
-                }
-                if ui.button("Save layout").clicked() {
-                    self.save_layout();
-                    ui.close();
-                }
-            });
-            main_menu(ui, "Scene", |ui| {
-                if ui
-                    .add_enabled(self.editor.scene_navigation_enabled(), egui::Button::new("Open scene…"))
-                    .clicked()
-                {
-                    match self.layout.activate_panel(Panel::Project) {
-                        Ok(()) => self.editor.scene_browser.focus_search(),
-                        Err(error) => self.editor.error = Some(format!("Open Project: {error:#}")),
-                    }
-                    self.viewport_focused = false;
-                    ui.close();
-                }
-                if ui.button("Scene Settings").clicked() {
-                    if let Err(error) = self.activate_panel(Panel::SceneSettings) {
-                        self.editor.error = Some(format!("Open Scene Settings: {error:#}"));
-                    }
-                    ui.close();
-                }
-                ui.menu_button("Play controls", |ui| {
-                    for action in [PLAY_START, PLAY_PAUSE, PLAY_STEP, PLAY_STOP, APPLY_PLAY_POSITIONS,
-                        super::actions::PLAY_MUTE_AUDIO] {
-                        self.editor.action_button(ui, action);
-                    }
-                });
-                ui.separator();
-                self.scene_run_menu(ui);
-            });
-            main_menu(ui, "Tools", |ui| {
-                self.editor.action_button(ui, FIND);
-                for panel in [Panel::ProjectSettings, Panel::Preferences, Panel::ExtensionTools] {
-                    if self.ensure_panel_available(panel).is_ok()
-                        && ui.button(panel.label()).clicked()
-                    {
-                        if let Err(error) = self.open_tool(panel) {
-                            self.editor.error = Some(format!("Open {}: {error:#}", panel.label()));
-                        }
-                        self.viewport_focused = false;
-                        ui.close();
-                    }
-                }
-                if ui.button("Runtime UI editor").clicked() {
-                    if let Err(error) = self.layout.activate_panel(Panel::RuntimeUi) {
-                        self.editor.error = Some(format!("Open runtime UI editor: {error:#}"));
-                    } else if self
-                        .editor
-                        .session
-                        .project()
-                        .scene_index(Some(&self.editor.selected))
-                        .is_ok_and(|index| {
-                            self.editor.session.project().scenes[index].has_runtime_ui()
-                        })
-                        && !self.editor.play.active()
-                        && let Err(error) = self.editor.open_ui_authoring()
-                    {
-                        self.editor.error = Some(format!("Preview: {error:#}"));
-                    }
-                    self.viewport_focused = false;
-                    ui.close();
-                }
-                if ui.button("Input Map").clicked() {
-                    if let Err(error) = self.open_tool(Panel::ProjectSettings) {
-                        self.editor.error = Some(format!("Open Input Map: {error:#}"));
-                    } else {
-                        self.editor.show_project_input_map();
-                    }
-                    self.viewport_focused = false;
-                    ui.close();
-                }
-            });
-            main_menu(ui, "Help", |ui| {
-                ui.label("Click a visible entity to select it.");
-                ui.label("Drag a handle to edit. Escape cancels the drag.");
-                ui.label("Alt + drag orbits. Middle drag pans. The wheel dollies.");
-                ui.label("Hold right mouse to look and fly with WASD, Q and E.");
-            });
-        });
+    fn open_help(&mut self, ctx: &egui::Context) {
+        self.editor.navigation.abandon_capture();
+        self.editor.release_game_input();
+        self.help.open(ctx);
     }
 
     fn close_dialog(&mut self, ctx: &egui::Context) {
         let response = egui::Modal::new(egui::Id::new("unsaved-document")).show(ctx, |ui| {
             ui.heading("Save changes before closing?");
             if let Some(error) = &self.editor.error {
-                ui.colored_label(super::ERROR, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal(|ui| {
                 if ui.button("Save and close").clicked() {
-                    match self.editor.invoke_action(super::actions::SAVE, None) {
+                    match self.save_changes() {
                         Ok(()) => self.allow_close = true,
                         Err(error) => self.editor.error = Some(format!("{error:#}")),
                     }
@@ -556,12 +570,15 @@ impl EditorApp {
 struct EditorTabs<'a> {
     editor: &'a mut Editor,
     exporter: &'a mut Exporter,
+    source_control: &'a mut source_control::SourceControl,
     export_action: Option<ExportAction>,
     export_starts_allowed: bool,
     viewport_drawn: bool,
     inspector_drawn: bool,
     profiler_drawn: bool,
     scene_opened: bool,
+    scene_settings_opened: bool,
+    console_target: Option<super::profiler::LogTarget>,
     detach: Option<Panel>,
 }
 
@@ -573,6 +590,11 @@ impl TabViewer for EditorTabs<'_> {
     }
 
     fn title(&mut self, panel: &mut Panel) -> egui::WidgetText {
+        if let Panel::Plugin(id) = *panel
+            && let Some(entry) = self.editor.extensions.dock_panel(id)
+        {
+            return entry.label.into();
+        }
         panel.label().into()
     }
 
@@ -587,6 +609,13 @@ impl TabViewer for EditorTabs<'_> {
         false
     }
 
+    fn on_close(&mut self, panel: &mut Panel) -> egui_dock::tab_viewer::OnCloseResponse {
+        if *panel == Panel::Preferences {
+            self.editor.keymap.discard_draft();
+        }
+        egui_dock::tab_viewer::OnCloseResponse::Close
+    }
+
     fn scroll_bars(&self, _panel: &Panel) -> [bool; 2] {
         [false, false]
     }
@@ -597,15 +626,19 @@ impl TabViewer for EditorTabs<'_> {
             Panel::Hierarchy => {
                 let scope =
                     ui.make_persistent_id(self.editor.document.as_ref().map(Document::path));
-                ui.push_id(scope, |ui| {
-                    ui.add_enabled_ui(!self.editor.play.active(), |ui| self.editor.hierarchy(ui));
-                });
+                self.scene_settings_opened = ui
+                    .push_id(scope, |ui| {
+                        ui.add_enabled_ui(!self.editor.play.active(), |ui| {
+                            self.editor.hierarchy(ui)
+                        })
+                        .inner
+                    })
+                    .inner;
             }
             Panel::Project => self.scene_opened = self.editor.project_browser(ui),
             Panel::Assets => self.editor.assets_panel(ui),
             Panel::Prefabs => self.editor.prefab_browser(ui),
             Panel::Input => self.editor.input_panel(ui),
-            Panel::RuntimeUi => self.editor.ui_authoring_panel(ui),
             Panel::Export => {
                 let root = self.editor.document.as_ref().map(Document::root);
                 let available = self.export_starts_allowed
@@ -613,22 +646,27 @@ impl TabViewer for EditorTabs<'_> {
                     && !self.editor.session.has_active_transaction();
                 self.export_action = self.exporter.show(ui, available, root);
             }
-            Panel::Inspector => {
+            Panel::Inspector | Panel::RuntimeUi => {
                 self.inspector_drawn = has_drawable_area(ui);
                 if self.inspector_drawn {
-                    self.editor.inspector_header(ui);
-                    let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add_enabled_ui(!self.editor.play.active(), |ui| {
-                            self.editor.inspector(ui)
+                    if self.editor.ui_inspector_active() {
+                        self.editor.ui_authoring_inspector(ui);
+                    } else {
+                        self.editor.inspector_header(ui);
+                        let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.add_enabled_ui(!self.editor.play.active(), |ui| {
+                                self.editor.inspector(ui)
+                            });
+                            self.editor.animation_event_log(ui);
                         });
-                        self.editor.animation_event_log(ui);
-                    });
-                    settle_inspector_scrollbar(ui.ctx(), &scroll);
+                        settle_inspector_scrollbar(ui.ctx(), &scroll);
+                    }
                 }
             }
             Panel::Console => {
-                self.editor.diagnostics(ui);
+                self.console_target = self.editor.diagnostics(ui);
             }
+            Panel::EditHistory => self.editor.edit_history_panel(ui),
             Panel::Profiler => {
                 self.profiler_drawn = has_drawable_area(ui);
                 if self.profiler_drawn {
@@ -636,10 +674,26 @@ impl TabViewer for EditorTabs<'_> {
                 }
             }
             Panel::SceneSettings => self.editor.scene_settings_panel(ui),
+            Panel::ScriptEditor => self.editor.script_editor_panel(ui),
+            Panel::SourceControl | Panel::GitHistory | Panel::GitDiff => self.source_control.show(
+                ui,
+                self.editor.document.as_ref(),
+                *panel,
+                self.editor.session.is_dirty(),
+            ),
             Panel::Preferences | Panel::ProjectSettings => {
                 tool_windows::settings_panel(self.editor, ui, *panel)
             }
-            Panel::ExtensionTools => self.editor.extension_panels(ui),
+            Panel::ExtensionTools | Panel::Plugin(_) => {
+                if has_drawable_area(ui) {
+                    let scope =
+                        ui.make_persistent_id(self.editor.document.as_ref().map(Document::path));
+                    ui.push_id(scope, |ui| match *panel {
+                        Panel::Plugin(id) => self.editor.extension_dock(ui, id),
+                        _ => self.editor.extension_panels(ui),
+                    });
+                }
+            }
         }
     }
 }
@@ -651,7 +705,9 @@ fn main_menu(ui: &mut egui::Ui, title: &'static str, contents: impl FnOnce(&mut 
     let current = context.data(|data| data.get_temp::<egui::Id>(group));
     let tracked_open = current.filter(|id| egui::Popup::is_id_open(&context, *id));
     let response = ui.add(egui::Button::selectable(tracked_open == Some(id), title).frame(false));
-    let popup = egui::Popup::menu(&response).id(id);
+    let popup = egui::Popup::menu(&response)
+        .id(id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     // Hover-switch only within this menubar while egui 0.35 is pinned.
     let popup =
         if response.hovered() && !response.clicked() && tracked_open.is_some_and(|open| open != id)
@@ -695,6 +751,75 @@ mod tests {
     use egui_dock::{DockState, NodeIndex};
 
     struct TestTabs;
+
+    #[test]
+    fn menubar_keeps_direct_actions_open_and_dismisses_window_actions() {
+        fn location(output: &egui::FullOutput, label: &str) -> Pos2 {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing menu item {label}"))
+        }
+
+        let ctx = egui::Context::default();
+        let mut toggled = false;
+        let mut opened_dialog = false;
+        let group = std::cell::Cell::new(None);
+        let mut frame = |events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::MenuBar::new().ui(ui, |ui| {
+                        group.set(Some(ui.make_persistent_id("main-menus")));
+                        main_menu(ui, "View", |ui| {
+                            ui.checkbox(&mut toggled, "Construction grid");
+                            ui.menu_button("Camera", |ui| {
+                                if ui.button("Camera settings…").clicked() {
+                                    opened_dialog = true;
+                                    ui.close();
+                                }
+                            });
+                        });
+                    });
+                },
+            )
+        };
+        let click = |frame: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput, pos| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), button(true)]);
+            frame(vec![button(false)]);
+            frame(vec![])
+        };
+        let open =
+            |ctx: &egui::Context| egui::Popup::is_id_open(ctx, group.get().unwrap().with("View"));
+
+        let output = frame(vec![]);
+        let output = click(&mut frame, location(&output, "View"));
+        let output = click(&mut frame, location(&output, "Construction grid"));
+        assert!(open(&ctx));
+
+        frame(vec![Event::PointerMoved(location(&output, "Camera"))]);
+        let output = frame(vec![]);
+        click(&mut frame, location(&output, "Camera settings…"));
+        assert!(!open(&ctx));
+        assert!(toggled);
+        assert!(opened_dialog);
+    }
 
     impl TabViewer for TestTabs {
         type Tab = Panel;

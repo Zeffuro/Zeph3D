@@ -31,8 +31,26 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    let mut launch = std::env::args_os().skip(1).peekable();
+    if let Some(version) = launch
+        .peek()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix("--check-streamline-abi="))
+    {
+        ensure!(
+            cfg!(all(windows, target_arch = "x86_64"))
+                && version.parse::<u32>() == Ok(zeph_rhi_wgpu::STREAMLINE_BRIDGE_ABI),
+            "The player and NVIDIA bridge require matching Windows x64 builds"
+        );
+        launch.next();
+        ensure!(
+            launch.next().is_none(),
+            "The bridge ABI check takes no additional options"
+        );
+        return Ok(());
+    }
     zeph_showcase_game::register()?;
-    let Some(mut args) = Args::parse(std::env::args_os().skip(1))? else {
+    let Some(mut args) = Args::parse(launch)? else {
         println!("{}", args::HELP);
         #[cfg(all(feature = "gameplay-reload", debug_assertions))]
         println!("\n{}", args::GAMEPLAY_HELP);
@@ -122,6 +140,7 @@ fn report_animation_events(args: &Args, project: &Project, ticks: u32) -> Result
 }
 
 fn check_project(project: &Project) -> Result<()> {
+    project.verify_script_property_assets()?;
     for (id, texture) in project.texture_assets() {
         texture
             .transcode(false)

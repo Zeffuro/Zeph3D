@@ -5,7 +5,7 @@ use zeph_gameplay::ability::{AbilityConfig, Targeting, resolve_targets};
 use zeph_physics::{PhysicsError, PhysicsWorld3d};
 use zeph_scene::{FIXED_HZ, Runtime};
 
-use super::{Aim, Pulse, TERRAIN, Trial};
+use super::{ALL_COLLIDERS, Aim, Pulse, Trial};
 
 const MAX_PROJECTILES: f64 = 8.0;
 
@@ -120,7 +120,7 @@ impl Trial {
                 index += 1;
                 continue;
             }
-            let terrain = world.raycast(from, direction, distance, TERRAIN)?;
+            let terrain = world.raycast_solids(from, direction, distance, ALL_COLLIDERS)?;
             self.collect_candidates();
             resolve_targets(
                 AbilityConfig {

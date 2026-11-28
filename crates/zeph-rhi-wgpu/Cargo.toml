@@ -8,6 +8,7 @@ publish.workspace = true
 render-bench = []
 
 [dependencies]
+zeph-streamline.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 glam.workspace = true

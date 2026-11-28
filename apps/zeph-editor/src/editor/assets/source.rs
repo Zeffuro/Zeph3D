@@ -2,17 +2,18 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{BufReader, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
+pub(super) use zeph_asset::gltf_source::GltfInput;
+use zeph_asset::gltf_source::{MAX_BUFFERS, relative_uri};
 use zeph_asset::{AssetId, ContentHash, MAX_FILE_BYTES};
 
-use super::jobs::JobProgress;
+use super::{BrowserKind, jobs::JobProgress};
 
 const PATH_PREFIX: &str = "source/path/";
 const INPUT_PREFIX: &str = "source/input/";
-const MAX_BUFFERS: usize = 1023;
 
 pub(super) fn fingerprint(path: &Path, progress: &JobProgress) -> Result<ContentHash> {
     let file = File::open(path)?;
@@ -38,33 +39,41 @@ pub(super) fn fingerprint(path: &Path, progress: &JobProgress) -> Result<Content
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum GltfInput {
-    Buffer(usize),
-    Image(usize),
-}
-
-impl GltfInput {
-    pub fn from_suffix(value: &str) -> Option<Self> {
-        let (kind, index) = value.split_once('-')?;
-        if index.len() > 1 && index.starts_with('0') {
-            return None;
-        }
-        let index = index.parse().ok()?;
-        match kind {
-            "buffer" => Some(Self::Buffer(index)),
-            "image" => Some(Self::Image(index)),
-            _ => None,
-        }
-    }
-}
-
 pub(super) fn gltf_paths(path: &Path, document: &[u8]) -> Result<Vec<(GltfInput, PathBuf)>> {
-    let gltf =
-        gltf::Gltf::from_slice_without_validation(document).context("parse glTF dependencies")?;
+    let gltf = parse_gltf(document)?;
+    gltf_paths_impl(path, gltf.as_json(), false)
+}
+
+pub(super) fn intake_gltf(
+    path: &Path,
+    document: &[u8],
+) -> Result<(BrowserKind, Vec<(GltfInput, PathBuf)>)> {
+    let gltf = parse_gltf(document)?;
+    let root = gltf.as_json();
+    let kind = if root
+        .nodes
+        .iter()
+        .any(|node| node.mesh.is_some() && node.skin.is_some())
+    {
+        BrowserKind::Animation
+    } else {
+        BrowserKind::Mesh
+    };
+    Ok((kind, gltf_paths_impl(path, root, true)?))
+}
+
+fn parse_gltf(document: &[u8]) -> Result<gltf::Gltf> {
+    gltf::Gltf::from_slice_without_validation(document).context("parse glTF dependencies")
+}
+
+fn gltf_paths_impl(
+    path: &Path,
+    document: &gltf::json::Root,
+    require_all_images: bool,
+) -> Result<Vec<(GltfInput, PathBuf)>> {
     let directory = path.parent().context("missing glTF source directory")?;
     let mut paths = Vec::new();
-    for (index, buffer) in gltf.as_json().buffers.iter().enumerate() {
+    for (index, buffer) in document.buffers.iter().enumerate() {
         ensure!(index < MAX_BUFFERS, "too many glTF buffers");
         if let Some(uri) = buffer
             .uri
@@ -74,39 +83,18 @@ pub(super) fn gltf_paths(path: &Path, document: &[u8]) -> Result<Vec<(GltfInput,
             paths.push((GltfInput::Buffer(index), directory.join(relative_uri(uri)?)));
         }
     }
-    for (index, image) in gltf.as_json().images.iter().enumerate() {
-        if let Some(path) = image
-            .uri
-            .as_deref()
-            .filter(|uri| !uri.starts_with("data:"))
-            .and_then(|uri| relative_uri(uri).ok())
-        {
-            paths.push((GltfInput::Image(index), directory.join(path)));
+    for (index, image) in document.images.iter().enumerate() {
+        if let Some(uri) = image.uri.as_deref().filter(|uri| !uri.starts_with("data:")) {
+            match relative_uri(uri) {
+                Ok(path) => paths.push((GltfInput::Image(index), directory.join(path))),
+                Err(error) if require_all_images => {
+                    return Err(error).with_context(|| format!("glTF image-{index} URI"));
+                }
+                Err(_) => {}
+            }
         }
     }
     Ok(paths)
-}
-
-fn relative_uri(uri: &str) -> Result<PathBuf> {
-    let uri = percent_encoding::percent_decode_str(uri)
-        .decode_utf8()
-        .context("non-UTF-8 glTF URI")?;
-    let relative = Path::new(uri.as_ref());
-    let mut normalized = PathBuf::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(name) => normalized.push(name),
-            Component::CurDir => (),
-            _ => anyhow::bail!("glTF URI must be a relative file inside the source directory"),
-        }
-    }
-    ensure!(
-        uri.len() <= 1024
-            && !uri.contains(['\\', ':', '#', '?', '\0'])
-            && !normalized.as_os_str().is_empty(),
-        "glTF URI must be a relative file inside the source directory"
-    );
-    Ok(normalized)
 }
 
 pub(super) fn extension(path: &Path) -> String {
@@ -114,6 +102,28 @@ pub(super) fn extension(path: &Path) -> String {
         .and_then(OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase()
+}
+
+pub(super) fn suggest_asset_id(path: &Path, kind: BrowserKind) -> Result<AssetId> {
+    let (_, namespace) = kind.import_namespace().context("unsupported import type")?;
+    let stem = path
+        .file_stem()
+        .and_then(|part| part.to_str())
+        .context("source name must be UTF-8")?;
+    let lower = stem.to_ascii_lowercase();
+    let mut name = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    name.truncate(48);
+    let name = name.trim_matches(['-', '_']);
+    if name.is_empty() || AssetId::parse(name).is_err() {
+        let hash = blake3::hash(stem.as_bytes()).to_hex();
+        AssetId::parse(format!("{namespace}/import-{}", &hash.as_str()[..12]))
+    } else {
+        AssetId::parse(format!("{namespace}/{name}"))
+    }
 }
 
 pub(super) fn is_gltf(path: &Path) -> bool {

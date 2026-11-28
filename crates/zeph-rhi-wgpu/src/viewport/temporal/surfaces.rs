@@ -129,10 +129,10 @@ impl SurfacePass {
                             "{}\n{}",
                             zeph_rhi::MATERIAL_SHADER,
                             concat!(
-                                include_str!("../reprojection.wgsl"),
-                                include_str!("settings.wgsl"),
-                                include_str!("motion.wgsl"),
-                                include_str!("surfaces.wgsl"),
+                                include_str!("../../../shaders/viewport/reprojection.wgsl"),
+                                include_str!("../../../shaders/viewport/temporal/settings.wgsl"),
+                                include_str!("../../../shaders/viewport/temporal/motion.wgsl"),
+                                include_str!("../../../shaders/viewport/temporal/surfaces.wgsl"),
                             ),
                         )
                         .into(),

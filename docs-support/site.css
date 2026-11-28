@@ -1,0 +1,111 @@
+.light {
+    --bg: #fbfcfe;
+    --fg: #263547;
+    --sidebar-bg: #edf2f8;
+    --sidebar-fg: #34475f;
+    --sidebar-active: #154eac;
+    --links: #1354b1;
+    --zeph-rule: #d7e1ec;
+    --zeph-panel: #f0f5fc;
+    --zeph-title: #172941;
+}
+
+.navy {
+    --bg: #151d2b;
+    --fg: #d6e0ee;
+    --sidebar-bg: #101725;
+    --sidebar-fg: #c3d1e5;
+    --sidebar-active: #a7c7ff;
+    --links: #a2c7ff;
+    --zeph-rule: #36455a;
+    --zeph-panel: #202c3e;
+    --zeph-title: #eff5ff;
+}
+
+body {
+    font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+.sidebar {
+    border-inline-end: 1px solid var(--zeph-rule, currentColor);
+}
+
+.sidebar .chapter li.part-title {
+    margin-block-start: 2rem;
+    letter-spacing: 0.025em;
+}
+
+.sidebar .chapter li a {
+    padding-block: 0.22rem;
+}
+
+.menu-title {
+    font-weight: 650;
+    letter-spacing: 0.02em;
+}
+
+.content main {
+    max-width: 860px;
+    line-height: 1.65;
+}
+
+.content h1, .content h2, .content h3 {
+    color: var(--zeph-title, inherit);
+    letter-spacing: -0.02em;
+    line-height: 1.18;
+}
+
+.content h1 {
+    font-size: clamp(2.6rem, 3.8vw, 4.1rem);
+    margin-block: 1.4em 0.6em;
+}
+
+.content h2 {
+    border-block-end: 1px solid var(--zeph-rule, transparent);
+    padding-block-end: 0.35em;
+    margin-block-start: 1.75em;
+}
+
+.content a:not(.header) {
+    text-underline-offset: 0.2em;
+}
+
+.content pre {
+    border: 1px solid var(--zeph-rule, transparent);
+    border-radius: 0.45rem;
+}
+
+.content table {
+    width: 100%;
+}
+
+.content td, .content th {
+    padding: 0.65em 0.85em;
+    text-align: start;
+}
+
+.page-outline {
+    background: var(--zeph-panel, var(--sidebar-bg));
+    border: 1px solid var(--zeph-rule, transparent);
+    border-radius: 0.55rem;
+    padding: 0.8em 1.1em;
+    margin-block: 1em;
+}
+
+.page-outline ul {
+    margin: 0.25em 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.page-outline .outline-indent {
+    padding-inline-start: 1em;
+}
+
+@media (min-width: 1450px) {
+    .page-outline {
+        float: right;
+        width: min(29%, 24rem);
+        margin: 0 0 1.2em 1.5em;
+    }
+}

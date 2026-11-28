@@ -1,13 +1,19 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
-use eframe::egui::{self, Event, Key, PointerButton, Pos2};
+use eframe::egui::{self, Event, Key, PointerButton, Pos2, Vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeph_render::{EditorAxisView, EditorCamera, EditorProjection};
 
 use super::Editor;
 use crate::preview::SIZE;
+
+pub(super) mod axis_picker;
+pub(super) mod cursor;
+use cursor::CursorGrab;
+
+const FLY_BOOST: f32 = 3.0;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -57,7 +63,7 @@ impl Gesture {
         match button {
             PointerButton::Primary if alt => Some(Self::Orbit),
             PointerButton::Middle => Some(Self::Pan),
-            PointerButton::Secondary => Some(Self::Fly),
+            PointerButton::Secondary if !alt => Some(Self::Fly),
             _ => None,
         }
     }
@@ -73,12 +79,19 @@ impl Gesture {
 
 struct Capture {
     kind: Gesture,
+    owner: egui::Id,
     last: Pos2,
     time: f64,
+    grab: Option<CursorGrab>,
+    flying: bool,
 }
 
 impl Capture {
-    fn press(ui: &egui::Ui, response: &egui::Response) -> Option<(Self, usize)> {
+    fn press(
+        ui: &egui::Ui,
+        response: &egui::Response,
+        orbit_handle: bool,
+    ) -> Option<(Self, usize)> {
         let (capture, first_motion) = ui.input(|input| {
             if !input.pointer.any_pressed() {
                 return None;
@@ -93,12 +106,19 @@ impl Capture {
                 else {
                     return None;
                 };
-                let kind = Gesture::for_press(button, modifiers.alt)?;
+                let kind = if orbit_handle {
+                    (button == PointerButton::Primary).then_some(Gesture::Orbit)
+                } else {
+                    Gesture::for_press(button, modifiers.alt)
+                }?;
                 response.interact_rect.contains(pos).then_some((
                     Self {
                         kind,
+                        owner: response.id,
                         last: pos,
                         time: input.time,
+                        grab: None,
+                        flying: false,
                     },
                     index + 1,
                 ))
@@ -117,9 +137,19 @@ impl Capture {
         speed: f32,
     ) -> (Option<CameraCommand>, bool) {
         let button = self.kind.button();
+        let mut position = None;
+        let mut relative = None;
         let release = input.events[first_motion..]
             .iter()
             .find_map(|event| match *event {
+                Event::PointerMoved(pointer) => {
+                    position = Some(pointer);
+                    None
+                }
+                Event::MouseMoved(delta) if self.grab.is_some() => {
+                    *relative.get_or_insert(Vec2::ZERO) += delta;
+                    None
+                }
                 Event::PointerButton {
                     pos,
                     button: released,
@@ -129,13 +159,14 @@ impl Capture {
                 _ => None,
             });
         let held = release.is_none() && input.pointer.button_down(button);
-        let pointer = release.or_else(|| input.pointer.interact_pos().filter(|_| held));
-        let Some(pointer) = pointer else {
+        if release.is_none() && !held {
             return (None, false);
-        };
-        let delta = pointer - self.last;
+        }
+        let absolute = release.or(position).map_or(Vec2::ZERO, |pointer| {
+            pointer - std::mem::replace(&mut self.last, pointer)
+        });
+        let delta = relative.unwrap_or(absolute);
         let seconds = (input.time - self.time).clamp(0.0, 0.05) as f32;
-        self.last = pointer;
         self.time = input.time;
 
         let command = match self.kind {
@@ -154,15 +185,24 @@ impl Capture {
                     f32::from(u8::from(input.key_down(positive)))
                         - f32::from(u8::from(input.key_down(negative)))
                 };
-                let movement = if held && accept_keys {
+                let direction = if held && accept_keys {
                     glam::Vec3::new(
                         axis(Key::D, Key::A),
                         axis(Key::E, Key::Q),
                         axis(Key::W, Key::S),
                     )
                     .clamp_length_max(1.0)
-                        * speed
-                        * seconds
+                } else {
+                    glam::Vec3::ZERO
+                };
+                let was_flying = std::mem::replace(&mut self.flying, direction != glam::Vec3::ZERO);
+                let boost = if input.modifiers.shift {
+                    FLY_BOOST
+                } else {
+                    1.0
+                };
+                let movement = if was_flying {
+                    direction * (speed * boost * seconds)
                 } else {
                     glam::Vec3::ZERO
                 };
@@ -177,6 +217,14 @@ impl Capture {
         };
         (command, held)
     }
+}
+
+fn cancels_capture(input: &egui::InputState) -> bool {
+    !input.focused
+        || input.viewport().minimized == Some(true)
+        || input.viewport().close_requested()
+        || input.key_pressed(Key::Escape)
+        || input.events.contains(&Event::WindowFocused(false))
 }
 
 #[cfg(test)]
@@ -195,6 +243,12 @@ impl Navigation {
         self.capture.is_some()
     }
 
+    pub fn captured_by(&self, id: egui::Id) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|capture| capture.owner == id)
+    }
+
     pub fn focused(&self, ctx: &egui::Context) -> bool {
         self.focus
             .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
@@ -203,13 +257,12 @@ impl Navigation {
 
 impl Editor {
     pub(super) fn editor_camera(&self) -> Option<EditorCamera> {
-        if let Some(view) = self.preview_scene_camera() {
-            return EditorCamera::from_pose(view.pose).ok();
+        let scene = self.camera_scene()?;
+        if let Some(view) = self.preview_scene_camera()
+            && let Ok(camera) = self.scrubbed_scene_camera(scene, view)
+        {
+            return Some(camera);
         }
-        let project = self.session.project();
-        let scene = project
-            .scenes
-            .get(project.scene_index(Some(&self.selected)).ok()?)?;
         EditorCamera::supports_scene(scene).then(|| {
             self.navigation
                 .camera(&self.selected)
@@ -327,34 +380,31 @@ impl Editor {
                     ("Reset camera", CameraCommand::Reset),
                 ] {
                     if ui.button(label).clicked() {
-                        self.choose_camera(ui, action);
+                        self.choose_camera(action);
                     }
                 }
-                ui.menu_button("Axis views", |ui| {
-                    use EditorAxisView::*;
-                    let active = self.editor_camera().and_then(EditorCamera::axis_view);
-                    for (label, view) in [
-                        ("Front", Front),
-                        ("Back", Back),
-                        ("Left", Left),
-                        ("Right", Right),
-                        ("Top", Top),
-                        ("Bottom", Bottom),
-                    ] {
-                        if ui.selectable_label(active == Some(view), label).clicked() {
-                            self.choose_camera(ui, CameraCommand::AxisView { view });
-                        }
-                    }
-                });
+                self.axis_view_menu(ui, "Axis views");
                 ui.separator();
-                ui.weak("Alt + drag to orbit · Middle drag to pan");
-                ui.weak("Right drag to look · Hold right mouse and use WASD, Q/E to fly");
-                ui.weak("Scroll to zoom · F to frame selection");
+                ui.weak("Alt + drag to orbit. Middle drag to pan.");
+                ui.weak("Right drag to look. Hold right mouse and use WASD, Q/E to fly.");
+                ui.weak("Hold Shift to fly faster");
+                ui.weak("Scroll to zoom. F to frame selection.");
                 if ui.button("Camera settings…").clicked() {
                     self.camera_settings.open = true;
                     ui.close();
                 }
             });
+            self.axis_view_menu(ui, "Axes");
+        });
+    }
+
+    fn axis_view_menu(&mut self, ui: &mut egui::Ui, label: &str) {
+        ui.menu_button(label, |ui| {
+            let active = self.editor_camera().and_then(EditorCamera::axis_view);
+            if let Some(view) = axis_picker::show(ui, active) {
+                self.choose_camera(CameraCommand::AxisView { view });
+                ui.close();
+            }
         });
     }
 
@@ -362,11 +412,10 @@ impl Editor {
         self.navigation.speed
     }
 
-    fn choose_camera(&mut self, ui: &mut egui::Ui, action: CameraCommand) {
+    fn choose_camera(&mut self, action: CameraCommand) {
         if let Err(error) = self.navigate(action) {
             self.error = Some(format!("Camera: {error:#}"));
         }
-        ui.close();
     }
 
     pub(super) fn interact_navigation(
@@ -374,31 +423,70 @@ impl Editor {
         ui: &egui::Ui,
         response: &egui::Response,
     ) -> Result<bool> {
+        self.interact_camera_pointer(ui, response, false)
+    }
+
+    pub(super) fn interact_orientation_orbit(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+    ) -> Result<bool> {
+        self.interact_camera_pointer(ui, response, true)
+    }
+
+    fn interact_camera_pointer(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        orbit_handle: bool,
+    ) -> Result<bool> {
         if response.clicked() || response.drag_started() {
             response.request_focus();
         }
-        self.navigation.focus = Some(response.id);
-        if self.session.has_active_transaction() || ui.ctx().any_popup_open() {
+        if !orbit_handle {
+            self.navigation.focus = Some(response.id);
+        }
+        if !self.scene_navigation_enabled()
+            || !response.enabled()
+            || ui.ctx().any_popup_open()
+            || !ui
+                .ctx()
+                .memory(|memory| memory.allows_interaction(response.layer_id))
+        {
             self.navigation.abandon_capture();
             return Ok(false);
+        }
+        #[cfg(windows)]
+        if let Some(grab) = self
+            .navigation
+            .capture
+            .as_mut()
+            .and_then(|capture| capture.grab.as_mut())
+        {
+            grab.observe();
+        }
+        let capture = self.navigation.capture.take();
+        if ui.input(cancels_capture) {
+            return Ok(capture.is_some());
         }
         let project = self.session.project();
         let index = project.scene_index(Some(&self.selected))?;
         if !EditorCamera::supports_scene(&project.scenes[index]) {
-            self.navigation.abandon_capture();
             return Ok(false);
         }
-        let capture = self.navigation.capture.take();
-        if ui.input(|input| !input.focused || input.key_pressed(Key::Escape)) {
-            return Ok(capture.is_some());
+        if let Some(capture) = &capture
+            && (capture.owner != response.id || !response.has_focus())
+        {
+            return Ok(true);
         }
         let active = capture.map(|capture| (capture, 0)).or_else(|| {
-            let pressed = Capture::press(ui, response)?;
+            let pressed = Capture::press(ui, response, orbit_handle)?;
             response.request_focus();
             ui.ctx().request_repaint();
             Some(pressed)
         });
         if let Some((mut capture, first_motion)) = active {
+            self.navigation.focus = Some(response.id);
             let accept_keys = !ui.ctx().text_edit_focused();
             let (command, held) = ui.input(|input| {
                 capture.sample(
@@ -409,18 +497,28 @@ impl Editor {
                     self.navigation.speed,
                 )
             });
-            if let Some(command) = command {
-                self.navigate(command)?;
+            if command.is_some() || capture.flying {
                 ui.ctx().request_repaint();
             }
+            if let Some(command) = command {
+                self.navigate(command)?;
+            }
             if held {
+                if capture.grab.is_none() {
+                    capture.grab = Some(CursorGrab::start(
+                        ui.ctx(),
+                        response.interact_rect,
+                        &mut capture.last,
+                    ));
+                    ui.ctx().request_repaint();
+                }
                 self.navigation.capture = Some(capture);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
             return Ok(true);
         }
         let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-        if scroll != 0.0 && response.contains_pointer() {
+        if !orbit_handle && scroll != 0.0 && response.contains_pointer() {
             self.navigate(CameraCommand::Dolly {
                 steps: scroll / 80.0,
             })?;

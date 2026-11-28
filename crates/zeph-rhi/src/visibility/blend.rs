@@ -3,8 +3,8 @@ use std::ops::Range;
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    AlphaMode, Draw, Frame, ResidentVisibilityInstances, VisibilityGroupRanges, VisibilityInstance,
-    VisibilityMesh, VisibilityView,
+    AlphaMode, AuthoredVertexCopy, Draw, Frame, ResidentVisibilityInstances, VisibilityGroupRanges,
+    VisibilityInstance, VisibilityMesh, VisibilityView,
 };
 
 pub const MAX_INDEXED_BLEND_INSTANCES: usize = 1_048_576;
@@ -44,8 +44,23 @@ struct BlendRange {
     draw_index: usize,
     first: u32,
     count: u32,
-    center: [f64; 3],
+    geometry: BlendGeometry,
     group: usize,
+}
+
+struct BlendGeometry {
+    center: [f64; 3],
+    vertices: Range<usize>,
+}
+
+impl BlendGeometry {
+    fn is_retained(&self, copies: &[AuthoredVertexCopy]) -> bool {
+        copies.iter().any(|copy| {
+            copy.destination == copy.source.start
+                && copy.source.start <= self.vertices.start
+                && self.vertices.end <= copy.source.end
+        })
+    }
 }
 
 struct BlendEntry {
@@ -81,23 +96,27 @@ impl IndexedBlend {
         let resident = batch
             .resident_instances()
             .context("missing indexed blend instances")?;
-        if !mesh.draw_group_ends().is_empty() {
-            batch.validate()?;
-            batch.validate_draws(frame.draws)?;
+        {
+            zeph_profile::scope!("Validate indexed blend groups");
+            if !mesh.draw_group_ends().is_empty() {
+                batch.validate()?;
+                batch.validate_draws(frame.draws)?;
+            }
         }
         let clip = batch.view.clip_from_world();
-        let same_ranges = self
+        let same_mesh = self
             .mesh
             .as_ref()
-            .is_some_and(|cached| cached.same_allocation(mesh))
-            && self
-                .ranges
-                .iter()
-                .map(|range| (range.draw_index, range.first, range.count))
-                .eq(draws
-                    .clone()
-                    .map(|(index, draw)| (index, draw.first_vertex, draw.vertex_count)));
-        if same_ranges
+            .is_some_and(|cached| cached.same_allocation(mesh));
+        let same_ranges = self
+            .ranges
+            .iter()
+            .map(|range| (range.draw_index, range.first, range.count))
+            .eq(draws
+                .clone()
+                .map(|(index, draw)| (index, draw.first_vertex, draw.vertex_count)));
+        if same_mesh
+            && same_ranges
             && self
                 .projection
                 .as_ref()
@@ -111,19 +130,8 @@ impl IndexedBlend {
             return Ok(());
         }
         self.projection = None;
-        if !same_ranges {
-            self.mesh = None;
-            self.ranges.clear();
-            for (index, draw) in draws {
-                self.ranges.push(BlendRange {
-                    draw_index: index,
-                    first: draw.first_vertex,
-                    count: draw.vertex_count,
-                    center: range_center(mesh, draw)?,
-                    group: mesh.draw_group(index),
-                });
-            }
-            self.mesh = Some(mesh.clone());
+        if !(same_mesh && same_ranges) {
+            self.update_ranges(mesh, draws, same_ranges)?;
         }
 
         let instances = resident.as_slice();
@@ -135,7 +143,10 @@ impl IndexedBlend {
         batch.select_camera(&mut self.visible);
         self.runs.clear();
         self.instances.clear();
-        let groups = resident.group_ranges(Some(&self.visible));
+        let groups = {
+            zeph_profile::scope!("Compact indexed blend groups");
+            resident.group_ranges(Some(&self.visible))
+        };
         match mode {
             IndexedTransparency::Sorted => {
                 self.order_by_depth(
@@ -149,6 +160,44 @@ impl IndexedBlend {
         }
         self.projection = Some((resident.clone(), batch.view, mode));
         self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    fn update_ranges<'a>(
+        &mut self,
+        mesh: &VisibilityMesh,
+        draws: impl Iterator<Item = (usize, &'a Draw)>,
+        same_ranges: bool,
+    ) -> Result<()> {
+        zeph_profile::scope!("Update indexed blend centers");
+        let previous = self.mesh.take();
+        let copies = previous.as_ref().and_then(|previous| {
+            let indices = mesh.wide_indices()?;
+            let prior_indices = previous.wide_indices()?;
+            (same_ranges && std::ptr::eq(indices, prior_indices))
+                .then(|| mesh.authored_vertex_copies(previous))
+                .flatten()
+        });
+        if let Some(copies) = copies {
+            for (range, (index, draw)) in self.ranges.iter_mut().zip(draws) {
+                if !range.geometry.is_retained(copies) {
+                    range.geometry = range_geometry(mesh, draw)?;
+                }
+                range.group = mesh.draw_group(index);
+            }
+        } else {
+            self.ranges.clear();
+            for (index, draw) in draws {
+                self.ranges.push(BlendRange {
+                    draw_index: index,
+                    first: draw.first_vertex,
+                    count: draw.vertex_count,
+                    geometry: range_geometry(mesh, draw)?,
+                    group: mesh.draw_group(index),
+                });
+            }
+        }
+        self.mesh = Some(mesh.clone());
         Ok(())
     }
 
@@ -205,7 +254,7 @@ impl IndexedBlend {
                         .clone()
                         .map(|range| (range, &self.ranges[range]))
                         .map(|(range, primitive)| BlendEntry {
-                            depth: origin + half * dot(primitive.center, forward),
+                            depth: origin + half * dot(primitive.geometry.center, forward),
                             instance: id,
                             range: range as u32,
                         }),
@@ -274,9 +323,9 @@ impl IndexedBlend {
     }
 }
 
-fn range_center(mesh: &VisibilityMesh, draw: &Draw) -> Result<[f64; 3]> {
-    let vertices = mesh
-        .material_vertices()
+fn range_geometry(mesh: &VisibilityMesh, draw: &Draw) -> Result<BlendGeometry> {
+    let mut vertex = mesh
+        .material_vertex_reader()
         .context("missing indexed blend vertices")?;
     let first = draw.first_vertex;
     let end = first
@@ -286,8 +335,12 @@ fn range_center(mesh: &VisibilityMesh, draw: &Draw) -> Result<[f64; 3]> {
     ensure!(!range.is_empty(), "empty indexed blend range");
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
+    let mut first_vertex = usize::MAX;
+    let mut last_vertex = 0;
     let mut add = |index: usize| {
-        for (axis, value) in vertices[index].position.into_iter().enumerate() {
+        first_vertex = first_vertex.min(index);
+        last_vertex = last_vertex.max(index);
+        for (axis, value) in vertex(index).position.into_iter().enumerate() {
             min[axis] = min[axis].min(value);
             max[axis] = max[axis].max(value);
         }
@@ -305,9 +358,10 @@ fn range_center(mesh: &VisibilityMesh, draw: &Draw) -> Result<[f64; 3]> {
             add(usize::from(index));
         }
     }
-    Ok(std::array::from_fn(|axis| {
-        f64::from(min[axis] + max[axis]) * 0.5
-    }))
+    Ok(BlendGeometry {
+        center: std::array::from_fn(|axis| f64::from(min[axis] + max[axis]) * 0.5),
+        vertices: first_vertex..last_vertex + 1,
+    })
 }
 
 fn depth_direction(clip: &Matrix) -> [f64; 3] {

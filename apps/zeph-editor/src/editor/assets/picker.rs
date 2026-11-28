@@ -1,7 +1,39 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use eframe::egui;
-use zeph_asset::AssetId;
+use zeph_asset::{Asset, AssetId, Texture, read_file};
+
+use super::{AssetBrowser, BrowserKind, DraggedAsset, jobs};
+
+impl AssetBrowser {
+    pub fn drop_texture_on(&self, ui: &egui::Ui, response: &egui::Response) -> Option<AssetId> {
+        AssetPicker::drop_on(ui, response, Some(&self.root), |drop| {
+            self.is_current_texture(drop)
+        })
+    }
+
+    pub fn hovered_texture_on(&self, response: &egui::Response) -> Option<Arc<DraggedAsset>> {
+        AssetPicker::matching_payload(response, Some(&self.root), |drop| {
+            self.is_current_texture(drop)
+        })
+    }
+
+    fn is_current_texture(&self, asset: &DraggedAsset) -> bool {
+        asset.kind == BrowserKind::Texture && self.textures().binary_search(&asset.id).is_ok()
+    }
+
+    pub fn texture_dimensions(&self, id: &AssetId) -> Option<[u32; 2]> {
+        let file = &self.index.files[self.index.cooked_row(id)?];
+        let path = jobs::project_root(&self.root).ok()?.join(&file.path);
+        jobs::check_regular(&path).ok()?;
+        let bytes = read_file(&path).ok()?;
+        let asset = Asset::decode(&bytes).ok()?;
+        if &asset.id != id || Some(asset.hash) != file.hash {
+            return None;
+        }
+        Some(Texture::decode(&asset).ok()?.dimensions())
+    }
+}
 
 #[derive(Default)]
 pub(in crate::editor) struct AssetPicker {
@@ -11,6 +43,36 @@ pub(in crate::editor) struct AssetPicker {
 }
 
 impl AssetPicker {
+    pub fn drop_on(
+        ui: &egui::Ui,
+        response: &egui::Response,
+        project: Option<&Path>,
+        accepts: impl FnOnce(&DraggedAsset) -> bool,
+    ) -> Option<AssetId> {
+        Self::matching_payload(response, project, accepts)?;
+        ui.painter().rect_stroke(
+            response.rect,
+            ui.visuals().widgets.active.corner_radius,
+            egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
+            egui::StrokeKind::Inside,
+        );
+        response
+            .dnd_release_payload::<DraggedAsset>()
+            .map(|payload| payload.id.clone())
+    }
+
+    fn matching_payload(
+        response: &egui::Response,
+        project: Option<&Path>,
+        accepts: impl FnOnce(&DraggedAsset) -> bool,
+    ) -> Option<Arc<DraggedAsset>> {
+        if !response.enabled() {
+            return None;
+        }
+        let payload = response.dnd_hover_payload::<DraggedAsset>()?;
+        (project == Some(payload.project_root.as_path()) && accepts(&payload)).then_some(payload)
+    }
+
     pub fn choose(
         &mut self,
         ui: &mut egui::Ui,
@@ -82,5 +144,65 @@ impl AssetPicker {
             return (Some(asset) != active).then(|| asset.clone());
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn asset_field_accepts_only_matching_project_and_asset_type() -> anyhow::Result<()> {
+        let context = egui::Context::default();
+        let mut position = egui::Pos2::ZERO;
+        let mut draw = |events| {
+            let mut selected = None;
+            let _ = context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let field = ui.button("Mesh");
+                        position = field.rect.center();
+                        selected =
+                            AssetPicker::drop_on(ui, &field, Some(Path::new("game")), |asset| {
+                                asset.kind == BrowserKind::Mesh
+                            });
+                    });
+                },
+            );
+            (position, selected)
+        };
+        let (position, _) = draw(Vec::new());
+        draw(vec![egui::Event::PointerMoved(position)]);
+        let id = AssetId::parse("mesh/crate")?;
+        for (root, kind, expected) in [
+            ("other", BrowserKind::Mesh, None),
+            ("game", BrowserKind::Texture, None),
+            ("game", BrowserKind::Mesh, Some(id.clone())),
+        ] {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![button(true)]);
+            egui::DragAndDrop::set_payload(
+                &context,
+                DraggedAsset {
+                    id: id.clone(),
+                    kind,
+                    project_root: PathBuf::from(root),
+                },
+            );
+            let (_, selected) = draw(vec![button(false)]);
+            assert_eq!(selected, expected);
+        }
+        Ok(())
     }
 }

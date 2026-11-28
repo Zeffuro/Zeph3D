@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use zeph_rhi::{Extent, LatencyInput, ReflexMode, ReflexReport};
 
-use super::Camera;
+use super::{Camera, DlssSettings};
 
 unsafe extern "system" {
     fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
@@ -54,8 +54,19 @@ pub(crate) fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+pub(super) fn dos_path(path: &Path) -> Result<PathBuf> {
+    let path = path
+        .to_str()
+        .context("Streamline directory is not Unicode")?;
+    Ok(path
+        .strip_prefix(r"\\?\UNC\")
+        .map(|path| PathBuf::from(format!(r"\\{path}")))
+        .unwrap_or_else(|| PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path))))
+}
+
 type Version = unsafe extern "C" fn() -> u32;
-type Open = unsafe extern "C" fn(*const u16, *const u8, bool) -> *mut c_void;
+type Configure = unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> bool;
+type Open = unsafe extern "C" fn(*const u16, *const u8, *const u8, u32, bool) -> *mut c_void;
 type Attach = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
@@ -87,6 +98,52 @@ type BeginFrame = unsafe extern "C" fn(*mut c_void, bool, bool) -> bool;
 type BeginRender = unsafe extern "C" fn(*mut c_void) -> bool;
 type Report = unsafe extern "C" fn(*mut c_void, &mut u32, &mut u64) -> bool;
 
+pub(super) struct Configuration {
+    configure: Configure,
+    settings: DlssSettings,
+}
+
+impl Configuration {
+    pub(super) fn load(
+        library: &Library,
+        export: &CStr,
+        settings: DlssSettings,
+    ) -> Result<Option<Self>> {
+        if settings == DlssSettings::default() {
+            return Ok(None);
+        }
+        ensure!(
+            settings
+                .requested_percent
+                .is_none_or(|percent| (1..=100).contains(&percent)),
+            "DLSS render scale must be between 1% and 100%"
+        );
+        let address = library.address(export).context(
+            "update the Streamline runtime to use DLSS quality, model, or render scale overrides",
+        )?;
+        let configure = unsafe { std::mem::transmute::<*mut c_void, Configure>(address) };
+        Ok(Some(Self {
+            configure,
+            settings,
+        }))
+    }
+
+    pub(super) unsafe fn apply(self, session: NonNull<c_void>) -> Result<()> {
+        ensure!(
+            unsafe {
+                (self.configure)(
+                    session.as_ptr(),
+                    self.settings.mode as u32,
+                    self.settings.model as u32,
+                    u32::from(self.settings.requested_percent.unwrap_or(0)),
+                )
+            },
+            "Streamline bridge rejected DLSS settings"
+        );
+        Ok(())
+    }
+}
+
 struct Generation {
     present: PresentWithGeneration,
     frames: GeneratedFrames,
@@ -109,32 +166,30 @@ pub(super) struct Native {
 }
 
 impl Native {
-    pub(super) fn open(dlss: bool, frame_generation: bool) -> Result<Self> {
-        let mut runtime = std::env::current_exe().context("locate the player executable")?;
-        runtime.set_file_name("streamline");
+    pub(super) fn open(
+        settings: Option<DlssSettings>,
+        frame_generation: bool,
+        identity: zeph_streamline::Identity,
+    ) -> Result<Self> {
+        let dlss = settings.is_some();
+        let runtime = zeph_streamline::runtime_dir()?;
+        zeph_streamline::verify_payload(&runtime, dlss, frame_generation)?;
         let sdk = runtime
             .join("sl.interposer.dll")
             .canonicalize()
             .with_context(|| format!("Streamline runtime missing from {}", runtime.display()))?;
         // The SDK expects an ordinary DOS path when validating its plugins.
-        let sdk = sdk.parent().context("missing Streamline directory")?;
-        let directory = sdk
-            .to_str()
-            .context("Streamline directory is not Unicode")?;
-        let directory = directory
-            .strip_prefix(r"\\?\UNC\")
-            .map(|path| PathBuf::from(format!(r"\\{path}")))
-            .unwrap_or_else(|| PathBuf::from(directory.strip_prefix(r"\\?\").unwrap_or(directory)));
-        let library = Library::open(&runtime.join("zeph_streamline.dll"))?;
+        let directory = dos_path(sdk.parent().context("missing Streamline directory")?)?;
+        let library = Library::open(&runtime.join(zeph_streamline::BRIDGE_NAME))?;
         macro_rules! function {
             ($name:expr, $signature:ty) => {{
                 let address = library.address($name)?;
                 unsafe { std::mem::transmute::<*mut c_void, $signature>(address) }
             }};
         }
-        let version = function!(c"zeph_streamline_abi", Version);
+        let version = function!(c"zeph_streamline_abi_v3", Version);
         ensure!(
-            unsafe { version() } == 2,
+            unsafe { version() } == zeph_streamline::BRIDGE_ABI,
             "unsupported Streamline bridge ABI"
         );
         let (open, generation) = if frame_generation {
@@ -158,11 +213,33 @@ impl Native {
         let begin_frame = function!(c"zeph_reflex_begin_frame", BeginFrame);
         let begin_render = function!(c"zeph_reflex_begin_render", BeginRender);
         let report = function!(c"zeph_reflex_report", Report);
+        let configuration = Configuration::load(
+            &library,
+            c"zeph_dlss_configure_v1",
+            settings.unwrap_or_default(),
+        )?;
         let path = wide(&directory);
         let version = concat!("Zeph3D ", env!("CARGO_PKG_VERSION"), "\0");
-        let session = NonNull::new(unsafe { open(path.as_ptr(), version.as_ptr(), dlss) })
-            .context("initialize the signed Streamline runtime")?;
-        Ok(Self {
+        let project_id = identity.project_id.map(|uuid| {
+            let mut buffer = [0; 37];
+            uuid.hyphenated().encode_lower(&mut buffer[..36]);
+            buffer
+        });
+        let project_id = project_id
+            .as_ref()
+            .map_or(std::ptr::null(), |uuid| uuid.as_ptr());
+        let application_id = identity.application_id.unwrap_or(0);
+        let session = NonNull::new(unsafe {
+            open(
+                path.as_ptr(),
+                version.as_ptr(),
+                project_id,
+                application_id,
+                dlss,
+            )
+        })
+        .context("initialize the signed Streamline runtime")?;
+        let native = Self {
             session,
             attach,
             resize,
@@ -176,7 +253,11 @@ impl Native {
             begin_render,
             report,
             _library: library,
-        })
+        };
+        if let Some(configuration) = configuration {
+            unsafe { configuration.apply(session) }?;
+        }
+        Ok(native)
     }
 
     pub(super) unsafe fn attach(

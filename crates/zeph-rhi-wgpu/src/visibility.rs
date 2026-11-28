@@ -2,15 +2,16 @@ use anyhow::Result;
 use wgpu::BufferUsages as Usage;
 use zeph_rhi::{
     AlphaMode, BufferUpdate, Draw, Extent, Frame, IndexedFrameInputs, IndexedTransparency,
-    LocalShadowUpdate, ResidentVisibilityInstances, VISIBILITY_INDICES, VISIBILITY_VERTICES,
-    VisibilityFrame, VisibilityGroupRanges, VisibilityInputs, VisibilityInstance,
-    VisibilityLodBins, VisibilityLodRanges, VisibilityLodView, VisibilityMesh, VisibilityView,
+    LocalShadowUpdate, ResidentVisibilityInstances, VISIBILITY_INDICES, VisibilityFrame,
+    VisibilityGroupRanges, VisibilityInputs, VisibilityInstance, VisibilityLodBins,
+    VisibilityLodRanges, VisibilityLodView, VisibilityMesh, VisibilityView,
 };
 
 use crate::{attachments::DEPTH_FORMAT, gpu_errors, texture::Textures, timing::Timing};
 
 mod blend;
 mod cull;
+mod diagnostics;
 mod indexed_hdr;
 mod lod_cull;
 mod material;
@@ -28,6 +29,7 @@ use cull::InstanceUpdate;
 pub(super) use cull::UploadDiagnostic;
 pub(super) use cull::{Culler, DRAW_BYTES};
 pub(super) use cull::{capacity, supports_draw_count};
+pub use diagnostics::{IndexedShadeSubmission, IndexedVisibility, VisibilityComputeLimit};
 pub(super) use indexed_hdr::{IndexedCamera, IndexedGeometry};
 pub(super) use material::INDEXED_MATERIAL_BUFFERS;
 use material::MaterialPipelines;
@@ -38,16 +40,16 @@ pub(crate) use temporal::IndexedTemporalPass;
 use upload::MeshBuffers;
 pub(crate) use upload::RayMesh;
 
-pub(super) fn supports_compute_batch(
+pub(super) fn compute_batch_limit(
     device: &wgpu::Device,
     batch: VisibilityFrame<'_>,
     draws: &[Draw],
-) -> bool {
+) -> Option<VisibilityComputeLimit> {
     if batch
         .mesh()
         .is_some_and(|mesh| mesh.wide_indices().is_some())
     {
-        return false;
+        return Some(VisibilityComputeLimit::WideIndices);
     }
     let levels = lod_cull::level_count(batch);
     let supported = match (is_grouped(batch), levels > 1) {
@@ -61,7 +63,15 @@ pub(super) fn supports_compute_batch(
                 || stable::supported(device)
         }
     };
-    supported && supports_draw_count(device, draws.len().max(1) * levels) && has_solid_ranges(draws)
+    if !supported {
+        Some(VisibilityComputeLimit::BatchLayout)
+    } else if !supports_draw_count(device, draws.len().max(1) * levels) {
+        Some(VisibilityComputeLimit::DrawCount)
+    } else if !has_solid_ranges(draws) {
+        Some(VisibilityComputeLimit::BlendOnly)
+    } else {
+        None
+    }
 }
 
 pub(super) fn temporal_cull_view(view: VisibilityView, extent: Extent) -> Result<VisibilityView> {
@@ -110,6 +120,8 @@ pub(super) struct Visibility {
     direct: Option<CpuBatch>,
     cube: Option<MeshBuffers>,
     mesh: Option<(VisibilityMesh, MeshBuffers)>,
+    pub(super) mesh_upload_bytes: usize,
+    mesh_copy_bytes: usize,
     shadows: ShadowInstances,
     blend: BlendInstances,
 }
@@ -140,49 +152,7 @@ impl Visibility {
             diagnostic.sample = None;
         }
         let batch = frame.visibility.unwrap();
-        if let Some(mesh) = batch.mesh() {
-            if self
-                .mesh
-                .as_ref()
-                .is_none_or(|(current, _)| !current.same_allocation(mesh))
-            {
-                let buffers = gpu_errors(device, "uploading indexed visibility mesh", || {
-                    let vertices = mesh.material_vertices().map_or_else(
-                        || bytemuck::cast_slice(mesh.vertices()),
-                        bytemuck::cast_slice,
-                    );
-                    let format = if mesh.wide_indices().is_some() {
-                        wgpu::IndexFormat::Uint32
-                    } else {
-                        wgpu::IndexFormat::Uint16
-                    };
-                    MeshBuffers::new(
-                        device,
-                        queue,
-                        vertices,
-                        mesh.index_bytes(),
-                        format,
-                        self.ray_shadows,
-                    )
-                })??;
-                self.mesh = Some((mesh.clone(), buffers));
-            }
-        } else if self.cube.is_none() {
-            self.cube = Some(gpu_errors(
-                device,
-                "uploading indexed visibility cube",
-                || {
-                    MeshBuffers::new(
-                        device,
-                        queue,
-                        bytemuck::cast_slice(&VISIBILITY_VERTICES),
-                        bytemuck::cast_slice(&VISIBILITY_INDICES),
-                        wgpu::IndexFormat::Uint16,
-                        false,
-                    )
-                },
-            )??);
-        }
+        self.prepare_mesh(device, queue, batch.mesh())?;
 
         if frame.lighting.is_none() {
             MaterialPipelines::prepare_textures(
@@ -691,13 +661,13 @@ impl Pipeline {
             || {
                 let source = if storage.is_some() {
                     concat!(
-                        include_str!("visibility_draw.wgsl"),
-                        include_str!("visibility_indirect.wgsl")
+                        include_str!("../shaders/visibility/draw.wgsl"),
+                        include_str!("../shaders/visibility/indirect.wgsl")
                     )
                 } else {
                     concat!(
-                        include_str!("visibility_draw.wgsl"),
-                        include_str!("visibility_direct.wgsl")
+                        include_str!("../shaders/visibility/draw.wgsl"),
+                        include_str!("../shaders/visibility/direct.wgsl")
                     )
                 };
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

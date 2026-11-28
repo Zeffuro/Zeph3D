@@ -16,8 +16,7 @@ pub fn cook(bitmap: &Path, id: &AssetId, ktx: Option<&OsStr>) -> Result<Vec<u8>>
     let [width, height] = ATLAS_SIZE;
     let mut atlas = RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 0]));
     atlas.copy_from(&bitmap, 0, 0)?;
-    zeph_text::rasterize(|x, y, alpha| atlas.get_pixel_mut(x, y).0[3] = alpha)
-        .map_err(|id| anyhow::anyhow!("glyph {id} exceeds its atlas cell"))?;
+    zeph_text::rasterize(|x, y, alpha| atlas.get_pixel_mut(x, y).0[3] = alpha);
     let mut png = Vec::new();
     PngEncoder::new(&mut png).write_image(
         atlas.as_raw(),

@@ -15,6 +15,67 @@ const SIZE: Extent = Extent {
 const MATERIAL: [u8; 8] = [255, 255, 255, 255, 255, 255, 255, 0];
 
 #[test]
+#[ignore = "requires native wgpu"]
+fn native_indexed_hdr_composes_screen_overlay_after_resolve() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mesh = mesh()?;
+    let instances = ResidentVisibilityInstances::new(vec![VisibilityInstance {
+        center_half_size: [0.6, 0.0, 0.25, 1.0],
+        color: [1., 1., 1., 0.],
+    }])?;
+    let uniforms = lighting();
+    let view = VisibilityView::with_eye(uniforms.camera_matrix, uniforms.eye)?;
+    let baseline = indexed_frame(view, &mesh, &instances);
+    let vertices = [[-0.4, -0.5], [0.4, -0.5], [0.0, 0.5]].map(|[x, y]| zeph_rhi::Vertex {
+        clip_position: [x, y, 0.5, 1.0],
+        color: [1.0, 0.0, 0.0, 1.0],
+        ..Default::default()
+    });
+    let overlay = [Draw {
+        first_vertex: 0,
+        vertex_count: 3,
+        alpha: AlphaMode::Opaque,
+        texture: Some(DrawTexture::ScreenOverlay(None)),
+    }];
+    for aa in [AntiAliasing::Off, AntiAliasing::Fxaa, AntiAliasing::Msaa4x] {
+        let mut target = WgpuOffscreen::new_with_options(
+            SIZE,
+            Options {
+                gpu_timing: false,
+                validation: true,
+                anti_aliasing: aa,
+            },
+        )?;
+        let draws = draws(|texture| target.upload_texture(texture))?;
+        let frame = Frame {
+            draws: &draws,
+            lighting: Some(LightingFrame {
+                environment: None,
+                vertices: &[],
+                uniforms,
+            }),
+            ..baseline
+        };
+        let original = target.draw_rgba8(frame)?;
+        let composited = target.draw_rgba8(Frame {
+            vertices: &vertices,
+            visibility: frame
+                .visibility
+                .map(|batch| batch.with_overlay_draws(&overlay)),
+            ..frame
+        })?;
+        assert_eq!(pixel(&composited, 48), [255, 0, 0, 255]);
+        assert_ne!(pixel(&original, 48), pixel(&composited, 48));
+        assert_eq!(pixel(&original, 10), pixel(&composited, 10));
+        assert_eq!(target.draw_rgba8(frame)?, original);
+        println!("{} {aa:?}", target.adapter_name());
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a native wgpu GPU with indirect draw and compute timestamps"]
 fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
     let _gpu = crate::NATIVE_GPU_TEST
@@ -127,7 +188,10 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
         assert_eq!(cpu.last_lighting_timings().unwrap()[5], 0.0);
         assert_eq!(
             total,
-            cpu.last_lighting_timings().unwrap().into_iter().sum()
+            cpu.last_lighting_timings()
+                .unwrap()
+                .into_iter()
+                .sum::<f64>()
         );
         let empty_frame = Frame {
             visibility: Some(VisibilityFrame::with_mesh(view, &mesh, &empty)),

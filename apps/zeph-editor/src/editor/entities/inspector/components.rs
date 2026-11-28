@@ -10,16 +10,26 @@ use zeph_asset::AssetId;
 use zeph_editor::extensions::{ComponentWidgetContext, Contribution, ContributionRole};
 use zeph_render::components::{
     ComponentDescriptor, ComponentField, ComponentFieldKind, ComponentRecord, ComponentValue,
-    descriptors,
+    LUAU_SCRIPT_ID, WASM_SCRIPT_ID, descriptors,
 };
 use zeph_render::editing::{EditCommand, EntityPropertyEdit};
+use zeph_render::script_properties::ScriptValue;
+
+use crate::editor::{
+    assets::{AssetBrowser, BrowserKind},
+    script_properties_ui::{self, Reference},
+};
 
 use super::number_drag::{self, DragSample, NumberDrag, NumberField};
-use super::{InspectorAssets, InspectorEdit, InspectorMode, MIXED, SelectionView, section};
+use super::{
+    InspectorAssets, InspectorEdit, InspectorMode, MIXED, SelectionView, matches_filter, section,
+};
 
 mod picker;
 mod references;
+mod script;
 
+pub(super) use picker::add_button_width;
 use references::{ReferencePicker, ReferenceSource};
 
 #[derive(Default)]
@@ -27,14 +37,21 @@ pub(super) struct ComponentInspector {
     add_query: String,
     invalid: Option<(FieldKey, NumberError)>,
     references: ReferencePicker,
+    script_name: String,
+    luau_properties: script_properties_ui::Inspector,
+    rust_properties: script_properties_ui::Inspector,
 }
 
 type FieldKey = (&'static str, &'static str);
 
 struct ComponentControls<'a> {
+    project_root: Option<&'a std::path::Path>,
     mode: InspectorMode,
     drag: &'a mut Option<NumberDrag>,
     mesh_assets: &'a Arc<[AssetId]>,
+    script_assets: Option<&'a Arc<[AssetId]>>,
+    plugin_assets: Option<&'a Arc<[AssetId]>>,
+    asset_browser: Option<&'a AssetBrowser>,
 }
 
 impl ComponentControls<'_> {
@@ -46,6 +63,7 @@ impl ComponentControls<'_> {
 struct NumberSettings {
     range: RangeInclusive<f32>,
     units: &'static str,
+    label: Option<egui::Id>,
 }
 
 enum NumberInput {
@@ -65,23 +83,45 @@ struct AttachedComponent<'a> {
     blocked: bool,
     show_all: bool,
     widget: Option<&'static Contribution>,
+    script_source: Option<AssetId>,
+    fault: Option<&'a str>,
+}
+
+fn is_script(id: &str) -> bool {
+    matches!(id, LUAU_SCRIPT_ID | WASM_SCRIPT_ID)
 }
 
 fn matches_name(filter: &str, name: &str) -> bool {
-    filter.is_empty() || name.to_ascii_lowercase().contains(filter)
+    matches_filter(filter, &[name])
 }
 
 fn matches_type(filter: &str, descriptor: &ComponentDescriptor) -> bool {
-    matches_name(filter, descriptor.label) || matches_name(filter, descriptor.id)
+    matches_filter(filter, &[descriptor.label, descriptor.id, "component"])
 }
 
-fn matches_field(filter: &str, field: &ComponentField) -> bool {
-    matches_name(filter, field.label) || matches_name(filter, field.id)
+fn matches_field(filter: &str, descriptor: &ComponentDescriptor, field: &ComponentField) -> bool {
+    let alias = match (descriptor.id, field.id) {
+        (LUAU_SCRIPT_ID, "source") => "create edit open script",
+        (WASM_SCRIPT_ID, "source") => "create edit open rust script build module",
+        _ => "",
+    };
+    matches_filter(
+        filter,
+        &[
+            descriptor.label,
+            descriptor.id,
+            field.label,
+            field.id,
+            alias,
+        ],
+    )
 }
 
 impl ComponentInspector {
     pub(super) fn clear_invalid(&mut self) {
         self.invalid = None;
+        self.luau_properties.clear_draft();
+        self.rust_properties.clear_draft();
     }
 
     pub(super) fn show(
@@ -94,13 +134,32 @@ impl ComponentInspector {
         drag: &mut Option<NumberDrag>,
     ) -> Option<InspectorEdit> {
         let mut controls = ComponentControls {
+            project_root: assets.project_root,
             mode,
             drag,
             mesh_assets: assets.meshes,
+            script_assets: assets.scripts,
+            plugin_assets: assets.plugins,
+            asset_browser: assets.script_details.as_ref().map(|details| details.assets),
         };
+        for (component, inspector) in [
+            (LUAU_SCRIPT_ID, &mut self.luau_properties),
+            (WASM_SCRIPT_ID, &mut self.rust_properties),
+        ] {
+            let source = script::source(selection, component);
+            let context = assets.script_details.as_ref().zip(assets.project_root);
+            if let Some(((details, root), source)) = context.zip(source.as_ref()) {
+                inspector.refresh(root, source, details.assets);
+                if !controls.idle() || !ui.is_enabled() {
+                    inspector.clear_draft();
+                }
+            } else {
+                inspector.clear();
+            }
+        }
         let mut command = None;
         for descriptor in descriptors() {
-            let show_all = matches_type(filter, descriptor) || matches_name(filter, "component");
+            let show_all = matches_type(filter, descriptor);
             let widget = assets
                 .extensions
                 .and_then(|registry| registry.component_widget(descriptor.id))
@@ -108,10 +167,28 @@ impl ComponentInspector {
             let field_match = descriptor
                 .fields
                 .iter()
-                .any(|field| matches_field(filter, field));
+                .any(|field| matches_field(filter, descriptor, field));
+            let fault = assets
+                .script_details
+                .as_ref()
+                .and_then(|details| match descriptor.id {
+                    LUAU_SCRIPT_ID => details.luau_fault,
+                    WASM_SCRIPT_ID => details.wasm_fault,
+                    _ => None,
+                });
+            let script_properties_match = selection.entities.len() == 1
+                && self
+                    .script_properties(descriptor.id)
+                    .zip(selection.active.components.get(descriptor.id))
+                    .is_some_and(|(inspector, record)| {
+                        inspector.matches(record, |labels| matches_filter(filter, labels))
+                    });
             let show_attached = show_all
                 || field_match
                 || widget.is_some()
+                || script_properties_match
+                || (fault.is_some()
+                    && matches_filter(filter, &[descriptor.label, "runtime error fault"]))
                 || matches_name(filter, "remove component");
             if !show_attached {
                 continue;
@@ -137,11 +214,59 @@ impl ComponentInspector {
                 blocked,
                 show_all,
                 widget,
+                script_source: match descriptor.id {
+                    LUAU_SCRIPT_ID | WASM_SCRIPT_ID
+                        if descriptor.id == LUAU_SCRIPT_ID || cfg!(feature = "wasm") =>
+                    {
+                        script::source(selection, descriptor.id)
+                    }
+                    _ => None,
+                },
+                fault,
             };
             let edit = ui
                 .push_id(descriptor.id, |ui| {
-                    section(ui, descriptor.label, |ui| {
-                        self.attached(ui, filter, selection, component, &mut controls)
+                    if is_script(descriptor.id) {
+                        return script::section(
+                            ui,
+                            descriptor.label,
+                            !filter.is_empty(),
+                            component.fault,
+                            |ui, header| {
+                                if header {
+                                    let rust = descriptor.id == WASM_SCRIPT_ID;
+                                    script::actions(
+                                        ui,
+                                        &mut self.script_name,
+                                        script::Actions {
+                                            selection,
+                                            component: descriptor.id,
+                                            source: component
+                                                .script_source
+                                                .as_ref()
+                                                .filter(|_| controls.project_root.is_some()),
+                                            editable: controls.idle(),
+                                            removable: !component.blocked,
+                                            create: if rust {
+                                                controls.plugin_assets.is_some()
+                                            } else {
+                                                controls.script_assets.is_some()
+                                            },
+                                            create_conflict: script::assignment_conflict(
+                                                selection,
+                                                descriptor.id,
+                                            ),
+                                            rust,
+                                        },
+                                    )
+                                } else {
+                                    self.attached(ui, filter, selection, &component, &mut controls)
+                                }
+                            },
+                        );
+                    }
+                    section(ui, filter, descriptor.label, |ui| {
+                        self.attached(ui, filter, selection, &component, &mut controls)
                     })
                 })
                 .inner;
@@ -157,13 +282,14 @@ impl ComponentInspector {
         ui: &mut egui::Ui,
         filter: &str,
         selection: &SelectionView<'_>,
-        component: AttachedComponent<'_>,
+        component: &AttachedComponent<'_>,
         controls: &mut ComponentControls<'_>,
     ) -> Option<InspectorEdit> {
         let descriptor = component.descriptor;
         let unavailable = "An unavailable version uses this component ID.";
         let partial = component.records.len() != selection.entities.len();
         if partial {
+            let conflict = script::add_conflict(selection, descriptor.id);
             ui.label(format!(
                 "Attached to {} of {} selected entities",
                 component.records.len(),
@@ -171,10 +297,10 @@ impl ComponentInspector {
             ));
             if ui
                 .add_enabled(
-                    controls.idle() && !component.blocked,
+                    controls.idle() && !component.blocked && conflict.is_none(),
                     egui::Button::new("Add to Selection"),
                 )
-                .on_disabled_hover_text(unavailable)
+                .on_disabled_hover_text(conflict.unwrap_or(unavailable))
                 .clicked()
             {
                 return Some(InspectorEdit::Apply(presence_edit(
@@ -184,13 +310,14 @@ impl ComponentInspector {
                 )));
             }
         }
-        if ui
-            .add_enabled(
-                controls.idle() && !component.blocked,
-                egui::Button::new("Remove Component").small(),
-            )
-            .on_disabled_hover_text(unavailable)
-            .clicked()
+        if !is_script(descriptor.id)
+            && ui
+                .add_enabled(
+                    controls.idle() && !component.blocked,
+                    egui::Button::new("Remove Component").small(),
+                )
+                .on_disabled_hover_text(unavailable)
+                .clicked()
         {
             return Some(InspectorEdit::Apply(presence_edit(
                 selection,
@@ -200,6 +327,14 @@ impl ComponentInspector {
         }
         if partial {
             return None;
+        }
+        if let Some(fault) = component.fault {
+            ui.add(
+                egui::Label::new(egui::RichText::new(fault).color(ui.visuals().error_fg_color))
+                    .truncate(),
+            )
+            .on_hover_text(fault)
+            .on_disabled_hover_text(fault);
         }
         let mut edit = component.widget.and_then(|widget| {
             let ContributionRole::ComponentWidget {
@@ -241,7 +376,7 @@ impl ComponentInspector {
             })
         });
         for field in descriptor.fields {
-            if (component.show_all || matches_field(filter, field))
+            if (component.show_all || matches_field(filter, descriptor, field))
                 && component.records.iter().all(|record| {
                     record
                         .field_descriptor(field.id)
@@ -250,13 +385,61 @@ impl ComponentInspector {
             {
                 let value = ui
                     .push_id(field.id, |ui| {
-                        self.field(ui, &component, field, selection, controls)
+                        self.field(ui, component, field, selection, controls)
                     })
                     .inner;
                 edit = value.or(edit);
             }
         }
+        let inspector = match descriptor.id {
+            LUAU_SCRIPT_ID => Some(&mut self.luau_properties),
+            WASM_SCRIPT_ID => Some(&mut self.rust_properties),
+            _ => None,
+        };
+        if selection.entities.len() == 1
+            && let Some(inspector) = inspector
+            && let Some(record) = selection.active.components.get(descriptor.id)
+            && let Some((property, value)) = inspector.show(
+                ui,
+                record,
+                controls.idle(),
+                |labels| component.show_all || matches_filter(filter, labels),
+                |ui, reference, label| match reference {
+                    Reference::Entity(active) => self
+                        .references
+                        .script_entity(ui, selection, active, label)
+                        .map(ScriptValue::Entity),
+                    Reference::Asset(kind, active) => self
+                        .references
+                        .script_asset(
+                            ui,
+                            controls.asset_browser?,
+                            controls.project_root,
+                            kind,
+                            active,
+                            label,
+                        )
+                        .map(ScriptValue::Asset),
+                },
+            )
+        {
+            edit = Some(InspectorEdit::Apply(selection.edit(
+                EntityPropertyEdit::Component {
+                    component: descriptor.id.to_owned(),
+                    property,
+                    value,
+                },
+            )));
+        }
         edit
+    }
+
+    fn script_properties(&self, component: &str) -> Option<&script_properties_ui::Inspector> {
+        match component {
+            LUAU_SCRIPT_ID => Some(&self.luau_properties),
+            WASM_SCRIPT_ID => Some(&self.rust_properties),
+            _ => None,
+        }
     }
 
     fn field(
@@ -278,89 +461,212 @@ impl ComponentInspector {
             .records
             .iter()
             .any(|record| record.has_authored_field(field.id));
+        let rust_script = cfg!(feature = "wasm") && key == (WASM_SCRIPT_ID, "source");
+        let script_field = key == (LUAU_SCRIPT_ID, "source") || rust_script;
+        let source_conflict = if field.id == "source" {
+            script::assignment_conflict(selection, descriptor.id)
+        } else {
+            None
+        };
+        let enabling_conflict = if field.id == "enabled" {
+            script::activation_conflict(selection, descriptor.id)
+        } else {
+            None
+        };
+        let toggle_conflict = if mixed || current == ComponentValue::Bool(false) {
+            enabling_conflict
+        } else {
+            None
+        };
         let property = |value| EntityPropertyEdit::Component {
             component: descriptor.id.to_owned(),
             property: field.id.to_owned(),
             value,
         };
         let command = |value| selection.edit(property(value));
-        let (edit, reset) = ui
-            .horizontal_wrapped(|ui| {
-                let edit = match (field.kind, current) {
-                    (ComponentFieldKind::Bool, ComponentValue::Bool(current)) => {
-                        let mut value = !mixed && current;
-                        let checkbox = ui.add_enabled(
-                            controls.idle(),
-                            egui::Checkbox::new(&mut value, field.label).indeterminate(mixed),
-                        );
-                        let checkbox = if mixed {
-                            checkbox.on_hover_text("Mixed values")
-                        } else {
-                            checkbox
-                        };
-                        (controls.idle() && checkbox.changed()).then(|| {
-                            InspectorEdit::Apply(command(Some(ComponentValue::Bool(value))))
-                        })
+        let reset_enabled = controls.idle() && can_reset && enabling_conflict.is_none();
+        let reset_help = enabling_conflict.map_or_else(
+            || format!("Reset {} to its default", field.label),
+            str::to_owned,
+        );
+        let toggle_label = matches!(field.kind, ComponentFieldKind::Bool)
+            && controls.idle()
+            && toggle_conflict.is_none();
+        let value = |ui: &mut egui::Ui, row_label: Option<egui::Response>| {
+            let label_id = row_label.as_ref().map(|label| label.id);
+            match (field.kind, current) {
+                (ComponentFieldKind::Bool, ComponentValue::Bool(current)) => {
+                    let mut value = !mixed && current;
+                    let label_clicked = row_label.is_some_and(|label| label.clicked());
+                    if label_clicked {
+                        value = !value;
                     }
-                    (
-                        ComponentFieldKind::Number { min, max, units },
-                        ComponentValue::Number(current),
-                    ) => {
-                        ui.label(field.label);
-                        let settings = NumberSettings {
-                            range: min..=max,
-                            units,
-                        };
-                        self.number(ui, key, current, mixed, settings, controls)
-                            .map(|input| match input {
-                                NumberInput::Apply(value) => InspectorEdit::Apply(command(Some(
-                                    ComponentValue::Number(value),
-                                ))),
-                                NumberInput::Drag(sample) => sample
-                                    .edit(|value| property(Some(ComponentValue::Number(value)))),
-                            })
+                    let mut checkbox = ui.add_enabled(
+                        controls.idle() && toggle_conflict.is_none(),
+                        egui::Checkbox::new(
+                            &mut value,
+                            if label_id.is_some() { "" } else { field.label },
+                        )
+                        .indeterminate(mixed && !label_clicked),
+                    );
+                    if let Some(label_id) = label_id {
+                        checkbox = checkbox.labelled_by(label_id);
                     }
-                    (
-                        kind @ (ComponentFieldKind::Asset { .. } | ComponentFieldKind::Entity),
-                        current @ (ComponentValue::Unset | ComponentValue::Reference(_)),
-                    ) => {
-                        let source = match kind {
-                            ComponentFieldKind::Asset { namespace } => ReferenceSource::Asset {
-                                namespace,
-                                meshes: controls.mesh_assets,
-                            },
-                            _ => ReferenceSource::Entity(selection),
-                        };
-                        let active = match &current {
-                            ComponentValue::Reference(id) if !mixed => Some(id.as_str()),
-                            _ => None,
-                        };
-                        let label = if mixed {
-                            "Mixed values"
-                        } else {
-                            active.unwrap_or("Unset")
-                        };
-                        ui.label(field.label);
-                        ui.add_enabled_ui(controls.idle(), |ui| {
-                            self.references.choose(ui, label, active, source)
+                    if let Some(reason) = toggle_conflict {
+                        checkbox = checkbox.on_disabled_hover_text(reason);
+                    }
+                    let checkbox = if mixed {
+                        checkbox.on_hover_text("Mixed values")
+                    } else {
+                        checkbox
+                    };
+                    (controls.idle()
+                        && toggle_conflict.is_none()
+                        && (checkbox.changed() || label_clicked))
+                        .then(|| InspectorEdit::Apply(command(Some(ComponentValue::Bool(value)))))
+                }
+                (
+                    ComponentFieldKind::Number { min, max, units },
+                    ComponentValue::Number(current),
+                ) => {
+                    if label_id.is_none() {
+                        ui.label(crate::editor::theme::axis_text(ui, field.label));
+                    }
+                    let settings = NumberSettings {
+                        range: min..=max,
+                        units,
+                        label: label_id,
+                    };
+                    self.number(ui, key, current, mixed, settings, controls)
+                        .map(|input| match input {
+                            NumberInput::Apply(value) => {
+                                InspectorEdit::Apply(command(Some(ComponentValue::Number(value))))
+                            }
+                            NumberInput::Drag(sample) => {
+                                sample.edit(|value| property(Some(ComponentValue::Number(value))))
+                            }
                         })
-                        .inner
-                        .map(|id| {
+                }
+                (
+                    kind @ (ComponentFieldKind::Asset { .. } | ComponentFieldKind::Entity),
+                    current @ (ComponentValue::Unset | ComponentValue::Reference(_)),
+                ) => {
+                    let source = match kind {
+                        ComponentFieldKind::Asset { namespace: "mesh" } => {
+                            ReferenceSource::Mesh(controls.mesh_assets)
+                        }
+                        ComponentFieldKind::Asset {
+                            namespace: "script",
+                        } => controls
+                            .script_assets
+                            .map_or(ReferenceSource::UnavailableAsset, |ids| {
+                                ReferenceSource::Runtime(ids, BrowserKind::Script)
+                            }),
+                        ComponentFieldKind::Asset {
+                            namespace: "plugin",
+                        } => controls
+                            .plugin_assets
+                            .map_or(ReferenceSource::UnavailableAsset, |ids| {
+                                ReferenceSource::Runtime(ids, BrowserKind::Plugin)
+                            }),
+                        ComponentFieldKind::Asset { .. } => ReferenceSource::UnavailableAsset,
+                        _ => ReferenceSource::Entity(selection),
+                    };
+                    let active = match &current {
+                        ComponentValue::Reference(id) if !mixed => Some(id.as_str()),
+                        _ => None,
+                    };
+                    let label = if mixed {
+                        "Mixed values"
+                    } else {
+                        active.unwrap_or("Unset")
+                    };
+                    if label_id.is_none() {
+                        ui.label(field.label);
+                    }
+                    let editable = controls.idle();
+                    let mut choose = |ui: &mut egui::Ui| {
+                        let picker =
+                            ui.add_enabled_ui(editable && source_conflict.is_none(), |ui| {
+                                self.references.choose(
+                                    ui,
+                                    label,
+                                    active,
+                                    source,
+                                    controls.project_root,
+                                    label_id,
+                                )
+                            });
+                        if let Some(reason) = source_conflict {
+                            picker.response.on_disabled_hover_text(reason);
+                        }
+                        picker.inner.map(|id| {
                             InspectorEdit::Apply(command(Some(ComponentValue::Reference(id))))
                         })
+                    };
+                    if script_field && let Some(id) = &component.script_source {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let edit = script::edit_button(
+                                ui,
+                                editable && controls.project_root.is_some(),
+                                id,
+                            );
+                            let pick = ui
+                                .with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    choose,
+                                )
+                                .inner;
+                            edit.or(pick)
+                        })
+                        .inner
+                    } else {
+                        choose(ui)
                     }
-                    _ => None,
-                };
+                }
+                _ => None,
+            }
+        };
+        let (edit, reset) = if is_script(descriptor.id) {
+            script_properties_ui::property_row(
+                ui,
+                field.label,
+                field.label,
+                toggle_label,
+                reset_enabled,
+                reset_help,
+                |ui, label| value(ui, Some(label)),
+            )
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let edit = value(ui, None);
                 let reset = ui
-                    .add_enabled(
-                        controls.idle() && can_reset,
-                        egui::Button::new("Default").small(),
-                    )
-                    .on_hover_text(format!("Reset {} to its default", field.label))
+                    .add_enabled(reset_enabled, egui::Button::new("Default").small())
+                    .on_hover_text(reset_help)
                     .clicked();
                 (edit, reset)
             })
-            .inner;
+            .inner
+        };
+        let edit =
+            if script_field && selection.entities.len() == 1 && component.script_source.is_none() {
+                let available = if rust_script {
+                    controls.plugin_assets.is_some()
+                } else {
+                    controls.script_assets.is_some()
+                };
+                let action = script::create(
+                    ui,
+                    &mut self.script_name,
+                    controls.idle() && available && source_conflict.is_none(),
+                    rust_script,
+                    source_conflict,
+                )
+                .map(|(name, create)| script::create_edit(name, create, rust_script));
+                action.or(edit)
+            } else {
+                edit
+            };
         if reset || edit.is_some() {
             if self.invalid.is_some_and(|(invalid, _)| invalid == key) {
                 self.invalid = None;
@@ -394,7 +700,11 @@ impl ComponentInspector {
         settings: NumberSettings,
         controls: &mut ComponentControls<'_>,
     ) -> Option<NumberInput> {
-        let NumberSettings { range, units } = settings;
+        let NumberSettings {
+            range,
+            units,
+            label,
+        } = settings;
         let field = NumberField::Component(key.0, key.1);
         let editing = controls.drag.filter(|drag| drag.field == field);
         let idle = controls.idle();
@@ -436,9 +746,12 @@ impl ComponentInspector {
         if !units.is_empty() {
             widget = widget.suffix(format!(" {units}"));
         }
-        let response = ui.add_enabled(idle || editing.is_some(), widget);
+        let mut response = ui.add_enabled(idle || editing.is_some(), widget);
+        if let Some(label) = label {
+            response = response.labelled_by(label);
+        }
         let response = if show_mixed {
-            response.on_hover_text(format!("Mixed values · active value {current}"))
+            response.on_hover_text(format!("Mixed values (active: {current})"))
         } else {
             response
         };
@@ -505,7 +818,7 @@ fn unavailable(
     if groups.is_empty() {
         return None;
     }
-    section(ui, "Unavailable Components", |ui| {
+    section(ui, filter, "Unavailable Components", |ui| {
         for (id, (versions, required)) in groups {
             let all_attached = selection
                 .entities

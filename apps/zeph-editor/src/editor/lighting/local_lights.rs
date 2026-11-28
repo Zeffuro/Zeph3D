@@ -6,6 +6,8 @@ use zeph_render::{
 
 use super::{Editor, edit_color, number, scene};
 
+mod inspector;
+
 impl Editor {
     pub(in crate::editor) fn local_light_settings(&mut self, ui: &mut egui::Ui) {
         let Some(scene) = scene(&self.session, &self.selected) else {
@@ -40,34 +42,9 @@ impl Editor {
                         }
                     }
                     edit_lights(ui, draft, entities);
-                    let faces = draft
-                        .iter()
-                        .map(LocalLight::shadow_face_count)
-                        .sum::<usize>();
-                    if faces != 0 {
-                        ui.label(format!("Shadow tiles {faces}/{MAX_LOCAL_SHADOW_FACES}"))
-                            .on_hover_text(
-                                "An enabled point light uses six tiles and a spot light uses one",
-                            );
+                    if draft_actions(ui, current, draft) {
+                        apply = Some(draft.clone());
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        let changed = draft.as_slice() != current;
-                        if ui
-                            .add_enabled(
-                                changed && faces <= MAX_LOCAL_SHADOW_FACES,
-                                egui::Button::new("Apply lights"),
-                            )
-                            .clicked()
-                        {
-                            apply = Some(draft.clone());
-                        }
-                        if ui
-                            .add_enabled(changed, egui::Button::new("Revert changes"))
-                            .clicked()
-                        {
-                            *draft = current.to_vec();
-                        }
-                    });
                 });
             });
         if let Some((view, enabled)) = preview
@@ -87,68 +64,10 @@ impl Editor {
 fn edit_lights(ui: &mut egui::Ui, lights: &mut Vec<LocalLight>, entities: Option<&[Entity]>) {
     let mut remove = None;
     for (index, light) in lights.iter_mut().enumerate() {
-        let label = if light.name.trim().is_empty() {
-            "Unnamed light"
-        } else {
-            &light.name
-        };
-        egui::CollapsingHeader::new(label)
+        egui::CollapsingHeader::new(light_label(light))
             .id_salt(("local-light", index))
             .show(ui, |ui| {
-                ui.label("Name");
-                ui.text_edit_singleline(&mut light.name);
-                ui.checkbox(&mut light.enabled, "Enabled");
-                ui.checkbox(&mut light.casts_shadows, "Cast shadows");
-                let mut spot = light.spot.is_some();
-                ui.horizontal(|ui| {
-                    ui.label("Type");
-                    ui.selectable_value(&mut spot, false, "Point");
-                    ui.selectable_value(&mut spot, true, "Spot");
-                });
-                if spot {
-                    light.spot.get_or_insert(SpotCone {
-                        direction: [0.0, -1.0, 0.0],
-                        inner_degrees: 15.0,
-                        outer_degrees: 30.0,
-                    });
-                } else {
-                    light.spot = None;
-                }
-                if let Some(entities) = entities {
-                    edit_attachment(ui, &mut light.attached_to, entities);
-                }
-                let attached = light.attached_to.is_some();
-                let position_label = if attached {
-                    "Local position"
-                } else {
-                    "World position"
-                };
-                vector(ui, position_label, &mut light.position);
-                edit_color(ui, &mut light.color);
-                number(ui, "Intensity", &mut light.intensity, 0.0..=10_000.0, 0.25);
-                number(ui, "Range", &mut light.range, 0.01..=10_000.0, 0.05);
-                if let Some(spot) = &mut light.spot {
-                    let direction_label = if attached {
-                        "Local direction"
-                    } else {
-                        "World direction"
-                    };
-                    vector(ui, direction_label, &mut spot.direction);
-                    number(
-                        ui,
-                        "Inner angle (°)",
-                        &mut spot.inner_degrees,
-                        0.0..=90.0,
-                        0.25,
-                    );
-                    number(
-                        ui,
-                        "Outer angle (°)",
-                        &mut spot.outer_degrees,
-                        0.0..=90.0,
-                        0.25,
-                    );
-                }
+                edit_light(ui, light, entities);
                 if ui.small_button("Remove light").clicked() {
                     remove = Some(index);
                 }
@@ -167,17 +86,124 @@ fn edit_lights(ui: &mut egui::Ui, lights: &mut Vec<LocalLight>, entities: Option
             .map(|number| format!("Light {number}"))
             .find(|name| lights.iter().all(|light| &light.name != name))
     {
-        lights.push(LocalLight {
-            name,
-            attached_to: None,
-            position: [0.0, 2.0, 0.0],
-            color: [1.0; 3],
-            intensity: 10.0,
-            range: 4.0,
-            enabled: true,
-            casts_shadows: false,
-            spot: None,
-        });
+        lights.push(default_local_light(name));
+    }
+}
+
+fn light_label(light: &LocalLight) -> &str {
+    if light.name.trim().is_empty() {
+        "Unnamed light"
+    } else {
+        &light.name
+    }
+}
+
+fn edit_light(ui: &mut egui::Ui, light: &mut LocalLight, entities: Option<&[Entity]>) {
+    let name = ui.label("Name");
+    ui.text_edit_singleline(&mut light.name)
+        .labelled_by(name.id);
+    ui.checkbox(&mut light.enabled, "Enabled");
+    ui.checkbox(&mut light.casts_shadows, "Cast shadows");
+    let mut spot = light.spot.is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Type");
+        ui.selectable_value(&mut spot, false, "Point");
+        ui.selectable_value(&mut spot, true, "Spot");
+    });
+    if spot {
+        light.spot.get_or_insert_with(default_spot_cone);
+    } else {
+        light.spot = None;
+    }
+    if let Some(entities) = entities {
+        edit_attachment(ui, &mut light.attached_to, entities);
+    }
+    let (position, direction) = if light.attached_to.is_some() {
+        ("Local position", "Local direction")
+    } else {
+        ("World position", "World direction")
+    };
+    vector(ui, position, &mut light.position);
+    edit_color(ui, &mut light.color);
+    number(ui, "Intensity", &mut light.intensity, 0.0..=10_000.0, 0.25);
+    number(ui, "Range", &mut light.range, 0.01..=10_000.0, 0.05);
+    if let Some(spot) = &mut light.spot {
+        vector(ui, direction, &mut spot.direction);
+        number(
+            ui,
+            "Inner angle (°)",
+            &mut spot.inner_degrees,
+            0.0..=90.0,
+            0.25,
+        );
+        number(
+            ui,
+            "Outer angle (°)",
+            &mut spot.outer_degrees,
+            0.0..=90.0,
+            0.25,
+        );
+    }
+}
+
+fn light_budget(ui: &mut egui::Ui, lights: &[LocalLight]) {
+    let faces = lights
+        .iter()
+        .map(LocalLight::shadow_face_count)
+        .sum::<usize>();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Local lights {}/{MAX_LOCAL_LIGHTS}", lights.len()));
+        ui.label(format!("Shadow tiles {faces}/{MAX_LOCAL_SHADOW_FACES}"))
+            .on_hover_text("An enabled point light uses six tiles and a spot light uses one");
+    });
+}
+
+fn draft_actions(ui: &mut egui::Ui, current: &[LocalLight], draft: &mut Vec<LocalLight>) -> bool {
+    light_budget(ui, draft);
+    let changed = draft.as_slice() != current;
+    let error = changed
+        .then(|| LocalLight::validate_list(draft))
+        .and_then(Result::err);
+    if let Some(error) = &error {
+        ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+    }
+    ui.horizontal_wrapped(|ui| {
+        let apply = ui
+            .add_enabled(
+                changed && error.is_none(),
+                egui::Button::new("Apply lights"),
+            )
+            .clicked();
+        if ui
+            .add_enabled(changed, egui::Button::new("Revert changes"))
+            .clicked()
+        {
+            *draft = current.to_vec();
+        }
+        apply
+    })
+    .inner
+}
+
+pub(in crate::editor) fn default_local_light(name: String) -> LocalLight {
+    LocalLight {
+        name,
+        attached_to: None,
+        position: [0.0, 2.0, 0.0],
+        color: [1.0; 3],
+        intensity: 10.0,
+        range: 4.0,
+        enabled: true,
+        casts_shadows: false,
+        spot: None,
+    }
+}
+
+pub(in crate::editor) fn default_spot_cone() -> SpotCone {
+    SpotCone {
+        direction: [0.0, -1.0, 0.0],
+        inner_degrees: 15.0,
+        outer_degrees: 30.0,
     }
 }
 
@@ -187,7 +213,7 @@ fn edit_attachment(ui: &mut egui::Ui, attached_to: &mut Option<String>, entities
         Some(id) => entities
             .iter()
             .find(|entity| entity.id == id)
-            .map_or_else(|| format!("Missing entity · {id}"), entity_label),
+            .map_or_else(|| format!("Missing entity ({id})"), entity_label),
         None => "World".into(),
     };
     ui.label("Attachment");
@@ -278,16 +304,17 @@ fn choose_attachment<'a>(
 }
 
 fn entity_label(entity: &Entity) -> String {
-    format!("{} · {}", entity.name, entity.id)
+    format!("{} ({})", entity.name, entity.id)
 }
 
 fn vector(ui: &mut egui::Ui, label: &str, values: &mut [f32; 3]) {
     ui.label(label);
     ui.horizontal_wrapped(|ui| {
-        for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(values) {
-            ui.add(
+        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(values) {
+            crate::editor::theme::axis_drag(
+                ui,
+                axis,
                 egui::DragValue::new(value)
-                    .prefix(axis)
                     .speed(0.02)
                     .range(-10_000.0..=10_000.0),
             );

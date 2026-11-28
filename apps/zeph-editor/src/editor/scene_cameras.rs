@@ -1,23 +1,42 @@
-use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
 use eframe::egui;
-use zeph_render::{CameraDisplay, Scene, SceneCamera, SceneCameras, editing::EditCommand};
+use zeph_render::{
+    CameraDisplay, CameraMotion, EditorProjection, Scene, SceneCamera, SceneCameras,
+    editing::EditCommand,
+};
 use zeph_rhi::ascii::Source;
 
-use super::{Editor, navigation::CameraCommand, scene_tabs::available_id, theme};
+use super::{Editor, navigation::CameraCommand, scene_tabs::available_id};
 
 pub(super) const SET_SCENE_CAMERAS: &str = "set_scene_cameras";
+
+mod lens;
+mod motion;
+mod placed;
+pub(super) use placed::name as camera_name;
 
 #[derive(Default)]
 pub(super) struct Settings {
     pub open: bool,
     name: String,
     error: Option<String>,
+    shot_ticks: Option<u16>,
+    lens_camera: Option<String>,
+    motion_camera: Option<String>,
+    scrub: HashMap<String, HashMap<String, f64>>,
 }
 
 enum Change {
     Capture,
     Update(String),
+    Lens(String, lens::Lens),
+    Motion(String, Option<CameraMotion>),
+    LookThrough(Option<String>),
+    Detach(String),
     SetPlay(Option<String>),
+    SetCheckpointShot(Option<String>, u16),
     Remove(String),
 }
 
@@ -40,12 +59,12 @@ impl Editor {
             return Ok(());
         }
         if let Some(id) = camera {
-            ensure!(
-                self.camera_scene()
-                    .and_then(|scene| scene.cameras.find(&id))
-                    .is_some(),
-                "Unknown scene camera {id:?}"
-            );
+            let scene = self.camera_scene().context("No scene is open")?;
+            scene
+                .cameras
+                .find(&id)
+                .with_context(|| format!("Unknown scene camera {id:?}"))?
+                .authored_camera(scene)?;
             self.navigation
                 .scene_cameras
                 .insert(self.selected.clone(), id);
@@ -103,7 +122,7 @@ impl Editor {
         {
             let selected = self.preview_scene_camera();
             egui::ComboBox::from_id_salt("viewport-camera")
-                .selected_text(selected.map_or("Editor camera", |view| view.name.as_str()))
+                .selected_text(selected.map_or("Editor camera", |view| placed::name(scene, view)))
                 .width(112.0)
                 .truncate()
                 .show_ui(ui, |ui| {
@@ -115,7 +134,7 @@ impl Editor {
                     }
                     for view in &scene.cameras.views {
                         if ui
-                            .selectable_label(selected == Some(view), &view.name)
+                            .selectable_label(selected == Some(view), placed::name(scene, view))
                             .clicked()
                         {
                             action = Some(Some(view.id.clone()));
@@ -146,7 +165,12 @@ impl Editor {
             .selected_text(display_label(before))
             .width(85.0)
             .show_ui(ui, |ui| {
-                for option in [None, Some(Source::Color), Some(Source::Depth)] {
+                for option in [
+                    None,
+                    Some(Source::Color),
+                    Some(Source::Depth),
+                    Some(Source::Contour),
+                ] {
                     ui.selectable_value(&mut source, option, display_label(option));
                 }
             })
@@ -163,9 +187,11 @@ impl Editor {
         if !self.camera_settings.open {
             return false;
         }
+        let capture = self.editor_camera().map(zeph_render::EditorCamera::pose);
         let mut state = std::mem::take(&mut self.camera_settings);
         let mut speed = self.fly_speed();
         let mut change = None;
+        let mut scrub = None;
         let mut close = false;
         let dialog = egui::Modal::new(egui::Id::new("scene-camera-settings")).show(ctx, |ui| {
             ui.set_width(460.0);
@@ -182,8 +208,12 @@ impl Editor {
             });
             if let Some(scene) = self
                 .camera_scene()
-                .filter(|scene| scene.supports_authored_cameras())
+                .filter(|scene| scene.supports_authored_cameras() || scene.character().is_some())
             {
+                let can_set_shot = scene
+                    .character()
+                    .is_some_and(|character| !character.checkpoints.is_empty());
+                let shot = scene.cameras.checkpoint_shot();
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.add(
@@ -207,46 +237,137 @@ impl Editor {
                 {
                     change = Some(Change::SetPlay(None));
                 }
+                if let Some((id, ticks)) = shot {
+                    let draft = state.shot_ticks.get_or_insert(ticks);
+                    ui.horizontal(|ui| {
+                        let label = ui.label("Checkpoint shot duration");
+                        ui.add(
+                            egui::DragValue::new(draft)
+                                .range(1..=SceneCameras::MAX_SHOT_TICKS)
+                                .suffix(" ticks"),
+                        )
+                        .labelled_by(label.id);
+                        if ui
+                            .add_enabled(*draft != ticks, egui::Button::new("Apply duration"))
+                            .clicked()
+                        {
+                            change = Some(Change::SetCheckpointShot(Some(id.to_owned()), *draft));
+                        }
+                    });
+                }
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
                     .show(ui, |ui| {
                         for view in &scene.cameras.views {
                             ui.horizontal_wrapped(|ui| {
-                                ui.strong(&view.name);
+                                ui.strong(placed::name(scene, view));
                                 ui.weak(display_label(display_source(view.display)));
-                                if ui
-                                    .button("Update pose")
-                                    .on_hover_text("Copy the current viewport pose to this camera")
-                                    .clicked()
-                                {
-                                    change = Some(Change::Update(view.id.clone()));
+                                if let Some(action) = camera_actions(
+                                    ui,
+                                    scene,
+                                    view,
+                                    self.preview_scene_camera() == Some(view),
+                                ) {
+                                    change = Some(action);
                                 }
-                                let active =
-                                    scene.cameras.play.as_deref() == Some(view.id.as_str());
                                 if ui
-                                    .add_enabled(
-                                        !active,
-                                        egui::Button::new(if active {
-                                            "Play camera"
-                                        } else {
-                                            "Set for Play"
-                                        }),
+                                    .selectable_label(
+                                        state.lens_camera.as_deref() == Some(view.id.as_str()),
+                                        "Lens",
                                     )
                                     .clicked()
                                 {
-                                    change = Some(Change::SetPlay(Some(view.id.clone())));
+                                    state.lens_camera =
+                                        if state.lens_camera.as_deref() == Some(view.id.as_str()) {
+                                            None
+                                        } else {
+                                            Some(view.id.clone())
+                                        };
+                                }
+                                if view.attached_to.is_none()
+                                    && ui
+                                        .button("Update pose")
+                                        .on_hover_text(
+                                            "Copy the current viewport pose to this camera",
+                                        )
+                                        .clicked()
+                                {
+                                    change = Some(Change::Update(view.id.clone()));
+                                }
+                                if scene.supports_authored_cameras()
+                                    && ui
+                                        .selectable_label(
+                                            state.motion_camera.as_deref()
+                                                == Some(view.id.as_str()),
+                                            "Motion",
+                                        )
+                                        .clicked()
+                                {
+                                    state.motion_camera = if state.motion_camera.as_deref()
+                                        == Some(view.id.as_str())
+                                    {
+                                        None
+                                    } else {
+                                        Some(view.id.clone())
+                                    };
+                                }
+                                if can_set_shot && shot.is_some_and(|(id, _)| id == view.id) {
+                                    if ui.button("Clear checkpoint shot").clicked() {
+                                        change = Some(Change::SetCheckpointShot(None, 0));
+                                    }
+                                } else if can_set_shot
+                                    && ui
+                                        .add_enabled(
+                                            view.display == CameraDisplay::Scene
+                                                && view.pose.projection
+                                                    == EditorProjection::Perspective,
+                                            egui::Button::new("Use for checkpoint shot"),
+                                        )
+                                        .clicked()
+                                {
+                                    let ticks = shot.map_or(150, |(_, ticks)| ticks);
+                                    change = Some(Change::SetCheckpointShot(
+                                        Some(view.id.clone()),
+                                        ticks,
+                                    ));
                                 }
                                 if ui.button("Remove").clicked() {
                                     change = Some(Change::Remove(view.id.clone()));
                                 }
                             });
+                            if state.lens_camera.as_deref() == Some(view.id.as_str())
+                                && let Some(lens) = ui
+                                    .push_id(&view.id, |ui| lens::settings(ui, view.pose))
+                                    .inner
+                            {
+                                change = Some(Change::Lens(view.id.clone(), lens));
+                            }
+                            if state.motion_camera.as_deref() == Some(view.id.as_str()) {
+                                let seconds = state
+                                    .scrub
+                                    .get(&self.selected)
+                                    .and_then(|cameras| cameras.get(&view.id))
+                                    .copied()
+                                    .unwrap_or_default();
+                                let capture =
+                                    capture.filter(|_| self.preview_scene_camera() != Some(view));
+                                let response = ui
+                                    .push_id((&self.selected, &view.id, "motion"), |ui| {
+                                        motion::settings(ui, scene, view, capture, seconds)
+                                    })
+                                    .inner;
+                                if response.change.is_some() {
+                                    change = response.change;
+                                }
+                                scrub = response.scrub.map(|seconds| (view.id.clone(), seconds));
+                            }
                         }
                     });
             } else {
-                ui.weak("Save cameras in a 3D scene with a static camera.");
+                ui.weak("Save cameras in a static 3D scene or a character scene.");
             }
             if let Some(error) = &state.error {
-                ui.colored_label(theme::ERROR, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             close = ui.button("Done").clicked();
         });
@@ -257,27 +378,38 @@ impl Editor {
         {
             state.error = Some(format!("{error:#}"));
         }
+        self.camera_settings.scrub = std::mem::take(&mut state.scrub);
         if let Some(change) = change {
             match self.apply_camera_settings(change, &state.name) {
                 Ok(()) => {
                     state.name.clear();
                     state.error = None;
+                    state.shot_ticks = None;
                 }
-                Err(error) => state.error = Some(format!("{error:#}")),
+                Err(error) => {
+                    state.error = Some(format!("{error:#}"));
+                    scrub = None;
+                }
             }
         }
+        if let Some((id, seconds)) = scrub {
+            self.scrub_scene_camera(id, seconds);
+        }
+        state.scrub = std::mem::take(&mut self.camera_settings.scrub);
         if !close && !dialog.should_close() {
             self.camera_settings = state;
+        } else {
+            self.camera_settings.scrub = state.scrub;
         }
         true
     }
 
     fn apply_camera_settings(&mut self, change: Change, name: &str) -> Result<()> {
-        let mut cameras = self
-            .camera_scene()
-            .context("No scene is open")?
-            .cameras
-            .clone();
+        if let Change::LookThrough(camera) = change {
+            return self.navigate(CameraCommand::SelectSceneCamera { camera });
+        }
+        let scene = self.camera_scene().context("No scene is open")?;
+        let mut cameras = scene.cameras.clone();
         let mut preview = None;
         match change {
             Change::Capture => {
@@ -292,28 +424,72 @@ impl Editor {
                     name,
                     pose,
                     display: source_display(self.viewport_ascii_source()),
+                    attached_to: None,
                 });
                 preview = Some(id);
             }
             Change::Update(id) => {
-                let pose = self
+                let camera = self
                     .editor_camera()
-                    .context("This scene has no viewport camera")?
-                    .pose();
-                cameras
+                    .context("This scene has no viewport camera")?;
+                let view = cameras
                     .views
                     .iter_mut()
                     .find(|view| view.id == id)
-                    .context("Camera was removed")?
-                    .pose = pose;
+                    .context("Camera was removed")?;
+                if let Some(id) = &view.attached_to {
+                    let entity = scene
+                        .entities()
+                        .and_then(|entities| {
+                            entities.entities.iter().find(|entity| &entity.id == id)
+                        })
+                        .context("Camera entity was removed")?;
+                    let transform = placed::transform_at_view(scene, entity, camera)?;
+                    return self.apply_edit(EditCommand::SetEntityTransform {
+                        scene: self.selected.clone(),
+                        entity: id.clone(),
+                        transform,
+                    });
+                }
+                view.pose = camera.pose();
+            }
+            Change::Lens(id, lens) => {
+                let view = cameras
+                    .views
+                    .iter_mut()
+                    .find(|view| view.id == id)
+                    .context("Camera was removed")?;
+                lens.write_to(&mut view.pose);
+            }
+            Change::Motion(id, motion) => {
+                cameras.set_motion(id, motion);
+            }
+            Change::Detach(id) => {
+                let view = cameras
+                    .views
+                    .iter_mut()
+                    .find(|view| view.id == id)
+                    .context("Camera was removed")?;
+                view.pose = view.authored_camera(scene)?.pose();
+                view.name = placed::name(scene, view).to_owned();
+                view.attached_to = None;
             }
             Change::SetPlay(camera) => cameras.play = camera,
+            Change::SetCheckpointShot(camera, ticks) => cameras.set_checkpoint_shot(camera, ticks),
             Change::Remove(id) => {
                 cameras.views.retain(|view| view.id != id);
                 if cameras.play.as_deref() == Some(id.as_str()) {
                     cameras.play = None;
                 }
+                if cameras
+                    .checkpoint_shot()
+                    .is_some_and(|(camera, _)| camera == id)
+                {
+                    cameras.set_checkpoint_shot(None, 0);
+                }
+                cameras.set_motion(id, None);
             }
+            Change::LookThrough(_) => unreachable!(),
         }
         self.edit_scene_cameras(cameras)?;
         if let Some(id) = preview {
@@ -333,11 +509,48 @@ impl Editor {
     }
 }
 
-fn display_source(display: CameraDisplay) -> Option<Source> {
+fn camera_actions(
+    ui: &mut egui::Ui,
+    scene: &Scene,
+    view: &SceneCamera,
+    looking: bool,
+) -> Option<Change> {
+    let look = ui.button(if looking {
+        "Use editor camera"
+    } else {
+        "Look through"
+    });
+    let align = view.attached_to.is_some()
+        && ui
+            .add_enabled(!looking, egui::Button::new("Align to View"))
+            .on_hover_text("Match the viewport position and aim, keeping the camera's lens")
+            .clicked();
+    let active = scene.cameras.play.as_deref() == Some(view.id.as_str());
+    let play = scene.supports_authored_cameras()
+        && ui
+            .button(if active {
+                "Use automatic Play camera"
+            } else {
+                "Use for Play"
+            })
+            .clicked();
+    if look.clicked() {
+        Some(Change::LookThrough((!looking).then(|| view.id.clone())))
+    } else if align {
+        Some(Change::Update(view.id.clone()))
+    } else if play {
+        Some(Change::SetPlay((!active).then(|| view.id.clone())))
+    } else {
+        None
+    }
+}
+
+pub(super) fn display_source(display: CameraDisplay) -> Option<Source> {
     match display {
         CameraDisplay::Scene => None,
         CameraDisplay::AsciiColor => Some(Source::Color),
         CameraDisplay::AsciiDepth => Some(Source::Depth),
+        CameraDisplay::AsciiContour => Some(Source::Contour),
     }
 }
 
@@ -346,6 +559,7 @@ fn source_display(source: Option<Source>) -> CameraDisplay {
         None => CameraDisplay::Scene,
         Some(Source::Color) => CameraDisplay::AsciiColor,
         Some(Source::Depth) => CameraDisplay::AsciiDepth,
+        Some(Source::Contour) => CameraDisplay::AsciiContour,
     }
 }
 
@@ -354,5 +568,6 @@ fn display_label(source: Option<Source>) -> &'static str {
         None => "Scene color",
         Some(Source::Color) => "ASCII color",
         Some(Source::Depth) => "ASCII depth",
+        Some(Source::Contour) => "ASCII contour",
     }
 }

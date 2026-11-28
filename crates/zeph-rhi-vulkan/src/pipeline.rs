@@ -523,9 +523,9 @@ impl BasicPipelines {
             ),
             RasterShader::Sprite { blended } => (
                 include_bytes!(concat!(env!("OUT_DIR"), "/texture.spv")),
-                c"vs_main",
+                if blended { c"vs_blend" } else { c"vs_main" },
                 if blended { c"fs_blend" } else { c"fs_main" },
-                &attributes[..3],
+                &attributes[..if blended { 5 } else { 3 }],
             ),
             RasterShader::Material {
                 alpha,

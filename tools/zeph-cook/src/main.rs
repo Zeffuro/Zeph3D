@@ -1,5 +1,6 @@
 mod animation;
 mod environment;
+mod font;
 mod gltf_color;
 mod gltf_image;
 mod gltf_material;
@@ -7,6 +8,7 @@ mod gltf_mesh;
 mod gltf_skin;
 mod gltf_source;
 mod gltf_uv;
+mod image_source;
 mod preflight;
 mod rgba_ktx;
 mod texture;
@@ -28,7 +30,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>]\n  zeph-cook texture <source.png|source.ktx2> <asset-id> <output.zasset> [--ktx <executable>] [--linear]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook environment <source.hdr> <asset-id> <output.zasset>";
+    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>]\n  zeph-cook texture <source.png|source.jpg|source.jpeg|source.ktx2> <asset-id> <output.zasset> [--linear] [--ktx <executable>]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook font <source.ttf|source.otf> <font-id> <output.zasset>\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook environment <source.hdr|source.png|source.jpg> <asset-id> <output.zasset>\n\nTexture options:\n  --linear uses linear instead of sRGB for PNG or JPEG.\n  --ktx (or KTX) selects UASTC encoding for PNG. PNG and JPEG otherwise use built-in RGBA8.";
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     if command.is_none() || command.as_deref().is_some_and(|arg| arg == "--help") {
@@ -75,6 +77,10 @@ fn run() -> Result<()> {
         Some("environment") => {
             ensure!(args.next().is_none(), "{HELP}");
             environment::cook(&source, &id)?
+        }
+        Some("font") => {
+            ensure!(args.next().is_none(), "{HELP}");
+            font::cook(&source, &id)?
         }
         Some(kind @ ("texture" | "ui-font")) => {
             let mut ktx = None;

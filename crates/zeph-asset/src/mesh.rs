@@ -12,7 +12,7 @@ mod tangents;
 mod uv;
 pub use imported::{
     ImportedAlphaMode, ImportedMagFilter, ImportedMaterial, ImportedMinFilter, ImportedSampler,
-    ImportedWrap, MeshMaterials, embedded_texture_id,
+    ImportedWrap, MeshMaterials, embedded_texture_id, is_shared_gltf_texture_id,
 };
 pub use lod::{MAX_MESH_LODS, MeshLod};
 pub use uv::MeshUvSets;

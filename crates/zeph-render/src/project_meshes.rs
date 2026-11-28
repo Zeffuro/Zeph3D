@@ -4,8 +4,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use zeph_asset::{AssetId, CookedAssetDir, Mesh, MeshMaterials, SkinAsset, Texture};
-use zeph_rhi::{MAX_AUTHORED_INDEX_COUNT, MAX_VERTICES};
+use zeph_rhi::{MAX_AUTHORED_INDEX_COUNT, MAX_LIGHTING_VERTICES, MAX_VERTICES};
 
 use crate::{
     Entity, Geometry, PrefabLibrary, Project,
@@ -15,6 +16,54 @@ use crate::{
 };
 
 mod indexed_budget;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthoredBatching {
+    Indexed,
+    BelowThreshold,
+    HdrDisabled,
+    NoVisibleCompatibleGeometry,
+    Navigation,
+    Duel,
+    GameComponents,
+    ParticleEmitters,
+    SkinnedEntities,
+    ProjectedDecals,
+    CharacterWithoutAvatar,
+    CharacterTrial,
+    TexturedAvatar,
+    AvatarVertexBudget,
+    CharacterRigidVisuals,
+    CharacterMeshLods,
+}
+
+impl AuthoredBatching {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Indexed => "Authored indexed batching selected",
+            Self::BelowThreshold => "Below the authored batching threshold",
+            Self::HdrDisabled => "Scene HDR is disabled",
+            Self::NoVisibleCompatibleGeometry => "No visible compatible geometry",
+            Self::Navigation => "Navigation requires streamed geometry",
+            Self::Duel => "Duel requires streamed geometry",
+            Self::GameComponents => "Game components require streamed geometry",
+            Self::ParticleEmitters => "Particle emitters require streamed geometry",
+            Self::SkinnedEntities => "Skinned entities require streamed geometry",
+            Self::ProjectedDecals => "Active projected decals require streamed geometry",
+            Self::CharacterWithoutAvatar => "Character lacks a root-motion avatar",
+            Self::CharacterTrial => "Character trial requires streamed geometry",
+            Self::TexturedAvatar => "Textured character avatar requires streamed geometry",
+            Self::AvatarVertexBudget => {
+                "Character avatar and terrain exceed the mixed vertex budget"
+            }
+            Self::CharacterRigidVisuals => {
+                "Rigid visuals attached to the character require streamed geometry"
+            }
+            Self::CharacterMeshLods => "Mesh LODs in character scenes require streamed geometry",
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PendingEntityAssets {
@@ -332,6 +381,9 @@ impl Project {
         avatar: Option<&SkinAsset>,
     ) -> Result<()> {
         self.scenes[index].validate_light_attachments_for(Some(scene))?;
+        self.scenes[index].cameras.validate_entity_targets(scene)?;
+        let values = self.gameplay_variables_for(Some(scene));
+        crate::gameplay_variables::validate_triggers(Some(scene), &values)?;
         if self.cooked_asset_root.is_some() {
             for id in scene.entities.iter().filter_map(Entity::decal_texture) {
                 ensure!(
@@ -344,12 +396,20 @@ impl Project {
         }
         let vertices = self.entity_vertex_count_with_pending(scene, pending, avatar)?;
         let definition = &self.scenes[index];
-        self.check_entity_submission(definition, scene, definition.hdr(), vertices, pending)?;
-        if let Some(ui) = &self.scenes[index].runtime_ui
+        self.check_entity_submission(
+            definition,
+            scene,
+            definition.hdr(),
+            vertices,
+            pending,
+            avatar,
+        )?;
+        if let Some(ui) = self.scenes[index].effective_runtime_ui()
             && let Some(document) = self.runtime_ui(ui.document())
         {
             let labels = ui.bound_hud(scene);
-            crate::runtime_ui::validate_world_budget(document, vertices, labels)?;
+            let world = self.ui_world_vertices(definition, scene, vertices, pending, avatar);
+            crate::runtime_ui::validate_world_budget(document, world, labels, Some((ui, &values)))?;
         }
         Ok(())
     }
@@ -361,18 +421,47 @@ impl Project {
         Ok(vertices)
     }
 
-    pub(crate) fn uses_authored_indexed(&self, index: usize, scene: &EntityScene) -> Result<bool> {
-        let definition = &self.scenes[index];
-        if !supports_authored_indexed(definition, scene, definition.hdr()) {
-            return Ok(false);
-        }
+    pub(super) fn entity_ui_world_vertices(
+        &self,
+        definition: &crate::Scene,
+        scene: &EntityScene,
+    ) -> Result<usize> {
         let pending = PendingEntityAssets::default();
         let vertices = self.entity_vertex_count_with_pending(scene, &pending, None)?;
+        Ok(self.ui_world_vertices(definition, scene, vertices, &pending, None))
+    }
+
+    pub(crate) fn uses_authored_indexed(&self, index: usize, scene: &EntityScene) -> Result<bool> {
+        Ok(self.authored_batching(index, scene)? == AuthoredBatching::Indexed)
+    }
+
+    pub(crate) fn authored_batching(
+        &self,
+        index: usize,
+        scene: &EntityScene,
+    ) -> Result<AuthoredBatching> {
+        zeph_profile::scope!("Check authored indexed budget");
+        let definition = &self.scenes[index];
+        let pending = PendingEntityAssets::default();
+        if let Some(reason) = self.authored_indexed_blocker(scene, definition.hdr(), &pending, None)
+        {
+            return Ok(reason);
+        }
+        let vertices = self.entity_vertex_count_with_pending(scene, &pending, None)?;
         self.check_indexed_budget(scene, &pending, vertices)?;
-        Ok(definition.source_mesh_coordinates
-            || vertices > MAX_VERTICES
-            || has_foliage_wind(scene)
-            || has_foliage_density(scene))
+        Ok(if indexed_submission_needed(definition, scene, vertices) {
+            AuthoredBatching::Indexed
+        } else if vertices == 0 {
+            AuthoredBatching::NoVisibleCompatibleGeometry
+        } else {
+            AuthoredBatching::BelowThreshold
+        })
+    }
+
+    pub fn supports_attached_local_lights(&self, scene: usize) -> bool {
+        self.scenes
+            .get(scene)
+            .is_some_and(crate::Scene::supports_entity_hdr)
     }
 
     pub(crate) fn validate_entity_hdr_change(
@@ -393,6 +482,7 @@ impl Project {
                 hdr,
                 vertices,
                 &PendingEntityAssets::default(),
+                None,
             )?;
         }
         Ok(())
@@ -595,34 +685,141 @@ pub(crate) fn has_foliage_density(scene: &EntityScene) -> bool {
         .any(|entity| entity.components.foliage_density().is_some())
 }
 
-fn supports_authored_indexed(
+fn indexed_submission_needed(
     definition: &crate::Scene,
     scene: &EntityScene,
-    hdr: Option<&crate::HdrSettings>,
+    vertices: usize,
 ) -> bool {
-    let Some(hdr) = hdr else {
+    definition.source_mesh_coordinates
+        || vertices > MAX_VERTICES
+        || has_foliage_wind(scene)
+        || has_foliage_density(scene)
+}
+
+impl Project {
+    fn ui_world_vertices(
+        &self,
+        definition: &crate::Scene,
+        scene: &EntityScene,
+        vertices: usize,
+        pending: &PendingEntityAssets,
+        avatar: Option<&SkinAsset>,
+    ) -> usize {
+        if indexed_submission_needed(definition, scene, vertices)
+            && self.supports_authored_indexed(scene, definition.hdr(), pending, avatar)
+        {
+            0
+        } else {
+            vertices
+        }
+    }
+
+    pub(crate) fn supports_authored_indexed(
+        &self,
+        scene: &EntityScene,
+        hdr: Option<&crate::HdrSettings>,
+        pending: &PendingEntityAssets,
+        avatar: Option<&SkinAsset>,
+    ) -> bool {
+        self.authored_indexed_blocker(scene, hdr, pending, avatar)
+            .is_none()
+    }
+
+    fn authored_indexed_blocker(
+        &self,
+        scene: &EntityScene,
+        hdr: Option<&crate::HdrSettings>,
+        pending: &PendingEntityAssets,
+        avatar: Option<&SkinAsset>,
+    ) -> Option<AuthoredBatching> {
+        if hdr.is_none() {
+            return Some(AuthoredBatching::HdrDisabled);
+        }
+        if scene.navigation.is_some() {
+            return Some(AuthoredBatching::Navigation);
+        }
+        if scene.duel.is_some() {
+            return Some(AuthoredBatching::Duel);
+        }
+        if scene.has_game_components() {
+            return Some(AuthoredBatching::GameComponents);
+        }
+        if !scene.particle_emitters.is_empty() {
+            return Some(AuthoredBatching::ParticleEmitters);
+        }
+        let mut visual_for = scene.visual_resolver();
+        for entity in &scene.entities {
+            if matches!(visual_for(entity), Some(EntityVisual::Skinned { .. })) {
+                return Some(AuthoredBatching::SkinnedEntities);
+            }
+            if entity.components.projected_decal().is_some_and(|decal| {
+                decal.enabled && decal.opacity != 0.0 && decal.texture.is_some()
+            }) {
+                return Some(AuthoredBatching::ProjectedDecals);
+            }
+        }
+        let character = scene.character.as_ref()?;
+        let Some(root) = character
+            .root_motion
+            .as_ref()
+            .filter(|root| root.avatar.is_some())
+        else {
+            return Some(AuthoredBatching::CharacterWithoutAvatar);
+        };
+        let asset = avatar.or_else(|| self.animation_asset(&root.asset));
+        if character.trial.is_some() {
+            return Some(AuthoredBatching::CharacterTrial);
+        }
+        if let Some(asset) = asset {
+            let terrain = scene
+                .terrain
+                .as_ref()
+                .map_or(0, crate::TerrainSettings::vertex_budget);
+            if asset.surfaces().is_some() {
+                return Some(AuthoredBatching::TexturedAvatar);
+            }
+            if terrain + asset.indices().len() > MAX_LIGHTING_VERTICES {
+                return Some(AuthoredBatching::AvatarVertexBudget);
+            }
+        }
+        if !character_branch_has_no_rigid_visuals(scene, &character.actor) {
+            return Some(AuthoredBatching::CharacterRigidVisuals);
+        }
+        if !scene
+            .entities
+            .iter()
+            .any(|entity| visual_for(entity).is_some())
+        {
+            return Some(AuthoredBatching::NoVisibleCompatibleGeometry);
+        }
+        scene
+            .entities
+            .iter()
+            .any(|entity| {
+                let Some(EntityVisual::Mesh { asset, .. }) = visual_for(entity) else {
+                    return false;
+                };
+                self.mesh_ids
+                    .get(asset)
+                    .map(|&index| &self.meshes[index as usize])
+                    .or_else(|| pending.meshes.get(asset))
+                    .is_some_and(|mesh| !mesh.lods().is_empty())
+            })
+            .then_some(AuthoredBatching::CharacterMeshLods)
+    }
+}
+
+fn character_branch_has_no_rigid_visuals(scene: &EntityScene, actor: &str) -> bool {
+    let Ok((order, parents)) = scene.layout() else {
         return false;
     };
-    // The indexed path captures authored transforms once at startup.
-    if definition.runtime_ui.is_some()
-        || scene.character.is_some()
-        || scene.navigation.is_some()
-        || scene.duel.is_some()
-        || scene.has_game_components()
-        || scene.terrain.is_some()
-        || !scene.particle_emitters.is_empty()
-        || hdr
-            .local_lights
-            .iter()
-            .any(|light| light.attached_to.is_some())
-    {
-        return false;
-    }
+    let mut follows_actor = vec![false; parents.len()];
     let mut visual_for = scene.visual_resolver();
-    scene.entities.iter().all(|entity| {
-        !matches!(visual_for(entity), Some(EntityVisual::Skinned { .. }))
-            && entity.components.projected_decal().is_none_or(|decal| {
-                !decal.enabled || decal.opacity == 0.0 || decal.texture.is_none()
-            })
+    order.into_iter().all(|index| {
+        let entity = &scene.entities[index];
+        let follows =
+            entity.id == actor || parents[index].is_some_and(|parent| follows_actor[parent]);
+        follows_actor[index] = follows;
+        !follows || visual_for(entity).is_none()
     })
 }

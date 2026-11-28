@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use zeph_pack::Receipt;
 
-use super::{LaunchRequest, adjacent_player};
+use super::{LaunchRequest, PlayBackend, adjacent_player};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,7 +63,7 @@ impl Player {
 
         let editor = std::env::current_exe().context("Locate editor executable")?;
         let working_dir = editor.parent().context("Editor has no working directory")?;
-        self.spawn(path, working_dir, None, request)
+        self.spawn(path, working_dir, None, request, None, None)
     }
 
     pub fn source_executable() -> Result<PathBuf> {
@@ -77,20 +77,58 @@ impl Player {
         Ok(path)
     }
 
-    pub fn launch_source(&mut self, project: &Path, scene: String) -> Result<()> {
+    pub fn launch_source(
+        &mut self,
+        project: &Path,
+        scene: String,
+        backend: PlayBackend,
+        graphics_preset: zeph_render::settings::GraphicsPreset,
+        config: Option<zeph_streamline::Configuration>,
+    ) -> Result<Option<String>> {
         let path = Self::source_executable()?;
         let working_dir = project
             .parent()
             .context("Project has no working directory")?;
+        let (runtime, notice) = if let Some(mut config) = config {
+            let vulkan = backend == PlayBackend::NativeVulkan;
+            if vulkan {
+                config.frame_generation = false;
+            }
+            match zeph_streamline::cache_root().and_then(|cache| {
+                let install = zeph_streamline::verify_cache(&cache, config)?;
+                ensure!(
+                    !vulkan
+                        || zeph_streamline::bridge_supports_vulkan(
+                            &install.directory.join(zeph_streamline::BRIDGE_NAME)
+                        ),
+                    "Repeat setup with a Vulkan-capable Zeph3D tool build"
+                );
+                Ok(install)
+            }) {
+                Ok(install) => (Some(install.directory), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "NVIDIA runtime unavailable. Open Project Settings → NVIDIA DLSS. {error:#}"
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         self.spawn(
             &path,
             working_dir,
             Some(project),
             LaunchRequest {
                 scene: Some(scene),
+                graphics_preset,
                 ..Default::default()
             },
-        )
+            Some(backend),
+            runtime.as_deref(),
+        )?;
+        Ok(notice)
     }
 
     fn spawn(
@@ -99,6 +137,8 @@ impl Player {
         working_dir: &Path,
         project: Option<&Path>,
         request: LaunchRequest,
+        backend: Option<PlayBackend>,
+        runtime: Option<&Path>,
     ) -> Result<()> {
         self.poll();
         ensure!(
@@ -119,21 +159,39 @@ impl Player {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        command.env_remove("ZEPH_STREAMLINE_RUNTIME");
+        match backend {
+            Some(PlayBackend::NativeVulkan) if cfg!(windows) => {
+                command.args(["--backend", "vulkan"]);
+            }
+            Some(PlayBackend::Direct3d12) => {
+                command
+                    .args(["--backend", "wgpu"])
+                    .env("WGPU_BACKEND", "dx12");
+            }
+            _ => {}
+        }
+        if let Some(runtime) = runtime {
+            command.env("ZEPH_STREAMLINE_RUNTIME", runtime);
+        }
         if let Some(project) = project {
             command.arg("--project").arg(project);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
 
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
         if let Some(scene) = request.scene {
             command.args(["--scene", &scene]);
         }
         if let Some(frames) = request.frames {
             command.args(["--frames", &frames.to_string()]);
+        }
+        if request.graphics_preset != zeph_render::settings::GraphicsPreset::Project {
+            command.args(["--graphics-preset", request.graphics_preset.as_str()]);
         }
         if request.mute {
             command.arg("--mute");

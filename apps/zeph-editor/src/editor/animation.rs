@@ -7,7 +7,7 @@ use zeph_render::{
     EntityVisual, MAX_ANIMATION_MARKERS, Scene, editing::EditCommand,
 };
 
-use super::{Editor, actions::PLAY_START, particles};
+use super::{Editor, actions::PLAY_START, assets::AssetSceneAction, particles};
 
 pub(super) const CREATE_SKINNED_SCENE: &str = "create_skinned_scene";
 pub(super) const SET_ANIMATION_PLAYBACK: &str = "set_animation_playback";
@@ -77,17 +77,26 @@ impl Editor {
 
     pub(super) fn assets_panel(&mut self, ui: &mut egui::Ui) {
         let editable = self.scene_navigation_enabled();
-        if !self.assets.show_with_scene_creation(ui, editable) {
-            return;
-        }
-        match self.skinned_scene_defaults() {
-            Ok((id, title, asset)) => self.execute(EditCommand::CreateSkinnedScene {
-                id,
-                title,
-                asset: asset.clone(),
-                playback: AnimationPlayback::default(),
-            }),
-            Err(error) => self.error = Some(format!("{error:#}")),
+        let can_place = self.can_place_asset();
+        match self
+            .assets
+            .show_with_scene_creation(ui, editable, can_place)
+        {
+            Some(AssetSceneAction::Place(asset)) => {
+                if let Err(error) = self.place_asset_at_view(&asset) {
+                    self.error = Some(format!("Add asset to scene: {error:#}"));
+                }
+            }
+            Some(AssetSceneAction::CreateSkinnedScene) => match self.skinned_scene_defaults() {
+                Ok((id, title, asset)) => self.execute(EditCommand::CreateSkinnedScene {
+                    id,
+                    title,
+                    asset: asset.clone(),
+                    playback: AnimationPlayback::default(),
+                }),
+                Err(error) => self.error = Some(format!("{error:#}")),
+            },
+            None => {}
         }
     }
 
@@ -225,7 +234,7 @@ fn show_event_history(
 ) {
     if let Some(bursts) = &events.bursts {
         ui.label(format!(
-            "Burst particles · {} spawned · {} active · {} dropped",
+            "Burst particles: {} spawned, {} active, {} dropped",
             bursts.spawned, bursts.active, bursts.dropped,
         ));
     }
@@ -241,7 +250,7 @@ fn show_event_history(
             |asset| clip_label(asset, index),
         );
         ui.label(format!(
-            "{} · {} at {} ms · tick {}, cycle {}",
+            "{}: {} at {} ms (tick {}, cycle {})",
             event.marker.name, clip, event.marker.time_ms, event.tick, event.cycle,
         ));
     }

@@ -1,38 +1,62 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, HashMap, btree_map::Entry},
+    sync::Arc,
+};
 
-use zeph_text::Glyph;
-use zeph_ui::WidgetId;
+use zeph_asset::AssetId;
+use zeph_text::{Format, Glyph, Typeface};
+use zeph_ui::{Document, Node, WidgetId};
 
-use super::{FONT_CELL, FONT_GRID};
+use super::{FONT_CELL, FONT_GRID, typefaces::LoadedTypeface};
 
 pub(super) struct Labels {
     shaped: bool,
-    layouts: BTreeMap<WidgetId, Layout>,
+    layouts: BTreeMap<(WidgetId, Option<usize>), Layout>,
+    typefaces: HashMap<AssetId, Arc<LoadedTypeface>>,
 }
 
 struct Layout {
     text: String,
     size: [f32; 2],
     wrap: bool,
+    format: Format,
+    typeface: Option<AssetId>,
     glyphs: Vec<Glyph>,
 }
 
 impl Layout {
-    fn new(text: &str, size: [f32; 2], wrap: bool) -> Self {
+    fn new(
+        text: &str,
+        size: [f32; 2],
+        wrap: bool,
+        face: Option<&Typeface>,
+        typeface: Option<&AssetId>,
+        format: Format,
+    ) -> Self {
         Self {
             text: text.to_owned(),
             size,
             wrap,
-            glyphs: zeph_text::layout(text, size[0], size[1], wrap),
+            format,
+            typeface: typeface.cloned(),
+            glyphs: zeph_text::layout_formatted(text, size, wrap, face, format),
         }
     }
 }
 
 impl Labels {
-    pub fn new(shaped: bool) -> Self {
+    pub fn new(
+        shaped: bool,
+        document: &Document,
+        loaded: &HashMap<AssetId, Arc<LoadedTypeface>>,
+    ) -> Self {
         Self {
             shaped,
             layouts: BTreeMap::new(),
+            typefaces: document
+                .typefaces()
+                .map(|id| (id.clone(), Arc::clone(&loaded[id])))
+                .collect(),
         }
     }
 
@@ -45,13 +69,34 @@ impl Labels {
         .map(|px| px as f32)
     }
 
-    pub fn layout(&mut self, id: WidgetId, text: &str, size: [f32; 2], wrap: bool) -> &[Glyph] {
-        let cached = match self.layouts.entry(id) {
-            Entry::Vacant(slot) => slot.insert(Layout::new(text, size, wrap)),
+    pub fn is_shaped(&self) -> bool {
+        self.shaped
+    }
+
+    pub fn layout(
+        &mut self,
+        node: &Node,
+        row: Option<usize>,
+        text: &str,
+        size: [f32; 2],
+        wrap: bool,
+        format: Format,
+    ) -> &[Glyph] {
+        let typeface = node.typeface.as_ref();
+        let face = typeface.map(|id| &self.typefaces[id].layout);
+        let cached = match self.layouts.entry((node.id, row)) {
+            Entry::Vacant(slot) => {
+                slot.insert(Layout::new(text, size, wrap, face, typeface, format))
+            }
             Entry::Occupied(slot) => {
                 let cached = slot.into_mut();
-                if cached.text != text || cached.size != size || cached.wrap != wrap {
-                    *cached = Layout::new(text, size, wrap);
+                if cached.text != text
+                    || cached.size != size
+                    || cached.wrap != wrap
+                    || cached.format != format
+                    || cached.typeface.as_ref() != typeface
+                {
+                    *cached = Layout::new(text, size, wrap, face, typeface, format);
                 }
                 cached
             }

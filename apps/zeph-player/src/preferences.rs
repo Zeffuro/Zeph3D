@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use zeph_render::settings::SettingsPatch;
+use zeph_render::{Project, project_manifest_path, settings::SettingsPatch};
 
 pub(super) fn config_directory() -> Option<PathBuf> {
     let path = if cfg!(windows) {
@@ -22,20 +22,26 @@ pub(super) fn config_directory() -> Option<PathBuf> {
     Some(path.join("zeph3d"))
 }
 
-pub(super) fn project_path(project: &Path) -> Option<PathBuf> {
-    let path = if project.is_dir() {
-        project.join("project.json")
-    } else {
-        project.to_owned()
-    };
-    let canonical = path.canonicalize().ok()?;
-    let hash = zeph_asset::content_hash(canonical.as_os_str().as_encoded_bytes());
-    let id: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+pub(super) fn project_path(path: &Path, project: &Project) -> Option<PathBuf> {
+    let id = project_key(path, project)?;
     Some(
         config_directory()?
             .join("player-settings")
             .join(format!("{id}.json")),
     )
+}
+
+fn project_key(path: &Path, project: &Project) -> Option<String> {
+    project
+        .project_id()
+        .map(|id| id.to_string())
+        .or_else(|| legacy_project_key(path))
+}
+
+fn legacy_project_key(project: &Path) -> Option<String> {
+    let canonical = project_manifest_path(project).canonicalize().ok()?;
+    let hash = zeph_asset::content_hash(canonical.as_os_str().as_encoded_bytes());
+    Some(hash.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 pub(super) fn load(path: &Path) -> Result<SettingsPatch> {
@@ -110,6 +116,39 @@ pub(super) fn save(path: &Path, before: SettingsPatch, after: SettingsPatch) -> 
 mod tests {
     use super::*;
     use zeph_render::settings::SceneEffect;
+
+    #[test]
+    fn folder_settings_key_uses_the_preferred_manifest_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let legacy = directory.path().join("project.json");
+        let descriptor = directory.path().join("project.zephproject");
+        fs::write(&legacy, b"{}")?;
+        let legacy_key = legacy_project_key(&legacy);
+        assert!(legacy_key.is_some());
+        assert_eq!(legacy_project_key(directory.path()), legacy_key);
+
+        fs::write(&descriptor, b"{}")?;
+        let descriptor_key = legacy_project_key(&descriptor);
+        assert!(descriptor_key.is_some());
+        assert_ne!(descriptor_key, legacy_key);
+        assert_eq!(legacy_project_key(directory.path()), descriptor_key);
+        Ok(())
+    }
+
+    #[test]
+    fn project_preferences_key_survives_manifest_relocation() -> Result<()> {
+        let mut manifest: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../projects/showcase/project.json",
+        )))?;
+        let id = "edd7a48a-ae92-4764-b687-7aea7be15ddf";
+        manifest["project_id"] = id.into();
+        let project = Project::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
+        for path in ["source/showcase.project.json", "export/project.json"] {
+            assert_eq!(project_key(Path::new(path), &project).as_deref(), Some(id));
+        }
+        Ok(())
+    }
 
     #[test]
     fn saving_preferences_rejects_stale_and_malformed_files() -> Result<()> {

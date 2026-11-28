@@ -5,6 +5,14 @@ use super::RenderDevice;
 use crate::lighting::Lighting;
 
 impl RenderDevice {
+    #[cfg(test)]
+    pub(crate) fn local_shadow_update(&self) -> LocalShadowUpdate {
+        self.lighting[0]
+            .as_ref()
+            .expect("prepared lighting")
+            .local_shadow_update()
+    }
+
     pub(super) fn prepare_local_shadow_atlas(
         &mut self,
         extent: Extent,

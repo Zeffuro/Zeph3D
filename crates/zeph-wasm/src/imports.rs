@@ -1,4 +1,4 @@
-use wasmtime::{Caller, Linker, Result, bail, ensure, format_err};
+use wasmtime::{Caller, Extern, Linker, Memory, Result, bail, ensure, format_err};
 
 use super::{Actor, Command, Host};
 
@@ -64,13 +64,21 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
     Ok(())
 }
 
-fn active<'a>(caller: &'a Caller<'_, Host>) -> Result<&'a Host> {
+pub(super) fn active<'a>(caller: &'a Caller<'_, Host>) -> Result<&'a Host> {
     let host = caller.data();
     ensure!(
         host.updating,
         "Wasm capabilities are available only during update"
     );
     Ok(host)
+}
+
+pub(super) fn exported_memory(caller: &mut Caller<'_, Host>) -> Option<Memory> {
+    caller.get_export("memory").and_then(Extern::into_memory)
+}
+
+pub(super) fn range(ptr: u32, len: u32) -> std::ops::Range<usize> {
+    ptr as usize..(ptr as usize).saturating_add(len as usize)
 }
 
 fn actor(host: &Host, id: u32) -> Result<&Actor> {

@@ -2,6 +2,8 @@ use zeph_input::{ActionMap, Control, Device, DeviceKind, Key, Modifiers};
 
 use super::*;
 
+mod pages;
+mod scaling;
 mod text_entry;
 
 fn workshop() -> Result<Menu> {
@@ -39,10 +41,85 @@ fn host_buttons_use_the_existing_focus_and_preserve_the_origin_layer() -> Result
     menu.command(Command::Activate)?;
     assert_eq!(
         menu.drain_host_actions(),
-        [(Layer::Settings, 1), (Layer::Confirm, 7)]
+        [
+            (Layer::Settings, AssetId::parse("settings/display")?),
+            (Layer::Confirm, AssetId::parse("settings/revert")?),
+        ]
     );
     menu.close_confirmation()?;
     assert_eq!(menu.snapshot().layer, Layer::Settings);
+    Ok(())
+}
+
+#[test]
+fn button_action_list_is_queued_in_order_as_a_whole() -> Result<()> {
+    let first = AssetId::parse("widget/show/inventory")?;
+    let second = AssetId::parse("ui-signal/opened")?;
+    let mut document = Document::from_json(
+        br#"{
+        "schema_version":3,"startup_layer":"pause","nodes":[
+            {"id":1,"layer":"pause","kind":{"type":"button","intent":{"action_list":{
+                "actions":["widget/show/inventory","ui-signal/opened","widget/show/inventory"]}}}}
+        ]}"#,
+    )?;
+    let mut menu = Menu::new(document.clone())?;
+    menu.layout([640.0, 480.0], [0.0; 4])?;
+    menu.allow_host_actions([first.clone()]);
+    menu.command(Command::Activate)?;
+    assert!(menu.drain_host_actions().is_empty());
+    menu.allow_host_actions([second.clone()]);
+    for _ in 0..5 {
+        menu.command(Command::Activate)?;
+    }
+    assert!(menu.command(Command::Activate).is_err());
+    let expected = [
+        (Layer::Pause, first.clone()),
+        (Layer::Pause, second),
+        (Layer::Pause, first.clone()),
+    ];
+    let queued = menu.drain_host_actions();
+    assert_eq!(queued.len(), 15);
+    assert!(queued.chunks_exact(3).all(|chunk| chunk == expected));
+
+    let Widget::Button {
+        intent: Intent::ActionList { actions },
+    } = &mut document.nodes[0].kind
+    else {
+        unreachable!()
+    };
+    actions.resize(crate::MAX_BUTTON_ACTIONS + 1, first);
+    assert!(Menu::new(document).is_err());
+    Ok(())
+}
+
+#[test]
+fn title_startup_keeps_the_menu_active_and_restores_focus_after_settings() -> Result<()> {
+    let bytes = include_bytes!("../../../../projects/showcase/assets/ui/title-screen.json");
+    for extent in [[640.0, 480.0], [960.0, 600.0]] {
+        let mut menu = Menu::new(Document::from_json(bytes)?)?;
+        menu.enable_host_actions();
+        menu.layout(extent, [0.0; 4])?;
+        assert_eq!(menu.snapshot().layer, Layer::Pause);
+        assert_eq!(menu.snapshot().focus, Some(4));
+        assert!(menu.captures_gameplay());
+        menu.command(Command::Back)?;
+        assert_eq!(menu.snapshot().layer, Layer::Pause);
+        menu.command(Command::Activate)?;
+        assert_eq!(
+            menu.drain_host_actions(),
+            [(Layer::Pause, AssetId::parse("scene/start/player-settings")?)]
+        );
+        menu.command(Command::Navigate {
+            direction: Direction::Down,
+        })?;
+        assert_eq!(menu.snapshot().focus, Some(5));
+        menu.command(Command::Activate)?;
+        assert_eq!(menu.snapshot().layer, Layer::Settings);
+        menu.command(Command::Back)?;
+        assert_eq!(menu.snapshot().layer, Layer::Pause);
+        assert_eq!(menu.snapshot().focus, Some(5));
+        assert!(menu.drain_host_actions().is_empty());
+    }
     Ok(())
 }
 

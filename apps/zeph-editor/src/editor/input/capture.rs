@@ -3,6 +3,7 @@ use eframe::egui;
 use zeph_input::{
     Control, Device, DeviceKind, Event, Gamepads, Key, Modifiers, Router, TouchControl,
 };
+use zeph_render::SceneRenderer;
 use zeph_ui::menu::{Command as MenuCommand, Menu, PointerPhase, touch_pointer_id};
 use zeph_ui::{MAX_ENTRY_BYTES, TextEdit, TextMotion, entry_char, entry_prefix};
 
@@ -28,6 +29,8 @@ pub(super) struct Capture {
     ime_owner: bool,
     touch: Option<Touch>,
     gamepads: Gamepads,
+    #[cfg(test)]
+    use_synthetic_input: bool,
 }
 
 struct Touch {
@@ -35,6 +38,39 @@ struct Touch {
     id: egui::TouchId,
     origin: egui::Pos2,
     directions: [bool; 4],
+}
+
+pub(super) enum MenuTarget<'a> {
+    Scene(&'a mut SceneRenderer),
+    #[cfg(test)]
+    Menu(Option<&'a mut Menu>),
+}
+
+impl MenuTarget<'_> {
+    fn menu(&self) -> Option<&Menu> {
+        match self {
+            Self::Scene(scene) => scene.menu(),
+            #[cfg(test)]
+            Self::Menu(menu) => menu.as_deref(),
+        }
+    }
+
+    fn menu_mut(&mut self) -> Option<&mut Menu> {
+        match self {
+            Self::Scene(scene) => scene.menu_mut(),
+            #[cfg(test)]
+            Self::Menu(menu) => menu.as_deref_mut(),
+        }
+    }
+
+    fn dispatch_gameplay_actions(&mut self) -> Result<bool> {
+        match self {
+            Self::Scene(scene) if scene.needs_immediate_ui_dispatch() => {
+                scene.dispatch_gameplay_ui_actions()
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 impl Capture {
@@ -113,7 +149,7 @@ impl Capture {
         &mut self,
         router: &mut Router,
         response: &egui::Response,
-        mut menu: Option<&mut Menu>,
+        mut target: MenuTarget<'_>,
         dimensions: [f32; 2],
     ) -> Result<(bool, bool)> {
         let ctx = &response.ctx;
@@ -145,7 +181,7 @@ impl Capture {
         }
         if !self.is_current(ctx) {
             if self.release(router)
-                && let Some(menu) = menu
+                && let Some(menu) = target.menu_mut()
             {
                 menu.clear_pointers();
                 return Ok((true, false));
@@ -158,16 +194,17 @@ impl Capture {
                 egui::EventFilter {
                     horizontal_arrows: true,
                     vertical_arrows: true,
-                    escape: menu.is_some(),
-                    tab: menu.as_ref().is_some_and(|menu| menu.ui().editing_text()),
+                    escape: target.menu().is_some(),
+                    tab: target.menu().is_some_and(|menu| menu.ui().editing_text()),
                 },
             );
         });
-        let before = menu.as_ref().map(|menu| menu.ui().paint_revision());
-        if let Some(menu) = menu.as_deref_mut() {
+        let before = target.menu().map(|menu| menu.ui().paint_revision());
+        if let Some(menu) = target.menu_mut() {
             menu.layout(dimensions, [0.0; 4])?;
         }
         let mut scroll_used = false;
+        let mut gameplay_changed = false;
         let mut copied = None;
         let sampled = ctx.input(|input| {
             let touch_frame = input
@@ -175,7 +212,7 @@ impl Capture {
                 .iter()
                 .any(|event| matches!(event, egui::Event::Touch { .. }));
             for event in &input.events {
-                if let Some(menu) = menu.as_deref_mut()
+                if let Some(menu) = target.menu_mut()
                     && menu.ui().editing_text()
                 {
                     if matches!(event, egui::Event::Copy | egui::Event::Cut) {
@@ -219,7 +256,7 @@ impl Capture {
                         pos,
                         ..
                     } => {
-                        let handled = if let Some(menu) = menu.as_deref_mut() {
+                        let handled = if let Some(menu) = target.menu_mut() {
                             Self::route_pointer(
                                 menu,
                                 router,
@@ -242,7 +279,7 @@ impl Capture {
                         pressed,
                         ..
                     } if !touch_frame => {
-                        if let Some(menu) = menu.as_deref_mut() {
+                        if let Some(menu) = target.menu_mut() {
                             let phase = if pressed {
                                 PointerPhase::Down
                             } else {
@@ -260,7 +297,7 @@ impl Capture {
                         }
                     }
                     egui::Event::PointerMoved(pos) if !touch_frame => {
-                        if let Some(menu) = menu.as_deref_mut() {
+                        if let Some(menu) = target.menu_mut() {
                             Self::route_pointer(
                                 menu,
                                 router,
@@ -275,7 +312,7 @@ impl Capture {
                     egui::Event::MouseWheel { unit, delta, .. }
                         if response.hovered() && delta.y != 0.0 =>
                     {
-                        if let Some(menu) = menu.as_deref_mut()
+                        if let Some(menu) = target.menu_mut()
                             && let Some(point) = input.pointer.hover_pos()
                             && let Some(position) = menu_position(response.rect, point, dimensions)
                         {
@@ -289,6 +326,7 @@ impl Capture {
                     }
                     _ => {}
                 }
+                gameplay_changed |= target.dispatch_gameplay_actions()?;
             }
             router.keyboard_modifiers(modifiers(input.modifiers))
         });
@@ -296,15 +334,9 @@ impl Capture {
             ctx.copy_text(text);
         }
         sampled?;
-        let mut result = Ok(());
-        self.gamepads.poll(|event| {
-            if result.is_ok() {
-                result = router.event(event);
-            }
-        });
-        result?;
-        self.ime_owner = menu.as_ref().is_some_and(|menu| menu.ui().text_ime());
-        if let Some(menu) = menu {
+        self.sample_gamepads(router)?;
+        self.ime_owner = target.menu().is_some_and(|menu| menu.ui().text_ime());
+        if let Some(menu) = target.menu() {
             if let Some((field, caret)) = menu.ui().text_ime_area() {
                 let at = |point: [f32; 2]| {
                     response.rect.min
@@ -324,9 +356,26 @@ impl Capture {
             if menu.captures_gameplay() {
                 self.cancel_gameplay_touch(router);
             }
-            return Ok((before != Some(menu.ui().paint_revision()), scroll_used));
+            return Ok((
+                gameplay_changed || before != Some(menu.ui().paint_revision()),
+                scroll_used,
+            ));
         }
         Ok((false, false))
+    }
+
+    fn sample_gamepads(&mut self, router: &mut Router) -> Result<()> {
+        #[cfg(test)]
+        if self.use_synthetic_input {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        self.gamepads.poll(|event| {
+            if result.is_ok() {
+                result = router.event(event);
+            }
+        });
+        result
     }
 
     pub fn cancel_gameplay_touch(&mut self, router: &mut Router) {

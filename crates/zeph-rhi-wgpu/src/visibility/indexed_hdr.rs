@@ -80,7 +80,7 @@ impl IndexedCamera<'_> {
         range: usize,
         first: u32,
         count: u32,
-    ) {
+    ) -> usize {
         match self {
             Self::Indirect {
                 arguments, ranges, ..
@@ -91,29 +91,39 @@ impl IndexedCamera<'_> {
                 } else {
                     pass.multi_draw_indexed_indirect(arguments, offset, levels);
                 }
+                1
             }
             Self::Direct { ranges, .. } => {
                 let base = first..first + count;
                 match ranges {
-                    IndexedInstanceRanges::Full(count) => pass.draw_indexed(base, 0, 0..count),
+                    IndexedInstanceRanges::Full(count) => {
+                        pass.draw_indexed(base, 0, 0..count);
+                        1
+                    }
                     IndexedInstanceRanges::Lods(mesh, tiers) => {
+                        let mut calls = 0;
                         for (tier, instances) in tiers.iter_for_group(mesh.draw_group(range)) {
                             pass.draw_indexed(
                                 mesh.lod_index_range(tier, range, base.clone()),
                                 0,
                                 instances,
                             );
+                            calls += 1;
                         }
+                        calls
                     }
                     IndexedInstanceRanges::Groups(mesh, groups) => {
                         let instances = groups.range(mesh.draw_group(range));
                         if !instances.is_empty() {
                             pass.draw_indexed(base, 0, instances);
+                            1
+                        } else {
+                            0
                         }
                     }
                 }
             }
-            Self::Empty => {}
+            Self::Empty => 0,
         }
     }
 }

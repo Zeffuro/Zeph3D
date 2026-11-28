@@ -120,9 +120,9 @@ impl LodCull {
             label: Some("Visibility LOD shader"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
-                    include_str!("../visibility_cull.wgsl"),
-                    include_str!("lod_selection.wgsl"),
-                    include_str!("lod_cull.wgsl"),
+                    include_str!("../../shaders/visibility/cull.wgsl"),
+                    include_str!("../../shaders/visibility/lod_selection.wgsl"),
+                    include_str!("../../shaders/visibility/lod_cull.wgsl"),
                 )
                 .into(),
             ),

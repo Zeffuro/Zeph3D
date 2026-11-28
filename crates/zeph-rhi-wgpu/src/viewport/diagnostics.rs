@@ -12,7 +12,7 @@ use zeph_rhi::{
 use super::temporal::HdrReprojection;
 
 use crate::{
-    gpu_errors,
+    IndexedVisibility, gpu_errors,
     visibility::{IndexedBlendWork, IndexedShadowWork},
 };
 
@@ -50,8 +50,8 @@ pub(super) fn temporal_hdr_passes(
         "weighted transparency accumulation",
         "weighted transparency resolve",
     ];
-    static PASSES: [std::sync::OnceLock<Box<[&str]>>; 192] =
-        [const { std::sync::OnceLock::new() }; 192];
+    static PASSES: [std::sync::OnceLock<Box<[&str]>>; 256] =
+        [const { std::sync::OnceLock::new() }; 256];
     let lighting = frame.lighting.unwrap();
     let local = lighting.uses_local_shadows();
     let ao = lighting.uses_ao();
@@ -62,7 +62,7 @@ pub(super) fn temporal_hdr_passes(
     let layers = has_pass(HDR_TEMPORAL_LAYERS_PASS);
     let weighted = has_pass(WEIGHTED[0]);
     let composition = usize::from(layers) + usize::from(depth_copy) + 3 * usize::from(weighted);
-    let slot = 48 * composition
+    let slot = 64 * composition
         + 16 * reprojection as usize
         + 8 * usize::from(gpu_visibility)
         + 4 * usize::from(local)
@@ -80,10 +80,10 @@ pub(super) fn temporal_hdr_passes(
         if ao {
             passes.push("AO geometry");
         }
-        passes.push(if reprojection == HdrReprojection::Indexed {
-            "HDR shade and indexed velocity"
-        } else {
-            "HDR shade"
+        passes.push(match reprojection {
+            HdrReprojection::Indexed => "HDR shade and indexed velocity",
+            HdrReprojection::Mixed => "HDR shade and mixed velocity",
+            _ => "HDR shade",
         });
         if depth_copy {
             passes.push(HDR_TEMPORAL_DEPTH_COPY_PASS);
@@ -91,7 +91,7 @@ pub(super) fn temporal_hdr_passes(
         match reprojection {
             HdrReprojection::Camera => passes.push("HDR temporal reprojection"),
             HdrReprojection::Stream => passes.push("HDR temporal velocity"),
-            HdrReprojection::Indexed => {}
+            HdrReprojection::Indexed | HdrReprojection::Mixed => {}
         }
         passes.extend([
             zeph_rhi::HDR_TEMPORAL_RESOLVE_PASS,
@@ -132,6 +132,7 @@ pub struct ViewportSubmission {
     pub grade_active: bool,
     pub ao_active: bool,
     pub visibility_candidates: Option<usize>,
+    pub indexed_visibility: Option<IndexedVisibility>,
     /// Submitted caster instances summed across the indexed shadow tiles.
     pub indexed_shadow_instances: Option<usize>,
     /// Submitted instances summed across the indexed blend runs.
@@ -176,6 +177,15 @@ impl ViewportSubmission {
         let local_shadow_faces = frame
             .lighting
             .map_or(0, |lighting| lighting.local_shadow_face_count());
+        let indexed_overlay = if frame.visibility.is_some()
+            && frame
+                .lighting
+                .is_some_and(|lighting| lighting.shows_overlay())
+        {
+            frame.hdr_composition_draws()
+        } else {
+            &[]
+        };
         let (passes, draw_calls, vertices): (&[_], _, _) = if let Some(lighting) = frame.lighting {
             let passes: &[_] = match (bloom_active, ao_active, local_shadow_faces > 0) {
                 (true, true, true) => &[
@@ -267,12 +277,21 @@ impl ViewportSubmission {
                     * solid_draw_calls;
                 (
                     passes,
-                    fullscreen_passes + shadow_draws + camera_draws + blend_runs,
+                    fullscreen_passes
+                        + shadow_draws
+                        + camera_draws
+                        + blend_runs
+                        + indexed_overlay.len(),
                     direct_visibility_indices.map(|indices| {
                         3 * fullscreen_passes
                             + camera_passes * indices
                             + shadows.instances * solid_vertices
                             + blend_indices
+                            + if indexed_overlay.is_empty() {
+                                0
+                            } else {
+                                frame.vertices.len()
+                            }
                     }),
                 )
             } else {
@@ -327,10 +346,11 @@ impl ViewportSubmission {
         let mut masked_draw_calls = 0;
         let mut alpha_coverage_draw_calls = 0;
         let mut blended_draw_calls = blend_runs;
-        for draw in frame.draws.iter().filter(|draw| {
+        let world_draws = frame.draws.iter().filter(|draw| {
             direct_visibility_indices != Some(0)
                 && !(indexed_blend_work.is_some() && draw.alpha == AlphaMode::Blend)
-        }) {
+        });
+        for draw in world_draws.chain(indexed_overlay) {
             textured_draw_calls += usize::from(draw.raster_texture().is_some());
             match draw.alpha {
                 AlphaMode::Opaque => {}
@@ -367,6 +387,7 @@ impl ViewportSubmission {
             grade_active: frame.lighting.is_some_and(|lighting| lighting.uses_grade()),
             ao_active,
             visibility_candidates,
+            indexed_visibility: None,
             indexed_shadow_instances: indexed_shadow_work.map(|shadows| shadows.instances),
             indexed_blend_instances: indexed_blend_work.map(|work| work.instances),
             indexed_transparency,

@@ -6,12 +6,11 @@ use zeph_render::{
     TrialDelivery, TrialSettings, TrialTargetSettings, editing::EditCommand,
 };
 
-use super::{Editor, scene_entities};
+use super::{Editor, physics_colliders::edit_layer_selection, scene_entities};
 
 pub(super) const SET_CHARACTER: &str = "set_character";
 
-#[derive(Default)]
-pub(super) struct Draft(Option<(String, u64, CharacterSettings)>);
+pub(super) type Draft = super::lighting::Draft<CharacterSettings>;
 
 impl Editor {
     pub(super) fn editable_character_settings(&self) -> Option<CharacterSettings> {
@@ -28,6 +27,7 @@ impl Editor {
         Some(CharacterSettings {
             actor: actor.id.clone(),
             motor: Default::default(),
+            collision: Default::default(),
             camera: Default::default(),
             movement_basis: None,
             interaction: Default::default(),
@@ -46,20 +46,32 @@ impl Editor {
         let Some(current) = &scene.character else {
             return;
         };
-        let revision = self.session.revision();
-        let slot = &mut self.character_draft.0;
-        if slot
-            .as_ref()
-            .is_none_or(|(id, at, _)| id != &self.selected || *at != revision)
-        {
-            *slot = Some((self.selected.clone(), revision, current.clone()));
-        }
-        let draft = &mut slot.as_mut().expect("character settings draft").2;
+        ui.weak("Movement bindings are in Project → Input Map.");
+        let draft = self
+            .character_draft
+            .value(&self.selected, self.session.revision(), || current.clone());
         let editable = !self.play.active() && !self.session.has_active_transaction();
         let project = self.session.project();
         let selected_animation = self.assets.selected_animation();
         let mut apply = None;
         ui.collapsing("Character", |ui| {
+            Self::collision_layer_settings_link(ui);
+            if current.colliders.iter().any(|collider| collider.trigger)
+                && let Some(snapshot) = self
+                    .play
+                    .session
+                    .as_ref()
+                    .and_then(|play| play.renderer.character_snapshot())
+            {
+                if snapshot.overlapping_triggers.is_empty() {
+                    ui.weak("Outside all triggers");
+                } else {
+                    ui.label(format!(
+                        "Overlapping {}",
+                        snapshot.overlapping_triggers.join(", ")
+                    ));
+                }
+            }
             if current.root_motion.is_some()
                 && let Some(motion) = self
                     .play
@@ -157,10 +169,26 @@ fn edit_settings(
         ] {
             number(ui, label, field);
         }
-        ui.horizontal(|ui| {
-            ui.label("Collision mask");
-            ui.add(egui::DragValue::new(&mut motor.collision_mask));
-        });
+        let named = draft.collision.motor.is_some();
+        if !named && motor.collision_mask != u32::MAX {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Collision mask (0x{:08X})", motor.collision_mask));
+                if ui.small_button("Use all layers").clicked() {
+                    motor.collision_mask = u32::MAX;
+                }
+            });
+        } else {
+            edit_layer_selection(
+                ui,
+                "Collision mask",
+                "Layer memberships the character capsule tests for solid contact.",
+                project.collision_layers(),
+                &mut draft.collision.motor,
+            );
+            if named && draft.collision.motor.is_none() {
+                motor.collision_mask = u32::MAX;
+            }
+        }
     });
     ui.collapsing("Root motion", |ui| {
         root_motion_settings(
@@ -184,6 +212,13 @@ fn edit_settings(
         ] {
             number(ui, label, field);
         }
+        edit_layer_selection(
+            ui,
+            "Obstruction mask",
+            "Layer memberships that can push the camera closer to the actor.",
+            project.collision_layers(),
+            &mut draft.collision.camera,
+        );
     });
     ui.collapsing("Interaction and respawn", |ui| {
         number(ui, "Interaction range", &mut draft.interaction.range);
@@ -215,13 +250,56 @@ fn edit_settings(
             });
         }
     });
-    ui.collapsing("Terrain colliders", |ui| {
+    ui.collapsing("World colliders", |ui| {
+        let layers = project.collision_layers();
+        if layers.is_empty() {
+            ui.weak("Define named layers in Project Settings → Collision Layers.");
+        }
+        if scene.terrain.is_some() {
+            edit_layer_selection(
+                ui,
+                "Terrain membership",
+                "Layers the sculpted terrain collider belongs to.",
+                layers,
+                &mut draft.collision.terrain,
+            );
+        }
+        edit_layer_selection(
+            ui,
+            "Trigger mask",
+            "Layer memberships the character capsule tests for trigger overlap.",
+            layers,
+            &mut draft.collision.triggers,
+        );
         let mut remove = None;
         for (index, collider) in draft.colliders.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
                 entity_choice(ui, "Box", scene, &mut collider.entity);
+                edit_layer_selection(
+                    ui,
+                    "Membership",
+                    "Layers this entity collider belongs to.",
+                    layers,
+                    &mut collider.membership,
+                );
+                ui.add_enabled(
+                    collider.connections.is_empty(),
+                    egui::Checkbox::new(&mut collider.trigger, "Trigger"),
+                )
+                .on_hover_text("Detect character overlap without blocking movement or the camera.")
+                .on_disabled_hover_text(
+                    "Remove event connections in the trigger's Inspector first.",
+                );
+                if collider.trigger {
+                    ui.weak("Select this entity in the Hierarchy to edit its Trigger events.");
+                }
                 let mut moving = collider.motion.is_some();
-                if ui.checkbox(&mut moving, "Moving platform").changed() {
+                let motion_label = if collider.trigger {
+                    "Moving trigger"
+                } else {
+                    "Moving platform"
+                };
+                if ui.checkbox(&mut moving, motion_label).changed() {
                     collider.motion = moving.then_some(PlatformMotion {
                         axis: [1.0, 0.0, 0.0],
                         amplitude: 1.0,
@@ -250,7 +328,10 @@ fn edit_settings(
         if ui.button("Add collider").clicked() {
             draft.colliders.push(CharacterCollider {
                 entity: String::new(),
+                membership: None,
                 motion: None,
+                trigger: false,
+                connections: Vec::new(),
             });
         }
     });

@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -13,9 +14,54 @@ use zeph_input::{
 use zeph_rhi::{Extent, MAX_VERTICES, Vertex};
 use zeph_ui::{Document, Layer, MAX_DOCUMENT_BYTES, Widget, WidgetId, menu::Menu};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneUiAction<'a> {
+    Start(&'a str),
+    Quit,
+}
+
+impl<'a> SceneUiAction<'a> {
+    pub fn from_id(id: &'a str) -> Option<Self> {
+        if id == "scene/quit" {
+            Some(Self::Quit)
+        } else {
+            Some(Self::Start(id.strip_prefix("scene/start/")?))
+        }
+    }
+
+    pub const fn available_on(self, layer: Layer) -> bool {
+        matches!(layer, Layer::Pause | Layer::Named(_))
+    }
+
+    pub fn active(id: &'a str, source: Layer, current: Layer) -> Option<Self> {
+        let action = Self::from_id(id)?;
+        (source == current && action.available_on(source)).then_some(action)
+    }
+}
+
+mod attachments;
+mod button_actions;
+mod gameplay_actions;
+mod gameplay_labels;
+mod gameplay_visibility;
 pub(crate) mod images;
+pub(crate) mod progress;
+mod script_widgets;
+pub use attachments::RuntimeUiMode;
+pub(crate) use button_actions::validate_action_lists;
+pub use button_actions::{UiButtonAction, WidgetUiOperation};
+pub use gameplay_actions::GameplayUiAction;
+pub(crate) use gameplay_actions::is_gameplay_action;
+pub(crate) use gameplay_labels::GameplayLabel;
+pub use gameplay_labels::HudGameplayLabelBinding;
+pub(crate) use gameplay_visibility::GameplayVisibility;
+pub use gameplay_visibility::GameplayVisibilityBinding;
+pub use script_widgets::valid_script_widget_name;
+pub(crate) mod item_lists;
 mod labels;
 mod paint;
+mod text_effects;
+pub(crate) mod typefaces;
 
 const FONT_GRID: [u32; 2] = [16, 8];
 const FONT_CELL: u32 = 8;
@@ -25,11 +71,13 @@ pub(super) fn is_shaped_glyph(v: f32) -> bool {
     v >= (FONT_GRID[1] * FONT_CELL) as f32 / zeph_text::ATLAS_SIZE[1] as f32
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UiRoot {
     document: AssetId,
     font: AssetId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) startup_page: Option<Layer>,
     #[serde(default, skip_serializing_if = "is_false")]
     shaped_font: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,13 +88,33 @@ pub(super) struct UiRoot {
     lane_hud: Option<TrialHud>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     duel_hud: Option<TrialHud>,
+    #[serde(
+        default,
+        alias = "integer_labels",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) gameplay_labels: Vec<GameplayLabel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) gameplay_visibility: Vec<GameplayVisibility>,
+    #[serde(
+        default,
+        deserialize_with = "crate::recipe::deserialize_unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) script_widgets: BTreeMap<String, WidgetId>,
+    #[serde(
+        default,
+        deserialize_with = "crate::recipe::deserialize_unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) gameplay_actions: BTreeMap<String, GameplayUiAction>,
 }
 
 fn is_false(value: &bool) -> bool {
     !value
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TrialHud {
     heading: WidgetId,
@@ -55,7 +123,7 @@ pub(super) struct TrialHud {
     controls: Option<WidgetId>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlayerSettingsLabels {
     pub detail: WidgetId,
@@ -87,6 +155,23 @@ impl PlayerSettingsLabels {
 }
 
 impl UiRoot {
+    pub(crate) fn authored(document: AssetId, font: AssetId) -> Self {
+        Self {
+            document,
+            font,
+            startup_page: None,
+            shaped_font: true,
+            player_settings: None,
+            trial_hud: None,
+            lane_hud: None,
+            duel_hud: None,
+            gameplay_labels: Vec::new(),
+            gameplay_visibility: Vec::new(),
+            script_widgets: BTreeMap::new(),
+            gameplay_actions: BTreeMap::new(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         runtime_ui_relative_path(&self.document)?;
         ensure!(
@@ -111,6 +196,28 @@ impl UiRoot {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_gameplay_actions(
+        &self,
+        values: &BTreeMap<String, crate::GameplayValue>,
+    ) -> Result<()> {
+        gameplay_actions::validate(&self.gameplay_actions, values)
+    }
+
+    pub(crate) fn validate_gameplay_bindings(
+        &self,
+        values: &BTreeMap<String, crate::GameplayValue>,
+    ) -> Result<()> {
+        self.validate_gameplay_variables(values)?;
+        self.validate_gameplay_visibility(values)?;
+        self.validate_gameplay_actions(values)
+    }
+
+    pub(crate) fn validate_gameplay_widgets(&self, document: &Document) -> Result<()> {
+        self.validate_gameplay_label_widgets(document)?;
+        self.validate_gameplay_visibility_widgets(document)?;
+        script_widgets::validate(&self.script_widgets, document)
     }
 
     pub fn document(&self) -> &AssetId {
@@ -259,7 +366,7 @@ impl crate::Project {
 
 pub(super) fn validate_document(id: &AssetId, document: &Document) -> Result<()> {
     Menu::validate_document(document).with_context(|| format!("validate runtime menu {id}"))?;
-    validate_world_budget(document, crate::input_workshop::VERTICES, None)
+    validate_world_budget(document, crate::input_workshop::VERTICES, None, None)
         .with_context(|| format!("validate runtime UI document {id}"))?;
     Ok(())
 }
@@ -268,9 +375,12 @@ pub(super) fn validate_world_budget(
     document: &Document,
     world_vertices: usize,
     combat: Option<TrialHud>,
+    ui: Option<(&UiRoot, &BTreeMap<String, crate::GameplayValue>)>,
 ) -> Result<()> {
     paint::validate_budget(document, world_vertices, |id| {
-        combat.map_or(0, |labels| labels.glyph_reserve(id))
+        combat
+            .map_or(0, |labels| labels.glyph_reserve(id))
+            .max(ui.map_or(0, |(ui, values)| ui.gameplay_glyph_reserve(id, values)))
     })
 }
 
@@ -293,9 +403,10 @@ pub(super) fn validate_font(font: &AssetId, dimensions: [u32; 2], shaped: bool) 
 
 pub(super) struct RuntimeUi {
     pub menu: Menu,
-    cached: Option<(Extent, u64)>,
+    cached: Option<(Extent, u64, usize)>,
     opaque: Vec<Vertex>,
     glyphs: Vec<Vertex>,
+    text_effects: bool,
     labels: labels::Labels,
     images: images::Paint,
     combat_heading: Option<String>,
@@ -303,6 +414,14 @@ pub(super) struct RuntimeUi {
     trial_status: Option<TrialReadout>,
     lane_status: Option<LaneReadout>,
     duel_status: Option<crate::presenter::DuelReadout>,
+    gameplay_values: HashMap<WidgetId, crate::GameplayValue>,
+    gameplay_actions: BTreeMap<String, GameplayUiAction>,
+    ui_button_actions: bool,
+    gameplay_visibility: gameplay_visibility::Visibility,
+    script_widgets: script_widgets::ScriptWidgets,
+    item_lists: item_lists::Bindings,
+    preview_text: Option<(WidgetId, String)>,
+    progress: progress::Values,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,13 +443,31 @@ struct LaneReadout {
 }
 
 impl RuntimeUi {
+    #[cfg(test)]
     pub fn new(
         document: Document,
-        textures: &std::collections::HashMap<AssetId, Texture>,
+        textures: &HashMap<AssetId, Texture>,
         shaped_font: bool,
     ) -> Result<Self> {
-        let images = images::Paint::new(&document, textures)?;
+        Self::with_typefaces(document, textures, &HashMap::new(), shaped_font)
+    }
+
+    pub fn with_typefaces(
+        document: Document,
+        textures: &HashMap<AssetId, Texture>,
+        typefaces: &HashMap<AssetId, std::sync::Arc<typefaces::LoadedTypeface>>,
+        shaped_font: bool,
+    ) -> Result<Self> {
         let mut menu = Menu::new(document)?;
+        let document = menu.ui().document();
+        let images = images::Paint::new(document, textures, typefaces)?;
+        let labels = labels::Labels::new(shaped_font, document, typefaces);
+        let progress = progress::Values::from_document(document);
+        let item_lists = item_lists::Bindings::from_document(document);
+        let text_effects = document
+            .nodes
+            .iter()
+            .any(|node| node.text_effects.draw_layers() > 1);
         if shaped_font {
             menu.enable_unicode_entry();
         }
@@ -339,14 +476,114 @@ impl RuntimeUi {
             cached: None,
             opaque: Vec::new(),
             glyphs: Vec::new(),
-            labels: labels::Labels::new(shaped_font),
+            text_effects,
+            labels,
             images,
             combat_heading: None,
             combat_restart: String::new(),
             trial_status: None,
             lane_status: None,
             duel_status: None,
+            gameplay_values: HashMap::new(),
+            gameplay_actions: BTreeMap::new(),
+            gameplay_visibility: gameplay_visibility::Visibility::default(),
+            ui_button_actions: false,
+            script_widgets: script_widgets::ScriptWidgets::default(),
+            item_lists,
+            preview_text: None,
+            progress,
         })
+    }
+
+    pub fn sync_progress_bars(&mut self, runtime: Option<&zeph_scene::Runtime>) {
+        if self
+            .progress
+            .sync(runtime, self.menu.is_authoring_preview())
+        {
+            self.cached = None;
+        }
+    }
+
+    pub(super) fn bind_gameplay_visibility(
+        &mut self,
+        bindings: &[GameplayVisibility],
+        runtime: Option<&zeph_scene::Runtime>,
+    ) {
+        self.gameplay_visibility = gameplay_visibility::Visibility::new(bindings);
+        self.sync_gameplay_state(runtime);
+    }
+
+    pub(super) fn needs_immediate_ui_dispatch(&self) -> bool {
+        self.gameplay_visibility.is_bound() || self.ui_button_actions
+    }
+
+    pub(super) fn bind_script_widgets(
+        &mut self,
+        targets: &BTreeMap<String, WidgetId>,
+        runtime: &mut zeph_scene::Runtime,
+    ) -> Result<()> {
+        self.script_widgets.bind(targets, &mut self.menu, runtime)
+    }
+
+    pub(super) fn sync_gameplay_state(&mut self, runtime: Option<&zeph_scene::Runtime>) {
+        self.gameplay_visibility.sync(&mut self.menu, runtime);
+        self.script_widgets.sync(&mut self.menu, runtime);
+        if !self.item_lists.is_empty() {
+            let values = runtime.and_then(zeph_scene::Runtime::gameplay_values);
+            self.item_lists.sync(&mut self.menu, values.as_deref());
+        }
+    }
+
+    pub(super) fn preview_item_lists(&mut self, values: &BTreeMap<String, crate::GameplayValue>) {
+        self.item_lists.sync(&mut self.menu, Some(values));
+    }
+
+    pub(super) fn dispatch_item_selections(
+        &mut self,
+        runtime: &mut zeph_scene::Runtime,
+    ) -> Result<bool> {
+        self.item_lists.dispatch(&mut self.menu, runtime)
+    }
+
+    pub fn set_progress_preview(&mut self, draft: Option<(WidgetId, &zeph_ui::ProgressBar)>) {
+        if self.progress.set_draft(draft) {
+            self.cached = None;
+        }
+    }
+
+    pub fn set_preview_text(&mut self, text: Option<(WidgetId, &str)>) {
+        let current = self
+            .preview_text
+            .as_ref()
+            .map(|(id, text)| (*id, text.as_str()));
+        if current == text {
+            return;
+        }
+        self.preview_text = text
+            .filter(|(id, text)| {
+                self.menu
+                    .ui()
+                    .document()
+                    .nodes
+                    .iter()
+                    .any(|node| node.id == *id && node.validate_caption(text).is_ok())
+            })
+            .map(|(id, text)| (id, text.to_owned()));
+        self.cached = None;
+    }
+
+    pub(crate) fn bind_gameplay_actions(
+        &mut self,
+        actions: &BTreeMap<String, GameplayUiAction>,
+    ) -> Result<()> {
+        let ids = actions
+            .keys()
+            .cloned()
+            .map(AssetId::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.menu.allow_host_actions(ids);
+        self.gameplay_actions.clone_from(actions);
+        Ok(())
     }
 
     pub fn image_textures(&self) -> impl Iterator<Item = &AssetId> {
@@ -355,6 +592,10 @@ impl RuntimeUi {
 
     pub fn image_draws(&self) -> Option<images::Draws<'_>> {
         self.images.draws(self.menu.ui().document())
+    }
+
+    pub fn has_text_effects(&self) -> bool {
+        self.text_effects
     }
 
     pub fn bind_combat_actions(&mut self, labels: TrialHud, map: &ActionMap) -> Result<()> {
@@ -485,26 +726,27 @@ impl RuntimeUi {
         }
         let size = [extent.width as f32, extent.height as f32];
         self.menu.layout(size, [0.0; 4])?;
-        let ui = self.menu.ui();
-        let key = (extent, ui.paint_revision());
+        let world_vertices = vertices.len();
+        let key = (
+            extent,
+            self.menu.ui().paint_revision(),
+            self.preview_text.as_ref().map_or(0, |_| world_vertices),
+        );
         if self.cached != Some(key) {
             self.cached = None;
-            self.opaque.clear();
-            self.glyphs.clear();
-            self.images.clear();
-            paint::append(
-                ui,
-                size,
-                &mut self.opaque,
-                &mut self.glyphs,
-                &mut self.images,
-                &mut self.labels,
-            )?;
+            if let Some((id, text)) = self.preview_text.take() {
+                let draft = self.compose_overlay(size, Some((id, &text)));
+                self.preview_text = Some((id, text));
+                if draft.is_err() || !self.overlay_fits(world_vertices) {
+                    self.compose_overlay(size, None)?;
+                }
+            } else {
+                self.compose_overlay(size, None)?;
+            }
             self.cached = Some(key);
         }
         ensure!(
-            vertices.len() + self.opaque.len() + self.glyphs.len() + self.images.vertices().len()
-                <= MAX_VERTICES,
+            self.overlay_fits(world_vertices),
             "runtime UI and scene exceed the vertex submission limit"
         );
         vertices.extend_from_slice(&self.opaque);
@@ -512,6 +754,29 @@ impl RuntimeUi {
         vertices.extend_from_slice(&self.glyphs);
         vertices.extend_from_slice(self.images.vertices());
         Ok(textured_start)
+    }
+
+    fn compose_overlay(&mut self, size: [f32; 2], text: Option<(WidgetId, &str)>) -> Result<()> {
+        self.opaque.clear();
+        self.glyphs.clear();
+        self.images.clear();
+        paint::append(
+            self.menu.ui(),
+            size,
+            &mut self.opaque,
+            &mut self.glyphs,
+            &mut self.images,
+            &mut self.labels,
+            paint::Overrides {
+                text,
+                progress: &self.progress,
+            },
+        )
+    }
+
+    fn overlay_fits(&self, world_vertices: usize) -> bool {
+        world_vertices + self.opaque.len() + self.glyphs.len() + self.images.vertices().len()
+            <= MAX_VERTICES
     }
 }
 
@@ -643,9 +908,9 @@ mod tests {
         map.validate()?;
         let world_limit = (0..=MAX_VERTICES)
             .rev()
-            .find(|&world| validate_world_budget(&document, world, None).is_ok())
+            .find(|&world| validate_world_budget(&document, world, None, None).is_ok())
             .expect("valid authored display");
-        assert!(validate_world_budget(&document, world_limit, Some(labels)).is_err());
+        assert!(validate_world_budget(&document, world_limit, Some(labels), None).is_err());
         let mut ui = RuntimeUi::new(document, &std::collections::HashMap::new(), false)?;
         ui.bind_combat_actions(labels, &map)?;
         ui.set_trial(
@@ -682,4 +947,35 @@ mod tests {
         );
         Ok(())
     }
+}
+#[test]
+fn preview_caption_renders_with_selected_font_and_recovers_at_the_vertex_limit() -> Result<()> {
+    let document = Document::from_json(
+        br#"{
+          "schema_version": 2,
+          "nodes": [{"id":1,"layer":"hud","kind":{"type":"label"},"font":"proportional",
+                     "text":"Short","layout":{"size":[300,40]}}]
+        }"#,
+    )?;
+    let mut ui = RuntimeUi::new(document, &HashMap::new(), true)?;
+    let extent = Extent {
+        width: 640,
+        height: 480,
+    };
+    let mut authored = Vec::new();
+    ui.append_overlay(extent, &mut authored)?;
+    assert!(authored.iter().any(|vertex| is_shaped_glyph(vertex.uv[1])));
+    ui.set_preview_text(Some((1, "Café with longer text")));
+    let mut draft = Vec::new();
+    ui.append_overlay(extent, &mut draft)?;
+    assert!(draft.len() > authored.len());
+    assert_eq!(ui.menu.ui().document().nodes[0].text, "Short");
+    let mut full = vec![Vertex::default(); MAX_VERTICES - authored.len()];
+    ui.append_overlay(extent, &mut full)?;
+    assert_eq!(full.len(), MAX_VERTICES);
+    ui.set_preview_text(None);
+    draft.clear();
+    ui.append_overlay(extent, &mut draft)?;
+    assert_eq!(draft.len(), authored.len());
+    Ok(())
 }

@@ -37,6 +37,7 @@ pub enum LightingStage {
     ToneMap,
     Fxaa,
     Ascii,
+    AsciiOverlay,
     Present,
     Readback,
     Bloom,
@@ -109,6 +110,7 @@ pub enum HdrTemporalInputs {
     Camera,
     Stream,
     Indexed { upload_history: bool },
+    Mixed { upload_history: bool },
 }
 
 pub struct LightingPlan {
@@ -117,6 +119,7 @@ pub struct LightingPlan {
     resources: Vec<(ResourceId, LightingResource)>,
     inputs: LightingInputs,
     resolves_msaa: bool,
+    samples_opaque_ao_depth: bool,
     can_alias_ao_bloom: bool,
     can_alias_ao_depth_msaa: bool,
 }
@@ -182,6 +185,10 @@ impl LightingPlan {
 
     pub fn resolves_msaa(&self) -> bool {
         self.resolves_msaa
+    }
+
+    pub fn samples_opaque_ao_depth(&self) -> bool {
+        self.samples_opaque_ao_depth
     }
 
     pub fn can_alias_ao_bloom(&self) -> bool {
@@ -286,7 +293,12 @@ pub fn lighting_plan(
 ) -> &'static LightingPlan {
     cached_plan(
         destination,
-        (bloom, ao, local_shadows),
+        LightingEffects {
+            bloom,
+            ao,
+            local_shadows,
+            opaque_ao_depth: false,
+        },
         mode,
         LightingInputs::default(),
         IndexedFrameInputs::default(),
@@ -313,14 +325,46 @@ pub fn lighting_plan_with_visibility(
     destination: FrameOutput,
     frame: Frame<'_>,
     temporal: Option<HdrTemporalInputs>,
-    mut indexed: IndexedFrameInputs,
+    indexed: IndexedFrameInputs,
     aa: RasterAa,
 ) -> &'static LightingPlan {
+    lighting_frame_plan(destination, frame, temporal, indexed, aa, false)
+}
+
+/// Use the AO surface depth for opaque shading with AA off. Callers must ensure
+/// that the shaded geometry matches the AO depth pass.
+pub fn lighting_plan_with_opaque_ao_depth(
+    destination: FrameOutput,
+    frame: Frame<'_>,
+    indexed: IndexedFrameInputs,
+) -> &'static LightingPlan {
+    lighting_frame_plan(destination, frame, None, indexed, RasterAa::Off, true)
+}
+
+fn lighting_frame_plan(
+    destination: FrameOutput,
+    frame: Frame<'_>,
+    temporal: Option<HdrTemporalInputs>,
+    mut indexed: IndexedFrameInputs,
+    aa: RasterAa,
+    opaque_ao_depth: bool,
+) -> &'static LightingPlan {
     let lighting = frame.lighting.expect("HDR graph requires a lighting frame");
+    let ao = lighting.uses_ao();
+    let opaque_ao_depth = opaque_ao_depth
+        && ao
+        && matches!(
+            destination,
+            FrameOutput::Surface | FrameOutput::Color | FrameOutput::Readback
+        )
+        && !indexed.weighted
+        && !indexed.ray_shadows;
     indexed.ray_shadows &= frame.visibility.is_some();
     let mode = match temporal {
         None => LightingTemporal::Off,
-        Some(HdrTemporalInputs::Indexed { .. }) => LightingTemporal::IndexedMotion,
+        Some(HdrTemporalInputs::Indexed { .. } | HdrTemporalInputs::Mixed { .. }) => {
+            LightingTemporal::IndexedMotion
+        }
         Some(_) => LightingTemporal::Resolve,
     };
     let layers = if temporal.is_some() && !indexed.weighted {
@@ -330,11 +374,12 @@ pub fn lighting_plan_with_visibility(
     };
     cached_plan(
         destination,
-        (
-            lighting.uses_bloom(),
-            lighting.uses_ao(),
-            lighting.uses_local_shadows(),
-        ),
+        LightingEffects {
+            bloom: lighting.uses_bloom(),
+            ao,
+            local_shadows: lighting.uses_local_shadows(),
+            opaque_ao_depth,
+        },
         mode,
         LightingInputs::for_frame(frame, temporal),
         indexed,
@@ -354,11 +399,18 @@ pub fn lighting_motion_plan(
     let mode = match temporal {
         HdrTemporalInputs::Camera => LightingTemporal::MotionCamera,
         HdrTemporalInputs::Stream => LightingTemporal::MotionStream,
-        HdrTemporalInputs::Indexed { .. } => LightingTemporal::MotionIndexed,
+        HdrTemporalInputs::Indexed { .. } | HdrTemporalInputs::Mixed { .. } => {
+            LightingTemporal::MotionIndexed
+        }
     };
     cached_plan(
         FrameOutput::Color,
-        (false, lighting.uses_ao(), lighting.uses_local_shadows()),
+        LightingEffects {
+            bloom: false,
+            ao: lighting.uses_ao(),
+            local_shadows: lighting.uses_local_shadows(),
+            opaque_ao_depth: false,
+        },
         mode,
         LightingInputs::for_frame(frame, Some(temporal)),
         indexed,
@@ -367,9 +419,27 @@ pub fn lighting_motion_plan(
     )
 }
 
+struct LightingEffects {
+    bloom: bool,
+    ao: bool,
+    local_shadows: bool,
+    opaque_ao_depth: bool,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum OpaqueAoDepthKey {
+    Stream(usize),
+    Indexed(usize, usize),
+}
+
 fn cached_plan(
     destination: FrameOutput,
-    (bloom, ao, local_shadows): (bool, bool, bool),
+    LightingEffects {
+        bloom,
+        ao,
+        local_shadows,
+        opaque_ao_depth,
+    }: LightingEffects,
     mode: LightingTemporal,
     inputs: LightingInputs,
     mut indexed: IndexedFrameInputs,
@@ -379,7 +449,7 @@ fn cached_plan(
     const DESTINATIONS: usize = 12 * FrameOutput::VARIANTS;
     const BASE: usize = 12 * DESTINATIONS;
     const STREAM_VARIANTS: usize = BASE * LightingInputs::VARIANTS;
-    const INDEXED: usize = BASE * 2 * VisibilityInputs::VARIANTS;
+    const INDEXED: usize = BASE * LightingInputs::INDEXED_VARIANTS * VisibilityInputs::VARIANTS;
     const EXTRA: usize = IndexedShadowInputs::VARIANTS * 6;
     type Slot = OnceLock<Box<LightingPlan>>;
     static STREAM_PLANS: [Slot; STREAM_VARIANTS] = [const { OnceLock::new() }; STREAM_VARIANTS];
@@ -387,8 +457,19 @@ fn cached_plan(
     static EXTRA_PLANS: [OnceLock<Box<[Slot]>>; INDEXED] = [const { OnceLock::new() }; INDEXED];
     static RAY_PLANS: OnceLock<Mutex<HashMap<(usize, usize), &'static LightingPlan>>> =
         OnceLock::new();
+    static OPAQUE_AO_DEPTH_PLANS: OnceLock<
+        Mutex<HashMap<OpaqueAoDepthKey, &'static LightingPlan>>,
+    > = OnceLock::new();
     let temporal = mode != LightingTemporal::Off;
     debug_assert!(aa == RasterAa::Off || !temporal);
+    debug_assert!(
+        !opaque_ao_depth
+            || (ao
+                && aa == RasterAa::Off
+                && !temporal
+                && !indexed.weighted
+                && !indexed.ray_shadows)
+    );
     indexed.ray_shadows &= ao && local_shadows && !mode.displays_motion() && aa != RasterAa::Msaa4x;
     let fxaa = aa == RasterAa::Fxaa;
     let resolves_msaa = aa == RasterAa::Msaa4x && !indexed.weighted;
@@ -432,7 +513,14 @@ fn cached_plan(
             Some(Usage::Sampled),
         );
         let (output, display) = destination.graph_colors(&mut graph, "offscreen sRGB");
-        let (upload, buffers) = inputs.attach(&mut graph, mode, indexed, fxaa);
+        let overlay_stage = if destination.is_ascii() {
+            LightingStage::AsciiOverlay
+        } else if fxaa {
+            LightingStage::Fxaa
+        } else {
+            LightingStage::ToneMap
+        };
+        let (upload, buffers) = inputs.attach(&mut graph, mode, indexed, overlay_stage);
         let mut passes: Vec<_> = upload
             .map(|pass| (pass, LightingStage::Upload))
             .into_iter()
@@ -492,6 +580,9 @@ fn cached_plan(
                 (surface_depth, LightingResource::SurfaceDepth),
             ]);
             shade_inputs.push((positions, Usage::Sampled));
+            if opaque_ao_depth {
+                shade_inputs.push((surface_depth, Usage::Sampled));
+            }
             if indexed.ray_shadows {
                 let mask =
                     graph.transient_resource("local ray shadow mask", ResourceKind::ColorTexture);
@@ -574,6 +665,7 @@ fn cached_plan(
                     resources,
                     inputs,
                     resolves_msaa,
+                    samples_opaque_ao_depth: false,
                     can_alias_ao_bloom: false,
                     can_alias_ao_depth_msaa: false,
                 });
@@ -643,6 +735,15 @@ fn cached_plan(
         if let Some(ascii) = destination.add_ascii(&mut graph, output, depth, display) {
             passes.push((ascii, LightingStage::Ascii));
             resources.push((output, LightingResource::AsciiCells));
+            if inputs.has_overlay() {
+                let reads = buffers.reads(LightingStage::AsciiOverlay, mode);
+                let pass = graph.add_pass(
+                    "full-resolution HDR screen overlays",
+                    &reads,
+                    &[(display, Usage::ColorAttachment)],
+                );
+                passes.push((pass, LightingStage::AsciiOverlay));
+            }
         }
         let result = match destination {
             FrameOutput::Readback
@@ -688,15 +789,34 @@ fn cached_plan(
             resources,
             inputs,
             resolves_msaa,
+            samples_opaque_ao_depth: opaque_ao_depth,
             can_alias_ao_bloom,
             can_alias_ao_depth_msaa,
         })
     };
+    let opaque_ao_depth_plan = |key| {
+        *OPAQUE_AO_DEPTH_PLANS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(|| Box::leak(build()))
+    };
     if indexed == IndexedFrameInputs::default() {
-        return STREAM_PLANS[base + BASE * inputs.index()].get_or_init(build);
+        let stream_key = base + BASE * inputs.index();
+        return if opaque_ao_depth {
+            opaque_ao_depth_plan(OpaqueAoDepthKey::Stream(stream_key))
+        } else {
+            STREAM_PLANS[stream_key].get_or_init(build)
+        };
     }
-    let camera_key = BASE * (2 * indexed.camera.index() + inputs.indexed_key()) + base;
-    let extra = indexed.shadows.key() * 6 + indexed.blend_key();
+    let camera_key = BASE
+        * (LightingInputs::INDEXED_VARIANTS * indexed.camera.index() + inputs.indexed_key())
+        + base;
+    let extra = indexed.shadows.key() * 6 + indexed.blend_key() + EXTRA * inputs.indexed_flat_key();
+    if opaque_ao_depth {
+        return opaque_ao_depth_plan(OpaqueAoDepthKey::Indexed(camera_key, extra));
+    }
     if indexed.ray_shadows {
         return RAY_PLANS
             .get_or_init(Mutex::default)
@@ -708,8 +828,11 @@ fn cached_plan(
     let slot = if extra == 0 {
         &INDEXED_PLANS[camera_key]
     } else {
-        let row = EXTRA_PLANS[camera_key]
-            .get_or_init(|| std::iter::repeat_with(OnceLock::new).take(EXTRA).collect());
+        let row = EXTRA_PLANS[camera_key].get_or_init(|| {
+            std::iter::repeat_with(OnceLock::new)
+                .take(3 * EXTRA)
+                .collect()
+        });
         &row[extra]
     };
     slot.get_or_init(build)
@@ -718,269 +841,4 @@ fn cached_plan(
 #[cfg(test)]
 mod ray_shadow_tests;
 #[cfg(test)]
-mod tests {
-    use bytemuck::Zeroable;
-
-    use super::*;
-
-    #[test]
-    fn streamed_motion_plan_uses_read_only_depth_without_frame_inputs() {
-        let plan = lighting_plan(
-            FrameOutput::Color,
-            false,
-            false,
-            false,
-            LightingTemporal::MotionStream,
-        );
-        let (_, accesses) = plan
-            .steps()
-            .find(|(stage, _)| *stage == LightingStage::MotionReproject)
-            .unwrap();
-        assert!(accesses.iter().any(|access| {
-            plan.resource(access.resource) == Some(LightingResource::Depth)
-                && access.after == Usage::DepthTest
-        }));
-    }
-
-    #[test]
-    fn hdr_input_upload_separates_flat_fetch_from_tone_map_overlay() -> anyhow::Result<()> {
-        use crate::{
-            AlphaMode, Draw, DrawTexture, LightingFrame, LightingUniforms, LightingVertex, Vertex,
-        };
-
-        let flat = [LightingVertex {
-            normal: [0.0, 0.0, 1.0],
-            ..Default::default()
-        }; 3];
-        let overlays = [Vertex {
-            clip_position: [0.0, 0.0, 0.5, 1.0],
-            color: [1.0; 4],
-            ..Default::default()
-        }; 3];
-        let draws = [Draw {
-            first_vertex: 0,
-            vertex_count: 3,
-            texture: Some(DrawTexture::ScreenOverlay(None)),
-            alpha: AlphaMode::Opaque,
-        }];
-        let mut uniforms = LightingUniforms::zeroed();
-        uniforms.sun[2] = 1.0;
-        let mut frame = Frame {
-            clear: [0.0, 0.0, 0.0, 1.0],
-            vertices: &overlays,
-            material_details: &[],
-            material_uvs: &[],
-            draws: &draws,
-            lighting: Some(LightingFrame {
-                vertices: &flat,
-                uniforms,
-                environment: None,
-            }),
-            visibility: None,
-        };
-        frame.validate()?;
-        let graph =
-            lighting_plan_for_frame(FrameOutput::Color, frame, Some(HdrTemporalInputs::Stream))
-                .graph();
-        let upload = &graph.passes()[0];
-        assert_eq!(upload.name(), "upload HDR frame inputs");
-        let [
-            (scene, Usage::Upload),
-            (flat, Usage::Upload),
-            (overlay, Usage::Upload),
-            (settings, Usage::Upload),
-            (motion, Usage::Upload),
-        ] = upload.writes()
-        else {
-            panic!("expected lighting, flat and overlay uploads");
-        };
-        for title in [
-            "render shadows",
-            "shade in linear HDR",
-            "raster HDR motion vectors",
-        ] {
-            let pass = graph
-                .passes()
-                .iter()
-                .find(|pass| pass.name() == title)
-                .unwrap();
-            assert!(pass.reads().contains(&(*scene, Usage::Uniform)));
-            assert!(pass.reads().contains(&(*flat, Usage::Vertex)));
-            assert!(!pass.reads().contains(&(*overlay, Usage::Vertex)));
-            assert_eq!(
-                pass.reads().contains(&(*settings, Usage::Uniform)),
-                title == "raster HDR motion vectors"
-            );
-            assert_eq!(
-                pass.reads().contains(&(*motion, Usage::Vertex)),
-                title == "raster HDR motion vectors"
-            );
-        }
-        let tone_map = graph.passes().last().unwrap();
-        assert_eq!(tone_map.name(), "resolve exposure and tone map");
-        assert!(tone_map.transitions().contains(&Transition {
-            resource: *overlay,
-            before: Some(Usage::Upload),
-            after: Usage::Vertex
-        }));
-        assert!(!tone_map.reads().contains(&(*flat, Usage::Vertex)));
-
-        frame.lighting.as_mut().unwrap().uniforms.settings[2] = 9.0;
-        let graph = lighting_plan_for_frame(FrameOutput::Color, frame, None).graph();
-        assert_eq!(graph.passes()[0].writes().len(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn indexed_temporal_resolve_samples_velocity_from_hdr_shade() {
-        let mode = LightingTemporal::IndexedMotion;
-        let plan = plan(false, true, true, true, mode);
-        let &(motion, _) = plan
-            .resources
-            .iter()
-            .find(|(_, role)| *role == LightingResource::IndexedMotion)
-            .unwrap();
-        let stages: Vec<_> =
-            lighting_steps_for_temporal_mode(false, true, true, true, mode).collect();
-        let (_, shade) = stages
-            .iter()
-            .find(|(stage, _)| *stage == LightingStage::Shade)
-            .unwrap();
-        assert!(shade.contains(&Transition {
-            resource: motion,
-            before: None,
-            after: Usage::ColorAttachment,
-        }));
-        let (_, resolve) = stages
-            .iter()
-            .find(|(stage, _)| *stage == LightingStage::TemporalResolve)
-            .unwrap();
-        assert!(resolve.contains(&Transition {
-            resource: motion,
-            before: Some(Usage::ColorAttachment),
-            after: Usage::Sampled,
-        }));
-    }
-
-    #[test]
-    fn temporal_history_accumulates_hdr_before_transparency_and_bloom() {
-        use LightingStage::*;
-        let stages: Vec<_> = lighting_steps_for_temporal(true, true, true, true, true).collect();
-        assert_eq!(
-            stages.iter().map(|(stage, _)| *stage).collect::<Vec<_>>(),
-            [
-                Shadow,
-                LocalShadow,
-                Surface,
-                Shade,
-                MotionReproject,
-                TemporalResolve,
-                TemporalCompose,
-                Bloom,
-                ToneMap,
-                Readback
-            ]
-        );
-        use LightingResource::{Depth, Hdr, TemporalColor};
-        use Usage::{ColorAttachment, DepthAttachment, Sampled};
-        for (stage, role, before, after) in [
-            (TemporalResolve, Hdr, ColorAttachment, Sampled),
-            (MotionReproject, Depth, DepthAttachment, Sampled),
-            (TemporalCompose, TemporalColor, ColorAttachment, Sampled),
-            (TemporalCompose, Hdr, Sampled, ColorAttachment),
-            (Bloom, Hdr, ColorAttachment, Sampled),
-        ] {
-            let (_, transitions) = stages
-                .iter()
-                .find(|(candidate, _)| *candidate == stage)
-                .unwrap();
-            assert!(transitions.iter().any(|change| {
-                lighting_resource_for_temporal(true, true, true, true, true, change.resource)
-                    == Some(role)
-                    && change.before == Some(before)
-                    && change.after == after
-            }));
-        }
-    }
-
-    #[test]
-    fn local_shadow_atlas_is_rendered_before_sampling_for_each_graph_variant() {
-        for offscreen in [false, true] {
-            for bloom in [false, true] {
-                for ao in [false, true] {
-                    let stages =
-                        lighting_steps_for_passes(offscreen, bloom, ao, true).collect::<Vec<_>>();
-                    assert_eq!(stages[0].0, LightingStage::Shadow);
-                    assert_eq!(stages[1].0, LightingStage::LocalShadow);
-                    let resource = stages[1]
-                        .1
-                        .iter()
-                        .find(|transition| transition.after == Usage::DepthAttachment)
-                        .unwrap()
-                        .resource;
-                    assert_eq!(
-                        lighting_resource_for_passes(offscreen, bloom, ao, true, resource),
-                        Some(LightingResource::LocalShadow),
-                    );
-                    let (_, changes) = stages
-                        .iter()
-                        .find(|(stage, _)| *stage == LightingStage::Shade)
-                        .unwrap();
-                    assert!(changes.contains(&Transition {
-                        resource,
-                        before: Some(Usage::DepthAttachment),
-                        after: Usage::Sampled,
-                    }));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cached_local_shadow_atlas_is_imported_only_for_sampling() -> anyhow::Result<()> {
-        use crate::{LightingFrame, LightingUniforms, VisibilityFrame, VisibilityView};
-
-        let identity = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j)));
-        let mut uniforms = LightingUniforms::zeroed();
-        uniforms.local_shadows.counts[0] = 1;
-        let frame = Frame {
-            clear: [0.; 4],
-            vertices: &[],
-            material_details: &[],
-            material_uvs: &[],
-            draws: &[],
-            lighting: Some(LightingFrame {
-                uniforms,
-                vertices: &[],
-                environment: None,
-            }),
-            visibility: Some(VisibilityFrame::new(VisibilityView::new(identity)?, &[])),
-        };
-        let mut indexed = IndexedFrameInputs::default();
-        indexed.shadows.reuse_local_atlas();
-        let plan = lighting_plan_with_visibility(
-            FrameOutput::Readback,
-            frame,
-            None,
-            indexed,
-            RasterAa::Off,
-        );
-        assert!(
-            !plan
-                .steps()
-                .any(|(stage, _)| stage == LightingStage::LocalShadow)
-        );
-        let atlas = plan
-            .graph()
-            .resources()
-            .find(|resource| plan.resource(resource.id()) == Some(LightingResource::LocalShadow))
-            .unwrap();
-        assert_eq!(atlas.initial_usage(), Some(Usage::Sampled));
-        assert!(
-            plan.steps()
-                .flat_map(|(_, transitions)| transitions)
-                .all(|transition| transition.resource != atlas.id())
-        );
-        Ok(())
-    }
-}
+mod tests;

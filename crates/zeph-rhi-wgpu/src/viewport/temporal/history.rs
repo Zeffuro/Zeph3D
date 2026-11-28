@@ -37,6 +37,13 @@ pub(in crate::viewport) enum HdrReprojection {
     Camera,
     Stream,
     Indexed,
+    Mixed,
+}
+
+impl HdrReprojection {
+    pub(in crate::viewport) fn writes_shade_motion(self) -> bool {
+        matches!(self, Self::Indexed | Self::Mixed)
+    }
 }
 
 pub(super) struct IndexedPose {
@@ -103,7 +110,15 @@ impl IndexedPose {
     pub(super) fn moving_slots_from<'a>(
         &self,
         previous: &'a Self,
-    ) -> Option<&'a [VisibilityInstance]> {
+    ) -> Option<&'a ResidentVisibilityInstances> {
+        self.slots_from(previous, false)
+    }
+
+    pub(super) fn slots_from<'a>(
+        &self,
+        previous: &'a Self,
+        allow_static: bool,
+    ) -> Option<&'a ResidentVisibilityInstances> {
         if !Arc::ptr_eq(&self.draws, &previous.draws)
             || self.lod_extent.is_some() != previous.lod_extent.is_some()
         {
@@ -112,12 +127,103 @@ impl IndexedPose {
         match (&self.instances, &previous.instances) {
             (IndexedInstances::Mesh(mesh, slots), IndexedInstances::Mesh(old_mesh, old_slots))
                 if mesh.same_allocation(old_mesh)
-                    && (slots.same_motion_slots(old_slots)
+                    && slots.same_active_slots(old_slots)
+                    && (allow_static && slots.same_allocation(old_slots)
+                        || slots.same_motion_slots(old_slots)
+                        || mesh.wide_indices().is_some()
+                            && slots.has_camera_distances()
+                                == old_slots.has_camera_distances()
+                            && slots.same_motion_layout(old_slots)
                         || slots.has_camera_distances() && slots.same_allocation(old_slots)) =>
             {
-                Some(old_slots.as_slice())
+                Some(old_slots)
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeph_rhi::{VisibilityMaterialVertex, VisibilityView};
+
+    #[test]
+    fn indexed_history_reseeds_on_hide_and_reveal() -> anyhow::Result<()> {
+        let vertex = VisibilityMaterialVertex {
+            color: [1.0; 4],
+            normal_roughness: [0.0, 0.0, 1.0, 1.5],
+            ..Default::default()
+        };
+        let mesh = VisibilityMesh::new_authored(vec![vertex; 3], vec![0, 1, 2], vec![vec![3]])?;
+        let instance = VisibilityInstance {
+            center_half_size: [0.0, 0.0, 0.5, 0.1],
+            color: [1.0; 4],
+        };
+        let base = ResidentVisibilityInstances::new_partitioned_authored_groups(
+            vec![vec![instance]],
+            [0],
+        )?;
+        let hidden = base.with_inactive_slots(&[0])?;
+        let restored = hidden.with_inactive_slots(&[])?;
+        let view = VisibilityView::new(glam::Mat4::IDENTITY.to_cols_array_2d())?;
+        let pose = |instances, previous| {
+            IndexedPose::new(
+                VisibilityFrame::with_mesh(view, &mesh, instances),
+                &[],
+                previous,
+            )
+        };
+        let first = pose(&base, None);
+        let hidden_pose = pose(&hidden, Some(&first));
+        assert!(!hidden_pose.same_geometry(&first));
+        assert!(hidden_pose.moving_slots_from(&first).is_none());
+        let held = pose(&hidden, Some(&hidden_pose));
+        assert!(held.same_geometry(&hidden_pose));
+        assert!(held.moving_slots_from(&hidden_pose).is_some());
+        let revealed = pose(&restored, Some(&held));
+        assert!(!revealed.same_geometry(&held));
+        assert!(revealed.moving_slots_from(&held).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_history_keeps_the_previous_distance_anchor_for_a_moving_slot() -> anyhow::Result<()>
+    {
+        let vertex = VisibilityMaterialVertex {
+            color: [1.0; 4],
+            normal_roughness: [0.0, 0.0, 1.0, 1.5],
+            ..Default::default()
+        };
+        let mesh = VisibilityMesh::new_authored(vec![vertex; 3], vec![0, 1, 2], vec![vec![3]])?;
+        let instance = VisibilityInstance {
+            center_half_size: [0.0, 0.0, 0.5, 0.1],
+            color: [1.0; 4],
+        };
+        let base = ResidentVisibilityInstances::new_partitioned_authored_groups(
+            vec![vec![instance]],
+            [0],
+        )?
+        .with_camera_distances(vec![Some(1.0)])?;
+        let moved = base.with_moved_rest_instances(vec![VisibilityInstance {
+            center_half_size: [2.0, 0.0, 0.5, 0.1],
+            ..instance
+        }])?;
+        let old_eye = [0.0, 0.0, 0.5, 1.0];
+        let view = VisibilityView::with_eye(glam::Mat4::IDENTITY.to_cols_array_2d(), old_eye)?;
+        let prior = IndexedPose::new(VisibilityFrame::with_mesh(view, &mesh, &base), &[], None);
+        let next = IndexedPose::new(
+            VisibilityFrame::with_mesh(view, &mesh, &moved),
+            &[],
+            Some(&prior),
+        );
+        assert!(!moved.same_motion_slots(&base));
+        assert!(!moved.camera_distance_visible(0, &old_eye));
+        assert!(
+            next.moving_slots_from(&prior)
+                .unwrap()
+                .camera_distance_visible(0, &old_eye)
+        );
+        Ok(())
     }
 }

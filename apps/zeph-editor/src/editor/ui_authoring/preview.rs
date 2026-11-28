@@ -19,6 +19,8 @@ struct RectFields {
 #[derive(Serialize)]
 pub(in crate::editor) struct PreviewItem {
     pub id: WidgetId,
+    #[serde(skip)]
+    pub(super) slot: Rect,
     pub layer: Layer,
     #[serde(with = "RectFields")]
     pub bounds: Rect,
@@ -30,6 +32,7 @@ pub(in crate::editor) struct PreviewItem {
 #[derive(Serialize)]
 pub(in crate::editor) struct PreviewInspection {
     pub settings: PreviewSettings,
+    pub(super) scale: f32,
     #[serde(with = "RectFields")]
     pub safe_area: Rect,
     pub focus: Option<WidgetId>,
@@ -38,9 +41,14 @@ pub(in crate::editor) struct PreviewInspection {
 }
 
 impl PreviewInspection {
-    pub fn new(settings: PreviewSettings, document: &Document) -> Result<Self> {
+    pub fn new(
+        settings: PreviewSettings,
+        document: &Document,
+        initial_section_states: bool,
+    ) -> Result<Self> {
         settings.validate()?;
         let mut menu = Menu::new(document.clone())?;
+        menu.set_preview_expanded_sections(!initial_section_states);
         menu.set_preview(Some((settings.layer, settings.insets)));
         menu.layout(settings.dimensions(), [0.0; 4])?;
         Ok(Self::from_ui(settings, menu.ui()))
@@ -54,6 +62,7 @@ impl PreviewInspection {
             .iter()
             .map(|item| PreviewItem {
                 id: item.id,
+                slot: item.slot,
                 layer: item.layer,
                 bounds: item.rect,
                 clip: item.clip,
@@ -76,6 +85,7 @@ impl PreviewInspection {
             .collect();
         Self {
             settings,
+            scale: ui.scale(),
             safe_area: Rect {
                 min: [left, top],
                 max: [width - right, height - bottom],
@@ -103,11 +113,8 @@ pub(in crate::editor) fn paint_guides(
     show_focus: bool,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
-    let [width, height] = inspection.settings.dimensions();
-    let scale = egui::vec2(rect.width() / width, rect.height() / height);
-    let position = |[x, y]: [f32; 2]| rect.min + egui::vec2(x * scale.x, y * scale.y);
     let bounds =
-        |bounds: Rect| egui::Rect::from_min_max(position(bounds.min), position(bounds.max));
+        |bounds| super::canvas::canvas_rect(rect, inspection.settings.dimensions(), bounds);
     if inspection.settings.insets != [0.0; 4] {
         painter.rect_stroke(
             bounds(inspection.safe_area),
@@ -131,8 +138,9 @@ pub(in crate::editor) fn paint_guides(
             .map(|item| (item.id, bounds(item.bounds.intersect(item.clip)).center()))
             .collect();
         for edge in &inspection.focus_edges {
-            let from = centers[&edge.from];
-            let to = centers[&edge.to];
+            let (Some(&from), Some(&to)) = (centers.get(&edge.from), centers.get(&edge.to)) else {
+                continue;
+            };
             let distance = to - from;
             if distance.length() < 12.0 {
                 continue;
@@ -181,7 +189,7 @@ mod tests {
             .find(|node| node.id == 23)
             .unwrap();
         slider.navigation.down = Some(25);
-        let preview = PreviewInspection::new(settings, &document)?;
+        let preview = PreviewInspection::new(settings, &document, false)?;
         assert_eq!(preview.focus, Some(23));
         assert_eq!(preview.safe_area.min, [24.0, 30.0]);
         assert_eq!(preview.safe_area.max, [704.0, 472.0]);
@@ -204,7 +212,7 @@ mod tests {
             .find(|node| node.id == 25)
             .unwrap()
             .disabled = true;
-        let preview = PreviewInspection::new(settings, &document)?;
+        let preview = PreviewInspection::new(settings, &document, false)?;
         let edge = FocusEdge {
             from: 23,
             direction: Direction::Down,
@@ -273,9 +281,48 @@ mod tests {
                 ..default
             },
         ] {
-            assert!(PreviewInspection::new(settings, &document).is_err());
+            assert!(PreviewInspection::new(settings, &document, false).is_err());
         }
-        assert!(PreviewInspection::new(default, &document).is_ok());
+        assert!(PreviewInspection::new(default, &document, false).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_section_defaults_hide_nested_contents_and_release_layout_space() -> Result<()> {
+        let document = Document::from_json(
+            br#"{
+                "schema_version": 3,
+                "nodes": [
+                    {"id": 1, "layer": "hud", "kind": {"type": "panel"},
+                     "layout": {"flow": "column", "gap": 8, "size": [400, 360]}},
+                    {"id": 2, "parent": 1, "text": "Outer",
+                     "kind": {"type": "section", "initially_open": true},
+                     "layout": {"flow": "column", "gap": 8}},
+                    {"id": 3, "parent": 2, "text": "Nested",
+                     "kind": {"type": "section", "initially_open": false},
+                     "layout": {"flow": "column"}},
+                    {"id": 4, "parent": 3, "text": "Child", "kind": {"type": "label"}},
+                    {"id": 5, "parent": 1, "text": "Following", "kind": {"type": "label"}}
+                ]
+            }"#,
+        )?;
+        let settings = PreviewSettings::default();
+        let expanded = PreviewInspection::new(settings, &document, false)?;
+        let authored = PreviewInspection::new(settings, &document, true)?;
+        let item = |inspection: &PreviewInspection, id| {
+            inspection
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.bounds)
+        };
+        assert!(item(&authored, 3).is_some());
+        assert!(item(&authored, 4).is_none());
+        let child = item(&expanded, 4).unwrap();
+        let point = [(child.min[0] + child.max[0]) / 2.0, child.min[1] + 1.0];
+        assert_eq!(expanded.widget_at(point), Some(4));
+        assert_ne!(authored.widget_at(point), Some(4));
+        assert!(item(&authored, 5).unwrap().min[1] < item(&expanded, 5).unwrap().min[1]);
         Ok(())
     }
 }

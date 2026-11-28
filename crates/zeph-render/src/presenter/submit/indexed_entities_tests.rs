@@ -2,12 +2,389 @@ use serde_json::json;
 use zeph_rhi::{Extent, TextureSlots};
 
 use crate::{
-    SceneRenderer,
+    AuthoredBatching, SceneRenderer,
     editing::{EditCommand, EditSession},
-    settings::{FoliageDensityMode, SettingsLayers, SettingsPatch},
+    settings::{FoliageDensityMode, SceneEffect, SettingsLayers, SettingsPatch},
 };
 
 use super::*;
+
+#[test]
+fn authored_batching_reports_the_renderer_decision() -> Result<()> {
+    let mut project = Project::read_manifest(
+        br#"{
+        "version":1,"title":"Batching","default_scene":"world","scenes":[
+            {"id":"world","title":"World","background":[0,0,0],"hdr":{},
+             "geometry":{"type":"entities","entities":[
+                 {"id":"cube","name":"Cube","visual":{"type":"cube"}}
+             ]}},
+            {"id":"input","title":"Input","background":[0,0,0],
+             "geometry":{"type":"input_workshop"}}
+        ]
+    }"#
+        .as_slice(),
+    )?;
+    assert_eq!(
+        SceneRenderer::authored(&project, 1)?.authored_batching(),
+        None
+    );
+    let original = SceneRenderer::authored(&project, 0)?;
+    assert_eq!(
+        original.authored_batching(),
+        Some(AuthoredBatching::BelowThreshold)
+    );
+
+    let mut draft = project.scenes[0].entities().unwrap().clone();
+    draft
+        .particle_emitters
+        .insert("cube".to_owned(), Default::default());
+    assert_eq!(
+        SceneRenderer::preview_entities(&project, 0, &draft)?.authored_batching(),
+        Some(AuthoredBatching::ParticleEmitters)
+    );
+
+    let hdr = project.scenes[0].hdr.take();
+    let ldr = original.rebuild_authored(&project, 0)?;
+    assert_eq!(ldr.authored_batching(), Some(AuthoredBatching::HdrDisabled));
+    project.scenes[0].hdr = hdr;
+    project.scenes[0].source_mesh_coordinates = true;
+    let indexed = ldr.rebuild_authored(&project, 0)?;
+    assert_eq!(indexed.authored_batching(), Some(AuthoredBatching::Indexed));
+    assert!(indexed.uses_indexed_entities());
+
+    draft.particle_emitters.clear();
+    draft.entities.clear();
+    assert!(project.uses_authored_indexed(0, &draft)?);
+    let empty = SceneRenderer::preview_entities(&project, 0, &draft)?;
+    assert_eq!(
+        empty.authored_batching(),
+        Some(AuthoredBatching::NoVisibleCompatibleGeometry)
+    );
+    assert!(!empty.uses_indexed_entities());
+    Ok(())
+}
+
+#[test]
+fn waystation_scout_motion_and_picking_share_resident_scenery() -> Result<()> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../projects/showcase/waystation.project.json");
+    let mut project = Project::load_manifest(&path)?;
+    let index = project.scene_index(Some("waystation"))?;
+    let definition = project.scenes[index].entities().unwrap();
+    assert!(!project.uses_authored_indexed(index, definition)?);
+    let crate::Geometry::Entities(definition) = &mut project.scenes[index].geometry else {
+        unreachable!("Waystation is an entity scene");
+    };
+    let extra = zeph_rhi::MAX_VERTICES / crate::geometry::CUBE_VERTICES + 1;
+    definition
+        .entities
+        .extend((0..extra).map(|i| crate::Entity {
+            id: format!("distant-scenery-{i}"),
+            name: format!("Distant scenery {i}"),
+            parent: None,
+            transform: crate::EntityTransform {
+                translation: [1000.0 + i as f32, 0.0, 0.0],
+                ..Default::default()
+            },
+            visual: Some(crate::EntityVisual::Cube),
+            components: Default::default(),
+        }));
+    let mut renderer = SceneRenderer::new(&project, index)?;
+    let mut textures = SceneTextureCache::default();
+    let mut slots = TextureSlots::default();
+    renderer.prepare_textures(&project, &mut textures, |_| Ok(slots.insert(())))?;
+    let terrain = project.scenes[index]
+        .entities()
+        .unwrap()
+        .terrain
+        .as_ref()
+        .unwrap()
+        .vertex_budget();
+    let extent = Extent {
+        width: 960,
+        height: 540,
+    };
+    let mut history = super::super::MotionHistory::default();
+    let (frame, motion) = renderer.frame_at_current_pose_with_motion(
+        &project,
+        extent,
+        Duration::ZERO,
+        None,
+        &mut history,
+    )?;
+    assert!(!motion.as_ref().unwrap().continuous);
+    let flat = frame.lighting.unwrap().vertices;
+    assert!(flat.len() > terrain);
+    let previous = flat.to_vec();
+    let (mesh, resident) =
+        frame.with_textures(&textures, project.scenes[index].texture_id(), |frame| {
+            frame.validate()?;
+            assert!(frame.draws.iter().copied().any(Draw::is_solid_hdr_material));
+            assert!(
+                frame
+                    .hdr_composition_draws()
+                    .iter()
+                    .any(Draw::is_hdr_overlay)
+            );
+            let batch = frame.visibility.unwrap();
+            assert_eq!(batch.instance_count(), 32 + extra);
+            Ok((
+                batch.mesh().unwrap().clone(),
+                batch.resident_instances().unwrap().clone(),
+            ))
+        })?;
+    let picking = renderer.authored_pick_frame(extent).unwrap();
+    let avatar = &previous[terrain..];
+    assert!(avatar.chunks_exact(3).any(|face| {
+        let center = face
+            .iter()
+            .map(|vertex| Vec3::from_array(vertex.position))
+            .sum::<Vec3>()
+            / 3.0;
+        picking
+            .view()
+            .project(center.to_array())
+            .is_some_and(|pixel| picking.overlapping(pixel).contains(&"scout-avatar"))
+    }));
+    history.commit();
+    let move_forward = serde_json::from_value(json!({
+        "held": ["move_forward"], "pressed": [], "released": []
+    }))?;
+    for _ in 0..10 {
+        renderer.apply_input(move_forward)?;
+    }
+    let (frame, motion) = renderer.frame_at_current_pose_with_motion(
+        &project,
+        extent,
+        Duration::from_millis(167),
+        None,
+        &mut history,
+    )?;
+    let batch = frame.visibility.unwrap();
+    assert!(batch.mesh().unwrap().same_allocation(&mesh));
+    assert!(
+        batch
+            .resident_instances()
+            .unwrap()
+            .same_allocation(&resident)
+    );
+    let flat = frame.lighting.unwrap().vertices;
+    assert!(
+        flat[..terrain]
+            .iter()
+            .zip(&previous)
+            .all(|(next, old)| next.position == old.position)
+    );
+    assert!(
+        flat[terrain..]
+            .iter()
+            .zip(&previous[terrain..])
+            .any(|(next, old)| next.position != old.position)
+    );
+    let motion = motion.unwrap();
+    assert!(motion.continuous);
+    let motion = motion.hdr.unwrap();
+    assert!(motion.materials.is_empty());
+    assert_eq!(motion.flat.len(), flat.len());
+    assert!(
+        motion.flat[terrain..]
+            .iter()
+            .all(|vertex| vertex.history_valid != 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn sculpting_terrain_keeps_indexed_geometry_and_updates_picking() -> Result<()> {
+    let terrain = crate::TerrainSettings {
+        origin: [-4.0, -2.0, -4.0],
+        ..Default::default()
+    };
+    let mut session = EditSession::read_manifest(
+        &serde_json::to_vec(&json!({
+            "version": 1, "title": "Mixed", "default_scene": "mixed", "scenes": [{
+                "id": "mixed", "title": "Mixed", "background": [0,0,0], "hdr": {},
+                "geometry": {"type": "entities", "terrain": terrain, "entities": [
+                    {"id": "grass", "name": "Grass", "visual": {"type": "cube"},
+                     "components": [{"type": "zeph/foliage-wind", "version": 1}]}
+                ]}
+            }]
+        }))?[..],
+    )?;
+    let extent = Extent {
+        width: 800,
+        height: 600,
+    };
+    let mut renderer = SceneRenderer::authored(session.project(), 0)?;
+    let mut textures = SceneTextureCache::default();
+    let mut slots = TextureSlots::default();
+    renderer.prepare_textures(session.project(), &mut textures, |_| Ok(slots.insert(())))?;
+    let initial_mesh = renderer
+        .frame_at_current_pose(session.project(), extent, Duration::ZERO)?
+        .with_textures(&textures, None, |frame| {
+            frame.validate()?;
+            assert_eq!(
+                frame.lighting.unwrap().vertices.len(),
+                terrain.vertex_budget()
+            );
+            Ok(frame.visibility.unwrap().mesh().unwrap().clone())
+        })?;
+    let terrain_point = [2.0, -2.0, 0.0];
+    let get_hit = |renderer: &SceneRenderer, point| {
+        let pixel = renderer
+            .authored_pick_frame(extent)
+            .unwrap()
+            .view()
+            .project(point)
+            .unwrap();
+        renderer.terrain_hit(extent, pixel).unwrap()
+    };
+    assert!((get_hit(&renderer, terrain_point)[1] + 2.0).abs() < 0.001);
+    session.execute(EditCommand::SculptTerrain {
+        scene: "mixed".into(),
+        brush: crate::TerrainBrush {
+            center: [2.0, 0.0],
+            radius: 1.0,
+            amount: 0.5,
+        },
+    })?;
+    let mut edited = renderer.rebuild_authored(session.project(), 0)?;
+    let frame = edited.frame_at_current_pose(session.project(), extent, Duration::ZERO)?;
+    assert!(
+        frame
+            .visibility
+            .unwrap()
+            .mesh()
+            .unwrap()
+            .same_allocation(&initial_mesh)
+    );
+    assert!((get_hit(&edited, [2.0, -1.5, 0.0])[1] + 1.5).abs() < 0.001);
+    let extent_without_area = Extent::default();
+    edited.frame_at_current_pose(session.project(), extent_without_area, Duration::ZERO)?;
+    assert!(edited.terrain_hit(extent, [400.0, 300.0]).is_none());
+    Ok(())
+}
+
+#[test]
+fn runtime_shadow_override_restores_authored_shadows_and_preserves_lighting() -> Result<()> {
+    let project = Project::read_manifest(br#"{
+        "version":1,"title":"Shadows","default_scene":"main",
+        "scenes":[{"id":"main","title":"Main","background":[0,0,0],
+            "hdr":{"sun_intensity":1.0,"local_lights":[{
+                "name":"Lantern","position":[0,2,0],"color":[1,1,1],
+                "intensity":4,"range":10,"casts_shadows":true
+            }]},
+            "geometry":{"type":"entities","entities":[{"id":"cube","name":"Cube","visual":{"type":"cube"}}]}}]
+    }"#.as_slice())?;
+    let mut scene = SceneRenderer::authored(&project, 0)?;
+    let extent = Extent {
+        width: 640,
+        height: 360,
+    };
+    let authored = scene
+        .frame_at_current_pose(&project, extent, Duration::ZERO)?
+        .lighting
+        .unwrap()
+        .uniforms;
+    assert_eq!(authored.local_shadows.counts[0], 6);
+    let patch = SettingsPatch {
+        shadows: Some(SceneEffect::Off),
+        ..SettingsPatch::default()
+    };
+    assert!(
+        scene.apply_runtime_effects(
+            SettingsLayers {
+                launch: Some(&patch),
+                ..SettingsLayers::default()
+            }
+            .effective()
+        )
+    );
+    let frame = scene.frame_at_current_pose(&project, extent, Duration::ZERO)?;
+    let lighting = frame.lighting.unwrap();
+    lighting.validate()?;
+    assert!(!lighting.needs_directional_shadow_depth());
+    assert!(!lighting.uses_local_shadows());
+    assert_eq!(lighting.uniforms.sun, authored.sun);
+    assert_eq!(
+        lighting.uniforms.local_light_count[0],
+        authored.local_light_count[0]
+    );
+    assert_eq!(
+        lighting.uniforms.local_lights[0].color_intensity,
+        authored.local_lights[0].color_intensity
+    );
+    assert!(scene.apply_runtime_effects(SettingsLayers::default().effective()));
+    let restored = scene
+        .frame_at_current_pose(&project, extent, Duration::ZERO)?
+        .lighting
+        .unwrap();
+    assert!(restored.needs_directional_shadow_depth());
+    assert_eq!(restored.local_shadow_face_count(), 6);
+    Ok(())
+}
+
+#[test]
+fn scene_effect_preview_keeps_indexed_geometry_and_rejects_invalid_drafts() -> Result<()> {
+    let project = Project::read_manifest(
+        br#"{
+            "version":1,"title":"Preview","default_scene":"preview",
+            "scenes":[{"id":"preview","title":"Preview","background":[0,0,0],
+                "hdr":{"grade":{"saturation":0.8}},
+                "geometry":{"type":"entities","entities":[
+                    {"id":"cube","name":"Cube","visual":{"type":"cube"},
+                     "components":[{"type":"zeph/foliage-wind","version":1}]}
+                ]}}]
+        }"#
+        .as_slice(),
+    )?;
+    let authored = crate::SceneEffects::from_scene(&project.scenes[0]).unwrap();
+    let mut scene = SceneRenderer::authored(&project, 0)?;
+    let extent = Extent {
+        width: 960,
+        height: 600,
+    };
+    let time = Duration::ZERO;
+    let before = scene.frame_at_current_pose(&project, extent, time)?;
+    let resident = before
+        .visibility
+        .unwrap()
+        .resident_instances()
+        .unwrap()
+        .clone();
+    let base_grade = before.lighting.unwrap().uniforms.grade;
+    let mut draft = authored;
+    draft.grade.as_mut().unwrap().saturation = 0.25;
+    assert!(scene.set_effect_preview(authored, draft));
+    let preview = scene.frame_at_current_pose(&project, extent, time)?;
+    assert!(
+        preview
+            .visibility
+            .unwrap()
+            .resident_instances()
+            .unwrap()
+            .same_allocation(&resident)
+    );
+    assert_eq!(
+        preview.lighting.unwrap().uniforms.grade.contrast_saturation[1],
+        0.25
+    );
+    assert_eq!(project.scenes[0].grade(), authored.grade);
+
+    draft.grade.as_mut().unwrap().saturation = f32::NAN;
+    assert!(scene.set_effect_preview(authored, draft));
+    let restored = scene.frame_at_current_pose(&project, extent, time)?;
+    assert_eq!(
+        restored
+            .lighting
+            .unwrap()
+            .uniforms
+            .grade
+            .contrast_saturation,
+        base_grade.contrast_saturation
+    );
+    Ok(())
+}
 
 #[test]
 fn authored_foliage_density_changes_camera_membership_without_changing_slots() -> Result<()> {

@@ -178,7 +178,7 @@ impl SceneRenderer {
         );
         let guide_end = mesh.vertices.len() as u32;
         let textured_start = if let Some(ui) = &mut self.runtime_ui {
-            gameplay_draw::update_hud(ui, scene, character, navigation, duel)?;
+            gameplay_draw::update_hud(ui, scene, character, navigation, duel, Some(runtime))?;
             ui.append_overlay(extent, &mut mesh.vertices)?
         } else {
             mesh.vertices.len()
@@ -196,6 +196,10 @@ impl SceneRenderer {
         frame.guide_end = Some(guide_end);
         frame.textured_start = textured_start as u32;
         frame.font_blend = scene.uses_shaped_ui_font();
+        frame.font_effects = self
+            .runtime_ui
+            .as_ref()
+            .is_some_and(|ui| ui.has_text_effects());
         frame.screen_images = self
             .runtime_ui
             .as_ref()
@@ -422,6 +426,85 @@ mod tests {
                 .matrices,
             start.local_shadows.matrices
         );
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_light_anchor_moves_without_repacking_static_geometry() -> Result<()> {
+        use crate::editing::{EditCommand, EditSession};
+
+        let mut manifest: serde_json::Value = serde_json::from_slice(ATTACHED_LIGHTS)?;
+        manifest["scenes"][0]["source_mesh_coordinates"] = true.into();
+        let bytes = serde_json::to_vec(&manifest)?;
+        let mut edit = EditSession::read_manifest(bytes.as_slice())?;
+        let mut renderer = SceneRenderer::authored(edit.project(), 0)?;
+        let sample = |renderer: &mut SceneRenderer, project: &Project| -> Result<_> {
+            let frame = renderer.frame_at_current_pose(project, SIZE, Duration::ZERO)?;
+            let batch = frame.visibility.context("missing indexed mesh")?;
+            let lighting = frame.lighting.context("missing indexed lighting")?;
+            lighting.validate()?;
+            Ok((
+                batch.mesh().unwrap().clone(),
+                batch.resident_instances().unwrap().clone(),
+                lighting.uniforms,
+            ))
+        };
+        let (mesh, residents, initial) = sample(&mut renderer, edit.project())?;
+        assert_eq!(initial.local_light_count[0], 4);
+        assert_eq!(initial.local_shadows.counts[0], 8);
+        assert_light_pose(
+            &initial,
+            0,
+            Vec3::new(-3.0, 2.0, 3.0),
+            Vec3::new(-0.6, -0.8, 0.0),
+        );
+
+        let root = edit.project().scenes[0].entities().unwrap().entities[0].transform;
+        edit.begin_transaction()?;
+        assert!(renderer.begin_indexed_translation(edit.project(), &["root"])?);
+        assert!(!renderer.update_indexed_translation(edit.project())?);
+        edit.preview_transaction([EditCommand::SetEntityTransform {
+            scene: "workshop".into(),
+            entity: "root".into(),
+            transform: crate::EntityTransform {
+                translation: [5.0, 1.0, 4.0],
+                ..root
+            },
+        }])?;
+        assert!(renderer.update_indexed_translation(edit.project())?);
+        let (moved_mesh, moved_residents, moved) = sample(&mut renderer, edit.project())?;
+        assert!(moved_mesh.same_allocation(&mesh));
+        assert!(moved_residents.same_allocation(&residents));
+        assert_eq!(moved.light_matrix, initial.light_matrix);
+        assert_light_pose(
+            &moved,
+            0,
+            Vec3::new(-1.0, 1.0, 6.0),
+            Vec3::new(-0.6, -0.8, 0.0),
+        );
+        let mut rebuilt = SceneRenderer::authored(edit.project(), 0)?;
+        let (_, _, expected) = sample(&mut rebuilt, edit.project())?;
+        assert_eq!(
+            moved.local_shadows.matrices,
+            expected.local_shadows.matrices
+        );
+        edit.cancel_transaction()?;
+        assert!(renderer.finish_indexed_translation(edit.project())?);
+        let (_, still_resident, restored) = sample(&mut renderer, edit.project())?;
+        assert!(still_resident.same_allocation(&residents));
+        assert_eq!(
+            restored.local_shadows.matrices,
+            initial.local_shadows.matrices
+        );
+
+        manifest["scenes"][0]["geometry"]["editor_states"] =
+            serde_json::json!({"root":{"hidden":true}});
+        let project = Project::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
+        let (_, _, authored) = sample(&mut SceneRenderer::authored(&project, 0)?, &project)?;
+        let (_, _, play) = sample(&mut SceneRenderer::new(&project, 0)?, &project)?;
+        assert_eq!(authored.local_light_count[0], 2);
+        assert_eq!(authored.local_shadows.counts[0], 1);
+        assert_eq!(play.local_shadows.matrices, initial.local_shadows.matrices);
         Ok(())
     }
 

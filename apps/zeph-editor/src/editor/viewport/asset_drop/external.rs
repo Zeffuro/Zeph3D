@@ -1,0 +1,251 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use eframe::egui;
+
+use super::{Editor, draw_placement};
+use crate::editor::assets::{
+    DraggedAsset, ImportDestination, ImportPlacement, file_drop_target, is_model_source,
+};
+
+impl Editor {
+    pub(in crate::editor::viewport) fn interact_model_file_drop(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+    ) -> Result<bool> {
+        let Some(target) = file_drop_target(ui, response.interact_rect) else {
+            return Ok(false);
+        };
+        if self
+            .camera_monitor_bounds(response.interact_rect)
+            .is_some_and(|monitor| monitor.contains(target.point))
+        {
+            return Ok(true);
+        }
+        if !target.released {
+            let model = ui.input(|input| match input.raw.hovered_files.as_slice() {
+                [file] => file.path.as_deref().is_none_or(is_model_source),
+                _ => false,
+            });
+            let label = if self.assets.is_busy() {
+                "Wait for the current asset job"
+            } else if !self.can_place_asset() {
+                "Open an editable 3D scene to place a model"
+            } else if !model {
+                "Drop one glTF or GLB model"
+            } else {
+                "Release to import and place"
+            };
+            draw_placement(ui, response.rect, target.point, label);
+            return Ok(true);
+        }
+        let [path]: [PathBuf; 1] = target
+            .take_paths(ui.ctx())
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Drop one glTF or GLB model in the viewport"))?;
+        ensure!(
+            is_model_source(&path),
+            "Drop one glTF or GLB model in the viewport"
+        );
+        ensure!(
+            self.can_place_asset(),
+            "Open an editable 3D scene to place a model"
+        );
+        let document = self
+            .document
+            .as_ref()
+            .context("Open a project to import a model")?
+            .path()
+            .to_owned();
+        let (point, _) = self
+            .asset_drop_position(response.rect, target.point)
+            .context("No placement point under the cursor")?;
+        self.assets.start_placement_intake(
+            path,
+            ImportPlacement {
+                document,
+                scene: self.selected.clone(),
+                revision: self.session.revision(),
+                destination: ImportDestination::Model { point },
+            },
+        )?;
+        self.error = None;
+        self.status = "Importing model for viewport placement".into();
+        ui.ctx().request_repaint();
+        Ok(true)
+    }
+
+    pub(in crate::editor::viewport) fn draw_model_import_status(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+    ) {
+        if !self.assets.placing_import() {
+            return;
+        }
+        Self::draw_placement_import_status(ui, rect, "Importing model…");
+    }
+
+    pub(in crate::editor) fn draw_placement_import_status(
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        label: &str,
+    ) {
+        let painter = ui.painter().with_clip_rect(rect);
+        let text = painter.layout_no_wrap(
+            label.into(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            ui.visuals().text_color(),
+        );
+        let padding = egui::vec2(8.0, 4.0);
+        let background = egui::Rect::from_min_size(
+            rect.left_bottom() + egui::vec2(8.0, -8.0 - text.size().y - padding.y * 2.0),
+            text.size() + padding * 2.0,
+        );
+        painter.rect_filled(background, 4.0, ui.visuals().panel_fill);
+        painter.galley(background.min + padding, text, ui.visuals().text_color());
+    }
+
+    pub(in crate::editor) fn poll_assets(&mut self) -> bool {
+        self.assets.poll();
+        match self.assets.take_imported_placement() {
+            Some(Ok((placement, asset))) => match self.finish_imported_drop(placement, &asset) {
+                Ok(image) => return image,
+                Err(error) => {
+                    self.error = Some(format!("{} imported. {error:#}", asset.id));
+                }
+            },
+            Some(Err(error)) => self.error = Some(format!("Import and place: {error}")),
+            None => {}
+        }
+        false
+    }
+
+    pub(in crate::editor) fn finish_imported_drop(
+        &mut self,
+        target: ImportPlacement,
+        asset: &DraggedAsset,
+    ) -> Result<bool> {
+        let model = matches!(&target.destination, ImportDestination::Model { .. });
+        let context_changed = if model {
+            "The placement context changed. Drag the model from Assets to place it."
+        } else {
+            "The placement context changed. Drag the texture from Assets onto the UI canvas."
+        };
+        ensure!(
+            self.document.as_ref().is_some_and(
+                |doc| doc.path() == target.document && doc.root() == asset.project_root
+            ) && self.selected == target.scene
+                && self.session.revision() == target.revision,
+            context_changed
+        );
+        match target.destination {
+            ImportDestination::Model { point } => {
+                ensure!(self.can_place_asset(), context_changed);
+                self.place_asset(asset, point)?;
+                Ok(false)
+            }
+            ImportDestination::UiImage {
+                document,
+                layer,
+                layout,
+            } => {
+                ensure!(
+                    self.can_finish_canvas_image_drop(&document, layer),
+                    context_changed
+                );
+                self.add_canvas_image(document, layer, layout, asset.id.clone())?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path};
+
+    use zeph_asset::AssetId;
+    use zeph_render::editing::EditCommand;
+
+    use super::*;
+    use crate::editor::{assets::BrowserKind, document::Document, scene_entities};
+
+    #[test]
+    fn model_drop_uses_captured_point_and_rejects_stale_scene_edits() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let manifest = root.join("project.json");
+        fs::write(
+            &manifest,
+            br#"{
+            "version":1,"title":"Model placement","default_scene":"main",
+            "scenes":[
+                {"id":"main","title":"Main","background":[0,0,0],
+                 "geometry":{"type":"entities","entities":[]}},
+                {"id":"other","title":"Other","background":[0,0,0],
+                 "geometry":{"type":"entities","entities":[]}}
+            ]
+        }"#,
+        )?;
+        let id = AssetId::parse("mesh/beacon")?;
+        let asset = Path::new("assets").join(id.relative_path());
+        fs::create_dir_all(root.join(asset.parent().unwrap()))?;
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../projects/showcase")
+                .join(&asset),
+            root.join(&asset),
+        )?;
+        let (document, session) = Document::load(&manifest)?;
+        let document_path = document.path().to_owned();
+        let model = DraggedAsset {
+            id,
+            kind: BrowserKind::Mesh,
+            project_root: document.root().to_owned(),
+        };
+        let mut editor = Editor::new(&egui::Context::default(), None, document, session, root);
+        let revision = editor.session.revision();
+        let point = [3.0, 1.0, -4.0];
+        let target = |revision| ImportPlacement {
+            document: document_path.clone(),
+            scene: "main".into(),
+            revision,
+            destination: ImportDestination::Model { point },
+        };
+        editor.select("other".into());
+        assert!(
+            editor
+                .finish_imported_drop(target(revision), &model)
+                .is_err()
+        );
+        assert!(!editor.session.can_undo());
+        editor.select("main".into());
+        assert!(!editor.finish_imported_drop(target(revision), &model)?);
+        let [entity] = scene_entities(&editor.session, "main")
+            .unwrap()
+            .entities
+            .as_slice()
+        else {
+            anyhow::bail!("Expected a single placed entity");
+        };
+        assert_eq!(entity.transform.translation, point);
+        assert_eq!(editor.entities.selected(), Some(entity.id.as_str()));
+        assert!(
+            editor
+                .finish_imported_drop(target(revision), &model)
+                .is_err()
+        );
+        editor.apply_edit(EditCommand::Undo {})?;
+        assert!(
+            scene_entities(&editor.session, "main")
+                .unwrap()
+                .entities
+                .is_empty()
+        );
+        assert!(!editor.session.can_undo());
+        assert!(root.join(asset).is_file());
+        Ok(())
+    }
+}

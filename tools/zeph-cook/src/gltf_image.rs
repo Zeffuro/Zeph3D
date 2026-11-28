@@ -1,14 +1,11 @@
-use std::{borrow::Cow, io::Cursor};
+use std::borrow::Cow;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{
-    DynamicImage, ImageDecoder, ImageFormat, Limits, RgbaImage,
-    codecs::{jpeg::JpegDecoder, png::PngDecoder},
-};
-use zeph_asset::{MAX_FILE_BYTES, MAX_TEXTURE_DIMENSION};
+use image::{ImageFormat, RgbaImage};
+use zeph_asset::gltf_source::GltfInput;
 
-use crate::{gltf_source::SourceDocument, rgba_ktx};
+use crate::{gltf_source::SourceDocument, image_source};
 
 pub fn decode(
     source: &mut SourceDocument,
@@ -40,7 +37,7 @@ pub fn decode(
             (Cow::Owned(bytes), Some(embedded_mime))
         }
         (Some(uri), None) => {
-            let (bytes, dependency) = source.external.read(uri, "image", index)?;
+            let (bytes, dependency) = source.external.read(uri, GltfInput::Image(index))?;
             source.dependencies.push(dependency);
             (Cow::Owned(bytes), mime)
         }
@@ -57,53 +54,15 @@ pub fn decode(
     *remaining_source_bytes = remaining_source_bytes
         .checked_sub(bytes.len())
         .context("total glTF image source bytes exceed the size limit")?;
-    let format = match bytes.as_ref() {
-        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => ImageFormat::Png,
-        [0xff, 0xd8, 0xff, ..] => ImageFormat::Jpeg,
-        _ => bail!("glTF image is missing a PNG or JPEG signature"),
-    };
+    let format =
+        image_source::format(&bytes).context("glTF image is missing a PNG or JPEG signature")?;
     if let Some(mime) = mime {
         ensure!(
             format == mime_format(mime)?,
             "glTF image bytes do not match its MIME type"
         );
     }
-
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_TEXTURE_DIMENSION);
-    limits.max_image_height = Some(MAX_TEXTURE_DIMENSION);
-    limits.max_alloc = Some(2 * MAX_FILE_BYTES as u64);
-    let file = Cursor::new(bytes.as_ref());
-    match format {
-        ImageFormat::Png => {
-            let decoder = PngDecoder::with_limits(file, limits.clone())
-                .context("read glTF PNG header or dimensions")?;
-            decode_pixels(decoder, limits, texture_budget)
-        }
-        ImageFormat::Jpeg => {
-            let decoder = JpegDecoder::new(file).context("read glTF JPEG header")?;
-            decode_pixels(decoder, limits, texture_budget)
-        }
-        _ => unreachable!(),
-    }
-}
-
-fn decode_pixels(
-    mut decoder: impl ImageDecoder,
-    mut limits: Limits,
-    texture_budget: usize,
-) -> Result<RgbaImage> {
-    let (width, height) = decoder.dimensions();
-    limits
-        .check_dimensions(width, height)
-        .context("glTF image dimensions exceed the texture limit")?;
-    rgba_ktx::check_size(width, height, texture_budget)?;
-    limits
-        .reserve(decoder.total_bytes())
-        .context("glTF image pixels exceed the decode budget")?;
-    decoder.set_limits(limits)?;
-    let pixels = DynamicImage::from_decoder(decoder).context("decode glTF image pixels")?;
-    Ok(pixels.into_rgba8())
+    image_source::decode(&bytes, format, texture_budget, "glTF")
 }
 
 fn mime_format(mime: &str) -> Result<ImageFormat> {

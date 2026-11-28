@@ -22,19 +22,9 @@ pub(super) fn package(
     mut on_poll: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let before = integrity::scan(root, None, &mut on_poll)?;
-    player(executable, &mut on_poll)?;
+    player(executable, "--check-project", &mut on_poll)?;
     integrity::scan(root, Some(before), &mut on_poll)?;
     Ok(())
-}
-
-#[cfg(not(windows))]
-pub(super) fn install(stage: &Path, output: &Path) -> io::Result<()> {
-    zeph_fs::install_directory(stage, output)
-}
-
-#[cfg(windows)]
-pub(super) fn install(stage: &Path, output: &Path) -> io::Result<()> {
-    retry_move(output, false, || zeph_fs::install_directory(stage, output))
 }
 
 #[cfg(not(windows))]
@@ -44,17 +34,13 @@ pub(super) fn exchange(stage: &Path, output: &Path, scratch: &Path) -> io::Resul
 
 #[cfg(windows)]
 pub(super) fn exchange(stage: &Path, output: &Path, scratch: &Path) -> io::Result<()> {
-    retry_move(output, true, || {
+    retry_exchange(output, || {
         zeph_fs::exchange_directories(stage, output, scratch)
     })
 }
 
 #[cfg(windows)]
-fn retry_move(
-    output: &Path,
-    output_exists: bool,
-    mut operation: impl FnMut() -> io::Result<()>,
-) -> io::Result<()> {
+fn retry_exchange(output: &Path, mut operation: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(400);
     loop {
         match operation() {
@@ -62,9 +48,7 @@ fn retry_move(
             Err(error)
                 if matches!(error.raw_os_error(), Some(5 | 32 | 33))
                     && Instant::now() < deadline
-                    && output
-                        .try_exists()
-                        .is_ok_and(|exists| exists == output_exists) =>
+                    && output.try_exists().is_ok_and(|exists| exists) =>
             {
                 thread::sleep(POLL_INTERVAL);
             }
@@ -73,7 +57,20 @@ fn retry_move(
     }
 }
 
-fn player(executable: &Path, mut on_poll: impl FnMut() -> Result<()>) -> Result<()> {
+pub(super) fn streamline_abi(executable: &Path) -> Result<()> {
+    let executable = executable
+        .canonicalize()
+        .context("Locate the player for the NVIDIA ABI check")?;
+    let command = format!("--check-streamline-abi={}", zeph_streamline::BRIDGE_ABI);
+    player(&executable, &command, || Ok(()))
+        .context("Use the player from the same Zeph3D tool build as the NVIDIA bridge")
+}
+
+fn player(
+    executable: &Path,
+    argument: &str,
+    mut on_poll: impl FnMut() -> Result<()>,
+) -> Result<()> {
     let work = tempfile::Builder::new()
         .prefix(".zeph-pack-check-")
         .tempdir()
@@ -82,7 +79,7 @@ fn player(executable: &Path, mut on_poll: impl FnMut() -> Result<()>) -> Result<
         tempfile::tempfile_in(work.path()).context("capture player check diagnostics")?;
     let mut command = Command::new(executable);
     command
-        .arg("--check-project")
+        .arg(argument)
         .current_dir(work.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -158,7 +155,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checked_install_waits_for_a_directory_handle_to_close() -> Result<()> {
+    fn directory_install_waits_for_a_directory_handle_to_close() -> Result<()> {
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         let root = tempfile::tempdir()?;
         let stage = root.path().join("stage");
@@ -170,18 +167,18 @@ mod tests {
             .share_mode(0)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(&stage)?;
-        assert!(zeph_fs::install_directory(&stage, &output).is_err());
+        assert!(zeph_fs::rename_no_replace(&stage, &output).is_err());
         thread::scope(|scope| {
             scope.spawn(move || {
                 thread::sleep(Duration::from_millis(60));
                 drop(handle);
             });
-            install(&stage, &output)
+            zeph_fs::install_directory(&stage, &output)
         })?;
         assert_eq!(fs::read_to_string(output.join("marker"))?, "verified");
         assert!(!stage.exists());
         fs::create_dir(&stage)?;
-        assert!(install(&stage, &output).is_err());
+        assert!(zeph_fs::install_directory(&stage, &output).is_err());
         assert!(stage.exists());
         assert_eq!(fs::read_to_string(output.join("marker"))?, "verified");
         Ok(())

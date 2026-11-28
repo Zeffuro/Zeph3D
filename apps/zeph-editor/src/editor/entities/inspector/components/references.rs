@@ -1,23 +1,29 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
 use eframe::egui;
 use zeph_asset::AssetId;
+use zeph_render::{Entity, script_properties::ScriptAssetKind};
 
-use crate::editor::assets::AssetPicker;
+use crate::editor::{
+    assets::{AssetBrowser, AssetPicker, BrowserKind},
+    entities::DraggedEntity,
+};
 
 use super::super::SelectionView;
 
+#[derive(Clone, Copy)]
 pub(super) enum ReferenceSource<'a> {
-    Asset {
-        namespace: &'static str,
-        meshes: &'a Arc<[AssetId]>,
-    },
+    Mesh(&'a Arc<[AssetId]>),
+    Runtime(&'a Arc<[AssetId]>, BrowserKind),
+    UnavailableAsset,
     Entity(&'a SelectionView<'a>),
 }
 
 #[derive(Default)]
 pub(super) struct ReferencePicker {
     mesh_picker: AssetPicker,
+    script_picker: AssetPicker,
+    script_asset_picker: AssetPicker,
     indexed_meshes: Arc<[AssetId]>,
     mesh_catalog: Arc<[AssetId]>,
     entity_query: String,
@@ -30,31 +36,164 @@ impl ReferencePicker {
         label: &str,
         active: Option<&str>,
         source: ReferenceSource<'_>,
+        project: Option<&Path>,
+        field_label: Option<egui::Id>,
     ) -> Option<String> {
         let enabled = ui.is_enabled();
-        egui::ComboBox::from_id_salt("reference")
-            .selected_text(label)
-            .truncate()
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show_ui(ui, |ui| {
-                if !enabled {
-                    ui.close();
-                    return None;
+        let field = combo(ui, label, field_label.is_some()).show_ui(ui, |ui| {
+            if !enabled {
+                ui.close();
+                return None;
+            }
+            match source {
+                ReferenceSource::Mesh(meshes) => self.choose_mesh(ui, meshes, active),
+                ReferenceSource::Runtime(ids, kind) => {
+                    let active = active.and_then(|id| AssetId::parse(id).ok());
+                    self.script_picker
+                        .choose(ui, ids, active.as_ref(), kind.label())
+                        .map(String::from)
                 }
-                match source {
-                    ReferenceSource::Asset {
-                        namespace: "mesh",
-                        meshes,
-                    } => self.choose_mesh(ui, meshes, active),
-                    ReferenceSource::Asset { .. } => {
-                        ui.weak("No assets available for this field");
-                        None
+                ReferenceSource::UnavailableAsset => {
+                    ui.weak("No assets available for this field");
+                    None
+                }
+                ReferenceSource::Entity(selection) => {
+                    let excluded: HashSet<_> = selection
+                        .entities
+                        .iter()
+                        .map(|entity| entity.id.as_str())
+                        .collect();
+                    self.choose_entity(ui, &selection.authored.entities, active, |entity| {
+                        !excluded.contains(entity.id.as_str())
+                    })
+                }
+            }
+        });
+        let mut response = field.response;
+        if let Some(field_label) = field_label {
+            response = response.labelled_by(field_label).on_hover_text(label);
+        }
+        let dropped = AssetPicker::drop_on(ui, &response, project, |drop| {
+            Some(drop.id.as_str()) != active
+                && match source {
+                    ReferenceSource::Mesh(ids) => {
+                        drop.kind == BrowserKind::Mesh && ids.contains(&drop.id)
                     }
-                    ReferenceSource::Entity(selection) => self.choose_entity(ui, selection, active),
+                    ReferenceSource::Runtime(ids, kind) => {
+                        drop.kind == kind && ids.contains(&drop.id)
+                    }
+                    _ => false,
                 }
-            })
-            .inner
-            .flatten()
+        });
+        dropped.map(String::from).or_else(|| field.inner.flatten())
+    }
+
+    pub(super) fn script_entity(
+        &mut self,
+        ui: &mut egui::Ui,
+        selection: &SelectionView<'_>,
+        active: Option<&str>,
+        field_label: egui::Id,
+    ) -> Option<Option<String>> {
+        let entities = &selection.authored.entities;
+        let current = active.and_then(|id| selection.entity(id));
+        let label = match (current, active) {
+            (Some(entity), _) => entity_label(entity),
+            (None, Some(id)) => format!("Missing ({id})"),
+            (None, None) => "Unset".to_owned(),
+        };
+        let mut text = egui::RichText::new(&label);
+        if current.is_none() && active.is_some() {
+            text = text.color(ui.visuals().warn_fg_color);
+        }
+        let enabled = ui.is_enabled();
+        let field = combo(ui, text, true).show_ui(ui, |ui| {
+            if !enabled {
+                ui.close();
+                return None;
+            }
+            if ui.selectable_label(active.is_none(), "Unset").clicked() {
+                ui.close();
+                return active.is_some().then_some(None);
+            }
+            self.choose_entity(ui, entities, active, |_| true).map(Some)
+        });
+        let response = field
+            .response
+            .labelled_by(field_label)
+            .on_hover_text(&label);
+        if response.enabled()
+            && let Some(target) = response.dnd_hover_payload::<DraggedEntity>()
+            && Arc::ptr_eq(&target.scope, &selection.entity_drag_scope)
+            && target.scene == selection.scene
+            && active != Some(target.id.as_str())
+            && selection.entity(&target.id).is_some()
+        {
+            ui.painter().rect_stroke(
+                response.rect,
+                ui.visuals().widgets.active.corner_radius,
+                egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
+                egui::StrokeKind::Inside,
+            );
+            if response.dnd_release_payload::<DraggedEntity>().is_some() {
+                return Some(Some(target.id.clone()));
+            }
+        }
+        field.inner.flatten()
+    }
+
+    pub(super) fn script_asset(
+        &mut self,
+        ui: &mut egui::Ui,
+        assets: &AssetBrowser,
+        project: Option<&Path>,
+        kind: ScriptAssetKind,
+        active: Option<&AssetId>,
+        field_label: egui::Id,
+    ) -> Option<Option<AssetId>> {
+        let catalog = assets.script_reference_assets(kind);
+        let browser_kind = BrowserKind::from(kind);
+        let (label, missing) = match active {
+            Some(id) if catalog.binary_search(id).is_err() => (format!("Missing ({id})"), true),
+            Some(id) => (id.as_str().to_owned(), false),
+            None => ("Unset".to_owned(), false),
+        };
+        let mut text = egui::RichText::new(&label);
+        if missing {
+            text = text.color(ui.visuals().warn_fg_color);
+        }
+        let enabled = ui.is_enabled();
+        let field = combo(ui, text, true).show_ui(ui, |ui| {
+            if !enabled {
+                ui.close();
+                return None;
+            }
+            if ui.selectable_label(active.is_none(), "Unset").clicked() {
+                ui.close();
+                return active.is_some().then_some(None);
+            }
+            let search = match kind {
+                ScriptAssetKind::Mesh => "meshes",
+                ScriptAssetKind::Texture => "textures",
+                ScriptAssetKind::Animation => "animations",
+                ScriptAssetKind::Environment => "HDR environments",
+                ScriptAssetKind::Font => "fonts",
+                ScriptAssetKind::Audio => "audio assets",
+            };
+            self.script_asset_picker
+                .choose(ui, catalog, active, search)
+                .map(Some)
+        });
+        let response = field
+            .response
+            .labelled_by(field_label)
+            .on_hover_text(&label);
+        let dropped = AssetPicker::drop_on(ui, &response, project, |drop| {
+            drop.kind == browser_kind
+                && Some(&drop.id) != active
+                && catalog.binary_search(&drop.id).is_ok()
+        });
+        dropped.map(Some).or_else(|| field.inner.flatten())
     }
 
     fn choose_mesh(
@@ -81,8 +220,9 @@ impl ReferencePicker {
     fn choose_entity(
         &mut self,
         ui: &mut egui::Ui,
-        selection: &SelectionView<'_>,
+        entities: &[Entity],
         active: Option<&str>,
+        eligible: impl Fn(&Entity) -> bool,
     ) -> Option<String> {
         let query_changed = ui
             .add(
@@ -92,17 +232,10 @@ impl ReferencePicker {
             )
             .changed();
         let query = self.entity_query.trim().to_ascii_lowercase();
-        let excluded: HashSet<_> = selection
-            .entities
-            .iter()
-            .map(|entity| entity.id.as_str())
-            .collect();
-        let candidates: Vec<_> = selection
-            .authored
-            .entities
+        let candidates: Vec<_> = entities
             .iter()
             .filter(|entity| {
-                !excluded.contains(entity.id.as_str())
+                eligible(entity)
                     && (query.is_empty()
                         || entity.id.to_ascii_lowercase().contains(&query)
                         || entity.name.to_ascii_lowercase().contains(&query))
@@ -123,7 +256,7 @@ impl ReferencePicker {
         rows.show_rows(ui, row_height, candidates.len(), |ui, visible| {
             for entity in &candidates[visible] {
                 let id = entity.id.as_str();
-                let label = format!("{} · {id}", entity.name);
+                let label = entity_label(entity);
                 let current = active == Some(id);
                 if ui
                     .add_sized(
@@ -140,4 +273,20 @@ impl ReferencePicker {
         });
         chosen
     }
+}
+
+fn combo(ui: &egui::Ui, label: impl Into<egui::WidgetText>, fill: bool) -> egui::ComboBox {
+    let combo = egui::ComboBox::from_id_salt("reference")
+        .selected_text(label)
+        .truncate()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if fill {
+        combo.width(ui.available_width())
+    } else {
+        combo
+    }
+}
+
+fn entity_label(entity: &Entity) -> String {
+    format!("{} ({})", entity.name, entity.id)
 }

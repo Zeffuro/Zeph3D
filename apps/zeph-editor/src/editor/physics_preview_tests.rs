@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use zeph_render::ConstraintMotion;
+use zeph_render::{ColliderFilter, ConstraintMotion, PhysicsCollider};
 
 use super::*;
 
@@ -32,6 +32,14 @@ fn physics_edits_and_history_rebuild_the_preview_at_its_current_tick() -> Result
             scene: "lab".into(),
             body: 1,
             collider: PhysicsCollider::Ball { radius: 0.3 },
+        },
+        EditCommand::SetColliderFilter {
+            scene: "lab".into(),
+            body: 1,
+            filter: ColliderFilter {
+                sensor: true,
+                ..ColliderFilter::default()
+            },
         },
         EditCommand::SetPhysicsHinges {
             scene: "lab".into(),
@@ -82,6 +90,65 @@ fn unchanged_physics_keeps_the_current_preview() -> Result<()> {
     ] {
         editor.apply_edit(edit)?;
         assert!(editor.restart_preview.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn background_physics_edits_and_history_keep_the_active_preview() -> Result<()> {
+    let mut editor = editor()?;
+    editor.apply_edit(EditCommand::CreateScene {
+        id: "editing".into(),
+        title: "Editing".into(),
+    })?;
+    editor.restart_preview = None;
+    for edit in [
+        EditCommand::SetPhysicsCollider {
+            scene: "lab".into(),
+            body: 1,
+            collider: PhysicsCollider::Ball { radius: 0.3 },
+        },
+        EditCommand::Undo {},
+        EditCommand::Redo {},
+    ] {
+        editor.apply_edit(edit)?;
+        assert_eq!(editor.selected, "editing");
+        assert!(editor.restart_preview.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn lighting_preview_reacts_only_to_committed_active_scene_changes() -> Result<()> {
+    let mut editor = editor()?;
+    editor.apply_edit(EditCommand::CreateScene {
+        id: "lighting".into(),
+        title: "Lighting".into(),
+    })?;
+    editor.restart_preview = None;
+    let hdr = |sun_intensity| EditCommand::SetEntityHdr {
+        scene: "lighting".into(),
+        hdr: Some(Box::new(HdrSettings {
+            sun_intensity,
+            ..Default::default()
+        })),
+    };
+    editor.apply_edit(hdr(1.0))?;
+    assert!(matches!(
+        editor.restart_preview.take(),
+        Some(PreviewRestart::PreserveTick)
+    ));
+    let revision = editor.session.revision();
+    editor.apply_edit(hdr(1.0))?;
+    assert!(editor.apply_edit(hdr(-1.0)).is_err());
+    assert_eq!(editor.session.revision(), revision);
+    assert!(editor.restart_preview.is_none());
+    for edit in [EditCommand::Undo {}, EditCommand::Redo {}] {
+        editor.apply_edit(edit)?;
+        assert!(matches!(
+            editor.restart_preview.take(),
+            Some(PreviewRestart::PreserveTick)
+        ));
     }
     Ok(())
 }
