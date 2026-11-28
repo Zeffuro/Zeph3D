@@ -98,7 +98,7 @@ impl Setup {
             self.acquisition(ui, config, platform && editable && enabled);
         });
         command.or_else(|| {
-            choose_quality.then(|| EditCommand::SetProjectSettings {
+            choose_quality.then_some(EditCommand::SetProjectSettings {
                 settings: zeph_render::settings::SettingsPatch {
                     upscaling: Some(Upscaling::DlssQuality),
                     ..*defaults
@@ -139,8 +139,7 @@ impl Setup {
             ui.weak("Setup is available in the Windows x64 editor.");
         }
         ui.label("Acquire developer files only where authorized by your studio and NVIDIA's terms. Public Zeph3D tool downloads omit the NVIDIA files.");
-        if self.job.is_some() {
-            let job = self.job.as_ref().unwrap();
+        if let Some(job) = &self.job {
             if ui.button("Cancel").clicked() {
                 job.cancel.store(true, Relaxed);
             }

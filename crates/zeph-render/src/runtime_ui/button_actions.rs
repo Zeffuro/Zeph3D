@@ -53,7 +53,7 @@ impl WidgetUiOperation {
             valid_script_widget_name(target),
             "invalid widget name {target:?}"
         );
-        Ok(AssetId::parse(format!("widget/{}/{target}", self.id()))?)
+        AssetId::parse(format!("widget/{}/{target}", self.id()))
     }
 
     fn update(self, state: &mut UiWidgetState) {
@@ -96,7 +96,7 @@ impl<'a> UiButtonAction<'a> {
             valid_script_widget_name(name),
             "invalid UI signal name {name:?}"
         );
-        Ok(AssetId::parse(format!("ui-signal/{name}"))?)
+        AssetId::parse(format!("ui-signal/{name}"))
     }
 
     pub(super) fn dispatch(self, runtime: &mut Runtime) -> Result<bool> {

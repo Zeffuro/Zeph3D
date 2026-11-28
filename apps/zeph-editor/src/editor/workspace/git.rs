@@ -168,7 +168,7 @@ pub(super) fn snapshot(root: &Path, cancel: &AtomicBool) -> Result<Option<Snapsh
     let unchanged = changes::head(&git)? == head
         && branch_ref
             .as_ref()
-            .is_none_or(|name| display(name["refs/heads/".len()..].as_bytes()) == branch)
+            .is_none_or(|name| display(&name.as_bytes()["refs/heads/".len()..]) == branch)
         && !files.iter().any(|file| file.conflicted);
     let branch = branch_ref.as_ref().map(|_| branch);
     let review = branch_ref

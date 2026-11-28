@@ -9,6 +9,10 @@ use crate::editor::workbench_inspector::property_row;
 
 use super::{AssetPicker, inspector::WidgetInputs, typography};
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Text style controls use document styles, project fonts and mutable inspector state"
+)]
 pub(super) fn controls(
     ui: &mut egui::Ui,
     scene: &Scene,

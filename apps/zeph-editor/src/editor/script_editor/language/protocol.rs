@@ -193,7 +193,7 @@ pub(super) fn tokens(source: &Source<'_>, legend: &[String], response: Value) ->
     };
     let mut spans = Vec::new();
     let (mut line, mut units, mut offset) = (0usize, 0usize, 0usize);
-    for token in data.chunks_exact(5) {
+    for token in data.as_chunks::<5>().0 {
         let Some([line_delta, start_delta, length, kind]) = token_values(token) else {
             break;
         };

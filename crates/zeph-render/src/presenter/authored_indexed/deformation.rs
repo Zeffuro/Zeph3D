@@ -22,6 +22,10 @@ pub(in crate::presenter) struct Deformation {
     singleton: Option<Singleton>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the singleton payload inline during repeated viewport transforms"
+)]
 enum Update {
     Singleton(SingletonUpdate),
     Repack(Box<AuthoredIndexed>),

@@ -671,8 +671,10 @@ fn layout_tokens(
     color_brackets: bool,
     header_start: usize,
 ) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.keep_trailing_whitespace = true;
+    let mut job = egui::text::LayoutJob {
+        keep_trailing_whitespace: true,
+        ..Default::default()
+    };
     let base = ui.visuals().text_color();
     let font_id = TextStyle::Monospace.resolve(ui.style());
     if source.is_empty() {

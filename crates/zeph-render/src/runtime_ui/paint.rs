@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use zeph_rhi::{MAX_VERTICES, Vertex};
 use zeph_ui::{
-    Document, ImageFit, Layer, MAX_ENTRY_BYTES, Node, Rect, Rows, ScrollPanel, TextView, Ui,
+    ChoiceRows, Document, ImageFit, Layer, MAX_ENTRY_BYTES, Node, Rect, ScrollPanel, TextView, Ui,
     Widget, WidgetId,
 };
 
@@ -254,7 +254,6 @@ pub(super) fn append(
                         depth_step,
                         item.enabled,
                         ui.focus() == Some(item.id),
-                        |choice| &choice.label,
                     )?;
                 }
                 continue;
@@ -448,15 +447,14 @@ impl Batch<'_> {
         self.quad(handle, clip, depth + step * 0.5, MUTED, None)
     }
 
-    fn choices<T>(
+    fn choices(
         &mut self,
-        rows: Rows<'_, T>,
+        rows: ChoiceRows<'_>,
         scale: f32,
         depth: f32,
         step: f32,
         enabled: bool,
         focused: bool,
-        caption: impl Fn(&T) -> &str,
     ) -> Result<()> {
         let viewport = rows.bounds;
         let scrolling = rows.visible.len() < rows.total;
@@ -480,7 +478,7 @@ impl Batch<'_> {
                 rect.min[1] + (fill.size()[1] - size) * 0.5,
             ];
             self.text(
-                caption(choice),
+                &choice.label,
                 origin,
                 size,
                 fill.intersect(viewport),

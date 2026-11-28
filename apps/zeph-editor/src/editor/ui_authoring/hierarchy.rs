@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_render::editing::{EditSession, RuntimeUiEdit, SiblingPlacement};
-use zeph_render::{Project, Scene};
 use zeph_ui::{Document, Layer, Node, WidgetId};
 
 use super::{
@@ -21,23 +20,11 @@ mod tests;
 
 pub(super) fn show(
     ui: &mut egui::Ui,
-    document_id: &AssetId,
-    document: &Document,
+    creation: WidgetCreation<'_>,
     selected: Option<WidgetId>,
     layer: Layer,
-    scene: &Scene,
-    textures: &[AssetId],
-    project: &Project,
 ) -> Option<PanelAction> {
-    let mut widgets = Widgets::new(
-        document_id,
-        document,
-        selected,
-        layer,
-        scene,
-        textures,
-        project,
-    );
+    let mut widgets = Widgets::new(creation, selected, layer);
     widgets.rebuild(ui, "");
     (0..widgets.len()).find_map(|index| widgets.show_row(ui, index))
 }
@@ -51,15 +38,17 @@ pub(in crate::editor) fn for_scene<'a>(
 ) -> Option<Widgets<'a>> {
     let (scene, id, document) = attached_document(session, scene)?;
     Some(Widgets::new(
-        id,
-        document,
+        WidgetCreation {
+            scene,
+            document,
+            document_id: id,
+            project: session.project(),
+            textures,
+        },
         selected
             .filter(|selected| selected.document == *id)
             .map(|selected| selected.widget),
         page.unwrap_or_else(|| scene_startup_page(scene, document)),
-        scene,
-        textures,
-        session.project(),
     ))
 }
 
@@ -129,7 +118,6 @@ impl Editor {
 }
 
 pub(in crate::editor) struct Widgets<'a> {
-    document_id: &'a AssetId,
     creation: WidgetCreation<'a>,
     children: BTreeMap<Option<WidgetId>, Vec<&'a Node>>,
     rows: Vec<WidgetRow<'a>>,
@@ -146,30 +134,15 @@ struct WidgetRow<'a> {
 }
 
 impl<'a> Widgets<'a> {
-    fn new(
-        document_id: &'a AssetId,
-        document: &'a Document,
-        selected: Option<WidgetId>,
-        layer: Layer,
-        scene: &'a Scene,
-        textures: &'a [AssetId],
-        project: &'a Project,
-    ) -> Self {
+    fn new(creation: WidgetCreation<'a>, selected: Option<WidgetId>, layer: Layer) -> Self {
         let mut children = BTreeMap::<_, Vec<_>>::new();
-        for node in &document.nodes {
+        for node in &creation.document.nodes {
             if node.parent.is_some() || node.layer.unwrap_or_default() == layer {
                 children.entry(node.parent).or_default().push(node);
             }
         }
         Self {
-            document_id,
-            creation: WidgetCreation {
-                scene,
-                document,
-                document_id,
-                project,
-                textures,
-            },
+            creation,
             children,
             rows: Vec::new(),
             selected,
@@ -183,7 +156,7 @@ impl<'a> Widgets<'a> {
         self.disclosure = ui.make_persistent_id((
             "scene-widget-disclosure",
             &self.creation.scene.id,
-            self.document_id.as_str(),
+            self.creation.document_id.as_str(),
         ));
         self.rows.clear();
         let filter = filter.trim().to_lowercase();
@@ -291,11 +264,11 @@ impl<'a> Widgets<'a> {
         let linked = self
             .creation
             .project
-            .linked_ui_component(self.document_id, node.id);
+            .linked_ui_component(self.creation.document_id, node.id);
         let source = self
             .creation
             .project
-            .ui_component_source(self.document_id, node.id);
+            .ui_component_source(self.creation.document_id, node.id);
         let response = ui
             .push_id(disclosure, |ui| {
                 ui.horizontal(|ui| {
@@ -338,7 +311,7 @@ impl<'a> Widgets<'a> {
         }
         if response.drag_started_by(egui::PointerButton::Primary) {
             response.dnd_set_drag_payload(WidgetSelection {
-                document: self.document_id.clone(),
+                document: self.creation.document_id.clone(),
                 widget: node.id,
             });
         }
@@ -348,7 +321,7 @@ impl<'a> Widgets<'a> {
                 reorder_drop(
                     ui,
                     &response,
-                    self.document_id,
+                    self.creation.document_id,
                     self.creation.document,
                     node,
                 )

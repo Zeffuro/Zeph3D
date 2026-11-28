@@ -18,6 +18,10 @@ use super::{
 mod tests;
 
 impl Authoring {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The panel keeps document, project and inspector placement inputs explicit"
+    )]
     pub(super) fn panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -165,32 +169,29 @@ impl Authoring {
         );
         ui.separator();
         let selected = self.selection.as_ref().map(|selection| selection.widget);
+        let creation = WidgetCreation {
+            scene,
+            document_id,
+            document,
+            textures,
+            project,
+        };
         if self.settings.is_none()
-            && let Some(action) = add_widget(
+            && let Some(action) = creation.menu(
                 ui,
-                scene,
-                document_id,
-                document,
-                textures,
-                project,
                 layer,
-                selected,
+                document.nodes.iter().find(|node| Some(node.id) == selected),
             )
         {
             return Some(action);
         }
-        hierarchy::show(
-            ui,
-            document_id,
-            document,
-            selected,
-            layer,
-            scene,
-            textures,
-            project,
-        )
+        hierarchy::show(ui, creation, selected, layer)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The property view takes the selected widget and its editor document and assets"
+    )]
     fn widget_properties(
         &mut self,
         ui: &mut egui::Ui,
@@ -515,27 +516,6 @@ fn component_actions(
     })
     .inner
     .flatten()
-}
-
-fn add_widget(
-    ui: &mut egui::Ui,
-    scene: &Scene,
-    document_id: &AssetId,
-    document: &Document,
-    textures: &Arc<[AssetId]>,
-    project: &Project,
-    page: Layer,
-    selected: Option<WidgetId>,
-) -> Option<PanelAction> {
-    let current = document.nodes.iter().find(|node| Some(node.id) == selected);
-    WidgetCreation {
-        scene,
-        document,
-        document_id,
-        project,
-        textures,
-    }
-    .menu(ui, page, current)
 }
 
 pub(super) struct WidgetCreation<'a> {

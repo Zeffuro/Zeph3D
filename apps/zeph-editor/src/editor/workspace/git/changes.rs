@@ -122,7 +122,7 @@ fn unstage_paths<'a>(git: &mut Git<'_>, paths: impl IntoIterator<Item = &'a [u8]
     spec.rewind()?;
     git.disable_filters()?;
     let mut command = git.query();
-    if let Some(head) = head(&git)? {
+    if let Some(head) = head(git)? {
         command.args(["reset", "--no-refresh", "--quiet", &head]);
     } else {
         command.args(["rm", "--cached", "--quiet", "--force", "--ignore-unmatch"]);

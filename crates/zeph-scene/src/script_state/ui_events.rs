@@ -62,10 +62,20 @@ impl Runtime {
     }
 }
 
-#[cfg(all(test, any(feature = "luau", feature = "wasm")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn ui_activations_cannot_be_enabled_after_a_fixed_update() -> Result<()> {
+        let mut runtime = Runtime::default();
+        let timing = runtime.advance_current_pose(std::time::Duration::from_millis(100))?;
+        assert!(timing.time.tick > 0);
+        assert!(runtime.enable_ui_activations().is_err());
+        Ok(())
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
     #[test]
     fn ui_signal_events_are_ordered_bounded_and_shared_for_one_tick() -> Result<()> {
         let mut runtime = Runtime::default();

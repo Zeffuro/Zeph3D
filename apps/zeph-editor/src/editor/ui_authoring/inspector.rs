@@ -201,6 +201,10 @@ impl Sections<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The widget inspector keeps editable inputs and caller-provided controls separate"
+)]
 pub(super) fn widget(
     ui: &mut egui::Ui,
     document: &Document,

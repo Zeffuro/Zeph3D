@@ -81,6 +81,10 @@ impl CameraMonitor {
         self.delay(Instant::now()) == Some(Duration::ZERO)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The camera monitor borrows the renderer, scene and viewport inputs separately"
+    )]
     pub fn render(
         &mut self,
         state: &egui_wgpu::RenderState,
@@ -99,6 +103,10 @@ impl CameraMonitor {
         self.error = result.err().map(|error| format!("{error:#}"));
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Drawing uses the same transient inputs as the camera monitor render call"
+    )]
     fn draw(
         &mut self,
         state: &egui_wgpu::RenderState,

@@ -70,7 +70,7 @@ fn imported_image_placement_requires_the_captured_page() -> Result<()> {
         destination: ImportDestination::UiImage {
             document: id.clone(),
             layer,
-            layout: layout.clone(),
+            layout,
         },
     };
     editor.set_ui_preview(Some(PreviewSettings {

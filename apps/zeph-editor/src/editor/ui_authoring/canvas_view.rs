@@ -153,6 +153,61 @@ impl CanvasView {
     }
 }
 
+impl Editor {
+    pub(in crate::editor) fn render_ui_design_canvas(&mut self, ui: &mut egui::Ui) {
+        let Some(texture) = self
+            .preview
+            .as_ref()
+            .filter(|_| self.preview_ready)
+            .map(|preview| preview.texture_id())
+        else {
+            self.ui_authoring.canvas_view.pan_pointer = None;
+            self.cancel_ui_canvas_drag();
+            ui.centered_and_justified(|ui| ui.weak("UI preview unavailable"));
+            return;
+        };
+        let extent = self.preview_extent();
+        let pixels = egui::vec2(extent.width as f32, extent.height as f32);
+        let (workspace, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        if !workspace.is_positive() {
+            self.ui_authoring.canvas_view.pan_pointer = None;
+            self.cancel_ui_canvas_drag();
+            return;
+        }
+        let view = &mut self.ui_authoring.canvas_view;
+        let accepts_pointer = view.accepts_pointer(ui);
+        if accepts_pointer && self.ui_authoring.canvas_drag.is_none() {
+            view.navigate(ui, &response);
+        }
+        let canvas = view.rect(workspace, pixels);
+        ui.scope(|ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(workspace));
+            egui::Image::new((texture, canvas.size())).paint_at(ui, canvas);
+            if self.assets.placing_image_import() {
+                Self::draw_placement_import_status(
+                    ui,
+                    canvas.intersect(ui.clip_rect()),
+                    "Importing image…",
+                );
+            }
+            if self.preview_pending {
+                self.cancel_ui_canvas_drag();
+                return;
+            }
+            self.draw_ui_guides(ui, canvas);
+            if !accepts_pointer {
+                self.cancel_ui_canvas_drag();
+                return;
+            }
+            if let Err(error) = self.interact_ui_canvas(ui, &response, canvas) {
+                self.cancel_ui_canvas_drag();
+                self.error = Some(format!("UI Canvas: {error:#}"));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,60 +288,5 @@ mod tests {
             press(egui::PointerButton::Primary, false, end),
         ]);
         assert_eq!(frame(vec![press(PAN, false, end)]), result);
-    }
-}
-
-impl Editor {
-    pub(in crate::editor) fn render_ui_design_canvas(&mut self, ui: &mut egui::Ui) {
-        let Some(texture) = self
-            .preview
-            .as_ref()
-            .filter(|_| self.preview_ready)
-            .map(|preview| preview.texture_id())
-        else {
-            self.ui_authoring.canvas_view.pan_pointer = None;
-            self.cancel_ui_canvas_drag();
-            ui.centered_and_justified(|ui| ui.weak("UI preview unavailable"));
-            return;
-        };
-        let extent = self.preview_extent();
-        let pixels = egui::vec2(extent.width as f32, extent.height as f32);
-        let (workspace, response) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        if !workspace.is_positive() {
-            self.ui_authoring.canvas_view.pan_pointer = None;
-            self.cancel_ui_canvas_drag();
-            return;
-        }
-        let view = &mut self.ui_authoring.canvas_view;
-        let accepts_pointer = view.accepts_pointer(ui);
-        if accepts_pointer && self.ui_authoring.canvas_drag.is_none() {
-            view.navigate(ui, &response);
-        }
-        let canvas = view.rect(workspace, pixels);
-        ui.scope(|ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(workspace));
-            egui::Image::new((texture, canvas.size())).paint_at(ui, canvas);
-            if self.assets.placing_image_import() {
-                Self::draw_placement_import_status(
-                    ui,
-                    canvas.intersect(ui.clip_rect()),
-                    "Importing image…",
-                );
-            }
-            if self.preview_pending {
-                self.cancel_ui_canvas_drag();
-                return;
-            }
-            self.draw_ui_guides(ui, canvas);
-            if !accepts_pointer {
-                self.cancel_ui_canvas_drag();
-                return;
-            }
-            if let Err(error) = self.interact_ui_canvas(ui, &response, canvas) {
-                self.cancel_ui_canvas_drag();
-                self.error = Some(format!("UI Canvas: {error:#}"));
-            }
-        });
     }
 }

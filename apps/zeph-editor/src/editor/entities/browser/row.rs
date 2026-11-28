@@ -179,7 +179,7 @@ impl EntityEditor {
         ui.push_id((self.scene_id.as_deref(), id), |ui| {
             ui.horizontal(|ui| {
                 let buttons = state::row_controls_width(ui);
-                hierarchy_indent(ui, row.depth as usize, buttons);
+                hierarchy_indent(ui, row.depth, buttons);
                 let collapsible = self.tree.has_children(row.node) && !self.tree.filtered();
                 if hierarchy_disclosure(
                     ui,

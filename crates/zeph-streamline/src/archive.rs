@@ -88,6 +88,29 @@ fn open_verified(path: &Path, bytes: u64, hash: &str) -> Result<ZipArchive<File>
     ZipArchive::new(file).context("Open the verified NVIDIA ZIP")
 }
 
+pub(crate) fn extract(archive: &mut ZipArchive<File>, spec: FileSpec, stage: &Path) -> Result<()> {
+    let entry = archive
+        .by_name(spec.path)
+        .with_context(|| format!("Archive is missing {}", spec.path))?;
+    ensure!(
+        entry.is_file() && entry.size() == spec.bytes,
+        "Invalid archive entry {}",
+        spec.path
+    );
+    let output = stage.join(spec.name);
+    let mut file = File::create_new(&output)?;
+    std::io::copy(&mut entry.take(spec.bytes + 1), &mut file)?;
+    file.flush()?;
+    file.sync_all()?;
+    let mut written = regular(&output)?;
+    ensure!(
+        written.metadata()?.len() == spec.bytes && sha256(&mut written)? == spec.sha256,
+        "Archive entry {} failed verification",
+        spec.path
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, io::Write};
@@ -151,27 +174,4 @@ mod tests {
         assert!(extract(&mut archive, NOTICE, scratch.path()).is_err());
         Ok(())
     }
-}
-
-pub(crate) fn extract(archive: &mut ZipArchive<File>, spec: FileSpec, stage: &Path) -> Result<()> {
-    let entry = archive
-        .by_name(spec.path)
-        .with_context(|| format!("Archive is missing {}", spec.path))?;
-    ensure!(
-        entry.is_file() && entry.size() == spec.bytes,
-        "Invalid archive entry {}",
-        spec.path
-    );
-    let output = stage.join(spec.name);
-    let mut file = File::create_new(&output)?;
-    std::io::copy(&mut entry.take(spec.bytes + 1), &mut file)?;
-    file.flush()?;
-    file.sync_all()?;
-    let mut written = regular(&output)?;
-    ensure!(
-        written.metadata()?.len() == spec.bytes && sha256(&mut written)? == spec.sha256,
-        "Archive entry {} failed verification",
-        spec.path
-    );
-    Ok(())
 }

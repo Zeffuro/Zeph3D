@@ -11,6 +11,10 @@ pub(super) struct Caption {
 }
 
 impl Batch<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Captions share layout and atlas state across widgets and list rows"
+    )]
     pub(super) fn shaped_caption(
         &mut self,
         item: &Item,
@@ -63,6 +67,10 @@ impl Batch<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each list uses resolved widget state, both text resources and the assigned depth interval"
+    )]
     pub(super) fn item_list(
         &mut self,
         ui: &Ui,

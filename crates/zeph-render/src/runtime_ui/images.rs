@@ -225,6 +225,10 @@ impl Paint {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Glyph submission uses separate atlas, viewport, clipping and layer inputs"
+    )]
     pub fn push_glyph(
         &mut self,
         item: &Item,

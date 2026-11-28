@@ -6,6 +6,7 @@ Open **Zeph3D Editor** and choose **New project**, or open `projects/showcase` t
 
 ## Learn and build
 
+- [Online manual and Rust API reference](https://zeffuro.github.io/Zeph3D/)
 - [Documentation index](docs/README.md) covers the editor, assets, graphics and verification.
 - [Build a title screen](docs/runtime-ui.md#build-a-title-screen) with named pages, widgets and navigation.
 - [Write gameplay](docs/gameplay.md) in Rust, Luau or WebAssembly.

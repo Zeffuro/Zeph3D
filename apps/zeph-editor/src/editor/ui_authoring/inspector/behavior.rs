@@ -10,6 +10,10 @@ use super::{WidgetInputs, layer_label};
 mod action_list;
 pub(in crate::editor::ui_authoring) use action_list::Draft as ActionListDraft;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Widget behavior uses both its current scene and the available target scenes"
+)]
 pub(super) fn controls(
     ui: &mut egui::Ui,
     document: &Document,
@@ -61,6 +65,10 @@ pub(super) fn controls(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Button actions can target other scenes, local document widgets or editor inputs"
+)]
 fn button_controls(
     ui: &mut egui::Ui,
     document: &Document,

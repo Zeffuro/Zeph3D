@@ -5,6 +5,7 @@ use super::*;
 use crate::editor::script_editor::ScriptEditor;
 use crate::editor::script_editor::{ScriptDocument, language::Worker, tests::project};
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+#[cfg(feature = "wasm")]
 use zeph_asset::AssetId;
 
 #[test]

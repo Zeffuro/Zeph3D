@@ -429,6 +429,10 @@ impl ResultList {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Heterogeneous search hits share the renderer and supply lazy open actions"
+    )]
     fn row(
         &mut self,
         ui: &mut egui::Ui,

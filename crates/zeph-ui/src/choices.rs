@@ -87,10 +87,8 @@ impl Lists {
             items: document
                 .nodes
                 .iter()
-                .filter_map(|node| {
-                    matches!(node.kind, Widget::ItemList { .. })
-                        .then(|| (node.id, GameplayItems::default()))
-                })
+                .filter(|node| matches!(node.kind, Widget::ItemList { .. }))
+                .map(|node| (node.id, GameplayItems::default()))
                 .collect(),
         }
     }

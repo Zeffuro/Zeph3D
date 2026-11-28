@@ -791,6 +791,10 @@ impl Editor {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep widget edits inline on the immediate UI path"
+)]
 pub(super) enum PanelAction {
     Preview(Option<PreviewSettings>),
     Select(WidgetId),

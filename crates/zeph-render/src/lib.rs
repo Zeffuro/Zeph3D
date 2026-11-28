@@ -301,6 +301,10 @@ enum Projection {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the common authored entity scene inline in the scene record"
+)]
 enum Geometry {
     Clear {
         alternate: [f32; 3],

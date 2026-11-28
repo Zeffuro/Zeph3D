@@ -434,7 +434,7 @@ fn docked_luau_problems_click_reveals_the_reported_column() {
 
 fn navigation_document(revision: u64, text: String) -> ScriptDocument {
     ScriptDocument {
-        id: zeph_asset::AssetId::parse(&format!("script/navigation-{revision}")).unwrap(),
+        id: zeph_asset::AssetId::parse(format!("script/navigation-{revision}")).unwrap(),
         module: None,
         path: format!("navigation-{revision}.luau").into(),
         saved: text.clone(),

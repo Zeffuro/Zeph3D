@@ -108,18 +108,23 @@ impl Editor {
             }
             Some(Command::Scenes) => {
                 let filter = args.to_lowercase();
-                let entries = self.session.project().scenes.iter().filter_map(|scene| {
-                    matches_entry(&filter, &scene.id, &scene.title)
-                        .then(|| (format!("{} ({})", scene.id, scene.title), None))
-                });
+                let entries = self
+                    .session
+                    .project()
+                    .scenes
+                    .iter()
+                    .filter(|scene| matches_entry(&filter, &scene.id, &scene.title))
+                    .map(|scene| (format!("{} ({})", scene.id, scene.title), None));
                 log_entries(&mut self.profiler, entries, "No matching scenes");
             }
             Some(Command::Entities) => {
                 let filter = args.to_lowercase();
                 let entities = scene_entities(&self.session, &self.selected)
                     .map_or(&[][..], |scene| scene.entities.as_slice());
-                let entries = entities.iter().filter_map(|entity| {
-                    matches_entry(&filter, &entity.id, &entity.name).then(|| {
+                let entries = entities
+                    .iter()
+                    .filter(|entity| matches_entry(&filter, &entity.id, &entity.name))
+                    .map(|entity| {
                         (
                             format!("{} ({})", entity.id, entity.name),
                             Some(LogTarget::Entity(LogLocation {
@@ -127,8 +132,7 @@ impl Editor {
                                 entity: entity.id.clone(),
                             })),
                         )
-                    })
-                });
+                    });
                 log_entries(&mut self.profiler, entries, "No matching entities");
             }
             Some(Command::Actions) => {

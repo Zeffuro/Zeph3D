@@ -9,17 +9,17 @@ fn entity_wasm_exports_direct_and_prefab_plugin_references() -> Result<()> {
         "version":1,"title":"Rust script export","default_scene":"lab",
         "prefabs":{"idle":{
             "version":1,"entities":[{"id":"root","name":"Root","components":[
-                {"type":"zeph/wasm-script","version":1,"fields":{"source":"plugin/template","enabled":false}}
+                {"type":"zeph/wasm-script","version":1,"required":false,"fields":{"source":"plugin/template","enabled":false}}
             ]}]}},
         "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
             "type":"entities","entities":[
                 {"id":"beacon","name":"Beacon","visual":{"type":"cube"},"components":[
-                    {"type":"zeph/wasm-script","version":1,"fields":{"source":"plugin/direct"}}
+                    {"type":"zeph/wasm-script","version":1,"required":false,"fields":{"source":"plugin/direct"}}
                 ]},
                 {"id":"linked","name":"Linked"}],
             "prefab_instances":[{"anchor":"linked","prefab":"idle","overrides":{
                 "root":{"components":{"zeph/wasm-script":{
-                    "type":"zeph/wasm-script","version":1,"fields":{"source":"plugin/override"}
+                    "type":"zeph/wasm-script","version":1,"required":false,"fields":{"source":"plugin/override"}
                 }}}
             }}]
         }}]}"#;

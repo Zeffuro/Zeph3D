@@ -177,7 +177,7 @@ mod tests {
             [24, 4]
         );
         for mip in &pixels.mips {
-            for pixel in mip.chunks_exact(4) {
+            for pixel in mip.as_chunks::<4>().0 {
                 assert_eq!(pixel[3], 255);
                 for (&actual, expected) in pixel.iter().zip([112, 124, 145]) {
                     assert!(actual.abs_diff(expected) <= 2);

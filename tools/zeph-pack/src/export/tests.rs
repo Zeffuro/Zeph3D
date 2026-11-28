@@ -136,11 +136,11 @@ fn entity_luau_exports_direct_and_prefab_source_references() -> Result<()> {
         "version":1,"title":"Script export","default_scene":"lab",
         "prefabs":{"idle":{
             "version":1,"entities":[{"id":"root","name":"Root","components":[
-                {"type":"zeph/luau-script","version":1,"fields":{"source":"script/unused-template"}}
+                {"type":"zeph/luau-script","version":1,"required":false,"fields":{"source":"script/unused-template"}}
             ]}]}},
         "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
             "type":"entities","entities":[{"id":"beacon","name":"Beacon","visual":{"type":"cube"},
-                "components":[{"type":"zeph/luau-script","version":1,"fields":{"source":"script/lift"}}]}]
+                "components":[{"type":"zeph/luau-script","version":1,"required":false,"fields":{"source":"script/lift"}}]}]
         }}]}"#;
     fs::write(fixture.project.join(MANIFEST), manifest)?;
     let directory = fixture.project.join("assets/script");

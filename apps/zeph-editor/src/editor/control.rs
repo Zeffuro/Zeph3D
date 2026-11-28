@@ -57,7 +57,7 @@ enum Command {
     Actions,
     Invoke {
         action: String,
-        edit: Option<EditCommand>,
+        edit: Option<Box<EditCommand>>,
     },
     CopyEntities {
         scene: Option<String>,
@@ -546,7 +546,7 @@ impl Controller {
                         ),
                     "Running a standalone scene requires an editor window"
                 );
-                editor.invoke_action(&action, edit)?;
+                editor.invoke_action(&action, edit.map(|edit| *edit))?;
             }
             Command::CopyEntities { scene, entities } => {
                 return Ok(serde_json::to_value(

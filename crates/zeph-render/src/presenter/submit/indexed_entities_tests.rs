@@ -135,7 +135,7 @@ fn waystation_scout_motion_and_picking_share_resident_scenery() -> Result<()> {
         })?;
     let picking = renderer.authored_pick_frame(extent).unwrap();
     let avatar = &previous[terrain..];
-    assert!(avatar.chunks_exact(3).any(|face| {
+    assert!(avatar.as_chunks::<3>().0.iter().any(|face| {
         let center = face
             .iter()
             .map(|vertex| Vec3::from_array(vertex.position))

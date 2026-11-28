@@ -71,6 +71,10 @@ struct EditorStateCommand {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Boxing an edit payload would change the public command constructors"
+)]
 pub enum EditCommand {
     CreateRuntimeUi {
         scene: String,

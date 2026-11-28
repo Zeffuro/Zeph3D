@@ -189,7 +189,6 @@ pub struct Runtime {
     entity_luau: entity_luau::EntityLuau,
     #[cfg(feature = "wasm")]
     entity_wasm: entity_wasm::EntityWasm,
-    #[cfg(any(feature = "luau", feature = "wasm"))]
     fixed_started: bool,
 }
 
@@ -218,7 +217,6 @@ impl Default for Runtime {
             entity_luau: entity_luau::EntityLuau::default(),
             #[cfg(feature = "wasm")]
             entity_wasm: entity_wasm::EntityWasm::default(),
-            #[cfg(any(feature = "luau", feature = "wasm"))]
             fixed_started: false,
         }
     }
@@ -378,10 +376,7 @@ impl Runtime {
         let result = self
             .schedule
             .advance(elapsed, &mut self.world, &mut self.resources);
-        #[cfg(any(feature = "luau", feature = "wasm"))]
-        {
-            self.fixed_started |= result.as_ref().map_or(true, |timing| timing.time.tick > 0);
-        }
+        self.fixed_started |= result.as_ref().map_or(true, |timing| timing.time.tick > 0);
         Ok(result?)
     }
 

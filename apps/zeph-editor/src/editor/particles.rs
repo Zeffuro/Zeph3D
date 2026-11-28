@@ -304,37 +304,6 @@ impl Preview {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn particle_preview_clock_is_bounded_and_can_resume_after_scrubbing() {
-        let start = Instant::now();
-        let mut preview = Preview::new("course", "checkpoint", start);
-        assert!(preview.due(start));
-        preview.record_sample(start);
-        assert!(!preview.due(start + Duration::from_millis(32)));
-        let frame = start + Duration::from_millis(34);
-        assert_eq!(preview.sample(frame), ("checkpoint", 2));
-        assert!(preview.due(frame));
-
-        preview.toggle(frame);
-        let later = start + Duration::from_secs(8);
-        assert_eq!(preview.sample(later), ("checkpoint", 2));
-        assert_eq!(preview.delay(later), None);
-        preview.base_tick = 41;
-        preview.record_sample(later);
-        assert!(!preview.due(later));
-        preview.toggle(later);
-        assert_eq!(
-            preview.sample(later + Duration::from_millis(100)),
-            ("checkpoint", 47)
-        );
-        assert!(preview.delay(later).unwrap() > Duration::ZERO);
-    }
-}
-
 fn edit_emitter(ui: &mut egui::Ui, draft: &mut ParticleEmitterSettings) {
     ui.checkbox(&mut draft.enabled, "Enabled");
     field(ui, "Seed", egui::DragValue::new(&mut draft.seed));
@@ -419,4 +388,35 @@ pub(super) fn rgba(ui: &mut egui::Ui, label: &str, values: &mut [f32; 4]) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn particle_preview_clock_is_bounded_and_can_resume_after_scrubbing() {
+        let start = Instant::now();
+        let mut preview = Preview::new("course", "checkpoint", start);
+        assert!(preview.due(start));
+        preview.record_sample(start);
+        assert!(!preview.due(start + Duration::from_millis(32)));
+        let frame = start + Duration::from_millis(34);
+        assert_eq!(preview.sample(frame), ("checkpoint", 2));
+        assert!(preview.due(frame));
+
+        preview.toggle(frame);
+        let later = start + Duration::from_secs(8);
+        assert_eq!(preview.sample(later), ("checkpoint", 2));
+        assert_eq!(preview.delay(later), None);
+        preview.base_tick = 41;
+        preview.record_sample(later);
+        assert!(!preview.due(later));
+        preview.toggle(later);
+        assert_eq!(
+            preview.sample(later + Duration::from_millis(100)),
+            ("checkpoint", 47)
+        );
+        assert!(preview.delay(later).unwrap() > Duration::ZERO);
+    }
 }

@@ -59,6 +59,10 @@ enum Navigation {
     Widget(usize),
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep widget actions inline as they pass from the hierarchy to the editor"
+)]
 pub(in crate::editor) enum HierarchyAction {
     Edit(Box<EditCommand>),
     Create(Preset, Option<String>),

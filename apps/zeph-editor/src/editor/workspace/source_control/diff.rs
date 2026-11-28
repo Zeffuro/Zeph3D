@@ -115,20 +115,20 @@ fn colored_patch(ui: &egui::Ui, text: &str) -> egui::text::LayoutJob {
                 hunk
             }
             (Some(marker @ (b'+' | b'-' | b' ')), Some(lines)) => {
-                let old = (marker != b'+')
-                    .then(|| {
-                        let current = lines[0];
-                        lines[0] = current.saturating_add(1);
-                        current.to_string()
-                    })
-                    .unwrap_or_default();
-                let new = (marker != b'-')
-                    .then(|| {
-                        let current = lines[1];
-                        lines[1] = current.saturating_add(1);
-                        current.to_string()
-                    })
-                    .unwrap_or_default();
+                let old = if marker != b'+' {
+                    let current = lines[0];
+                    lines[0] = current.saturating_add(1);
+                    current.to_string()
+                } else {
+                    String::new()
+                };
+                let new = if marker != b'-' {
+                    let current = lines[1];
+                    lines[1] = current.saturating_add(1);
+                    current.to_string()
+                } else {
+                    String::new()
+                };
                 job.append(
                     &format!("{old:>line_number_width$} {new:>line_number_width$}  "),
                     0.0,

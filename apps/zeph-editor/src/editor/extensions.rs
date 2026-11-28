@@ -163,14 +163,15 @@ impl Extensions {
     }
 
     pub fn dock_panels(&self) -> impl Iterator<Item = (PanelId, &'static Contribution)> + '_ {
-        self.registry.active().filter_map(|entry| {
-            matches!(entry.role, ContributionRole::DockPanel { .. }).then(|| {
+        self.registry
+            .active()
+            .filter(|entry| matches!(entry.role, ContributionRole::DockPanel { .. }))
+            .map(|entry| {
                 (
                     PanelId::new(entry.id).expect("validated dock panel ID"),
                     entry,
                 )
             })
-        })
     }
 
     pub fn dock_panel(&self, panel: PanelId) -> Option<&'static Contribution> {

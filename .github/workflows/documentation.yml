@@ -1,0 +1,65 @@
+name: Documentation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: documentation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      MDBOOK_OUTPUT__HTML__SITE_URL: /Zeph3D/manual/
+      ZEPH_DOCS_SOURCE_REF: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install mdBook
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' '3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7' "$archive" | sha256sum --check
+          mkdir "$RUNNER_TEMP/mdbook"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/mdbook"
+          echo "$RUNNER_TEMP/mdbook" >> "$GITHUB_PATH"
+      - name: Build manual and Rust API
+        run: |
+          python -B docs-support/build.py
+          test -s target/doc/manual/index.html
+          test -s target/doc/manual/api.html
+          for crate in zeph_render zeph_scene zeph_schedule; do
+            test -s "target/doc/$crate/index.html"
+          done
+          cp docs-support/pages-index.html target/doc/index.html
+          cp target/doc/manual/404.html target/doc/404.html
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          path: target/doc
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

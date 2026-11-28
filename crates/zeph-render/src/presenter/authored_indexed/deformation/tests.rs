@@ -36,6 +36,8 @@ const EXTENT: Extent = Extent {
 };
 const TIME: Duration = Duration::from_millis(437);
 
+type ShadowMatrix = [[f32; 4]; 4];
+
 fn transforms(project: &mut Project) -> &mut EntityScene {
     let Geometry::Entities(scene) = &mut project.scenes[0].geometry else {
         unreachable!();
@@ -59,10 +61,7 @@ fn sampled_world(renderer: &SceneRenderer, id: &str) -> Mat4 {
         .unwrap()
 }
 
-fn sample(
-    renderer: &mut SceneRenderer,
-    project: &Project,
-) -> Result<([[f32; 4]; 4], [[f32; 4]; 4])> {
+fn sample(renderer: &mut SceneRenderer, project: &Project) -> Result<(ShadowMatrix, ShadowMatrix)> {
     let frame = renderer.frame_at_current_pose(project, EXTENT, TIME)?;
     frame.visibility.unwrap().validate()?;
     let uniforms = frame.lighting.unwrap().uniforms;

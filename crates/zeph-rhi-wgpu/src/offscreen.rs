@@ -42,7 +42,7 @@ pub struct WgpuOffscreen {
 
 enum RasterTarget {
     Scene(wgpu::TextureView),
-    Ascii(AsciiPass),
+    Ascii(Box<AsciiPass>),
 }
 
 impl WgpuOffscreen {
@@ -126,7 +126,7 @@ impl WgpuOffscreen {
         };
         if let Some(source) = ascii {
             let ascii = AsciiPass::new(&render, source)?;
-            Self::with_target(extent, render, RasterTarget::Ascii(ascii))
+            Self::with_target(extent, render, RasterTarget::Ascii(Box::new(ascii)))
         } else {
             Self::from_render(extent, render)
         }

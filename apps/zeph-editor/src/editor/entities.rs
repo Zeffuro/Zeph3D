@@ -31,6 +31,10 @@ pub(super) enum InspectorMode {
     DragPreview,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep frequent inspector edits inline through the immediate UI path"
+)]
 pub(super) enum InspectorEdit {
     Apply(EditCommand),
     ApplyVisuals(Vec<EditCommand>),

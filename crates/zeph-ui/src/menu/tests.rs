@@ -79,7 +79,8 @@ fn button_action_list_is_queued_in_order_as_a_whole() -> Result<()> {
     ];
     let queued = menu.drain_host_actions();
     assert_eq!(queued.len(), 15);
-    assert!(queued.chunks_exact(3).all(|chunk| chunk == expected));
+    let (groups, _) = queued.as_chunks::<3>();
+    assert!(groups.iter().all(|chunk| *chunk == expected));
 
     let Widget::Button {
         intent: Intent::ActionList { actions },
