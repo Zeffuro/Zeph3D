@@ -351,6 +351,30 @@ fn escape_cancels_the_edit_gesture_and_restores_exact_data() -> Result<()> {
 }
 
 #[test]
+fn transient_viewport_focus_loss_cancels_drag_before_button_release() -> Result<()> {
+    let (mut editor, context, center) = scale_gesture()?;
+    let original = editor.session.manifest_json()?;
+    let moved = press_and_scale(&mut editor, &context, center)?;
+    assert!(editor.has_gesture());
+    assert_ne!(editor.session.manifest_json()?, original);
+
+    drive_tool(
+        &mut editor,
+        &context,
+        vec![
+            egui::Event::WindowFocused(false),
+            egui::Event::WindowFocused(true),
+            button(moved, false),
+        ],
+    )?;
+
+    assert!(!editor.has_gesture());
+    assert_eq!(editor.session.manifest_json()?, original);
+    assert!(!editor.session.can_undo());
+    Ok(())
+}
+
+#[test]
 fn pointer_release_commits_one_snapped_median_scale_and_no_op_click_has_no_history() -> Result<()> {
     let (mut editor, context, center) = scale_gesture()?;
     let original = editor.session.manifest_json()?;

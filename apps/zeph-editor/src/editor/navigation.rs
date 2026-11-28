@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zeph_render::{EditorAxisView, EditorCamera, EditorProjection};
 
-use super::Editor;
+use super::{Editor, viewport::viewport_input_available};
 use crate::preview::SIZE;
 
 pub(super) mod axis_picker;
@@ -220,11 +220,7 @@ impl Capture {
 }
 
 fn cancels_capture(input: &egui::InputState) -> bool {
-    !input.focused
-        || input.viewport().minimized == Some(true)
-        || input.viewport().close_requested()
-        || input.key_pressed(Key::Escape)
-        || input.events.contains(&Event::WindowFocused(false))
+    !viewport_input_available(input) || input.key_pressed(Key::Escape)
 }
 
 #[cfg(test)]

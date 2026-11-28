@@ -3,6 +3,7 @@ use eframe::egui::{self, Pos2};
 
 use super::{
     Editor, IndexedPreviewUpdate, Preview, PreviewRestart, SelectionTarget, TransformTool, gizmo,
+    viewport_input_available,
 };
 
 pub(super) struct Gesture {
@@ -11,7 +12,7 @@ pub(super) struct Gesture {
     pub(super) last_pointer: Pos2,
     pub(super) preview: GesturePreview,
     #[cfg(windows)]
-    _cursor_clip: Option<crate::editor::navigation::cursor::VisibleClip>,
+    cursor_clip: Option<crate::editor::navigation::cursor::VisibleClip>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +77,7 @@ impl Editor {
         let pivot = target.authored.pivot;
         let basis = target.authored.gizmo_basis();
         if response.drag_started_by(egui::PointerButton::Primary)
+            && ui.input(viewport_input_available)
             && let Some(origin) = ui.input(|input| input.pointer.press_origin())
             && overlay.hits(origin)
         {
@@ -93,7 +95,7 @@ impl Editor {
             };
             self.viewport_tools.gesture = Some(Gesture {
                 #[cfg(windows)]
-                _cursor_clip: if ui.input(|input| input.pointer.primary_down()) {
+                cursor_clip: if ui.input(|input| input.pointer.primary_down()) {
                     self.confine_edit_cursor(ui, response)
                 } else {
                     None
@@ -122,16 +124,16 @@ impl Editor {
             .gesture
             .as_mut()
             .context("No transform gesture")?;
-        let (focused, canceled, pointer, down) = ui.input(|input| {
+        let (available, canceled, pointer, down) = ui.input(|input| {
             (
-                input.focused,
+                viewport_input_available(input),
                 input.key_pressed(egui::Key::Escape),
                 input.pointer.interact_pos(),
                 input.pointer.primary_down(),
             )
         });
         let released = response.drag_stopped_by(egui::PointerButton::Primary);
-        if !focused
+        if !available
             || canceled
             || !response.enabled()
             || ui.ctx().any_popup_open()
@@ -145,6 +147,10 @@ impl Editor {
         {
             self.cancel_gesture();
             return Ok(());
+        }
+        #[cfg(windows)]
+        if down && let Some(clip) = &mut gesture.cursor_clip {
+            clip.refresh(ui.ctx());
         }
         if self.restart_preview.is_some() {
             gesture.preview = GesturePreview::Rebuild;

@@ -71,27 +71,48 @@ mod windows {
         },
     };
 
-    pub(in crate::editor) struct VisibleClip(ClipRect);
+    pub(in crate::editor) struct VisibleClip {
+        window: isize,
+        bounds: ClipRect,
+        applied: bool,
+    }
 
     impl VisibleClip {
         pub(in crate::editor) fn start(window: isize, rect: Rect, scale: f32) -> Option<Self> {
-            let window = window as HWND;
-            if unsafe { GetForegroundWindow() } != window {
+            if unsafe { GetForegroundWindow() } as isize != window {
                 return None;
             }
             let desktop = desktop_rect();
-            let bounds = client_rect(window)?.inside(rect, scale)?;
+            let bounds = client_rect(window as HWND)?.inside(rect, scale)?;
             if bounds == desktop || active_clip()? != desktop {
                 return None;
             }
-            let bounds_rect = bounds.native();
-            (unsafe { ClipCursor(&bounds_rect) } != 0).then(|| Self(bounds))
+            Some(Self {
+                window,
+                bounds,
+                applied: false,
+            })
+        }
+
+        pub(in crate::editor) fn refresh(&mut self, ctx: &egui::Context) {
+            let active = active_clip();
+            if unsafe { GetForegroundWindow() } as isize != self.window
+                || active == Some(self.bounds)
+                || active != Some(desktop_rect())
+            {
+                return;
+            }
+            if unsafe { ClipCursor(&self.bounds.native()) } != 0 {
+                self.applied = true;
+                // Winit can clear the clip while applying the viewport's cursor icon.
+                ctx.request_repaint();
+            }
         }
     }
 
     impl Drop for VisibleClip {
         fn drop(&mut self) {
-            if active_clip() == Some(self.0) {
+            if self.applied && active_clip() == Some(self.bounds) {
                 unsafe { ClipCursor(std::ptr::null()) };
             }
         }

@@ -27,6 +27,13 @@ pub(super) use transform::{
     TransformTool,
 };
 
+pub(super) fn viewport_input_available(input: &egui::InputState) -> bool {
+    input.focused
+        && input.viewport().minimized != Some(true)
+        && !input.viewport().close_requested()
+        && !input.events.contains(&egui::Event::WindowFocused(false))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum IndexedPreviewUpdate {
     Move,

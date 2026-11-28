@@ -7,7 +7,10 @@ use zeph_render::{
     EditorCamera, TerrainBrush, TerrainSettings, ViewportProjection, editing::EditCommand,
 };
 
-use super::super::{Editor, PreviewRestart, viewport::render_pixel};
+use super::super::{
+    Editor, PreviewRestart,
+    viewport::{render_pixel, viewport_input_available},
+};
 use super::adjust::{Adjustment, Kind as AdjustKind};
 
 #[cfg(test)]
@@ -201,10 +204,15 @@ impl Editor {
             self.update_terrain_stroke(response.rect, input)?;
         }
         #[cfg(windows)]
-        if !self.terrain_tools.capturing() {
-            self.terrain_tools.cursor_clip = None;
-        } else if !was_capturing {
-            self.terrain_tools.cursor_clip = self.confine_edit_cursor(ui, response);
+        {
+            if !self.terrain_tools.capturing() {
+                self.terrain_tools.cursor_clip = None;
+            } else if !was_capturing {
+                self.terrain_tools.cursor_clip = self.confine_edit_cursor(ui, response);
+            }
+            if let Some(clip) = &mut self.terrain_tools.cursor_clip {
+                clip.refresh(ui.ctx());
+            }
         }
         Ok(())
     }
@@ -326,12 +334,7 @@ impl Editor {
             && ui
                 .ctx()
                 .memory(|memory| memory.allows_interaction(response.layer_id))
-            && ui.input(|input| {
-                input.focused
-                    && input.viewport().minimized != Some(true)
-                    && !input.viewport().close_requested()
-                    && !input.events.contains(&Event::WindowFocused(false))
-            })
+            && ui.input(viewport_input_available)
             && self
                 .terrain_tools
                 .stroke
