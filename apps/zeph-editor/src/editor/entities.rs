@@ -120,6 +120,16 @@ impl EntityEditor {
         self.active_selection()?.active()
     }
 
+    pub(super) fn selectable_triggers<'a>(&self, scene: &'a EntityScene) -> Vec<&'a Entity> {
+        scene
+            .character
+            .iter()
+            .flat_map(|character| &character.colliders)
+            .filter(|collider| collider.trigger && self.tree.can_select(&collider.entity))
+            .filter_map(|collider| self.tree.entity(scene, &collider.entity))
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn selected_entity<'a>(&self, scene: &'a EntityScene) -> Option<&'a Entity> {
         self.tree.entity(scene, self.selected()?)

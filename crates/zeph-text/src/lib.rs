@@ -274,9 +274,42 @@ pub struct EditLine {
 
 /// Single-direction layout with caret positions in ems at UTF-8 grapheme starts and line end.
 pub fn edit_line(text: &str) -> EditLine {
-    let faces = fonts().each_ref().map(Face::view);
+    edit_line_with_typeface(text, None)
+}
+
+/// Vertical bounds in ems relative to a baseline at y = 1.
+pub fn edit_line_extents(typeface: Option<&Typeface>) -> [f32; 2] {
+    let include = |bounds: [f32; 2], face: &dyn Font, units| {
+        [
+            bounds[0].min(1.0 - face.ascent_unscaled() / units),
+            bounds[1].max(1.0 - face.descent_unscaled() / units),
+        ]
+    };
+    static BUNDLED: OnceLock<[f32; 2]> = OnceLock::new();
+    let bundled = *BUNDLED.get_or_init(|| {
+        fonts().iter().fold([0.0, 1.0], |bounds, face| {
+            include(bounds, &face.outline, face.units)
+        })
+    });
+    typeface.map_or(bundled, |face| {
+        let face = face.view();
+        include(bundled, face.outline, face.units)
+    })
+}
+
+pub fn edit_line_with_typeface(text: &str, typeface: Option<&Typeface>) -> EditLine {
+    let [base, emoji] = fonts().each_ref().map(Face::view);
+    let project;
+    let bundled;
+    let faces: &[_] = if let Some(face) = typeface {
+        project = [face.view(), base, emoji];
+        &project
+    } else {
+        bundled = [base, emoji];
+        &bundled
+    };
     let mut line = shape(
-        &faces,
+        faces,
         text,
         Direction::LeftToRight,
         true,

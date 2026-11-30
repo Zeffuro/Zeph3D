@@ -34,6 +34,33 @@ fn asset_sources_filter_includes_png_and_both_jpeg_extensions() -> Result<()> {
 }
 
 #[test]
+fn reimport_workflow_opens_review_and_reveals_selected_source() -> Result<()> {
+    let (_guard, project) = asset_fixture()?;
+    let source = Path::new("source/beacon.gltf");
+    put(project.path(), "source/beacon.gltf", b"source fingerprint")?;
+    let mut browser = AssetBrowser::new(project.path());
+    settle(&mut browser);
+
+    browser.set_filter("mesh/previous-selection".into(), Some(BrowserKind::Mesh))?;
+    browser.review_sources_from_workflow()?;
+    assert_eq!(browser.area, Area::Sources);
+    assert_eq!(browser.displayed().len(), 1);
+    assert!(!browser.details_open);
+    settle(&mut browser);
+    assert!(browser.reimport_review.take().is_some());
+
+    browser.select(Some(source.into()))?;
+    browser.set_filter("unrelated".into(), None)?;
+    browser.review_sources_from_workflow()?;
+    let selected = browser.displayed_selection().context("source revealed")?;
+    assert_eq!(browser.index.files[selected].path, source);
+    assert!(browser.details_open);
+    settle(&mut browser);
+    assert!(browser.reimport_review.is_some());
+    Ok(())
+}
+
+#[test]
 fn generated_gltf_textures_stay_indexed_and_can_be_revealed() -> Result<()> {
     let (_guard, project) = asset_fixture()?;
     let root = project.path();

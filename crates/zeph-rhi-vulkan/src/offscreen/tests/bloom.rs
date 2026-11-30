@@ -22,6 +22,7 @@ fn native_bloom_filters_hdr_and_skips_inactive_frames_after_reuse() -> Result<()
         material_uvs: &[],
         draws: &[],
         lighting: Some(LightingFrame {
+            radiance_3d: None,
             environment: None,
             vertices: &vertices,
             uniforms: LightingUniforms {
@@ -44,6 +45,7 @@ fn native_bloom_filters_hdr_and_skips_inactive_frames_after_reuse() -> Result<()
                 environment_irradiance: Default::default(),
             },
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let probe = |pixels: &[u8], width, x, y| {

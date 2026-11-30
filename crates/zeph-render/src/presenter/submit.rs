@@ -24,6 +24,8 @@ mod coverage_tests;
 mod indexed_entities_tests;
 #[cfg(test)]
 mod sampling_tests;
+mod texture_demand;
+pub use texture_demand::IndexedTextureDemand;
 
 impl super::SceneRenderer {
     pub(super) fn frame_authored_indexed(
@@ -53,6 +55,12 @@ impl super::SceneRenderer {
             lighting.set_mixed_indexed_caster_bounds(batch.caster_bounds(), terrain_count);
         }
         lighting.update_attached_lights(runtime);
+        lighting.refresh_indexed_radiance(
+            project,
+            &batch.mesh,
+            &batch.instances,
+            (&batch.materials, &batch.ranges),
+        )?;
         let projection = crate::picking::ViewportProjection::new(extent, camera.clip);
         if self.terrain.is_some() {
             self.terrain_pick = Some((projection, 0..terrain_count));
@@ -159,6 +167,7 @@ impl super::SceneRenderer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SurfaceRange {
     pub start: u32,
     pub end: u32,
@@ -204,6 +213,7 @@ pub struct SceneFrame<'a> {
     pub(super) draws: &'a mut Vec<Draw>,
     pub(super) indexed_overlay_draws: Option<&'a mut Vec<Draw>>,
     pub(super) lighting: Option<LightingFrame<'a>>,
+    pub(super) radiance_2d: Option<zeph_rhi::radiance_2d::Lighting<'a>>,
     pub(super) environment_asset: Option<&'a AssetId>,
     pub(super) visibility: Option<VisibilityFrame<'a>>,
 }
@@ -237,6 +247,7 @@ impl<'a> SceneFrame<'a> {
             draws,
             indexed_overlay_draws: None,
             lighting: Some(lighting.frame(camera, elapsed.as_secs_f32())),
+            radiance_2d: None,
             environment_asset: lighting.environment_asset(),
             visibility: None,
         }
@@ -410,6 +421,7 @@ impl<'a> SceneFrame<'a> {
                 material_uvs: &[],
                 draws: self.draws,
                 lighting: self.lighting,
+                radiance_2d: None,
                 visibility: Some(visibility),
             });
         }
@@ -473,7 +485,8 @@ impl<'a> SceneFrame<'a> {
         }
         if !hdr {
             let world_end = self.screen_overlay_start.unwrap_or(self.textured_start);
-            append(self.draws, start, world_end, None, AlphaMode::Opaque);
+            let texture = self.radiance_2d.and(sprite).map(DrawTexture::Sprite);
+            append(self.draws, start, world_end, texture, AlphaMode::Opaque);
             if self.screen_overlay_start.is_some() && !ordered_ui {
                 append(
                     self.draws,
@@ -558,6 +571,7 @@ impl<'a> SceneFrame<'a> {
             material_uvs: self.material_uvs,
             draws: self.draws,
             lighting: self.lighting,
+            radiance_2d: self.radiance_2d,
             visibility: self.visibility,
         })
     }

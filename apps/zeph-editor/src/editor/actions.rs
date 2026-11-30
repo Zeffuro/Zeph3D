@@ -314,6 +314,13 @@ const ACTIONS: &[Action] = &[
         "name, value",
     ),
     action(
+        "set_gameplay_saves",
+        "Set gameplay save slots",
+        "Project",
+        Document,
+        "settings, project_id",
+    ),
+    action(
         "set_gameplay_ui_action",
         "Set gameplay button action",
         "Runtime UI",
@@ -347,6 +354,13 @@ const ACTIONS: &[Action] = &[
         "Tools",
         Document,
         "map",
+    ),
+    action(
+        "set_gameplay_catalog",
+        "Edit gameplay catalog",
+        "Tools",
+        Document,
+        "catalog",
     ),
     action(
         "capture_prefab",
@@ -482,6 +496,13 @@ const ACTIONS: &[Action] = &[
         "File",
         Document,
         "settings",
+    ),
+    action(
+        "set_project_branding",
+        "Set project branding",
+        "Project",
+        Document,
+        "branding",
     ),
     action(
         "set_collision_layers",
@@ -657,6 +678,8 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::EditRuntimeUi { .. } => EDIT_RUNTIME_UI,
         EditCommand::SetGameplayValue { .. } => "set_gameplay_value",
         EditCommand::SetGameVariable { .. } => "set_game_variable",
+        EditCommand::SetGameplaySaves { .. } => "set_gameplay_saves",
+        EditCommand::SetGameplayCatalog { .. } => "set_gameplay_catalog",
         EditCommand::SetGameplayUiAction { .. } => "set_gameplay_ui_action",
         EditCommand::SetHudGameplayLabel { .. } => SET_HUD_GAMEPLAY_LABEL,
         EditCommand::SetWidgetGameplayVisibility { .. } => SET_WIDGET_GAMEPLAY_VISIBILITY,
@@ -675,6 +698,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetEntityProperty { .. } => "set_entity_property",
         EditCommand::DeleteEntity { .. } => DELETE_ENTITY,
         EditCommand::SetProjectTitle { .. } => "set_project_title",
+        EditCommand::SetProjectBranding { .. } => "set_project_branding",
         EditCommand::SetProjectSettings { .. } => "set_project_settings",
         EditCommand::SetCollisionLayers { .. } => "set_collision_layers",
         EditCommand::SetNvidiaSettings { .. } => "set_nvidia_settings",
@@ -759,7 +783,7 @@ impl Editor {
         ACTIONS
             .iter()
             .map(|action| action.id)
-            .chain(self.extensions.actions().map(|entry| entry.id))
+            .chain(self.extension_actions().map(|(id, _, _)| id))
     }
 
     pub(super) fn project_search_actions(
@@ -777,14 +801,10 @@ impl Editor {
                     self.unavailable(action, true),
                 )
             })
-            .chain(self.extensions.actions().map(|entry| {
-                (
-                    entry.id,
-                    entry.label,
-                    "Extensions",
-                    self.extension_unavailable(entry),
-                )
-            }))
+            .chain(
+                self.extension_actions()
+                    .map(|(id, label, reason)| (id, label, "Extensions", reason)),
+            )
     }
 
     pub(super) fn action_catalog(&self) -> Vec<Value> {
@@ -804,10 +824,10 @@ impl Editor {
                     "unavailable": self.unavailable(action, true),
                 })
             })
-            .chain(self.extensions.actions().map(|entry| {
+            .chain(self.extension_actions().map(|(id, label, reason)| {
                 json!({
-                    "id": entry.id, "label": entry.label, "group": "Extensions", "arguments": "",
-                    "unavailable": self.extension_unavailable(entry),
+                    "id": id, "label": label, "group": "Extensions", "arguments": "",
+                    "unavailable": reason,
                 })
             }))
             .collect()
@@ -996,6 +1016,9 @@ impl Editor {
                     if scene.editor_state(id).locked || scene.prefab_member(id).is_some() {
                         return Some("Unlock the entity or detach its prefab first");
                     }
+                    if scene.has_character_collider(id) {
+                        return Some("Remove its collider in Scene Settings → Character first");
+                    }
                     if scene
                         .entities
                         .iter()
@@ -1156,6 +1179,15 @@ impl Editor {
                 args["name"] = json!(name);
                 args["value"] = value;
             }
+            "set_gameplay_saves" => {
+                let project = self.session.project();
+                args["settings"] = json!(project.gameplay_saves());
+                args["project_id"] = json!(
+                    project
+                        .project_id()
+                        .unwrap_or_else(zeph_streamline::Uuid::new_v4)
+                );
+            }
             "set_gameplay_ui_action" => {
                 let project = self.session.project();
                 let scene = &project.scenes[project.scene_index(Some(&self.selected))?];
@@ -1233,6 +1265,9 @@ impl Editor {
             }
             SET_SCRIPT_WIDGET => bail!("Use Script name in the widget Inspector"),
             "set_input_map" => args["map"] = json!(self.session.project().input_map()),
+            "set_gameplay_catalog" => {
+                args["catalog"] = json!(self.session.project().gameplay_catalog())
+            }
             "create_entity" => {
                 let scene = scene_entities(&self.session, &self.selected)
                     .context("This scene has no editable entities")?;
@@ -1261,6 +1296,7 @@ impl Editor {
             }
             "set_entity_visual" => args["visual"] = json!(selected()?.visual),
             "set_project_title" => args["title"] = json!(self.session.project().title),
+            "set_project_branding" => args["branding"] = json!(self.session.project().branding()),
             "set_project_settings" => {
                 args["settings"] = json!(self.session.project().default_settings())
             }
@@ -1680,23 +1716,22 @@ impl Editor {
                             }
                         }
                         let mut selected = None;
-                        for entry in self.extensions.actions() {
-                            if entry.label.to_ascii_lowercase().contains(&search)
-                                || entry.id.contains(&search)
+                        for (id, label, reason) in self.extension_actions() {
+                            if label.to_ascii_lowercase().contains(&search)
+                                || id.contains(&search)
                                 || "extensions".contains(&search)
                             {
-                                let reason = self.extension_unavailable(entry);
-                                let response = ui
-                                    .add_enabled(reason.is_none(), egui::Button::new(entry.label));
+                                let response =
+                                    ui.add_enabled(reason.is_none(), egui::Button::new(label));
                                 if let Some(reason) = reason {
                                     response.on_disabled_hover_text(reason);
                                 } else if response.clicked() {
-                                    selected = Some(entry.id);
+                                    selected = Some(id.to_owned());
                                 }
                             }
                         }
                         if let Some(id) = selected {
-                            match self.invoke_action(id, None) {
+                            match self.invoke_action(&id, None) {
                                 Ok(()) => state.open = false,
                                 Err(error) => state.error = Some(format!("{error:#}")),
                             }

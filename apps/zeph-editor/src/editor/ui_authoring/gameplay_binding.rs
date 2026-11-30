@@ -4,10 +4,38 @@ use zeph_render::{
     GameplayValue, GameplayVisibilityBinding, HudGameplayLabelBinding, Project, RuntimeUiMode,
     Scene,
 };
-use zeph_ui::WidgetId;
+use zeph_ui::{Layer, Widget, WidgetId};
 
-use super::{Editor, PanelAction, attachment};
+use super::{Editor, PanelAction, attached_document, attachment, effective_layer, inspector};
 use crate::editor::workbench_inspector::property_row;
+
+impl Editor {
+    pub(in crate::editor) fn workflow_gameplay_labels(
+        &self,
+    ) -> Option<(&AssetId, Vec<(WidgetId, String)>)> {
+        let (scene, id, document) = attached_document(&self.session, &self.selected)?;
+        scene.entities()?;
+        let project = self.session.project();
+        let labels = document
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.kind == Widget::Label && effective_layer(document, node) == Layer::Hud
+            })
+            .filter(|node| {
+                !scene.hud_label_has_builtin_binding(node.id)
+                    && project.linked_ui_component(id, node.id).is_none()
+            })
+            .map(|node| (node.id, inspector::widget_label(node)))
+            .collect();
+        Some((id, labels))
+    }
+
+    pub(in crate::editor) fn focus_runtime_ui_gameplay_text(&mut self) {
+        self.ui_authoring.property_filter = "gameplay text".into();
+        self.ui_authoring.focus_text = false;
+    }
+}
 
 pub(super) fn visibility(
     ui: &mut egui::Ui,

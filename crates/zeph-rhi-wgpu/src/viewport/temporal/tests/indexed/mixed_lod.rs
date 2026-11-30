@@ -149,6 +149,7 @@ fn verify(viewport: &mut WgpuViewport, gpu: bool, hdr: bool) -> Result<Vec<u8>> 
         Ok(Frame {
             lighting: hdr.then(|| LightingFrame {
                 environment: None,
+                radiance_3d: None,
                 vertices: &[],
                 uniforms: LightingUniforms {
                     camera_matrix: clip,

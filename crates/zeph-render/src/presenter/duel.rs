@@ -143,7 +143,7 @@ impl DuelScene {
         }
     }
 
-    fn step(&mut self, players: [PlayerActions; 2], runtime: &mut Runtime) -> Result<()> {
+    fn step(&mut self, players: [&PlayerActions; 2], runtime: &mut Runtime) -> Result<()> {
         let Some(state) = &mut self.state else {
             return Ok(());
         };
@@ -235,7 +235,7 @@ impl super::SceneRenderer {
         duel.publish(runtime)
     }
 
-    pub fn apply_player_inputs(&mut self, players: [PlayerActions; 2]) -> Result<()> {
+    pub fn apply_player_inputs(&mut self, players: [&PlayerActions; 2]) -> Result<()> {
         if let Some((duel, runtime)) = self.duel.as_mut().zip(self.runtime.as_mut()) {
             zeph_profile::scope!("Duel fixed step");
             duel.step(players, runtime)

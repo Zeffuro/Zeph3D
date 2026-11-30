@@ -76,6 +76,7 @@ fn render_hud(target: &mut VulkanOffscreen, extent: Extent) -> Result<[[[u8; 4];
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     let probes = |pixels: &[u8]| {
@@ -96,6 +97,7 @@ fn render_hud(target: &mut VulkanOffscreen, extent: Extent) -> Result<[[[u8; 4];
     let hdr = probes(&target.draw_rgba8(Frame {
         draws: &hdr_draws,
         lighting: Some(LightingFrame {
+            radiance_3d: None,
             vertices: &[],
             uniforms,
             environment: None,

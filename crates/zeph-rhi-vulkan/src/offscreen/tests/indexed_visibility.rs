@@ -46,6 +46,7 @@ fn native_indexed_visibility_reuses_mesh_and_resets_empty_batches() -> Result<()
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: Some(visibility),
     };
     let visible = view(0.125)?;
@@ -225,6 +226,7 @@ fn native_indexed_visibility_material_ranges_preserve_depth_and_cutout() -> Resu
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(visible, &mesh, &instances)),
         };
         let pixels = target.draw_rgba8(frame)?;

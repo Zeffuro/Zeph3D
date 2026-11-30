@@ -104,6 +104,7 @@ fn native_grouped_indexed_meshes_match_independent_camera_and_shadow_draws() -> 
                 material_uvs: &[],
                 draws,
                 lighting,
+                radiance_2d: None,
                 visibility: Some(
                     VisibilityFrame::with_mesh(view, mesh, residents).with_lod_extent(extent),
                 ),
@@ -129,6 +130,7 @@ fn native_grouped_indexed_meshes_match_independent_camera_and_shadow_draws() -> 
         assert_eq!(capture(&adaptive, &both, &draws, None)?, combined_detail);
 
         let shadow_atlas = |light_matrix| LightingFrame {
+            radiance_3d: None,
             environment: None,
             vertices: &[],
             uniforms: LightingUniforms {

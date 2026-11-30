@@ -26,12 +26,14 @@ fn ascii_graphs_composite_hud_at_output_resolution_before_readback() {
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     let mut uniforms = LightingUniforms::zeroed();
     uniforms.sun[2] = 1.0;
     let hdr = Frame {
         lighting: Some(LightingFrame {
+            radiance_3d: None,
             vertices: &[],
             uniforms,
             environment: None,

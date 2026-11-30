@@ -9,6 +9,7 @@ use zeph_editor::extensions::{
 };
 use zeph_render::{
     Entity, EntityTransform, EntityVisual,
+    components::ComponentSet,
     editing::{EditCommand, EditSession},
 };
 use zeph_rhi::AntiAliasing;
@@ -22,6 +23,7 @@ use super::{
 };
 
 mod offset_tools;
+mod packages;
 mod panels;
 mod preferences_panel;
 #[cfg(test)]
@@ -103,6 +105,7 @@ const DESCRIPTORS: &[Descriptor] = &[Descriptor {
 pub(super) struct Extensions {
     preferences: Preferences,
     registry: Registry,
+    packages: packages::Packages,
     search: String,
     preferences_category: preferences_panel::Category,
     font_edit: FontEdit,
@@ -122,10 +125,13 @@ impl Extensions {
         let (preferences, error) = Preferences::load(root);
         let registry = Self::registry_for(&preferences.current().enabled_extensions)
             .expect("static extension registrations");
+        let mut packages = packages::Packages::load(root);
+        packages.refresh(&registry, &preferences.current().enabled_extensions);
         (
             Self {
                 preferences,
                 registry,
+                packages,
                 search: String::new(),
                 preferences_category: preferences_panel::Category::default(),
                 font_edit: FontEdit::default(),
@@ -148,11 +154,33 @@ impl Extensions {
         self.preferences.current()
     }
 
+    pub(super) fn edit_export_presets(&mut self, edit: super::exporter::PresetEdit) -> Result<()> {
+        let mut values = self.preferences.current().clone();
+        edit.apply(&mut values.export_presets)?;
+        self.preferences.apply(values)
+    }
+
     pub fn inspect(&self) -> Value {
+        let mut extensions: Vec<_> = self
+            .registry
+            .status()
+            .iter()
+            .map(|status| json!(status))
+            .collect();
+        extensions.extend(self.packages.inspect(&self.current().enabled_extensions));
+        let mut active_contributions: Vec<_> =
+            self.registry.active().map(|entry| json!(entry)).collect();
+        for package in self.packages.active() {
+            active_contributions.extend([
+                json!({"id":package.editor.dock,"label":package.editor.dock_label,"role":{"kind":"dock_panel"}}),
+                json!({"id":package.editor.command,"label":package.editor.command_label,"role":{"kind":"action"}}),
+            ]);
+        }
         json!({
             "api": API_VERSION,
-            "extensions": self.registry.status(),
-            "active_contributions": self.registry.active().collect::<Vec<_>>(),
+            "extensions": extensions,
+            "active_contributions": active_contributions,
+            "package_problems": self.packages.problems,
         })
     }
 
@@ -162,29 +190,50 @@ impl Extensions {
             .any(|entry| matches!(entry.role, ContributionRole::Panel { .. }))
     }
 
-    pub fn dock_panels(&self) -> impl Iterator<Item = (PanelId, &'static Contribution)> + '_ {
+    pub fn dock_panels(&self) -> impl Iterator<Item = (PanelId, &str)> + '_ {
         self.registry
             .active()
             .filter(|entry| matches!(entry.role, ContributionRole::DockPanel { .. }))
             .map(|entry| {
                 (
                     PanelId::new(entry.id).expect("validated dock panel ID"),
-                    entry,
+                    entry.label,
                 )
             })
+            .chain(
+                self.packages
+                    .active()
+                    .map(|package| (package.editor.dock, package.editor.dock_label.as_str())),
+            )
     }
 
-    pub fn dock_panel(&self, panel: PanelId) -> Option<&'static Contribution> {
+    fn dock_panel(&self, panel: PanelId) -> Option<&'static Contribution> {
         self.registry
             .find(panel.as_str())
             .filter(|entry| matches!(entry.role, ContributionRole::DockPanel { .. }))
+    }
+
+    pub fn dock_label(&self, id: PanelId) -> Option<&str> {
+        self.dock_panel(id).map(|panel| panel.label).or_else(|| {
+            self.packages
+                .dock(id)
+                .map(|package| package.editor.dock_label.as_str())
+        })
+    }
+
+    fn refresh_packages(&mut self) {
+        self.packages.refresh(
+            &self.registry,
+            &self.preferences.current().enabled_extensions,
+        );
+        self.sync_panels = true;
     }
 
     pub fn take_panel_sync(&mut self) -> bool {
         std::mem::take(&mut self.sync_panels)
     }
 
-    pub fn actions(&self) -> impl Iterator<Item = &'static Contribution> + '_ {
+    fn actions(&self) -> impl Iterator<Item = &'static Contribution> + '_ {
         self.registry
             .active()
             .filter(|entry| matches!(entry.role, ContributionRole::Action { .. }))
@@ -277,6 +326,18 @@ impl Editor {
     }
 
     pub(super) fn set_extension_enabled(&mut self, owner: &str, enabled: bool) -> Result<()> {
+        if self.extensions.packages.contains(owner) {
+            if enabled {
+                self.extensions
+                    .packages
+                    .can_enable(owner, &self.extensions.registry)?;
+            }
+            let mut candidate = self.extensions.current().clone();
+            candidate.enabled_extensions.insert(owner.into(), enabled);
+            self.extensions.preferences.apply(candidate)?;
+            self.extensions.refresh_packages();
+            return Ok(());
+        }
         ensure!(
             self.extensions
                 .registry
@@ -330,6 +391,9 @@ impl Editor {
         for descriptor in DESCRIPTORS {
             candidate.enabled_extensions.remove(descriptor.owner);
         }
+        for owner in self.extensions.packages.owners() {
+            candidate.enabled_extensions.remove(owner);
+        }
         let registry = Extensions::registry_for(&candidate.enabled_extensions)?;
         self.extensions.preferences.reset(candidate)?;
         self.use_extension_registry(registry);
@@ -346,7 +410,32 @@ impl Editor {
             .property_drafts
             .retain(|id, _| registry.find(id).is_some());
         self.extensions.registry = registry;
-        self.extensions.sync_panels = true;
+        self.extensions.refresh_packages();
+    }
+
+    pub(super) fn extension_actions(
+        &self,
+    ) -> impl Iterator<Item = (&str, &str, Option<&'static str>)> {
+        self.extensions
+            .actions()
+            .map(|entry| (entry.id, entry.label, self.extension_unavailable(entry)))
+            .chain(self.extensions.packages.active().map(|package| {
+                (
+                    package.editor.command.as_str(),
+                    package.editor.command_label.as_str(),
+                    self.create_cube_unavailable(),
+                )
+            }))
+    }
+
+    fn create_cube_unavailable(&self) -> Option<&'static str> {
+        if self.play.active() || self.session.has_active_transaction() {
+            Some("Return to an idle edit session first")
+        } else {
+            scene_entities(&self.session, &self.selected)
+                .is_none()
+                .then_some("Open a scene with editable entities")
+        }
     }
 
     pub(super) fn extension_unavailable(&self, entry: &Contribution) -> Option<&'static str> {
@@ -356,9 +445,7 @@ impl Editor {
         match entry.role {
             ContributionRole::Action {
                 operation: ActionOperation::CreateCube { .. },
-            } => scene_entities(&self.session, &self.selected)
-                .is_none()
-                .then_some("Open a scene with editable entities"),
+            } => self.create_cube_unavailable(),
             ContributionRole::Action {
                 operation: ActionOperation::RegisterRecipe { contribution },
             } => {
@@ -381,6 +468,22 @@ impl Editor {
     }
 
     pub(super) fn invoke_extension_action(&mut self, id: &str) -> Result<()> {
+        if let Some(package) = self.extensions.packages.action(id).cloned() {
+            if let Some(reason) = self.create_cube_unavailable() {
+                anyhow::bail!("{reason}");
+            }
+            let components = Self::package_components(&package)?;
+            let edit =
+                self.create_cube_edit(&package.owner, &package.editor.entity_name, components)?;
+            if package.runtime.is_some() {
+                self.session.begin_transaction()?;
+                let preview = self.session.preview_transaction([edit.clone()]);
+                self.session.cancel_transaction()?;
+                preview?;
+                self.publish_package_behavior(&package)?;
+            }
+            return self.apply_edit(edit);
+        }
         let entry = self.extensions.find(id)?;
         if let Some(reason) = self.extension_unavailable(entry) {
             anyhow::bail!("{reason}");
@@ -390,27 +493,7 @@ impl Editor {
         };
         let edit = match operation {
             ActionOperation::CreateCube { id_prefix, name } => {
-                let scene = scene_entities(&self.session, &self.selected)
-                    .context("No editable entity scene")?;
-                let id = (1..=scene.entities.len() + 1)
-                    .map(|index| format!("{id_prefix}-{index}"))
-                    .find(|id| scene.entities.iter().all(|entity| entity.id != *id))
-                    .context("No unused marker ID")?;
-                EditCommand::CreateEntity {
-                    scene: self.selected.clone(),
-                    entity: Entity {
-                        id,
-                        name: name.into(),
-                        parent: None,
-                        transform: EntityTransform {
-                            translation: [0.0, 0.72, 0.0],
-                            scale: [0.24; 3],
-                            ..Default::default()
-                        },
-                        visual: Some(EntityVisual::Cube),
-                        components: Default::default(),
-                    },
-                }
+                self.create_cube_edit(id_prefix, name, ComponentSet::default())?
             }
             ActionOperation::RegisterRecipe { contribution } => {
                 let recipe = self.extensions.find(contribution)?;
@@ -436,6 +519,35 @@ impl Editor {
             }
         };
         self.apply_edit(edit)
+    }
+
+    fn create_cube_edit(
+        &self,
+        id_prefix: &str,
+        name: &str,
+        components: ComponentSet,
+    ) -> Result<EditCommand> {
+        let scene =
+            scene_entities(&self.session, &self.selected).context("No editable entity scene")?;
+        let id = (1..=scene.entities.len() + 1)
+            .map(|index| format!("{id_prefix}-{index}"))
+            .find(|id| scene.entities.iter().all(|entity| entity.id != *id))
+            .context("No unused marker ID")?;
+        Ok(EditCommand::CreateEntity {
+            scene: self.selected.clone(),
+            entity: Entity {
+                id,
+                name: name.into(),
+                parent: None,
+                transform: EntityTransform {
+                    translation: [0.0, 0.72, 0.0],
+                    scale: [0.24; 3],
+                    ..Default::default()
+                },
+                visual: Some(EntityVisual::Cube),
+                components,
+            },
+        })
     }
 
     pub(super) fn set_extension_property(&mut self, id: &str, value: f32) -> Result<()> {

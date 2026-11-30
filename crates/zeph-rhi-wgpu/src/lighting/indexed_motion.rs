@@ -4,14 +4,15 @@ use zeph_rhi::{AlphaMode, Draw, INDEXED_HDR_WGSL, MotionVertex};
 
 use super::{
     HDR_FORMAT, Lighting, VERTEX_BUFFERS, bind_layout,
-    indexed::bind_material,
+    indexed::{RADIANCE_BINDING, bind_material},
     pipeline::geometry_pipeline_targets,
+    radiance::RADIANCE_BUFFERS,
     scene_uniform, texture_binding,
     velocity::{FLAT_MOTION_BYTES, MOTION_LAYOUT},
 };
 use crate::{
     gpu_errors,
-    render::temporal_pose_capacity,
+    render::{radiance_3d::VERTEX_STRIDE, temporal_pose_capacity},
     visibility::{
         INDEXED_MATERIAL_BUFFERS, IndexedCamera, IndexedGeometry, IndexedShadeSubmission,
     },
@@ -25,9 +26,23 @@ const FLAT_MOTION_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = {
     let [vertices] = VERTEX_BUFFERS;
     [vertices, MOTION_LAYOUT]
 };
+const FLAT_MOTION_RADIANCE_BUFFERS: [wgpu::VertexBufferLayout<'static>; 3] = {
+    let [vertices, motion] = FLAT_MOTION_BUFFERS;
+    [
+        vertices,
+        motion,
+        wgpu::VertexBufferLayout {
+            array_stride: VERTEX_STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![7 => Float32x3],
+        },
+    ]
+};
+const SETTINGS_BINDING: u32 = 7;
 
 pub(crate) struct IndexedMotionPrepare<'a> {
     pub(crate) camera: IndexedCamera<'a>,
+    pub(crate) radiance: Option<&'a wgpu::Buffer>,
     pub(crate) settings: &'a wgpu::Buffer,
     pub(crate) depths: [&'a wgpu::TextureView; 2],
     pub(crate) candidates: usize,
@@ -42,7 +57,7 @@ pub(super) struct IndexedMotion {
     poses: wgpu::Buffer,
     previous_clip: wgpu::Buffer,
     flat_vertices: Option<wgpu::Buffer>,
-    cameras: [Option<Camera>; 2],
+    cameras: [Option<Camera>; 4],
 }
 
 struct Camera {
@@ -58,6 +73,7 @@ struct Inputs {
     settings: wgpu::Buffer,
     depths: [wgpu::TextureView; 2],
     storage: Option<[wgpu::Buffer; 2]>,
+    radiance: Option<wgpu::Buffer>,
 }
 
 impl Lighting {
@@ -107,12 +123,13 @@ impl Lighting {
         }
 
         let indirect = storage.is_some();
-        let camera = &mut motion.cameras[usize::from(indirect)];
+        let radiance = input.radiance.is_some();
+        let camera = &mut motion.cameras[camera_index(indirect, radiance)];
         if camera.is_none() {
             *camera = Some(gpu_errors(
                 device,
                 "creating indexed HDR motion layout",
-                || Camera::new(device, indirect),
+                || Camera::new(device, indirect, radiance),
             )?);
         }
         let camera = camera.as_mut().unwrap();
@@ -120,6 +137,7 @@ impl Lighting {
             &current.settings != input.settings
                 || current.depths.each_ref() != input.depths
                 || current.storage.as_ref().map(|buffers| buffers.each_ref()) != storage
+                || current.radiance.as_ref() != input.radiance
         }) {
             camera.inputs = Some(gpu_errors(
                 device,
@@ -136,16 +154,23 @@ impl Lighting {
         }
         let ao = usize::from(input.ao);
         let surface = input.ao.then(|| &self.surface.as_ref().unwrap().layout);
-        let vertices = if indirect {
-            [
+        let vertices = match (indirect, radiance) {
+            (true, false) => [
                 "vs_hdr_indexed_motion_indirect",
                 "vs_hdr_indexed_motion_indirect_mask",
-            ]
-        } else {
-            [
+            ],
+            (false, false) => [
                 "vs_hdr_indexed_motion_direct",
                 "vs_hdr_indexed_motion_direct_mask",
-            ]
+            ],
+            (true, true) => [
+                "vs_hdr_indexed_motion_indirect_radiance",
+                "vs_hdr_indexed_motion_indirect_radiance_mask",
+            ],
+            (false, true) => [
+                "vs_hdr_indexed_motion_direct_radiance",
+                "vs_hdr_indexed_motion_direct_radiance_mask",
+            ],
         };
         let buffers = &INDEXED_MATERIAL_BUFFERS[..if indirect { 1 } else { 2 }];
         let create = |vertex, fragment| {
@@ -193,15 +218,28 @@ impl Lighting {
         if input.has_flat && flat_shade.is_none() {
             let surface = input.ao.then(|| &self.surface.as_ref().unwrap().layout);
             let (vertex, buffers, fragments) = if input.explicit_flat {
+                let (vertex, buffers) = if radiance {
+                    (
+                        "vs_hdr_flat_motion_radiance",
+                        &FLAT_MOTION_RADIANCE_BUFFERS[..],
+                    )
+                } else {
+                    ("vs_hdr_flat_motion", &FLAT_MOTION_BUFFERS[..])
+                };
                 (
-                    "vs_hdr_flat_motion",
-                    &FLAT_MOTION_BUFFERS[..],
+                    vertex,
+                    buffers,
                     ["fs_hdr_flat_motion", "fs_hdr_flat_motion_ao"],
                 )
             } else {
+                let (vertex, buffers) = if radiance {
+                    ("vs_lit_radiance", &RADIANCE_BUFFERS[..])
+                } else {
+                    ("vs_lit", &VERTEX_BUFFERS[..])
+                };
                 (
-                    "vs_lit",
-                    &VERTEX_BUFFERS[..],
+                    vertex,
+                    buffers,
                     ["fs_hdr_static_motion", "fs_hdr_static_motion_ao"],
                 )
             };
@@ -253,7 +291,7 @@ impl Lighting {
     pub(super) fn draw_flat_hdr_motion(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        camera: IndexedCamera<'_>,
+        (camera, radiance): (IndexedCamera<'_>, Option<&wgpu::Buffer>),
         ao: bool,
         previous_slot: usize,
         vertices: u32,
@@ -264,7 +302,9 @@ impl Lighting {
             .indexed_motion
             .as_ref()
             .expect("prepared mixed HDR motion");
-        let camera = motion.cameras[usize::from(indirect)].as_ref().unwrap();
+        let camera = motion.cameras[camera_index(indirect, radiance.is_some())]
+            .as_ref()
+            .unwrap();
         let pipeline = camera.flat_shades[usize::from(explicit_flat)][usize::from(ao)]
             .as_ref()
             .unwrap();
@@ -278,6 +318,12 @@ impl Lighting {
         if explicit_flat {
             pass.set_vertex_buffer(1, motion.flat_vertices.as_ref().unwrap().slice(..));
         }
+        if let Some(radiance) = radiance {
+            pass.set_vertex_buffer(
+                1 + u32::from(explicit_flat),
+                radiance.slice(..u64::from(vertices) * VERTEX_STRIDE),
+            );
+        }
         pass.draw(0..vertices, 0..1);
     }
 
@@ -287,7 +333,7 @@ impl Lighting {
         geometry: &IndexedGeometry<'_>,
         draws: &[Draw],
         ao: bool,
-        previous_slot: usize,
+        (previous_slot, radiance): (usize, bool),
         mut submission: Option<&mut IndexedShadeSubmission>,
     ) {
         let indirect = match geometry.camera {
@@ -307,7 +353,9 @@ impl Lighting {
             .indexed_motion
             .as_ref()
             .expect("prepared indexed HDR motion");
-        let camera = motion.cameras[usize::from(indirect)].as_ref().unwrap();
+        let camera = motion.cameras[camera_index(indirect, radiance)]
+            .as_ref()
+            .unwrap();
         let pipelines = camera.shades[usize::from(ao)].as_ref().unwrap();
         let inputs = camera.inputs.as_ref().unwrap();
         geometry.bind_mesh(pass);
@@ -373,19 +421,19 @@ impl IndexedMotion {
                 mapped_at_creation: false,
             }),
             flat_vertices: None,
-            cameras: [None, None],
+            cameras: Default::default(),
         }
     }
 }
 
 impl Camera {
-    fn new(device: &wgpu::Device, indirect: bool) -> Self {
+    fn new(device: &wgpu::Device, indirect: bool, radiance: bool) -> Self {
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let uniform = wgpu::BufferBindingType::Uniform;
         let mut entries = vec![
             scene_uniform(),
             buffer_binding(3, storage, Stage::VERTEX),
-            buffer_binding(4, uniform, Stage::VERTEX_FRAGMENT),
+            buffer_binding(SETTINGS_BINDING, uniform, Stage::VERTEX_FRAGMENT),
             texture_binding(
                 5,
                 wgpu::TextureSampleType::Depth,
@@ -395,6 +443,9 @@ impl Camera {
         ];
         if indirect {
             entries.extend([1, 2].map(|binding| buffer_binding(binding, storage, Stage::VERTEX)));
+        }
+        if radiance {
+            entries.push(buffer_binding(RADIANCE_BINDING, storage, Stage::VERTEX));
         }
         Self {
             layout: bind_layout(device, "Indexed HDR motion layout", &entries),
@@ -416,7 +467,7 @@ impl Camera {
             let mut entries = vec![
                 (0, uniforms.as_entire_binding()),
                 (3, poses.as_entire_binding()),
-                (4, input.settings.as_entire_binding()),
+                (SETTINGS_BINDING, input.settings.as_entire_binding()),
                 (5, BindingResource::TextureView(depth)),
                 (6, previous_clip.as_entire_binding()),
             ];
@@ -425,6 +476,9 @@ impl Camera {
                     (1, instances.as_entire_binding()),
                     (2, visible.as_entire_binding()),
                 ]);
+            }
+            if let Some(radiance) = input.radiance {
+                entries.push((RADIANCE_BINDING, radiance.as_entire_binding()));
             }
             let entries: Vec<_> = entries
                 .into_iter()
@@ -441,8 +495,13 @@ impl Camera {
             settings: input.settings.clone(),
             depths: input.depths.map(Clone::clone),
             storage: storage.map(|buffers| buffers.map(Clone::clone)),
+            radiance: input.radiance.cloned(),
         }
     }
+}
+
+fn camera_index(indirect: bool, radiance: bool) -> usize {
+    usize::from(indirect) + 2 * usize::from(radiance)
 }
 
 fn buffer_binding(

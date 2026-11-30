@@ -75,6 +75,10 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
         }
         EditCommand::DeleteEntity { entity, .. } => {
             ensure!(
+                !source.has_character_collider(&entity),
+                "Remove the collider for {entity:?} in Scene Settings → Character before deleting the entity"
+            );
+            ensure!(
                 !draft
                     .entities
                     .iter()

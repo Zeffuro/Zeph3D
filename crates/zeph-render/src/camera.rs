@@ -21,7 +21,8 @@ pub use follow::{CameraFollow, CameraFollowCollision, CameraOffsetSpace};
 pub(crate) use follow::{FollowSample, RigidPose};
 pub use path::{CameraInterpolation, CameraKey, CameraPath};
 pub use views::CameraMotion;
-pub use views::{CameraDisplay, CameraPose, SceneCamera, SceneCameras};
+pub(crate) use views::ShotCamera;
+pub use views::{CameraDisplay, CameraPose, CheckpointShotSettings, SceneCamera, SceneCameras};
 
 const NEAR: f32 = 0.1;
 const DEFAULT_ORTHOGRAPHIC_FAR: f32 = 24.0;
@@ -348,6 +349,37 @@ impl EditorCamera {
             view.clip = Mat4::from_cols_array_2d(&columns);
         }
         view
+    }
+
+    pub(crate) fn return_to_follow(
+        mut self,
+        rig: &zeph_gameplay::character::CameraRig,
+        phase: f32,
+        aspect: f32,
+    ) -> Self {
+        let follow = Camera {
+            yaw: -rig.yaw(),
+            pitch: -rig.pitch(),
+            roll: 0.0,
+            fov_y_degrees: None,
+            mount: None,
+            ..self.camera
+        };
+        let distance = rig.distance().max(0.0001);
+        let follow_eye = rig.target() + follow.orientation() * Vec3::Z * distance;
+        let eye = Vec3::from_array(self.eye()).lerp(follow_eye, phase);
+        let rotation = self
+            .orientation()
+            .slerp(follow.orientation(), phase)
+            .normalize();
+        self.camera.distance += (distance - self.camera.distance) * phase;
+        self.camera.fov_y_degrees = self.camera.fov_y_degrees.map(|start| {
+            let end = (2.0 * follow.vertical_tangent(aspect).atan()).to_degrees();
+            start + (end - start) * phase
+        });
+        self.camera.mount = Some(Mount { eye, rotation });
+        self.target = eye - self.eye_offset();
+        self
     }
 }
 

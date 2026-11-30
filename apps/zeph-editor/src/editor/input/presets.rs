@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use zeph_input::{ActionMap, Control};
+use zeph_input::{Action, ActionMap, Control};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,7 +24,7 @@ impl InputPreset {
         }
     }
 
-    pub(super) fn map(self) -> ActionMap {
+    pub(super) fn map(self, project: &ActionMap) -> ActionMap {
         let mut map = ActionMap::default();
         map.bindings.retain(|binding| match self {
             Self::AllDevices => true,
@@ -32,6 +32,17 @@ impl InputPreset {
             Self::Gamepad => matches!(binding.control, Control::Gamepad(_)),
             Self::Touch => matches!(binding.control, Control::Touch(_)),
         });
+        map.named_actions.clone_from(&project.named_actions);
+        for &binding in &project.bindings {
+            if matches!(binding.action, Action::Named(_)) {
+                map.bindings.retain(|default| {
+                    default.context != binding.context
+                        || default.control != binding.control
+                        || default.modifiers != binding.modifiers
+                });
+                map.bindings.push(binding);
+            }
+        }
         map
     }
 }
@@ -43,14 +54,14 @@ mod tests {
     #[test]
     fn device_presets_partition_the_default_map() -> anyhow::Result<()> {
         let default = ActionMap::default();
-        assert!(InputPreset::AllDevices.map().is_default());
+        assert!(InputPreset::AllDevices.map(&default).is_default());
         let mut count = 0;
         for preset in [
             InputPreset::Keyboard,
             InputPreset::Gamepad,
             InputPreset::Touch,
         ] {
-            let map = preset.map();
+            let map = preset.map(&default);
             map.validate()?;
             assert!(!map.bindings.is_empty());
             assert!(
@@ -61,6 +72,27 @@ mod tests {
             count += map.bindings.len();
         }
         assert_eq!(count, default.bindings.len());
+        Ok(())
+    }
+
+    #[test]
+    fn device_presets_keep_project_actions_and_their_bindings() -> anyhow::Result<()> {
+        let mut project = ActionMap::default();
+        let name = zeph_input::ActionName::new("signal_beacon")?;
+        project.named_actions.push(name);
+        project
+            .named_actions
+            .push(zeph_input::ActionName::new("without_bindings")?);
+        let replaced_default = project.bindings[0];
+        project.bindings[0].action = Action::Named(name);
+        let custom = project.bindings[0];
+        for preset in InputPreset::ALL {
+            let map = preset.map(&project);
+            map.validate()?;
+            assert_eq!(map.named_actions, project.named_actions);
+            assert!(map.bindings.contains(&custom));
+            assert!(!map.bindings.contains(&replaced_default));
+        }
         Ok(())
     }
 }

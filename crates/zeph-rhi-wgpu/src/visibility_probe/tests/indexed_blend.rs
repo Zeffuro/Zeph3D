@@ -237,6 +237,7 @@ fn make_frame<'a>(
     Ok(Frame {
         lighting: hdr.then_some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &[],
             uniforms: LightingUniforms {
                 camera_matrix: camera,

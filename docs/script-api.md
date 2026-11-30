@@ -80,9 +80,33 @@ return function(tick, actors, speed, properties, gameplay)
 end
 ```
 
-`ZephGameplayUpdate<T>` describes the callback when gameplay context is available. The fifth argument is supplied if the scene has a gameplay variable, a named UI widget, or a UI signal action. `properties` can be `nil` when the script declares no properties.
+`ZephGameplayUpdate<T>` describes the callback when gameplay context is available. The fifth argument can carry gameplay variables, UI state and events, named actions, catalog data, and scripted camera state. `properties` can be `nil` when the script declares no properties.
 
 Return movement first and optional `ZephGameplayWrites` second. A second result of `{visible = false}` hides the attached entity and its children while its script continues running.
+
+### gameplay.camera
+
+In a perspective character scene with **Allow Luau camera shots** enabled, `gameplay.camera` provides read-only `active`, `scripted`, and `can_request` flags. Return a camera command in the second result on the triggering update.
+
+```luau
+local camera = gameplay.camera
+local interact = gameplay.actions[1].interact
+if camera and camera.can_request and interact and interact.pressed then
+    if not camera.active then
+        return {}, { camera = {
+            action = "play", view = "chest-wide", face = properties.look_at,
+            hold_ticks = 72, return_ticks = 48,
+        } }
+    elseif camera.scripted then
+        return {}, { camera = { action = "return" } }
+    end
+end
+return {}
+```
+
+`play` requires an inactive shot and a saved perspective view ID. If the view has a path, playback starts at its first key when the shot starts and advances throughout the hold. `face` optionally names an entity the character should turn toward. `hold_ticks` accepts 1–600 and defaults to 120. `return_ticks` accepts 0–600 and defaults to 45. Zero cuts straight back to the follow camera. `return` starts the active scripted shot's configured return from the last displayed pose on the next fixed step.
+
+The first accepted camera request in a fixed update applies at the next character step. An invalid request rejects the script's entire update. Respawn clears the shot and suppresses camera requests for that update. Hold and return durations count character steps. The follow camera keeps running on those steps so the eased return reaches its current pose.
 
 ### gameplay.values
 
@@ -163,6 +187,72 @@ pub extern "C" fn update(tick: u64) {
 ```
 
 Use the `update` function in the generated crate’s `src/lib.rs`. It runs at 60 Hz for each attachment. Add helpers through Insert… in the Scripts dock and call them during the update.
+
+### input::action
+
+```rust
+let signal: input::ActionState = input::action(1, "signal_beacon");
+```
+
+In Scripts, choose **Insert… → Input actions**. During fixed update, pass a player slot from 1 to 4 and the action's stable name from **Project → Input Map**, such as `jump` or `signal_beacon`.
+
+`ActionState` has three public Boolean fields. `held` is the current state. `pressed` and `released` report edges on this fixed tick. A short tap or wheel pulse can report both edges together. Reading the state leaves it available to other scripts. An unknown or inactive action returns three false fields. Gameplay action reads are inactive in menus that capture gameplay input.
+
+Use `input::strength(player, name)` to read how far a held stick direction or trigger is pressed. It returns a value from 0 to 1. A held digital binding returns 1. A released action or a same-tick digital pulse has strength 0. Check `pressed` to handle pulses.
+
+In the standalone player, Space can trigger the default `jump` action in a scene whose Rust script reads input. Shift+Space controls playback.
+
+### catalog::item
+
+```rust
+pub fn item<'a>(id: &str, buffer: &'a mut [u8]) -> Option<Item<'a>>
+```
+
+In **Scripts → Insert… → Gameplay catalog**, add the read-only helpers. Pass a stable catalog ID from **Project Settings → Gameplay Catalog** during fixed update. Use `[0; catalog::BUFFER_BYTES]` to hold any record. An item exposes UTF-8 `name` and `description` fields.
+
+```rust
+let mut buffer = [0; catalog::BUFFER_BYTES];
+if let Some(item) = catalog::item("ceramic-fuse", &mut buffer) {
+    let name = item.name;
+    // Use the borrowed name before reusing the buffer.
+}
+```
+
+Catalog lookups return `None` for a missing record, an invalid ID, or a buffer too small to hold the record. Returned text borrows the buffer.
+
+### catalog::quest
+
+```rust
+pub fn quest<'a>(id: &str, buffer: &'a mut [u8]) -> Option<Quest<'a>>
+```
+
+A quest exposes `title`, `objective`, and the optional `required_item` and `dialogue` IDs. Use the linked IDs for subsequent lookups. Keep player progress in gameplay variables.
+
+### catalog::quest_stage
+
+```rust
+pub fn quest_stage<'a>(id: &str, index: u32, buffer: &'a mut [u8]) -> Option<QuestStage<'a>>
+```
+
+Read an authored stage using its zero-based index. A stage exposes its `id`, `objective`, completion `signal`, and optional `required_item` ID. Use the current stage's stable ID in saved player state so reordering the Catalog keeps the stage identifiable.
+
+### catalog::dialogue
+
+```rust
+pub fn dialogue<'a>(id: &str, buffer: &'a mut [u8]) -> Option<Dialogue<'a>>
+```
+
+A dialogue record exposes `speaker`, `text`, and the optional `next` dialogue ID.
+
+### catalog::dialogue_choice
+
+```rust
+pub fn dialogue_choice<'a>(
+    id: &str, index: u32, buffer: &'a mut [u8],
+) -> Option<DialogueChoice<'a>>
+```
+
+Read a choice in authored order using its zero-based index. The returned fields are the choice `id`, its `label`, and the destination dialogue ID in `next`. An index past the last choice returns `None`.
 
 ### position
 

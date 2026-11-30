@@ -116,7 +116,7 @@ pub(super) fn select(
     instance
 }
 
-fn projected_scale(clip: Mat4, half: Vec3, extent: Extent) -> Option<f32> {
+pub(super) fn projected_scale(clip: Mat4, half: Vec3, extent: Extent) -> Option<f32> {
     if !clip.is_finite() {
         return None;
     }

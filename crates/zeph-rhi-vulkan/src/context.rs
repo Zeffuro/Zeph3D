@@ -47,19 +47,19 @@ impl InstanceOwner {
                 .iter()
                 .any(|extension| extension.extension_name_as_c_str().ok() == Some(name))
         };
-        let surface_maintenance_ext = has_extension(ash::ext::surface_maintenance1::NAME);
-        let surface_maintenance_khr = has_extension(KHR_SURFACE_MAINTENANCE);
+        let surface_capabilities2 = has_extension(ash::khr::get_surface_capabilities2::NAME);
+        let surface_maintenance_ext =
+            surface_capabilities2 && has_extension(ash::ext::surface_maintenance1::NAME);
+        let surface_maintenance_khr =
+            surface_capabilities2 && has_extension(KHR_SURFACE_MAINTENANCE);
         let mut extensions = Vec::new();
         if let Some(window) = window {
-            ensure!(
-                (surface_maintenance_ext || surface_maintenance_khr)
-                    && has_extension(ash::khr::get_surface_capabilities2::NAME),
-                "Vulkan surface maintenance is unavailable. Try --backend wgpu."
-            );
             extensions.extend_from_slice(ash_window::enumerate_required_extensions(
                 window.display_handle()?.as_raw(),
             )?);
-            extensions.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+            if surface_maintenance_ext || surface_maintenance_khr {
+                extensions.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+            }
             if surface_maintenance_ext {
                 extensions.push(ash::ext::surface_maintenance1::NAME.as_ptr());
             }
@@ -252,7 +252,7 @@ fn select_device(
             {
                 Some(ash::ext::swapchain_maintenance1::NAME)
             } else {
-                continue;
+                None
             }
         } else {
             match unsafe {
@@ -284,12 +284,11 @@ fn select_device(
         } else {
             1
         };
-        if core.dynamic_rendering == vk::FALSE
-            || core.synchronization2 == vk::FALSE
-            || (maintenance_extension.is_some() && present.swapchain_maintenance1 == vk::FALSE)
-        {
+        if core.dynamic_rendering == vk::FALSE || core.synchronization2 == vk::FALSE {
             continue;
         }
+        let maintenance_extension =
+            maintenance_extension.filter(|_| present.swapchain_maintenance1 == vk::TRUE);
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         for (index, family) in families.iter().enumerate() {
             if !family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
@@ -322,7 +321,7 @@ fn select_device(
     }
     candidates.into_iter().max_by_key(Candidate::rank).with_context(|| {
         if surface.is_some() {
-            "no Vulkan 1.3 adapter supports the required graphics, depth, swapchain maintenance and requested timing. Try --backend wgpu."
+            "no Vulkan 1.3 adapter supports the required graphics, depth, presentation and requested timing. Try --backend wgpu."
         } else {
             "no Vulkan 1.3 adapter supports the required offscreen color, depth and requested timing"
         }
@@ -332,6 +331,7 @@ fn select_device(
 pub(crate) struct Gpu {
     pub device: ash::Device,
     swapchain: Option<ash::khr::swapchain::Device>,
+    pub present_fences: bool,
     pub queue: vk::Queue,
     pub queue_family: u32,
     pub timestamp_bits: u32,
@@ -365,9 +365,13 @@ impl Gpu {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(selected.queue_family)
             .queue_priorities(&[1.0])];
-        let extensions = selected
-            .maintenance_extension
-            .map(|name| [ash::khr::swapchain::NAME.as_ptr(), name.as_ptr()]);
+        let mut extensions = Vec::new();
+        if surface.is_some() {
+            extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        if let Some(name) = selected.maintenance_extension {
+            extensions.push(name.as_ptr());
+        }
         let mut core = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
@@ -378,10 +382,10 @@ impl Gpu {
             .sampler_anisotropy(selected.max_sampler_anisotropy > 1);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
-            .enabled_extension_names(extensions.as_slice().first().map_or(&[], |list| &list[..]))
+            .enabled_extension_names(&extensions)
             .enabled_features(&features)
             .push_next(&mut core);
-        if extensions.is_some() {
+        if selected.maintenance_extension.is_some() {
             info = info.push_next(&mut present);
         }
         let name = selected
@@ -408,6 +412,7 @@ impl Gpu {
         let gpu = Self {
             device,
             swapchain,
+            present_fences: selected.maintenance_extension.is_some(),
             queue,
             memory,
             surface,
@@ -534,6 +539,17 @@ impl Gpu {
                 .get_physical_device_properties(self.physical)
         }
         .limits
+    }
+
+    pub fn has_compute_queue(&self) -> bool {
+        let families = unsafe {
+            self.instance
+                .handle
+                .get_physical_device_queue_family_properties(self.physical)
+        };
+        families[self.queue_family as usize]
+            .queue_flags
+            .contains(vk::QueueFlags::COMPUTE)
     }
 
     pub fn framebuffer_sample_counts(&self) -> vk::SampleCountFlags {

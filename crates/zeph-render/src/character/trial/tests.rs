@@ -52,7 +52,7 @@ fn traveling_pulses_stop_at_cover_or_range_and_reuse_bounded_slots() -> Result<(
             if matches!(tick, 1 | 11 | 21) {
                 tap(&mut router, Key::F)?;
             }
-            scene.apply_input(router.next_tick().players[0])?;
+            scene.apply_input(&router.next_tick().players[0])?;
             let trial = scene.character_snapshot().unwrap().trial.unwrap();
             assert_eq!(trial.hits, 0);
             assert_eq!(trial.targets[0].health, 6);
@@ -136,7 +136,7 @@ fn hostile_contact_uses_fixed_cooldown_and_reset_clears_the_round() -> Result<()
     let mut scene = SceneRenderer::new(&project, 0)?;
     let mut router = Router::new(&ActionMap::default())?;
     let tick = |scene: &mut SceneRenderer, router: &mut Router| {
-        scene.apply_input(router.next_tick().players[0])
+        scene.apply_input(&router.next_tick().players[0])
     };
     let inspect = |scene: &SceneRenderer| -> Result<_> {
         let state = scene

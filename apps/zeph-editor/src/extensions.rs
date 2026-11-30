@@ -8,6 +8,7 @@ use zeph_render::components::{
     ComponentFieldEdits, ComponentRecord, descriptor as component_schema,
 };
 
+pub mod package;
 mod panel_id;
 pub use panel_id::PanelId;
 

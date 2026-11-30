@@ -69,7 +69,6 @@ pub(super) struct RecentProjects {
 }
 
 impl RecentProjects {
-    #[cfg(feature = "wasm")]
     pub(super) fn state_directory(&self) -> Option<&Path> {
         self.directory.as_deref()
     }

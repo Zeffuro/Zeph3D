@@ -67,6 +67,7 @@ fn imported_image_placement_requires_the_captured_page() -> Result<()> {
         document: manifest.clone(),
         scene: "runtime-ui".into(),
         revision,
+        wayland_generation: None,
         destination: ImportDestination::UiImage {
             document: id.clone(),
             layer,

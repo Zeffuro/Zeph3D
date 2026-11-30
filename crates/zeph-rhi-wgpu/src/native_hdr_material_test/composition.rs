@@ -66,6 +66,7 @@ fn check_world_guides(target: &mut WgpuOffscreen, textured: bool) -> Result<()> 
     let identity = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(u8::from(i == j))));
     let mut lighting = LightingFrame {
         environment: None,
+        radiance_3d: None,
         vertices: &legacy,
         uniforms: LightingUniforms {
             camera_matrix: identity,
@@ -123,6 +124,7 @@ fn check_world_guides(target: &mut WgpuOffscreen, textured: bool) -> Result<()> 
             vertices: &[],
             ..lighting
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let guide_color = [0, resolved(2.0), 0, 255];
@@ -312,9 +314,11 @@ fn check_composition(target: &mut WgpuOffscreen) -> Result<()> {
         draws: &draws,
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &legacy,
             uniforms,
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let image = target.draw_rgba8(frame)?;

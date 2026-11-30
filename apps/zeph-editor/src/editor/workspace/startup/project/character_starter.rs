@@ -73,7 +73,7 @@ mod tests {
         input: &mut Router,
         tick: u64,
     ) -> Result<()> {
-        renderer.apply_input(input.next_tick().players[0])?;
+        renderer.apply_input(&input.next_tick().players[0])?;
         let time = Duration::from_nanos((tick * 1_000_000_000).div_ceil(60));
         renderer.frame_at_current_pose(
             project,

@@ -55,10 +55,22 @@ impl EditorApp {
     pub(super) fn dispatch_export_action(&mut self, action: ExportAction) {
         let result = match action {
             ExportAction::Start(request) => self.start_export(request),
+            ExportAction::EditPreset(edit) => self.editor.extensions.edit_export_presets(edit),
             ExportAction::Cancel => {
                 self.exporter.cancel();
                 Ok(())
             }
+            #[cfg(windows)]
+            ExportAction::BrowseOutput => self
+                .editor
+                .document
+                .as_ref()
+                .context("No document is open")
+                .and_then(|document| self.exporter.browse_output(document.root())),
+            ExportAction::OpenPackageFolder => self.exporter.open_package_folder(),
+            ExportAction::OpenBranding => self.open_tool(super::Panel::ProjectSettings).map(|()| {
+                self.editor.show_project_branding();
+            }),
             ExportAction::Launch(_)
                 if self.confirm_close
                     || self.close_after_export

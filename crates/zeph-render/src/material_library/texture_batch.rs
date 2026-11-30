@@ -28,6 +28,15 @@ impl<'a> PreparedTextureBatch<'a> {
         force_rgba8: bool,
         supports: impl Fn(TextureFormat) -> bool,
     ) -> Result<Self> {
+        Self::with_mip_selection(sources, force_rgba8, supports, |_| 0)
+    }
+
+    pub fn with_mip_selection(
+        sources: &[TextureSource<'a>],
+        force_rgba8: bool,
+        supports: impl Fn(TextureFormat) -> bool,
+        first_level: impl Fn(&AssetId) -> u32,
+    ) -> Result<Self> {
         let textures = sources
             .iter()
             .map(|source| {
@@ -37,7 +46,7 @@ impl<'a> PreparedTextureBatch<'a> {
                         PreparedSource::Borrowed(TextureSource::environment_upload(map))
                     }
                     TextureSource::Cooked(id, texture) => PreparedSource::Cooked(
-                        PreparedTexture::new(texture, force_rgba8, &supports)
+                        PreparedTexture::from_mip(texture, first_level(id), force_rgba8, &supports)
                             .with_context(|| format!("prepare cooked texture {id}"))?,
                     ),
                 })
@@ -189,6 +198,35 @@ mod tests {
         })?;
         assert_eq!(called, 2);
         assert_eq!(cache.resident_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_texture_replacement_keeps_the_previous_binding() -> Result<()> {
+        let id = AssetId::parse("texture/surface")?;
+        let mut slots = TextureSlots::default();
+        let old = slots.insert(());
+        let mut cache = SceneTextureCache::default();
+        cache.handles.insert(id.clone(), old);
+
+        assert!(
+            cache
+                .replace_resident(&id, |_| anyhow::bail!("upload failed"))
+                .is_err()
+        );
+        assert_eq!(cache.resolve(Some(&id))?, old);
+        let new = slots.insert(());
+        cache.replace_resident(&id, |current| {
+            assert_eq!(current, old);
+            Ok(new)
+        })?;
+        assert_eq!(cache.resolve(Some(&id))?, new);
+        let missing = AssetId::parse("texture/missing")?;
+        assert!(
+            cache
+                .replace_resident(&missing, |_| panic!("unbound upload"))
+                .is_err()
+        );
         Ok(())
     }
 }

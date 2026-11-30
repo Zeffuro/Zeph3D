@@ -227,3 +227,30 @@ fn script_insert_rust_property_reader_uses_the_declared_type_and_prevents_duplic
     assert!(dialog.proposal(original).is_err());
     Ok(())
 }
+
+#[cfg(feature = "wasm")]
+#[test]
+fn script_insert_rust_input_actions_preserves_the_starter_and_rejects_duplicates() -> Result<()> {
+    let mut dialog = Dialog::new(1, true);
+    dialog.action = Action::RustInputActions;
+    let original = crate::editor::project_rust::SCRIPT_TEMPLATE;
+    assert!(!original.contains("zeph_input_v1"));
+    let original = original.replace('\n', "\r\n");
+    let (offset, helper) = dialog.proposal(&original)?;
+    assert_eq!(offset, original.len());
+    assert!(helper.contains("pub fn action(player: u32, name: &str) -> ActionState"));
+    assert!(helper.contains("wasm_import_module = \"zeph_input_v1\""));
+    assert!(!helper.replace("\r\n", "").contains('\n'));
+    assert!(dialog.proposal(&format!("{original}{helper}")).is_err());
+    assert!(dialog.proposal("pub mod /* existing */ r#input;").is_err());
+    assert!(dialog.proposal("// pub mod input {}").is_ok());
+    let oversized = " ".repeat(zeph_asset::MAX_SCRIPT_SOURCE_BYTES);
+    assert!(
+        dialog
+            .proposal(&oversized)
+            .unwrap_err()
+            .to_string()
+            .contains("source limit")
+    );
+    Ok(())
+}

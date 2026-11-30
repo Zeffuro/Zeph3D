@@ -216,6 +216,40 @@ impl ScriptEditor {
         Ok(())
     }
 
+    #[cfg(feature = "wasm")]
+    pub(super) fn open_rust_diagnostic(
+        &mut self,
+        assets: &AssetBrowser,
+        id: AssetId,
+        diagnostic: &super::project_rust::Diagnostic,
+    ) -> Result<()> {
+        let module =
+            (diagnostic.relative != Path::new("lib.rs")).then(|| diagnostic.relative.clone());
+        let disk = ScriptDocument::load(assets, id, module)?;
+        let index = self
+            .documents
+            .iter()
+            .position(|open| open.id == disk.id && open.module == disk.module);
+        ensure!(
+            blake3::hash(disk.text.as_bytes()) == diagnostic.source_hash
+                && disk.text.is_char_boundary(diagnostic.byte)
+                && index.is_none_or(|index| {
+                    let open = &self.documents[index];
+                    open.path == disk.path && open.text == disk.text
+                }),
+            "Source changed since this build. Build again for an updated location."
+        );
+        let index = index.unwrap_or_else(|| {
+            self.documents.push(disk);
+            self.documents.len() - 1
+        });
+        self.activate(Some(index));
+        self.focus_source = true;
+        self.rust_language
+            .jump_to_byte(&self.documents[index], diagnostic.byte);
+        Ok(())
+    }
+
     fn open_file(&mut self, assets: &AssetBrowser, id: AssetId) -> Result<()> {
         self.open_source(assets, id, None)
     }
@@ -383,7 +417,7 @@ impl Editor {
             let path = files::project_path(&document.path, root);
             if cfg!(feature = "wasm") && !document.is_luau() {
                 #[cfg(feature = "wasm")]
-                self.rust_build_status(ui, &document.id, &path);
+                self.rust_build_status(ui, &document.id.clone(), &path);
             } else {
                 ui.add(egui::Label::new(egui::RichText::new(&path).weak()).truncate())
                     .on_hover_text(path);

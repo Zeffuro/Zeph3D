@@ -5,6 +5,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use glam::Vec3;
+use zeph_input::{ActionMap, InputFrame};
 use zeph_scene::{LocalTransform, Runtime, Visual};
 
 use crate::{
@@ -28,6 +29,21 @@ mod placed_camera_tests;
 pub(super) use camera_tracking::attach_camera_tracking;
 
 impl SceneRenderer {
+    pub fn refresh_input_hints(&mut self, project: &Project, map: &ActionMap) -> Result<()> {
+        let definition = &project.scenes[self.scene];
+        if let Some(ui) = &mut self.runtime_ui
+            && let Some(labels) = definition.effective_runtime_ui().and_then(|root| {
+                definition
+                    .entities()
+                    .and_then(|entities| root.bound_hud(entities))
+            })
+            && definition.duel().is_none()
+        {
+            ui.bind_combat_actions(labels, map)?;
+        }
+        Ok(())
+    }
+
     fn camera_sample_seconds(&self) -> f64 {
         self.runtime.as_ref().map_or_else(
             || self.elapsed.as_secs_f64(),
@@ -134,7 +150,40 @@ impl SceneRenderer {
         self.entity_skins.events.has_bursts()
     }
 
+    pub fn uses_action_input(&self, project: &Project) -> bool {
+        self.script_action_input || project.scene_uses_action_input(self.scene_index())
+    }
+
+    pub fn supports_action_replay(&self, project: &Project) -> bool {
+        self.script_action_input || project.scene_supports_replay(self.scene_index())
+    }
+
+    pub fn uses_wasm_action_input(&self) -> bool {
+        #[cfg(feature = "wasm")]
+        {
+            self.runtime
+                .as_ref()
+                .is_some_and(Runtime::has_wasm_action_input)
+        }
+        #[cfg(not(feature = "wasm"))]
+        false
+    }
+
+    pub(crate) fn uses_wasm_catalog(&self) -> bool {
+        #[cfg(feature = "wasm")]
+        {
+            self.runtime
+                .as_ref()
+                .is_some_and(Runtime::has_wasm_catalog_reader)
+        }
+        #[cfg(not(feature = "wasm"))]
+        false
+    }
+
     pub fn requires_input_tick_simulation(&self) -> bool {
+        if self.script_action_input {
+            return true;
+        }
         if !self.has_fixed_actor_input() {
             return false;
         }
@@ -171,6 +220,25 @@ impl SceneRenderer {
                 ui.sync_gameplay_state(Some(current));
             }
         }
+    }
+
+    pub fn apply_save_slot(
+        &mut self,
+        project: &Project,
+        root: &std::path::Path,
+        action: crate::SaveSlotAction<'_>,
+    ) -> Result<()> {
+        let runtime = self
+            .runtime
+            .as_mut()
+            .context("scene has no gameplay runtime")?;
+        crate::gameplay_saves::apply(runtime, project, root, action)?;
+        if matches!(action, crate::SaveSlotAction::Load(_))
+            && let Some(ui) = &mut self.runtime_ui
+        {
+            ui.sync_gameplay_state(Some(runtime));
+        }
+        Ok(())
     }
 
     pub fn simulation_elapsed(&self) -> Duration {
@@ -251,6 +319,42 @@ impl SceneRenderer {
     }
 }
 
+impl SceneRenderer {
+    pub fn apply_action_input(&mut self, frame: &InputFrame) -> Result<()> {
+        if frame.context == zeph_input::Context::Gameplay {
+            #[cfg(feature = "luau")]
+            if !self.script_action_input
+                && self.runtime.as_ref().is_some_and(Runtime::has_luau_scripts)
+                && frame.has_named_actions()
+            {
+                self.script_action_input = true;
+            }
+            if self.script_action_input
+                && let Some(runtime) = &mut self.runtime
+            {
+                runtime.set_script_input(Some(frame.clone()));
+            }
+            let [first, second, ..] = &frame.players;
+            if self.has_duel() {
+                self.apply_player_inputs([first, second])?;
+            } else {
+                self.apply_input(first)?;
+            }
+        } else {
+            self.clear_script_action_input();
+        }
+        Ok(())
+    }
+
+    pub fn clear_script_action_input(&mut self) {
+        if self.script_action_input
+            && let Some(runtime) = &mut self.runtime
+        {
+            runtime.set_script_input(Some(InputFrame::default()));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WorldParts<'a> {
     pub(super) runtime: Option<Runtime>,
@@ -281,6 +385,10 @@ pub(super) fn build<'a>(
             local_values.cloned().unwrap_or_default(),
             project.game_variables(),
         )?;
+    }
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    if play && !project.gameplay_catalog().is_empty() {
+        runtime.set_script_catalog(project.gameplay_catalog().clone());
     }
     let mut authored_geometry = None;
     let mut hidden = HashSet::new();
@@ -328,14 +436,20 @@ pub(super) fn build<'a>(
                 !play,
             )?;
             if play && let Some(config) = &scene.character {
-                character = Some(Box::new(CharacterScene::new(
+                #[allow(unused_mut)]
+                let mut controller = Box::new(CharacterScene::new(
                     project,
                     config,
                     scene,
                     &ids,
                     &mut runtime,
                     definition.checkpoint_camera(),
-                )?));
+                )?);
+                #[cfg(feature = "luau")]
+                if definition.cameras.scripted_shots() && scene.has_luau_scripts() {
+                    controller.configure_script_cameras(&definition.cameras, &ids, &mut runtime);
+                }
+                character = Some(controller);
             }
             if let Some(config) = &scene.navigation {
                 board_view = Some(Box::new(navigation::BoardView::new(config, &ids)));

@@ -116,6 +116,7 @@ fn failed_viewport_intake_reports_once_without_a_placement() -> Result<()> {
             document: root.path().join("project.json"),
             scene: "main".into(),
             revision: 0,
+            wayland_generation: None,
             destination: ImportDestination::Model {
                 point: [1.0, 2.0, 3.0],
             },
@@ -142,6 +143,7 @@ fn image_placement_intake_rejects_model_sources_and_reports_missing_textures_onc
         document: root.path().join("project.json"),
         scene: "main".into(),
         revision: 0,
+        wayland_generation: None,
         destination: ImportDestination::UiImage {
             document: document.clone(),
             layer: Layer::Hud,
@@ -190,6 +192,7 @@ fn image_placement_intake_returns_cooked_texture_and_target() -> Result<()> {
             document: project.clone(),
             scene: "main".into(),
             revision: 23,
+            wayland_generation: None,
             destination: ImportDestination::UiImage {
                 document: ui.clone(),
                 layer: Layer::Pause,

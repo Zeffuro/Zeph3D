@@ -59,7 +59,14 @@ fn widget_quads(node: &Node, glyph_reserve: &impl Fn(WidgetId) -> usize) -> usiz
         Widget::Section { .. } => 2,
         Widget::Image => return image_quads,
         Widget::ProgressBar { .. } => return 2,
-        Widget::TextEntry => return 4 + (2 * MAX_ENTRY_BYTES).max(glyph_count(&node.text)),
+        Widget::TextEntry => {
+            let hint = if node.typeface.is_some() {
+                2 * node.text.len()
+            } else {
+                glyph_count(&node.text)
+            };
+            return 4 + (2 * MAX_ENTRY_BYTES).max(hint);
+        }
         Widget::Slider { .. } | Widget::Toggle { .. } => 3,
         Widget::ChoiceList { rows, .. } => {
             let visible = usize::from(rows).min(node.choices.len());
@@ -188,7 +195,32 @@ pub(super) fn append(
             Widget::TextEntry => {
                 batch.quad(item.rect, clip, depth, control, None)?;
                 if let Some(view) = ui.text_view(item.id) {
-                    batch.entry(view, text, clip, depth, depth_step)?;
+                    if node.typeface.is_some() && view.text.is_empty() && view.caret.is_none() {
+                        let mut rect = view.bounds;
+                        rect.min[1] = view.text_top;
+                        batch.shaped_caption(
+                            item,
+                            node,
+                            text,
+                            Caption {
+                                rect,
+                                clip: clip.intersect(view.bounds),
+                                font_size: view.glyph_size / scale,
+                                glyph_size: view.glyph_size,
+                                wrap: false,
+                            },
+                            None,
+                            labels,
+                            images,
+                            std::iter::once(text_effects::Layer::foreground(
+                                depth + depth_step * 0.75,
+                                MUTED,
+                            )),
+                        )?;
+                    } else {
+                        let atlas = node.typeface.as_ref().map(|id| (item, id, &mut *images));
+                        batch.entry(view, text, clip, depth, depth_step, atlas)?;
+                    }
                 }
                 continue;
             }
@@ -379,13 +411,11 @@ impl Batch<'_> {
         clip: Rect,
         depth: f32,
         step: f32,
+        mut atlas: Option<(&zeph_ui::Item, &zeph_asset::AssetId, &mut images::Paint)>,
     ) -> Result<()> {
         let clip = clip.intersect(view.bounds);
         let size = view.glyph_size;
-        let origin = [
-            view.bounds.min[0],
-            view.bounds.min[1] + (view.bounds.size()[1] - size) * 0.5,
-        ];
+        let origin = [view.bounds.min[0], view.text_top];
         let start = |x: f32| origin[0] + (x - view.scroll) * size;
         if !view.selection.is_empty() {
             let rect = Rect {
@@ -415,16 +445,18 @@ impl Batch<'_> {
         }
         if let Some(glyphs) = view.glyphs {
             for glyph in glyphs {
-                self.quad_with_texels(
-                    Rect {
-                        min: [start(glyph.min[0]), origin[1] + glyph.min[1] * size],
-                        max: [start(glyph.max[0]), origin[1] + glyph.max[1] * size],
-                    },
-                    clip,
-                    depth,
-                    TEXT,
-                    Some(glyph.texels),
-                )?;
+                let rect = Rect {
+                    min: [start(glyph.min[0]), origin[1] + glyph.min[1] * size],
+                    max: [start(glyph.max[0]), origin[1] + glyph.max[1] * size],
+                };
+                if glyph.source == zeph_text::GlyphSource::Project {
+                    let (item, id, images) =
+                        atlas.as_mut().expect("project entry glyph has a typeface");
+                    let layer = text_effects::Layer::foreground(depth, TEXT);
+                    images.push_glyph(item, id, rect, clip, self.size, layer, glyph.texels)?;
+                } else {
+                    self.quad_with_texels(rect, clip, depth, TEXT, Some(glyph.texels))?;
+                }
             }
             Ok(())
         } else {

@@ -81,9 +81,11 @@ fn check_lights(target: &mut WgpuOffscreen) -> Result<()> {
         draws: &[],
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &vertices,
             uniforms,
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let mut render = |uniforms| target.draw_rgba8(frame(uniforms));

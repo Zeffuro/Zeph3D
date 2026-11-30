@@ -233,7 +233,7 @@ impl SceneRenderer {
             .is_some_and(zeph_ui::menu::Menu::captures_gameplay)
     }
 
-    pub(in crate::presenter) fn step_navigation(&mut self, actions: PlayerActions) -> Result<()> {
+    pub(in crate::presenter) fn step_navigation(&mut self, actions: &PlayerActions) -> Result<()> {
         if let Some((board, runtime)) = self.navigation.as_mut().zip(self.runtime.as_mut()) {
             zeph_profile::scope!("Navigation fixed step");
             if board.step_lane(

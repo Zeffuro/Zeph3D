@@ -7,8 +7,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ash::vk;
 use zeph_rhi::{
-    AntiAliasing, Extent, Frame, LIGHTING_PASSES, Options, TextureFormat, TextureHandle,
-    TextureSlots, TextureUpload, ascii,
+    AntiAliasing, Extent, Frame, LIGHTING_PASSES, Options, OwnedTextureUpload, TextureFormat,
+    TextureHandle, TextureSlots, TextureUpload, ascii,
 };
 
 use crate::{
@@ -205,6 +205,21 @@ impl VulkanOffscreen {
             .into_iter()
             .map(|texture| resources.textures.insert(texture))
             .collect())
+    }
+
+    /// Submits one texture on the graphics queue without waiting for its fence.
+    pub fn begin_texture_upload(&mut self, upload: OwnedTextureUpload) -> Result<()> {
+        self.check_device()?;
+        self.resources.bindings.begin_upload(upload.as_upload())
+    }
+
+    pub fn poll_texture_upload(&mut self) -> Result<Option<TextureHandle>> {
+        self.check_device()?;
+        let resources = &mut *self.resources;
+        Ok(resources
+            .bindings
+            .poll_upload()?
+            .map(|texture| resources.textures.insert(texture)))
     }
 
     pub fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {

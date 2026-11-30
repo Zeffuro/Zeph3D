@@ -182,6 +182,7 @@ fn gameplay_widget_writes_validate_with_moves_and_variables() {
                 values: &values,
                 ui: &widgets,
                 ui_events: &[],
+                actions: None,
             },
         )
         .map(|(moves, writes)| (moves.to_vec(), writes))
@@ -279,6 +280,7 @@ fn gameplay_ui_activation_events_are_ordered_and_read_only() {
                 values: &Default::default(),
                 ui: &Default::default(),
                 ui_events,
+                actions: None,
             },
         )
         .map(|_| ())
@@ -306,6 +308,61 @@ fn gameplay_ui_activation_events_are_ordered_and_read_only() {
             "return function(_, _, _, _, gameplay) gameplay.{mutation}; return {{}} end"
         ));
         let error = run(&mut vm, 1, &events).unwrap_err();
+        assert!(error.to_string().contains("readonly"), "{error}");
+    }
+}
+
+#[test]
+fn gameplay_actions_are_indexed_by_player_and_read_only() {
+    let frame: zeph_input::InputFrame = serde_json::from_str(
+        r#"{"context":"gameplay","players":[
+            {"held":["jump"],"pressed":[],"released":[]},
+            {"held":[],"pressed":[],"released":[]},
+            {"held":[],"pressed":[],"released":[]},
+            {"held":[],"pressed":[{"named":"signal_beacon"}],"released":[{"named":"signal_beacon"}]}
+        ]}"#,
+    )
+    .unwrap();
+    let run = |vm: &mut Script| {
+        vm.step_with_gameplay(
+            1,
+            &[],
+            1.0,
+            GameplayInput {
+                triggers: &[],
+                values: &Default::default(),
+                ui: &Default::default(),
+                ui_events: &[],
+                actions: Some(&frame),
+            },
+        )
+        .map(|_| ())
+    };
+    let mut vm = script(
+        r#"
+        return function(_, _, _, _, gameplay)
+            local actions = gameplay.actions
+            assert(#actions == 4 and actions[0] == nil and actions[5] == nil)
+            local jump = actions[1].jump
+            assert(jump.held == true and jump.pressed == false and jump.released == false)
+            assert(actions[1].signal_beacon == nil and actions[2].jump == nil)
+            local signal = actions[4].signal_beacon
+            assert(signal.held == false and signal.pressed == true and signal.released == true)
+            return {}
+        end
+        "#,
+    );
+    run(&mut vm).unwrap();
+    for mutation in [
+        "actions = {}",
+        "actions[4] = {}",
+        "actions[4].other_action = {}",
+        "actions[4].signal_beacon.held = true",
+    ] {
+        let mut vm = script(&format!(
+            "return function(_, _, _, _, gameplay) gameplay.{mutation}; return {{}} end"
+        ));
+        let error = run(&mut vm).unwrap_err();
         assert!(error.to_string().contains("readonly"), "{error}");
     }
 }

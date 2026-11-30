@@ -41,11 +41,13 @@ type Fault = Arc<OnceLock<String>>;
 #[derive(Default)]
 pub(super) struct EntityWasm {
     faults: HashMap<EntityId, Fault>,
+    reads_action_input: bool,
+    reads_catalog: bool,
 }
 
 pub(super) struct Attachment {
     entity: EntityId,
-    plugin: Plugin,
+    pub(super) plugin: Plugin,
     fault: Fault,
 }
 
@@ -89,7 +91,7 @@ impl Runtime {
             "entity already has a Luau attachment"
         );
 
-        let plugin = module.0.instantiate_with_properties(GRANTS, properties)?;
+        let mut plugin = module.0.instantiate_with_properties(GRANTS, properties)?;
         if self.entity_wasm.faults.is_empty() {
             self.ensure_script_state();
             self.add_fixed_system(
@@ -101,17 +103,28 @@ impl Runtime {
             );
         }
         let fault = Fault::default();
-        self.resources
+        let mut state = self
+            .resources
             .get_mut::<ScriptState>()
-            .expect("entity Wasm attachments")
-            .wasm
-            .push(Attachment {
-                entity,
-                plugin,
-                fault: fault.clone(),
-            });
+            .expect("entity Wasm attachments");
+        plugin.set_gameplay_catalog(state.catalog.as_ref());
+        state.wasm.push(Attachment {
+            entity,
+            plugin,
+            fault: fault.clone(),
+        });
         self.entity_wasm.faults.insert(entity, fault);
+        self.entity_wasm.reads_action_input |= module.0.uses_action_input();
+        self.entity_wasm.reads_catalog |= module.0.uses_gameplay_catalog();
         Ok(())
+    }
+
+    pub fn has_wasm_action_input(&self) -> bool {
+        self.entity_wasm.reads_action_input
+    }
+
+    pub fn has_wasm_catalog_reader(&self) -> bool {
+        self.entity_wasm.reads_catalog
     }
 
     pub fn wasm_fault(&self, entity: EntityId) -> Option<&str> {
@@ -137,11 +150,13 @@ impl Runtime {
 fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
     let tick = context.time().tick;
     let mut state = context.resources.get_mut::<ScriptState>()?;
+    state.begin_input_tick(tick);
     let ScriptState {
         values,
         wasm,
         widgets,
         ui_events,
+        input,
         ..
     } = &mut *state;
     let events = ui_events.at_tick(tick);
@@ -156,12 +171,13 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
             position: pose.current.translation.to_array(),
             movable: true,
         };
-        match attachment.plugin.step_with_ui_events(
+        match attachment.plugin.step_with_scene_input(
             tick,
             &[actor],
             values,
             &mut widgets.states,
             events,
+            input.as_mut(),
         ) {
             Ok((commands, writes, ui_writes)) => {
                 if let Some(command) = commands.first() {

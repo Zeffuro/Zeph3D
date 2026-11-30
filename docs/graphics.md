@@ -4,6 +4,8 @@ Use **Project → Project Settings → Player** to set frame pacing, shadows and
 
 [Documentation](README.md) · [Zeph3D](../README.md)
 
+Set `ZEPH_WGPU_SOFTWARE_ADAPTER=1` to require a software adapter for a wgpu player launch. On Windows, set `WGPU_BACKEND=dx12` and launch the player with `--backend wgpu` to test WARP.
+
 ## DLSS Quality on Windows
 
 DLSS Quality, Balanced and Performance are opt-in for perspective HDR scenes on supported NVIDIA adapters using Windows Direct3D 12 or Vulkan. In the Windows editor, open **Project Settings → NVIDIA DLSS** to enable it for the title and set up the verified Streamline 2.14.16 runtime with the current Zeph3D bridge. Choose the tier, render scale, and optional model preset in the Player defaults or the game's graphics menu. External Vulkan runs use wgpu's Vulkan renderer when DLSS is available. The native Vulkan renderer handles Vulkan runs with DLSS disabled or unavailable.

@@ -11,14 +11,16 @@ use zeph_asset::{
     MeshMaterials, Texture, TexturePixels,
 };
 use zeph_rhi::{
-    AlphaMode, DrawTexture, Extent, TextureAddressMode, TextureFilter, TextureFormat,
-    TextureHandle, TextureMipFilter, TextureSampler, TextureUpload,
+    AlphaMode, DrawTexture, Extent, OwnedTextureUpload, TextureAddressMode, TextureFilter,
+    TextureFormat, TextureHandle, TextureMipFilter, TextureSampler, TextureUpload,
 };
 
 use crate::{EntityVisual, Geometry, PrefabLibrary, Project, entity_scene::validate_entity_id};
 
 mod shared_mesh_textures;
 mod texture_batch;
+#[cfg(test)]
+mod texture_tests;
 pub(super) use shared_mesh_textures::PendingMeshTextures;
 pub use texture_batch::PreparedTextureBatch;
 
@@ -33,6 +35,18 @@ pub(crate) struct SurfaceMaterial {
 }
 
 impl SurfaceMaterial {
+    pub(crate) fn radiance_samplers(&self) -> [TextureSampler; 2] {
+        [self.samplers[0], self.samplers[4]]
+    }
+
+    pub(crate) fn uses_mipmaps(&self, role: usize) -> bool {
+        self.samplers[role].mip_filter != TextureMipFilter::None
+    }
+
+    pub(crate) fn mip_anisotropy(&self, role: usize, requested: u16) -> u16 {
+        self.samplers[role].with_anisotropy(requested).anisotropy
+    }
+
     pub fn authored(definition: AuthoredMaterial, id: Option<&str>) -> Self {
         let samplers = definition.texture_roles().map(|(_, asset, _)| {
             if definition.trilinear && asset.is_some() {
@@ -186,7 +200,7 @@ impl AuthoredMaterial {
         self.texture_roles().into_iter().filter_map(|(_, id, _)| id)
     }
 
-    fn texture_roles(&self) -> [(&'static str, Option<&AssetId>, bool); 5] {
+    pub(crate) fn texture_roles(&self) -> [(&'static str, Option<&AssetId>, bool); 5] {
         [
             ("base color", self.base_color_texture.as_ref(), true),
             (
@@ -474,19 +488,42 @@ impl PreparedTexture {
         force_rgba8: bool,
         supports: impl FnOnce(TextureFormat) -> bool,
     ) -> Result<Self> {
+        Self::from_mip(texture, 0, force_rgba8, supports)
+    }
+
+    pub fn from_mip(
+        texture: &Texture,
+        first_level: u32,
+        force_rgba8: bool,
+        supports: impl FnOnce(TextureFormat) -> bool,
+    ) -> Result<Self> {
         zeph_profile::scope!("Prepare cooked texture");
-        let bc7 = if texture.srgb() {
-            TextureFormat::Bc7Srgb
-        } else {
-            TextureFormat::Bc7Unorm
-        };
-        let pixels = texture.transcode(!force_rgba8 && supports(bc7))?;
-        let format = match (pixels.bc7, pixels.srgb) {
-            (true, _) => bc7,
+        let prefer_bc7 = !force_rgba8 && supports(Self::format(true, texture.srgb()));
+        let pixels = texture.transcode_from(first_level, prefer_bc7)?;
+        let format = Self::format(pixels.bc7, pixels.srgb);
+        Ok(Self { pixels, format })
+    }
+
+    /// Predicts the upload format and payload using the cooked texture metadata.
+    pub fn mip_layout(
+        texture: &Texture,
+        first_level: u32,
+        force_rgba8: bool,
+        supports: impl FnOnce(TextureFormat) -> bool,
+    ) -> Option<(TextureFormat, u64)> {
+        let srgb = texture.srgb();
+        let prefer_bc7 = !force_rgba8 && supports(Self::format(true, srgb));
+        let (bc7, bytes) = texture.mip_payload_layout(first_level, prefer_bc7)?;
+        Some((Self::format(bc7, srgb), bytes))
+    }
+
+    fn format(bc7: bool, srgb: bool) -> TextureFormat {
+        match (bc7, srgb) {
+            (true, true) => TextureFormat::Bc7Srgb,
+            (true, false) => TextureFormat::Bc7Unorm,
             (false, true) => TextureFormat::Rgba8Srgb,
             (false, false) => TextureFormat::Rgba8Unorm,
-        };
-        Ok(Self { pixels, format })
+        }
     }
 
     pub fn upload(&self) -> TextureUpload<'_> {
@@ -499,6 +536,17 @@ impl PreparedTexture {
             mips: &self.pixels.mips,
         }
     }
+
+    pub fn into_upload(self) -> OwnedTextureUpload {
+        OwnedTextureUpload {
+            extent: Extent {
+                width: self.pixels.width,
+                height: self.pixels.height,
+            },
+            format: self.format,
+            mips: self.pixels.mips,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -508,6 +556,26 @@ pub struct SceneTextureCache {
 }
 
 impl SceneTextureCache {
+    pub fn replace_resident(
+        &mut self,
+        id: &AssetId,
+        replace: impl FnOnce(TextureHandle) -> Result<TextureHandle>,
+    ) -> Result<()> {
+        let handle = self
+            .handles
+            .get_mut(id)
+            .with_context(|| format!("scene texture {id} was not uploaded"))?;
+        *handle = replace(*handle)?;
+        Ok(())
+    }
+
+    pub fn drain(&mut self) -> impl Iterator<Item = TextureHandle> + '_ {
+        self.handles
+            .drain()
+            .map(|(_, handle)| handle)
+            .chain(self.white.take())
+    }
+
     pub fn prepare_project(
         &mut self,
         project: &Project,

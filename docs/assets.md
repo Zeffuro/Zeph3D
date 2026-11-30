@@ -10,6 +10,8 @@ Drop one glTF or GLB from your file manager directly onto the editable **Viewpor
 
 Drop files from your file manager onto the **Assets** dock. On Windows, **Import files…** also opens a picker for one or more files. Zeph3D copies supported sources and their dependencies into the project, cooks them in the background, and selects the last imported asset. Choose any asset in the import result menu to reveal it.
 
+On Linux, drag files into the main editor window on Wayland or X11. To import a file already in the project's `source/` directory, use **Assets → Sources → Import source…**.
+
 Drop PNG, JPEG or KTX2 files to create textures. The editor cooks PNG and JPEG with mipmaps using its bundled cooker. In the Runtime UI Inspector, choose the cooked texture for an Image widget or a panel background.
 
 In **UI Design**, drop one PNG, JPEG or KTX2 from your file manager inside the canvas safe area to import it and place a new Image on the active page. If you switch pages or edit the scene during import, the texture stays available in **Assets**. Undo removes the widget and keeps the texture.
@@ -44,6 +46,8 @@ Open **HDR Textured Materials** to see that panel under warm and cool lights wit
 
 Use **Assets → Import options** with an unused `mesh/` ID when cooking files already staged under the project's `source` directory. Select the result under **Inspector → Visual** and choose **Cooked material** to use the imported surfaces. Checked export includes the mesh with its textures. The Assets dock reports when a tracked external image changes.
 
+Select a cooked mesh and open **Details → Preview & materials** to inspect its shape and material slots before placing it. The geometry preview uses neutral lighting. Choose a material to see which maps it uses, its opacity mode, and its metallic and roughness values. Click a shared map to reveal the cooked texture in Assets. **Overview** shows the source files and dependency warnings.
+
 Static mesh imports share identical cooked textures under `assets/texture/gltf`. To use the same layout from the CLI, pass `--shared-textures <project>/assets`. The source files stay in place, and the CLI still supports a self-contained mesh when the option is omitted.
 
 Enable **Generate mesh LODs** when importing a static mesh to cook up to three simplified levels. The editor and player select a level for authored meshes from estimated screen-space error. Open **Static Mesh Detail Levels** in the Showcase, select a panel, then zoom the viewport to see its active LOD and triangle count. Direct control uses `import_asset` with `mesh_lods: true` and reads `inspect.viewport.mesh_lods`.
@@ -62,7 +66,7 @@ cargo run --locked -p zeph-player -- --scene imported-gltf-materials
 
 ## Cook a texture
 
-The cooker converts PNG and JPEG files to mipmapped RGBA8 textures using sRGB by default. Use `--linear` for linear data. Pass a supported KTX2 file directly, or use `--ktx <executable>` to encode a PNG as Basis UASTC.
+The cooker converts PNG and JPEG files to mipmapped RGBA8 textures using sRGB by default. Use `--linear` for linear data. Pass an RGBA8, Basis UASTC, or ETC1S KTX2 file directly, or use `--ktx <executable>` to encode a PNG as Basis UASTC. RGBA8 and UASTC KTX2 files can use Zstandard supercompression. The cooker validates every mip and preserves the compressed payload for export.
 
 ```sh
 cargo run --locked -p zeph-cook -- texture projects/showcase/source/checker.png texture/checker projects/showcase/assets/texture/checker.zasset
@@ -70,6 +74,10 @@ cargo run --locked -p zeph-player -- --scene checker
 ```
 
 The player selects BC7 on compatible devices with block-aligned Basis assets and falls back to RGBA8. Pass `--texture-rgba8` to exercise the fallback on a device with BC7 support.
+
+The player log reports each cooked texture’s upload format and mip payload size. Batch totals include every texture in the upload and show how many bytes belong to the largest mip levels.
+
+The standalone player can opt into `--texture-mip-budget-mib` with AA off. It works in a player window with upscaling off and in benchmarks and sequence captures with `--camera-path`. In authored indexed HDR scenes without radiance cascades, the player starts eligible large textures at a smaller mip and raises their resolution using visible draw size, UV density, and texture filtering. Basis textures can use BC7 on supported adapters, with RGBA8 for mip extents that cannot use BC7 or when `--texture-rgba8` is set. Textures stay at full resolution if their reduced mip chain would save no GPU payload. Other windowed scenes use full-resolution textures within the specified budget. If the next scene exceeds the budget, the player reports the error and resumes the current scene. The budget covers uploaded texture payloads, including both images during a replacement. Mip changes become visible as transfers complete, so their exact frame can vary.
 
 ## Cook a skeletal animation
 

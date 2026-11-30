@@ -385,6 +385,23 @@ impl Authoring {
                                     )
                                     .flatten()
                                     .map(PanelAction::Edit);
+                            } else if node.kind == Widget::TextEntry {
+                                sections.show(
+                                    ui,
+                                    "Typography",
+                                    true,
+                                    &["font", "font size"],
+                                    |ui| {
+                                        super::typography::entry_controls(
+                                            ui,
+                                            scene,
+                                            node,
+                                            &mut self.font_picker,
+                                            assets.fonts(),
+                                            inputs,
+                                        );
+                                    },
+                                );
                             }
                             if scene.entities().is_some() {
                                 binding_action = sections

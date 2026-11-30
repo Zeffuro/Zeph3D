@@ -145,6 +145,7 @@ fn viewport_motion_vectors_reproject_and_reject_depth() -> Result<()> {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     })?;
     submit(&mut viewport, &vertices, true)?;

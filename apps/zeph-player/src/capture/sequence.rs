@@ -11,7 +11,7 @@ use crate::{
     camera_path::CameraPath,
     offscreen::{Offscreen, report_anti_aliasing},
     temporal::{History, Sample},
-    textures::upload_offscreen,
+    textures::residency::Residency,
 };
 
 pub(super) fn run(args: &Args, project: &Project, directory: &Path) -> Result<()> {
@@ -33,9 +33,14 @@ pub(super) fn run(args: &Args, project: &Project, directory: &Path) -> Result<()
     let mut scene = args.make_scene(project, index)?;
     let mut target = Offscreen::for_args(args, extent)?;
     let mut textures = SceneTextureCache::default();
-    scene.prepare_textures_batched(project, &mut textures, |sources| {
-        upload_offscreen(&mut target, sources, args.texture_rgba8)
-    })?;
+    let mut residency = Residency::prepare(
+        &scene,
+        project,
+        &mut target,
+        &mut textures,
+        args.texture_mip_budget_mib,
+        args.texture_rgba8,
+    )?;
     let mut temporal = History::new(args.graphics.anti_aliasing);
     let count = path.frame_count();
     for tick in 0..count {
@@ -66,11 +71,13 @@ pub(super) fn run(args: &Args, project: &Project, directory: &Path) -> Result<()
             }
             draw(true)?.context("missing temporal sequence pixels")?
         } else {
-            scene
-                .frame_at_current_pose_with_camera(project, extent, time, camera)?
-                .with_textures(&textures, definition.texture_id(), |frame| {
-                    target.draw_rgba8(frame)
-                })?
+            let frame = scene.frame_at_current_pose_with_camera(project, extent, time, camera)?;
+            if let Some(residency) = &mut residency {
+                residency.update(&frame, extent, tick, &mut target, &mut textures)?;
+            }
+            frame.with_textures(&textures, definition.texture_id(), |frame| {
+                target.draw_rgba8(frame)
+            })?
         };
         let image = staging.path().join(format!("frame-{tick:05}.png"));
         write_png(&image, extent, &pixels).with_context(|| format!("save frame {tick}"))?;
@@ -92,5 +99,8 @@ pub(super) fn run(args: &Args, project: &Project, directory: &Path) -> Result<()
         println!("Temporal AA history: {samples} sample(s)");
     }
     target.report_ray_shadows(args);
+    if let Some(residency) = &residency {
+        residency.report();
+    }
     Ok(())
 }

@@ -1,6 +1,9 @@
 use eframe::egui;
 use zeph_asset::AssetId;
-use zeph_render::{Scene, SceneUiAction, UiButtonAction, WidgetUiOperation};
+use zeph_input::{ActionMap, ActionName};
+use zeph_render::{
+    Project, SaveSlotAction, Scene, SceneUiAction, UiButtonAction, WidgetUiOperation,
+};
 use zeph_ui::{Choice, Document, Intent, Layer, ToggleSetting, Widget, WidgetId};
 
 use crate::editor::workbench_inspector::{property_row, property_section};
@@ -10,6 +13,31 @@ use super::{WidgetInputs, layer_label};
 mod action_list;
 pub(in crate::editor::ui_authoring) use action_list::Draft as ActionListDraft;
 
+pub(super) fn menu_shortcut(
+    ui: &mut egui::Ui,
+    map: &ActionMap,
+    selected: &mut Option<Box<ActionName>>,
+) {
+    property_row(ui, "Menu shortcut", |ui, _| {
+        let combo = egui::ComboBox::from_id_salt("menu-shortcut")
+            .selected_text(selected.as_deref().map_or("None", ActionName::as_str))
+            .truncate()
+            .show_ui(ui, |ui| {
+                let mut current = selected.as_deref().copied();
+                ui.selectable_value(&mut current, None, "None");
+                for &name in &map.named_actions {
+                    ui.selectable_value(&mut current, Some(name), name.as_str());
+                }
+                if current != selected.as_deref().copied() {
+                    *selected = current.map(Box::new);
+                }
+            });
+        combo
+            .response
+            .on_hover_text("Choose a project action with a Menu binding in Project → Input Map.");
+    });
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Widget behavior uses both its current scene and the available target scenes"
@@ -18,7 +46,7 @@ pub(super) fn controls(
     ui: &mut egui::Ui,
     document: &Document,
     scene: &Scene,
-    scenes: &[Scene],
+    project: &Project,
     layer: Layer,
     widget: WidgetId,
     kind: &mut Widget,
@@ -26,7 +54,7 @@ pub(super) fn controls(
 ) {
     match kind {
         Widget::Button { intent } => {
-            button_controls(ui, document, scene, scenes, layer, widget, intent, inputs);
+            button_controls(ui, document, scene, project, layer, widget, intent, inputs);
         }
         Widget::Slider {
             min,
@@ -73,7 +101,7 @@ fn button_controls(
     ui: &mut egui::Ui,
     document: &Document,
     scene: &Scene,
-    scenes: &[Scene],
+    project: &Project,
     layer: Layer,
     widget: WidgetId,
     intent: &mut Intent,
@@ -102,7 +130,7 @@ fn button_controls(
     } else if signal_selected && inputs.named_action.is_some() {
         "Emit UI signal".to_owned()
     } else {
-        scene_action_label(intent, scene, scenes).unwrap_or_else(|| intent_label(intent))
+        scene_action_label(intent, scene, &project.scenes).unwrap_or_else(|| intent_label(intent))
     };
     let mut new_signal = false;
     let mut new_list = false;
@@ -121,6 +149,17 @@ fn button_controls(
                     let option = Intent::OpenPage { page };
                     let label = intent_label(&option);
                     single_selected |= select_action(ui, intent, option, label);
+                }
+                if scene
+                    .player_controls()
+                    .is_some_and(|controls| controls.page == layer)
+                {
+                    for id in ["controls/capture", "controls/reset"] {
+                        let id = AssetId::parse(id).expect("known controls action");
+                        let label = host_action_label(&id);
+                        single_selected |=
+                            select_action(ui, intent, Intent::HostAction { id }, label);
+                    }
                 }
                 let current = match &*intent {
                     Intent::HostAction { id } if !list_selected => Some(id),
@@ -142,12 +181,30 @@ fn button_controls(
                 }
                 if matches!(layer, Layer::Pause | Layer::Named(_)) {
                     ui.separator();
+                    if let Some(settings) = project.gameplay_saves() {
+                        for (title, operation) in [("Save slot", "save"), ("Load slot", "load")] {
+                            ui.menu_button(title, |ui| {
+                                for slot in &settings.slots {
+                                    if let Ok(id) =
+                                        AssetId::parse(format!("save_slot/{operation}/{slot}"))
+                                    {
+                                        single_selected |= select_action(
+                                            ui,
+                                            intent,
+                                            Intent::HostAction { id },
+                                            slot,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
                     let option = Intent::HostAction {
                         id: AssetId::parse("scene/quit").expect("known action ID"),
                     };
                     single_selected |= select_action(ui, intent, option, "Quit game");
                     for target in std::iter::once(scene)
-                        .chain(scenes.iter().filter(|target| target.id != scene.id))
+                        .chain(project.scenes.iter().filter(|target| target.id != scene.id))
                     {
                         if let Ok(id) = AssetId::parse(format!("scene/start/{}", target.id)) {
                             let option = Intent::HostAction { id };
@@ -302,6 +359,7 @@ fn is_named_action(id: &AssetId) -> bool {
     let id = id.as_str();
     !id.starts_with("gameplay/")
         && SceneUiAction::from_id(id).is_none()
+        && SaveSlotAction::from_id(id).is_none()
         && UiButtonAction::from_id(id).is_none()
 }
 
@@ -480,6 +538,17 @@ fn intent_label(intent: &Intent) -> String {
 }
 
 fn host_action_label(id: &AssetId) -> String {
+    match id.as_str() {
+        "controls/capture" => return "Change binding".into(),
+        "controls/reset" => return "Restore default bindings".into(),
+        _ => {}
+    }
+    if let Some(action) = SaveSlotAction::from_id(id.as_str()) {
+        return match action {
+            SaveSlotAction::Save(slot) => format!("Save slot / {slot}"),
+            SaveSlotAction::Load(slot) => format!("Load slot / {slot}"),
+        };
+    }
     match UiButtonAction::from_id(id.as_str()) {
         Some(UiButtonAction::Widget { target, operation }) => {
             return format!("{} / {target}", operation.label());

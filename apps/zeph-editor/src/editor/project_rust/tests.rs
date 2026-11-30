@@ -118,6 +118,7 @@ fn rust_build_preflight_and_output_keep_the_source_pane_stable() -> Result<()> {
         status: error.to_string(),
         failed: true,
         log: "Compiler output example".into(),
+        diagnostics: Vec::new(),
     });
     let failed = rust_panel(&ctx, &mut editor, Vec::new());
     assert_eq!(painted_text(&failed, &source), Some(origin));
@@ -346,16 +347,41 @@ fn project_rust_editor_build_attach_play_and_rebuild() -> Result<()> {
     );
     assert_eq!(configured_bytes, zeph_asset::load_wasm_plugin(&root, &id)?);
 
-    let invalid = "compile_error!(\"intentional rebuild test\");";
-    editor
-        .assets
-        .save_script(&id, &source, &configured, invalid)?;
+    let broken = source.with_file_name("broken.rs");
+    let invalid = "// café\r\n    compile_error!(\"intentional rebuild test\");\r\n";
+    fs::write(&broken, invalid)?;
+    editor.assets.save_script(
+        &id,
+        &source,
+        &configured,
+        &format!("{configured}\nmod broken;\n"),
+    )?;
     editor.start_rust_build(&id, true)?;
     let failed = finish(&mut editor, &ctx)?;
     assert!(
         failed.failed && failed.log.contains("intentional rebuild test"),
         "{}",
         failed.log
+    );
+    let location = failed
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.relative == Path::new("broken.rs"))
+        .context("Missing compiler span in sibling module")?
+        .clone();
+    assert!(location.label.ends_with(":2:5"), "{}", location.label);
+    assert_eq!(location.byte, invalid.find("compile_error").unwrap());
+    editor
+        .script_editor
+        .open_rust_diagnostic(&editor.assets, id.clone(), &location)?;
+    fs::write(&broken, "// different source\n")?;
+    assert!(
+        editor
+            .script_editor
+            .open_rust_diagnostic(&editor.assets, id.clone(), &location)
+            .unwrap_err()
+            .to_string()
+            .contains("Source changed")
     );
     assert!(!editor.play.active());
     assert_eq!(configured_bytes, zeph_asset::load_wasm_plugin(&root, &id)?);

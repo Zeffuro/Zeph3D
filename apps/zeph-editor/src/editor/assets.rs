@@ -5,8 +5,11 @@ mod import;
 mod index;
 mod intake;
 mod jobs;
+mod material_preview;
 mod picker;
+mod queued_file_drops;
 mod reimport;
+mod reimport_browser;
 mod relocation;
 mod row_actions;
 mod runtime_move;
@@ -41,8 +44,11 @@ pub(super) use import::ImportRequest;
 pub(super) use intake::{
     ImportDestination, ImportPlacement, file_drop_target, is_model_source, is_texture_source,
 };
+#[cfg(target_os = "linux")]
+pub(super) use intake::{WaylandFileDrops, capture_x11_file_drop, invalidate_wayland_file_drops};
 pub(super) use picker::AssetPicker;
 pub(super) use reimport::ReimportRequest;
+pub(super) use reimport_browser::PreviewRefresh;
 pub(super) use relocation::MoveRequest;
 pub(super) use runtime_ui_font::STARTER_FONT;
 
@@ -55,6 +61,7 @@ pub(super) struct DraggedAsset {
 
 use index::{DependencyDetail, Index};
 use jobs::{Job, JobKind, JobResult};
+use thumbnail::{ThumbnailEntry, thumbnail_texture};
 
 const MAX_QUERY: usize = 256;
 const MAX_PAGE: usize = 200;
@@ -175,9 +182,10 @@ pub(super) struct AssetBrowser {
     root: PathBuf,
     index: Arc<Index>,
     job: Option<Job>,
+    file_drops: VecDeque<queued_file_drops::QueuedFileDrop>,
     imported_placement: Option<Result<(ImportPlacement, DraggedAsset), String>>,
     signal: Option<Arc<watch::Signal>>,
-    watcher: Option<notify::RecommendedWatcher>,
+    watcher: Option<watch::Subscriptions>,
     watch_warning: Option<String>,
     scan_generation: u64,
     script_save_generation: u64,
@@ -193,6 +201,8 @@ pub(super) struct AssetBrowser {
     area: browse::Area,
     layout: view::Layout,
     details_open: bool,
+    reimport_review: Option<view::ReimportReview>,
+    reimport_notice: reimport_browser::Notice,
     files: files::Browser,
     selected: Option<PathBuf>,
     select_after_scan: Option<PathBuf>,
@@ -201,6 +211,7 @@ pub(super) struct AssetBrowser {
     thumbnails: VecDeque<ThumbnailEntry>,
     attempted_thumbnail: Option<(PathBuf, ContentHash)>,
     grid_thumbnails: grid::Thumbnails,
+    mesh_preview: material_preview::Preview,
     form: view::ImportForm,
     move_form: Option<(AssetId, String)>,
     move_warning: Option<String>,
@@ -221,30 +232,6 @@ enum Outcome {
 }
 
 pub(super) use row_actions::AssetSceneAction;
-
-struct ThumbnailEntry {
-    thumbnail: thumbnail::Thumbnail,
-    texture: Option<egui::TextureHandle>,
-}
-
-fn thumbnail_texture(
-    ui: &egui::Ui,
-    thumbnails: &mut VecDeque<ThumbnailEntry>,
-    path: &Path,
-    hash: ContentHash,
-) -> Option<(egui::TextureId, egui::Vec2)> {
-    let entry = thumbnails
-        .iter_mut()
-        .find(|entry| entry.thumbnail.path == path && entry.thumbnail.hash == hash)?;
-    let texture = entry.texture.get_or_insert_with(|| {
-        ui.ctx().load_texture(
-            path.display().to_string(),
-            entry.thumbnail.image.clone(),
-            egui::TextureOptions::LINEAR,
-        )
-    });
-    Some((texture.id(), texture.size_vec2()))
-}
 
 impl AssetBrowser {
     #[cfg(test)]
@@ -270,6 +257,7 @@ impl AssetBrowser {
             root: root.into(),
             index: Arc::new(index),
             job: None,
+            file_drops: VecDeque::new(),
             imported_placement: None,
             signal: None,
             watcher: None,
@@ -288,6 +276,8 @@ impl AssetBrowser {
             area: browse::Area::Assets,
             layout: view::Layout::List,
             details_open: false,
+            reimport_review: None,
+            reimport_notice: reimport_browser::Notice::default(),
             files: files::Browser::default(),
             selected: None,
             select_after_scan: None,
@@ -296,6 +286,7 @@ impl AssetBrowser {
             thumbnails: VecDeque::new(),
             attempted_thumbnail: None,
             grid_thumbnails: grid::Thumbnails::default(),
+            mesh_preview: material_preview::Preview::default(),
             form: view::ImportForm::default(),
             move_form: None,
             move_warning: None,
@@ -330,7 +321,7 @@ impl AssetBrowser {
 
     pub fn poll(&mut self) -> bool {
         let files_changed = self.files.poll();
-        let thumbnail_changed = self.poll_grid_thumbnail();
+        let thumbnail_changed = self.poll_grid_thumbnail() | self.mesh_preview.poll();
         let Some(job) = &self.job else {
             return self.refresh_if_changed() || files_changed || thumbnail_changed;
         };
@@ -341,6 +332,7 @@ impl AssetBrowser {
         };
         let job = self.job.take().expect("active job");
         self.import_owner = None;
+        let mut watcher_failed = false;
         if let Ok(JobResult::Scanned { watcher, .. }) = &mut result
             && let Some(result) = watcher.take()
         {
@@ -350,11 +342,19 @@ impl AssetBrowser {
                     self.watch_warning = None;
                 }
                 Err(error) => {
+                    watcher_failed = true;
                     self.watch_warning = Some(format!("{error:#}"));
                 }
             }
         }
-        if job.progress.cancelled() {
+        let cancelled = job.progress.cancelled();
+        if job.kind == JobKind::Scan {
+            self.finish_reimport_scan(
+                !cancelled && matches!(&result, Ok(JobResult::Scanned { index: Ok(_), .. })),
+                watcher_failed,
+            );
+        }
+        if cancelled {
             self.outcome = Outcome::Cancelled;
             return true;
         }
@@ -381,6 +381,7 @@ impl AssetBrowser {
                 };
                 self.selected = selected.filter(|path| index.find(path).is_some());
                 self.index = index;
+                self.mesh_preview.awaiting_index = false;
                 self.rebuild_visible();
                 if std::mem::take(&mut self.reveal_after_scan)
                     && let Some(number) = self.selected_index()
@@ -418,22 +419,13 @@ impl AssetBrowser {
                 }
                 self.outcome = Outcome::Intake(report);
             }
-            Ok(JobResult::Reimported(batch)) => {
-                self.watcher = None;
-                let result = batch.install();
-                let refresh = self.start_scan(watch::Changes::rearm_assets(), true);
-                match (result, refresh) {
-                    (Ok(report), Ok(())) => self.outcome = Outcome::Reimported(report),
-                    (Ok(report), Err(error)) => {
-                        self.outcome = Outcome::Reimported(report);
-                        self.watch_warning =
-                            Some(format!("Reimport published. Refresh assets: {error:#}"));
-                    }
-                    (Err(error), _) => self.failure(error),
-                }
+            Ok(JobResult::ReimportReviewed(plan)) => {
+                self.reimport_review = Some(view::ReimportReview::new(plan));
             }
+            Ok(JobResult::Reimported(batch)) => self.publish_reimport(batch),
             Ok(JobResult::Moved(moved)) => match moved.install() {
                 Ok((id, destination, warning)) => {
+                    self.mesh_preview.invalidate();
                     self.select_after_scan = Some(destination);
                     self.move_warning = warning;
                     if let Err(error) = self.refresh() {
@@ -449,6 +441,7 @@ impl AssetBrowser {
                 self.queue_selected_thumbnail();
             }
             Ok(JobResult::Folder(_)) => unreachable!("file browser owns its folder jobs"),
+            Ok(JobResult::MeshPreview(_)) => unreachable!("mesh preview owns its jobs"),
             Ok(JobResult::Scanned {
                 index: Err(error), ..
             })
@@ -515,12 +508,15 @@ impl AssetBrowser {
     fn start_scan(&mut self, changes: watch::Changes, explicit: bool) -> Result<()> {
         let root = self.root.clone();
         let previous = self.index.clone();
+        let watcher_active = self
+            .watcher
+            .as_ref()
+            .is_some_and(watch::Subscriptions::active);
         let watch = self
             .signal
             .as_ref()
             .filter(|_| {
-                changes.rearm
-                    || (explicit && (self.watcher.is_none() || self.watch_warning.is_some()))
+                changes.rearm || (explicit && (!watcher_active || self.watch_warning.is_some()))
             })
             .cloned();
         let changes = Arc::new(changes);
@@ -553,25 +549,6 @@ impl AssetBrowser {
         self.job = Some(Job::start(JobKind::Import, move |progress| {
             Ok(JobResult::Imported(import::stage(
                 &root, request, progress,
-            )?))
-        })?);
-        self.outcome = Outcome::Ready;
-        Ok(())
-    }
-
-    pub fn inspect_reimport(&self, source: &Path) -> Result<impl Serialize> {
-        let source = source::portable_path(source)?;
-        Ok(reimport::plan(&self.index, &source))
-    }
-
-    pub fn start_reimport(&mut self, request: ReimportRequest) -> Result<()> {
-        ensure!(self.job.is_none(), "An asset job is already running");
-        request.validate()?;
-        let root = self.root.clone();
-        let index = self.index.clone();
-        self.job = Some(Job::start(JobKind::Reimport, move |progress| {
-            Ok(JobResult::Reimported(reimport::stage(
-                &root, &index, request, progress,
             )?))
         })?);
         self.outcome = Outcome::Ready;
@@ -698,6 +675,7 @@ impl AssetBrowser {
         });
         Snapshot {
             outcome: &self.outcome,
+            preview_refresh: &self.reimport_notice.status,
             move_warning: self.move_warning.as_deref(),
             job: self.job.as_ref().map(|job| JobSnapshot {
                 kind: job.kind,
@@ -710,7 +688,10 @@ impl AssetBrowser {
             scan_generation: self.scan_generation,
             watcher: WatchSnapshot {
                 enabled: self.signal.is_some(),
-                active: self.watcher.is_some(),
+                active: self
+                    .watcher
+                    .as_ref()
+                    .is_some_and(watch::Subscriptions::active),
                 pending: self.signal.as_ref().is_some_and(|signal| signal.pending()),
                 warning: self.watch_warning.as_deref(),
             },
@@ -780,73 +761,6 @@ impl AssetBrowser {
         file.id.as_ref()
     }
 
-    fn thumbnail_key(&self) -> Option<(&Path, ContentHash)> {
-        self.row_thumbnail_key(self.selected_index()?)
-    }
-
-    fn row_thumbnail_key(&self, row: usize) -> Option<(&Path, ContentHash)> {
-        let file = &self.index.files[row];
-        if file.source
-            || file.kind != BrowserKind::Texture
-            || file.error.is_some()
-            || self.index.identity_error(row).is_some()
-        {
-            return None;
-        }
-        Some((&file.path, file.hash?))
-    }
-
-    fn cache_thumbnail(&mut self, thumbnail: thumbnail::Thumbnail) {
-        if self.thumbnails.iter().any(|entry| {
-            entry.thumbnail.path == thumbnail.path && entry.thumbnail.hash == thumbnail.hash
-        }) {
-            return;
-        }
-        if self.thumbnails.len() == THUMBNAILS {
-            self.thumbnails.pop_front();
-        }
-        self.thumbnails.push_back(ThumbnailEntry {
-            thumbnail,
-            texture: None,
-        });
-    }
-
-    fn queue_selected_thumbnail(&mut self) {
-        if self.job.is_some() {
-            return;
-        }
-        let Some((path, hash)) = self.thumbnail_key() else {
-            return;
-        };
-        if let Some(slot) = self
-            .thumbnails
-            .iter()
-            .position(|entry| entry.thumbnail.path == path && entry.thumbnail.hash == hash)
-        {
-            let cached = self.thumbnails.remove(slot).expect("existing thumbnail");
-            self.thumbnails.push_back(cached);
-            return;
-        }
-        if self
-            .attempted_thumbnail
-            .as_ref()
-            .is_some_and(|(previous, expected)| previous == path && *expected == hash)
-        {
-            return;
-        }
-        let path = path.to_owned();
-        self.attempted_thumbnail = Some((path.clone(), hash));
-        let root = self.root.clone();
-        match Job::start(JobKind::Thumbnail, move |progress| {
-            Ok(JobResult::Thumbnail(thumbnail::load(
-                &root, path, hash, progress,
-            )?))
-        }) {
-            Ok(job) => self.job = Some(job),
-            Err(error) => self.failure(error),
-        }
-    }
-
     fn failure(&mut self, error: anyhow::Error) {
         self.outcome = Outcome::Failed(format!("{error:#}"));
     }
@@ -855,6 +769,8 @@ impl AssetBrowser {
 #[derive(Serialize)]
 struct Snapshot<'a> {
     outcome: &'a Outcome,
+    #[serde(skip_serializing_if = "PreviewRefresh::is_idle")]
+    preview_refresh: &'a PreviewRefresh,
     #[serde(skip_serializing_if = "Option::is_none")]
     move_warning: Option<&'a str>,
     job: Option<JobSnapshot>,

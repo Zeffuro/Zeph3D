@@ -5,6 +5,7 @@ mod gltf_color;
 mod gltf_image;
 mod gltf_material;
 mod gltf_mesh;
+mod gltf_shared_texture;
 mod gltf_skin;
 mod gltf_source;
 mod gltf_uv;
@@ -65,7 +66,11 @@ fn run() -> Result<()> {
                 }
             }
             match shared {
-                Some(root) => gltf_mesh::cook_shared(&source, &id, lods, &root)?,
+                Some(root) => {
+                    let cache =
+                        std::env::var_os("ZEPH_COOK_SHARED_TEXTURE_CACHE").map(PathBuf::from);
+                    gltf_mesh::cook_shared(&source, &id, lods, &root, cache.as_deref())?
+                }
                 None if lods => gltf_mesh::cook_with_lods(&source, &id)?,
                 None => gltf_mesh::cook(&source, &id)?,
             }

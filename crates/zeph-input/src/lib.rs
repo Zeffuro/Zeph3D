@@ -1,61 +1,21 @@
+mod action;
 mod binding;
+mod frame;
 mod gamepad;
 mod local_duel;
+mod mouse;
 mod router;
+mod touch;
 
-pub use binding::ActionMap;
+pub use action::{Action, ActionName};
+pub use binding::{ActionMap, MAX_BINDINGS};
+pub use frame::{ActionState, InputFrame, PlayerActions};
 pub use gamepad::Gamepads;
-pub use router::{InputFrame, PlayerActions, Router};
+pub use mouse::MouseControl;
+pub use router::Router;
+pub use touch::{TouchControl, TouchGesture};
 
 use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Action {
-    MoveLeft,
-    MoveRight,
-    MoveForward,
-    MoveBack,
-    Reset,
-    Confirm,
-    Cancel,
-    Jump,
-    Interact,
-    Ability,
-    CameraLeft,
-    CameraRight,
-    CameraUp,
-    CameraDown,
-    CameraZoomIn,
-    CameraZoomOut,
-}
-
-impl Action {
-    pub const ALL: [Self; 16] = [
-        Self::MoveLeft,
-        Self::MoveRight,
-        Self::MoveForward,
-        Self::MoveBack,
-        Self::Reset,
-        Self::Confirm,
-        Self::Cancel,
-        Self::Jump,
-        Self::Interact,
-        Self::Ability,
-        Self::CameraLeft,
-        Self::CameraRight,
-        Self::CameraUp,
-        Self::CameraDown,
-        Self::CameraZoomIn,
-        Self::CameraZoomOut,
-    ];
-
-    fn bit(self) -> u16 {
-        1 << self as usize
-    }
-}
-
-const _: () = assert!(Action::ALL.len() <= u16::BITS as usize);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +31,13 @@ pub enum DeviceKind {
     Keyboard,
     Gamepad,
     Touch,
+    Mouse,
+}
+
+impl DeviceKind {
+    fn supports_modifiers(self) -> bool {
+        matches!(self, Self::Keyboard | Self::Mouse)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,13 +112,49 @@ pub enum Key {
     F10,
     F11,
     F12,
+    Insert,
+    Backquote,
+    Backslash,
+    BracketLeft,
+    BracketRight,
+    Comma,
+    Equal,
+    IntlBackslash,
+    Minus,
+    Period,
+    Quote,
+    Semicolon,
+    Slash,
+    F13,
+    F14,
+    F15,
+    F16,
+    F17,
+    F18,
+    F19,
+    F20,
+    F21,
+    F22,
+    F23,
+    F24,
+    F25,
+    F26,
+    F27,
+    F28,
+    F29,
+    F30,
+    F31,
+    F32,
+    F33,
+    F34,
+    F35,
 }
 
 impl Key {
-    const COUNT: usize = Self::F12 as usize + 1;
+    const COUNT: usize = Self::F35 as usize + 1;
 }
 
-const _: () = assert!(Key::COUNT <= u64::BITS as usize);
+const _: () = assert!(Key::COUNT <= 2 * u64::BITS as usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,10 +175,41 @@ pub enum GamepadControl {
     LookDown,
     LeftTrigger,
     RightTrigger,
+    ButtonA,
+    ButtonB,
+    ButtonX,
+    ButtonY,
+    LeftBumper,
+    RightBumper,
+    Back,
+    Start,
+    LeftStickClick,
+    RightStickClick,
+    DpadLeft,
+    DpadRight,
+    DpadUp,
+    DpadDown,
+    LeftStickLeft,
+    LeftStickRight,
+    LeftStickUp,
+    LeftStickDown,
 }
 
 impl GamepadControl {
-    pub const ALL: [Self; 16] = [
+    pub(crate) const ANALOG: [Self; 10] = [
+        Self::LeftStickLeft,
+        Self::LeftStickRight,
+        Self::LeftStickUp,
+        Self::LeftStickDown,
+        Self::LookLeft,
+        Self::LookRight,
+        Self::LookUp,
+        Self::LookDown,
+        Self::LeftTrigger,
+        Self::RightTrigger,
+    ];
+
+    pub const ALL: [Self; 34] = [
         Self::Left,
         Self::Right,
         Self::Up,
@@ -192,9 +226,43 @@ impl GamepadControl {
         Self::LookDown,
         Self::LeftTrigger,
         Self::RightTrigger,
+        Self::ButtonA,
+        Self::ButtonB,
+        Self::ButtonX,
+        Self::ButtonY,
+        Self::LeftBumper,
+        Self::RightBumper,
+        Self::Back,
+        Self::Start,
+        Self::LeftStickClick,
+        Self::RightStickClick,
+        Self::DpadLeft,
+        Self::DpadRight,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::LeftStickLeft,
+        Self::LeftStickRight,
+        Self::LeftStickUp,
+        Self::LeftStickDown,
     ];
 
     const COUNT: usize = Self::ALL.len();
+
+    pub fn legacy_fallback(self) -> Option<Self> {
+        Some(match self {
+            Self::DpadLeft | Self::LeftStickLeft => Self::Left,
+            Self::DpadRight | Self::LeftStickRight => Self::Right,
+            Self::DpadUp | Self::LeftStickUp => Self::Up,
+            Self::DpadDown | Self::LeftStickDown => Self::Down,
+            Self::ButtonX => Self::Reset,
+            Self::ButtonA => Self::Confirm,
+            Self::ButtonB | Self::Start => Self::Cancel,
+            Self::RightBumper => Self::Jump,
+            Self::ButtonY => Self::Interact,
+            Self::LeftBumper => Self::Ability,
+            _ => return None,
+        })
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -214,25 +282,36 @@ impl GamepadControl {
             Self::LookDown => "Right stick down",
             Self::LeftTrigger => "Left trigger",
             Self::RightTrigger => "Right trigger",
+            Self::ButtonA => "A button",
+            Self::ButtonB => "B button",
+            Self::ButtonX => "X button",
+            Self::ButtonY => "Y button",
+            Self::LeftBumper => "Left bumper (LB)",
+            Self::RightBumper => "Right bumper (RB)",
+            Self::Back => "Back button",
+            Self::Start => "Start button",
+            Self::LeftStickClick => "Left stick click",
+            Self::RightStickClick => "Right stick click",
+            Self::DpadLeft => "D-pad left",
+            Self::DpadRight => "D-pad right",
+            Self::DpadUp => "D-pad up",
+            Self::DpadDown => "D-pad down",
+            Self::LeftStickLeft => "Left stick left",
+            Self::LeftStickRight => "Left stick right",
+            Self::LeftStickUp => "Left stick up",
+            Self::LeftStickDown => "Left stick down",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TouchControl {
-    Left,
-    Right,
-    Up,
-    Down,
-    Reset,
-    Confirm,
-    Cancel,
-}
-
-impl TouchControl {
-    const COUNT: usize = Self::Cancel as usize + 1;
-}
+const _: () = {
+    assert!(GamepadControl::COUNT <= u64::BITS as usize);
+    let mut index = 0;
+    while index < GamepadControl::COUNT {
+        assert!(GamepadControl::ALL[index] as usize == index);
+        index += 1;
+    }
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,16 +319,18 @@ pub enum Control {
     Keyboard(Key),
     Gamepad(GamepadControl),
     Touch(TouchControl),
+    Mouse(MouseControl),
 }
 
 impl Control {
-    const COUNT: usize = Key::COUNT + GamepadControl::COUNT + TouchControl::COUNT;
+    const COUNT: usize = Self::offset(DeviceKind::Mouse) + MouseControl::ALL.len();
 
     fn kind(self) -> DeviceKind {
         match self {
             Self::Keyboard(_) => DeviceKind::Keyboard,
             Self::Gamepad(_) => DeviceKind::Gamepad,
             Self::Touch(_) => DeviceKind::Touch,
+            Self::Mouse(_) => DeviceKind::Mouse,
         }
     }
 
@@ -258,14 +339,16 @@ impl Control {
             Self::Keyboard(key) => key as usize,
             Self::Gamepad(button) => button as usize,
             Self::Touch(control) => control as usize,
+            Self::Mouse(control) => control as usize,
         }
     }
 
-    fn offset(kind: DeviceKind) -> usize {
+    const fn offset(kind: DeviceKind) -> usize {
         match kind {
             DeviceKind::Keyboard => 0,
             DeviceKind::Gamepad => Key::COUNT,
             DeviceKind::Touch => Key::COUNT + GamepadControl::COUNT,
+            DeviceKind::Mouse => Key::COUNT + GamepadControl::COUNT + TouchControl::COUNT,
         }
     }
 }
@@ -309,6 +392,11 @@ pub enum Event {
         pressed: bool,
         #[serde(default)]
         modifiers: Modifiers,
+    },
+    GamepadAxis {
+        device: Device,
+        control: GamepadControl,
+        magnitude: u16,
     },
     Modifiers {
         device: Device,

@@ -4,6 +4,7 @@ use zeph_render::script_properties::{ScriptProperties, ScriptPropertyKind as Pro
 
 use super::{ScriptEditor, language::Language};
 
+mod picker;
 mod property;
 mod property_reader;
 use property::Property;
@@ -22,7 +23,9 @@ enum Action {
     RustPosition,
     RustMove,
     RustReadProperty,
+    RustInputActions,
     RustGameplay,
+    RustGameplayCatalog,
     RustUiWidgets,
 }
 
@@ -33,6 +36,8 @@ pub(super) struct Dialog {
     property: Property,
     property_to_read: String,
     error: Option<String>,
+    search: String,
+    focus_search: bool,
 }
 
 impl Dialog {
@@ -44,6 +49,8 @@ impl Dialog {
             property: Property::default(),
             property_to_read: String::new(),
             error: None,
+            search: String::new(),
+            focus_search: true,
         }
     }
 
@@ -94,20 +101,7 @@ impl Dialog {
                 (offset, insertion)
             }
             Action::EntityUpdate | Action::SceneUpdate => {
-                ensure!(
-                    Language::can_insert_hook(source),
-                    "Insert the fixed-update hook before adding executable code."
-                );
-                let properties = ScriptProperties::parse(source)?;
-                ensure!(
-                    self.action != Action::SceneUpdate || properties.fields().is_empty(),
-                    "Inspector properties belong to entity scripts."
-                );
-                let hook = if self.action == Action::EntityUpdate {
-                    entity_hook(&properties)
-                } else {
-                    "type Actor = { id: number, x: number, y: number, z: number }\n\nreturn function(tick: number, actors: {Actor}): {{number}}\n    return {}\nend\n".to_owned()
-                };
+                let hook = self.luau_snippet(source)?;
                 let gap = if !source.is_empty() && !source.ends_with('\n') {
                     newline
                 } else {
@@ -123,7 +117,9 @@ impl Dialog {
             | Action::RustPosition
             | Action::RustMove
             | Action::RustReadProperty
+            | Action::RustInputActions
             | Action::RustGameplay
+            | Action::RustGameplayCatalog
             | Action::RustUiWidgets => {
                 let snippet = self.rust_snippet(source)?;
                 let mut insertion = String::new();
@@ -142,6 +138,23 @@ impl Dialog {
             "The script would exceed the 64 KiB source limit"
         );
         Ok((offset, insertion))
+    }
+
+    fn luau_snippet(&self, source: &str) -> Result<String> {
+        ensure!(
+            Language::can_insert_hook(source),
+            "Insert the fixed-update hook before adding executable code."
+        );
+        let properties = ScriptProperties::parse(source)?;
+        ensure!(
+            self.action != Action::SceneUpdate || properties.fields().is_empty(),
+            "Inspector properties belong to entity scripts."
+        );
+        Ok(if self.action == Action::EntityUpdate {
+            entity_hook(&properties)
+        } else {
+            "type Actor = { id: number, x: number, y: number, z: number }\n\nreturn function(tick: number, actors: {Actor}): {{number}}\n    return {}\nend\n".into()
+        })
     }
 
     fn rust_snippet(&self, source: &str) -> Result<String> {
@@ -183,12 +196,26 @@ impl Dialog {
                 )
             }
             Action::RustReadProperty => property_reader::proposal(source, &self.property_to_read),
+            Action::RustInputActions => {
+                ensure!(
+                    !Language::has_rust_declaration(source, "input"),
+                    "This script already has a declaration named input."
+                );
+                Ok(include_str!("insertion/rust_input_actions.rs").into())
+            }
             Action::RustGameplay => {
                 ensure!(
                     !source.contains("zeph_gameplay_v1"),
                     "This script already has the gameplay variable imports."
                 );
                 Ok(include_str!("insertion/rust_gameplay.rs").into())
+            }
+            Action::RustGameplayCatalog => {
+                ensure!(
+                    !Language::has_rust_declaration(source, "catalog"),
+                    "This script already has a declaration named catalog."
+                );
+                Ok(include_str!("insertion/rust_gameplay_catalog.rs").into())
             }
             Action::RustUiWidgets => {
                 ensure!(
@@ -239,85 +266,17 @@ impl ScriptEditor {
             self.insertion = None;
             return;
         }
-        let mut insertion = None;
-        let response = egui::Modal::new(egui::Id::new("insert-script-code")).show(ctx, |ui| {
-            ui.set_width(372.0);
-            ui.heading("Insert script code");
-            ui.horizontal_wrapped(|ui| {
-                let actions: &[_] = if open.is_luau() {
-                    &[
-                        (Action::EntityUpdate, "Entity fixed update"),
-                        (Action::SceneUpdate, "Scene fixed update"),
-                    ]
-                } else {
-                    &[
-                        (Action::RustUpdate, "Fixed-update module"),
-                        (Action::RustPosition, "Read position"),
-                        (Action::RustMove, "Move entity"),
-                        (Action::RustReadProperty, "Read property"),
-                        (Action::RustGameplay, "Gameplay variables"),
-                        (Action::RustUiWidgets, "UI widget access"),
-                    ]
-                };
-                for (action, label) in std::iter::once((Action::Property, "Inspector property"))
-                    .chain(actions.iter().copied())
-                {
-                    if ui.selectable_value(&mut dialog.action, action, label).changed() {
-                        dialog.error = None;
-                    }
-                }
-            });
-            let allowed = match dialog.action {
-                Action::Property => {
-                    dialog.property.show(ui, dialog.rust);
-                    true
-                }
-                Action::EntityUpdate | Action::SceneUpdate => {
-                    ui.label("Insert a fixed-update callback that holds the current position. Add your movement logic inside it.");
-                    let allowed = Language::can_insert_hook(&open.text);
-                    if !allowed {
-                        ui.weak("Available in scripts that contain only comments and whitespace.");
-                    }
-                    allowed
-                }
-                _ => match if dialog.action == Action::RustReadProperty {
-                    property_reader::pick(ui, &open.text, &mut dialog.property_to_read)
-                } else {
-                    dialog.rust_snippet(&open.text)
-                } {
-                    Ok(snippet) => {
-                        if dialog.action == Action::RustGameplay {
-                            ui.label("Use gameplay::integer, gameplay::toggle, or gameplay::text in your update. Declare variables in Scene Settings.");
-                        }
-                        if dialog.action == Action::RustUiWidgets {
-                            ui.label("Read button signals with ui_widgets::activation_name. Use a widget's Inspector Script name with ui_widgets::set_enabled or ui_widgets::set_visible.");
-                        }
-                        egui::ScrollArea::vertical().max_height(145.0).show(ui, |ui| {
-                            ui.monospace(snippet);
-                        });
-                        true
-                    }
-                    Err(error) => {
-                        ui.weak(error.to_string());
-                        false
-                    }
-                },
-            };
-            if let Some(error) = &dialog.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            ui.horizontal(|ui| {
-                if ui.add_enabled(allowed, egui::Button::new("Insert")).clicked() {
-                    match dialog.proposal(&open.text) {
-                        Ok(edit) => insertion = Some(edit),
-                        Err(error) => dialog.error = Some(format!("{error:#}")),
-                    }
-                }
-                if ui.button("Cancel").clicked() {
-                    ui.close();
-                }
-            });
-        });
+        let bracket_colors = if open.is_luau() {
+            &self.language
+        } else {
+            &self.rust_language
+        }
+        .bracket_colors
+        .unwrap_or(true);
+        let response = egui::Modal::new(egui::Id::new("insert-script-code"))
+            .show(ctx, |ui| dialog.show(ui, &open.text, bracket_colors));
+        let should_close = response.inner.is_none() && response.should_close();
+        let insertion = response.inner;
         if let Some((offset, text)) = insertion {
             let language = if open.is_luau() {
                 &mut self.language
@@ -327,8 +286,9 @@ impl ScriptEditor {
             language.insert_source(ctx, open, offset, &text);
             self.focus_source = true;
             self.insertion = None;
-        } else if response.should_close() {
+        } else if should_close {
             self.insertion = None;
+            self.focus_source = true;
         }
     }
 }

@@ -43,6 +43,10 @@ impl PluginDestination {
     pub(in crate::editor) fn exists(&self) -> bool {
         self.previous.is_some()
     }
+
+    pub(in crate::editor) fn matches(&self, candidate: &[u8]) -> bool {
+        self.previous.as_deref() == Some(candidate)
+    }
 }
 
 impl AssetBrowser {

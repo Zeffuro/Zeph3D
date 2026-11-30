@@ -16,4 +16,4 @@ Working on Zeph3D itself? See [build from source](docs/getting-started.md#build-
 
 ## License
 
-Zeph3D is licensed under the [MIT License](LICENSE). The [bundled editor fonts](apps/zeph-editor/fonts), [runtime fonts](crates/zeph-text/fonts), and [vendored egui-wgpu](vendor/egui-wgpu) carry their own license notices.
+Zeph3D is licensed under the [MIT License](LICENSE). The [bundled editor fonts](apps/zeph-editor/fonts), [runtime fonts](crates/zeph-text/fonts), and [vendored dependencies](vendor) carry their own license notices.

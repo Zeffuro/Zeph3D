@@ -164,6 +164,7 @@ fn duel_keyboard_releases_on_the_original_seat_when_switching_context() -> anyho
 fn duel_overlay_respects_authored_binding_limits_and_explicit_assignment() -> anyhow::Result<()> {
     let mut map = ActionMap {
         bindings: Vec::new(),
+        named_actions: Vec::new(),
     };
     for key in [
         Key::A,

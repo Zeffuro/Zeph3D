@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use eframe::egui;
 use zeph_render::{
-    CameraDisplay, CameraMotion, EditorProjection, Scene, SceneCamera, SceneCameras,
-    editing::EditCommand,
+    CameraDisplay, CameraMotion, CheckpointShotSettings, EditorProjection, Scene, SceneCamera,
+    SceneCameras, editing::EditCommand,
 };
 use zeph_rhi::ascii::Source;
 
@@ -22,7 +22,7 @@ pub(super) struct Settings {
     pub open: bool,
     name: String,
     error: Option<String>,
-    shot_ticks: Option<u16>,
+    shot: Option<ShotDraft>,
     lens_camera: Option<String>,
     motion_camera: Option<String>,
     scrub: HashMap<String, HashMap<String, f64>>,
@@ -36,8 +36,63 @@ enum Change {
     LookThrough(Option<String>),
     Detach(String),
     SetPlay(Option<String>),
-    SetCheckpointShot(Option<String>, u16),
+    SetCheckpointShot(Option<CheckpointShotSettings>),
+    SetScriptedShots(bool),
     Remove(String),
+}
+
+struct ShotDraft {
+    scene: String,
+    baseline: CheckpointShotSettings,
+    edited: CheckpointShotSettings,
+}
+
+fn shot_settings(
+    ui: &mut egui::Ui,
+    draft: &mut Option<ShotDraft>,
+    scene: &Scene,
+    authored: &CheckpointShotSettings,
+) -> Option<Change> {
+    if draft
+        .as_ref()
+        .is_none_or(|draft| draft.scene != scene.id || draft.baseline != *authored)
+    {
+        *draft = Some(ShotDraft {
+            scene: scene.id.clone(),
+            baseline: authored.clone(),
+            edited: authored.clone(),
+        });
+    }
+    let edited = &mut draft.as_mut().expect("checkpoint shot draft").edited;
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label("Checkpoint hold");
+        ui.add(
+            egui::DragValue::new(&mut edited.ticks)
+                .range(1..=SceneCameras::MAX_SHOT_TICKS)
+                .suffix(" ticks"),
+        )
+        .labelled_by(label.id);
+        let label = ui.label("Ease back");
+        ui.add(
+            egui::DragValue::new(&mut edited.return_ticks)
+                .range(0..=SceneCameras::MAX_SHOT_TICKS)
+                .suffix(" ticks"),
+        )
+        .labelled_by(label.id)
+        .on_hover_text(
+            "Use 0 to cut back immediately. Interact again to start the eased return early.",
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut edited.face_target, "Face checkpoint");
+        ui.add_enabled(
+            *edited != *authored,
+            egui::Button::new("Apply shot settings"),
+        )
+        .clicked()
+        .then(|| Change::SetCheckpointShot(Some(edited.clone())))
+    })
+    .inner
 }
 
 impl Editor {
@@ -213,7 +268,7 @@ impl Editor {
                 let can_set_shot = scene
                     .character()
                     .is_some_and(|character| !character.checkpoints.is_empty());
-                let shot = scene.cameras.checkpoint_shot();
+                let shot = scene.cameras.checkpoint_shot_settings();
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.add(
@@ -237,23 +292,19 @@ impl Editor {
                 {
                     change = Some(Change::SetPlay(None));
                 }
-                if let Some((id, ticks)) = shot {
-                    let draft = state.shot_ticks.get_or_insert(ticks);
-                    ui.horizontal(|ui| {
-                        let label = ui.label("Checkpoint shot duration");
-                        ui.add(
-                            egui::DragValue::new(draft)
-                                .range(1..=SceneCameras::MAX_SHOT_TICKS)
-                                .suffix(" ticks"),
-                        )
-                        .labelled_by(label.id);
-                        if ui
-                            .add_enabled(*draft != ticks, egui::Button::new("Apply duration"))
-                            .clicked()
-                        {
-                            change = Some(Change::SetCheckpointShot(Some(id.to_owned()), *draft));
-                        }
-                    });
+                if scene.supports_scripted_shots() {
+                    let mut scripted = scene.cameras.scripted_shots();
+                    if ui.add_enabled(
+                        scripted || scene.cameras.shot_views().next().is_some(),
+                        egui::Checkbox::new(&mut scripted, "Allow Luau camera shots"),
+                    ).on_hover_text("Let scripts play saved perspective views or paths and return to the follow camera.").changed() {
+                        change = Some(Change::SetScriptedShots(scripted));
+                    }
+                }
+                if let Some(shot) = shot
+                    && let Some(settings) = shot_settings(ui, &mut state.shot, scene, shot)
+                {
+                    change = Some(settings);
                 }
                 egui::ScrollArea::vertical()
                     .max_height(280.0)
@@ -261,6 +312,11 @@ impl Editor {
                         for view in &scene.cameras.views {
                             ui.horizontal_wrapped(|ui| {
                                 ui.strong(placed::name(scene, view));
+                                if scene.cameras.scripted_shots()
+                                    && scene.cameras.shot_views().any(|eligible| eligible.id == view.id)
+                                {
+                                    ui.monospace(&view.id).on_hover_text("Camera ID for Luau scripts");
+                                }
                                 ui.weak(display_label(display_source(view.display)));
                                 if let Some(action) = camera_actions(
                                     ui,
@@ -294,7 +350,7 @@ impl Editor {
                                 {
                                     change = Some(Change::Update(view.id.clone()));
                                 }
-                                if scene.supports_authored_cameras()
+                                if motion::available(scene, view)
                                     && ui
                                         .selectable_label(
                                             state.motion_camera.as_deref()
@@ -311,9 +367,9 @@ impl Editor {
                                         Some(view.id.clone())
                                     };
                                 }
-                                if can_set_shot && shot.is_some_and(|(id, _)| id == view.id) {
+                                if can_set_shot && shot.is_some_and(|shot| shot.camera == view.id) {
                                     if ui.button("Clear checkpoint shot").clicked() {
-                                        change = Some(Change::SetCheckpointShot(None, 0));
+                                        change = Some(Change::SetCheckpointShot(None));
                                     }
                                 } else if can_set_shot
                                     && ui
@@ -325,11 +381,15 @@ impl Editor {
                                         )
                                         .clicked()
                                 {
-                                    let ticks = shot.map_or(150, |(_, ticks)| ticks);
-                                    change = Some(Change::SetCheckpointShot(
-                                        Some(view.id.clone()),
-                                        ticks,
-                                    ));
+                                    let mut settings =
+                                        shot.cloned().unwrap_or(CheckpointShotSettings {
+                                            camera: String::new(),
+                                            ticks: 150,
+                                            return_ticks: 0,
+                                            face_target: false,
+                                        });
+                                    settings.camera = view.id.clone();
+                                    change = Some(Change::SetCheckpointShot(Some(settings)));
                                 }
                                 if ui.button("Remove").clicked() {
                                     change = Some(Change::Remove(view.id.clone()));
@@ -384,7 +444,7 @@ impl Editor {
                 Ok(()) => {
                     state.name.clear();
                     state.error = None;
-                    state.shot_ticks = None;
+                    state.shot = None;
                 }
                 Err(error) => {
                     state.error = Some(format!("{error:#}"));
@@ -475,7 +535,8 @@ impl Editor {
                 view.attached_to = None;
             }
             Change::SetPlay(camera) => cameras.play = camera,
-            Change::SetCheckpointShot(camera, ticks) => cameras.set_checkpoint_shot(camera, ticks),
+            Change::SetCheckpointShot(shot) => cameras.set_checkpoint_shot_settings(shot),
+            Change::SetScriptedShots(enabled) => cameras.set_scripted_shots(enabled),
             Change::Remove(id) => {
                 cameras.views.retain(|view| view.id != id);
                 if cameras.play.as_deref() == Some(id.as_str()) {

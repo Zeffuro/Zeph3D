@@ -33,6 +33,8 @@ mod particles;
 mod skinning;
 mod submit;
 pub(crate) use submit::{SurfaceKind, SurfaceRange};
+#[cfg(all(test, feature = "luau"))]
+mod scripted_shot_tests;
 mod world;
 pub use decals::DecalReport;
 use decals::DecalScene;
@@ -51,7 +53,7 @@ pub(crate) use navigation::guide_budget as navigation_guide_budget;
 use particles::ParticleScene;
 pub(crate) use skinning::EntitySkins;
 use skinning::{Avatar, SkinnedDraw};
-pub use submit::SceneFrame;
+pub use submit::{IndexedTextureDemand, SceneFrame};
 use world::WorldParts;
 
 struct HybridPickFrame {
@@ -77,11 +79,13 @@ pub struct SceneRenderer {
     scene: usize,
     motion_source: OnceLock<u64>,
     runtime: Option<Runtime>,
+    script_action_input: bool,
     vertices: Vec<Vertex>,
     surfaces: MeshSurfaces,
     mesh_lod_samples: Vec<mesh_lod::Sample>,
     draws: Vec<Draw>,
     overlay_draws: Vec<Draw>,
+    radiance_2d_blocks: Vec<zeph_rhi::radiance_2d::Block>,
     elapsed: Duration,
     sampled_current_pose: bool,
     frame_update_time: Option<Duration>,
@@ -403,16 +407,33 @@ impl SceneRenderer {
         }
         let indexed_deformation_scene = (allows_indexed_translation && authored_indexed.is_some())
             .then(|| definition.id.clone());
+        let script_action_input = play && project.scene_uses_named_input(scene);
+        #[cfg(feature = "luau")]
+        let script_action_input = script_action_input
+            || runtime
+                .as_ref()
+                .is_some_and(zeph_scene::Runtime::script_camera_enabled);
+        #[cfg(feature = "wasm")]
+        let script_action_input = script_action_input
+            || (play
+                && runtime
+                    .as_ref()
+                    .is_some_and(zeph_scene::Runtime::has_wasm_action_input));
+        if script_action_input && let Some(runtime) = &mut runtime {
+            runtime.set_script_input(Some(zeph_input::InputFrame::default()));
+        }
         Ok(Self {
             scene,
             motion_source: OnceLock::new(),
             runtime,
+            script_action_input,
             vertices: Vec::new(),
             surfaces,
             mesh_lod_samples: Vec::new(),
             decals,
             draws: Vec::new(),
             overlay_draws: Vec::new(),
+            radiance_2d_blocks: Vec::new(),
             elapsed: Duration::ZERO,
             sampled_current_pose: false,
             frame_update_time: None,
@@ -577,16 +598,18 @@ impl SceneRenderer {
 
     pub fn orbit(&mut self, yaw: f32, pitch: f32) {
         if let Some(character) = &mut self.character {
-            character.orbit(yaw, pitch);
+            if !character.locks_camera_input() {
+                character.orbit(yaw, pitch);
+            }
             return;
         }
         self.camera.yaw = (self.camera.yaw + yaw).rem_euclid(std::f32::consts::TAU);
         self.camera.pitch = (self.camera.pitch + pitch).clamp(-1.4, 1.4);
     }
 
-    pub fn apply_input(&mut self, actions: zeph_input::PlayerActions) -> Result<()> {
+    pub fn apply_input(&mut self, actions: &zeph_input::PlayerActions) -> Result<()> {
         if self.has_duel() {
-            return self.apply_player_inputs([actions, Default::default()]);
+            return self.apply_player_inputs([actions, &zeph_input::PlayerActions::default()]);
         }
         if let Some(workshop) = &mut self.input_workshop {
             workshop.step(actions);
@@ -621,13 +644,22 @@ impl SceneRenderer {
 
     pub fn zoom(&mut self, step: f32) {
         if let Some(character) = &mut self.character {
-            character.zoom(step);
+            if !character.locks_camera_input() {
+                character.zoom(step);
+            }
             return;
         }
         self.camera.distance = (self.camera.distance + step).clamp(3.0, 12.0);
     }
 
     pub fn toggle_projection(&mut self) {
+        if self
+            .character
+            .as_ref()
+            .is_some_and(|character| character.needs_perspective_follow())
+        {
+            return;
+        }
         self.camera.projection = match self.camera.projection {
             Projection::Perspective => Projection::Isometric,
             Projection::Isometric => Projection::Perspective,
@@ -934,15 +966,30 @@ impl SceneRenderer {
         } else {
             None
         };
+        let aspect = if extent.has_area() {
+            extent.width as f32 / extent.height as f32
+        } else {
+            1.0
+        };
         let shot_camera = self
             .character
             .as_deref()
-            .and_then(CharacterScene::shot_camera)
-            .copied();
+            .and_then(|character| character.shot_camera(aspect));
         let using_shot_camera = editor_camera.is_none() && shot_camera.is_some();
         if let Some(history) = motion.as_deref_mut() {
-            history.use_checkpoint_shot(using_shot_camera);
-            if play_camera.is_some() && !using_shot_camera {
+            history.use_camera_shot(
+                self.character
+                    .as_ref()
+                    .filter(|_| using_shot_camera)
+                    .and_then(|character| character.shot_start_tick()),
+            );
+            if using_shot_camera {
+                history.use_camera_motion_cut(
+                    self.character
+                        .as_ref()
+                        .and_then(|character| character.shot_motion_cut()),
+                );
+            } else if play_camera.is_some() {
                 history.use_camera_motion_cut(self.camera_motion_cut(scene));
             }
         }
@@ -1333,11 +1380,23 @@ impl SceneRenderer {
                 )
             })
             .transpose()?;
+        let surface_data = self
+            .mesh_visibility
+            .as_ref()
+            .filter(|_| visibility.is_some())
+            .and_then(|mesh| mesh.surface_data());
         let (lighting, environment_asset) = match (&mut self.lighting, visibility_camera) {
-            (Some(lighting), Some(camera)) => (
-                Some(lighting.frame(camera, elapsed.as_secs_f32())),
-                lighting.environment_asset(),
-            ),
+            (Some(lighting), Some(camera)) => {
+                if let Some((mesh, instances, surfaces)) = visibility.and_then(|frame| {
+                    Some((frame.mesh()?, frame.resident_instances()?, surface_data?))
+                }) {
+                    lighting.refresh_indexed_radiance(project, mesh, instances, surfaces)?;
+                }
+                (
+                    Some(lighting.frame(camera, elapsed.as_secs_f32())),
+                    lighting.environment_asset(),
+                )
+            }
             (Some(lighting), None) if extent.has_area() => {
                 let camera = view();
                 lighting.prepare_mesh(camera);
@@ -1351,11 +1410,12 @@ impl SceneRenderer {
             }
             _ => (None, None),
         };
-        let surface_data = self
-            .mesh_visibility
-            .as_ref()
-            .filter(|_| visibility.is_some())
-            .and_then(|mesh| mesh.surface_data());
+        let radiance_2d = match &scene.geometry {
+            Geometry::SpriteTiles(definition) if extent.has_area() => {
+                definition.radiance_2d(extent, elapsed, &mut self.radiance_2d_blocks)
+            }
+            _ => None,
+        };
         let frame = SceneFrame {
             clear: scene.clear(elapsed.as_secs_f32()),
             alpha_to_coverage: scene.alpha_to_coverage(),
@@ -1383,6 +1443,7 @@ impl SceneRenderer {
             draws: &mut self.draws,
             indexed_overlay_draws: None,
             lighting,
+            radiance_2d,
             environment_asset,
             visibility,
         };

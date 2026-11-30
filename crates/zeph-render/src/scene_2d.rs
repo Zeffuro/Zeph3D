@@ -5,6 +5,9 @@ use zeph_rhi::{Extent, MAX_VERTICES, Vertex};
 
 use super::geometry::{QUAD_VERTICES, append_textured_quad};
 
+mod radiance;
+use radiance::Radiance;
+
 const MAX_QUADS: usize = MAX_VERTICES / QUAD_VERTICES;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -19,6 +22,8 @@ pub(super) struct Scene2d {
     font: Option<BitmapFont>,
     #[serde(default)]
     text_runs: Vec<TextRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    radiance_cascades: Option<Radiance>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -69,6 +74,9 @@ impl Scene2d {
             "canvas size must be positive and finite"
         );
         self.atlas.expected_dimensions()?;
+        if let Some(radiance) = &self.radiance_cascades {
+            radiance.validate(self.canvas_size)?;
+        }
 
         let mut quads = self.sprites.len();
         for layer in &self.tile_layers {
@@ -155,6 +163,17 @@ impl Scene2d {
             let depth = (index + 1) as f32 / (MAX_QUADS + 1) as f32;
             projection.append_quad(quad, &self.atlas, depth, vertices);
         }
+    }
+
+    pub(super) fn radiance_2d<'a>(
+        &self,
+        extent: Extent,
+        elapsed: std::time::Duration,
+        blocks: &'a mut Vec<zeph_rhi::radiance_2d::Block>,
+    ) -> Option<zeph_rhi::radiance_2d::Lighting<'a>> {
+        self.radiance_cascades
+            .as_ref()
+            .map(|radiance| radiance.sample(self.canvas_size, extent, elapsed, blocks))
     }
 }
 

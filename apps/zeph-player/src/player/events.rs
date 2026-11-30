@@ -8,11 +8,11 @@ use winit::{
 };
 use zeph_render::NavigationPointer;
 use zeph_rhi::Extent;
-use zeph_ui::menu::{PointerPhase, touch_pointer_id};
+use zeph_ui::menu::PointerPhase;
 
 use crate::input::is_player_key;
 
-use super::{Animation, Player, RecordedInput, as_extent, ui};
+use super::{Animation, Player, RecordedInput, as_extent, controls::Captured, ui};
 
 impl ApplicationHandler for Player {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
@@ -75,15 +75,28 @@ impl ApplicationHandler for Player {
     fn device_event(&mut self, _: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
         if matches!(event, DeviceEvent::Removed) {
             self.input.remove_device(device);
+            self.scene.clear_script_action_input();
+            if self.controls.remove_device(device) {
+                self.input.reset_actions(self.clock.elapsed());
+                if let Some(output) = &self.output {
+                    output.window.request_redraw();
+                }
+            }
         }
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let uses_action_input = self.uses_action_input();
         let runtime_ui = self.scene.menu().is_some() && self.args.frames.is_none();
+        let editing_text = runtime_ui
+            && self
+                .scene
+                .menu()
+                .is_some_and(|menu| menu.ui().editing_text());
         let character = self.project.scenes[self.scene.scene_index()]
             .character()
             .is_some();
+        let space_is_action = character || self.scene.uses_wasm_action_input();
         let board = self.scene.has_navigation() && self.args.frames.is_none();
         let camera_active = character
             && !self
@@ -97,6 +110,29 @@ impl ApplicationHandler for Player {
         else {
             return;
         };
+        let captured = self.controls.sample(
+            &event,
+            output.cursor,
+            self.scene.menu(),
+            self.input.held_modifiers(),
+            output.window.scale_factor(),
+        );
+        if !matches!(captured, Captured::Ignore) {
+            if let WindowEvent::ModifiersChanged(state) = &event {
+                output.shift_pressed = state.state().shift_key();
+                output.control_pressed = state.state().control_key();
+                self.input.capture_modifiers(state.state());
+            }
+            self.controls.finish(
+                captured,
+                &self.project,
+                &mut self.scene,
+                &mut self.input,
+                self.clock.elapsed(),
+            );
+            output.window.request_redraw();
+            return;
+        }
         if let WindowEvent::KeyboardInput {
             event,
             is_synthetic: false,
@@ -105,10 +141,27 @@ impl ApplicationHandler for Player {
             && event.physical_key == PhysicalKey::Code(KeyCode::F3)
             && !event.repeat
             && event.state.is_pressed()
+            && !(uses_action_input && self.input.claims_key(event.physical_key))
         {
             self.stats.enabled = !self.stats.enabled;
             self.stats.reset();
             output.window.request_redraw();
+        }
+        if uses_action_input && let WindowEvent::MouseInput { state, button, .. } = &event {
+            match self
+                .input
+                .mouse_button(*button, state.is_pressed(), editing_text)
+            {
+                Ok(true) => {
+                    output.window.request_redraw();
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.fail(events, error);
+                    return;
+                }
+            }
         }
         match event {
             WindowEvent::CloseRequested => events.exit(),
@@ -155,12 +208,7 @@ impl ApplicationHandler for Player {
                 event,
                 is_synthetic,
                 ..
-            } if runtime_ui
-                && self
-                    .scene
-                    .menu()
-                    .is_some_and(|menu| menu.ui().editing_text()) =>
-            {
+            } if editing_text => {
                 if !is_synthetic && self.input.accepts_text_input() {
                     if event.state.is_pressed() {
                         let field = self.scene.menu().expect("active text entry").ui();
@@ -206,8 +254,11 @@ impl ApplicationHandler for Player {
                     return;
                 }
                 let pressed = event.state == ElementState::Pressed;
+                let transport = output.shift_pressed && key == PhysicalKey::Code(KeyCode::Space);
                 if uses_action_input
-                    && !is_player_key(key, runtime_ui, character, pressed && output.shift_pressed)
+                    && (!pressed
+                        || (!transport && self.input.claims_key(key))
+                        || !is_player_key(key, runtime_ui, space_is_action, output.shift_pressed))
                 {
                     if let Err(error) = self.input.key(key, pressed) {
                         self.fail(events, error);
@@ -228,6 +279,7 @@ impl ApplicationHandler for Player {
                     runtime_ui && self.scene.menu().is_some_and(|menu| menu.ui().text_ime());
                 let edit = accepts.then(|| ui::ime_edit(&ime)).flatten();
                 self.input.ime(ime);
+                self.scene.clear_script_action_input();
                 if let Some(edit) = edit {
                     ui::command(
                         &mut self.input,
@@ -238,24 +290,16 @@ impl ApplicationHandler for Player {
                     output.window.request_redraw();
                 }
             }
-            WindowEvent::Touch(touch) if uses_action_input => {
-                let phase = ui::touch_phase(touch.phase);
-                let position = [touch.location.x as f32, touch.location.y as f32];
-                let id = touch_pointer_id(touch.device_id, touch.id);
-                let handled = runtime_ui
-                    && ui::pointer(
-                        &mut self.input,
-                        &mut self.scene,
-                        &output.window,
-                        id,
-                        phase,
-                        position,
-                    );
-                if !handled
-                    && let Err(error) = self.input.touch(touch, output.window.scale_factor())
-                {
-                    self.fail(events, error);
+            WindowEvent::Touch(touch) if uses_action_input && self.args.frames.is_none() => {
+                if let Err(error) = self.input.route_touch(
+                    &mut self.scene,
+                    touch,
+                    output.window.inner_size(),
+                    output.window.scale_factor(),
+                ) {
+                    ui::report_error(&output.window, error);
                 }
+                output.window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if camera_active
@@ -340,16 +384,36 @@ impl ApplicationHandler for Player {
             } if character => {
                 output.character_orbit = camera_active && state.is_pressed();
             }
-            WindowEvent::MouseWheel { delta, .. } if runtime_ui || camera_active => {
+            WindowEvent::MouseWheel { delta, .. }
+                if uses_action_input || runtime_ui || camera_active =>
+            {
+                let claimed = if uses_action_input {
+                    match self.input.mouse_wheel(delta, editing_text) {
+                        Ok(claimed) => claimed,
+                        Err(error) => {
+                            self.fail(events, error);
+                            return;
+                        }
+                    }
+                } else {
+                    [false; 2]
+                };
+                if claimed.into_iter().any(|axis| axis) {
+                    output.window.request_redraw();
+                }
+                let [vertical, _] = claimed;
                 let mut handled = false;
-                if runtime_ui && let Some(position) = output.cursor {
+                if !vertical
+                    && runtime_ui
+                    && let Some(position) = output.cursor
+                {
                     let rows = match delta {
                         MouseScrollDelta::LineDelta(_, y) => -y,
                         MouseScrollDelta::PixelDelta(delta) => {
                             -(delta.y / (28.0 * output.window.scale_factor())) as f32
                         }
                     };
-                    if rows != 0.0 {
+                    if rows.is_finite() && rows != 0.0 {
                         handled = ui::command(
                             &mut self.input,
                             &mut self.scene,
@@ -361,15 +425,17 @@ impl ApplicationHandler for Player {
                         );
                     }
                 }
-                if camera_active && !handled {
+                if !vertical && camera_active && !handled {
                     let delta = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y * 0.35,
                         MouseScrollDelta::PixelDelta(position) => position.y as f32 * 0.006,
                     };
-                    self.scene.zoom(-delta);
-                    self.record_event(RecordedInput::Zoom {
-                        distance_delta: -delta,
-                    });
+                    if delta.is_finite() && delta != 0.0 {
+                        self.scene.zoom(-delta);
+                        self.record_event(RecordedInput::Zoom {
+                            distance_delta: -delta,
+                        });
+                    }
                 }
             }
             WindowEvent::MouseInput {

@@ -148,6 +148,7 @@ mod tests {
             material_uvs: &[],
             draws: &[draw],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         frame.validate()?;

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use zeph_render::SceneUiAction;
+use zeph_render::{SaveSlotAction, SceneUiAction};
 use zeph_ui::menu::Command as MenuCommand;
 
 use super::{Command, Editor, Session};
@@ -13,6 +13,8 @@ impl Session {
         let mut allowed = Vec::new();
         menu.ui().document().visit_host_actions(|_, layer, id| {
             if SceneUiAction::from_id(id.as_str()).is_some_and(|action| action.available_on(layer))
+                || SaveSlotAction::from_id(id.as_str())
+                    .is_some_and(|action| action.available_on(layer))
             {
                 allowed.push(id.clone());
             }
@@ -34,12 +36,36 @@ impl Editor {
         let current = menu.ui().layer();
         // Consume all scene actions for this input batch, including inactive-page actions.
         let mut next = None;
-        for (source, id) in
-            menu.drain_host_actions_matching(|id| SceneUiAction::from_id(id.as_str()).is_some())
-        {
-            if next.is_none() && SceneUiAction::active(id.as_str(), source, current).is_some() {
+        for (source, id) in menu.drain_host_actions_matching(|id| {
+            SceneUiAction::from_id(id.as_str()).is_some()
+                || SaveSlotAction::from_id(id.as_str()).is_some()
+        }) {
+            if next.is_none()
+                && (SceneUiAction::active(id.as_str(), source, current).is_some()
+                    || SaveSlotAction::active(id.as_str(), source, current).is_some())
+            {
                 next = Some(id);
             }
+        }
+        if let Some(action) = next
+            .as_ref()
+            .and_then(|id| SaveSlotAction::from_id(id.as_str()))
+        {
+            let root = self
+                .play
+                .save_directory
+                .as_deref()
+                .context("Play save directory is unavailable")?;
+            session
+                .renderer
+                .apply_save_slot(self.session.project(), root, action)?;
+            self.status = match action {
+                SaveSlotAction::Save(slot) => format!("Saved slot {slot}"),
+                SaveSlotAction::Load(slot) => format!("Loaded slot {slot}"),
+            };
+            self.error = None;
+            self.preview_pending = true;
+            return Ok(false);
         }
         match next
             .as_ref()

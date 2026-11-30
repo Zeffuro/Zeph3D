@@ -41,6 +41,42 @@ fn session_with_ui(document: Value) -> Result<EditSession> {
 }
 
 #[test]
+fn runtime_ui_shortcut_and_its_action_survive_input_map_edits() -> Result<()> {
+    use zeph_input::{ActionMap, ActionName};
+
+    let mut session = session_with_ui(json!({
+        "schema_version": 3,
+        "nodes": [{"id": 1, "layer": "pause", "kind": {"type": "button", "intent": "resume"}}]
+    }))?;
+    let document = AssetId::parse("ui/first")?;
+    let action = ActionName::new("resume_game")?;
+    let mut node = session.project().runtime_ui(&document).unwrap().nodes[0].clone();
+    node.menu_action = Some(Box::new(action));
+    let set_shortcut = edit(&document, RuntimeUiEdit::SetWidget { node });
+    assert!(session.execute(set_shortcut.clone()).is_err());
+
+    let mut map = ActionMap::default();
+    map.named_actions.push(action);
+    session.execute(EditCommand::SetInputMap { map })?;
+    session.execute(set_shortcut)?;
+    assert!(
+        session
+            .execute(EditCommand::SetInputMap {
+                map: ActionMap::default(),
+            })
+            .is_err()
+    );
+    assert_eq!(
+        session.project().runtime_ui(&document).unwrap().nodes[0]
+            .menu_action
+            .as_deref(),
+        Some(&action)
+    );
+    assert_eq!(session.project().input_map().named_actions, [action]);
+    Ok(())
+}
+
+#[test]
 fn runtime_ui_reference_resolution_is_an_undoable_document_edit() -> Result<()> {
     let mut session = session_with_ui(json!({"schema_version": 3, "nodes": []}))?;
     let id = AssetId::parse("ui/first")?;

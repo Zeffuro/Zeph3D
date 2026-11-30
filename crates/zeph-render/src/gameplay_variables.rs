@@ -1,11 +1,14 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use anyhow::{Context, Result, ensure};
-use zeph_gameplay::{GameplayValue, qualified_game_variables};
+use zeph_gameplay::{GameplayCatalog, GameplayValue, qualified_game_variables};
 
 use crate::{EntityScene, Project, Scene, validate_trigger_connections};
 
 static EMPTY: BTreeMap<String, GameplayValue> = BTreeMap::new();
+
+#[cfg(test)]
+mod catalog_tests;
 
 pub(crate) fn declarations<'a>(
     scene: Option<&'a EntityScene>,
@@ -23,6 +26,10 @@ pub(crate) fn declarations<'a>(
 impl Project {
     pub fn game_variables(&self) -> &BTreeMap<String, GameplayValue> {
         &self.game_variables
+    }
+
+    pub fn gameplay_catalog(&self) -> &GameplayCatalog {
+        &self.gameplay_catalog
     }
 
     pub fn gameplay_variables_for<'a>(

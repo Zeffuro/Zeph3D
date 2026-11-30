@@ -4,6 +4,7 @@ mod benchmark;
 mod camera_path;
 mod capture;
 mod input;
+mod input_overrides;
 mod offscreen;
 mod overview;
 mod player;
@@ -79,6 +80,9 @@ fn run() -> Result<()> {
         );
     }
     if args.check_project {
+        project
+            .branding()
+            .read_icon(project_directory(&args.project))?;
         return check_project(&project);
     }
     if args.list_scenes {
@@ -112,6 +116,16 @@ fn run() -> Result<()> {
     player.finish()
 }
 
+fn project_directory(path: &std::path::Path) -> &std::path::Path {
+    if path.is_dir() {
+        path
+    } else {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."))
+    }
+}
+
 fn report_animation_events(args: &Args, project: &Project, ticks: u32) -> Result<()> {
     let index = project.scene_index(args.scene.as_deref())?;
     let definition = &project.scenes[index];
@@ -123,7 +137,7 @@ fn report_animation_events(args: &Args, project: &Project, ticks: u32) -> Result
     );
     for tick in 0..=u64::from(ticks) {
         if tick != 0 && scene.has_fixed_actor_input() {
-            scene.apply_player_inputs(Default::default())?;
+            scene.apply_player_inputs([&Default::default(), &Default::default()])?;
         }
         scene.advance_simulation(capture::fixed_time(tick))?;
     }
@@ -166,7 +180,7 @@ fn check_project(project: &Project) -> Result<()> {
             }
             renderer.frame(project, extent, Duration::ZERO)?;
             if renderer.has_fixed_actor_input() {
-                renderer.apply_input(Default::default())?;
+                renderer.apply_input(&Default::default())?;
             }
             let frame = renderer.frame(project, extent, Duration::from_millis(17))?;
             let count = frame.vertex_count();

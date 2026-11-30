@@ -152,7 +152,7 @@ fn blocked_capsule_keeps_avatar_root_anchored_as_its_legs_move() -> Result<()> {
     let mut sample = |ticks, renderer: &mut SceneRenderer, input: &mut Router| -> Result<_> {
         for _ in 0..ticks {
             elapsed += Duration::from_nanos(16_666_667);
-            renderer.apply_input(input.next_tick().players[0])?;
+            renderer.apply_input(&input.next_tick().players[0])?;
             renderer.advance_simulation(elapsed)?;
         }
         let feet = Vec3::from_array(renderer.character_snapshot().unwrap().feet);
@@ -218,7 +218,7 @@ fn root_yaw_turns_the_actor_and_skin_once_and_rotates_later_travel() -> Result<(
     let mut sample = |ticks, renderer: &mut SceneRenderer, input: &mut Router| -> Result<_> {
         for _ in 0..ticks {
             elapsed += Duration::from_nanos(16_666_667);
-            renderer.apply_input(input.next_tick().players[0])?;
+            renderer.apply_input(&input.next_tick().players[0])?;
             renderer.advance_simulation(elapsed)?;
         }
         let report = renderer.character_snapshot().unwrap();

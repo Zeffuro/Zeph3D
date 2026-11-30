@@ -1,4 +1,8 @@
-use std::{fs, path::Path, time::SystemTime};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use anyhow::{Context, Result, ensure};
 use zeph_asset::read_file;
@@ -14,16 +18,25 @@ pub(super) struct ExistingPackage {
 }
 
 impl ExistingPackage {
-    pub fn inspect(path: &Path) -> Result<Self> {
+    pub fn check(path: &Path) -> Result<()> {
+        Self::package_files(path).map(drop)
+    }
+
+    fn package_files(path: &Path) -> Result<(PathBuf, fs::Metadata, fs::Metadata)> {
         let directory = fs::symlink_metadata(path).context("inspect previous package")?;
         ensure!(
             directory.is_dir() && path.canonicalize()? == path,
             "replacement requires an ordinary package directory"
         );
-        let manifest = read_file(&project_file(path, Path::new(MANIFEST))?)
-            .context("read previous package manifest")?;
+        let manifest = project_file(path, Path::new(MANIFEST))?;
         let player = project_file(path, Path::new(&player_name()))?.metadata()?;
         project_file(path, Path::new("Font Notices.txt"))?;
+        Ok((manifest, directory, player))
+    }
+
+    pub fn inspect(path: &Path) -> Result<Self> {
+        let (manifest, directory, player) = Self::package_files(path)?;
+        let manifest = read_file(&manifest).context("read previous package manifest")?;
         Ok(Self {
             manifest: blake3::hash(&manifest),
             directory_modified: directory.modified().ok(),

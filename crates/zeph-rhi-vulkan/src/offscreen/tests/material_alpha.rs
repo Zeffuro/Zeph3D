@@ -86,6 +86,7 @@ fn native_material_alpha_preserves_cutoff_order_and_depth_across_aa_modes() -> R
                 material_uvs: &[],
                 draws: &draws,
                 lighting: None,
+                radiance_2d: None,
                 visibility: None,
             };
             let err = target

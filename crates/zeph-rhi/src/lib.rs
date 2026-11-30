@@ -7,6 +7,9 @@ mod lighting_material;
 mod mesh_upload;
 mod motion_graph;
 mod presentation;
+pub mod radiance_2d;
+pub mod radiance_3d;
+pub mod radiance_geometry;
 pub mod render_bench;
 mod slots;
 mod temporal;
@@ -58,9 +61,9 @@ pub use temporal::{
     temporal_steps_with_blend,
 };
 pub use texture::{
-    TextureAddressMode, TextureFilter, TextureFormat, TextureHandle, TextureMipFilter,
-    TextureSampler, TextureSlots, TextureUpload, TextureUploadPlan, TextureUploadStage,
-    texture_upload_plan,
+    OwnedTextureUpload, TextureAddressMode, TextureFilter, TextureFormat, TextureHandle,
+    TextureMipFilter, TextureSampler, TextureSlots, TextureUpload, TextureUploadPlan,
+    TextureUploadStage, texture_upload_plan,
 };
 pub use visibility::{
     AuthoredVertexCopy, AuthoredVertexStream, INDEXED_SHADOW_TILES, IndexedBlend, IndexedBlendRun,
@@ -136,7 +139,7 @@ pub struct HdrMotion<'a> {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct Vertex {
     pub clip_position: [f32; 4],
     pub color: [f32; 4],
@@ -150,7 +153,7 @@ pub struct Vertex {
 pub const UI_TEXT_EFFECT: f32 = 2.0;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct MaterialDetailVertex {
     pub tangent: [f32; 4],
     pub emissive_occlusion: [f32; 4],
@@ -159,7 +162,7 @@ pub struct MaterialDetailVertex {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct MaterialUvVertex {
     pub metallic_roughness: [f32; 2],
     pub normal: [f32; 2],
@@ -190,6 +193,7 @@ pub struct Frame<'a> {
     pub draws: &'a [Draw],
     pub lighting: Option<LightingFrame<'a>>,
     pub visibility: Option<VisibilityFrame<'a>>,
+    pub radiance_2d: Option<radiance_2d::Lighting<'a>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,6 +383,20 @@ impl Draw {
 }
 
 impl<'a> Frame<'a> {
+    pub fn uses_3d_radiance(&self) -> bool {
+        self.lighting.is_some_and(|lighting| {
+            lighting.uses_3d_radiance()
+                && lighting.radiance_3d.is_some_and(|plan| {
+                    if self.visibility.is_some() {
+                        !plan.indexed_lookup_words().is_empty()
+                    } else {
+                        plan.indexed_lookup_words().is_empty()
+                            && plan.material_vertex_count() as usize <= self.vertices.len()
+                    }
+                })
+        })
+    }
+
     pub fn hdr_composition_draws(&self) -> &'a [Draw] {
         self.visibility
             .map_or(self.draws, VisibilityFrame::overlay_draws)
@@ -396,6 +414,17 @@ impl<'a> Frame<'a> {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(radiance) = self.radiance_2d {
+            radiance.validate()?;
+            ensure!(
+                self.lighting.is_none()
+                    && self.visibility.is_none()
+                    && self.draws.iter().all(|draw| draw.is_screen_overlay()
+                        || matches!(draw.texture, Some(DrawTexture::Sprite(_)))
+                            && draw.alpha == AlphaMode::Opaque),
+                "2D radiance cascades require an LDR sprite canvas"
+            );
+        }
         ensure!(
             self.clear[3] == 1.0
                 || self
@@ -475,6 +504,10 @@ impl<'a> Frame<'a> {
                 "invalid linear lighting clear color"
             );
             lighting_material::validate(self, lighting.vertices.len())?;
+            ensure!(
+                lighting.radiance_3d.is_none_or(|plan| plan.material_vertex_count() as usize <= self.vertices.len()),
+                "3D radiance receiver map does not match the streamed material vertices"
+            );
             return lighting.validate();
         }
         ensure!(
@@ -748,6 +781,22 @@ pub trait Renderer {
         }
     }
     fn unload_texture(&mut self, texture: TextureHandle) -> Result<()>;
+    /// Starts one replacement while the current texture remains available for drawing.
+    fn begin_texture_upload(&mut self, _upload: OwnedTextureUpload) -> Result<()> {
+        anyhow::bail!("renderer does not support queued texture uploads")
+    }
+    /// Publishes a completed upload once, without waiting for the transfer.
+    fn poll_texture_upload(&mut self) -> Result<Option<TextureHandle>> {
+        Ok(None)
+    }
+    /// Drains and discards an accepted upload without publishing a handle.
+    fn discard_texture_upload(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Waits for submitted draws before releasing and reusing a scene's texture budget.
+    fn wait_for_texture_work(&mut self) -> Result<()> {
+        anyhow::bail!("renderer cannot retire submitted texture work")
+    }
     /// Replaces the diagnostic triangles drawn after scene composition.
     fn set_screen_overlay(&mut self, vertices: &[ScreenVertex]) -> Result<()> {
         anyhow::ensure!(vertices.is_empty(), "renderer has no screen overlay");
@@ -789,6 +838,7 @@ mod tests {
                 material_uvs: &[],
                 draws,
                 lighting: None,
+                radiance_2d: None,
                 visibility: None,
             }
             .validate()
@@ -836,6 +886,7 @@ mod tests {
             material_uvs: &[],
             draws: &[solid, blend],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         frame.validate()?;
@@ -938,6 +989,7 @@ mod tests {
             material_uvs: &[],
             draws: &[solid, particle],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         frame.validate()?;

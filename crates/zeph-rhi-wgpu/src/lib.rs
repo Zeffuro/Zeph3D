@@ -5,8 +5,8 @@ use winit::window::Window;
 use zeph_rhi::ascii::Source as AsciiSource;
 use zeph_rhi::{
     AntiAliasing, Extent, Frame, FrameOutput, FrameStatus, LatencyInput, Options,
-    PresentedLightingTimings, ReflexMode, ReflexReport, Renderer, ScreenVertex, TemporalInput,
-    TextureFormat, TextureHandle, TextureUpload,
+    OwnedTextureUpload, PresentedLightingTimings, ReflexMode, ReflexReport, Renderer, ScreenVertex,
+    TemporalInput, TextureFormat, TextureHandle, TextureUpload,
 };
 
 mod ascii;
@@ -24,12 +24,14 @@ mod fxaa;
 mod lighting;
 mod memory_report;
 mod offscreen;
+pub mod radiance_3d;
 mod render;
 #[cfg(feature = "render-bench")]
 pub mod render_bench;
 mod screen_overlay;
 mod temporal_target;
 mod texture;
+mod texture_upload;
 mod timing;
 mod viewport;
 mod visibility;
@@ -59,6 +61,8 @@ mod native_material_detail_test;
 #[cfg(test)]
 mod native_msaa_test;
 #[cfg(test)]
+mod native_radiance_2d_test;
+#[cfg(test)]
 mod native_texture_test;
 
 #[cfg(test)]
@@ -69,6 +73,7 @@ pub use memory_report::{AllocatorMemory, BudgetSource, GpuMemoryReport, MemoryBu
 pub use offscreen::WgpuOffscreen;
 use render::{FrameTarget, RenderDevice};
 use temporal_target::TemporalTarget;
+use texture_upload::TextureUploads;
 use viewport::temporal::TemporalRequest;
 pub use viewport::{
     PreparedWgpuViewport, TemporalSubmission, ViewportGpuSample, ViewportSubmission, WgpuViewport,
@@ -124,6 +129,7 @@ impl WindowFrame {
 }
 
 pub struct WgpuRenderer {
+    texture_uploads: TextureUploads,
     surface: Option<wgpu::Surface<'static>>,
     instance: wgpu::Instance,
     window: Arc<Window>,
@@ -147,6 +153,8 @@ pub struct WgpuRenderer {
 #[cfg(windows)]
 impl Drop for WgpuRenderer {
     fn drop(&mut self) {
+        // Join before the native upscalers drain the queue they share with wgpu.
+        let _ = self.texture_uploads.join_worker();
         let vulkan_dlss = self.render.native.vulkan_dlss.get_mut().is_some();
         if vulkan_dlss {
             if let Err(error) = self.render.device.poll(wgpu::PollType::wait_indefinitely()) {
@@ -169,6 +177,16 @@ impl Drop for WgpuRenderer {
 impl WgpuRenderer {
     pub fn new(window: Arc<Window>, options: Options) -> Result<Self> {
         Self::open(window, options, None, platform_backends())
+    }
+
+    #[cfg(windows)]
+    pub fn new_direct3d12(
+        window: Arc<Window>,
+        options: Options,
+        ascii: Option<AsciiSource>,
+    ) -> Result<Self> {
+        ensure!(direct3d12_backend_allowed(), "Direct3D 12 is disabled");
+        Self::open_exact_backends(window, options, ascii, wgpu::Backends::DX12)
     }
 
     #[cfg(windows)]
@@ -347,10 +365,6 @@ impl WgpuRenderer {
         options: Options,
         source: AsciiSource,
     ) -> Result<Self> {
-        ensure!(
-            options.anti_aliasing != AntiAliasing::Taa,
-            "ASCII presentation does not use temporal jitter"
-        );
         Self::open(window, options, Some(source), platform_backends())
     }
 
@@ -360,6 +374,19 @@ impl WgpuRenderer {
         ascii: Option<AsciiSource>,
         backends: wgpu::Backends,
     ) -> Result<Self> {
+        Self::open_exact_backends(window, options, ascii, backends.with_env())
+    }
+
+    fn open_exact_backends(
+        window: Arc<Window>,
+        options: Options,
+        ascii: Option<AsciiSource>,
+        backends: wgpu::Backends,
+    ) -> Result<Self> {
+        ensure!(
+            ascii.is_none() || options.anti_aliasing != AntiAliasing::Taa,
+            "ASCII presentation does not use temporal jitter"
+        );
         let instance = new_instance_with_backends(
             wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone())),
             options.validation,
@@ -396,6 +423,7 @@ impl WgpuRenderer {
         let size = window.inner_size();
 
         Ok(Self {
+            texture_uploads: TextureUploads::default(),
             surface: Some(surface),
             instance,
             window,
@@ -421,6 +449,8 @@ impl WgpuRenderer {
     }
 
     fn configure_surface(&mut self) -> Result<()> {
+        // Surface configuration requires the queue to stay idle.
+        let _submission = self.texture_uploads.lock_submission();
         self.render.check_extent(self.extent, "surface")?;
         if self.ascii.is_none()
             && self
@@ -869,6 +899,22 @@ impl Renderer for WgpuRenderer {
         self.render.upload_textures(uploads)
     }
 
+    fn begin_texture_upload(&mut self, upload: OwnedTextureUpload) -> Result<()> {
+        self.texture_uploads.begin(&self.render, upload)
+    }
+
+    fn poll_texture_upload(&mut self) -> Result<Option<TextureHandle>> {
+        self.texture_uploads.poll(&mut self.render)
+    }
+
+    fn discard_texture_upload(&mut self) -> Result<()> {
+        self.texture_uploads.discard(&self.render)
+    }
+
+    fn wait_for_texture_work(&mut self) -> Result<()> {
+        texture_upload::wait_for_texture_work(&self.render)
+    }
+
     fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
         self.render.unload_texture(texture)
     }
@@ -912,7 +958,7 @@ impl Renderer for WgpuRenderer {
 }
 
 fn new_instance(descriptor: wgpu::InstanceDescriptor, validation: bool) -> Result<wgpu::Instance> {
-    new_instance_with_backends(descriptor, validation, platform_backends())
+    new_instance_with_backends(descriptor, validation, platform_backends().with_env())
 }
 
 fn new_instance_with_backends(
@@ -920,7 +966,7 @@ fn new_instance_with_backends(
     validation: bool,
     backends: wgpu::Backends,
 ) -> Result<wgpu::Instance> {
-    descriptor.backends = backends.with_env();
+    descriptor.backends = backends;
     ensure!(
         descriptor
             .backends
@@ -961,10 +1007,13 @@ fn request_adapter(
     instance: &wgpu::Instance,
     compatible_surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<wgpu::Adapter, wgpu::RequestAdapterError> {
+    let power_preference =
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance);
+    let force_fallback_adapter = std::env::var("ZEPH_WGPU_SOFTWARE_ADAPTER").as_deref() == Ok("1");
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
+        power_preference,
+        force_fallback_adapter,
         compatible_surface,
-        ..Default::default()
     }))
 }
 

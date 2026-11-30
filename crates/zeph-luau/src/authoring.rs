@@ -46,8 +46,17 @@ pub fn entity_definitions() -> String {
          export type ZephWidgetState = {visible: boolean, enabled: boolean}\n\
          export type ZephWidgetPatch = {visible: boolean?, enabled: boolean?}\n\
          export type ZephUiActivation = {name: string, kind: \"activated\"}\n\
-         export type ZephGameplayContext = {triggers: {ZephTriggerEvent}, values: {[string]: ZephGameplayValue}, integers: {[string]: number}, ui: {[string]: ZephWidgetState?}, ui_events: {ZephUiActivation}}\n\
-         export type ZephGameplayWrites = {values: {[string]: ZephGameplayValue}?, integers: {[string]: number}?, visible: boolean?, ui: {[string]: ZephWidgetPatch}?}\n\
+         export type ZephActionState = {held: boolean, pressed: boolean, released: boolean}\n\
+         export type ZephCatalogItem = {id: string, name: string, description: string}\n\
+         export type ZephCatalogQuestStage = {id: string, objective: string, signal: string, required_item: string?}\n\
+         export type ZephCatalogQuest = {id: string, title: string, objective: string, required_item: string?, dialogue: string?, stages: {ZephCatalogQuestStage}}\n\
+         export type ZephCatalogDialogueChoice = {id: string, label: string, next: string}\n\
+         export type ZephCatalogDialogue = {id: string, speaker: string, text: string, next: string?, choices: {ZephCatalogDialogueChoice}}\n\
+         export type ZephCatalog = {item: (id: string) -> ZephCatalogItem?, quest: (id: string) -> ZephCatalogQuest?, dialogue: (id: string) -> ZephCatalogDialogue?}\n\
+         export type ZephCameraState = {active: boolean, scripted: boolean, can_request: boolean}\n\
+         export type ZephCameraCommand = {action: \"play\", view: string, hold_ticks: number?, return_ticks: number?, face: string?} | {action: \"return\"}\n\
+         export type ZephGameplayContext = {triggers: {ZephTriggerEvent}, values: {[string]: ZephGameplayValue}, integers: {[string]: number}, ui: {[string]: ZephWidgetState?}, ui_events: {ZephUiActivation}, actions: {{[string]: ZephActionState?}}, catalog: ZephCatalog?, camera: ZephCameraState?}\n\
+         export type ZephGameplayWrites = {values: {[string]: ZephGameplayValue}?, integers: {[string]: number}?, visible: boolean?, ui: {[string]: ZephWidgetPatch}?, camera: ZephCameraCommand?}\n\
          export type ZephGameplayUpdate<T> = (tick: number, actors: {ZephActor}, speed: number, properties: T, gameplay: ZephGameplayContext) -> ({ZephMove}, ZephGameplayWrites?)\n",
     );
     source

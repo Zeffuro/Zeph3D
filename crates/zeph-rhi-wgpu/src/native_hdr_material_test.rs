@@ -129,9 +129,11 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
         draws: &draws,
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &legacy,
             uniforms,
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let reference = target.draw_rgba8(Frame {
@@ -183,6 +185,7 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
     let ao_frame = Frame {
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             uniforms: LightingUniforms {
                 ao: AoUniform {
                     settings: [1.0, 1.0, 0.0, 0.0],

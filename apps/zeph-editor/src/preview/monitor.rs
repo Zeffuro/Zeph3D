@@ -30,6 +30,14 @@ struct Surface {
 }
 
 impl CameraMonitor {
+    pub fn invalidate_cooked_assets(&mut self) {
+        self.surface = None;
+        self.deadline = None;
+        self.pending = self.source.is_some();
+        self.has_image = false;
+        self.error = None;
+    }
+
     pub fn request(&mut self, source: Option<(&str, &str)>) {
         let current = self
             .source

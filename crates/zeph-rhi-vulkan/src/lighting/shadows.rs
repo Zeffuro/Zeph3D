@@ -273,7 +273,7 @@ impl Lighting {
                 }
             }
             if let Some((materials, buffers)) = materials {
-                materials.record_batch(cmd, pass, &uniform, buffers, false, instance);
+                materials.record_batch(cmd, pass, &uniform, (buffers, None), false, instance);
             }
             self.record_indexed(cmd, pass, &uniform, streams, tile);
         }

@@ -13,6 +13,8 @@ use zeph_asset::{
 
 use super::*;
 
+mod texture_cache;
+
 fn triangle() -> (Value, Vec<u8>) {
     let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let uvs = [0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0];
@@ -612,16 +614,18 @@ fn rejects_image_source_and_mip_budgets_before_decoding_pixels() -> Result<()> {
     fs::write(directory.path().join("image.png"), &png)?;
     let id = AssetId::parse("mesh/budget")?;
     let mut source = crate::gltf_source::load(&path, &id)?;
-    let source_error =
-        crate::gltf_image::decode(&mut source, 0, &mut (png.len() - 1), MAX_FILE_BYTES)
-            .unwrap_err();
+    let source_error = crate::gltf_image::read(&mut source, 0, &mut (png.len() - 1)).unwrap_err();
     assert!(
         source_error
             .to_string()
             .contains("image source bytes exceed")
     );
     let mut source = crate::gltf_source::load(&path, &id)?;
-    let mip_error = crate::gltf_image::decode(&mut source, 0, &mut png.len(), 1).unwrap_err();
+    let image = crate::gltf_image::read(&mut source, 0, &mut png.len())?;
+    let mip_error = image
+        .decoder(1)
+        .err()
+        .context("expected mip budget error")?;
     assert!(mip_error.to_string().contains("mip chain exceeds"));
     Ok(())
 }

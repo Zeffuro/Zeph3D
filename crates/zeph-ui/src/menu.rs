@@ -4,6 +4,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -18,6 +19,9 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+mod touch;
+
+pub use touch::TouchScope;
 
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 4096;
@@ -161,6 +165,10 @@ pub enum Command {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Recorded action frames keep the public payload inline"
+)]
 pub enum RecordedInput {
     Actions { frame: InputFrame },
     Command { command: Command },
@@ -312,6 +320,10 @@ impl Menu {
 
     pub fn enable_unicode_entry(&mut self) {
         self.ui.enable_unicode_entry();
+    }
+
+    pub fn set_entry_typeface(&mut self, id: AssetId, typeface: Arc<zeph_text::Typeface>) {
+        self.ui.set_entry_typeface(id, typeface);
     }
 
     pub fn set_label(&mut self, id: WidgetId, text: String) -> Result<()> {
@@ -507,19 +519,10 @@ impl Menu {
             return Ok(false);
         }
         router.next_tick();
-        self.apply_actions(frame.players[0])?;
+        let recording_action = self.apply_actions(&frame)?;
         self.sync_router(router)?;
         if let Some(recorded) = &mut self.recorded_input
-            && (frame.players[0].pressed(Action::Cancel)
-                || [
-                    Action::MoveForward,
-                    Action::MoveBack,
-                    Action::MoveLeft,
-                    Action::MoveRight,
-                    Action::Confirm,
-                ]
-                .into_iter()
-                .any(|action| frame.players[0].pressed(action)))
+            && recording_action
         {
             recorded.push(RecordedInput::Actions { frame });
         }
@@ -534,30 +537,60 @@ impl Menu {
         if !captures_actions(frame) {
             return Ok(false);
         }
-        self.apply_actions(frame.players[0])?;
+        self.apply_actions(frame)?;
         Ok(true)
     }
 
-    fn apply_actions(&mut self, actions: PlayerActions) -> Result<()> {
+    fn apply_actions(&mut self, frame: &InputFrame) -> Result<bool> {
+        let actions = &frame.players[0];
         if actions.pressed(Action::Cancel) {
             self.back()?;
-        } else {
-            for (action, direction) in [
-                (Action::MoveForward, Direction::Up),
-                (Action::MoveBack, Direction::Down),
-                (Action::MoveLeft, Direction::Left),
-                (Action::MoveRight, Direction::Right),
-            ] {
-                if actions.pressed(action) {
-                    self.apply_command(Command::Navigate { direction })?;
-                    break;
-                }
-            }
-            if actions.pressed(Action::Confirm) {
-                self.apply_command(Command::Activate)?;
+            return Ok(true);
+        }
+        if frame.context == Context::Menu
+            && !self.ui.editing_text()
+            && let Some(id) = self.shortcut_target(actions)
+        {
+            self.ui.change_focus(self.ui.layer(), id);
+            self.apply_command(Command::Activate)?;
+            return Ok(true);
+        }
+        let mut used = false;
+        for (action, direction) in [
+            (Action::MoveForward, Direction::Up),
+            (Action::MoveBack, Direction::Down),
+            (Action::MoveLeft, Direction::Left),
+            (Action::MoveRight, Direction::Right),
+        ] {
+            if actions.pressed(action) {
+                self.apply_command(Command::Navigate { direction })?;
+                used = true;
+                break;
             }
         }
-        Ok(())
+        if actions.pressed(Action::Confirm) {
+            self.apply_command(Command::Activate)?;
+            used = true;
+        }
+        Ok(used)
+    }
+
+    fn shortcut_target(&self, actions: &PlayerActions) -> Option<WidgetId> {
+        if !actions.has_named_press() {
+            return None;
+        }
+        let layer = self.ui.layer();
+        self.ui
+            .items()
+            .iter()
+            .filter(|item| item.layer == layer && item.enabled)
+            .find(|item| {
+                self.ui.document().nodes[item.node_index]
+                    .menu_action
+                    .as_deref()
+                    .is_some_and(|name| actions.pressed(Action::Named(*name)))
+            })
+            .map(|item| item.id)
     }
 
     pub fn command(&mut self, command: Command) -> Result<bool> {

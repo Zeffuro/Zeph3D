@@ -21,6 +21,7 @@ use crate::{
     oit::OitCache,
     pipeline::Blend,
     presentation::subresource,
+    radiance_2d::Radiance2d,
     screen_overlay::AsciiOverlay,
     target::{Destination, DrawTarget},
     texture::{Texture, TextureBindings},
@@ -87,6 +88,7 @@ pub(crate) struct Commands {
     mesh_staging: Option<HostBuffer>,
     oit: OitCache,
     fxaa: Option<Fxaa>,
+    radiance_2d: Option<Radiance2d>,
     ascii_overlay: Option<AsciiOverlay>,
     pool: vk::CommandPool,
     command: vk::CommandBuffer,
@@ -118,6 +120,7 @@ impl Commands {
             mesh_staging: None,
             oit: OitCache::default(),
             fxaa: None,
+            radiance_2d: None,
             ascii_overlay: None,
             pool: vk::CommandPool::null(),
             command: vk::CommandBuffer::null(),
@@ -393,7 +396,7 @@ impl Commands {
                 self.fxaa.as_ref(),
             );
             self.submit(target.destination)?;
-            lighting.on_submit();
+            lighting.on_submit(plan);
         } else {
             self.draw_descriptors
                 .prepare(&self.gpu, bindings, textures, frame.draws)?;
@@ -415,7 +418,27 @@ impl Commands {
                 self.prepare_vertices(frame, plan.streams())?;
                 None
             };
+            let cascade_groups = if let Some(lighting) = frame.radiance_2d {
+                if self.radiance_2d.is_none() {
+                    self.radiance_2d = Some(Radiance2d::new(&self.gpu)?);
+                }
+                Some(
+                    self.radiance_2d
+                        .as_mut()
+                        .expect("allocated radiance cascades")
+                        .prepare(&self.gpu, target, bindings.layout, lighting)?,
+                )
+            } else {
+                None
+            };
             self.begin()?;
+            if let Some(groups) = cascade_groups {
+                self.timer().start(0);
+                self.radiance_2d
+                    .as_ref()
+                    .expect("prepared radiance cascades")
+                    .record(&self.gpu.device, self.command, groups);
+            }
             self.record_basic(
                 target,
                 frame,

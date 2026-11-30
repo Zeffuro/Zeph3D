@@ -68,6 +68,7 @@ pub(super) const HELP: &str = "Zeph3D Player
   --warmup COUNT         Exclude the first COUNT frames from timing summaries (default 0)
   --diagnose-visibility-uploads automatic|dense  Compare wgpu offscreen candidate uploads with AA off
   --texture-rgba8        Use RGBA8 when uploading Basis textures
+  --texture-mip-budget-mib MIB  Try budgeted texture mips in a window or on an offscreen camera path with AA off
   --validation           Enable the backend's graphics validation where available
   --help                 Show this help
 
@@ -140,6 +141,7 @@ pub(super) struct Args {
     pub timing_output: Option<PathBuf>,
     pub warmup_frames: u32,
     pub texture_rgba8: bool,
+    pub texture_mip_budget_mib: Option<u32>,
     pub lighting: LightingOverrides,
     backend_requested: bool,
     pub launch_settings: SettingsPatch,
@@ -196,6 +198,7 @@ impl Args {
             timing_output: None,
             warmup_frames: 0,
             texture_rgba8: false,
+            texture_mip_budget_mib: None,
             lighting: LightingOverrides::default(),
             backend_requested: false,
             launch_settings: SettingsPatch::default(),
@@ -574,6 +577,20 @@ impl Args {
                         .context("--warmup expects a nonnegative integer")?;
                 }
                 Some("--texture-rgba8") => options.texture_rgba8 = true,
+                Some("--texture-mip-budget-mib") => {
+                    ensure!(
+                        options.texture_mip_budget_mib.is_none(),
+                        "specify --texture-mip-budget-mib once"
+                    );
+                    options.texture_mip_budget_mib = Some(
+                        value()?
+                            .to_str()
+                            .context("invalid --texture-mip-budget-mib value")?
+                            .parse::<NonZeroU32>()
+                            .context("--texture-mip-budget-mib expects a positive integer")?
+                            .get(),
+                    );
+                }
                 Some("--validation") => options.graphics.validation = true,
                 Some("--help" | "-h") => return Ok(None),
                 _ => bail!("unknown argument {:?}. See --help.", flag),
@@ -851,6 +868,16 @@ impl Args {
             && options.capture.is_none()
             && options.animation_events.is_none()
             && options.input_replay.is_none();
+        if options.texture_mip_budget_mib.is_some() {
+            let presented = render && !options.headless && options.ascii.is_none();
+            let offscreen =
+                options.headless || matches!(options.capture, Some(Capture::Sequence(_)));
+            ensure!(
+                options.graphics.anti_aliasing == AntiAliasing::Off
+                    && (presented || (offscreen && options.camera_path.is_some())),
+                "--texture-mip-budget-mib requires AA off and either a player window or an offscreen camera path"
+            );
+        }
         ensure!(
             options.launch_preset == GraphicsPreset::Project || render,
             "--graphics-preset requires a running scene"
@@ -943,6 +970,12 @@ impl Args {
         let settings = self.settings_for_user(project, &self.user_settings);
         if self.capture.is_none() && self.input_replay.is_none() {
             self.graphics.anti_aliasing = settings.anti_aliasing.value;
+            ensure!(
+                self.texture_mip_budget_mib.is_none()
+                    || (self.graphics.anti_aliasing == AntiAliasing::Off
+                        && (self.headless || settings.upscaling.value == Upscaling::Off)),
+                "--texture-mip-budget-mib requires AA off and no window upscaling after resolving graphics settings"
+            );
             self.render_size = settings.resolution.value.map(Resolution::extent);
             if self.graphics.anti_aliasing == AntiAliasing::Taa {
                 ensure!(
@@ -1003,6 +1036,13 @@ impl Args {
 
     pub fn has_settings_profile(&self) -> bool {
         self.settings_profile.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn can_fallback_to_direct3d12(&self) -> bool {
+        matches!(self.backend, Backend::Vulkan)
+            && !self.backend_requested
+            && zeph_rhi_wgpu::direct3d12_backend_allowed()
     }
 
     pub fn can_request_taa(&self) -> bool {

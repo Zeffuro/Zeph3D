@@ -10,6 +10,10 @@ jit = ["mlua/luau-jit"]
 [dependencies]
 mlua.workspace = true
 zeph-gameplay.workspace = true
+zeph-input.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [[bench]]
 name = "batch"

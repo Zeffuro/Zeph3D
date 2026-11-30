@@ -325,6 +325,7 @@ fn indexed<'a>(batch: VisibilityFrame<'a>, draws: &'a [Draw]) -> Frame<'a> {
         material_uvs: &[],
         draws,
         lighting: None,
+        radiance_2d: None,
         visibility: Some(batch),
     }
 }

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     f32::consts::FRAC_PI_2,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -59,6 +60,12 @@ pub enum CameraMotion {
     Path(CameraPath),
 }
 
+#[derive(Clone)]
+pub(crate) struct ShotCamera {
+    pub(crate) base: EditorCamera,
+    pub(crate) path: Option<Arc<CameraPath>>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SceneCameras {
@@ -66,26 +73,37 @@ pub struct SceneCameras {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    checkpoint_shot: Option<CheckpointShot>,
+    checkpoint_shot: Option<CheckpointShotSettings>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    scripted_shots: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     motion: BTreeMap<String, CameraMotion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct CheckpointShot {
-    camera: String,
-    ticks: u16,
+pub struct CheckpointShotSettings {
+    pub camera: String,
+    pub ticks: u16,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub return_ticks: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub face_target: bool,
+}
+
+fn is_zero(ticks: &u16) -> bool {
+    *ticks == 0
 }
 
 impl SceneCameras {
     pub const MAX_VIEWS: usize = 16;
-    pub const MAX_SHOT_TICKS: u16 = 600;
+    pub const MAX_SHOT_TICKS: u16 = zeph_gameplay::character::MAX_CAMERA_SHOT_TICKS;
 
     pub fn is_empty(&self) -> bool {
         self.views.is_empty()
             && self.play.is_none()
             && self.checkpoint_shot.is_none()
+            && !self.scripted_shots
             && self.motion.is_empty()
     }
 
@@ -105,16 +123,30 @@ impl SceneCameras {
         }
     }
 
-    pub(crate) fn validate_entity_targets(&self, entities: &crate::EntityScene) -> Result<()> {
+    pub(crate) fn validate_entity_targets(
+        &self,
+        entities: &crate::EntityScene,
+        projection: Projection,
+    ) -> Result<()> {
         let controller = entities.character.is_some()
             || entities.navigation.is_some()
             || entities.duel.is_some();
         ensure!(
             !controller
                 || (self.play.is_none()
-                    && self.motion.is_empty()
                     && self.views.iter().all(|view| view.attached_to.is_none())),
-            "Clear the Play camera, camera motion, and placed cameras before adding a gameplay camera controller"
+            "Clear the Play camera and placed cameras before adding a gameplay camera controller"
+        );
+        ensure!(
+            !controller
+                || self.motion.is_empty()
+                || (entities.character.is_some()
+                    && projection == Projection::Perspective
+                    && self
+                        .motion
+                        .keys()
+                        .all(|id| { self.find(id).is_some_and(|view| self.is_shot_view(view)) })),
+            "Clear camera motion before adding a gameplay camera controller, or use perspective shot paths in a perspective character scene"
         );
         for view in &self.views {
             if let Some(id) = &view.attached_to {
@@ -138,7 +170,57 @@ impl SceneCameras {
     }
 
     pub fn set_checkpoint_shot(&mut self, camera: Option<String>, ticks: u16) {
-        self.checkpoint_shot = camera.map(|camera| CheckpointShot { camera, ticks });
+        self.set_checkpoint_shot_settings(camera.map(|camera| CheckpointShotSettings {
+            camera,
+            ticks,
+            return_ticks: 0,
+            face_target: false,
+        }));
+    }
+
+    pub fn checkpoint_shot_settings(&self) -> Option<&CheckpointShotSettings> {
+        self.checkpoint_shot.as_ref()
+    }
+
+    pub fn set_checkpoint_shot_settings(&mut self, shot: Option<CheckpointShotSettings>) {
+        self.checkpoint_shot = shot;
+    }
+
+    pub fn scripted_shots(&self) -> bool {
+        self.scripted_shots
+    }
+
+    pub fn set_scripted_shots(&mut self, enabled: bool) {
+        self.scripted_shots = enabled;
+    }
+
+    pub fn shot_views(&self) -> impl Iterator<Item = &SceneCamera> {
+        self.views.iter().filter(|view| self.is_shot_view(view))
+    }
+
+    fn is_shot_view(&self, view: &SceneCamera) -> bool {
+        view.display == CameraDisplay::Scene
+            && view.pose.projection == EditorProjection::Perspective
+            && view.attached_to.is_none()
+            && match self.motion(&view.id) {
+                None => true,
+                Some(CameraMotion::Path(path)) => path
+                    .keys
+                    .iter()
+                    .all(|key| key.pose.projection == EditorProjection::Perspective),
+                Some(CameraMotion::Follow(_)) => false,
+            }
+    }
+
+    pub(crate) fn shot_camera(&self, view: &SceneCamera) -> ShotCamera {
+        let path = match self.motion(&view.id) {
+            Some(CameraMotion::Path(path)) => Some(Arc::new(path.clone())),
+            _ => None,
+        };
+        ShotCamera {
+            base: EditorCamera::authored(view.pose),
+            path,
+        }
     }
 
     pub(crate) fn validate(&self, scene: &Scene) -> Result<()> {
@@ -177,17 +259,30 @@ impl SceneCameras {
                 view.validate_attachment(scene, entity)?;
             }
         }
+        let authored = scene.supports_authored_cameras();
         for (id, motion) in &self.motion {
             let view = self
                 .find(id)
                 .with_context(|| format!("Motion references missing camera {id:?}"))?;
-            ensure!(
-                scene.supports_authored_cameras(),
-                "Camera motion requires a scene without a gameplay camera controller"
-            );
             match motion {
-                CameraMotion::Follow(follow) => follow.validate(scene, view)?,
-                CameraMotion::Path(path) => path.validate()?,
+                CameraMotion::Follow(follow) => {
+                    ensure!(
+                        authored,
+                        "Follow requires a scene without a gameplay camera controller"
+                    );
+                    follow.validate(scene, view)?;
+                }
+                CameraMotion::Path(path) => {
+                    ensure!(
+                        authored || scene.supports_shot_paths(),
+                        "Camera paths require a static 3D scene or a perspective character scene"
+                    );
+                    path.validate()?;
+                    ensure!(
+                        authored || self.is_shot_view(view),
+                        "Character shot paths require an unattached perspective camera with Scene display and perspective keys"
+                    );
+                }
             }
         }
         ensure!(
@@ -196,7 +291,17 @@ impl SceneCameras {
                 .is_none_or(|id| scene.supports_authored_cameras() && ids.contains(id)),
             "A default Play camera requires a static 3D scene and a camera in that scene"
         );
-        if let Some((id, ticks)) = self.checkpoint_shot() {
+        if self.scripted_shots {
+            ensure!(
+                scene.supports_scripted_shots(),
+                "Scripted shots require a perspective character scene"
+            );
+            ensure!(
+                self.shot_views().next().is_some(),
+                "Scripted shots require a saved perspective camera with Scene display"
+            );
+        }
+        if let Some(shot) = self.checkpoint_shot_settings() {
             ensure!(
                 scene
                     .character()
@@ -204,15 +309,21 @@ impl SceneCameras {
                 "A checkpoint shot requires a character checkpoint"
             );
             ensure!(
-                (1..=Self::MAX_SHOT_TICKS).contains(&ticks),
+                (1..=Self::MAX_SHOT_TICKS).contains(&shot.ticks),
                 "A checkpoint shot must last 1 to {} ticks",
                 Self::MAX_SHOT_TICKS
             );
             ensure!(
-                self.find(id).is_some_and(|view| {
-                    view.display == CameraDisplay::Scene
-                        && view.pose.projection == EditorProjection::Perspective
-                }),
+                shot.return_ticks <= Self::MAX_SHOT_TICKS,
+                "A checkpoint shot return must be 0 to {} ticks",
+                Self::MAX_SHOT_TICKS
+            );
+            ensure!(
+                shot.return_ticks == 0 || scene.projection == crate::Projection::Perspective,
+                "A checkpoint shot with an eased return requires a perspective follow camera"
+            );
+            ensure!(
+                self.shot_views().any(|view| view.id == shot.camera),
                 "A checkpoint shot requires a saved perspective camera with Scene display"
             );
         }
@@ -362,6 +473,14 @@ impl EditorCamera {
 }
 
 impl Scene {
+    pub fn supports_scripted_shots(&self) -> bool {
+        self.supports_shot_paths()
+    }
+
+    pub fn supports_shot_paths(&self) -> bool {
+        self.character().is_some() && self.projection == Projection::Perspective
+    }
+
     pub fn supports_authored_cameras(&self) -> bool {
         EditorCamera::supports_scene(self)
             && self.character().is_none()
@@ -381,9 +500,12 @@ impl Scene {
         self.play_camera_view()?.authored_camera(self).ok()
     }
 
-    pub(crate) fn checkpoint_camera(&self) -> Option<(EditorCamera, u16)> {
-        let (id, ticks) = self.cameras.checkpoint_shot()?;
-        Some((EditorCamera::authored(self.cameras.find(id)?.pose), ticks))
+    pub(crate) fn checkpoint_camera(&self) -> Option<(ShotCamera, &CheckpointShotSettings)> {
+        let shot = self.cameras.checkpoint_shot_settings()?;
+        Some((
+            self.cameras.shot_camera(self.cameras.find(&shot.camera)?),
+            shot,
+        ))
     }
 }
 

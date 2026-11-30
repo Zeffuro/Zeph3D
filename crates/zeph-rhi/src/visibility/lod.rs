@@ -171,12 +171,27 @@ impl VisibilityMesh {
     }
 
     pub fn lod_index_range(&self, tier: usize, draw: usize, base: Range<u32>) -> Range<u32> {
+        self.checked_lod_index_range(tier, draw, base)
+            .expect("validated visibility range")
+    }
+
+    pub(crate) fn checked_lod_index_range(
+        &self,
+        tier: usize,
+        draw: usize,
+        base: Range<u32>,
+    ) -> Option<Range<u32>> {
         if tier == 0 {
-            base
+            Some(base)
         } else {
             let group = self.draw_group(draw);
             let draw = draw - self.group_draw_start(group);
-            self.lod_layout(group).tiers[tier - 1].draws[draw].clone()
+            self.lod_layout(group)
+                .tiers
+                .get(tier - 1)?
+                .draws
+                .get(draw)
+                .cloned()
         }
     }
 }

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 const MAX_PITCH: f32 = 89.0_f32.to_radians();
+pub const MAX_CAMERA_SHOT_TICKS: u16 = 600;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CharacterError {

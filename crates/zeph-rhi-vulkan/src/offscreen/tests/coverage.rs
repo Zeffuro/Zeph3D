@@ -207,10 +207,12 @@ fn native_alpha_to_coverage_masks_color_and_depth_in_all_raster_paths() -> Resul
                     },
                     draws: &draws,
                     lighting: hdr.then_some(LightingFrame {
+                        radiance_3d: None,
                         environment: None,
                         vertices: &[],
                         uniforms,
                     }),
+                    radiance_2d: None,
                     visibility,
                 })
             };

@@ -22,6 +22,7 @@ pub(super) enum Change {
     LinkedRuntimeUi(Box<super::runtime_ui::LinkedChange>),
     GameplayValues(usize, BTreeMap<String, crate::GameplayValue>),
     GameVariables(BTreeMap<String, crate::GameplayValue>),
+    GameplayCatalog(crate::GameplayCatalog),
     GameplayUiActions(usize, BTreeMap<String, crate::GameplayUiAction>),
     HudGameplayLabels(usize, Vec<GameplayLabel>),
     GameplayVisibility(usize, Vec<GameplayVisibility>),
@@ -29,11 +30,13 @@ pub(super) enum Change {
     DefaultRuntimeUi(Box<Option<crate::UiRoot>>),
     InputBindings(Option<zeph_input::ActionMap>),
     ProjectTitle(String),
+    ProjectBranding(crate::ProjectBranding),
     ProjectSettings(crate::settings::SettingsPatch),
     CollisionLayers(Vec<CollisionLayer>),
-    NvidiaSettings(
+    ProjectIdentity(
         Option<zeph_streamline::Uuid>,
         Option<zeph_streamline::Configuration>,
+        Option<crate::GameplaySaveSettings>,
     ),
     DefaultScene(String),
     SceneTitle(usize, String),
@@ -68,14 +71,16 @@ enum Target<'a> {
     LinkedRuntimeUi,
     GameplayValues(usize),
     GameVariables,
+    GameplayCatalog,
     GameplayUiActions(usize),
     HudGameplayLabels(usize),
     GameplayVisibility(usize),
     InputBindings,
     ProjectTitle,
+    ProjectBranding,
     ProjectSettings,
     CollisionLayers,
-    NvidiaSettings,
+    ProjectIdentity,
     DefaultScene,
     SceneTitle(usize),
     SceneFolder(usize),
@@ -122,14 +127,16 @@ impl Change {
             Self::LinkedRuntimeUi(_) => Target::LinkedRuntimeUi,
             Self::GameplayValues(scene, _) => Target::GameplayValues(scene),
             Self::GameVariables(_) => Target::GameVariables,
+            Self::GameplayCatalog(_) => Target::GameplayCatalog,
             Self::GameplayUiActions(scene, _) => Target::GameplayUiActions(scene),
             Self::HudGameplayLabels(scene, _) => Target::HudGameplayLabels(scene),
             Self::GameplayVisibility(scene, _) => Target::GameplayVisibility(scene),
             Self::InputBindings(_) => Target::InputBindings,
             Self::ProjectTitle(_) => Target::ProjectTitle,
+            Self::ProjectBranding(_) => Target::ProjectBranding,
             Self::ProjectSettings(_) => Target::ProjectSettings,
             Self::CollisionLayers(_) => Target::CollisionLayers,
-            Self::NvidiaSettings(..) => Target::NvidiaSettings,
+            Self::ProjectIdentity(..) => Target::ProjectIdentity,
             Self::DefaultScene(_) => Target::DefaultScene,
             Self::SceneTitle(scene, _) => Target::SceneTitle(scene),
             Self::SceneFolder(scene, _) => Target::SceneFolder(scene),
@@ -183,6 +190,7 @@ impl Change {
                 );
             }
             Self::GameVariables(values) => mem::swap(&mut project.game_variables, values),
+            Self::GameplayCatalog(catalog) => mem::swap(&mut project.gameplay_catalog, catalog),
             Self::GameplayUiActions(scene, actions) => {
                 let ui = project.scenes[*scene]
                     .runtime_ui
@@ -206,11 +214,13 @@ impl Change {
             }
             Self::InputBindings(map) => mem::swap(&mut project.input_bindings, map),
             Self::ProjectTitle(value) => mem::swap(&mut project.title, value),
+            Self::ProjectBranding(value) => mem::swap(&mut project.branding, value),
             Self::ProjectSettings(value) => mem::swap(&mut project.settings, value),
             Self::CollisionLayers(value) => mem::swap(&mut project.collision_layers, value),
-            Self::NvidiaSettings(id, config) => {
+            Self::ProjectIdentity(id, config, saves) => {
                 mem::swap(&mut project.project_id, id);
                 mem::swap(&mut project.nvidia, config);
+                mem::swap(&mut project.gameplay_saves, saves);
             }
             Self::DefaultScene(value) => mem::swap(&mut project.default_scene, value),
             Self::SceneTitle(scene, value) => mem::swap(&mut project.scenes[*scene].title, value),
@@ -336,6 +346,7 @@ impl Change {
                 &entity_scene(project, *scene).gameplay_values != values
             }
             Self::GameVariables(values) => &project.game_variables != values,
+            Self::GameplayCatalog(catalog) => &project.gameplay_catalog != catalog,
             Self::GameplayUiActions(scene, actions) => project.scenes[*scene]
                 .runtime_ui
                 .as_ref()
@@ -350,10 +361,12 @@ impl Change {
                 .is_none_or(|ui| !same_bindings(&ui.gameplay_visibility, bindings)),
             Self::InputBindings(map) => &project.input_bindings != map,
             Self::ProjectTitle(value) => &project.title != value,
+            Self::ProjectBranding(value) => &project.branding != value,
             Self::ProjectSettings(value) => &project.settings != value,
             Self::CollisionLayers(value) => &project.collision_layers != value,
-            Self::NvidiaSettings(id, config) => {
+            Self::ProjectIdentity(id, config, saves) => {
                 (project.project_id, project.nvidia) != (*id, *config)
+                    || &project.gameplay_saves != saves
             }
             Self::DefaultScene(value) => &project.default_scene != value,
             Self::SceneTitle(scene, value) => &project.scenes[*scene].title != value,
@@ -451,6 +464,7 @@ impl Target<'_> {
                 Change::GameplayValues(scene, entity_scene(project, scene).gameplay_values.clone())
             }
             Self::GameVariables => Change::GameVariables(project.game_variables.clone()),
+            Self::GameplayCatalog => Change::GameplayCatalog(project.gameplay_catalog.clone()),
             Self::GameplayUiActions(scene) => {
                 let ui = project.scenes[scene]
                     .runtime_ui
@@ -474,9 +488,14 @@ impl Target<'_> {
             }
             Self::InputBindings => Change::InputBindings(project.input_bindings.clone()),
             Self::ProjectTitle => Change::ProjectTitle(project.title.clone()),
+            Self::ProjectBranding => Change::ProjectBranding(project.branding.clone()),
             Self::ProjectSettings => Change::ProjectSettings(project.settings),
             Self::CollisionLayers => Change::CollisionLayers(project.collision_layers.clone()),
-            Self::NvidiaSettings => Change::NvidiaSettings(project.project_id, project.nvidia),
+            Self::ProjectIdentity => Change::ProjectIdentity(
+                project.project_id,
+                project.nvidia,
+                project.gameplay_saves.clone(),
+            ),
             Self::DefaultScene => Change::DefaultScene(project.default_scene.clone()),
             Self::SceneTitle(scene) => {
                 Change::SceneTitle(scene, project.scenes[scene].title.clone())

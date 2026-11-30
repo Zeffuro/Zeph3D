@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use anyhow::Result;
 use eframe::egui;
 
 use super::{AssetBrowser, index::IndexedFile};
@@ -30,6 +31,28 @@ impl Area {
 }
 
 impl AssetBrowser {
+    pub(in crate::editor) fn review_sources_from_workflow(&mut self) -> Result<()> {
+        self.start_reimport_review()?;
+        if self.area != Area::Sources {
+            self.area = Area::Sources;
+            self.folder.clear();
+            self.query.clear();
+            self.kind = None;
+            self.rebuild_visible();
+            self.scroll_to_selection = true;
+        }
+        if let Some(number) = self
+            .selected_index()
+            .filter(|&row| self.index.files[row].source)
+        {
+            self.reveal_selected_row(number);
+            self.details_open = true;
+        } else {
+            self.details_open = false;
+        }
+        Ok(())
+    }
+
     pub(super) fn show_areas(&mut self, ui: &mut egui::Ui) {
         let mut area = self.area;
         ui.horizontal_wrapped(|ui| {

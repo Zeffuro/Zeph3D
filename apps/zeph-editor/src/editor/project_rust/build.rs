@@ -19,9 +19,12 @@ use zeph_asset::AssetId;
 
 use super::{source_path, sources};
 
+mod diagnostics;
 mod process;
 mod scaffold;
 
+pub(in crate::editor) use diagnostics::Diagnostic;
+use diagnostics::Messages;
 pub(super) use scaffold::{ModuleName, SOURCE, require_source, scaffold};
 
 const TARGET: &str = "wasm32-unknown-unknown";
@@ -33,6 +36,7 @@ static BUILDING: AtomicBool = AtomicBool::new(false);
 pub(super) struct BuildReport {
     pub result: Result<Candidate>,
     pub log: String,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 pub(super) struct Candidate {
@@ -139,17 +143,21 @@ impl BuildJob {
         std::thread::Builder::new()
             .name("zeph-project-rust".into())
             .spawn(move || {
-                let mut log = String::new();
+                let mut messages = Messages::default();
                 let result = build(
                     &root,
                     &state_dir,
                     &name,
                     incremental,
                     &worker_cancelled,
-                    &mut log,
+                    &mut messages,
                 );
                 drop(slot);
-                let _ = send.send(BuildReport { result, log });
+                let _ = send.send(BuildReport {
+                    result,
+                    log: messages.log,
+                    diagnostics: messages.diagnostics,
+                });
             })?;
         Ok(Self { cancelled, reports })
     }
@@ -159,6 +167,7 @@ impl BuildJob {
             Ok(mut report) => {
                 if self.cancelled.load(Relaxed) {
                     report.result = Err(anyhow::anyhow!("Rust build cancelled"));
+                    report.diagnostics.clear();
                 }
                 Some(report)
             }
@@ -168,6 +177,7 @@ impl BuildJob {
                     "The Rust build worker stopped unexpectedly"
                 )),
                 log: String::new(),
+                diagnostics: Vec::new(),
             }),
         }
     }
@@ -197,7 +207,7 @@ fn build(
     name: &ModuleName,
     incremental: bool,
     cancelled: &AtomicBool,
-    log: &mut String,
+    messages: &mut Messages,
 ) -> Result<Candidate> {
     let root = root
         .canonicalize()
@@ -219,12 +229,13 @@ fn build(
         .join("release")
         .join(format!("{}.wasm", name.as_str()));
     let (cargo, tool_path) = cargo_executable(&root)?;
-    *log = format!(
+    messages.log = format!(
         "Cargo: {}\nManifest: {}\nTarget: {TARGET}\nIncremental: {incremental}\n",
         cargo.display(),
         manifest.display()
     );
     let mut capture = tempfile::tempfile_in(&cache).context("Create Cargo output capture")?;
+    let mut compiler = tempfile::tempfile_in(&cache).context("Create compiler output capture")?;
     let mut command = cargo_command(
         &cargo,
         &cache,
@@ -235,16 +246,28 @@ fn build(
     );
     command
         .env("PATH", tool_path)
-        .stdout(Stdio::from(capture.try_clone()?))
+        .stdout(Stdio::from(compiler.try_clone()?))
         .stderr(Stdio::from(capture.try_clone()?));
-    let result = run(&mut command, &capture, cancelled);
+    let result = run(&mut command, &capture, &compiler, cancelled);
     match read_log(&mut capture) {
-        Ok(text) => log.push_str(&text),
-        Err(error) => log.push_str(&format!("Read Cargo output: {error:#}")),
+        Ok(text) => messages.log.push_str(&text),
+        Err(error) => messages
+            .log
+            .push_str(&format!("Read Cargo output: {error:#}")),
+    }
+    let verified = snapshot.verify(&root, &id);
+    let navigation = (verified.is_ok() && !cancelled.load(Relaxed)).then_some(&snapshot);
+    let output = compiler
+        .rewind()
+        .and_then(|()| messages.append_compiler_output(&mut compiler, navigation));
+    if let Err(error) = output {
+        messages
+            .log
+            .push_str(&format!("Read compiler output: {error:#}"));
     }
     result?;
     ensure!(!cancelled.load(Relaxed), "Rust build cancelled");
-    snapshot.verify(&root, &id)?;
+    verified?;
     let wasm = read_artifact(&targets, &artifact)?;
     let wasm = zeph_render::pack_rust_script_properties(&snapshot.entry.text, &wasm)?;
     Ok(Candidate {
@@ -312,6 +335,7 @@ fn cargo_command(
             "--offline",
             "--release",
             "--lib",
+            "--message-format=json",
             "--color",
             "never",
             "--target",
@@ -325,21 +349,31 @@ fn cargo_command(
     command
 }
 
-fn run(command: &mut Command, capture: &File, cancelled: &AtomicBool) -> Result<()> {
+fn run(
+    command: &mut Command,
+    capture: &File,
+    compiler: &File,
+    cancelled: &AtomicBool,
+) -> Result<()> {
     ensure!(!cancelled.load(Relaxed), "Rust build cancelled");
     let mut child = process::CargoChild::spawn(command).context("Launch Cargo")?;
     let start = Instant::now();
     loop {
+        let status = child.try_wait()?;
         ensure!(!cancelled.load(Relaxed), "Rust build cancelled");
         ensure!(
             start.elapsed() < BUILD_TIMEOUT,
             "Rust build timed out after 120 seconds"
         );
         ensure!(
-            capture.metadata()?.len() <= MAX_BUILD_LOG,
+            capture
+                .metadata()?
+                .len()
+                .saturating_add(compiler.metadata()?.len())
+                <= MAX_BUILD_LOG,
             "Cargo exceeded its output limit"
         );
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = status {
             ensure!(
                 status.success(),
                 "Cargo failed ({status}). Check the build log and that the Rust target {TARGET} is installed."

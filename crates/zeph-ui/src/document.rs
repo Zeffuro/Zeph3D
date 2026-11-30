@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeph_asset::AssetId;
+use zeph_input::ActionName;
 
 use crate::{TextEffects, TextFormat, TextStyle};
 
@@ -496,6 +497,8 @@ pub struct Node {
     pub image: Option<Box<Image>>,
     #[serde(default)]
     pub navigation: Navigation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_action: Option<Box<ActionName>>,
 }
 
 impl Node {
@@ -520,7 +523,11 @@ impl Node {
     }
 
     pub fn validate_caption(&self, text: &str) -> Result<()> {
-        self.validate_caption_with_font(text, self.font, self.typeface.is_some())
+        self.validate_caption_with_font(
+            text,
+            self.font,
+            self.kind != Widget::TextEntry && self.typeface.is_some(),
+        )
     }
 
     pub(crate) fn validate_caption_with_font(
@@ -951,6 +958,10 @@ impl Index {
 fn validate_node(node: &Node) -> Result<()> {
     node.validate_caption(&node.text)?;
     ensure!(
+        node.menu_action.is_none() || matches!(node.kind, Widget::Button { .. }),
+        "only buttons support a menu shortcut"
+    );
+    ensure!(
         node.font == TextFace::Default
             || matches!(
                 node.kind,
@@ -963,10 +974,17 @@ fn validate_node(node: &Node) -> Result<()> {
                 && matches!(node.kind, Widget::ShapedLabel { .. }),
         "a Unicode label requires a proportional font"
     );
-    ensure!(
-        node.supports_text_style() || node.text_style_values() == TextStyle::default(),
-        "this widget does not support typography"
-    );
+    if !node.supports_text_style() {
+        let mut local = node.text_style_values();
+        if node.kind == Widget::TextEntry {
+            local.typeface = None;
+            local.font_size = None;
+        }
+        ensure!(
+            local == TextStyle::default(),
+            "this widget does not support these typography settings"
+        );
+    }
     TextStyle::validate_values(
         node.font,
         node.typeface.as_ref(),

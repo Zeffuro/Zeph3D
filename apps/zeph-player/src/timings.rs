@@ -252,6 +252,8 @@ impl Timings {
             project_title: &'a str,
             scene: &'a str,
             camera_path: Option<&'a Path>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            texture_mip_budget_mib: Option<u32>,
             warmup_frames: u32,
             measured_frames: usize,
             graphics_features: &'a BTreeSet<&'static str>,
@@ -328,6 +330,7 @@ impl Timings {
             project_title: &run.project.title,
             scene: &run.project.scenes[run.scene].id,
             camera_path: run.args.camera_path.as_deref(),
+            texture_mip_budget_mib: run.args.texture_mip_budget_mib,
             warmup_frames: self.warmup_frames,
             measured_frames: measured.len(),
             graphics_features: &self.features,

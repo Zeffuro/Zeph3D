@@ -2,21 +2,37 @@ use std::borrow::Cow;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageFormat, RgbaImage};
-use zeph_asset::gltf_source::GltfInput;
+use image::{ImageDecoder, ImageFormat};
+use zeph_asset::{ContentHash, content_hash, gltf_source::GltfInput};
 
 use crate::{gltf_source::SourceDocument, image_source};
 
-pub fn decode(
-    source: &mut SourceDocument,
+#[derive(Debug)]
+pub struct ImageInput<'a> {
+    bytes: Cow<'a, [u8]>,
+    format: ImageFormat,
+    hash: Option<ContentHash>,
+}
+
+impl ImageInput<'_> {
+    pub fn fingerprint(&self) -> ContentHash {
+        self.hash.unwrap_or_else(|| content_hash(&self.bytes))
+    }
+
+    pub fn decoder(&self, texture_budget: usize) -> Result<Box<dyn ImageDecoder + '_>> {
+        image_source::decoder(&self.bytes, self.format, texture_budget, "glTF")
+    }
+}
+
+pub fn read<'a>(
+    source: &'a mut SourceDocument,
     index: usize,
     remaining_source_bytes: &mut usize,
-    texture_budget: usize,
-) -> Result<RgbaImage> {
+) -> Result<ImageInput<'a>> {
     let root = source.model.as_json();
     let image = root.images.get(index).context("unknown glTF image")?;
     let mime = image.mime_type.as_ref().map(|mime| mime.0.as_str());
-    let (bytes, mime) = match (&image.uri, image.buffer_view) {
+    let (bytes, mime, hash) = match (&image.uri, image.buffer_view) {
         (Some(uri), None) if uri.starts_with("data:") => {
             let (header, bytes) = uri.split_once(',').context("invalid glTF image data URI")?;
             let embedded_mime = header
@@ -34,12 +50,13 @@ pub fn decode(
             let bytes = STANDARD
                 .decode(base64.as_bytes())
                 .context("decode embedded glTF image")?;
-            (Cow::Owned(bytes), Some(embedded_mime))
+            (Cow::Owned(bytes), Some(embedded_mime), None)
         }
         (Some(uri), None) => {
             let (bytes, dependency) = source.external.read(uri, GltfInput::Image(index))?;
+            let hash = dependency.hash;
             source.dependencies.push(dependency);
-            (Cow::Owned(bytes), mime)
+            (Cow::Owned(bytes), mime, Some(hash))
         }
         (None, Some(view)) => {
             let mime = mime.context("glTF buffer-view image requires a MIME type")?;
@@ -47,7 +64,7 @@ pub fn decode(
             let start = view.byte_offset.map_or(0, |offset| offset.0 as usize);
             let end = start + view.byte_length.0 as usize;
             let bytes = &source.buffers[view.buffer.value()][start..end];
-            (Cow::Borrowed(bytes), Some(mime))
+            (Cow::Borrowed(bytes), Some(mime), None)
         }
         _ => bail!("glTF image requires exactly one URI or buffer view"),
     };
@@ -62,7 +79,11 @@ pub fn decode(
             "glTF image bytes do not match its MIME type"
         );
     }
-    image_source::decode(&bytes, format, texture_budget, "glTF")
+    Ok(ImageInput {
+        bytes,
+        format,
+        hash,
+    })
 }
 
 fn mime_format(mime: &str) -> Result<ImageFormat> {

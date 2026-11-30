@@ -79,7 +79,71 @@ pub(crate) struct Pipeline {
     gpu: Rc<Gpu>,
 }
 
+struct ShaderModule<'a> {
+    device: &'a ash::Device,
+    handle: vk::ShaderModule,
+}
+
+impl<'a> ShaderModule<'a> {
+    fn new(device: &'a ash::Device, shader: &[u8]) -> Result<Self> {
+        let code = ash::util::read_spv(&mut Cursor::new(shader))?;
+        let handle = unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+        }?;
+        Ok(Self { device, handle })
+    }
+}
+
+impl Drop for ShaderModule<'_> {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_shader_module(self.handle, None) };
+    }
+}
+
 impl Pipeline {
+    pub fn compute(
+        gpu: Rc<Gpu>,
+        bindings: vk::DescriptorSetLayout,
+        shader: &[u8],
+        entry: &CStr,
+    ) -> Result<Self> {
+        let layouts = [bindings];
+        let layout = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+        let mut result = Self {
+            handle: vk::Pipeline::null(),
+            layout: unsafe { gpu.device.create_pipeline_layout(&layout, None) }?,
+            gpu,
+        };
+        let device = &result.gpu.device;
+        let code = ash::util::read_spv(&mut Cursor::new(shader))?;
+        let module = unsafe {
+            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+        }?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(entry);
+        let pipeline = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(result.layout);
+        let created = unsafe {
+            let created =
+                device.create_compute_pipelines(vk::PipelineCache::null(), &[pipeline], None);
+            device.destroy_shader_module(module, None);
+            created
+        };
+        match created {
+            Ok(pipelines) => result.handle = pipelines[0],
+            Err((pipelines, error)) => {
+                for pipeline in pipelines {
+                    unsafe { device.destroy_pipeline(pipeline, None) };
+                }
+                return Err(error).context("create Vulkan compute pipeline");
+            }
+        }
+        Ok(result)
+    }
+
     pub fn new(
         gpu: Rc<Gpu>,
         layouts: &[vk::DescriptorSetLayout],
@@ -93,7 +157,7 @@ impl Pipeline {
         layouts: &[vk::DescriptorSetLayout],
         graphics: Graphics<'_>,
     ) -> Result<Self> {
-        Self::create(gpu, layouts, graphics, &[], false)
+        Self::create(gpu, layouts, graphics, None, &[], false)
     }
 
     pub fn with_push_constants(
@@ -102,13 +166,24 @@ impl Pipeline {
         graphics: Graphics<'_>,
         ranges: &[vk::PushConstantRange],
     ) -> Result<Self> {
-        Self::create(gpu, layouts, graphics, ranges, true)
+        Self::create(gpu, layouts, graphics, None, ranges, true)
+    }
+
+    pub fn with_fragment_shader(
+        gpu: Rc<Gpu>,
+        layouts: &[vk::DescriptorSetLayout],
+        graphics: Graphics<'_>,
+        fragment_shader: &[u8],
+        ranges: &[vk::PushConstantRange],
+    ) -> Result<Self> {
+        Self::create(gpu, layouts, graphics, Some(fragment_shader), ranges, true)
     }
 
     fn create(
         gpu: Rc<Gpu>,
         layouts: &[vk::DescriptorSetLayout],
         graphics: Graphics<'_>,
+        fragment_shader: Option<&[u8]>,
         ranges: &[vk::PushConstantRange],
         depth_access: bool,
     ) -> Result<Self> {
@@ -121,16 +196,26 @@ impl Pipeline {
             gpu,
         };
         let device = &result.gpu.device;
-        let code = ash::util::read_spv(&mut Cursor::new(graphics.shader))?;
-        let module = unsafe {
-            device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
-        }?;
-        let created = Self::create_handle(device, result.layout, module, &graphics, depth_access);
-        unsafe { device.destroy_shader_module(module, None) };
-        result.handle = created?;
+        {
+            let vertex = ShaderModule::new(device, graphics.shader)?;
+            let fragment = fragment_shader
+                .map(|shader| ShaderModule::new(device, shader))
+                .transpose()?;
+            let fragment_handle = fragment
+                .as_ref()
+                .map_or(vertex.handle, |shader| shader.handle);
+            result.handle = Self::create_graphics_handle(
+                device,
+                result.layout,
+                [vertex.handle, fragment_handle],
+                &graphics,
+                depth_access,
+            )?;
+        }
         Ok(result)
     }
 
+    #[cfg(feature = "render-bench")]
     pub(crate) fn create_handle(
         device: &ash::Device,
         layout: vk::PipelineLayout,
@@ -138,15 +223,25 @@ impl Pipeline {
         graphics: &Graphics<'_>,
         depth_access: bool,
     ) -> Result<vk::Pipeline> {
+        Self::create_graphics_handle(device, layout, [module; 2], graphics, depth_access)
+    }
+
+    fn create_graphics_handle(
+        device: &ash::Device,
+        layout: vk::PipelineLayout,
+        [vertex_module, fragment_module]: [vk::ShaderModule; 2],
+        graphics: &Graphics<'_>,
+        depth_access: bool,
+    ) -> Result<vk::Pipeline> {
         let vertex_stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
-            .module(module)
+            .module(vertex_module)
             .name(graphics.vertex);
         let mut stages = [vertex_stage; 2];
         let stage_count = if let Some(fragment) = graphics.fragment {
             stages[1] = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(module)
+                .module(fragment_module)
                 .name(fragment);
             2
         } else {

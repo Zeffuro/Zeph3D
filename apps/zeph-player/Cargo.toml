@@ -37,3 +37,6 @@ zeph-rhi-vulkan.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
+
+[build-dependencies]
+find-msvc-tools = "0.1.15"

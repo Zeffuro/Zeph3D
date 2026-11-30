@@ -63,6 +63,7 @@ fn authored_blend_centers_follow_dirty_vertices_and_changed_indices() -> Result<
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(view, mesh, &resident)),
         };
         frame.validate()?;
@@ -204,6 +205,7 @@ fn authored_visibility_compacts_wide_groups_for_blending_and_shadows() -> Result
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        radiance_2d: None,
         visibility: Some(VisibilityFrame::with_mesh(
             VisibilityView::new(clip)?,
             &mesh,
@@ -225,6 +227,7 @@ fn authored_visibility_compacts_wide_groups_for_blending_and_shadows() -> Result
 
     let mut casters = IndexedShadowCasters::default();
     let lighting = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms {
@@ -325,6 +328,7 @@ fn blend_orders_ranges_across_instances_and_reuses_the_static_camera() -> Result
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(
                 VisibilityView::new(clip(reverse))?,
                 &mesh,
@@ -472,6 +476,7 @@ fn grouped_blend_routes_only_its_instances_and_sorts_across_meshes() -> Result<(
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        radiance_2d: None,
         visibility: Some(visibility),
     };
     frame.validate()?;

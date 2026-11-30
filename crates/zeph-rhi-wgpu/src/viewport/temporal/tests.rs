@@ -285,6 +285,7 @@ impl Geometry {
             material_uvs: &[],
             draws,
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         }
     }

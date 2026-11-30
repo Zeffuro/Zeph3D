@@ -30,6 +30,7 @@ pub(super) struct Draft {
 enum Template {
     Blank,
     Hud,
+    Controls,
     Title,
     Shared,
 }
@@ -63,6 +64,7 @@ impl Draft {
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.template, Template::Blank, "Blank");
             ui.radio_value(&mut self.template, Template::Hud, "HUD Overlay");
+            ui.radio_value(&mut self.template, Template::Controls, "HUD with Controls");
             ui.radio_value(&mut self.template, Template::Title, "Title Screen");
             if sources.clone().next().is_some() {
                 ui.radio_value(&mut self.template, Template::Shared, "Use existing");
@@ -98,6 +100,10 @@ impl Draft {
             Template::Title => {
                 ui.weak("Includes editable Title, Credits and Settings pages.");
                 self.choose_start_scene(ui, scenes);
+                false
+            }
+            Template::Controls => {
+                ui.weak("Adds Pause and Controls pages. Run externally to test rebinding.");
                 false
             }
             Template::Hud | Template::Shared => false,
@@ -212,6 +218,7 @@ impl Draft {
                 start_scene: self.start_scene.clone(),
             },
             Template::Hud => RuntimeUiStarter::Hud,
+            Template::Controls => RuntimeUiStarter::Controls,
             Template::Shared => unreachable!("already linked"),
         };
         Ok(EditCommand::CreateRuntimeUi {

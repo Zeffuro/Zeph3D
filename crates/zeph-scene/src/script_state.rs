@@ -17,10 +17,30 @@ pub(super) struct ScriptState {
     pub(super) ui_events: ui_events::UiEvents,
     #[cfg(feature = "luau")]
     pub(super) triggers: Vec<zeph_luau::TriggerEvent>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) input: Option<zeph_input::InputFrame>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    input_tick: Option<u64>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) catalog: Option<zeph_gameplay::GameplayCatalog>,
+    #[cfg(feature = "luau")]
+    pub(super) camera: Option<crate::script_camera::ScriptCamera>,
     #[cfg(feature = "luau")]
     pub(super) luau: Vec<crate::entity_luau::Attachment>,
     #[cfg(feature = "wasm")]
     pub(super) wasm: Vec<crate::entity_wasm::Attachment>,
+}
+
+impl ScriptState {
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) fn begin_input_tick(&mut self, tick: u64) {
+        if let Some(input) = &mut self.input {
+            if self.input_tick.is_some_and(|previous| previous != tick) {
+                input.clear_edges();
+            }
+            self.input_tick = Some(tick);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +101,33 @@ pub fn validate_gameplay_values(values: &BTreeMap<String, GameplayValue>) -> Res
 }
 
 impl Runtime {
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub fn set_script_catalog(&mut self, catalog: zeph_gameplay::GameplayCatalog) {
+        if !catalog.is_empty() {
+            self.ensure_script_state();
+        }
+        if let Some(mut state) = self.resources.get_mut::<ScriptState>() {
+            let catalog = (!catalog.is_empty()).then_some(catalog);
+            #[cfg(feature = "wasm")]
+            for attachment in &mut state.wasm {
+                attachment.plugin.set_gameplay_catalog(catalog.as_ref());
+            }
+            state.catalog = catalog;
+        }
+    }
+
+    /// Supply input for attached scripts. The next fixed tick consumes the edges
+    /// after every attachment has seen them. Held state stays until replaced.
+    pub fn set_script_input(&mut self, input: Option<zeph_input::InputFrame>) {
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        if let Some(mut state) = self.resources.get_mut::<ScriptState>() {
+            state.input = input;
+            state.input_tick = None;
+        }
+        #[cfg(not(any(feature = "luau", feature = "wasm")))]
+        let _ = input;
+    }
+
     pub fn update_ui_widget(
         &mut self,
         name: &str,
@@ -162,6 +209,32 @@ impl Runtime {
                 value.clone_from(previous);
             }
         }
+    }
+
+    pub fn restore_gameplay_variables(
+        &mut self,
+        values: BTreeMap<String, GameplayValue>,
+    ) -> Result<()> {
+        validate_gameplay_values(&values)?;
+        let mut state = self
+            .resources
+            .get_mut::<ScriptState>()
+            .ok_or_else(|| anyhow::anyhow!("scene has no gameplay variables"))?;
+        let values = values
+            .into_iter()
+            .map(|(name, value)| (format!("{GAME_VARIABLE_PREFIX}{name}"), value))
+            .collect::<Vec<_>>();
+        for (name, value) in &values {
+            ensure!(
+                state
+                    .values
+                    .get(name)
+                    .is_some_and(|current| current.type_label() == value.type_label()),
+                "incompatible live game variable {name:?}"
+            );
+        }
+        state.values.extend(values);
+        Ok(())
     }
 
     pub fn gameplay_integer_snapshot(&self) -> Option<BTreeMap<String, i32>> {

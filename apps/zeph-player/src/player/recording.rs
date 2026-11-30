@@ -27,7 +27,7 @@ impl LiveRecording {
         path: &Path,
     ) -> Result<Self> {
         ensure!(
-            project.scenes[index].supports_replay(),
+            scene.supports_action_replay(project),
             "select a scene that supports replay"
         );
         ensure!(
@@ -56,7 +56,7 @@ impl LiveRecording {
     ) -> Result<Duration> {
         for _ in 0..input.recording_steps(elapsed, skip) {
             let frame = input.next_frame();
-            scene.apply_action_input(frame)?;
+            scene.apply_action_input(&frame)?;
             self.ticks += 1;
             scene.advance_simulation(fixed_time(self.ticks))?;
             if !self.sealed {

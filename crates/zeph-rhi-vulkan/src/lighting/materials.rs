@@ -26,8 +26,8 @@ const IMAGE_BINDINGS: [u32; 5] = [0, 2, 4, 6, 8];
 const SAMPLER_BINDINGS: [u32; 5] = [1, 3, 5, 7, 9];
 
 pub(super) struct Materials {
-    pipelines: HashMap<(GeometryPass, AlphaMode), Pipeline>,
-    indexed_pipelines: HashMap<(GeometryPass, AlphaMode, indexed::IndexedShade), Pipeline>,
+    pipelines: HashMap<(GeometryPass, AlphaMode, bool), Pipeline>,
+    indexed_pipelines: HashMap<(GeometryPass, AlphaMode, indexed::IndexedShade, bool), Pipeline>,
     cached: HashMap<LightingMaterialBindings, CachedSet>,
     draws: Vec<PreparedDraw>,
     opaque_count: usize,
@@ -42,6 +42,13 @@ pub(super) struct PreparedDraw {
     set: vk::DescriptorSet,
     alpha: AlphaMode,
     solid: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RadianceStream {
+    pub buffer: vk::Buffer,
+    pub offset: u64,
+    pub vertex_count: u32,
 }
 
 impl Materials {
@@ -73,9 +80,21 @@ impl Materials {
         let shade = GeometryPass::shade(uniforms.uses_ao());
         if self.opaque_count != 0 {
             let solid = AlphaMode::Opaque;
-            self.prepare_pipeline(lighting, GeometryPass::Shadow, solid, AntiAliasing::Off)?;
+            self.prepare_pipeline(
+                lighting,
+                GeometryPass::Shadow,
+                solid,
+                AntiAliasing::Off,
+                false,
+            )?;
             if uniforms.uses_cascaded_shadows() {
-                self.prepare_pipeline(lighting, GeometryPass::ShadowFar, solid, AntiAliasing::Off)?;
+                self.prepare_pipeline(
+                    lighting,
+                    GeometryPass::ShadowFar,
+                    solid,
+                    AntiAliasing::Off,
+                    false,
+                )?;
             }
             if uniforms.uses_local_shadows() {
                 self.prepare_pipeline(
@@ -83,26 +102,44 @@ impl Materials {
                     GeometryPass::LocalShadow,
                     solid,
                     AntiAliasing::Off,
+                    false,
                 )?;
             }
             if uniforms.uses_ao() {
-                self.prepare_pipeline(lighting, GeometryPass::Surface, solid, AntiAliasing::Off)?;
+                self.prepare_pipeline(
+                    lighting,
+                    GeometryPass::Surface,
+                    solid,
+                    AntiAliasing::Off,
+                    false,
+                )?;
             }
-            if self.draws[..self.opaque_count]
-                .iter()
-                .any(|draw| draw.alpha != AlphaMode::Coverage)
-            {
-                self.prepare_pipeline(lighting, shade, solid, anti_aliasing)?;
-            }
-            if self.draws[..self.opaque_count]
-                .iter()
-                .any(|draw| draw.alpha == AlphaMode::Coverage)
-            {
-                self.prepare_pipeline(lighting, shade, AlphaMode::Coverage, anti_aliasing)?;
+            let radiance_count = uniforms
+                .radiance_3d
+                .filter(|_| frame.uses_3d_radiance())
+                .map_or(0, |plan| plan.material_vertex_count());
+            for alpha in [solid, AlphaMode::Coverage] {
+                let mut variants = [false; 2];
+                for draw in &self.draws[..self.opaque_count] {
+                    if draw.shade_alpha() == alpha {
+                        variants[usize::from(draw.end() <= radiance_count)] = true;
+                    }
+                }
+                for (radiance, needed) in variants.into_iter().enumerate() {
+                    if needed {
+                        self.prepare_pipeline(
+                            lighting,
+                            shade,
+                            alpha,
+                            anti_aliasing,
+                            radiance == 1,
+                        )?;
+                    }
+                }
             }
         }
         if self.opaque_count != self.draws.len() {
-            self.prepare_pipeline(lighting, shade, AlphaMode::Blend, anti_aliasing)?;
+            self.prepare_pipeline(lighting, shade, AlphaMode::Blend, anti_aliasing, false)?;
         }
         Ok(())
     }
@@ -176,8 +213,9 @@ impl Materials {
         pass: GeometryPass,
         alpha: AlphaMode,
         anti_aliasing: AntiAliasing,
+        radiance: bool,
     ) -> Result<()> {
-        let Entry::Vacant(entry) = self.pipelines.entry((pass, alpha)) else {
+        let Entry::Vacant(entry) = self.pipelines.entry((pass, alpha, radiance)) else {
             return Ok(());
         };
         let blend = alpha == AlphaMode::Blend;
@@ -185,8 +223,8 @@ impl Materials {
             !blend || self.gpu.supports_attachment_blend(HDR_FORMAT),
             "Vulkan HDR attachment format does not support blending"
         );
-        let bindings = mesh_bindings();
-        let attributes = mesh_attributes();
+        let mut bindings = mesh_bindings().to_vec();
+        let mut attributes = mesh_attributes().to_vec();
         let shadow_attributes = [
             attributes[0],
             attributes[1],
@@ -208,6 +246,23 @@ impl Materials {
             GeometryPass::Surface => (c"vs_hdr_material", c"fs_hdr_surface", Some(HDR_FORMAT)),
             GeometryPass::ShadeAo => (c"vs_hdr_material", c"fs_hdr_material_ao", Some(HDR_FORMAT)),
         };
+        if radiance {
+            bindings.push(
+                vk::VertexInputBindingDescription::default()
+                    .binding(3)
+                    .stride(2 * super::radiance_3d::VERTEX_STRIDE)
+                    .input_rate(vk::VertexInputRate::VERTEX),
+            );
+            for (location, offset) in [(13, 0), (14, super::radiance_3d::VERTEX_STRIDE)] {
+                attributes.push(
+                    vk::VertexInputAttributeDescription::default()
+                        .binding(3)
+                        .location(location)
+                        .offset(offset)
+                        .format(vk::Format::R32G32B32_SFLOAT),
+                );
+            }
+        }
         let input = if color.is_some() {
             vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&bindings)
@@ -227,7 +282,11 @@ impl Materials {
             ],
             Graphics {
                 shader: include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv")),
-                vertex,
+                vertex: if radiance {
+                    c"vs_hdr_material_radiance"
+                } else {
+                    vertex
+                },
                 fragment: Some(fragment),
                 input,
                 colors: color.as_slice(),
@@ -250,10 +309,11 @@ impl Materials {
         cmd: vk::CommandBuffer,
         pass: GeometryPass,
         sets: &[vk::DescriptorSet],
-        buffers: [vk::Buffer; 3],
+        streams: ([vk::Buffer; 3], Option<RadianceStream>),
         blend: bool,
         first_instance: u32,
     ) {
+        let (buffers, radiance) = streams;
         let draws = if blend {
             self.blended()
         } else {
@@ -267,9 +327,21 @@ impl Materials {
                 AlphaMode::Coverage if pass.is_shade() => AlphaMode::Coverage,
                 _ => AlphaMode::Opaque,
             };
-            if active != Some(alpha) {
-                layout = self.bind(cmd, pass, sets, buffers, alpha);
-                active = Some(alpha);
+            let stream = radiance.filter(|stream| draw.end() <= stream.vertex_count);
+            let key = (pass, alpha, stream.is_some());
+            if active != Some(key) {
+                layout = self.bind_pipeline(cmd, sets, buffers, &self.pipelines[&key]);
+                if let Some(stream) = stream {
+                    unsafe {
+                        self.gpu.device.cmd_bind_vertex_buffers(
+                            cmd,
+                            3,
+                            &[stream.buffer],
+                            &[stream.offset],
+                        );
+                    }
+                }
+                active = Some(key);
             }
             self.record_draw(cmd, layout, draw, first_instance);
         }
@@ -283,9 +355,18 @@ impl Materials {
         buffers: [vk::Buffer; 3],
         alpha: AlphaMode,
     ) -> vk::PipelineLayout {
+        self.bind_pipeline(cmd, sets, buffers, &self.pipelines[&(pass, alpha, false)])
+    }
+
+    fn bind_pipeline(
+        &self,
+        cmd: vk::CommandBuffer,
+        sets: &[vk::DescriptorSet],
+        buffers: [vk::Buffer; 3],
+        pipeline: &Pipeline,
+    ) -> vk::PipelineLayout {
         let device = &self.gpu.device;
         let bind_point = vk::PipelineBindPoint::GRAPHICS;
-        let pipeline = &self.pipelines[&(pass, alpha)];
         unsafe {
             device.cmd_bind_vertex_buffers(cmd, 0, &buffers, &[0; 3]);
             device.cmd_bind_pipeline(cmd, bind_point, pipeline.handle);
@@ -325,6 +406,20 @@ impl Materials {
     #[cfg(test)]
     pub fn cached_sets(&self) -> usize {
         self.cached.len()
+    }
+}
+
+impl PreparedDraw {
+    fn end(&self) -> u32 {
+        self.first_vertex + self.vertex_count
+    }
+
+    fn shade_alpha(&self) -> AlphaMode {
+        if self.alpha == AlphaMode::Coverage {
+            AlphaMode::Coverage
+        } else {
+            AlphaMode::Opaque
+        }
     }
 }
 

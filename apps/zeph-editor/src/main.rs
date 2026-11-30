@@ -27,24 +27,11 @@ const HELP: &str = "Usage: zeph-editor [--state-dir DIRECTORY] [--control-stdio 
 fn app_icon() -> Arc<egui::IconData> {
     static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
     ICON.get_or_init(|| {
-        const SIZE: u32 = 32;
-        let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-        for y in 0..SIZE as i32 {
-            for x in 0..SIZE as i32 {
-                let bar = (7..25).contains(&x) && ((7..11).contains(&y) || (21..25).contains(&y));
-                let diagonal = (10..22).contains(&y) && (x + y - 31).abs() <= 2;
-                let pixel = if bar || diagonal {
-                    [232, 238, 250, 255]
-                } else {
-                    [37, 45, 59, 255]
-                };
-                rgba.extend(pixel);
-            }
-        }
+        let (rgba, size) = zeph_render::default_branding_icon();
         Arc::new(egui::IconData {
             rgba,
-            width: SIZE,
-            height: SIZE,
+            width: size,
+            height: size,
         })
     })
     .clone()

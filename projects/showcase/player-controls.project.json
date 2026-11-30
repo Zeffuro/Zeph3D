@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "title": "Beacon Station",
+  "default_scene": "player-controls",
+  "game_variables": {
+    "signal_count": 0
+  },
+  "input_bindings": {
+    "named_actions": ["signal_beacon"],
+    "bindings": [
+      { "context": "gameplay", "control": { "keyboard": "a" }, "action": "move_left" },
+      { "context": "gameplay", "control": { "keyboard": "arrow_left" }, "action": "move_left" },
+      { "context": "gameplay", "control": { "keyboard": "d" }, "action": "move_right" },
+      { "context": "gameplay", "control": { "keyboard": "arrow_right" }, "action": "move_right" },
+      { "context": "gameplay", "control": { "keyboard": "w" }, "action": "move_forward" },
+      { "context": "gameplay", "control": { "keyboard": "arrow_up" }, "action": "move_forward" },
+      { "context": "gameplay", "control": { "keyboard": "s" }, "action": "move_back" },
+      { "context": "gameplay", "control": { "keyboard": "arrow_down" }, "action": "move_back" },
+      { "context": "gameplay", "control": { "keyboard": "r" }, "action": "reset" },
+      { "context": "gameplay", "control": { "keyboard": "enter" }, "action": "confirm" },
+      { "context": "gameplay", "control": { "keyboard": "escape" }, "action": "cancel" },
+      { "context": "gameplay", "control": { "gamepad": "left" }, "action": "move_left" },
+      { "context": "gameplay", "control": { "gamepad": "right" }, "action": "move_right" },
+      { "context": "gameplay", "control": { "gamepad": "up" }, "action": "move_forward" },
+      { "context": "gameplay", "control": { "gamepad": "down" }, "action": "move_back" },
+      { "context": "gameplay", "control": { "gamepad": "reset" }, "action": "reset" },
+      { "context": "gameplay", "control": { "gamepad": "confirm" }, "action": "confirm" },
+      { "context": "gameplay", "control": { "gamepad": "cancel" }, "action": "cancel" },
+      { "context": "gameplay", "control": { "touch": "left" }, "action": "move_left" },
+      { "context": "gameplay", "control": { "touch": "right" }, "action": "move_right" },
+      { "context": "gameplay", "control": { "touch": "up" }, "action": "move_forward" },
+      { "context": "gameplay", "control": { "touch": "down" }, "action": "move_back" },
+      { "context": "gameplay", "control": { "touch": "reset" }, "action": "reset" },
+      { "context": "gameplay", "control": { "touch": "confirm" }, "action": "confirm" },
+      { "context": "gameplay", "control": { "touch": "cancel" }, "action": "cancel" },
+      { "context": "menu", "control": { "keyboard": "a" }, "action": "move_left" },
+      { "context": "menu", "control": { "keyboard": "arrow_left" }, "action": "move_left" },
+      { "context": "menu", "control": { "keyboard": "d" }, "action": "move_right" },
+      { "context": "menu", "control": { "keyboard": "arrow_right" }, "action": "move_right" },
+      { "context": "menu", "control": { "keyboard": "w" }, "action": "move_forward" },
+      { "context": "menu", "control": { "keyboard": "arrow_up" }, "action": "move_forward" },
+      { "context": "menu", "control": { "keyboard": "s" }, "action": "move_back" },
+      { "context": "menu", "control": { "keyboard": "arrow_down" }, "action": "move_back" },
+      { "context": "menu", "control": { "keyboard": "r" }, "action": "reset" },
+      { "context": "menu", "control": { "keyboard": "enter" }, "action": "confirm" },
+      { "context": "menu", "control": { "keyboard": "escape" }, "action": "cancel" },
+      { "context": "menu", "control": { "gamepad": "left" }, "action": "move_left" },
+      { "context": "menu", "control": { "gamepad": "right" }, "action": "move_right" },
+      { "context": "menu", "control": { "gamepad": "up" }, "action": "move_forward" },
+      { "context": "menu", "control": { "gamepad": "down" }, "action": "move_back" },
+      { "context": "menu", "control": { "gamepad": "reset" }, "action": "reset" },
+      { "context": "menu", "control": { "gamepad": "confirm" }, "action": "confirm" },
+      { "context": "menu", "control": { "gamepad": "cancel" }, "action": "cancel" },
+      { "context": "menu", "control": { "touch": "left" }, "action": "move_left" },
+      { "context": "menu", "control": { "touch": "right" }, "action": "move_right" },
+      { "context": "menu", "control": { "touch": "up" }, "action": "move_forward" },
+      { "context": "menu", "control": { "touch": "down" }, "action": "move_back" },
+      { "context": "menu", "control": { "touch": "reset" }, "action": "reset" },
+      { "context": "menu", "control": { "touch": "confirm" }, "action": "confirm" },
+      { "context": "menu", "control": { "touch": "cancel" }, "action": "cancel" },
+      { "context": "menu", "control": { "keyboard": "space" }, "action": "confirm" },
+      { "context": "gameplay", "control": { "keyboard": "space" }, "action": "jump" },
+      { "context": "gameplay", "control": { "keyboard": "e" }, "action": "interact" },
+      { "context": "gameplay", "control": { "keyboard": "f" }, "action": "ability" },
+      { "context": "gameplay", "control": { "gamepad": "jump" }, "action": "jump" },
+      { "context": "gameplay", "control": { "gamepad": "interact" }, "action": "interact" },
+      { "context": "gameplay", "control": { "gamepad": "ability" }, "action": "ability" },
+      { "context": "gameplay", "control": { "keyboard": "j" }, "action": "camera_left" },
+      { "context": "gameplay", "control": { "keyboard": "l" }, "action": "camera_right" },
+      { "context": "gameplay", "control": { "keyboard": "i" }, "action": "camera_up" },
+      { "context": "gameplay", "control": { "keyboard": "k" }, "action": "camera_down" },
+      { "context": "gameplay", "control": { "keyboard": "u" }, "action": "camera_zoom_in" },
+      { "context": "gameplay", "control": { "keyboard": "o" }, "action": "camera_zoom_out" },
+      { "context": "gameplay", "control": { "gamepad": "look_left" }, "action": "camera_left" },
+      { "context": "gameplay", "control": { "gamepad": "look_right" }, "action": "camera_right" },
+      { "context": "gameplay", "control": { "gamepad": "look_up" }, "action": "camera_up" },
+      { "context": "gameplay", "control": { "gamepad": "look_down" }, "action": "camera_down" },
+      { "context": "gameplay", "control": { "gamepad": "left_trigger" }, "action": "camera_zoom_in" },
+      { "context": "gameplay", "control": { "gamepad": "right_trigger" }, "action": "camera_zoom_out" },
+      { "context": "gameplay", "control": { "keyboard": "b" }, "action": { "named": "signal_beacon" } }
+    ]
+  },
+  "scenes": [
+    {
+      "id": "player-controls",
+      "title": "Beacon Station",
+      "background": [0.035, 0.073, 0.11],
+      "style": "standard",
+      "projection": "perspective",
+      "runtime_ui": {
+        "document": "ui/player-controls",
+        "font": "texture/shaped-ui-font",
+        "shaped_font": true,
+        "player_controls": { "page": "controls", "bindings": 23, "status": 25 },
+        "gameplay_labels": [
+          { "widget": 3, "variable": "game/signal_count", "prefix": "Signals sent  " }
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "beacon",
+            "name": "Signal beacon",
+            "transform": { "translation": [0, 0.82, 0], "scale": [0.56, 0.56, 0.56] },
+            "visual": { "type": "cube" },
+            "components": [
+              { "type": "zeph/luau-script", "version": 1, "fields": { "source": "script/player-controls" }, "required": true }
+            ]
+          },
+          {
+            "id": "platform",
+            "name": "Beacon platform",
+            "transform": { "translation": [0, 0.25, 0], "scale": [1.7, 0.5, 1.7] },
+            "visual": { "type": "cube" }
+          }
+        ]
+      }
+    }
+  ]
+}

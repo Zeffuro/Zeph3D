@@ -13,6 +13,16 @@ Build title screens, pause menus and HUDs inside a scene. Layout and action bind
 
 Choose **Blank** when you want to start with an empty page and name it yourself.
 
+## Add a shortcut to a menu button
+
+1. Open **Project → Input Map**, add a named action and give it a **Menu** binding.
+2. In the Runtime UI editor, select a button on a page that captures menu input. Under **Behavior → Menu shortcut**, choose the named action.
+3. Save, then open that page in Play and press the binding. The button receives focus and runs its existing action. You can change the physical binding in Input Map without changing the button.
+
+Shortcuts use player 1 input and fire once per press. The button must be visible and enabled on the active page. If several eligible buttons match a press, the first in layout order activates. Text editing takes priority while a field is active.
+
+You can also bind **Tap** or a directional drag in the **Menu** context. Start the gesture on empty menu space. It fires once when you lift your finger. A touch that starts on a button, scroll area, or text field controls that widget.
+
 ## Scale a HUD or menu for different screens
 
 1. Set the canvas to your design size, such as 1920 × 1080. Open **UI Document** and set **UI scaling → Fit to reference**. Zeph uses the current canvas size as the reference. You can edit the dimensions or select **Use canvas size** later.
@@ -97,9 +107,9 @@ Open **Display and Graphics Exhibit**, pause, and choose **Settings** for a full
 
 Open the Showcase **Title Screen** scene and select **Test UI** to start at **Signal Workshop**. The **Enter workshop** button loads Display and Graphics Exhibit. Use **Stop** to return to the title designer. Regular Play also follows scene actions. Record Play captures one scene at a time.
 
-On an authored scene with no UI, **Scene → Runtime UI editor** offers **Blank**, **HUD Overlay**, and **Title Screen**. Choose a starter, optionally pick another scene for the Start button, and select **Create & Attach**. The editor previews the starter and installs its shaped font if needed.
+On an authored scene with no UI, **Scene → Runtime UI editor** offers **Blank**, **HUD Overlay**, **HUD with Controls**, and **Title Screen**. Choose a starter, optionally pick another scene for the Title Screen's Start button, and select **Create & Attach**. The editor previews the starter and installs its shaped font if needed. **HUD with Controls** adds a pause menu and a page for the standalone game's [input recorder](gameplay.md#let-players-record-a-binding).
 
-In **Runtime UI Unicode Labels**, choose **Pause → Settings** to edit a Unicode profile name. The single-line field accepts up to 64 UTF-8 bytes and moves, selects, and deletes whole graphemes. Use Ctrl+C, Ctrl+X, and Ctrl+V to copy, cut, and paste in Play or the standalone player. Use Command on macOS. Action replay records the resulting edits so playback works with any clipboard contents.
+In **Runtime UI Unicode Labels**, choose **Pause → Settings** to edit a Unicode profile name. The single-line field accepts up to 64 UTF-8 bytes and moves, selects, and deletes whole graphemes. In a scene with the shaped atlas, choose an imported face under **Inspector → Typography → Font** for the field. The field uses the bundled fonts for characters missing from that face. Characters absent from all available fonts appear as replacement glyphs and keep their original text on save. Use Ctrl+C, Ctrl+X, and Ctrl+V to copy, cut, and paste in Play or the standalone player. Use Command on macOS. Action replay records the resulting edits so playback works with any clipboard contents.
 
 ## Bind a HUD label to gameplay
 
@@ -176,3 +186,5 @@ To share a UI document between selected scenes, open **UI Design** or click **At
 Linking takes the source scene's font and HUD label bindings. Provide compatible variables in the destination or bind to a shared `game/` variable. Configure **Gameplay visibility** in each scene that needs it. Save the project to include the link and startup page in export.
 
 For a title screen, attach a document to the opening scene and use a **Start** action to enter gameplay. Link a shared HUD and pause menu to the gameplay scenes. Store cross-scene values such as health or currency under **Project Settings → Game Variables**. A scene change opens the destination's startup page and restores its starting focus.
+
+Saving the project stores its UI design, attachments, and initial gameplay values. A new Play session or standalone game starts from those values. Add **Save slot** and **Load slot** actions to buttons on Pause or named pages to let the player explicitly save and restore selected game variables. Player preferences use separate storage. See [Save and load game variables](gameplay.md#save-and-load-game-variables).

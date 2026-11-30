@@ -53,6 +53,7 @@ fn native_indexed_hdr_composes_screen_overlay_after_resolve() -> Result<()> {
             draws: &draws,
             lighting: Some(LightingFrame {
                 environment: None,
+                radiance_3d: None,
                 vertices: &[],
                 uniforms,
             }),
@@ -125,6 +126,7 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
             draws,
             lighting: Some(LightingFrame {
                 environment: None,
+                radiance_3d: None,
                 vertices: &[],
                 uniforms,
             }),

@@ -1,9 +1,12 @@
 pub mod authoring;
 mod batch;
 mod gameplay;
+mod gameplay_camera;
+mod gameplay_catalog;
 mod gameplay_items;
 
-pub use gameplay::{GameplayInput, GameplayWrites, TriggerEvent};
+pub use gameplay::{GameplayExtensions, GameplayInput, GameplayWrites, TriggerEvent};
+pub use gameplay_camera::{CameraCommand, CameraInput};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -18,6 +21,7 @@ use mlua::{
     Function, Lua, LuaOptions, StdLib, Table, Value, VmState,
     chunk::{ChunkMode, Compiler},
 };
+use zeph_gameplay::GameplayCatalog;
 
 pub const MAX_ACTORS: usize = 256;
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -100,6 +104,7 @@ pub struct Script {
     actor_fields: Table,
     properties: Option<Table>,
     gameplay_item_snapshots: gameplay::ItemSnapshots,
+    gameplay_catalog_snapshot: gameplay_catalog::CatalogSnapshot,
     lua: Lua,
     remaining: Arc<AtomicU32>,
     caps: Capabilities,
@@ -165,6 +170,7 @@ impl Script {
             actor_fields,
             properties,
             gameplay_item_snapshots: gameplay::ItemSnapshots::default(),
+            gameplay_catalog_snapshot: gameplay_catalog::CatalogSnapshot::default(),
             lua,
             remaining,
             caps,
@@ -175,7 +181,7 @@ impl Script {
     }
 
     pub fn step(&mut self, tick: u64, actors: &[Actor]) -> Result<&[Command], Error> {
-        self.step_inner(tick, actors, None, None)
+        self.step_inner(tick, actors, None, None, GameplayExtensions::default())
             .map(|(moves, _)| moves)
     }
 
@@ -188,8 +194,14 @@ impl Script {
         if !speed.is_finite() {
             return Err(Error::InvalidSpeed);
         }
-        self.step_inner(tick, actors, Some(speed), None)
-            .map(|(moves, _)| moves)
+        self.step_inner(
+            tick,
+            actors,
+            Some(speed),
+            None,
+            GameplayExtensions::default(),
+        )
+        .map(|(moves, _)| moves)
     }
 
     pub fn step_with_gameplay(
@@ -199,10 +211,41 @@ impl Script {
         speed: f32,
         gameplay: GameplayInput<'_>,
     ) -> Result<(&[Command], GameplayWrites), Error> {
+        self.step_with_gameplay_catalog(tick, actors, speed, gameplay, None)
+    }
+
+    pub fn step_with_gameplay_catalog(
+        &mut self,
+        tick: u64,
+        actors: &[Actor],
+        speed: f32,
+        gameplay: GameplayInput<'_>,
+        catalog: Option<&GameplayCatalog>,
+    ) -> Result<(&[Command], GameplayWrites), Error> {
+        self.step_with_gameplay_extensions(
+            tick,
+            actors,
+            speed,
+            gameplay,
+            GameplayExtensions {
+                catalog,
+                ..GameplayExtensions::default()
+            },
+        )
+    }
+
+    pub fn step_with_gameplay_extensions(
+        &mut self,
+        tick: u64,
+        actors: &[Actor],
+        speed: f32,
+        gameplay: GameplayInput<'_>,
+        extensions: GameplayExtensions<'_>,
+    ) -> Result<(&[Command], GameplayWrites), Error> {
         if !speed.is_finite() {
             return Err(Error::InvalidSpeed);
         }
-        self.step_inner(tick, actors, Some(speed), Some(gameplay))
+        self.step_inner(tick, actors, Some(speed), Some(gameplay), extensions)
     }
 
     fn step_inner(
@@ -211,6 +254,7 @@ impl Script {
         actors: &[Actor],
         speed: Option<f32>,
         gameplay: Option<GameplayInput<'_>>,
+        extensions: GameplayExtensions<'_>,
     ) -> Result<(&[Command], GameplayWrites), Error> {
         if tick > MAX_SAFE_TICK {
             return Err(Error::InvalidTick);
@@ -237,9 +281,18 @@ impl Script {
         )
         .map_err(|error| vm_error("build snapshot", error))?;
         let (output, writes) = if let (Some(speed), Some(context)) = (speed, &gameplay) {
-            let snapshot =
-                gameplay::snapshot(&self.lua, context, &mut self.gameplay_item_snapshots)
-                    .map_err(|error| vm_error("build gameplay snapshot", error))?;
+            let catalog = self
+                .gameplay_catalog_snapshot
+                .table(&self.lua, extensions.catalog)
+                .map_err(|error| vm_error("build gameplay catalog", error))?;
+            let snapshot = gameplay::snapshot(
+                &self.lua,
+                context,
+                &mut self.gameplay_item_snapshots,
+                catalog,
+                extensions.camera.as_ref(),
+            )
+            .map_err(|error| vm_error("build gameplay snapshot", error))?;
             let (output, writes): (Value, Value) = self
                 .update
                 .call((
@@ -250,7 +303,10 @@ impl Script {
                     snapshot,
                 ))
                 .map_err(|error| vm_error("update", error))?;
-            (output, gameplay::decode(writes, context)?)
+            (
+                output,
+                gameplay::decode(writes, context, extensions.camera.as_ref())?,
+            )
         } else {
             let output = match (speed, &self.properties) {
                 (Some(speed), Some(properties)) => {

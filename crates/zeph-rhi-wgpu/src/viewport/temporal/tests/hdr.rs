@@ -390,6 +390,7 @@ fn world(vertices: &[LightingVertex]) -> Frame<'_> {
         draws: &[],
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices,
             uniforms: LightingUniforms {
                 camera_matrix: Mat4::IDENTITY.to_cols_array_2d(),
@@ -400,6 +401,7 @@ fn world(vertices: &[LightingVertex]) -> Frame<'_> {
                 ..LightingUniforms::zeroed()
             },
         }),
+        radiance_2d: None,
         visibility: None,
     }
 }

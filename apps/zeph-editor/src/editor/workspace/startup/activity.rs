@@ -189,7 +189,8 @@ impl ProjectActivity {
                         ui.vertical_centered(|ui| {
                             ui.add(egui::Spinner::new().size(22.0).color(theme::accent(ui)));
                             ui.add_space(6.0);
-                            ui.label(egui::RichText::new("Opening project").size(21.0).strong());
+                            ui.label(egui::RichText::new("Zeph3D").size(25.0).strong());
+                            ui.label("Opening project");
                             ui.label(step);
                             let path = self.path.display().to_string();
                             ui.add(egui::Label::new(egui::RichText::new(&path).weak()).truncate())

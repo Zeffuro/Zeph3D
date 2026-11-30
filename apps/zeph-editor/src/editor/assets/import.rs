@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, btree_map::Entry},
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -9,9 +10,11 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use tempfile::{NamedTempFile, TempDir};
 use zeph_asset::{
-    Asset, AssetId, AssetKind, CookedAssetDir, Dependency, DependencyKind, EnvironmentMap,
-    FontAsset, Mesh, SkinAsset, Texture, encode, read_file,
+    Asset, AssetId, AssetKind, ContentHash, CookedAssetDir, Dependency, DependencyKind,
+    EnvironmentMap, FontAsset, Mesh, SkinAsset, Texture, encode, read_file,
 };
+
+const COOK_TEXTURE_CACHE: &str = "ZEPH_COOK_SHARED_TEXTURE_CACHE";
 
 use super::{
     BrowserKind,
@@ -91,8 +94,31 @@ pub(super) struct StagedImport {
     candidate: NamedTempFile,
     id: AssetId,
     shared: Vec<Dependency>,
-    scratch: TempDir,
-    inputs: Vec<(PathBuf, zeph_asset::ContentHash)>,
+    shared_directory: PathBuf,
+    _scratch: TempDir,
+    inputs: Vec<(PathBuf, ContentHash)>,
+}
+
+pub(super) struct CookBatch {
+    _scratch: TempDir,
+    shared_directory: PathBuf,
+    cache: PathBuf,
+}
+
+impl CookBatch {
+    pub fn new(root: &Path) -> Result<Self> {
+        let scratch = tempfile::Builder::new()
+            .prefix(".zeph-import-batch-")
+            .tempdir_in(root)?;
+        let shared_directory = scratch.path().join("assets");
+        let cache = scratch.path().join("texture-cache");
+        fs::create_dir(&cache)?;
+        Ok(Self {
+            _scratch: scratch,
+            shared_directory,
+            cache,
+        })
+    }
 }
 
 impl StagedImport {
@@ -111,7 +137,10 @@ impl StagedImport {
             sources.check_install(&self.root)?;
         }
         prepare_parent(&self.root, &self.relative, true)?;
-        self.install_shared(&CookedAssetDir::open(&self.root.join("assets"))?)?;
+        self.install_shared(
+            &CookedAssetDir::open(&self.root.join("assets"))?,
+            &mut BTreeMap::new(),
+        )?;
         let installed_source = sources
             .map(|sources| sources.install(&self.root))
             .transpose()?;
@@ -129,24 +158,43 @@ impl StagedImport {
         Ok(self.id)
     }
 
-    pub fn inputs(&self) -> &[(PathBuf, zeph_asset::ContentHash)] {
+    pub fn inputs(&self) -> &[(PathBuf, ContentHash)] {
         &self.inputs
     }
 
-    pub fn stage_replacement(self, directory: &CookedAssetDir, path: &Path) -> Result<()> {
-        self.install_shared(directory)?;
+    pub fn stage_replacement(
+        self,
+        directory: &CookedAssetDir,
+        path: &Path,
+        installed: &mut BTreeMap<AssetId, ContentHash>,
+    ) -> Result<()> {
+        self.install_shared(directory, installed)?;
         self.candidate
             .persist_noclobber(path)
             .with_context(|| format!("stage {}", path.display()))?;
         Ok(())
     }
 
-    fn install_shared(&self, destination: &CookedAssetDir) -> Result<()> {
+    fn install_shared(
+        &self,
+        destination: &CookedAssetDir,
+        installed: &mut BTreeMap<AssetId, ContentHash>,
+    ) -> Result<()> {
         if !self.shared.is_empty() {
-            let staged = CookedAssetDir::open(&self.scratch.path().join("assets"))?;
+            let staged = CookedAssetDir::open(&self.shared_directory)?;
             for dependency in &self.shared {
-                let bytes = read_file(&staged.require(&dependency.id)?)?;
-                destination.install_shared_texture(dependency, &bytes)?;
+                match installed.entry(dependency.id.clone()) {
+                    Entry::Occupied(entry) => ensure!(
+                        *entry.get() == dependency.hash,
+                        "Conflicting texture contents for {}",
+                        dependency.id
+                    ),
+                    Entry::Vacant(entry) => {
+                        let bytes = read_file(&staged.require(&dependency.id)?)?;
+                        destination.install_shared_texture(dependency, &bytes)?;
+                        entry.insert(dependency.hash);
+                    }
+                }
             }
         }
         Ok(())
@@ -171,7 +219,7 @@ pub(super) fn stage_from(
     let relative = Path::new("assets").join(request.id.relative_path());
     prepare_parent(root, &relative, false)?;
     require_absent(&root.join(&relative))?;
-    let staged = cook_from(root, source_root, request, progress)?;
+    let staged = cook_from(root, source_root, request, None, progress)?;
     ensure!(
         CookedAssetDir::open(&root.join("assets"))?
             .find(&staged.id)?
@@ -183,17 +231,19 @@ pub(super) fn stage_from(
 }
 
 pub(super) fn cook(
-    root: PathBuf,
+    root: &Path,
     request: ImportRequest,
+    batch: Option<&CookBatch>,
     progress: &JobProgress,
 ) -> Result<StagedImport> {
-    cook_from(&root, &root, request, progress)
+    cook_from(root, root, request, batch, progress)
 }
 
 fn cook_from(
     root: &Path,
     source_root: &Path,
     request: ImportRequest,
+    batch: Option<&CookBatch>,
     progress: &JobProgress,
 ) -> Result<StagedImport> {
     request.validate()?;
@@ -212,8 +262,10 @@ fn cook_from(
         .kind
         .import_namespace()
         .expect("validated import kind");
+    let batch = batch.filter(|_| kind == AssetKind::Mesh && cooker.is_absolute());
     let mut process = Command::new(&cooker);
     process
+        .env_remove(COOK_TEXTURE_CACHE)
         .arg(command)
         .arg(&input)
         .arg(request.id.as_str())
@@ -224,10 +276,15 @@ fn cook_from(
     if request.mesh_lods {
         process.arg("--lods");
     }
+    let shared_directory = batch.map_or_else(
+        || scratch.path().join("assets"),
+        |batch| batch.shared_directory.clone(),
+    );
     if kind == AssetKind::Mesh {
-        process
-            .arg("--shared-textures")
-            .arg(scratch.path().join("assets"));
+        process.arg("--shared-textures").arg(&shared_directory);
+        if let Some(batch) = batch {
+            process.env(COOK_TEXTURE_CACHE, &batch.cache);
+        }
     }
     #[cfg(windows)]
     {
@@ -273,8 +330,8 @@ fn cook_from(
         AssetKind::Mesh => {
             let mesh = Mesh::decode(&asset)?;
             shared = mesh.shared_texture_dependencies().to_vec();
-            if !shared.is_empty() {
-                let directory = CookedAssetDir::open(&scratch.path().join("assets"))?;
+            if batch.is_none() && !shared.is_empty() {
+                let directory = CookedAssetDir::open(&shared_directory)?;
                 for dependency in &shared {
                     progress.check()?;
                     directory.load_shared_texture(dependency)?;
@@ -407,7 +464,8 @@ fn cook_from(
         candidate,
         id: asset.id,
         shared,
-        scratch,
+        shared_directory,
+        _scratch: scratch,
         inputs,
     })
 }

@@ -136,7 +136,7 @@ fn trigger_connections_survive_undo_reload_and_run_on_character_edges() -> Resul
     let mut edges = Vec::new();
     let mut interacting = false;
     for _ in 0..90 {
-        scene.apply_input(router.next_tick().players[0])?;
+        scene.apply_input(&router.next_tick().players[0])?;
         if interacting {
             key(&mut router, Key::E, false)?;
             interacting = false;
@@ -190,8 +190,7 @@ fn character_trigger_edges_respect_named_masks_and_preserve_solid_contacts() -> 
         let mut edges = Vec::new();
         let mut interact = false;
         for _ in 0..90 {
-            let input = router.next_tick().players[0];
-            scene.apply_input(input)?;
+            scene.apply_input(&router.next_tick().players[0])?;
             let sample = scene.character_snapshot().unwrap();
             let entered = sample
                 .trigger_events
@@ -251,7 +250,7 @@ fn character_trigger_at_auto_respawn_enters_without_consuming_interact() -> Resu
     for _ in 0..120 {
         key(&mut router, Key::E, true)?;
         key(&mut router, Key::E, false)?;
-        let input = router.next_tick().players[0];
+        let input = &router.next_tick().players[0];
         assert!(input.pressed(zeph_input::Action::Interact));
         scene.apply_input(input)?;
         let snapshot = scene.character_snapshot().unwrap();

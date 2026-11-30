@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    cell::RefCell,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use zeph_rhi::{
@@ -31,6 +34,8 @@ mod hdr_velocity;
 mod indexed_hdr_motion;
 mod local_shadows;
 mod pipelines;
+mod radiance_2d;
+pub(crate) mod radiance_3d;
 mod raster;
 mod temporal_instances;
 pub(super) use pipelines::{
@@ -91,6 +96,8 @@ pub(super) struct RenderDevice<N = NativeUpscalers> {
     weighted_temporal_ldr_supported: bool,
     weighted: WeightedPasses,
     lighting: [Option<Lighting>; 2],
+    radiance_2d: Option<radiance_2d::Radiance2d>,
+    radiance_3d: RefCell<Option<radiance_3d::ShadeCache>>,
     local_depth_copy_supported: bool,
     ray_shadows: bool,
     pub(super) visibility: Visibility,
@@ -289,6 +296,8 @@ impl RenderDevice {
             weighted_temporal_ldr_supported,
             weighted: WeightedPasses::default(),
             lighting: [None, None],
+            radiance_2d: None,
+            radiance_3d: RefCell::default(),
             local_depth_copy_supported,
             ray_shadows,
             visibility: Visibility::new(ray_shadows),
@@ -354,6 +363,7 @@ impl RenderDevice {
         };
         self.weighted = WeightedPasses::default();
         self.lighting = [None, None];
+        self.radiance_2d = None;
         Ok(())
     }
 
@@ -411,6 +421,18 @@ impl RenderDevice {
         } else {
             lighting.release_opaque_ao_depth();
         }
+        let radiance = scene.radiance_3d.filter(|_| frame.uses_3d_radiance());
+        let mut indexed_radiance = None;
+        if let Some(plan) = radiance {
+            let cache = self.radiance_3d.get_mut();
+            if cache.is_none() {
+                *cache = Some(radiance_3d::ShadeCache::new(&self.device)?);
+            }
+            let cache = cache.as_mut().unwrap();
+            cache.prepare(&self.device, &self.queue, plan)?;
+            indexed_radiance = cache.indexed_output(plan);
+            lighting.prepare_radiance_shade(&self.device, scene.uses_ao(), samples)?;
+        }
         if has_materials || indexed {
             let coverage = samples == 4
                 && frame
@@ -425,11 +447,17 @@ impl RenderDevice {
                     layout,
                     frame,
                     (samples, coverage),
-                    camera,
+                    (camera, indexed_radiance),
                     self.visibility.has_indexed_blends().then_some(mode),
                 )?;
             } else {
-                lighting.prepare_materials(&self.device, layout, scene, (samples, coverage))?;
+                lighting.prepare_materials(
+                    &self.device,
+                    layout,
+                    scene,
+                    (samples, coverage),
+                    radiance.is_some_and(|plan| plan.material_vertex_count() != 0),
+                )?;
             }
             for bindings in frame
                 .draws
@@ -462,9 +490,12 @@ impl RenderDevice {
     pub(super) fn prepare_temporal_lighting(
         &mut self,
         extent: Extent,
-        frame: Frame<'_>,
+        mut frame: Frame<'_>,
         visualize_motion: bool,
     ) -> Result<IndexedTransparency> {
+        if visualize_motion && let Some(scene) = &mut frame.lighting {
+            scene.radiance_3d = None;
+        }
         let mode = if frame
             .visibility
             .is_some_and(|batch| batch.transparency() == IndexedTransparency::Weighted)
@@ -582,10 +613,13 @@ impl RenderDevice {
                 })
             })
         };
+        let mut radiance = self.radiance_3d.borrow_mut();
+        if let Some(cache) = radiance.as_mut() {
+            cache.discard_recording();
+        }
         lighting.encode(
             encoder,
             LightingOutput {
-                #[cfg(windows)]
                 device: &self.device,
                 output: target.color,
                 depth: target.depth,
@@ -594,6 +628,7 @@ impl RenderDevice {
                 weighted: self.weighted.targets(),
                 fxaa,
                 temporal,
+                radiance: radiance.as_mut().filter(|_| plan.uses_radiance_3d()),
                 cull: gpu.then_some(&self.visibility),
                 ray_shadows,
                 overlay: (has_vertices && scene.shows_overlay())
@@ -722,6 +757,9 @@ impl RenderDevice {
         if frame.visibility.is_none() {
             self.prepare_raster_draws(frame)?;
         }
+        if let Some(lighting) = frame.radiance_2d {
+            self.prepare_radiance_2d(extent, lighting, samples)?;
+        }
         if !weighted
             && self.anti_aliasing == AntiAliasing::Msaa4x
             && self
@@ -812,7 +850,10 @@ impl RenderDevice {
                 RasterStage::Upload => self.write_vertices(frame, plan.streams()),
                 RasterStage::Cull => self.encode_visibility(encoder, frame),
                 RasterStage::Draw => {
-                    self.encode_raster_draw(encoder, output, target.depth, frame, plan)
+                    if frame.radiance_2d.is_some() {
+                        self.encode_radiance_2d(encoder);
+                    }
+                    self.encode_raster_draw(encoder, output, target.depth, frame, plan);
                 }
                 RasterStage::WeightedAccumulation => self.encode_weighted_accumulation(
                     encoder,
@@ -1015,6 +1056,11 @@ impl RenderDevice {
         if let Some(lighting) = self.frame_lighting(frame, temporal) {
             lighting.commit_local_shadow_atlas();
         }
+        if let Some(plan) = frame.lighting.and_then(|scene| scene.radiance_3d)
+            && let Some(cache) = self.radiance_3d.borrow_mut().as_mut()
+        {
+            cache.mark_submitted(plan);
+        }
     }
 
     pub(super) fn submit_target(
@@ -1024,11 +1070,21 @@ impl RenderDevice {
         temporal: bool,
     ) -> Result<wgpu::SubmissionIndex> {
         let submit = || self.queue.submit([encoder.finish()]);
-        let submission = if self
-            .frame_lighting(frame, temporal)
-            .is_some_and(Lighting::has_pending_local_shadow_atlas)
+        let radiance_pending = frame
+            .lighting
+            .and_then(|scene| scene.radiance_3d)
+            .is_some_and(|plan| {
+                self.radiance_3d
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cache| cache.pending_for(plan))
+            });
+        let submission = if radiance_pending
+            || self
+                .frame_lighting(frame, temporal)
+                .is_some_and(Lighting::has_pending_local_shadow_atlas)
         {
-            gpu_errors(&self.device, "submitting wgpu local shadow atlas", submit)?
+            gpu_errors(&self.device, "submitting wgpu HDR caches", submit)?
         } else {
             submit()
         };

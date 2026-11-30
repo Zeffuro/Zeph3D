@@ -20,8 +20,10 @@ mod local_shadows;
 mod material_alpha;
 mod material_sampler;
 mod material_uvs;
+mod radiance_2d;
 mod shadow_cascades;
 mod sprite_blend;
+mod texture_upload;
 
 #[test]
 fn extent_is_checked_before_device_creation() {
@@ -93,6 +95,7 @@ fn native_offscreen_preserves_rows_depth_cutout_and_timing_after_reuse() -> Resu
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     let pixels = target.draw_rgba8(frame)?;
@@ -192,6 +195,7 @@ fn native_msaa_resolves_cutout_depth_and_hdr_across_reused_frames() -> Result<()
             },
         ],
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     let pixel = |pixels: &[u8], x, y| {
@@ -221,6 +225,7 @@ fn native_msaa_resolves_cutout_depth_and_hdr_across_reused_frames() -> Result<()
         vertices: &[],
         draws: &[],
         lighting: Some(LightingFrame {
+            radiance_3d: None,
             environment: None,
             vertices: &lit_vertices,
             uniforms: LightingUniforms {
@@ -381,6 +386,7 @@ fn native_material_samples_both_roles_and_rejects_stale_handles() -> Result<()> 
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         let reference = Frame {
@@ -505,6 +511,7 @@ fn native_material_details_sample_maps_and_retire_stale_sets() -> Result<()> {
             material_uvs: &[],
             draws: &draws(tilted, occlusion, emissive),
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         let probe =
@@ -627,6 +634,7 @@ fn native_material_detail_cache_keeps_large_frames_and_retires_old_combinations(
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     target.draw_rgba8(frame)?;

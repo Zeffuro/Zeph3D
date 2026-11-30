@@ -5,7 +5,7 @@ use zeph_render::{editing::EditSession, is_project_descriptor};
 
 use super::{
     Document, EditorApp, LiveControl,
-    help::Help,
+    help::{DOCUMENTATION_URL, GITHUB_URL, Help},
     recents::{RecentProject, RecentProjects},
     theme,
 };
@@ -34,6 +34,8 @@ pub(crate) struct LaunchApp {
     screen: Screen,
     render_state: Option<egui_wgpu::RenderState>,
     control: Option<LiveControl>,
+    #[cfg(target_os = "linux")]
+    wayland_file_drops: Option<super::super::assets::WaylandFileDrops>,
 }
 
 enum Screen {
@@ -76,6 +78,8 @@ impl LaunchApp {
             screen,
             render_state,
             control: None,
+            #[cfg(target_os = "linux")]
+            wayland_file_drops: super::super::assets::WaylandFileDrops::new(context),
         }
     }
 }
@@ -88,6 +92,8 @@ impl eframe::App for LaunchApp {
                     std::mem::replace(&mut app.recent_projects, RecentProjects::load(None));
                 self.control = app.control.take();
                 self.screen = show_projects(ctx, recents, None, self.render_state.as_ref());
+                #[cfg(target_os = "linux")]
+                super::super::assets::invalidate_wayland_file_drops(ctx);
             } else {
                 app.logic(ctx, frame);
             }
@@ -95,6 +101,14 @@ impl eframe::App for LaunchApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let closing = ui.input(|input| input.viewport().close_requested());
+        if closing && matches!(self.screen, Screen::Projects(_)) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if !closing && let Some(drops) = &mut self.wayland_file_drops {
+            drops.capture(ui.ctx());
+        }
         match &mut self.screen {
             Screen::Projects(projects) => {
                 if let Some(opening) = projects.show(ui, self.render_state.as_ref()) {
@@ -110,6 +124,8 @@ impl eframe::App for LaunchApp {
                     app.control = self.control.take();
                     app.stage_opened_viewport(opening.preview);
                     self.screen = Screen::Editing(Box::new(app));
+                    #[cfg(target_os = "linux")]
+                    super::super::assets::invalidate_wayland_file_drops(ui.ctx());
                     ui.ctx().request_repaint();
                 }
             }
@@ -123,6 +139,10 @@ impl eframe::App for LaunchApp {
     }
 
     fn on_exit(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.wayland_file_drops = None;
+        }
         if let Screen::Editing(app) = &mut self.screen {
             app.on_exit();
         }
@@ -313,11 +333,17 @@ impl Projects {
     }
 
     fn show_content(&mut self, ui: &mut egui::Ui) -> Option<Request> {
-        ui.label(
-            egui::RichText::new("Zeph3D")
-                .size(17.0)
-                .color(theme::accent(ui)),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Zeph3D")
+                    .size(17.0)
+                    .color(theme::accent(ui)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.hyperlink_to("GitHub", GITHUB_URL);
+                ui.hyperlink_to("Documentation", DOCUMENTATION_URL);
+            });
+        });
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Projects").size(38.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

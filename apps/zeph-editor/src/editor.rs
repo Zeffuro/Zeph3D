@@ -16,6 +16,7 @@ use crate::preview::{CameraMonitor, MotionMode, Preview};
 mod actions;
 mod animation;
 mod appearance;
+mod asset_refresh;
 mod assets;
 mod board;
 mod character;
@@ -112,6 +113,7 @@ pub(super) struct Editor {
     scene_run_action: Option<workspace::SceneRunAction>,
     search_request: Option<workspace::SearchMode>,
     assets: assets::AssetBrowser,
+    asset_refresh: asset_refresh::Refresh,
     script_editor: script_editor::ScriptEditor,
     #[cfg(feature = "wasm")]
     project_rust: project_rust::Projects,
@@ -255,6 +257,7 @@ impl Editor {
             scene_run_action: None,
             search_request: None,
             assets,
+            asset_refresh: asset_refresh::Refresh::default(),
             script_editor: script_editor::ScriptEditor::default(),
             #[cfg(feature = "wasm")]
             project_rust: project_rust::Projects::default(),
@@ -300,6 +303,13 @@ impl Editor {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn invalidate_wayland_file_drops(&self) {
+        if let Some(context) = self.assets.repaint_context() {
+            assets::invalidate_wayland_file_drops(&context);
+        }
+    }
+
     fn select(&mut self, id: String) {
         let result = self.ensure_editing().and_then(|_| {
             self.session.project().scene_index(Some(&id))?;
@@ -325,6 +335,10 @@ impl Editor {
         self.terrain_tools.leave_scene();
         let changed_scene = self.selected != id;
         self.selected = id;
+        #[cfg(target_os = "linux")]
+        if changed_scene {
+            self.invalidate_wayland_file_drops();
+        }
         self.scene_tabs.remember(&self.selected);
         self.reload_inspector();
         self.refresh_entities(None);

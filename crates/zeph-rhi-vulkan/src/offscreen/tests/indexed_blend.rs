@@ -128,6 +128,7 @@ fn native_indexed_blend_orders_primitives_and_instances_across_aa_modes() -> Res
                 material_uvs: &[],
                 draws,
                 lighting,
+                radiance_2d: None,
                 visibility: Some(VisibilityFrame::with_mesh(view, &mesh, active)),
             };
             let expected = if reverse {
@@ -144,6 +145,7 @@ fn native_indexed_blend_orders_primitives_and_instances_across_aa_modes() -> Res
             };
             let side = if reverse { 17 } else { 62 };
             let lighting = LightingFrame {
+                radiance_3d: None,
                 environment: None,
                 vertices: &[],
                 uniforms: LightingUniforms {
@@ -261,6 +263,7 @@ fn native_weighted_indexed_blend_composites_intersections_per_sample() -> Result
     let eye = [0.0, 0.0, 1.0, 1.0];
     let view = VisibilityView::with_eye(identity, eye)?;
     let lighting = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms {
@@ -352,6 +355,7 @@ fn native_weighted_indexed_blend_composites_intersections_per_sample() -> Result
                 material_uvs: &[],
                 draws: &draws,
                 lighting: hdr,
+                radiance_2d: None,
                 visibility: Some(
                     VisibilityFrame::with_mesh(view, mesh, instances).with_transparency(mode),
                 ),

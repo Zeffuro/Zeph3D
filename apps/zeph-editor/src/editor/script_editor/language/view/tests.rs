@@ -2,6 +2,54 @@ use super::*;
 use egui::epaint::text::ByteRangeExt;
 
 #[test]
+fn script_snippet_preview_highlights_both_languages_without_wrapping() {
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        for (rust, source, keyword, ty, comment) in [
+            (
+                true,
+                "let value: u32 = (42); // sample\n",
+                "let",
+                "u32",
+                "//",
+            ),
+            (
+                false,
+                "local value: number = (42) -- sample\n",
+                "local",
+                "number",
+                "--",
+            ),
+        ] {
+            let job = snippet_layout(ui, source, rust, true);
+            assert_eq!(job.text, source);
+            assert_eq!(job.wrap.max_width, f32::INFINITY);
+            assert!(!job.wrap.break_anywhere);
+            let format_at = |text| {
+                let at = source.find(text).unwrap();
+                &job.sections
+                    .iter()
+                    .find(|section| section.byte_range.as_usize().contains(&at))
+                    .unwrap()
+                    .format
+            };
+            for (text, kind) in [
+                (keyword, TokenKind::Keyword),
+                (ty, TokenKind::Type),
+                ("42", TokenKind::Literal),
+                (comment, TokenKind::Comment),
+            ] {
+                let format = format_at(text);
+                assert_eq!(format.color, token_color(ui, kind));
+                assert_eq!(format.font_id, TextStyle::Monospace.resolve(ui.style()));
+                assert_eq!(format.underline, egui::Stroke::NONE);
+            }
+            assert_ne!(format_at("(").color, ui.visuals().text_color());
+        }
+    });
+}
+
+#[test]
 fn script_property_header_highlighting_marks_only_directives_before_code() {
     let ctx = egui::Context::default();
     let _ = ctx.run_ui(Default::default(), |ui| {

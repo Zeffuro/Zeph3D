@@ -315,6 +315,9 @@ enum Command {
     InspectPreferences,
     ResetPreferences,
     InspectExtensions,
+    InstallExtensionPackage {
+        path: PathBuf,
+    },
     SetExtensionEnabled {
         owner: String,
         enabled: bool,
@@ -842,6 +845,10 @@ impl Controller {
                 app.sync_extension_panels();
             }
             Command::InspectExtensions => return Ok(editor.extensions.inspect()),
+            Command::InstallExtensionPackage { path } => {
+                editor.install_extension_package(&path)?;
+                app.sync_extension_panels();
+            }
             Command::SetExtensionEnabled { owner, enabled } => {
                 editor.set_extension_enabled(&owner, enabled)?;
                 app.sync_extension_panels();

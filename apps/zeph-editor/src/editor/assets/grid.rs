@@ -37,7 +37,7 @@ impl Thumbnails {
         self.failed.clear();
     }
 
-    fn failed(&self, path: &Path, hash: ContentHash) -> bool {
+    pub(super) fn failed(&self, path: &Path, hash: ContentHash) -> bool {
         self.failed
             .iter()
             .any(|(file, expected)| file == path && *expected == hash)
@@ -55,6 +55,8 @@ impl AssetBrowser {
         let columns = ((ui.available_width() + gap) / (CARD_WIDTH + gap)).max(1.0) as usize;
         let mut selected = None;
         let mut load = None;
+        let preview_has_priority =
+            self.details_open && self.mesh_preview.tab_open && self.mesh_preview.needs_thumbnail;
         let mut thumbnail_slots = THUMBNAILS - 1;
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("asset-grid")
@@ -80,7 +82,8 @@ impl AssetBrowser {
                             thumbnail_slots > 0 && self.row_thumbnail_key(number).is_some();
                         if preview {
                             thumbnail_slots -= 1;
-                            if load.is_none()
+                            if !preview_has_priority
+                                && load.is_none()
                                 && self.grid_thumbnails.pending.is_none()
                                 && self.grid_thumbnail_missing(number)
                             {
@@ -104,7 +107,7 @@ impl AssetBrowser {
         selected
     }
 
-    fn grid_thumbnail_missing(&self, number: usize) -> bool {
+    pub(super) fn grid_thumbnail_missing(&self, number: usize) -> bool {
         let Some((path, hash)) = self.row_thumbnail_key(number) else {
             return false;
         };
@@ -115,7 +118,10 @@ impl AssetBrowser {
                 .any(|entry| entry.thumbnail.path == path && entry.thumbnail.hash == hash)
     }
 
-    fn start_grid_thumbnail(&mut self, number: usize) {
+    pub(super) fn start_grid_thumbnail(&mut self, number: usize) {
+        if self.grid_thumbnails.pending.is_some() {
+            return;
+        }
         let Some((path, hash)) = self.row_thumbnail_key(number) else {
             return;
         };

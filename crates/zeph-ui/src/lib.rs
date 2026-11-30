@@ -540,6 +540,12 @@ impl Ui {
     }
 
     pub fn hit_test(&self, point: [f32; 2]) -> Option<WidgetId> {
+        self.pointer_item_at(point)
+            .filter(|item| item.enabled)
+            .map(|item| item.id)
+    }
+
+    fn pointer_item_at(&self, point: [f32; 2]) -> Option<&Item> {
         for layer in self.layers.iter().rev() {
             if let Some(item) = self.items.iter().rev().find(|item| {
                 item.layer == *layer
@@ -547,7 +553,7 @@ impl Ui {
                     && item.rect.contains(point)
                     && item.clip.contains(point)
             }) {
-                return item.enabled.then_some(item.id);
+                return Some(item);
             }
             if self.policy(*layer).capture_pointer {
                 break;

@@ -7,9 +7,12 @@ use zeph_render::{
 
 use super::Editor;
 
+mod branding;
+mod catalog;
 mod collision_layers;
 mod nvidia;
 mod player;
+mod save_slots;
 
 const COLLISION_LAYERS_REQUEST: &str = "open-project-collision-layers";
 
@@ -17,9 +20,12 @@ const COLLISION_LAYERS_REQUEST: &str = "open-project-collision-layers";
 enum Category {
     #[default]
     General,
+    Branding,
     InputMap,
     CollisionLayers,
     GameVariables,
+    SaveSlots,
+    GameplayCatalog,
     Player,
     Preview,
     Nvidia,
@@ -30,9 +36,12 @@ pub(super) struct ProjectSettings {
     category: Category,
     query: String,
     committed_name: String,
+    branding: branding::Panel,
     draft_name: String,
     scene_query: String,
     collision_layers: collision_layers::LayerEditor,
+    catalog: catalog::Panel,
+    save_slots: save_slots::Panel,
     preview_graphics: SettingsPatch,
     nvidia: nvidia::Setup,
 }
@@ -55,6 +64,7 @@ impl Editor {
             "general project default ui hud inherit runtime user interface",
         );
         let general = name || default_scene || default_ui;
+        let branding = matches_query(&query, "branding export window title icon png package");
         let input_map = matches_query(
             &query,
             "input map actions bindings keyboard gamepad rebind restore defaults",
@@ -67,6 +77,11 @@ impl Editor {
             &query,
             "game variables global gameplay session state score inventory",
         );
+        let gameplay_catalog = matches_query(
+            &query,
+            "gameplay catalog items quests dialogue inventory objective speaker",
+        );
+        let gameplay_saves = matches_query(&query, "game save slots load checkpoint persistence");
         let player = matches_query(
             &query,
             "player display window mode windowed borderless resolution graphics preset highest defaults anti aliasing taa fxaa msaa ambient occlusion ssao fog bloom shadows upscaling dlss fsr reflex frame generation fps vsync frame limit",
@@ -81,6 +96,7 @@ impl Editor {
         );
         let categories = [
             (Category::General, "General", general),
+            (Category::Branding, "Branding", branding),
             (Category::InputMap, "Input Map", input_map),
             (
                 Category::CollisionLayers,
@@ -89,6 +105,12 @@ impl Editor {
             ),
             (Category::Player, "Player", player),
             (Category::GameVariables, "Game Variables", game_variables),
+            (Category::SaveSlots, "Save Slots", gameplay_saves),
+            (
+                Category::GameplayCatalog,
+                "Gameplay Catalog",
+                gameplay_catalog,
+            ),
             (Category::Preview, "Viewport Preview", preview),
             (Category::Nvidia, "NVIDIA DLSS", nvidia),
         ];
@@ -142,6 +164,22 @@ impl Editor {
                 }
             }
             Category::InputMap => self.input_panel(ui),
+            Category::Branding => {
+                if let Some(document) = &self.document
+                    && let Some(branding) = ui
+                        .add_enabled_ui(editable, |ui| {
+                            settings.branding.show(
+                                ui,
+                                document.path(),
+                                document.root(),
+                                self.session.project().branding(),
+                            )
+                        })
+                        .inner
+                {
+                    self.execute(EditCommand::SetProjectBranding { branding });
+                }
+            }
             Category::GameVariables => {
                 egui::ScrollArea::vertical()
                     .id_salt("project-game-variables")
@@ -151,6 +189,42 @@ impl Editor {
                             .with(self.document.as_ref().map(super::Document::path));
                         self.gameplay_value_settings(ui, key, true);
                     });
+            }
+            Category::SaveSlots => {
+                let command = egui::ScrollArea::vertical()
+                    .id_salt("project-save-slots")
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(editable, |ui| {
+                            settings.save_slots.show(ui, self.session.project())
+                        })
+                        .inner
+                    })
+                    .inner;
+                if let Some(command) = command {
+                    self.execute(command);
+                }
+            }
+            Category::GameplayCatalog => {
+                let committed = self.session.project().gameplay_catalog();
+                let command = egui::ScrollArea::vertical()
+                    .id_salt("project-gameplay-catalog")
+                    .show(ui, |ui| settings.catalog.show(ui, committed, editable))
+                    .inner
+                    .map(|catalog| EditCommand::SetGameplayCatalog { catalog });
+                if let Some(command) = command {
+                    let result = self.invoke_action("set_gameplay_catalog", Some(command));
+                    match result {
+                        Ok(()) => self
+                            .project_settings
+                            .catalog
+                            .reload(self.session.project().gameplay_catalog()),
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            self.project_settings.catalog.report_error(message.clone());
+                            self.error = Some(message);
+                        }
+                    }
+                }
             }
             Category::CollisionLayers => {
                 let layers = self.session.project().collision_layers();
@@ -226,6 +300,11 @@ impl Editor {
     pub(super) fn show_project_input_map(&mut self) {
         self.project_settings.query.clear();
         self.project_settings.category = Category::InputMap;
+    }
+
+    pub(super) fn show_project_branding(&mut self) {
+        self.project_settings.query.clear();
+        self.project_settings.category = Category::Branding;
     }
 
     pub(super) fn collision_layer_settings_link(ui: &mut egui::Ui) {

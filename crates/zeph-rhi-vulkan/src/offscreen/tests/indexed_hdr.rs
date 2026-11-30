@@ -139,10 +139,12 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
             material_uvs: &[],
             draws,
             lighting: Some(LightingFrame {
+                radiance_3d: None,
                 environment: None,
                 vertices: &[],
                 uniforms,
             }),
+            radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(view, &mesh, active)),
         };
         let flat_quad = |x, y: f32, depth| {

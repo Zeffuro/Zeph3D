@@ -29,6 +29,10 @@ pub(super) fn second_key(key: Key) -> bool {
     KEYS[key as usize].is_some_and(|(device, _)| device == SECOND_KEYBOARD)
 }
 
+pub(super) fn reserves_key(index: usize) -> bool {
+    KEYS[index].is_some()
+}
+
 pub(super) fn action(device: Device, index: usize, authored: Option<Action>) -> Option<Action> {
     match KEYS[index] {
         Some((keyboard, action)) => (device == keyboard).then_some(action),

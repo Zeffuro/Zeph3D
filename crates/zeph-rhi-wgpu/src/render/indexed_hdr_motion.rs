@@ -22,7 +22,7 @@ impl RenderDevice {
             && limits.max_uniform_buffers_per_shader_stage >= 3
             && limits.max_sampled_textures_per_shader_stage >= 9 + u32::from(lighting.uses_ao())
             && limits.max_samplers_per_shader_stage >= 6
-            && limits.max_inter_stage_shader_variables >= 12
+            && limits.max_inter_stage_shader_variables >= 14
             && limits.max_vertex_attributes >= if indirect { 9 } else { 11 }
             && limits.max_vertex_buffers >= if indirect && !explicit_flat { 1 } else { 2 }
     }
@@ -33,12 +33,18 @@ impl RenderDevice {
         settings: &wgpu::Buffer,
         depths: [&wgpu::TextureView; 2],
         explicit_flat: bool,
+        visualize_motion: bool,
     ) -> Result<()> {
         let camera = self
             .visibility
             .indexed_camera(frame, self.uses_visibility_compute(frame));
         let layout = self.textures.lighting_material_layout(&self.device)?;
         let scene = frame.lighting.expect("prepared temporal HDR frame");
+        let cache = self.radiance_3d.get_mut().as_ref();
+        let radiance = scene
+            .radiance_3d
+            .filter(|_| !visualize_motion && frame.uses_3d_radiance())
+            .and_then(|plan| cache?.indexed_output(plan));
         let lighting = self.lighting[0]
             .as_mut()
             .expect("prepared temporal HDR lighting");
@@ -50,6 +56,7 @@ impl RenderDevice {
             layout,
             IndexedMotionPrepare {
                 camera,
+                radiance,
                 settings,
                 depths,
                 candidates: frame.visibility.unwrap().instance_count(),

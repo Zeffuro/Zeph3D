@@ -16,6 +16,13 @@ use super::{Texture, TextureBindings, TextureSet, USAGE, format_properties, imag
 
 impl TextureBindings {
     pub fn retire_pending(&mut self) -> Result<()> {
+        if let Some(upload) = &self.queued_upload {
+            let result = self.gpu.wait_submission(upload.commands.fence);
+            if submission_retired(result) {
+                self.queued_upload = None;
+            }
+            result.context("retire queued Vulkan texture upload")?;
+        }
         if let Some(upload) = &self.pending_upload {
             let result = self.gpu.recover_submission(upload.commands.fence);
             if submission_retired(result) {
@@ -30,7 +37,79 @@ impl TextureBindings {
         if uploads.is_empty() {
             return Ok(Vec::new());
         }
+        ensure!(
+            self.queued_upload.is_none(),
+            "a Vulkan texture upload is already queued"
+        );
         self.retire_pending()?;
+        let (upload, submitted) = self.submit(uploads)?;
+        let fence = upload.commands.fence;
+        let retired = match submitted {
+            Ok(()) => self.gpu.wait_submission(fence),
+            Err(error) if submit_failed_without_pending_work(error) => {
+                return Err(error).context("submit Vulkan texture upload batch");
+            }
+            Err(_) => self.gpu.recover_submission(fence),
+        };
+        if let Err(error) = retired
+            && !submission_retired(retired)
+        {
+            self.pending_upload = Some(upload);
+            return Err(error).context("could not confirm Vulkan texture upload retirement");
+        }
+        submitted.context("submit Vulkan texture upload batch")?;
+        retired.context("wait for Vulkan texture upload batch")?;
+        self.gpu.check_validation()?;
+        Ok(upload.textures)
+    }
+
+    pub fn begin_upload(&mut self, upload: TextureUpload<'_>) -> Result<()> {
+        ensure!(
+            self.queued_upload.is_none() && self.pending_upload.is_none(),
+            "a Vulkan texture upload has not retired"
+        );
+        let (upload, submitted) = self.submit(&[upload])?;
+        match submitted {
+            Ok(()) => self.queued_upload = Some(upload),
+            Err(error) => {
+                if !submit_failed_without_pending_work(error) {
+                    self.pending_upload = Some(upload);
+                }
+                return Err(error).context("submit queued Vulkan texture upload");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn poll_upload(&mut self) -> Result<Option<Texture>> {
+        let Some(upload) = &self.queued_upload else {
+            return Ok(None);
+        };
+        match unsafe { self.gpu.device.get_fence_status(upload.commands.fence) } {
+            Ok(false) => Ok(None),
+            Ok(true) => {
+                let mut upload = self
+                    .queued_upload
+                    .take()
+                    .expect("queued Vulkan texture upload");
+                self.gpu.check_validation()?;
+                Ok(Some(
+                    upload.textures.pop().expect("one queued Vulkan texture"),
+                ))
+            }
+            Err(error) => {
+                if error == vk::Result::ERROR_DEVICE_LOST {
+                    self.queued_upload = None;
+                }
+                Err(error).context("poll queued Vulkan texture upload")
+            }
+        }
+    }
+
+    fn submit(
+        &mut self,
+        uploads: &[TextureUpload<'_>],
+    ) -> Result<(PendingUpload, ash::prelude::VkResult<()>)> {
         for upload in uploads {
             upload.validate()?;
         }
@@ -58,35 +137,17 @@ impl TextureBindings {
         )?;
         let commands = UploadCommands::new(self.gpu.clone())?;
         let cmd = commands.record_batch(staging.buffer, &batch)?;
+        let upload = PendingUpload {
+            commands,
+            _staging: staging,
+            textures: batch.into_iter().map(|copy| copy.texture).collect(),
+        };
         let submission = [cmd];
         let info = vk::SubmitInfo::default().command_buffers(&submission);
         let device = &self.gpu.device;
-        let submitted = unsafe { device.queue_submit(self.gpu.queue, &[info], commands.fence) };
-        let retired = match submitted {
-            Ok(()) => self.gpu.wait_submission(commands.fence),
-            Err(
-                error @ (vk::Result::ERROR_DEVICE_LOST
-                | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-                | vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-            ) => {
-                return Err(error).context("submit Vulkan texture upload batch");
-            }
-            Err(_) => self.gpu.recover_submission(commands.fence),
-        };
-        if let Err(error) = retired
-            && !submission_retired(retired)
-        {
-            self.pending_upload = Some(PendingUpload {
-                commands,
-                _staging: staging,
-                _textures: batch.into_iter().map(|copy| copy.texture).collect(),
-            });
-            return Err(error).context("could not confirm Vulkan texture upload retirement");
-        }
-        submitted.context("submit Vulkan texture upload batch")?;
-        retired.context("wait for Vulkan texture upload batch")?;
-        self.gpu.check_validation()?;
-        Ok(batch.into_iter().map(|copy| copy.texture).collect())
+        let submitted =
+            unsafe { device.queue_submit(self.gpu.queue, &[info], upload.commands.fence) };
+        Ok((upload, submitted))
     }
 
     fn create_texture(
@@ -169,6 +230,15 @@ impl TextureBindings {
     }
 }
 
+fn submit_failed_without_pending_work(error: vk::Result) -> bool {
+    matches!(
+        error,
+        vk::Result::ERROR_DEVICE_LOST
+            | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+            | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+    )
+}
+
 fn copy_extent(extent: Extent) -> vk::Extent3D {
     vk::Extent3D {
         width: extent.width,
@@ -214,7 +284,7 @@ struct ImageCopy<'a> {
 pub(super) struct PendingUpload {
     commands: UploadCommands,
     _staging: StagingBuffer,
-    _textures: Vec<Texture>,
+    textures: Vec<Texture>,
 }
 
 pub(crate) struct StagingBuffer {

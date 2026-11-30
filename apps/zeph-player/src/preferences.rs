@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 use zeph_render::{Project, project_manifest_path, settings::SettingsPatch};
 
 pub(super) fn config_directory() -> Option<PathBuf> {
@@ -83,6 +84,15 @@ fn read_patch(file: File, path: &Path) -> Result<SettingsPatch> {
 }
 
 pub(super) fn save(path: &Path, before: SettingsPatch, after: SettingsPatch) -> Result<()> {
+    save_snapshot(path, &before, &after, load)
+}
+
+pub(super) fn save_snapshot<T: PartialEq + Serialize>(
+    path: &Path,
+    before: &T,
+    after: &T,
+    load: impl FnOnce(&Path) -> Result<T>,
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -101,9 +111,9 @@ pub(super) fn save(path: &Path, before: SettingsPatch, after: SettingsPatch) -> 
         .open(parent.join(lock_name))?;
     lock.try_lock()
         .context("another player is saving these preferences")?;
-    ensure!(load(path)? == before, "player preferences changed on disk");
+    ensure!(&load(path)? == before, "player preferences changed on disk");
     let mut stage = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(stage.as_file_mut(), &after)?;
+    serde_json::to_writer_pretty(stage.as_file_mut(), after)?;
     stage.write_all(b"\n")?;
     stage.as_file().sync_all()?;
     stage

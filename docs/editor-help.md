@@ -20,11 +20,11 @@ Choose New project and select Third Person. Press F5, cross both pads, then pres
 
 ## Bind a HUD label to a gameplay variable
 
-Open Scene Settings and search for Gameplay variables. Choose Integer, Toggle or Text and set its initial value. In Runtime UI, select a HUD label, choose its Gameplay variable and apply the binding. Play to see changes from trigger connections and scripts. Select Static text to restore the label's authored text.
+Create an Integer, Toggle or Text gameplay variable in Scene Settings. Choose the HUD label and open Gameplay text. Select the variable, then Apply binding. Play to see changes from trigger connections and scripts. Select Static text to restore the label's authored text.
 
 ## Connect a trigger to a HUD label
 
-Select Start pad trigger in the Third Person template. In Inspector > Trigger events, its On enter connection adds 1 to score once per Play. To wire your own trigger, declare a gameplay variable in Scene Settings, bind a HUD label to it, then choose Add connection and Apply connections on the trigger. Pick On exit or On interact for other character events.
+From F1, choose Start pad trigger and open Trigger events. Its On enter connection adds 1 to score once per Play in the Third Person template. To wire your own trigger, declare a gameplay variable in Scene Settings and display it on a HUD label. Then choose Add connection and Apply connections on the trigger. Pick On exit or On interact for other character events.
 
 ## Make a button change a gameplay variable
 
@@ -42,6 +42,10 @@ Click an entity to select it and drag a gizmo handle to edit. Escape cancels the
 
 Drop a glTF or GLB from your file manager onto the viewport to import and place it in one step. Use Assets to import other files or to drag an existing mesh into the scene. You can also drop assets onto compatible Inspector fields.
 
+## Reimport a changed asset
+
+Edit the managed copy under your project's source folder. Choose Review changes to see the affected assets and their changed inputs. Confirm Reimport to rebuild them. The viewport refreshes in place. To review one source, select it in Asset Sources and use Details > Reimport changed dependents.
+
 ## Run commands in the Console
 
 Open **Console**, type `help` at the bottom, and press Enter. Find objects with `entities beacon` or type part of an entity name after `select` and press Tab to fill its ID. Try `move 1 0 0` to move the selection or `set translation.x 4` to set a local coordinate. Search `actions <filter>` for more commands.
@@ -52,7 +56,11 @@ Select a wall and choose Add Component > Camera Obstacle. Select the placed came
 
 ## Reuse an imported model as a prefab
 
-Drag the model from Assets to the viewport and configure the new entity in the Inspector. Right-click it in the Hierarchy and choose Save Branch as Prefab. Drag the saved prefab from Prefabs to place linked copies. Edit a linked member and use Apply to prefab to share its change.
+Select the imported model or its branch and choose Save selection as prefab. The original branch stays in the scene. If nothing is selected, open the Hierarchy and select the branch first.
+
+## Place and edit linked prefabs
+
+Drag a saved prefab from the Prefabs dock into the viewport to make a linked copy. Edit a linked member and use Apply to prefab to share its change with the other copies.
 
 ## Change the sky, lighting, or terrain
 
@@ -78,7 +86,7 @@ Scripts > New Script creates an unattached file. Desktop builds with bundled Lua
 
 ## Write gameplay in Rust
 
-Select an entity and choose Add Component > Rust Script > Rust Script… > Create Script. Scripts opens the new Rust crate. Select Build & Play to compile and attach it. Save the project to keep the attachment. Use Build Output for compiler messages.
+Select an entity and choose Add Component > Rust Script > Rust Script… > Create Script. Scripts opens the new Rust crate. Select Build & Play to compile and attach it. Save the project to keep the attachment. Use Build Output for compiler messages and select a linked location to jump to the source.
 
 Open other .rs files under the crate's src/ folder from Files. Rust Tools uses their open edits for completion and diagnostics. Build saves open files in the crate. Ctrl+Space opens suggestions, and Problems links to errors. Insert… on the crate entry point adds Zeph3D API helpers and Inspector property declarations.
 
@@ -88,11 +96,11 @@ Use Ctrl+K to find a Rust file by name or path, or Ctrl+Shift+F to search its so
 
 ## Map movement and controls
 
-Open Input Map to review the project's action IDs and their keyboard, mouse, and controller bindings. Match those IDs to the actions a gameplay component or Runtime UI widget uses.
+Open Input Map to review the project's action IDs and their keyboard, mouse, controller, and touch bindings. To record touch, choose **Add binding > Touch (record gesture)** or **Press to bind** beside a touch binding. Start a contact in the prompt, then tap or drag and release.
 
 ## Change player graphics settings
 
-Open Project Settings > Player for Shadows, VSync, frame limits, and upscaling. Use External Run to try a launch preset. NVIDIA feature availability depends on the selected backend, GPU, and installed runtime.
+Open Project Settings > Player for Shadows, VSync, frame limits, and upscaling. Use the dropdown next to Run current scene externally to try a launch preset. NVIDIA feature availability depends on the selected backend, GPU, and installed runtime.
 
 ## Profile a slow scene
 
@@ -106,4 +114,6 @@ Open Git History to browse and filter the latest commits on the current branch. 
 
 ## Export a standalone game
 
-Choose Project > Export project, pick the player executable and output folder, then validate or export. Use Run in the Export window to try the resulting package.
+Choose Project > Export project, set the output folder, then validate dependencies or export. Use Open package folder or Run package when the export finishes.
+
+Save a named preset to reuse the target, output folder, build profile, and runtime options in this workspace. Check readiness to review the player, destination, and optional NVIDIA setup. Use an editor and player on the selected target platform, then use Checked to run the packaged player's project check before installation.

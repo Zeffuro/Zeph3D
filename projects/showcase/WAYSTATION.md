@@ -18,7 +18,7 @@ Right-drag to orbit the camera and scroll to zoom. Select **Ridge Survey Drone**
 
 ## Editing
 
-The viewport camera picker opens **Relay Overlook** at its saved pose and lens. In **Camera settings**, use **Update pose** to replace the shot view or **Apply duration** to change how long it holds. Play the route to preview the cut from the follow camera and back.
+The viewport camera picker opens **Relay Overlook** at its saved pose and lens. In **Camera settings**, use **Update pose** to replace the shot view. To try the eased reveal, set **Ease back** to **48 ticks**, enable **Face checkpoint**, and choose **Apply shot settings**. The scout turns toward the relay when it is activated. Press the Interact button again during the hold to begin the return early. A return of zero ticks cuts straight back to the follow camera.
 
 Edit `source/waystation/relay.gltf` under Showcase and select it in **Assets**. **Reimport changed dependents** keeps the relay mesh ID and the placed prefab overrides. Save scene edits and reopen the project to load the updated asset.
 

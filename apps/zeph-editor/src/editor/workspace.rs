@@ -93,6 +93,9 @@ impl EditorApp {
         root: &Path,
         recent_projects: recents::RecentProjects,
     ) -> Self {
+        editor.play.save_directory = recent_projects
+            .state_directory()
+            .map(|path| path.join("play-saves"));
         #[cfg(feature = "wasm")]
         editor.set_rust_state_directory(recent_projects.state_directory().map(Path::to_owned));
         let (layout, error) = Layout::load(root);
@@ -132,7 +135,7 @@ impl EditorApp {
         let unavailable: Vec<_> = self
             .layout
             .plugin_panels()
-            .filter(|&id| self.editor.extensions.dock_panel(id).is_none())
+            .filter(|&id| self.editor.extensions.dock_label(id).is_none())
             .collect();
         for id in unavailable {
             self.layout.set_panel_visible(Panel::Plugin(id), false);
@@ -146,7 +149,7 @@ impl EditorApp {
                 "No active plugins provide tools"
             ),
             Panel::Plugin(id) => ensure!(
-                self.editor.extensions.dock_panel(id).is_some(),
+                self.editor.extensions.dock_label(id).is_some(),
                 "Plugin panel {} is unavailable",
                 id.as_str()
             ),
@@ -239,8 +242,15 @@ impl eframe::App for EditorApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if ui.input(|input| input.viewport().close_requested())
+            && (self.allow_close || (!self.has_unsaved_changes() && !self.close_after_export))
+        {
+            return;
+        }
         #[cfg(windows)]
         self.editor.set_viewport_window(_frame);
+        #[cfg(target_os = "linux")]
+        super::assets::capture_x11_file_drop(ui.ctx(), _frame);
         if self.document_open.is_none() {
             self.open_dropped_project(ui.ctx());
         }
@@ -262,7 +272,10 @@ impl eframe::App for EditorApp {
         {
             self.editor.error = Some(format!("Open viewport: {error:#}"));
         }
-        if self.editor.assets.is_busy() {
+        if self.editor.assets.is_busy()
+            || self.editor.assets.has_queued_file_drops()
+            || self.editor.awaiting_cooked_refresh()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         self.editor.validate_game_input_capture(
@@ -591,9 +604,9 @@ impl TabViewer for EditorTabs<'_> {
 
     fn title(&mut self, panel: &mut Panel) -> egui::WidgetText {
         if let Panel::Plugin(id) = *panel
-            && let Some(entry) = self.editor.extensions.dock_panel(id)
+            && let Some(label) = self.editor.extensions.dock_label(id)
         {
-            return entry.label.into();
+            return label.into();
         }
         panel.label().into()
     }
@@ -644,7 +657,13 @@ impl TabViewer for EditorTabs<'_> {
                 let available = self.export_starts_allowed
                     && root.is_some()
                     && !self.editor.session.has_active_transaction();
-                self.export_action = self.exporter.show(ui, available, root);
+                self.export_action = self.exporter.show(
+                    ui,
+                    available,
+                    root,
+                    &self.editor.extensions.current().export_presets,
+                    self.editor.session.project().nvidia().is_some(),
+                );
             }
             Panel::Inspector | Panel::RuntimeUi => {
                 self.inspector_drawn = has_drawable_area(ui);

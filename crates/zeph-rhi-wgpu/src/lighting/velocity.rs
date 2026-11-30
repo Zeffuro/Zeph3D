@@ -6,8 +6,8 @@ use zeph_rhi::{
 };
 
 use super::{
-    DEPTH_FORMAT, DrawGeometry, HDR_FORMAT, Lighting, VERTEX_BUFFERS, bind_layout, pipeline,
-    texture_binding,
+    DEPTH_FORMAT, DrawGeometry, HDR_FORMAT, Lighting, VERTEX_BUFFERS, bind_layout,
+    materials::RADIANCE_VERTEX_BUFFERS, pipeline, texture_binding,
 };
 use crate::{
     attachments::color_attachment,
@@ -81,6 +81,7 @@ pub(super) struct HdrVelocity {
 pub(super) struct VelocityShade {
     pub(super) flat: Option<wgpu::RenderPipeline>,
     pub(super) material: Option<wgpu::RenderPipeline>,
+    pub(super) material_radiance: Option<wgpu::RenderPipeline>,
 }
 
 struct Inputs {
@@ -93,7 +94,7 @@ impl Lighting {
     pub(crate) fn prepare_velocity(
         &mut self,
         device: &wgpu::Device,
-        (material_layout, ao): (Option<&wgpu::BindGroupLayout>, bool),
+        (material_layout, ao, radiance): (Option<&wgpu::BindGroupLayout>, bool, bool),
         motion: HdrMotion<'_>,
         settings: &wgpu::Buffer,
         depths: [&wgpu::TextureView; 2],
@@ -116,8 +117,15 @@ impl Lighting {
         let shade = &mut velocity.shades[usize::from(ao)];
         let flat_shade = draws_flat && shade.flat.is_none();
         let material_shade = material_layout.filter(|_| shade.material.is_none());
-        if flat || material.is_some() || flat_shade || material_shade.is_some() {
-            let (new_flat, new_material, solid, textured) =
+        let material_radiance =
+            material_layout.filter(|_| radiance && shade.material_radiance.is_none());
+        if flat
+            || material.is_some()
+            || flat_shade
+            || material_shade.is_some()
+            || material_radiance.is_some()
+        {
+            let (new_flat, new_material, solid, textured, textured_radiance) =
                 gpu_errors(device, "creating HDR temporal velocity pipelines", || {
                     let shader = velocity_shader(device);
                     let layouts = [Some(&self.scene_layout), Some(&velocity.layout)];
@@ -153,12 +161,12 @@ impl Lighting {
                             1,
                         )
                     });
-                    let textured = material_shade.map(|layout| {
+                    let textured = |layout, vertex| {
                         pipeline(
                             device,
                             &shader,
                             &[shade_layouts[0], shade_layouts[1], surface, Some(layout)],
-                            ("vs_hdr_material", &MATERIAL_VERTEX_BUFFERS),
+                            vertex,
                             Some((
                                 if ao {
                                     "fs_hdr_material_ao"
@@ -170,8 +178,17 @@ impl Lighting {
                             true,
                             1,
                         )
+                    };
+                    let material_shade = material_shade.map(|layout| {
+                        textured(layout, ("vs_hdr_material", &MATERIAL_VERTEX_BUFFERS))
                     });
-                    (flat, material, solid, textured)
+                    let material_radiance = material_radiance.map(|layout| {
+                        textured(
+                            layout,
+                            ("vs_hdr_material_radiance", &RADIANCE_VERTEX_BUFFERS),
+                        )
+                    });
+                    (flat, material, solid, material_shade, material_radiance)
                 })?;
             if new_flat.is_some() {
                 velocity.flat = new_flat;
@@ -184,6 +201,9 @@ impl Lighting {
             }
             if textured.is_some() {
                 shade.material = textured;
+            }
+            if textured_radiance.is_some() {
+                shade.material_radiance = textured_radiance;
             }
         }
         velocity.prepare_inputs(device, settings, depths)?;

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeph_pack::Receipt;
 use zeph_streamline::{Configuration, ExportPolicy};
@@ -13,7 +13,12 @@ use self::{
 
 mod job;
 mod player;
+mod presets;
+mod readiness;
 mod view;
+
+pub(super) use presets::{Edit as PresetEdit, Preset, validate_name as validate_preset_name};
+pub(super) use readiness::Target;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +49,8 @@ pub(super) struct Request {
     pub mode: Mode,
     #[serde(default)]
     pub nvidia: ExportPolicy,
+    #[serde(default)]
+    pub target: Target,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -67,7 +74,12 @@ pub(super) struct LaunchRequest {
 
 pub(super) enum Action {
     Start(Request),
+    EditPreset(PresetEdit),
     Cancel,
+    #[cfg(windows)]
+    BrowseOutput,
+    OpenPackageFolder,
+    OpenBranding,
     Launch(LaunchRequest),
     StopPlayer,
 }
@@ -78,6 +90,8 @@ struct Snapshot {
     revision: u64,
     mode: Mode,
     nvidia: ExportPolicy,
+    #[serde(skip_serializing_if = "Target::is_current")]
+    target: Target,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -126,6 +140,10 @@ pub(super) struct Exporter {
 }
 
 impl Exporter {
+    pub fn reset_form(&mut self) {
+        self.form = Form::default();
+    }
+
     pub fn inspect(&self) -> Inspection {
         Inspection {
             job: self.job.as_ref().map(Job::inspect),
@@ -149,13 +167,16 @@ impl Exporter {
     ) -> Result<()> {
         self.poll();
         ensure!(!self.is_busy(), "An export job is already running");
+        request.target.validate()?;
         let snapshot = Snapshot {
             source,
             revision,
             mode: request.mode,
             nvidia: request.nvidia,
+            target: request.target,
         };
         self.job = Some(Job::start(snapshot, manifest, request.player)?);
+        self.form.clear_readiness();
         self.result = None;
         self.error = None;
         Ok(())
@@ -179,6 +200,22 @@ impl Exporter {
 
     pub fn cancel(&self) -> bool {
         self.job.as_ref().is_some_and(Job::cancel)
+    }
+
+    pub fn open_package_folder(&mut self) -> Result<()> {
+        let output = self
+            .package
+            .as_ref()
+            .and_then(|package| package.receipt.output.as_deref())
+            .context("No package has been exported")?;
+        ensure!(
+            output.is_dir(),
+            "Package folder is missing: {}",
+            output.display()
+        );
+        crate::platform::open_document(output)?;
+        self.error = None;
+        Ok(())
     }
 
     pub fn launch(&mut self, request: LaunchRequest) -> Result<()> {
@@ -213,7 +250,6 @@ impl Exporter {
             {
                 PlayBackend::Direct3d12
             }
-            PlayBackend::ProjectDefault => PlayBackend::NativeVulkan,
             selected => selected,
         };
         self.player

@@ -62,6 +62,7 @@ fn fxaa_delivers_the_filtered_image_to_present_and_readback() {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     for (destination, final_usage) in [
@@ -95,6 +96,7 @@ fn premultiplied_viewport_delivers_display_color_after_raster_and_filtering() {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     for aa in [RasterAa::Off, RasterAa::Fxaa, RasterAa::Msaa4x] {

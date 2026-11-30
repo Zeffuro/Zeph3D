@@ -83,7 +83,7 @@ impl Labels {
         format: Format,
     ) -> &[Glyph] {
         let typeface = node.typeface.as_ref();
-        let face = typeface.map(|id| &self.typefaces[id].layout);
+        let face = typeface.map(|id| self.typefaces[id].layout.as_ref());
         let cached = match self.layouts.entry((node.id, row)) {
             Entry::Vacant(slot) => {
                 slot.insert(Layout::new(text, size, wrap, face, typeface, format))

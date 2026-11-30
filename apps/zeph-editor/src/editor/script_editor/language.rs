@@ -28,6 +28,8 @@ mod protocol;
 mod transport;
 mod view;
 pub(super) use definition::Location;
+#[cfg(feature = "wasm")]
+pub(super) use view::snippet_layout;
 pub(super) use view::source_id;
 
 #[cfg(test)]

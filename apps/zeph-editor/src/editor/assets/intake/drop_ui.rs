@@ -4,6 +4,15 @@ use eframe::egui;
 
 use super::super::AssetBrowser;
 
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+pub(in crate::editor) use wayland::{WaylandFileDrops, invalidate_wayland_file_drops};
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
+pub(in crate::editor) use x11::capture_x11_file_drop;
+
 impl AssetBrowser {
     pub(in crate::editor::assets) fn show_file_drop(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect().intersect(ui.clip_rect());
@@ -13,7 +22,9 @@ impl AssetBrowser {
         if target.released {
             let paths = target.take_paths(ui.ctx());
             let cooker = self.form.cooker_path();
-            if let Err(error) = self.start_intake(paths, cooker) {
+            if let Err(error) =
+                self.submit_intake_file_drop(paths, cooker, target.wayland_generation)
+            {
                 self.failure(error);
             }
             ui.ctx().request_repaint();
@@ -32,7 +43,9 @@ impl AssetBrowser {
             );
             ui.colored_label(
                 color,
-                if busy {
+                if busy && target.wayland_generation.is_some() {
+                    "Release to queue import"
+                } else if busy {
                     "Wait for the current asset job"
                 } else {
                     "Release to import files"
@@ -45,6 +58,7 @@ impl AssetBrowser {
 pub(in crate::editor) struct FileDropTarget {
     pub point: egui::Pos2,
     pub released: bool,
+    pub wayland_generation: Option<u64>,
 }
 
 impl FileDropTarget {
@@ -75,15 +89,27 @@ pub(in crate::editor) fn file_drop_target(
     if hovering {
         ui.ctx().request_repaint_after(Duration::from_millis(32));
     }
-    let point = drop_position(ui)?;
+    let (point, wayland_generation) = drop_position(ui, released)?;
     let layer = ui.layer_id();
     (rect.intersect(ui.clip_rect()).contains(point)
         && ui.ctx().layer_id_at(point) == Some(layer)
         && ui.ctx().memory(|memory| memory.is_above_modal_layer(layer)))
-    .then_some(FileDropTarget { point, released })
+    .then_some(FileDropTarget {
+        point,
+        released,
+        wayland_generation,
+    })
 }
 
-fn drop_position(ui: &egui::Ui) -> Option<egui::Pos2> {
+fn drop_position(ui: &egui::Ui, _released: bool) -> Option<(egui::Pos2, Option<u64>)> {
+    #[cfg(target_os = "linux")]
+    if let Some(point) = wayland::sampled_position(ui.ctx(), _released) {
+        return point.map(|(point, generation)| (point, Some(generation)));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(point) = x11::sampled_position(ui.ctx()) {
+        return point.map(|point| (point, None));
+    }
     #[cfg(windows)]
     if let Some(window) = ui.input(|input| input.viewport().inner_rect) {
         use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
@@ -94,7 +120,25 @@ fn drop_position(ui: &egui::Ui) -> Option<egui::Pos2> {
             return None;
         }
         let screen = egui::pos2(cursor.x as f32, cursor.y as f32) / ui.ctx().pixels_per_point();
-        return Some((screen - window.min).to_pos2());
+        return Some(((screen - window.min).to_pos2(), None));
     }
     ui.input(|input| input.pointer.latest_pos())
+        .map(|point| (point, None))
+}
+
+impl AssetBrowser {
+    pub(in crate::editor) fn matches_file_drop_generation(&self, generation: Option<u64>) -> bool {
+        let Some(_generation) = generation else {
+            return true;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            self.repaint_context()
+                .as_ref()
+                .and_then(wayland::current_generation)
+                == Some(_generation)
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
 }

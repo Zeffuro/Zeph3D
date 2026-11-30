@@ -14,6 +14,7 @@ mod offscreen;
 mod oit;
 mod pipeline;
 mod presentation;
+mod radiance_2d;
 #[cfg(feature = "render-bench")]
 pub mod render_bench;
 mod screen_overlay;
@@ -32,8 +33,8 @@ use anyhow::{Context, Result, ensure};
 use ash::vk;
 use winit::window::Window;
 use zeph_rhi::{
-    AntiAliasing, Extent, Frame, FrameStatus, Options, Renderer, ScreenVertex, TextureFormat,
-    TextureHandle, TextureSlots, TextureUpload,
+    AntiAliasing, Extent, Frame, FrameStatus, Options, OwnedTextureUpload, Renderer, ScreenVertex,
+    TextureFormat, TextureHandle, TextureSlots, TextureUpload,
 };
 
 use commands::Commands;
@@ -284,11 +285,13 @@ impl VulkanRenderer {
         let indices = [index];
         let fences = [target.fence];
         let mut completion = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
-        let info = vk::PresentInfoKHR::default()
+        let mut info = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait)
             .swapchains(&swapchains)
-            .image_indices(&indices)
-            .push_next(&mut completion);
+            .image_indices(&indices);
+        if self.gpu.present_fences {
+            info = info.push_next(&mut completion);
+        }
         let result = unsafe { self.gpu.swapchain().queue_present(self.gpu.queue, &info) };
         target.submission = WsiSubmission::from_present(result);
         match result {
@@ -381,6 +384,36 @@ impl Renderer for VulkanRenderer {
             .into_iter()
             .map(|texture| self.resources.textures.insert(texture))
             .collect())
+    }
+
+    fn begin_texture_upload(&mut self, upload: OwnedTextureUpload) -> Result<()> {
+        ensure!(
+            !self.failed,
+            "Vulkan renderer must be recreated after a frame error"
+        );
+        self.resources
+            .texture_bindings
+            .begin_upload(upload.as_upload())
+    }
+
+    fn poll_texture_upload(&mut self) -> Result<Option<TextureHandle>> {
+        ensure!(
+            !self.failed,
+            "Vulkan renderer must be recreated after a frame error"
+        );
+        let resources = &mut *self.resources;
+        Ok(resources
+            .texture_bindings
+            .poll_upload()?
+            .map(|texture| resources.textures.insert(texture)))
+    }
+
+    fn discard_texture_upload(&mut self) -> Result<()> {
+        self.resources.texture_bindings.retire_pending()
+    }
+
+    fn wait_for_texture_work(&mut self) -> Result<()> {
+        self.resources.commands.wait()
     }
 
     fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {

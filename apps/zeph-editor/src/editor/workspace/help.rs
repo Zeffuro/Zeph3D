@@ -1,179 +1,38 @@
 use eframe::egui;
 
 use super::{EditorApp, Panel};
+use crate::editor::{
+    Editor, control::select_authored_entity, keymap::consume_plain_key, scene_entities,
+};
 
-const GUIDE: &str = include_str!("../../../../../docs/editor-help.md");
+mod hud;
+mod topics;
+mod trigger;
+use topics::{TOPICS, Topic};
+
+pub(super) const DOCUMENTATION_URL: &str = "https://zeffuro.github.io/Zeph3D/manual/";
+pub(super) const GITHUB_URL: &str = "https://github.com/Zeffuro/Zeph3D";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Destination {
     Panel(Panel),
+    SourceChanges,
+    CapturePrefab,
     RuntimeUi,
+    HudBinding,
     InputMap,
     Shortcuts,
+    TriggerEvents,
 }
-
-struct Topic {
-    title: &'static str,
-    keywords: &'static str,
-    destination: Option<Destination>,
-}
-
-impl Topic {
-    const fn new(
-        title: &'static str,
-        keywords: &'static str,
-        destination: Option<Destination>,
-    ) -> Self {
-        Self {
-            title,
-            keywords,
-            destination,
-        }
-    }
-
-    fn summary(&self) -> &'static str {
-        GUIDE
-            .split("\n## ")
-            .filter_map(|section| section.split_once('\n'))
-            .find_map(|(title, summary)| (title.trim_end() == self.title).then_some(summary.trim()))
-            .unwrap_or_default()
-    }
-
-    fn matches(&self, query: &str) -> bool {
-        matches_words(
-            &format!("{} {} {}", self.title, self.keywords, self.summary()),
-            query,
-        )
-    }
-}
-
-const TOPICS: &[Topic] = &[
-    Topic::new("Create or open a project", "new start folder recents", None),
-    Topic::new(
-        "Find editor docks",
-        "dock docking panel panels tabs workspace layout missing hidden restore reset rearrange",
-        None,
-    ),
-    Topic::new(
-        "Customize keyboard shortcuts",
-        "editor preferences hotkeys keybind shortcuts rebind remap bindings",
-        Some(Destination::Shortcuts),
-    ),
-    Topic::new(
-        "Play the Character Starter",
-        "third person template checkpoint trigger course overlap follow camera",
-        Some(Destination::Panel(Panel::SceneSettings)),
-    ),
-    Topic::new(
-        "Create an entity",
-        "node object gameobject light camera add child parent",
-        Some(Destination::Panel(Panel::Hierarchy)),
-    ),
-    Topic::new(
-        "Navigate and edit the viewport",
-        "orbit camera fly pan zoom move rotate scale gizmo",
-        Some(Destination::Panel(Panel::Viewport)),
-    ),
-    Topic::new(
-        "Run commands in the Console",
-        "terminal type command help action select entity play undo",
-        Some(Destination::Panel(Panel::Console)),
-    ),
-    Topic::new(
-        "Keep a Follow camera clear of walls",
-        "camera collision obstacle shoulder spring arm probe occlusion",
-        Some(Destination::Panel(Panel::Inspector)),
-    ),
-    Topic::new(
-        "Import and place an asset",
-        "model gltf glb texture image mesh drag drop",
-        Some(Destination::Panel(Panel::Assets)),
-    ),
-    Topic::new(
-        "Reuse an imported model as a prefab",
-        "save branch linked copies instances apply overrides",
-        Some(Destination::Panel(Panel::Prefabs)),
-    ),
-    Topic::new(
-        "Change the sky, lighting, or terrain",
-        "skybox hdr panorama environment fog color grade landscape sculpt",
-        Some(Destination::Panel(Panel::SceneSettings)),
-    ),
-    Topic::new(
-        "Build a title screen, menu, or HUD",
-        "ui interface fullscreen full screen pause settings buttons pages overlay",
-        Some(Destination::RuntimeUi),
-    ),
-    Topic::new(
-        "Bind a HUD label to a gameplay variable",
-        "integer toggle text score script pickup runtime ui",
-        Some(Destination::RuntimeUi),
-    ),
-    Topic::new(
-        "Connect a trigger to a HUD label",
-        "signal event enter exit interact score pickup gameplay variable",
-        Some(Destination::Panel(Panel::Inspector)),
-    ),
-    Topic::new(
-        "Make a button change a gameplay variable",
-        "runtime ui menu action signal event press add integer toggle text",
-        Some(Destination::Panel(Panel::SceneSettings)),
-    ),
-    Topic::new(
-        "Create another full-screen page",
-        "duplicate reuse template controls credits runtime ui navigation",
-        Some(Destination::RuntimeUi),
-    ),
-    Topic::new(
-        "Preview a particle emitter",
-        "effects vfx checkpoint beacon emission scrub",
-        Some(Destination::Panel(Panel::Inspector)),
-    ),
-    Topic::new(
-        "Write a Luau script",
-        "lua scripting code autocomplete syntax language server",
-        Some(Destination::Panel(Panel::ScriptEditor)),
-    ),
-    Topic::new(
-        "Write gameplay in Rust",
-        "hot reload game component native code fast abi",
-        None,
-    ),
-    Topic::new(
-        "Map movement and controls",
-        "input keybind rebind controller character wasd actions",
-        Some(Destination::InputMap),
-    ),
-    Topic::new(
-        "Change player graphics settings",
-        "quality dlss fsr xess frame rate fps render scale unlimited vsync fov",
-        Some(Destination::Panel(Panel::ProjectSettings)),
-    ),
-    Topic::new(
-        "Profile a slow scene",
-        "performance gpu cpu fps lag stutter benchmark viewport",
-        Some(Destination::Panel(Panel::Profiler)),
-    ),
-    Topic::new(
-        "Commit project changes with Git",
-        "source control version history diff stage github gitlab",
-        Some(Destination::Panel(Panel::SourceControl)),
-    ),
-    Topic::new(
-        "Export a standalone game",
-        "release publish package build exe ship",
-        Some(Destination::Panel(Panel::Export)),
-    ),
-];
 
 #[derive(Clone, Copy)]
-enum Entry {
+enum Entry<'a> {
     Workflow(&'static Topic),
-    Panel(Panel, &'static str),
+    Panel(Panel, &'a str),
 }
 
-impl Entry {
-    fn title(self) -> &'static str {
+impl<'a> Entry<'a> {
+    fn title(self) -> &'a str {
         match self {
             Self::Workflow(topic) => topic.title,
             Self::Panel(_, label) => label,
@@ -242,6 +101,11 @@ impl Entry {
             Self::Panel(panel, _) => Some(Destination::Panel(panel)),
         }
     }
+
+    fn is_exact(self, query: &str) -> bool {
+        self.title().eq_ignore_ascii_case(query)
+            || matches!(self, Self::Workflow(topic) if topic.exact_action(query))
+    }
 }
 
 fn matches_words(text: &str, query: &str) -> bool {
@@ -255,6 +119,8 @@ pub(super) struct Help {
     focus_search: bool,
     query: String,
     selected: Option<usize>,
+    trigger: trigger::Choice,
+    hud: hud::Choice,
 }
 
 impl Help {
@@ -263,6 +129,8 @@ impl Help {
         self.focus_search = true;
         self.query.clear();
         self.selected = None;
+        self.trigger = Default::default();
+        self.hud = Default::default();
         ctx.request_repaint();
     }
 
@@ -275,25 +143,41 @@ impl Help {
     }
 
     pub(super) fn show_projects(&mut self, ctx: &egui::Context) {
-        self.show(ctx, false, false, std::iter::empty());
+        self.show(ctx, false, false, std::iter::empty(), None);
     }
 
-    fn show(
+    fn show<'a>(
         &mut self,
         ctx: &egui::Context,
         project_open: bool,
         extension_panels: bool,
-        plugin_panels: impl Iterator<Item = (Panel, &'static str)>,
+        plugin_panels: impl Iterator<Item = (Panel, &'a str)>,
+        editor: Option<&Editor>,
     ) -> Option<Destination> {
         if !self.open {
             return None;
         }
         let screen = ctx.content_rect().size();
+        let search_id = egui::Id::new("workflow-query");
         let modal = egui::Modal::new(egui::Id::new("zeph-editor-help")).show(ctx, |ui| {
             ui.set_width((screen.x - 56.0).clamp(200.0, 620.0));
             ui.heading("Find a workflow");
+            let (offset, enter) = if ui.memory(|memory| memory.has_focus(search_id)) {
+                ui.input_mut(|input| {
+                    use egui::Key;
+                    (
+                        isize::from(consume_plain_key(&mut input.events, Key::ArrowDown))
+                            - isize::from(consume_plain_key(&mut input.events, Key::ArrowUp)),
+                        consume_plain_key(&mut input.events, Key::Enter),
+                    )
+                })
+            } else {
+                (0, false)
+            };
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
+                    .id(search_id)
+                    .return_key(None)
                     .hint_text("Search workflows and panels")
                     .desired_width(f32::INFINITY),
             );
@@ -323,13 +207,15 @@ impl Help {
                 .enumerate()
                 .filter(|(_, entry)| entry.matches(&query))
                 .collect::<Vec<_>>();
-            results.sort_by_key(|(_, entry)| !entry.title().eq_ignore_ascii_case(&query));
-            self.selected = self
-                .selected
-                .filter(|selected| results.iter().any(|(index, _)| index == selected))
-                .or_else(|| results.first().map(|(index, _)| *index));
+            results.sort_by_key(|(_, entry)| !entry.is_exact(&query));
+            let row = results
+                .iter()
+                .position(|(index, _)| Some(*index) == self.selected)
+                .unwrap_or(0)
+                .saturating_add_signed(offset)
+                .min(results.len().saturating_sub(1));
             ui.add_space(6.0);
-            let mut selected = self.selected;
+            let mut selected = results.get(row).map(|(index, _)| *index);
             egui::ScrollArea::vertical()
                 .id_salt("workflow-results")
                 .max_height((screen.y * 0.30).max(85.0))
@@ -338,11 +224,14 @@ impl Help {
                         ui.label("No workflows or panels match this search.");
                     }
                     for &(index, entry) in &results {
-                        if ui
-                            .selectable_label(selected == Some(index), entry.title())
-                            .clicked()
-                        {
+                        let active = selected == Some(index);
+                        let response = ui.selectable_label(active, entry.title());
+                        if active && (offset != 0 || search.changed()) {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
                             selected = Some(index);
+                            search.request_focus();
                         }
                     }
                 });
@@ -353,22 +242,77 @@ impl Help {
                 .find_map(|&(index, entry)| (Some(index) == selected).then_some(entry));
             if let Some(entry) = entry {
                 ui.strong(entry.title());
-                ui.label(entry.summary());
+                egui::ScrollArea::vertical()
+                    .id_salt(("workflow-summary", entry.title()))
+                    .max_height((screen.y * 0.24).max(65.0))
+                    .show(ui, |ui| ui.label(entry.summary()));
             }
-            let destination = entry.and_then(Entry::destination);
+            let mut destination = entry.and_then(Entry::destination);
             if !project_open && destination.is_some() {
                 ui.weak("Open or create a project to use this panel.");
+            }
+            let trigger = if destination == Some(Destination::TriggerEvents) {
+                editor.map(|editor| self.trigger.show(ui, editor))
+            } else {
+                None
+            };
+            let hud = if destination == Some(Destination::HudBinding) {
+                editor.map(|editor| self.hud.show(ui, editor))
+            } else {
+                None
+            };
+            let blocked = match (destination, editor) {
+                (Some(Destination::SourceChanges), Some(editor)) if editor.assets.is_busy() => {
+                    Some("Wait for the current asset job to finish.")
+                }
+                (Some(Destination::CapturePrefab), Some(editor))
+                    if !editor.scene_navigation_enabled() =>
+                {
+                    Some("Stop Play or finish the active edit to save a prefab.")
+                }
+                (Some(Destination::CapturePrefab), Some(editor))
+                    if scene_entities(&editor.session, &editor.selected).is_none() =>
+                {
+                    ui.weak("Open an editable 3D entity scene to save a branch as a prefab.");
+                    destination = Some(Destination::Panel(Panel::Project));
+                    None
+                }
+                (Some(Destination::CapturePrefab), Some(editor))
+                    if editor.entities.selection_count() == 0 =>
+                {
+                    ui.weak("Select a branch in the Hierarchy to save it as a prefab.");
+                    destination = Some(Destination::Panel(Panel::Hierarchy));
+                    None
+                }
+                _ => None,
+            };
+            if let Some(explanation) = blocked {
+                ui.weak(explanation);
             }
             ui.horizontal(|ui| {
                 let mut open = None;
                 if project_open && let Some(destination) = destination {
-                    let text = match entry {
-                        Some(Entry::Panel(_, label)) => format!("Open {label}"),
-                        _ => destination.label(),
-                    };
-                    if ui.button(text).clicked() {
+                    let context_label = trigger
+                        .map(trigger::Availability::label)
+                        .or_else(|| hud.map(hud::Availability::label));
+                    let text = context_label.map_or_else(
+                        || match entry {
+                            Some(Entry::Panel(_, label)) => format!("Open {label}"),
+                            _ => destination.label(),
+                        },
+                        str::to_owned,
+                    );
+                    let enabled = blocked.is_none()
+                        && trigger.is_none_or(trigger::Availability::can_open)
+                        && hud.is_none_or(hud::Availability::can_open);
+                    if ui.add_enabled(enabled, egui::Button::new(text)).clicked()
+                        || enabled && enter
+                    {
                         open = Some(destination);
                     }
+                }
+                if let Some(Entry::Workflow(topic)) = entry {
+                    ui.hyperlink_to("Read manual", topic.manual_url());
                 }
                 (open, ui.button("Close").clicked())
             })
@@ -377,6 +321,7 @@ impl Help {
         let (destination, close) = modal.inner;
         if destination.is_some() || close || modal.should_close() {
             self.open = false;
+            ctx.memory_mut(|memory| memory.surrender_focus(search_id));
         }
         destination
     }
@@ -386,9 +331,13 @@ impl Destination {
     fn label(self) -> String {
         let view = match self {
             Self::Panel(panel) => panel.label(),
+            Self::SourceChanges => return "Review changes…".into(),
+            Self::CapturePrefab => return "Save selection as prefab…".into(),
             Self::RuntimeUi => "UI Design",
+            Self::HudBinding => "Gameplay text",
             Self::InputMap => "Input Map",
             Self::Shortcuts => "Keyboard Shortcuts",
+            Self::TriggerEvents => "Trigger events",
         };
         format!("Open {view}")
     }
@@ -399,20 +348,56 @@ impl EditorApp {
         let extensions = &self.editor.extensions;
         let panels = extensions
             .dock_panels()
-            .map(|(id, entry)| (Panel::Plugin(id), entry.label));
-        let Some(destination) = self
-            .help
-            .show(ctx, true, extensions.has_shared_panels(), panels)
-        else {
+            .map(|(id, label)| (Panel::Plugin(id), label));
+        let Some(destination) = self.help.show(
+            ctx,
+            true,
+            extensions.has_shared_panels(),
+            panels,
+            Some(&self.editor),
+        ) else {
             return;
         };
         let result = match destination {
             Destination::Panel(panel) => self.open_tool(panel),
+            Destination::SourceChanges => self
+                .open_tool(Panel::Assets)
+                .and_then(|()| self.editor.assets.review_sources_from_workflow()),
+            Destination::CapturePrefab => self.editor.open_selected_prefab_capture(),
             Destination::RuntimeUi => self.open_runtime_ui_tool(None),
+            Destination::HudBinding
+                if scene_entities(&self.editor.session, &self.editor.selected).is_none() =>
+            {
+                self.open_tool(Panel::Project)
+            }
+            Destination::HudBinding => {
+                if !self.editor.finish_ui_widget_input(ctx) {
+                    return;
+                }
+                let widget = self.help.hud.take();
+                let focus_binding = widget.is_some();
+                self.open_runtime_ui_tool(widget).map(|()| {
+                    if focus_binding {
+                        self.editor.focus_runtime_ui_gameplay_text();
+                    }
+                })
+            }
             Destination::InputMap => self.open_tool(Panel::ProjectSettings).map(|()| {
                 self.editor.show_project_input_map();
             }),
             Destination::Shortcuts => self.open_shortcut_preferences(),
+            Destination::TriggerEvents => match self.help.trigger.take() {
+                Some(id) => self.open_tool(Panel::Inspector).and_then(|()| {
+                    if self.editor.entities.selection_count() != 1
+                        || self.editor.entities.selected() != Some(id.as_str())
+                    {
+                        select_authored_entity(&mut self.editor, Some(&id), false)?;
+                    }
+                    self.editor.entities.reveal_trigger_events();
+                    Ok(())
+                }),
+                None => self.open_tool(Panel::SceneSettings),
+            },
         };
         if let Err(error) = result {
             self.editor.error = Some(format!("{}: {error:#}", destination.label()));
@@ -421,144 +406,4 @@ impl EditorApp {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::editor::Editor;
-    use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
-    use zeph_render::editing::EditSession;
-
-    #[test]
-    fn workflow_help_searches_bundled_topics_and_opens_the_matching_tool() {
-        assert!(TOPICS.iter().all(|topic| !topic.summary().is_empty()));
-        assert!(TOPICS.iter().any(|topic| topic.matches("fullscreen menu")));
-        assert!(TOPICS.iter().any(|topic| topic.matches("hot reload")));
-        assert!(TOPICS.iter().any(|topic| topic.matches("third person")));
-        assert!(TOPICS[0].summary().contains("File > Close Project"));
-        assert!(TOPICS.iter().all(|topic| !topic.summary().contains('→')));
-
-        for (query, expected) in [
-            ("WaSd movement", Destination::InputMap),
-            ("KeYboard shortcuts", Destination::Shortcuts),
-        ] {
-            check_workflow_destination(query, expected);
-        }
-    }
-
-    fn check_workflow_destination(query: &str, expected: Destination) {
-        let context = egui::Context::default();
-        let mut help = Help::default();
-        let mut destination = None;
-        let mut frame = |events, project_open| {
-            context.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 620.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    if Help::shortcut(ui) {
-                        help.open(ui.ctx());
-                    }
-                    destination = help.show(ui.ctx(), project_open, false, std::iter::empty());
-                },
-            )
-        };
-        let key = Event::Key {
-            key: Key::F1,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        };
-        frame(vec![key], true);
-        frame(vec![], true);
-        let open_label = expected.label();
-        let find_open = |output: &egui::FullOutput| {
-            output
-                .shapes
-                .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) if text.galley.text() == open_label => {
-                        Some(text.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-        };
-        let projects = frame(vec![Event::Text(query.into())], false);
-        assert!(find_open(&projects).is_none());
-        frame(vec![], true);
-        let editor = frame(vec![], true);
-        let pos = find_open(&editor).expect("search offers the destination in a project");
-        let button = |pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        frame(vec![Event::PointerMoved(pos), button(true)], true);
-        frame(vec![button(false)], true);
-        assert_eq!(destination, Some(expected));
-        assert!(!help.is_open());
-    }
-
-    #[test]
-    fn workflow_help_finds_and_reopens_a_hidden_dock() -> anyhow::Result<()> {
-        let session = EditSession::read_manifest(
-            &br#"{
-                "version":1,"title":"Docks","default_scene":"main",
-                "scenes":[{"id":"main","title":"Main","background":[0,0,0],
-                "geometry":{"type":"entities","entities":[]}}]
-            }"#[..],
-        )?;
-        let root = tempfile::tempdir()?;
-        let editor = Editor::from_session(session, root.path(), None);
-        let mut app = EditorApp::from_editor(editor, root.path(), None);
-        app.set_panel_visible(Panel::Inspector, false)?;
-        let context = egui::Context::default();
-        app.help.open(&context);
-
-        let find_open = |output: &egui::FullOutput| {
-            output
-                .shapes
-                .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) if text.galley.text() == "Open Inspector" => {
-                        Some(text.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-        };
-        let mut frame = |events, launcher| {
-            context.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 620.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    if launcher {
-                        app.help.show_projects(ui.ctx());
-                    } else {
-                        app.show_help(ui.ctx());
-                    }
-                },
-            )
-        };
-        frame(vec![], true);
-        frame(vec![], true);
-        assert!(find_open(&frame(vec![Event::Text("Inspector".into())], true)).is_none());
-        frame(vec![], false);
-        let pos = find_open(&frame(vec![], false)).expect("search offers the Inspector dock");
-        let button = |pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        frame(vec![Event::PointerMoved(pos), button(true)], false);
-        frame(vec![button(false)], false);
-        assert!(app.layout.panel_active(Panel::Inspector));
-        assert!(!app.help.is_open());
-        Ok(())
-    }
-}
+mod tests;

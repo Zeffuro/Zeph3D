@@ -51,6 +51,7 @@ impl StagedTree {
             }
         }
         // Linking changes Unix ctime, including for any aliases already visited.
+        #[cfg(unix)]
         for (relative, entry) in &mut original {
             if matches!(entry, Entry::File(_)) && !replacements.contains(relative) {
                 let source = live.join(relative);
@@ -152,6 +153,9 @@ mod tests {
         for name in ["mesh/first.zasset", "mesh/second.zasset", "other.txt"] {
             fs::write(live.join(name), b"prior")?;
         }
+        let retained = live.join("other.txt");
+        let alias = live.join("retained-alias.txt");
+        fs::hard_link(&retained, &alias)?;
         let progress = JobProgress::default();
         let replacements =
             BTreeSet::from(["mesh/first.zasset".into(), "mesh/second.zasset".into()]);
@@ -168,14 +172,30 @@ mod tests {
         for name in &replacements {
             assert_eq!(fs::read(live.join(name))?, b"prior");
         }
+
+        let stage = prepare()?;
+        fs::remove_file(&alias)?;
+        fs::write(&alias, b"concurrent replacement")?;
+        assert!(stage.install(&root, &progress).is_err());
+        for name in &replacements {
+            assert_eq!(fs::read(live.join(name))?, b"prior");
+        }
+        assert_eq!(fs::read(&retained)?, b"prior");
+        assert_eq!(fs::read(&alias)?, b"concurrent replacement");
+        fs::remove_file(&alias)?;
+        fs::hard_link(&retained, &alias)?;
+
         let stage = prepare()?;
         assert_eq!(stage.install(&root, &progress)?, None);
         for name in &replacements {
             assert_eq!(fs::read(live.join(name))?, b"replacement");
         }
-        assert_eq!(fs::read(live.join("other.txt"))?, b"prior");
+        assert_eq!(fs::read(&retained)?, b"prior");
+        assert_eq!(fs::read(&alias)?, b"prior");
         assert_eq!(fs::read(live.join("external.txt"))?, b"external");
         assert_eq!(fs::read_dir(root)?.count(), 1);
+        fs::write(&alias, b"still linked")?;
+        assert_eq!(fs::read(&retained)?, b"still linked");
         Ok(())
     }
 }

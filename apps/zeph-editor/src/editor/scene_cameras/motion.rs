@@ -2,11 +2,13 @@ use anyhow::Result;
 use eframe::egui;
 use zeph_render::{
     CameraFollow, CameraFollowCollision, CameraInterpolation, CameraKey, CameraMotion,
-    CameraOffsetSpace, CameraPath, CameraPose, EditorCamera, Scene, SceneCamera,
+    CameraOffsetSpace, CameraPath, CameraPose, EditorCamera, EditorProjection, Scene, SceneCamera,
 };
 
 use super::{Change, lens};
 use crate::editor::Editor;
+
+mod timeline;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -86,6 +88,12 @@ impl Editor {
     }
 }
 
+pub(super) fn available(scene: &Scene, view: &SceneCamera) -> bool {
+    scene.supports_authored_cameras()
+        || (scene.supports_shot_paths()
+            && scene.cameras.shot_views().any(|shot| shot.id == view.id))
+}
+
 pub(super) fn settings(
     ui: &mut egui::Ui,
     scene: &Scene,
@@ -93,9 +101,10 @@ pub(super) fn settings(
     capture: Option<CameraPose>,
     seconds: f64,
 ) -> Response {
-    if !scene.supports_authored_cameras() {
+    if !available(scene, view) {
         return Response::default();
     }
+    let shot = scene.supports_shot_paths();
     let current = scene.cameras.motion(&view.id);
     let authored = Mode::authored(current);
     let mode_id = ui.make_persistent_id("motion-mode");
@@ -111,7 +120,7 @@ pub(super) fn settings(
             .selected_text(mode.label())
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut mode, Mode::Fixed, Mode::Fixed.label());
-                if scene.entities().is_some() {
+                if !shot && scene.entities().is_some() {
                     ui.selectable_value(&mut mode, Mode::Follow, Mode::Follow.label());
                 }
                 ui.selectable_value(&mut mode, Mode::Path, Mode::Path.label());
@@ -137,12 +146,14 @@ pub(super) fn settings(
             }
         }
         (Mode::Path, Some(CameraMotion::Path(path))) => {
-            let (path, scrub) = path_settings(ui, path, capture, seconds);
+            let (path, scrub) = path_settings(ui, path, capture, seconds, shot);
             response.change = path.map(|path| change(Some(CameraMotion::Path(path))));
             response.scrub = scrub;
         }
         (Mode::Path, _) => {
             if ui.button("Create path").clicked() {
+                let capture = capture
+                    .filter(|pose| !shot || pose.projection == EditorProjection::Perspective);
                 match capture
                     .map_or_else(|| view.authored_camera(scene).map(EditorCamera::pose), Ok)
                 {
@@ -344,14 +355,25 @@ fn path_settings(
     path: &CameraPath,
     capture: Option<CameraPose>,
     seconds: f64,
+    shot: bool,
 ) -> (Option<CameraPath>, Option<f64>) {
     let Some(last) = path.keys.last() else {
         return (None, None);
     };
     let mut change = None;
     let mut scrub = None;
+    let key_id = ui.make_persistent_id("path-key");
+    let selected = ui
+        .data(|data| data.get_temp::<KeyDraft>(key_id))
+        .filter(|draft| path.keys.get(draft.index) == Some(&draft.original));
+    let mut selected_index = selected.map_or(0, |draft| draft.index);
     let mut repeat = path.repeat;
-    if ui.checkbox(&mut repeat, "Repeat in Play").changed() {
+    let repeat_label = if shot {
+        "Repeat during shot"
+    } else {
+        "Repeat in Play"
+    };
+    if ui.checkbox(&mut repeat, repeat_label).changed() {
         change = Some(CameraPath {
             repeat,
             ..path.clone()
@@ -364,6 +386,10 @@ fn path_settings(
             .changed()
         {
             scrub = Some(time);
+        }
+        if let Some(index) = timeline::select_key(ui, &path.keys, last.time, selected_index) {
+            selected_index = index;
+            scrub = Some(f64::from(path.keys[index].time));
         }
     }
 
@@ -387,14 +413,20 @@ fn path_settings(
         .keys
         .get(capture_index)
         .is_some_and(|key| key.time == capture_time);
-    let capture_hint = if capture.is_none() {
+    let invalid_projection =
+        shot && capture.is_some_and(|pose| pose.projection != EditorProjection::Perspective);
+    let capture_hint = if invalid_projection {
+        "Switch the editor camera to perspective to capture a shot key."
+    } else if capture.is_none() {
         "Switch to the editor camera to capture a new view."
     } else {
         "The path has reached its key limit."
     };
     if ui
         .add_enabled(
-            capture.is_some() && (replacing || path.keys.len() < CameraPath::MAX_KEYS),
+            !invalid_projection
+                && capture.is_some()
+                && (replacing || path.keys.len() < CameraPath::MAX_KEYS),
             egui::Button::new(if replacing {
                 "Replace key from viewport"
             } else {
@@ -429,11 +461,6 @@ fn path_settings(
         scrub = Some(f64::from(capture_time));
     }
 
-    let key_id = ui.make_persistent_id("path-key");
-    let selected = ui
-        .data(|data| data.get_temp::<KeyDraft>(key_id))
-        .filter(|draft| path.keys.get(draft.index) == Some(&draft.original));
-    let mut selected_index = selected.map_or(0, |draft| draft.index);
     let key_text = |index: usize| format!("{} ({} s)", index + 1, path.keys[index].time);
     egui::ComboBox::from_id_salt("select-key")
         .selected_text(key_text(selected_index))

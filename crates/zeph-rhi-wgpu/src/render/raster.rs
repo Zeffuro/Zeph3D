@@ -235,11 +235,13 @@ impl RenderDevice {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: timing.map(|timing| {
-                if weighted.is_some() || fxaa.is_some() {
-                    timing.pass_start(index)
-                } else {
-                    timing.pass_writes(index)
+            timestamp_writes: timing.and_then(|timing| {
+                let ends_interval = weighted.is_none() && fxaa.is_none();
+                match (frame.radiance_2d.is_some(), ends_interval) {
+                    (false, true) => Some(timing.pass_writes(index)),
+                    (false, false) => Some(timing.pass_start(index)),
+                    (true, true) => Some(timing.pass_end(index)),
+                    (true, false) => None,
                 }
             }),
             ..Default::default()
@@ -412,15 +414,23 @@ impl RenderDevice {
                     unreachable!("normalized overlay texture")
                 }
                 Some(DrawTexture::Sprite(texture)) => {
-                    let pipeline = if alpha == AlphaMode::Blend {
-                        pipelines
-                            .blended_sprite
+                    if frame.radiance_2d.is_some() && !draw.is_screen_overlay() {
+                        let radiance = self
+                            .radiance_2d
                             .as_ref()
-                            .expect("prepared wgpu blended sprite pipeline")
+                            .expect("prepared wgpu 2D radiance sprite pipeline");
+                        pass.set_pipeline(&radiance.sprite);
+                        pass.set_bind_group(1, radiance.sprite_group(), &[]);
                     } else {
-                        &pipelines.textured
-                    };
-                    pass.set_pipeline(pipeline);
+                        pass.set_pipeline(if alpha == AlphaMode::Blend {
+                            pipelines
+                                .blended_sprite
+                                .as_ref()
+                                .expect("prepared wgpu blended sprite pipeline")
+                        } else {
+                            &pipelines.textured
+                        });
+                    }
                     pass.set_bind_group(
                         TEXTURE_SET,
                         self.draw_texture(texture, draw.sprite_sampler()),

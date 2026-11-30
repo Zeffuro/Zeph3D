@@ -7,7 +7,11 @@ use std::{
 
 use anyhow::Result;
 
-use super::{AssetBrowser, tests::asset_fixture};
+use super::{
+    AssetBrowser, Outcome,
+    tests::asset_fixture,
+    watch::{Changes, Signal},
+};
 
 fn until(browser: &mut AssetBrowser, ready: impl Fn(&AssetBrowser) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -71,5 +75,125 @@ fn native_notifications_rearm_new_folders_and_replace_cached_content() -> Result
             .find(Path::new("source/example.bin"))
             .is_none()
     });
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn source_notifications_survive_the_cooked_directory_exchange() -> Result<()> {
+    let (_fixture, project) = asset_fixture()?;
+    let root = project.path().canonicalize()?;
+    let assets = root.join("assets");
+    let stage = root.join(".publish/assets");
+    let before = Path::new("source/nested/before.bin");
+    let after = Path::new("source/nested/after.bin");
+    fs::create_dir_all(root.join("source/nested"))?;
+    fs::create_dir_all(&assets)?;
+    fs::create_dir_all(&stage)?;
+    fs::write(root.join(before), b"old")?;
+    fs::write(root.join(after), b"old")?;
+    fs::write(assets.join("old.txt"), b"original")?;
+    fs::write(stage.join("new.txt"), b"replacement")?;
+
+    let mut browser = AssetBrowser::watched(&root, None);
+    until(&mut browser, |browser| browser.scan_generation == 1);
+    let signal = Signal::new(None);
+    browser.signal = Some(signal.clone());
+    browser.watcher.as_mut().unwrap().pause_cooked();
+    browser.refresh()?;
+    until(&mut browser, |browser| browser.scan_generation == 2);
+    assert!(browser.watcher.as_ref().unwrap().active());
+
+    browser.watcher.as_mut().unwrap().pause_cooked();
+    let mut observed = Changes::default();
+    let mut edit_source = |relative: &Path| -> Result<()> {
+        let path = root.join(relative);
+        let modified = fs::metadata(&path)?.modified()?;
+        fs::write(&path, b"new")?;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_times(FileTimes::new().set_modified(modified))?;
+        assert_eq!(fs::metadata(&path)?.modified()?, modified);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !observed.invalidates(relative) {
+            if let Some(changes) = signal.take(false) {
+                observed.combine(changes);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing source event for {relative:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    };
+    edit_source(before)?;
+    zeph_fs::exchange_directories(&stage, &assets, &root.join(".publish/exchange"))?;
+    edit_source(after)?;
+    assert_eq!(fs::read(assets.join("new.txt"))?, b"replacement");
+    assert!(!observed.invalidates(Path::new("source/unrelated.bin")));
+
+    signal.queue(observed);
+    browser.refresh_reimport_index()?;
+    until(&mut browser, |browser| browser.scan_generation == 3);
+    for path in [before, after] {
+        let file = &browser.index.files[browser.index.find(path).unwrap()];
+        assert_eq!(file.hash, Some(zeph_asset::content_hash(b"new")));
+    }
+    assert!(browser.watcher.as_ref().unwrap().active());
+    Ok(())
+}
+
+#[test]
+fn reimport_rearm_acknowledges_pending_events_only_after_a_successful_scan() -> Result<()> {
+    let (_fixture, root) = asset_fixture()?;
+    let mut browser = AssetBrowser::new(root.path());
+    until(&mut browser, |browser| browser.scan_generation == 1);
+    let signal = Signal::new(None);
+    browser.signal = Some(signal.clone());
+    let before = Path::new("source/before.bin");
+    let during = Path::new("source/during.bin");
+
+    signal.queue(Changes::source(before));
+    browser.refresh_reimport_index()?;
+    assert!(!signal.pending());
+    signal.queue(Changes::source(during));
+    assert!(browser.cancel());
+    until(&mut browser, |browser| !browser.is_busy());
+    assert!(matches!(browser.outcome, Outcome::Cancelled));
+    let events = signal.take(false).expect("cancelled invalidations");
+    assert!(events.invalidates(before) && events.invalidates(during));
+    assert!(!events.invalidates(Path::new("assets/untouched.zasset")));
+
+    browser.root = root.path().join("missing");
+    signal.queue(Changes::source(before));
+    browser.refresh_reimport_index()?;
+    until(&mut browser, |browser| !browser.is_busy());
+    assert!(matches!(browser.outcome, Outcome::Failed(_)));
+    assert!(
+        signal
+            .take(false)
+            .expect("failed invalidations")
+            .invalidates(before)
+    );
+
+    browser.root = root.path().to_owned();
+    signal.queue(Changes::source(before));
+    browser.refresh_reimport_index()?;
+    assert!(!signal.pending());
+    signal.queue(Changes::source(during));
+    until(&mut browser, |browser| !browser.is_busy());
+    assert_eq!(browser.scan_generation, 2);
+    let events = signal
+        .take(false)
+        .expect("notifications queued during scan");
+    assert!(!events.invalidates(before) && events.invalidates(during));
+
+    signal.queue(Changes::rearm_assets());
+    browser.refresh_reimport_index()?;
+    browser.finish_reimport_scan(true, true);
+    assert!(signal.take(false).expect("missed watcher rearm").rearm);
+    until(&mut browser, |browser| !browser.is_busy());
     Ok(())
 }

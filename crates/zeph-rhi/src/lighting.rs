@@ -29,7 +29,7 @@ pub use inputs::LightingInputs;
 pub use local_shadow::*;
 pub use local_shadow_cache::{LocalShadowCache, LocalShadowUpdate};
 
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub struct LightingVertex {
     pub position: [f32; 3],
@@ -216,9 +216,14 @@ pub struct LightingFrame<'a> {
     pub vertices: &'a [LightingVertex],
     pub uniforms: LightingUniforms,
     pub environment: Option<crate::TextureHandle>,
+    pub radiance_3d: Option<&'a std::sync::Arc<crate::radiance_3d::Plan>>,
 }
 
 impl LightingFrame<'_> {
+    pub fn uses_3d_radiance(&self) -> bool {
+        self.radiance_3d.is_some() && matches!(self.uniforms.settings[2], 0.0 | 3.0 | 7.0 | 8.0)
+    }
+
     pub fn needs_directional_shadow_depth(&self) -> bool {
         self.uniforms.local_light_count[1] == 0
             && (self.uniforms.sun[3] != 0.0 || matches!(self.uniforms.settings[2], 1.0 | 11.0))
@@ -288,6 +293,11 @@ impl LightingFrame<'_> {
         ensure!(
             self.vertices.len() <= MAX_LIGHTING_VERTICES && self.vertices.len().is_multiple_of(3),
             "expected lighting triangles within the submission limit"
+        );
+        ensure!(
+            self.radiance_3d
+                .is_none_or(|plan| plan.flat_vertex_count() as usize == self.vertices.len()),
+            "3D radiance receiver map does not match the flat HDR vertices"
         );
         for vertex in self.vertices {
             let normal_squared = vertex.normal.iter().map(|value| value * value).sum::<f32>();
@@ -421,6 +431,7 @@ mod tests {
             ..Default::default()
         }; 3];
         let mut frame = LightingFrame {
+            radiance_3d: None,
             environment: None,
             vertices: &vertices,
             uniforms: LightingUniforms::zeroed(),
@@ -482,6 +493,7 @@ mod tests {
         uniforms.sun[2] = 1.0;
         uniforms.settings[2] = 6.0;
         let frame = |fog| LightingFrame {
+            radiance_3d: None,
             environment: None,
             vertices: &vertices,
             uniforms: LightingUniforms { fog, ..uniforms },
@@ -586,6 +598,7 @@ mod tests {
         }; 3];
         let validate = |uniforms| {
             LightingFrame {
+                radiance_3d: None,
                 environment: None,
                 vertices: &vertices,
                 uniforms,
@@ -658,6 +671,7 @@ mod tests {
         uniforms.sun[2] = 1.0;
         uniforms.bloom[1] = 1.0;
         let mut frame = LightingFrame {
+            radiance_3d: None,
             environment: None,
             vertices: &vertices,
             uniforms,

@@ -28,12 +28,14 @@ impl Editor {
                 [file] => file.path.as_deref().is_none_or(is_model_source),
                 _ => false,
             });
-            let label = if self.assets.is_busy() {
+            let label = if self.assets.is_busy() && target.wayland_generation.is_none() {
                 "Wait for the current asset job"
             } else if !self.can_place_asset() {
                 "Open an editable 3D scene to place a model"
             } else if !model {
                 "Drop one glTF or GLB model"
+            } else if self.assets.is_busy() {
+                "Release to queue model placement"
             } else {
                 "Release to import and place"
             };
@@ -61,12 +63,13 @@ impl Editor {
         let (point, _) = self
             .asset_drop_position(response.rect, target.point)
             .context("No placement point under the cursor")?;
-        self.assets.start_placement_intake(
+        self.assets.submit_placement_file_drop(
             path,
             ImportPlacement {
                 document,
                 scene: self.selected.clone(),
                 revision: self.session.revision(),
+                wayland_generation: target.wayland_generation,
                 destination: ImportDestination::Model { point },
             },
         )?;
@@ -109,17 +112,47 @@ impl Editor {
 
     pub(in crate::editor) fn poll_assets(&mut self) -> bool {
         self.assets.poll();
+        self.poll_cooked_refresh();
+        let mut revealed_image = false;
         match self.assets.take_imported_placement() {
-            Some(Ok((placement, asset))) => match self.finish_imported_drop(placement, &asset) {
-                Ok(image) => return image,
-                Err(error) => {
-                    self.error = Some(format!("{} imported. {error:#}", asset.id));
+            Some(Ok((placement, asset))) => {
+                let before = placement.revision;
+                match self.finish_imported_drop(placement, &asset) {
+                    Ok(image) => {
+                        revealed_image = image;
+                        if let Some(document) = &self.document {
+                            self.assets.advance_queued_drop_revision(
+                                document.path(),
+                                &self.selected,
+                                before,
+                                self.session.revision(),
+                            );
+                        }
+                    }
+                    Err(error) => self.error = Some(format!("{} imported. {error:#}", asset.id)),
                 }
-            },
+            }
             Some(Err(error)) => self.error = Some(format!("Import and place: {error}")),
             None => {}
         }
-        false
+        let destination_ready =
+            self.assets
+                .next_queued_placement()
+                .is_none_or(|target| match &target.destination {
+                    ImportDestination::Model { .. } => self.can_place_asset(),
+                    ImportDestination::UiImage {
+                        document, layer, ..
+                    } => self.can_finish_canvas_image_drop(document, *layer),
+                });
+        if let Err(error) = self.assets.start_queued_file_drop(
+            self.document.as_ref().map(|document| document.path()),
+            &self.selected,
+            self.session.revision(),
+            destination_ready,
+        ) {
+            self.error = Some(format!("File drop: {error:#}"));
+        }
+        revealed_image
     }
 
     pub(in crate::editor) fn finish_imported_drop(
@@ -137,7 +170,10 @@ impl Editor {
             self.document.as_ref().is_some_and(
                 |doc| doc.path() == target.document && doc.root() == asset.project_root
             ) && self.selected == target.scene
-                && self.session.revision() == target.revision,
+                && self.session.revision() == target.revision
+                && self
+                    .assets
+                    .matches_file_drop_generation(target.wayland_generation),
             context_changed
         );
         match target.destination {
@@ -212,6 +248,7 @@ mod tests {
             document: document_path.clone(),
             scene: "main".into(),
             revision,
+            wayland_generation: None,
             destination: ImportDestination::Model { point },
         };
         editor.select("other".into());

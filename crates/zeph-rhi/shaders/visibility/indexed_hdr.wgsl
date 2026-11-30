@@ -12,8 +12,44 @@ fn indexed_hdr_surface(
         lighting.camera_matrix * vec4f(world, 1.0), world, input.color * tint,
         input.normal_roughness, vec3f(input.surface.w, mode, input.surface.x),
         input.uv, input.tangent, input.emissive_occlusion, input.surface.yz,
-        input.metal_normal_uv, input.occlusion_emissive_uv,
+        input.metal_normal_uv, input.occlusion_emissive_uv, vec3f(0.0), vec3f(0.0),
     );
+}
+
+@group(0) @binding(4) var<storage, read> indexed_radiance_vertices: array<vec4u>;
+
+fn indexed_radiance_mix(hash: u32, word: u32) -> u32 {
+    return (hash ^ word) * 0x85ebca6bu;
+}
+
+fn indexed_hdr_radiance(surface: HdrMaterialVertex, center: vec4f, index: u32) -> HdrMaterialVertex {
+    let key = select(bitcast<vec4u>(center), vec4u(0), center == vec4f(0.0));
+    var hash = indexed_radiance_mix(0x9e3779b9u, key.x);
+    hash = indexed_radiance_mix(hash, key.y);
+    hash = indexed_radiance_mix(hash, key.z);
+    hash = indexed_radiance_mix(hash, key.w);
+    hash = indexed_radiance_mix(hash, index);
+    let header = indexed_radiance_vertices[arrayLength(&indexed_radiance_vertices) - 1u];
+    var slot = (hash ^ (hash >> 16u)) & header.y;
+    for (var probe = 0u; probe < header.z; probe++) {
+        let row = header.x + 2u * slot;
+        let values = indexed_radiance_vertices[row + 1u];
+        if values.x == 0xffffffffu {
+            break;
+        }
+        if values.x == index && all(indexed_radiance_vertices[row] == key) {
+            let front = bitcast<vec4f>(indexed_radiance_vertices[values.y]).rgb;
+            let back = bitcast<vec4f>(indexed_radiance_vertices[values.y + 1u]).rgb;
+            return HdrMaterialVertex(
+                surface.clip, surface.position, surface.color, surface.normal_roughness,
+                surface.flags_metallic, surface.uv, surface.tangent, surface.emissive_occlusion,
+                surface.scale_cutoff, surface.metal_normal_uv, surface.occlusion_emissive_uv,
+                front, back,
+            );
+        }
+        slot = (slot + 1u) & header.y;
+    }
+    return surface;
 }
 
 fn indexed_hdr_shadow(
@@ -41,6 +77,22 @@ fn vs_hdr_indexed_mask(
 }
 
 @vertex
+fn vs_hdr_indexed_radiance(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f,
+    @builtin(vertex_index) index: u32,
+) -> HdrMaterialVertex {
+    return indexed_hdr_radiance(indexed_hdr_material(input, center, tint, false), center, index);
+}
+
+@vertex
+fn vs_hdr_indexed_radiance_mask(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f,
+    @builtin(vertex_index) index: u32,
+) -> HdrMaterialVertex {
+    return indexed_hdr_radiance(indexed_hdr_material(input, center, tint, true), center, index);
+}
+
+@vertex
 fn vs_hdr_indexed_blend(
     input: VisibilityMaterialInput, @location(9) center_half_size: vec4f, @location(10) tint: vec4f,
 ) -> HdrMaterialVertex {
@@ -50,7 +102,8 @@ fn vs_hdr_indexed_blend(
 fn hdr_shade_solid(vertex: HdrMaterialVertex, front: bool, ambient: f32) -> vec4f {
     let normal = hdr_normal_direction(vertex, front) * unit(vertex.normal_roughness.xyz);
     let albedo = vec4f(vertex.color.rgb, vertex.flags_metallic.z);
-    let surface = LitVertex(vertex.clip, vertex.position, normal, albedo, vertex.normal_roughness.w - 1.0, 0.0);
+    let radiance = select(vertex.radiance_front, vertex.radiance_back, hdr_normal_direction(vertex, front) < 0.0);
+    let surface = LitVertex(vertex.clip, vertex.position, normal, albedo, vertex.normal_roughness.w - 1.0, 0.0, radiance);
     let color = shade_surface(surface, ambient, 1.0, vertex.emissive_occlusion.rgb, normal);
     return vec4f(color.rgb, 1.0);
 }

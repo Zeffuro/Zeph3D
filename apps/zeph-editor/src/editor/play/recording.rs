@@ -91,7 +91,7 @@ impl Editor {
                 .session
                 .project()
                 .scene_index(Some(&self.selected))
-                .is_ok_and(|index| self.session.project().scenes[index].supports_replay());
+                .is_ok_and(|index| self.session.project().scene_may_support_replay(index));
         if let Some(session) = session.filter(|session| session.recording.is_some()) {
             if let Some(error) = session
                 .recording

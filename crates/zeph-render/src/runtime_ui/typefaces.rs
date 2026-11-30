@@ -11,9 +11,9 @@ use zeph_ui::Document;
 use crate::Project;
 
 pub(crate) struct LoadedTypeface {
-    pub layout: Typeface,
+    pub layout: Arc<Typeface>,
     pub atlas: Texture,
-    hash: ContentHash,
+    pub(crate) hash: ContentHash,
 }
 
 impl std::fmt::Debug for LoadedTypeface {
@@ -39,34 +39,40 @@ impl Project {
         let mut typefaces = HashMap::new();
         for id in ids {
             if let Entry::Vacant(slot) = typefaces.entry(id.clone()) {
-                let path = directory
-                    .require(id)
-                    .with_context(|| format!("UI typeface {id}"))?;
-                let bytes = read_file(&path)?;
-                let asset = Asset::decode(&bytes).with_context(|| format!("UI typeface {id}"))?;
-                ensure!(asset.id == *id, "UI typeface {id} contains {}", asset.id);
-                let loaded = if let Some(known) = self.ui_typefaces.get(id) {
-                    ensure!(
-                        known.hash == asset.hash,
-                        "UI typeface {id} changed on disk. Reopen the project to use the new font"
-                    );
-                    Arc::clone(known)
-                } else {
-                    let FontAsset { source, atlas } = FontAsset::decode(&asset)?;
-                    let layout = Typeface::from_bytes(source)?;
-                    ensure!(
-                        atlas.dimensions() == layout.dimensions(),
-                        "UI typeface {id} atlas dimensions do not match its font data"
-                    );
-                    Arc::new(LoadedTypeface {
-                        layout,
-                        atlas,
-                        hash: asset.hash,
-                    })
-                };
-                slot.insert(loaded);
+                slot.insert(read_typeface(directory, id, self.ui_typefaces.get(id))?);
             }
         }
         Ok(typefaces)
     }
+}
+
+pub(crate) fn read_typeface(
+    directory: &CookedAssetDir,
+    id: &AssetId,
+    known: Option<&Arc<LoadedTypeface>>,
+) -> Result<Arc<LoadedTypeface>> {
+    let path = directory
+        .require(id)
+        .with_context(|| format!("UI typeface {id}"))?;
+    let bytes = read_file(&path)?;
+    let asset = Asset::decode(&bytes).with_context(|| format!("UI typeface {id}"))?;
+    ensure!(asset.id == *id, "UI typeface {id} contains {}", asset.id);
+    if let Some(known) = known {
+        ensure!(
+            known.hash == asset.hash,
+            "UI typeface {id} changed on disk. Reopen the project to use the new font"
+        );
+        return Ok(Arc::clone(known));
+    }
+    let FontAsset { source, atlas } = FontAsset::decode(&asset)?;
+    let layout = Typeface::from_bytes(source)?;
+    ensure!(
+        atlas.dimensions() == layout.dimensions(),
+        "UI typeface {id} atlas dimensions do not match its font data"
+    );
+    Ok(Arc::new(LoadedTypeface {
+        layout: Arc::new(layout),
+        atlas,
+        hash: asset.hash,
+    }))
 }

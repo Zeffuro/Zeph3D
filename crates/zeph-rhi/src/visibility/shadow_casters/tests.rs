@@ -172,6 +172,7 @@ fn fixed_light_updates_tiles_when_the_receiver_moves() -> anyhow::Result<()> {
         instance([18.0, 15.0, -6.0], 0.1),
     ])?;
     let mut lighting = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: cascaded_uniforms(),
@@ -257,6 +258,7 @@ fn moving_slots_refit_the_tree_and_upload_current_casters() -> anyhow::Result<()
     let base = ResidentVisibilityInstances::new_moving(instances.clone())?;
     let mut casters = IndexedShadowCasters::default();
     let mut frame = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -314,6 +316,7 @@ fn fresh_grouped_casters_refit_one_bound_and_rebuild_after_regrouping() -> anyho
         ResidentVisibilityInstances::new_authored_groups(vec![first.to_vec(), second.to_vec()])
     };
     let mut lighting = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -411,6 +414,7 @@ fn local_shadow_groups_follow_membership_and_layout_during_motion() -> anyhow::R
         vec![instance([0.5, 0.0, 0.5], 0.1)],
     ])?;
     let mut lighting = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -467,6 +471,7 @@ fn local_seed_partitions_all_resident_and_restores_empty_moving_faces() -> anyho
         [1],
     )?;
     let mut lighting = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -523,6 +528,7 @@ fn inactive_slots_invalidate_live_depth_and_preserve_static_local_depth() -> any
     let clip = translated(0.0);
     let view = VisibilityView::new(clip)?;
     let mut lighting = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -538,6 +544,7 @@ fn inactive_slots_invalidate_live_depth_and_preserve_static_local_depth() -> any
         material_uvs: &[],
         draws: &[],
         lighting: Some(lighting),
+        radiance_2d: None,
         visibility: Some(VisibilityFrame::with_mesh(view, &mesh, resident)),
     };
     let mut cache = LocalShadowCache::default();
@@ -615,6 +622,7 @@ fn tile_revisions_follow_selection_resident_and_effect_changes() -> anyhow::Resu
     ];
     let resident = ResidentVisibilityInstances::new(instances.clone())?;
     let mut frame = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -675,6 +683,7 @@ fn zero_sun_suspends_directional_tiles_until_lighting_or_debug_needs_them() -> a
     let resident =
         ResidentVisibilityInstances::new_moving_authored_groups(vec![vec![in_light, outside]])?;
     let mut frame = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),

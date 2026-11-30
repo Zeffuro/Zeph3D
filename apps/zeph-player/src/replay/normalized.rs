@@ -60,6 +60,52 @@ mod tests {
     }
 
     #[test]
+    fn the_first_physical_press_reaches_the_startup_menu() -> Result<()> {
+        let project = Project::read_manifest(
+            serde_json::to_vec(&json!({
+                "version": 1, "title": "Menu replay", "default_scene": "input",
+                "scenes": [{
+                    "id": "input", "title": "Input", "background": [0, 0, 0],
+                    "geometry": {"type": "input_workshop"},
+                    "runtime_ui": {"document": "ui/menu", "font": "texture/canvas-font"}
+                }],
+                "runtime_ui_overrides": {"ui/menu": {
+                    "schema_version": 3, "startup_layer": "title",
+                    "layers": [{"layer": "title"}, {"layer": "inventory"}],
+                    "nodes": [{"id": 1, "layer": "title", "menu_action": "open_inventory",
+                               "text": "Inventory", "layout": {"size": [160, 32]},
+                               "kind": {"type": "button", "intent": {"open_page": {"page": "inventory"}}}}]
+                }},
+                "input_bindings": {"named_actions": ["open_inventory"], "bindings": [{
+                    "action": {"named": "open_inventory"}, "context": "menu",
+                    "control": {"keyboard": "g"}
+                }]}
+            }))?
+            .as_slice(),
+        )?;
+        let raw = serde_json::to_vec(&json!({"ticks": 1, "events": [{
+            "tick": 0, "event": {"type": "button", "device": {"kind": "keyboard", "id": 0},
+                                "control": {"keyboard": "g"}, "pressed": true}
+        }]}))?;
+        let mut scene = SceneRenderer::new(&project, 0)?;
+        let menu = scene.menu_mut().context("missing startup menu")?;
+        menu.layout(DIMENSIONS, [0.0; 4])?;
+        assert_eq!(menu.snapshot().layer, zeph_ui::Layer::named("title")?);
+        let mut recorder = Recorder::new(&project, &scene, 0, 1, None)?;
+        Replay::parse(&raw)?.run(&project, &mut scene, Some(&mut recorder))?;
+        let inventory = zeph_ui::Layer::named("inventory")?;
+        assert_eq!(scene.menu().unwrap().snapshot().layer, inventory);
+
+        let mut copy = SceneRenderer::new(&project, 0)?;
+        copy.menu_mut()
+            .context("missing replay startup menu")?
+            .layout(DIMENSIONS, [0.0; 4])?;
+        recorder.finish().run(&project, 0, &mut copy, DIMENSIONS)?;
+        assert_eq!(copy.menu().unwrap().snapshot().layer, inventory);
+        Ok(())
+    }
+
+    #[test]
     fn action_recordings_reject_unknown_schemas_duplicate_actions_and_duplicate_ticks() -> Result<()>
     {
         let project = project(None)?;

@@ -74,6 +74,7 @@ fn native_sprite_blend_respects_depth_and_antialiasing() -> Result<()> {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     let pixel = |image: &[u8], x: usize, y: usize| image.as_chunks::<4>().0[y * 64 + x];

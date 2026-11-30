@@ -31,6 +31,7 @@ pub enum LightingStage {
     Cull,
     Shadow,
     LocalShadow,
+    Radiance3d,
     Shade,
     WeightedAccumulation,
     WeightedResolve,
@@ -55,6 +56,7 @@ pub enum LightingStage {
 pub enum LightingResource {
     Shadow,
     LocalShadow,
+    RadianceVertices,
     Hdr,
     MultisampledHdr,
     Weighted(WeightedResource),
@@ -175,6 +177,12 @@ pub fn lighting_steps_for_temporal_mode(
 }
 
 impl LightingPlan {
+    pub fn uses_radiance_3d(&self) -> bool {
+        self.passes
+            .iter()
+            .any(|&(_, stage)| stage == LightingStage::Radiance3d)
+    }
+
     pub fn graph(&self) -> &CompiledGraph {
         &self.compiled
     }
@@ -298,6 +306,7 @@ pub fn lighting_plan(
             ao,
             local_shadows,
             opaque_ao_depth: false,
+            radiance_3d: false,
         },
         mode,
         LightingInputs::default(),
@@ -379,6 +388,7 @@ fn lighting_frame_plan(
             ao,
             local_shadows: lighting.uses_local_shadows(),
             opaque_ao_depth,
+            radiance_3d: frame.uses_3d_radiance(),
         },
         mode,
         LightingInputs::for_frame(frame, temporal),
@@ -410,6 +420,7 @@ pub fn lighting_motion_plan(
             ao: lighting.uses_ao(),
             local_shadows: lighting.uses_local_shadows(),
             opaque_ao_depth: false,
+            radiance_3d: false,
         },
         mode,
         LightingInputs::for_frame(frame, Some(temporal)),
@@ -424,6 +435,7 @@ struct LightingEffects {
     ao: bool,
     local_shadows: bool,
     opaque_ao_depth: bool,
+    radiance_3d: bool,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -439,6 +451,7 @@ fn cached_plan(
         ao,
         local_shadows,
         opaque_ao_depth,
+        radiance_3d,
     }: LightingEffects,
     mode: LightingTemporal,
     inputs: LightingInputs,
@@ -452,6 +465,7 @@ fn cached_plan(
     const INDEXED: usize = BASE * LightingInputs::INDEXED_VARIANTS * VisibilityInputs::VARIANTS;
     const EXTRA: usize = IndexedShadowInputs::VARIANTS * 6;
     type Slot = OnceLock<Box<LightingPlan>>;
+    type RadiancePlanKey = (OpaqueAoDepthKey, bool, bool);
     static STREAM_PLANS: [Slot; STREAM_VARIANTS] = [const { OnceLock::new() }; STREAM_VARIANTS];
     static INDEXED_PLANS: [Slot; INDEXED] = [const { OnceLock::new() }; INDEXED];
     static EXTRA_PLANS: [OnceLock<Box<[Slot]>>; INDEXED] = [const { OnceLock::new() }; INDEXED];
@@ -460,6 +474,8 @@ fn cached_plan(
     static OPAQUE_AO_DEPTH_PLANS: OnceLock<
         Mutex<HashMap<OpaqueAoDepthKey, &'static LightingPlan>>,
     > = OnceLock::new();
+    static RADIANCE_PLANS: OnceLock<Mutex<HashMap<RadiancePlanKey, &'static LightingPlan>>> =
+        OnceLock::new();
     let temporal = mode != LightingTemporal::Off;
     debug_assert!(aa == RasterAa::Off || !temporal);
     debug_assert!(
@@ -626,6 +642,23 @@ fn cached_plan(
             resources.push((motion, LightingResource::IndexedMotion));
         }
         let mut shade_reads = buffers.reads(LightingStage::Shade, mode);
+        if radiance_3d {
+            let vertices =
+                graph.import_resource("3D radiance vertex lighting", ResourceKind::Buffer, None);
+            let pass = graph.add_pass(
+                "resolve 3D radiance",
+                &[],
+                &[(vertices, Usage::StorageWrite)],
+            );
+            resources.push((vertices, LightingResource::RadianceVertices));
+            passes.push((pass, LightingStage::Radiance3d));
+            let usage = if indexed == IndexedFrameInputs::default() {
+                Usage::Vertex
+            } else {
+                Usage::StorageRead
+            };
+            shade_reads.push((vertices, usage));
+        }
         shade_reads.extend_from_slice(&shade_inputs);
         let shade_pass = graph.add_pass("shade in linear HDR", &shade_reads, &shade_outputs);
         if motion.is_some() {
@@ -804,7 +837,14 @@ fn cached_plan(
     };
     if indexed == IndexedFrameInputs::default() {
         let stream_key = base + BASE * inputs.index();
-        return if opaque_ao_depth {
+        return if radiance_3d {
+            RADIANCE_PLANS
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .entry((OpaqueAoDepthKey::Stream(stream_key), opaque_ao_depth, false))
+                .or_insert_with(|| Box::leak(build()))
+        } else if opaque_ao_depth {
             opaque_ao_depth_plan(OpaqueAoDepthKey::Stream(stream_key))
         } else {
             STREAM_PLANS[stream_key].get_or_init(build)
@@ -814,6 +854,18 @@ fn cached_plan(
         * (LightingInputs::INDEXED_VARIANTS * indexed.camera.index() + inputs.indexed_key())
         + base;
     let extra = indexed.shadows.key() * 6 + indexed.blend_key() + EXTRA * inputs.indexed_flat_key();
+    if radiance_3d {
+        return RADIANCE_PLANS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .entry((
+                OpaqueAoDepthKey::Indexed(camera_key, extra),
+                opaque_ao_depth,
+                indexed.ray_shadows,
+            ))
+            .or_insert_with(|| Box::leak(build()));
+    }
     if opaque_ao_depth {
         return opaque_ao_depth_plan(OpaqueAoDepthKey::Indexed(camera_key, extra));
     }

@@ -4,12 +4,12 @@ use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use gltf::{Semantic, json::accessor::Type, mesh::Mode};
 use zeph_asset::{
-    AssetId, AssetKind, CookedAssetDir, MAX_FILE_BYTES, Mesh, MeshPrimitive, MeshSidedness,
-    MeshVertex, encode,
+    AssetId, AssetKind, MAX_FILE_BYTES, Mesh, MeshPrimitive, MeshSidedness, MeshVertex, encode,
 };
 
 use crate::{
     gltf_material::{MaterialCooker, PrimitiveMaterial},
+    gltf_shared_texture::SharedTextures,
     gltf_source::SourceDocument,
     gltf_uv::UvSelection,
     preflight::{self, AccessorKind},
@@ -27,8 +27,14 @@ pub fn cook_with_lods(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
     cook_internal(path, id, true, None)
 }
 
-pub fn cook_shared(path: &Path, id: &AssetId, generate_lods: bool, root: &Path) -> Result<Vec<u8>> {
-    let shared = CookedAssetDir::open(root)?;
+pub fn cook_shared(
+    path: &Path,
+    id: &AssetId,
+    generate_lods: bool,
+    root: &Path,
+    cache: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let shared = SharedTextures::open(root, cache)?;
     cook_internal(path, id, generate_lods, Some(&shared))
 }
 
@@ -36,7 +42,7 @@ fn cook_internal(
     path: &Path,
     id: &AssetId,
     generate_lods: bool,
-    shared: Option<&CookedAssetDir>,
+    shared: Option<&SharedTextures>,
 ) -> Result<Vec<u8>> {
     let mut source = crate::gltf_source::load(path, id)?;
     let mesh = import_scene(&mut source, shared)?;
@@ -54,7 +60,7 @@ fn cook_internal(
     )
 }
 
-fn import_scene(source: &mut SourceDocument, shared: Option<&CookedAssetDir>) -> Result<Mesh> {
+fn import_scene(source: &mut SourceDocument, shared: Option<&SharedTextures>) -> Result<Mesh> {
     let model = &source.model;
     let scene = model
         .default_scene()

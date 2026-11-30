@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     path::{Path, PathBuf},
 };
 
@@ -15,7 +15,10 @@ use super::{
     watch::Changes,
 };
 
+mod batch;
 mod tree;
+
+pub(super) use batch::{ChangedPlan, plan_changed, stage_changed};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,12 +31,16 @@ pub(in crate::editor) struct ReimportRequest {
 impl ReimportRequest {
     pub fn validate(&self) -> Result<()> {
         source::validate_source_path(&self.source)?;
-        ensure!(
-            self.cooker.as_ref().is_none_or(|path| path.is_absolute()),
-            "The cooker executable path must be absolute"
-        );
-        Ok(())
+        validate_cooker(self.cooker.as_deref())
     }
+}
+
+fn validate_cooker(cooker: Option<&Path>) -> Result<()> {
+    ensure!(
+        cooker.is_none_or(Path::is_absolute),
+        "The cooker executable path must be absolute"
+    );
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -88,7 +95,10 @@ pub(super) struct StagedReimport {
 
 #[derive(Serialize)]
 pub(super) struct ReimportReport {
-    pub source: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<PathBuf>,
     pub assets: Vec<AssetId>,
     pub retained_backup: Option<PathBuf>,
 }
@@ -155,12 +165,45 @@ pub(super) fn stage(
         !candidates.is_empty(),
         "No cooked assets need reimport from this source"
     );
+    stage_candidates(
+        root,
+        &index,
+        candidates,
+        BTreeMap::from([(selected, selected_hash)]),
+        request.cooker,
+        ReimportSources::Single(request.source),
+        progress,
+    )
+}
+
+enum ReimportSources {
+    Single(PathBuf),
+    Batch(Vec<PathBuf>),
+}
+
+fn stage_candidates(
+    root: PathBuf,
+    index: &Index,
+    candidates: Vec<AffectedAsset>,
+    mut inputs: BTreeMap<PathBuf, ContentHash>,
+    cooker: Option<PathBuf>,
+    sources: ReimportSources,
+    progress: &JobProgress,
+) -> Result<StagedReimport> {
     let live_root = root.join("assets");
     let live = CookedAssetDir::open(&live_root)?;
     let mut replacements = BTreeSet::new();
     let mut original = BTreeMap::new();
-    let mut inputs = BTreeMap::from([(selected, selected_hash)]);
     let mut staged = Vec::with_capacity(candidates.len());
+    let share_textures = candidates
+        .iter()
+        .filter(|item| index.files[item.row].kind == BrowserKind::Mesh)
+        .take(2)
+        .count()
+        == 2;
+    let batch = (cooker.is_none() && share_textures)
+        .then(|| import::CookBatch::new(&root))
+        .transpose()?;
     for item in candidates {
         progress.check()?;
         ensure!(
@@ -189,14 +232,15 @@ pub(super) fn stage(
         )?;
         let mesh_lods = kind == BrowserKind::Mesh && !Mesh::decode(&old)?.lods().is_empty();
         let new = import::cook(
-            root.clone(),
+            &root,
             ImportRequest {
                 kind,
                 source: primary,
                 id: item.id.clone(),
-                cooker: request.cooker.clone(),
+                cooker: cooker.clone(),
                 mesh_lods,
             },
+            batch.as_ref(),
             progress,
         )
         .with_context(|| format!("recook {}", item.id))?;
@@ -222,10 +266,11 @@ pub(super) fn stage(
     let staged_root = tree.assets();
     let directory = CookedAssetDir::open(&staged_root)?;
     let mut assets = BTreeMap::new();
+    let mut validated_dependencies = BTreeMap::new();
     for (id, relative, cook) in staged {
         progress.check()?;
         let path = staged_root.join(relative);
-        cook.stage_replacement(&directory, &path)?;
+        cook.stage_replacement(&directory, &path, &mut validated_dependencies)?;
         let bytes = read_file(&path)?;
         assets.insert(id, Asset::decode(&bytes)?.hash);
     }
@@ -241,10 +286,21 @@ pub(super) fn stage(
                 .into_iter()
                 .filter(|dep| dep.kind == DependencyKind::Asset)
             {
-                let bytes = read_file(&directory.require(&dep.id)?)?;
-                let target = Asset::decode(&bytes)?;
+                let hash = match validated_dependencies.entry(dep.id.clone()) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let bytes = read_file(&directory.require(&dep.id)?)?;
+                        let target = Asset::decode(&bytes)?;
+                        ensure!(
+                            target.id == dep.id,
+                            "Cooked dependency {} has the wrong ID",
+                            dep.id
+                        );
+                        *entry.insert(target.hash)
+                    }
+                };
                 ensure!(
-                    target.id == dep.id && target.hash == dep.hash,
+                    hash == dep.hash,
                     "Recook of {id} has a stale dependency on {}",
                     dep.id
                 );
@@ -266,13 +322,18 @@ pub(super) fn stage(
         }
     }
     progress.check()?;
+    let (source, sources) = match sources {
+        ReimportSources::Single(source) => (Some(source), Vec::new()),
+        ReimportSources::Batch(sources) => (None, sources),
+    };
     Ok(StagedReimport {
         root,
         tree,
         inputs,
         original,
         report: ReimportReport {
-            source: request.source,
+            source,
+            sources,
             assets: assets.into_keys().collect(),
             retained_backup: None,
         },

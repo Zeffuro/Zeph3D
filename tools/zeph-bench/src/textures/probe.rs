@@ -51,6 +51,7 @@ pub(super) fn verify(
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     })?;
     let pixels = pixels.as_chunks::<4>().0;

@@ -550,6 +550,10 @@ impl WgpuViewport {
     pub fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>> {
         self.render.upload_textures(uploads)
     }
+
+    pub fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
+        self.render.unload_texture(texture)
+    }
 }
 
 struct Targets {
@@ -658,6 +662,7 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         viewport.draw(frame)?;
@@ -743,6 +748,7 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: None,
+            radiance_2d: None,
             visibility: Some(VisibilityFrame::new(
                 VisibilityView::new(std::array::from_fn(|i| {
                     std::array::from_fn(|j| f32::from(u8::from(i == j)))

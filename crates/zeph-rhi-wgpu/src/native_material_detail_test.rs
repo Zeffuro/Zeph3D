@@ -92,6 +92,7 @@ fn native_detail_maps_apply_each_role_and_reject_stale_handles() -> Result<()> {
                 material_uvs: &[],
                 draws: &draws,
                 lighting: None,
+                radiance_2d: None,
                 visibility: None,
             })?;
             Ok(pixels.as_chunks::<4>().0[8 * extent.width as usize + 8])
@@ -241,6 +242,7 @@ fn native_material_samplers_share_image_and_keep_distinct_filters() -> Result<()
                 texture: Some(texture),
             }],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         })?;
         Ok(pixels.as_chunks::<4>().0[8 * extent.width as usize + 8])

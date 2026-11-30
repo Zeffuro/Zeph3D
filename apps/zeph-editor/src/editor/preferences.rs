@@ -13,7 +13,10 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 
-use super::viewport::ResolutionMode;
+use super::{
+    exporter::{Preset, validate_preset_name},
+    viewport::ResolutionMode,
+};
 
 const FILE: &str = ".zeph-editor-preferences.json";
 const VERSION: u32 = 1;
@@ -69,6 +72,11 @@ pub(super) struct Values {
     pub appearance: super::appearance::Settings,
     #[serde(deserialize_with = "unique_map")]
     pub enabled_extensions: BTreeMap<String, bool>,
+    #[serde(
+        deserialize_with = "unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub export_presets: BTreeMap<String, Preset>,
 }
 
 impl Default for Values {
@@ -87,6 +95,7 @@ impl Default for Values {
             script_bracket_colors: true,
             appearance: Default::default(),
             enabled_extensions: BTreeMap::new(),
+            export_presets: BTreeMap::new(),
         }
     }
 }
@@ -107,6 +116,9 @@ impl Values {
             self.script_diagnostic_delay_ms <= MAX_SCRIPT_DIAGNOSTIC_DELAY_MS,
             "Script diagnostics delay must be 0–{MAX_SCRIPT_DIAGNOSTIC_DELAY_MS} ms"
         );
+        for name in self.export_presets.keys() {
+            validate_preset_name(name)?;
+        }
         Ok(())
     }
 }

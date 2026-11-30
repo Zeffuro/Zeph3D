@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use zeph_pack::{Phase, Progress, Receipt};
 
-use super::{Mode, Outcome, Profile, Snapshot, Status, adjacent_player};
+use super::{Mode, Outcome, Profile, Snapshot, Status, adjacent_player, readiness::check_player};
 
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
@@ -170,11 +170,15 @@ fn execute(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .context("Source manifest has no project directory")?;
-    let player = if player.as_os_str().is_empty() {
-        adjacent_player(&std::env::current_exe().context("Locate editor executable")?)
-    } else {
-        resolve_path(root, player)?
-    };
+    let player = player_path(root, player)?;
+    if !snapshot.target.is_current() {
+        check_player(&player).with_context(|| {
+            format!(
+                "Choose a compatible player executable ({})",
+                player.display()
+            )
+        })?;
+    }
     let output;
     let mode = match &snapshot.mode {
         Mode::Preflight => zeph_pack::Mode::Preflight,
@@ -213,7 +217,17 @@ fn execute(
     )
 }
 
-fn resolve_path(root: &Path, path: &Path) -> Result<PathBuf> {
+pub(super) fn player_path(root: &Path, player: &Path) -> Result<PathBuf> {
+    if player.as_os_str().is_empty() {
+        Ok(adjacent_player(
+            &std::env::current_exe().context("Locate editor executable")?,
+        ))
+    } else {
+        resolve_path(root, player)
+    }
+}
+
+pub(super) fn resolve_path(root: &Path, path: &Path) -> Result<PathBuf> {
     ensure!(!path.as_os_str().is_empty(), "A path is required");
     if path.is_absolute() {
         return Ok(path.to_owned());
@@ -230,7 +244,39 @@ fn resolve_path(root: &Path, path: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Target;
     use super::*;
+
+    #[test]
+    fn explicit_export_target_validates_the_player_before_staging() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (target, foreign_header) = if cfg!(windows) {
+            (Target::Windows, b"\x7fELF".as_slice())
+        } else if cfg!(target_os = "macos") {
+            (Target::Macos, b"MZ".as_slice())
+        } else {
+            (Target::Linux, b"MZ".as_slice())
+        };
+        let player = root.path().join("player");
+        std::fs::write(&player, foreign_header)?;
+        let mut snapshot = Snapshot {
+            source: root.path().join("game.project.json"),
+            revision: 0,
+            mode: Mode::Preflight,
+            nvidia: Default::default(),
+            target,
+        };
+        let shared = Shared::default();
+        let explicit = execute(&snapshot, &[], &player, &shared).unwrap_err();
+        assert!(format!("{explicit:#}").contains("Choose a compatible player executable"));
+        assert_eq!(shared.observe().1, None);
+
+        snapshot.target = Target::CurrentHost;
+        let default = execute(&snapshot, &[], &player, &shared).unwrap_err();
+        assert!(format!("{default:#}").contains("validate project manifest"));
+        assert!(shared.observe().1.is_some());
+        Ok(())
+    }
 
     fn install() -> Progress {
         Progress {

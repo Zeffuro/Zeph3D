@@ -178,6 +178,7 @@ fn verify_mixed(viewport: &mut WgpuViewport, gpu: bool) -> Result<[Vec<u8>; 5]> 
     let hdr = |instances, uniforms| Frame {
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &[],
             uniforms,
         }),

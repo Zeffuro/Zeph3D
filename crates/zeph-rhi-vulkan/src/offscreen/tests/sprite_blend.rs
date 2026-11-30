@@ -69,6 +69,7 @@ fn native_sprite_blend_preserves_fractional_alpha_and_world_depth() -> Result<()
             material_details: &[],
             material_uvs: &[],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         let pixels = target.draw_rgba8(frame)?;

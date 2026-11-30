@@ -2,7 +2,7 @@ use std::{env, path::PathBuf};
 
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{Ime, KeyEvent, TouchPhase},
+    event::{Ime, KeyEvent},
     keyboard::{Key, NamedKey},
     window::Window,
 };
@@ -89,15 +89,6 @@ pub(super) fn command(
             report_error(window, error);
             true
         }
-    }
-}
-
-pub(super) fn touch_phase(phase: TouchPhase) -> PointerPhase {
-    match phase {
-        TouchPhase::Started => PointerPhase::Down,
-        TouchPhase::Moved => PointerPhase::Move,
-        TouchPhase::Ended => PointerPhase::Up,
-        TouchPhase::Cancelled => PointerPhase::Cancel,
     }
 }
 

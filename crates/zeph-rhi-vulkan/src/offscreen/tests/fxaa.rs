@@ -25,6 +25,7 @@ fn native_fxaa_preserves_flat_color_alpha_and_overlays_after_filtering() -> Resu
     });
     let identity = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j)));
     let lighting = LightingFrame {
+        radiance_3d: None,
         environment: None,
         vertices: &lit,
         uniforms: LightingUniforms {
@@ -117,6 +118,7 @@ fn native_fxaa_preserves_flat_color_alpha_and_overlays_after_filtering() -> Resu
             material_details: &[],
             material_uvs: &[],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         let hdr_vertices = [glyph_quad, solid_quad].concat();

@@ -122,10 +122,12 @@ fn native_hdr_composition_preserves_depth_order_and_overlay_pixels() -> Result<(
             material_details: &details,
             material_uvs: &uvs,
             lighting: Some(LightingFrame {
+                radiance_3d: None,
                 environment: None,
                 vertices: &[],
                 uniforms,
             }),
+            radiance_2d: None,
             visibility: None,
         };
         let original = frame(&draws, uniforms);

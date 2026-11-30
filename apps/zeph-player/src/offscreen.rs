@@ -165,6 +165,30 @@ impl Offscreen {
         }
     }
 
+    pub fn begin_texture_upload(&mut self, upload: zeph_rhi::OwnedTextureUpload) -> Result<()> {
+        match self {
+            Self::Wgpu(target) => target.begin_texture_upload(upload),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::Vulkan(target) => target.begin_texture_upload(upload),
+        }
+    }
+
+    pub fn poll_texture_upload(&mut self) -> Result<Option<TextureHandle>> {
+        match self {
+            Self::Wgpu(target) => target.poll_texture_upload(),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::Vulkan(target) => target.poll_texture_upload(),
+        }
+    }
+
+    pub fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
+        match self {
+            Self::Wgpu(target) => target.unload_texture(texture),
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            Self::Vulkan(target) => target.unload_texture(texture),
+        }
+    }
+
     pub fn draw_rgba8(&mut self, frame: Frame<'_>) -> Result<Vec<u8>> {
         match self {
             Self::Wgpu(target) => target.draw_rgba8(frame),
@@ -295,6 +319,7 @@ mod tests {
             material_details: &[],
             material_uvs: &[],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         for backend in [Backend::Wgpu, Backend::Vulkan] {
@@ -390,6 +415,7 @@ mod tests {
             material_details: &[],
             material_uvs: &[],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         for backend in [Backend::Wgpu, Backend::Vulkan] {

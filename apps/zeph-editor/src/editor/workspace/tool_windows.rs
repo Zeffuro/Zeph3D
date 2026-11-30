@@ -174,7 +174,13 @@ impl EditorApp {
                                 })
                                 .inner;
                             ui.separator();
-                            export_action = self.exporter.show(ui, available, root);
+                            export_action = self.exporter.show(
+                                ui,
+                                available,
+                                root,
+                                &self.editor.extensions.current().export_presets,
+                                self.editor.session.project().nvidia().is_some(),
+                            );
                             dock.then_some(Operation::Dock)
                         } else {
                             window_contents(ui, &mut self.editor, panel, enabled)

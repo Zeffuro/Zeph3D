@@ -62,6 +62,7 @@ fn panel(target: &mut Offscreen) -> Result<Vec<u8>> {
         alpha,
     });
     let lighting = Some(LightingFrame {
+        radiance_3d: None,
         vertices: &[],
         environment: None,
         uniforms: LightingUniforms {
@@ -91,6 +92,7 @@ fn panel(target: &mut Offscreen) -> Result<Vec<u8>> {
         material_details: &[],
         material_uvs: &[],
         lighting,
+        radiance_2d: None,
         visibility: None,
     })
 }

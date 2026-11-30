@@ -149,6 +149,8 @@ Send `move_asset` with a `request` containing the asset `id` and a project-relat
 
 Use `inspect_extensions` to get activation status and contribution IDs, and `set_extension_enabled` with an `owner` and `enabled` to change them. Registered actions run through `invoke`. Send `set_extension_property` with a `contribution` and a numeric `value` to edit the active matching entity. Send `import_extension_asset` with a `contribution` and the same `request` shape as `import_asset`. `inspect_preferences` and `reset_preferences` operate on the workspace settings. Use `activate_panel` with `preferences` or `extension_tools` to open the corresponding dock.
 
+Send `install_extension_package` with a local manifest `path`. Relative paths resolve from the project directory. A manifest declares an owner, version, engine range, exact dependency versions, capabilities, editor dock and command, and optional actor Wasm bytes. Use `activate_panel` with `{"plugin":"survey-tools/survey"}` for the sample's named dock.
+
 Use `activate_panel` with `panel:"profiler"` in the visible editor. `inspect_profiler` returns timings, submission counters, resources and recent messages. Pass `limit` to bound the returned rows. `set_profiler_capture` and `set_collider_view` take `enabled`. `clear_profiler_samples` resets the sample history. GPU timing values are null until a supported query completes.
 
 Invoke `set_physics_hinges` with `scene` and `joints` to replace the list shown under `inspect.scene.geometry.joints`. Each hinge uses two zero-based `bodies` indices and two `local_anchors` as XYZ triples. Set Z to zero in 2D. In 3D, optional `local_axes` are normalized and default to +Z on both bodies. The same edit works in a `zeph-edit apply` command array.
@@ -184,3 +186,5 @@ For a straight-alpha viewport, **premultiply viewport alpha** runs after rasteri
 In **Profiler → GPU memory**, select **Sample GPU memory** to read the wgpu allocator totals and the driver process budget where available. `inspect_gpu_memory` takes a fresh snapshot in the visible editor. `inspect_profiler` returns the cached snapshot under `gpu_memory`, and `clear_profiler_samples` clears it.
 
 Use `start_export` with a `request` containing a `player` path and a `mode` object. Use `{"kind":"preflight"}` to validate, or `{"kind":"export","output":"standalone","profile":"checked"}` to export. Relative paths resolve from the project directory. Use `inspect_export` for progress and the installed package receipt, and `cancel_export` to stop before installation. Use `launch_export` with optional `scene`, `frames` and `mute` inside its `request`. Use `stop_export_player` to end the editor-launched session.
+
+The optional export request `target` accepts `current_host`, `windows`, `linux`, or `macos`. An explicit platform must match the host running the editor. An empty or omitted `player` uses the player beside the editor.

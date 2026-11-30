@@ -256,7 +256,9 @@ pub(super) fn widget(
             "action list",
             "signal name",
             "widget operations",
+            "save slot",
             "target",
+            "menu shortcut",
         ][..],
         Widget::Slider { .. } => &["minimum", "maximum", "step"],
         Widget::Toggle { .. } => &["setting", "control hints"],
@@ -270,7 +272,7 @@ pub(super) fn widget(
                 ui,
                 document,
                 scene,
-                &project.scenes,
+                project,
                 layer,
                 node.id,
                 &mut node.kind,
@@ -278,6 +280,9 @@ pub(super) fn widget(
             );
             if let Widget::ChoiceList { rows, .. } = &mut node.kind {
                 behavior::choices(ui, rows, &mut node.choices, inputs, searching);
+            }
+            if matches!(node.kind, Widget::Button { .. }) {
+                behavior::menu_shortcut(ui, project.input_map(), &mut node.menu_action);
             }
         });
     }

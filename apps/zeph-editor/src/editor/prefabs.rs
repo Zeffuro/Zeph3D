@@ -154,11 +154,9 @@ impl Editor {
                         egui::Button::new("Save selection as prefab…"),
                     )
                     .clicked()
+                    && let Err(error) = self.open_selected_prefab_capture()
                 {
-                    let entities = self.entities.selected_ids().map(str::to_owned).collect();
-                    if let Err(error) = self.open_prefab_capture(entities) {
-                        self.error = Some(format!("{error:#}"));
-                    }
+                    self.error = Some(format!("{error:#}"));
                 }
                 self.tool_action(ui, "define_prefab", Some("Edit definition (JSON)"));
             });
@@ -270,6 +268,11 @@ impl Editor {
                     });
                 }
             });
+    }
+
+    pub(super) fn open_selected_prefab_capture(&mut self) -> Result<()> {
+        let entities = self.entities.selected_ids().map(str::to_owned).collect();
+        self.open_prefab_capture(entities)
     }
 
     pub(super) fn open_prefab_capture(&mut self, entities: Vec<String>) -> Result<()> {

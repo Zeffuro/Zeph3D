@@ -78,6 +78,7 @@ fn native_perspective_ao_is_invariant_to_clip_scaling() -> Result<()> {
         draws: &[],
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &vertices,
             uniforms: LightingUniforms {
                 camera_matrix: perspective.map(|column| column.map(|value| value * scale)),
@@ -89,6 +90,7 @@ fn native_perspective_ao_is_invariant_to_clip_scaling() -> Result<()> {
                 ..bytemuck::Zeroable::zeroed()
             },
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let base = target.draw_rgba8(frame(1.0))?;
@@ -161,9 +163,11 @@ fn check_bloom(target: &mut WgpuOffscreen) -> Result<()> {
         draws: &[],
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &vertices,
             uniforms,
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let off = target.draw_rgba8(frame(uniforms))?;

@@ -51,10 +51,12 @@ fn hdr_input_upload_separates_flat_fetch_from_tone_map_overlay() -> anyhow::Resu
         material_uvs: &[],
         draws: &draws,
         lighting: Some(LightingFrame {
+            radiance_3d: None,
             vertices: &flat,
             uniforms,
             environment: None,
         }),
+        radiance_2d: None,
         visibility: None,
     };
     frame.validate()?;
@@ -122,6 +124,7 @@ fn indexed_hdr_mixed_motion_uploads_flat_history_only_for_shading() -> anyhow::R
         material_uvs: &[],
         draws: &[],
         lighting: Some(LightingFrame {
+            radiance_3d: None,
             uniforms: LightingUniforms {
                 camera_matrix: camera,
                 ..LightingUniforms::zeroed()
@@ -129,6 +132,7 @@ fn indexed_hdr_mixed_motion_uploads_flat_history_only_for_shading() -> anyhow::R
             vertices: &flat,
             environment: None,
         }),
+        radiance_2d: None,
         visibility: Some(VisibilityFrame::new(VisibilityView::new(camera)?, &[])),
     };
     let mut indexed = IndexedFrameInputs::default();
@@ -296,10 +300,12 @@ fn cached_local_shadow_atlas_is_imported_only_for_sampling() -> anyhow::Result<(
         material_uvs: &[],
         draws: &[],
         lighting: Some(LightingFrame {
+            radiance_3d: None,
             uniforms,
             vertices: &[],
             environment: None,
         }),
+        radiance_2d: None,
         visibility: Some(VisibilityFrame::new(VisibilityView::new(identity)?, &[])),
     };
     let mut indexed = IndexedFrameInputs::default();
@@ -333,6 +339,7 @@ fn opaque_ao_frame(vertices: &[crate::LightingVertex]) -> Frame<'_> {
         material_uvs: &[],
         draws: &[],
         lighting: Some(crate::LightingFrame {
+            radiance_3d: None,
             uniforms: crate::LightingUniforms {
                 ao: crate::AoUniform {
                     settings: [1., 1., 0., 0.],
@@ -342,6 +349,7 @@ fn opaque_ao_frame(vertices: &[crate::LightingVertex]) -> Frame<'_> {
             vertices,
             environment: None,
         }),
+        radiance_2d: None,
         visibility: None,
     }
 }

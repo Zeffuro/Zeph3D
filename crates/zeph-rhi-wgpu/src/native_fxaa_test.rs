@@ -17,6 +17,7 @@ const EMPTY: Frame<'static> = Frame {
     material_uvs: &[],
     draws: &[],
     lighting: None,
+    radiance_2d: None,
     visibility: None,
 };
 const WORLD: [[f32; 2]; 3] = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]];
@@ -159,6 +160,7 @@ fn native_fxaa_filters_camera_edges_and_preserves_overlays() -> Result<()> {
     });
     let lighting = LightingFrame {
         environment: None,
+        radiance_3d: None,
         vertices: &lit,
         uniforms: LightingUniforms {
             camera_matrix: identity,

@@ -17,9 +17,11 @@ use super::{
     import::StagedImport,
     index::Index,
     intake::{ImportPlacement, StagedIntake},
-    reimport::StagedReimport,
+    material_preview::MeshPreview,
+    reimport::{ChangedPlan, StagedReimport},
     relocation::StagedMove,
     thumbnail::Thumbnail,
+    watch::Subscriptions,
 };
 
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -33,9 +35,11 @@ pub(super) enum JobKind {
     Intake,
     PlaceModel,
     PlaceImage,
+    ReviewReimport,
     Reimport,
     Move,
     Thumbnail,
+    MeshPreview,
     Folder,
 }
 
@@ -47,9 +51,11 @@ impl JobKind {
             Self::Intake => "Copying and cooking dropped assets",
             Self::PlaceModel => "Importing model for viewport placement",
             Self::PlaceImage => "Importing texture for UI canvas placement",
+            Self::ReviewReimport => "Finding changed source dependents",
             Self::Reimport => "Recooking source dependents",
             Self::Move => "Preparing asset move",
             Self::Thumbnail => "Loading thumbnail",
+            Self::MeshPreview => "Loading mesh preview",
             Self::Folder => "Reading folder",
         }
     }
@@ -58,16 +64,18 @@ impl JobKind {
 pub(super) enum JobResult {
     Scanned {
         index: Result<Arc<Index>>,
-        watcher: Option<Result<notify::RecommendedWatcher>>,
+        watcher: Option<Result<Subscriptions>>,
     },
     Imported(StagedImport),
     Intake {
         intake: StagedIntake,
         placement: Option<ImportPlacement>,
     },
+    ReimportReviewed(ChangedPlan),
     Reimported(StagedReimport),
     Moved(StagedMove),
     Thumbnail(Thumbnail),
+    MeshPreview(MeshPreview),
     Folder(super::files::Folder),
 }
 

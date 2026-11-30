@@ -14,6 +14,7 @@ mod indexed_motion;
 mod local_shadows;
 mod materials;
 mod pipeline;
+mod radiance;
 mod ray_shadows;
 mod surface;
 mod velocity;
@@ -42,13 +43,14 @@ use crate::{
 
 const SAMPLED_ATTACHMENT: wgpu::TextureUsages =
     wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING);
-const VERTEX_BUFFERS: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBufferLayout {
+const LIT_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: size_of::<LightingVertex>() as u64,
     step_mode: wgpu::VertexStepMode::Vertex,
     attributes: &wgpu::vertex_attr_array![
         0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32, 4 => Float32
     ],
-}];
+};
+const VERTEX_BUFFERS: [wgpu::VertexBufferLayout<'static>; 1] = [LIT_VERTEX_LAYOUT];
 
 pub(super) struct Lighting {
     uniforms: wgpu::Buffer,
@@ -68,6 +70,7 @@ pub(super) struct Lighting {
     local_shadows: Option<LocalShadows>,
     ray_shadows: Option<RayShadows>,
     shade: wgpu::RenderPipeline,
+    radiance_shade: [Option<wgpu::RenderPipeline>; 3],
     sky: [Option<wgpu::RenderPipeline>; 2],
     resolve: wgpu::RenderPipeline,
     geometry: wgpu::ShaderModule,
@@ -257,6 +260,7 @@ impl Lighting {
                 local_shadows: None,
                 ray_shadows,
                 shade,
+                radiance_shade: [None, None, None],
                 sky: [None, None],
                 resolve,
                 geometry,
@@ -462,6 +466,7 @@ impl Lighting {
         material_layout: &wgpu::BindGroupLayout,
         lighting: LightingFrame<'_>,
         samples: (u32, bool),
+        radiance: bool,
     ) -> Result<()> {
         let surface = lighting
             .uses_ao()
@@ -478,7 +483,7 @@ impl Lighting {
             ],
             lighting.uses_cascaded_shadows(),
             lighting.uses_local_shadows(),
-            (samples.0, samples.1, ao),
+            (samples.0, samples.1, ao, radiance),
         )
     }
 

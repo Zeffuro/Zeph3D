@@ -2,6 +2,53 @@ use glam::Vec3;
 
 use super::{EditCommand, EditSession, EntityTransform, Result};
 
+#[test]
+fn deleting_character_collider_requires_explicit_removal() -> Result<()> {
+    let manifest = br#"{
+        "version":1,"title":"Collider deletion","default_scene":"lab",
+        "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
+            "type":"entities","entities":[{"id":"actor","name":"Actor"},{"id":"roof","name":"Roof"}],
+            "character":{"actor":"actor","colliders":[{"entity":"roof"}]}
+        }}]}"#;
+    let mut session = EditSession::read_manifest(manifest.as_slice())?;
+    let original = session.manifest_json()?;
+    let revision = session.revision();
+    let delete = || EditCommand::DeleteEntity {
+        scene: "lab".into(),
+        entity: "roof".into(),
+    };
+    let error = session.execute(delete()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Remove the collider for \"roof\""),
+        "{error:#}"
+    );
+    assert_eq!(session.manifest_json()?, original);
+    assert_eq!(session.revision(), revision);
+    let mut config = session.project().scenes[0]
+        .entities()
+        .unwrap()
+        .character
+        .clone()
+        .unwrap();
+    config.colliders.clear();
+    session.execute(EditCommand::SetCharacter {
+        scene: "lab".into(),
+        character: Some(Box::new(config)),
+    })?;
+    session.execute(delete())?;
+    assert!(
+        !session.project().scenes[0]
+            .entities()
+            .unwrap()
+            .entities
+            .iter()
+            .any(|entity| entity.id == "roof")
+    );
+    Ok(())
+}
+
 fn transform(entity: &str, transform: EntityTransform) -> EditCommand {
     EditCommand::SetEntityTransform {
         scene: "lab".into(),

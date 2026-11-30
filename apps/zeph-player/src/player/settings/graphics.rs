@@ -562,7 +562,7 @@ mod tests {
                     kind: match control {
                         Control::Keyboard(_) => DeviceKind::Keyboard,
                         Control::Gamepad(_) => DeviceKind::Gamepad,
-                        Control::Touch(_) => unreachable!(),
+                        Control::Touch(_) | Control::Mouse(_) => unreachable!(),
                     },
                     id: 0,
                 },

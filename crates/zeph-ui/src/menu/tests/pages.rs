@@ -1,6 +1,92 @@
 use super::*;
 
 #[test]
+fn named_menu_shortcut_records_the_press_and_uses_the_visible_button() -> Result<()> {
+    use zeph_input::{ActionName, Binding};
+
+    let document = Document::from_json(
+        br#"{
+        "schema_version": 3,
+        "startup_layer": "title",
+        "layers": [{"layer": "title", "focus": 1}, {"layer": "inventory"}],
+        "nodes": [
+            {"id": 1, "layer": "title", "kind": {"type": "button", "intent": "back"}},
+            {"id": 2, "layer": "title", "menu_action": "open_inventory",
+             "kind": {"type": "button", "intent": {"open_page": {"page": "inventory"}}}},
+            {"id": 3, "layer": "inventory", "menu_action": "open_inventory",
+             "kind": {"type": "button", "intent": "back"}}
+        ]
+    }"#,
+    )?;
+    let title = Layer::named("title")?;
+    let inventory = Layer::named("inventory")?;
+    let name = ActionName::new("open_inventory")?;
+    let router = |key| {
+        let mut map = ActionMap::default();
+        map.named_actions.push(name);
+        map.bindings.push(Binding {
+            action: Action::Named(name),
+            context: Context::Menu,
+            control: Control::Keyboard(key),
+            modifiers: Modifiers::default(),
+        });
+        Router::new(&map)
+    };
+    let key_event = |key, pressed| Event::Button {
+        device: Device {
+            kind: DeviceKind::Keyboard,
+            id: 0,
+        },
+        control: Control::Keyboard(key),
+        pressed,
+        modifiers: Modifiers::default(),
+    };
+
+    let mut menu = Menu::new(document.clone())?;
+    menu.layout([640.0, 360.0], [0.0; 4])?;
+    let mut source = router(Key::K)?;
+    menu.sync_router(&mut source)?;
+    menu.record_input();
+    for (hidden, disabled) in [(true, false), (false, true)] {
+        menu.set_hidden(2, hidden)?;
+        menu.set_disabled(2, disabled)?;
+        for pressed in [true, false] {
+            source.event(key_event(Key::K, pressed))?;
+            assert!(menu.route_actions(&mut source)?);
+            assert_eq!(menu.snapshot().layer, title);
+        }
+    }
+    assert!(menu.drain_recorded_input().next().is_none());
+    menu.set_disabled(2, false)?;
+    source.event(key_event(Key::K, true))?;
+    menu.route_actions(&mut source)?;
+    assert_eq!(menu.snapshot().layer, inventory);
+    menu.route_actions(&mut source)?;
+    assert_eq!(menu.snapshot().layer, inventory);
+    let recorded: Vec<_> = menu.drain_recorded_input().collect();
+    let [RecordedInput::Actions { frame }] = recorded.as_slice() else {
+        panic!("one activation should record one input frame");
+    };
+    source.event(key_event(Key::K, false))?;
+    source.event(key_event(Key::K, true))?;
+    menu.route_actions(&mut source)?;
+    assert_eq!(
+        (menu.snapshot().layer, menu.snapshot().focus),
+        (title, Some(2))
+    );
+
+    let mut replay = Menu::new(document)?;
+    replay.layout([640.0, 360.0], [0.0; 4])?;
+    let mut rebound = router(Key::G)?;
+    replay.sync_router(&mut rebound)?;
+    rebound.event(key_event(Key::G, true))?;
+    assert_eq!(&rebound.pending(), frame);
+    assert!(replay.route_frame(frame)?);
+    assert_eq!(replay.snapshot().layer, inventory);
+    Ok(())
+}
+
+#[test]
 fn named_pages_replace_the_visible_stack_and_restore_focus() -> Result<()> {
     let bytes = br#"{
         "schema_version": 3,

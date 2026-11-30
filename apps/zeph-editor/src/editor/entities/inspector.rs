@@ -119,6 +119,11 @@ impl<'a> SelectionView<'a> {
 }
 
 impl EntityEditor {
+    pub(in crate::editor) fn reveal_trigger_events(&mut self) {
+        self.inspector.filter.clear();
+        self.inspector.triggers.reveal();
+    }
+
     pub fn inspector_header(
         &mut self,
         ui: &mut egui::Ui,

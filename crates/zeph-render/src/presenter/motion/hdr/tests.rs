@@ -208,7 +208,7 @@ fn hdr_navigation_tracks_moving_units_with_guides_and_hud_present() -> Result<()
         queued: false,
     })?;
     for _ in 0..8 {
-        renderer.apply_input(Default::default())?;
+        renderer.apply_input(&Default::default())?;
     }
     let elapsed = Duration::from_millis(133);
     let (frame, motion) =

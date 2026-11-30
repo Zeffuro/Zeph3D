@@ -242,7 +242,7 @@ pub(crate) const fn vertex_layout(
     }
 }
 
-fn create_pipeline(
+pub(super) fn create_pipeline(
     device: &wgpu::Device,
     color_format: wgpu::TextureFormat,
     source: &str,

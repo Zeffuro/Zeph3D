@@ -36,6 +36,7 @@ fn native_shadow_cascades_render_both_tiles_across_resize_and_reuse() -> Result<
         material_uvs: &[],
         draws: &[],
         lighting: Some(LightingFrame {
+            radiance_3d: None,
             environment: None,
             vertices: &vertices,
             uniforms: LightingUniforms {
@@ -58,6 +59,7 @@ fn native_shadow_cascades_render_both_tiles_across_resize_and_reuse() -> Result<
                 environment_irradiance: Default::default(),
             },
         }),
+        radiance_2d: None,
         visibility: None,
     };
 

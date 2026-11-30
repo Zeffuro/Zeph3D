@@ -111,6 +111,22 @@ pub struct TextureUpload<'a> {
     pub mips: &'a [Vec<u8>],
 }
 
+pub struct OwnedTextureUpload {
+    pub extent: Extent,
+    pub format: TextureFormat,
+    pub mips: Vec<Vec<u8>>,
+}
+
+impl OwnedTextureUpload {
+    pub fn as_upload(&self) -> TextureUpload<'_> {
+        TextureUpload {
+            extent: self.extent,
+            format: self.format,
+            mips: &self.mips,
+        }
+    }
+}
+
 impl TextureUpload<'_> {
     pub fn mip_extent(&self, level: usize) -> Extent {
         let level = level.min(31) as u32;

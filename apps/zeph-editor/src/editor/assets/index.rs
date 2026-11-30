@@ -1,5 +1,8 @@
+mod dependency_details;
 #[cfg(test)]
 mod scale;
+
+pub(super) use dependency_details::{DependencyDetail, DependencyRow, DependencyState};
 
 use std::{
     collections::HashMap,
@@ -11,7 +14,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
 use zeph_asset::{
     Asset, AssetId, ContentHash, Dependency, DependencyKind, RuntimeAssetDir, read_file,
 };
@@ -131,36 +133,6 @@ impl Stamp {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum DependencyState {
-    Current,
-    Missing,
-    Changed,
-    Invalid,
-    Ambiguous,
-}
-
-impl DependencyState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Current => "Current",
-            Self::Missing => "Missing",
-            Self::Changed => "Changed",
-            Self::Invalid => "Invalid",
-            Self::Ambiguous => "Ambiguous",
-        }
-    }
-}
-
-#[derive(Serialize)]
-pub(super) struct DependencyDetail<'a> {
-    pub id: &'a AssetId,
-    pub source: bool,
-    pub state: DependencyState,
-    pub path: Option<PathBuf>,
-}
-
 impl Index {
     pub fn find(&self, path: &Path) -> Option<usize> {
         self.by_path.get(path).copied()
@@ -216,16 +188,27 @@ impl Index {
 
     pub fn detail(&self, index: usize) -> impl Iterator<Item = DependencyDetail<'_>> {
         let file = &self.files[index];
-        let primary = self.primary(file);
-        file.dependencies.iter().map(move |dependency| {
-            let (resolved, expected_path, state) = self.resolve(file, dependency, primary);
-            DependencyDetail {
-                id: &dependency.id,
-                source: dependency.kind == DependencyKind::Source,
-                state,
-                path: expected_path.or_else(|| resolved.map(|row| self.files[row].path.clone())),
-            }
-        })
+        self.resolved_details(file, self.primary(file))
+            .map(|(detail, _)| detail)
+    }
+
+    pub fn cooked_dependency(
+        &self,
+        number: usize,
+        id: &AssetId,
+    ) -> Option<(DependencyState, Option<usize>)> {
+        let file = &self.files[number];
+        let dependency = file
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.kind == DependencyKind::Asset && &dependency.id == id)?;
+        let (target, _, state) = self.resolve(file, dependency, None);
+        Some((state, target))
+    }
+
+    pub fn dependency_rows(&self, index: usize) -> impl Iterator<Item = DependencyRow<'_>> {
+        let file = &self.files[index];
+        self.explain_dependencies(file)
     }
 
     pub fn primary_source(&self, index: usize) -> Option<&Path> {

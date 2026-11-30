@@ -24,10 +24,10 @@ struct FlatMotionVertex {
     @location(4) emission: f32,
     @location(5) previous_clip: vec4f,
     @location(6) @interpolate(flat) history_valid: u32,
+    @location(7) radiance: vec3f,
 }
 
-@vertex
-fn vs_hdr_flat_motion(
+struct FlatMotionInput {
     @location(0) position: vec3f,
     @location(1) normal: vec3f,
     @location(2) albedo_metallic: vec4f,
@@ -35,19 +35,31 @@ fn vs_hdr_flat_motion(
     @location(4) emission: f32,
     @location(5) previous_clip: vec4f,
     @location(6) history_valid: u32,
-) -> FlatMotionVertex {
+}
+
+fn flat_motion_vertex(input: FlatMotionInput, radiance: vec3f) -> FlatMotionVertex {
     return FlatMotionVertex(
-        hdr_camera_clip(vec4f(position, 1.0)), position, normal, albedo_metallic, roughness,
-        emission,
-        jitter_clip(previous_clip, indexed_motion_settings.jitter.zw, indexed_motion_settings.extent),
-        history_valid,
+        hdr_camera_clip(vec4f(input.position, 1.0)), input.position, input.normal,
+        input.albedo_metallic, input.roughness, input.emission,
+        jitter_clip(input.previous_clip, indexed_motion_settings.jitter.zw, indexed_motion_settings.extent),
+        input.history_valid, radiance,
     );
+}
+
+@vertex
+fn vs_hdr_flat_motion(input: FlatMotionInput) -> FlatMotionVertex {
+    return flat_motion_vertex(input, vec3f(0.0));
+}
+
+@vertex
+fn vs_hdr_flat_motion_radiance(input: FlatMotionInput, @location(7) radiance: vec3f) -> FlatMotionVertex {
+    return flat_motion_vertex(input, radiance);
 }
 
 fn flat_motion_surface(vertex: FlatMotionVertex) -> LitVertex {
     return LitVertex(
         vertex.clip, vertex.position, vertex.normal, vertex.albedo_metallic,
-        vertex.roughness, vertex.emission,
+        vertex.roughness, vertex.emission, vertex.radiance,
     );
 }
 

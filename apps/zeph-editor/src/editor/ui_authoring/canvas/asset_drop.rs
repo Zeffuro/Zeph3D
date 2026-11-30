@@ -73,8 +73,8 @@ impl Editor {
             return Ok(false);
         };
         let slot = self.canvas_image_slot(canvas, target.point)?;
-        let ready = !self.assets.is_busy()
-            && self.document.is_some()
+        let waiting_on_job = self.assets.is_busy() && target.wayland_generation.is_none();
+        let ready = self.document.is_some()
             && !self.session.has_active_transaction()
             && self.ui_authoring.canvas_drag.is_none();
         let guidance = "Drop one PNG, JPEG, or KTX2 texture";
@@ -83,18 +83,20 @@ impl Editor {
                 [file] => file.path.as_deref().is_none_or(is_texture_source),
                 _ => false,
             });
-            let label = if !ready {
-                if self.assets.is_busy() {
-                    "Wait for the current asset job"
-                } else {
-                    "Finish the current edit to place an image"
-                }
+            let label = if waiting_on_job {
+                "Wait for the current asset job"
+            } else if !ready {
+                "Finish the current edit to place an image"
             } else if !texture {
                 guidance
             } else if let Some(slot) = &slot {
                 if slot.has_space {
                     self.paint_canvas_image_guide(ui, canvas.intersect(ui.clip_rect()), slot);
-                    "Release to import and place image"
+                    if self.assets.is_busy() {
+                        "Release to queue image placement"
+                    } else {
+                        "Release to import and place image"
+                    }
                 } else {
                     "Runtime UI widget limit reached"
                 }
@@ -107,12 +109,12 @@ impl Editor {
         let [path] = <[_; 1]>::try_from(target.take_paths(ui.ctx()))
             .map_err(|_| anyhow::anyhow!("{guidance}"))?;
         ensure!(is_texture_source(&path), "{guidance}");
-        let slot = slot.context("Drop inside the UI safe area")?;
-        ensure!(slot.has_space, "Runtime UI widget limit reached");
         ensure!(
-            !self.assets.is_busy(),
+            !waiting_on_job,
             "Wait for the current asset job before dropping an image"
         );
+        let slot = slot.context("Drop inside the UI safe area")?;
+        ensure!(slot.has_space, "Runtime UI widget limit reached");
         ensure!(ready, "Finish the current edit to place an image");
         if !self.finish_ui_widget_input(ui.ctx()) {
             return Ok(true);
@@ -123,12 +125,13 @@ impl Editor {
             .context("Open a project to import an image")?
             .path()
             .to_owned();
-        self.assets.start_placement_intake(
+        self.assets.submit_placement_file_drop(
             path,
             ImportPlacement {
                 document: project,
                 scene: self.selected.clone(),
                 revision: self.session.revision(),
+                wayland_generation: target.wayland_generation,
                 destination: ImportDestination::UiImage {
                     document: slot.document,
                     layer: slot.layer,

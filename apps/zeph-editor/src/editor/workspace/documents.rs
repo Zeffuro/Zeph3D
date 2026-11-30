@@ -409,10 +409,13 @@ impl EditorApp {
         }
         editor.play.audio = std::mem::take(&mut self.editor.play.audio);
         self.close_tool_windows();
+        self.exporter.reset_form();
         self.source_control = Default::default();
         self.search = Default::default();
         self.layout = layout;
         self.editor = editor;
+        #[cfg(target_os = "linux")]
+        self.editor.invalidate_wayland_file_drops();
         self.project_viewport = None;
         self.scene_run_dialog = None;
         self.sync_extension_panels();
@@ -479,9 +482,17 @@ impl EditorApp {
             .document
             .as_mut()
             .context("No document is open")?;
+        #[cfg(target_os = "linux")]
+        let old_manifest = document.path().to_owned();
         document.save_as(&mut self.editor.session, path)?;
+        #[cfg(target_os = "linux")]
+        let changed_manifest = document.path() != old_manifest;
         self.scene_run_dialog = None;
         self.editor.status = format!("Saved {}", document.path().display());
+        #[cfg(target_os = "linux")]
+        if changed_manifest {
+            self.editor.invalidate_wayland_file_drops();
+        }
         self.editor.error = None;
         self.record_recent_project();
         Ok(())

@@ -1,5 +1,8 @@
 use super::*;
 
+mod catalog;
+mod input;
+
 const MOVES: Capabilities = Capabilities {
     read_positions: false,
     move_actors: true,

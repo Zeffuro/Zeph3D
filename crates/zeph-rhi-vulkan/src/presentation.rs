@@ -6,7 +6,7 @@ use zeph_rhi::{AntiAliasing, Extent};
 
 use crate::{
     ascii::{AsciiOutput, AsciiPass, CELL_FORMAT, cell_extent},
-    context::Gpu,
+    context::{Gpu, submission_retired},
     multisample::{self, RasterTargets},
     pipeline::BasicPipelines,
     target::{Destination, DrawTarget},
@@ -24,7 +24,10 @@ pub(crate) struct SwapImage {
 
 impl SwapImage {
     pub fn prepare_present(&mut self, gpu: &Gpu) -> Result<()> {
-        if self.submission != WsiSubmission::Idle {
+        // The acquisition fence confirms the previous present on this image.
+        if !gpu.present_fences {
+            self.submission = WsiSubmission::Idle;
+        } else if self.submission != WsiSubmission::Idle {
             self.submission.retire(gpu, self.fence)?;
             unsafe { gpu.device.reset_fences(&[self.fence]) }?;
         }
@@ -212,13 +215,18 @@ impl Presentation {
             swap_image.view = image_view(device, image, color_format, vk::ImageAspectFlags::COLOR)?;
             swap_image.rendered =
                 unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?;
-            swap_image.fence =
-                unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+            if self.gpu.present_fences {
+                swap_image.fence =
+                    unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
+            }
         }
 
         Ok(())
     }
     pub fn retire_pending(&mut self) -> ash::prelude::VkResult<()> {
+        if !self.gpu.present_fences {
+            return self.retire_without_present_fences();
+        }
         let mut first_error = Ok(());
         for image in &mut self.images {
             match image.submission.retire(&self.gpu, image.fence) {
@@ -233,6 +241,24 @@ impl Presentation {
             }
         }
         first_error
+    }
+
+    fn retire_without_present_fences(&mut self) -> ash::prelude::VkResult<()> {
+        if self
+            .images
+            .iter()
+            .all(|image| image.submission == WsiSubmission::Idle)
+        {
+            return Ok(());
+        }
+        // Base swapchain presents carry an implicit fence for vkQueueWaitIdle.
+        let result = unsafe { self.gpu.device.queue_wait_idle(self.gpu.queue) };
+        if submission_retired(result) {
+            for image in &mut self.images {
+                image.submission = WsiSubmission::Idle;
+            }
+        }
+        result
     }
 }
 

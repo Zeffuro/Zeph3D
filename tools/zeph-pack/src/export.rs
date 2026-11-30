@@ -22,6 +22,8 @@ const COPY_CHUNK: usize = 128 * 1024;
 mod nvidia;
 mod replacement;
 mod verify;
+#[cfg(windows)]
+mod windows_icon;
 pub use nvidia::{NvidiaExport, NvidiaReceipt};
 use replacement::ExistingPackage;
 
@@ -130,6 +132,17 @@ pub fn execute(
     execute_with_nvidia(req, NvidiaExport::default(), on_progress)
 }
 
+/// Check destination constraints without creating staging files.
+pub fn check_destination(project_root: &Path, output: &Path, replace: bool) -> Result<()> {
+    let output = output_path(output, replace)?;
+    let project = project_directory(project_root)?;
+    if replace {
+        check_replacement_location(&project, &output)?;
+        ExistingPackage::check(&output).context("select an existing Zeph3D export")?;
+    }
+    Ok(())
+}
+
 pub fn execute_with_nvidia(
     req: Request<'_>,
     nvidia: NvidiaExport<'_>,
@@ -146,20 +159,9 @@ pub fn execute_with_nvidia(
         Mode::Export { output, verify } => (Some(output_path(output, false)?), false, verify),
         Mode::Replace { output, verify } => (Some(output_path(output, true)?), true, verify),
     };
-    let project = req
-        .project_root
-        .canonicalize()
-        .with_context(|| format!("find project directory {}", req.project_root.display()))?;
-    ensure!(
-        project.is_dir(),
-        "project root {} must be a directory",
-        project.display()
-    );
+    let project = project_directory(req.project_root)?;
     let previous = if let Some(path) = output.as_deref().filter(|_| replacing) {
-        ensure!(
-            !project.starts_with(path),
-            "replacement cannot contain the source project"
-        );
+        check_replacement_location(&project, path)?;
         Some(ExistingPackage::inspect(path).context("select an existing Zeph3D export")?)
     } else {
         None
@@ -170,6 +172,7 @@ pub fn execute_with_nvidia(
     );
     let mut plan =
         Project::read_manifest_from(&project, req.manifest).context("validate project manifest")?;
+    let icon = plan.branding().read_icon(&project)?;
     let manifest_hash = plan
         .scene_documents()
         .fingerprint(req.manifest)
@@ -201,6 +204,16 @@ pub fn execute_with_nvidia(
             standalone_manifest.as_deref().unwrap_or(req.manifest),
         )
         .context("stage project manifest")?;
+    if let Some(icon) = &icon {
+        let path = plan
+            .branding()
+            .icon
+            .as_deref()
+            .expect("icon has a project path");
+        stage
+            .copy(Path::new(path), icon.png.as_slice())
+            .context("stage game icon")?;
+    }
     let cooked_assets = CookedAssetDir::open(&project.join(ASSETS))?;
     let runtime_assets = RuntimeAssetDir::open(&project.join(ASSETS))?;
     export_audio(&runtime_assets, &mut stage, plan.audio_asset_ids())?;
@@ -235,6 +248,13 @@ pub fn execute_with_nvidia(
             copied == metadata.len(),
             "player executable changed size during export"
         );
+        #[cfg(windows)]
+        if let Some(icon) = &icon {
+            windows_icon::replace(&staged_player, icon)
+                .context("embed the game icon in the Windows executable")?;
+            stage.progress.staged_bytes =
+                stage.progress.staged_bytes - copied + fs::metadata(&staged_player)?.len();
+        }
         fs::set_permissions(&staged_player, metadata.permissions())
             .context("preserve player permissions")?;
     }
@@ -306,12 +326,37 @@ fn player_name() -> String {
     format!("zeph-player{}", std::env::consts::EXE_SUFFIX)
 }
 
+fn project_directory(root: &Path) -> Result<PathBuf> {
+    let project = root
+        .canonicalize()
+        .with_context(|| format!("find project directory {}", root.display()))?;
+    ensure!(
+        project.is_dir(),
+        "project root {} must be a directory",
+        project.display()
+    );
+    Ok(project)
+}
+
+fn check_replacement_location(project: &Path, output: &Path) -> Result<()> {
+    ensure!(
+        !project.starts_with(output),
+        "replacement cannot contain the source project"
+    );
+    Ok(())
+}
+
 fn output_path(output: &Path, replace: bool) -> Result<PathBuf> {
     let name = output.file_name().context("output must name a directory")?;
     let parent = parent_or_current(output);
     let parent = parent
         .canonicalize()
         .with_context(|| format!("find output parent {}", parent.display()))?;
+    ensure!(
+        parent.is_dir(),
+        "output parent {} must be a directory",
+        parent.display()
+    );
     let output = parent.join(name);
     match fs::symlink_metadata(&output) {
         Ok(_) if replace => Ok(output),
@@ -561,3 +606,48 @@ fn open_player(source: &Path) -> Result<(File, Metadata)> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn destination_check_matches_export_for_unusable_paths() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let project = root.path().join("source");
+    fs::create_dir(&project)?;
+    let file = root.path().join("file");
+    fs::write(&file, b"keep")?;
+    for (output, replace, expected) in [
+        (file.join("package"), false, "must be a directory"),
+        (file, false, "already exists"),
+        (project.clone(), true, "cannot contain the source project"),
+        (root.path().join("absent"), true, "no existing package"),
+    ] {
+        let readiness = check_destination(&project, &output, replace).unwrap_err();
+        let mode = if replace {
+            Mode::Replace {
+                output: &output,
+                verify: false,
+            }
+        } else {
+            Mode::Export {
+                output: &output,
+                verify: false,
+            }
+        };
+        let worker = execute(
+            Request {
+                project_root: &project,
+                manifest: &[],
+                player: Path::new("unused"),
+                mode,
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(readiness.to_string().contains(expected), "{readiness:#}");
+        assert_eq!(readiness.to_string(), worker.to_string());
+    }
+    let new_output = root.path().join("new package");
+    check_destination(&project, &new_output, false)?;
+    assert!(!new_output.exists());
+    Ok(())
+}

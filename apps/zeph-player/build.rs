@@ -1,4 +1,4 @@
-use std::{env, error::Error, process::Command};
+use std::{env, error::Error, path::PathBuf, process::Command};
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
@@ -6,7 +6,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // Vulkan adapter discovery in wgpu's debug build can exceed the linker default.
         match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
-            Ok("msvc") => println!("cargo:rustc-link-arg-bin=zeph-player=/STACK:4194304"),
+            Ok("msvc") => {
+                println!("cargo:rustc-link-arg-bin=zeph-player=/STACK:4194304");
+                link_icon()?;
+            }
             Ok("gnu") => println!("cargo:rustc-link-arg-bin=zeph-player=-Wl,--stack,4194304"),
             _ => {}
         }
@@ -29,6 +32,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(head) = git(&["rev-parse", "--verify", "HEAD"]) {
         println!("cargo:rustc-env=ZEPH_GIT_REVISION={head}");
     }
+    Ok(())
+}
+
+fn link_icon() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=../zeph-editor/windows/editor.rc");
+    println!("cargo:rerun-if-changed=../zeph-editor/windows/editor.ico");
+    let resource = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo omitted OUT_DIR")?)
+        .join("zeph-player.res");
+    let target = env::var("TARGET")?;
+    let mut compiler =
+        find_msvc_tools::find(&target, "rc.exe").unwrap_or_else(|| Command::new("rc.exe"));
+    let status = compiler
+        .current_dir("../zeph-editor/windows")
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&resource)
+        .arg("editor.rc")
+        .status()?;
+    if !status.success() {
+        return Err(format!("Windows resource compiler exited with {status}").into());
+    }
+    println!(
+        "cargo:rustc-link-arg-bin=zeph-player={}",
+        resource.display()
+    );
     Ok(())
 }
 

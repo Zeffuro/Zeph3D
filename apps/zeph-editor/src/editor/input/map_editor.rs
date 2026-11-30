@@ -1,21 +1,27 @@
 use eframe::egui;
-use zeph_input::{Action, ActionMap, Binding, Context, Control, GamepadControl, TouchControl};
+use zeph_input::{
+    Action, ActionMap, ActionName, Binding, Context, Control, GamepadControl, TouchControl,
+};
 use zeph_render::editing::EditCommand;
 
+use super::rebind::{Device, Target};
 use super::{Editor, InputPreset, Rebind, chord};
 
 #[derive(Default)]
 pub struct MapEditor {
     query: String,
+    new_action: String,
     preset: InputPreset,
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 enum Change {
-    Keyboard(Rebind),
+    Capture(Rebind),
     Add(Binding),
     Replace(usize, Control),
     Remove(usize),
+    CreateAction(ActionName),
+    RemoveAction(ActionName),
 }
 
 impl Editor {
@@ -39,16 +45,23 @@ impl Editor {
                 .actions(ui, self.session.project().input_map(), editable);
         if let Some(change) = change {
             self.input_map_editor.error = None;
-            if let Change::Keyboard(rebind) = change {
+            if let Change::Capture(rebind) = change {
                 self.input_binding = Some((ui.ctx().viewport_id(), rebind));
             } else {
                 let mut map = self.session.project().input_map().clone();
+                let created = match &change {
+                    Change::CreateAction(name) => Some(*name),
+                    _ => None,
+                };
                 change.apply(&mut map);
                 if let Err(error) =
                     self.invoke_action("set_input_map", Some(EditCommand::SetInputMap { map }))
                 {
                     self.input_map_editor.error = Some(format!("{error:#}"));
                     self.error = self.input_map_editor.error.clone();
+                } else if let Some(name) = created {
+                    self.input_map_editor.new_action.clear();
+                    self.input_map_editor.query = name.to_string();
                 }
             }
         }
@@ -69,13 +82,35 @@ impl MapEditor {
                 .response
                 .labelled_by(label.id);
             ui.button("Apply preset")
-                .on_hover_text("Replace the project input map with the selected preset")
+                .on_hover_text("Set built-in bindings while keeping project actions and bindings")
                 .clicked()
         })
         .inner
     }
 
     fn actions(&mut self, ui: &mut egui::Ui, map: &ActionMap, editable: bool) -> Option<Change> {
+        let mut change = None;
+        if editable {
+            let create = ui
+                .horizontal_wrapped(|ui| {
+                    let label = ui.label("New action name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_action)
+                            .desired_width(160.0)
+                            .char_limit(64),
+                    )
+                    .labelled_by(label.id);
+                    ui.add_enabled(!self.new_action.is_empty(), egui::Button::new("Add action"))
+                        .clicked()
+                })
+                .inner;
+            if create {
+                match ActionName::new(&self.new_action) {
+                    Ok(name) => change = Some(Change::CreateAction(name)),
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        }
         let label = ui.label("Search actions or bindings");
         ui.add(
             egui::TextEdit::singleline(&mut self.query)
@@ -89,10 +124,10 @@ impl MapEditor {
 
         let query = self.query.to_lowercase();
         let mut matched = false;
-        let mut change = None;
         for (context, group) in [(Context::Gameplay, "Gameplay"), (Context::Menu, "Menu")] {
             let actions = Action::ALL
                 .into_iter()
+                .chain(map.named_actions.iter().copied().map(Action::Named))
                 .filter(|&action| matches_action(&query, group, context, action, map));
             let mut first = true;
             for action in actions {
@@ -102,9 +137,12 @@ impl MapEditor {
                     first = false;
                     matched = true;
                 }
-                let result = egui::CollapsingHeader::new(action_label(action))
-                    .id_salt(("input-action", context as u8, action as u8))
-                    .default_open(context == Context::Gameplay && action == Action::MoveLeft)
+                let result = egui::CollapsingHeader::new(action_label(&action))
+                    .id_salt(("input-action", context as u8, action.name()))
+                    .default_open(
+                        context == Context::Gameplay
+                            && (action == Action::MoveLeft || action.name() == query),
+                    )
                     .show(ui, |ui| action_bindings(ui, map, context, action, editable));
                 if let Some(candidate) = result.body_returned.flatten() {
                     change = Some(candidate);
@@ -121,7 +159,7 @@ impl MapEditor {
 impl Change {
     fn apply(self, map: &mut ActionMap) {
         match self {
-            Self::Keyboard(_) => unreachable!(),
+            Self::Capture(_) => unreachable!(),
             Self::Add(binding) => map.bindings.push(binding),
             Self::Replace(index, control) => {
                 let previous = map.bindings[index];
@@ -137,6 +175,12 @@ impl Change {
             }
             Self::Remove(index) => {
                 map.bindings.remove(index);
+            }
+            Self::CreateAction(name) => map.named_actions.push(name),
+            Self::RemoveAction(name) => {
+                map.named_actions.retain(|&action| action != name);
+                map.bindings
+                    .retain(|binding| binding.action != Action::Named(name));
             }
         }
     }
@@ -174,9 +218,21 @@ fn action_bindings(
                     ui.close();
                     return None;
                 }
-                if ui.button("Keyboard").clicked() {
+                let target = Target::Add { action, context };
+                for (label, device) in [
+                    ("Keyboard", Device::Keyboard),
+                    ("Mouse", Device::Mouse(None)),
+                    ("Touch (record gesture)", Device::Touch(None)),
+                ] {
+                    if ui.button(label).clicked() {
+                        ui.close();
+                        return Some(Change::Capture(Rebind::new(target, device)));
+                    }
+                }
+                #[cfg(any(windows, target_os = "linux"))]
+                if ui.button("Gamepad (press to bind)").clicked() {
                     ui.close();
-                    return Some(Change::Keyboard(Rebind::Add { action, context }));
+                    return Some(Change::Capture(Rebind::new(target, Device::gamepad())));
                 }
                 let gamepad = add_control(ui, "Gamepad", gamepad_controls(), action, context);
                 let touch = add_control(ui, "Touch", touch_controls(), action, context);
@@ -186,7 +242,15 @@ fn action_bindings(
             .flatten()
         })
         .inner;
-    change.or(add)
+    let remove = if let Action::Named(name) = action {
+        ui.add_enabled(editable, egui::Button::new("Remove project action"))
+            .on_hover_text("Remove the action and its bindings from Gameplay and Menu")
+            .clicked()
+            .then_some(Change::RemoveAction(name))
+    } else {
+        None
+    };
+    change.or(add).or(remove)
 }
 
 fn binding_row(
@@ -197,16 +261,26 @@ fn binding_row(
 ) -> Option<Change> {
     ui.horizontal_wrapped(|ui| {
         let device = ui.label(device_label(binding.control));
-        let change = match binding.control {
-            Control::Keyboard(key) => ui
-                .button(chord(key, binding.modifiers))
+        let change_from_picker = match binding.control {
+            Control::Keyboard(_) | Control::Mouse(_) => ui
+                .button(binding_label(binding))
                 .labelled_by(device.id)
-                .on_hover_text("Change keyboard binding")
+                .on_hover_text("Change binding")
                 .clicked()
-                .then_some(Change::Keyboard(Rebind::Replace {
-                    index,
-                    previous: binding,
-                })),
+                .then(|| {
+                    let device = match binding.control {
+                        Control::Keyboard(_) => Device::Keyboard,
+                        Control::Mouse(_) => Device::Mouse(None),
+                        _ => unreachable!(),
+                    };
+                    Change::Capture(Rebind::new(
+                        Target::Replace {
+                            index,
+                            previous: binding,
+                        },
+                        device,
+                    ))
+                }),
             current => {
                 let enabled = ui.is_enabled();
                 let picker = egui::ComboBox::from_id_salt("binding-control")
@@ -226,7 +300,7 @@ fn binding_row(
                                     other.context == binding.context && other.control == control
                                 })
                             {
-                                format!("{label}, Swap with {}", action_label(other.action))
+                                format!("{label}, Swap with {}", action_label(&other.action))
                             } else {
                                 label.into()
                             }
@@ -238,7 +312,7 @@ fn binding_row(
                             Control::Touch(_) => {
                                 choose_control(ui, touch_controls(), current, option)
                             }
-                            Control::Keyboard(_) => unreachable!(),
+                            Control::Keyboard(_) | Control::Mouse(_) => unreachable!(),
                         }
                     });
                 picker
@@ -251,7 +325,36 @@ fn binding_row(
                     .map(|control| Change::Replace(index, control))
             }
         };
-        change.or_else(|| {
+        let record = match binding.control {
+            Control::Touch(_)
+                if ui
+                    .button("Press to bind")
+                    .on_hover_text("Record a tap or drag")
+                    .clicked() =>
+            {
+                Some(Device::Touch(None))
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            Control::Gamepad(_)
+                if ui
+                    .button("Press to bind")
+                    .on_hover_text("Capture a gamepad control")
+                    .clicked() =>
+            {
+                Some(Device::gamepad())
+            }
+            _ => None,
+        };
+        let change = record.map(|device| {
+            Change::Capture(Rebind::new(
+                Target::Replace {
+                    index,
+                    previous: binding,
+                },
+                device,
+            ))
+        });
+        change.or(change_from_picker).or_else(|| {
             ui.button("Remove")
                 .on_hover_text(format!("Remove {} binding", binding_label(binding)))
                 .clicked()
@@ -269,18 +372,23 @@ fn add_control(
     context: Context,
 ) -> Option<Change> {
     ui.menu_button(label, |ui| {
-        for control in controls {
-            if ui.button(control_label(control)).clicked() {
-                ui.close();
-                return Some(Change::Add(Binding {
-                    action,
-                    context,
-                    control,
-                    modifiers: Default::default(),
-                }));
-            }
-        }
-        None
+        egui::ScrollArea::vertical()
+            .max_height(300.0)
+            .show(ui, |ui| {
+                for control in controls {
+                    if ui.button(control_label(control)).clicked() {
+                        ui.close();
+                        return Some(Change::Add(Binding {
+                            action,
+                            context,
+                            control,
+                            modifiers: Default::default(),
+                        }));
+                    }
+                }
+                None
+            })
+            .inner
     })
     .inner
     .flatten()
@@ -309,12 +417,12 @@ fn matches_action(
     if query.is_empty() {
         return true;
     }
-    let name = action_label(action).to_lowercase();
-    let id = format!("{action:?}").to_lowercase();
+    let label = action_label(&action).to_lowercase();
+    let name = action.name();
     let group = group.to_lowercase();
     query.split_whitespace().all(|term| {
-        name.contains(term)
-            || id.contains(term)
+        label.contains(term)
+            || name.contains(term)
             || group.contains(term)
             || map.bindings.iter().any(|&binding| {
                 binding.context == context
@@ -331,7 +439,7 @@ fn gamepad_controls() -> impl Iterator<Item = Control> {
 
 fn touch_controls() -> impl Iterator<Item = Control> {
     use TouchControl::*;
-    [Left, Right, Up, Down, Reset, Confirm, Cancel]
+    [Left, Right, Up, Down, Tap, Reset, Confirm, Cancel]
         .into_iter()
         .map(Control::Touch)
 }
@@ -341,12 +449,14 @@ fn device_label(control: Control) -> &'static str {
         Control::Keyboard(_) => "Keyboard",
         Control::Gamepad(_) => "Gamepad",
         Control::Touch(_) => "Touch",
+        Control::Mouse(_) => "Mouse",
     }
 }
 
 fn binding_label(binding: Binding) -> String {
     match binding.control {
-        Control::Keyboard(key) => chord(key, binding.modifiers),
+        Control::Keyboard(key) => chord(&format!("{key:?}"), binding.modifiers),
+        Control::Mouse(control) => chord(control.label(), binding.modifiers),
         control => control_label(control).into(),
     }
 }
@@ -354,20 +464,13 @@ fn binding_label(binding: Binding) -> String {
 fn control_label(control: Control) -> &'static str {
     match control {
         Control::Gamepad(control) => control.label(),
-        Control::Touch(control) => match control {
-            TouchControl::Left => "Drag left",
-            TouchControl::Right => "Drag right",
-            TouchControl::Up => "Drag up",
-            TouchControl::Down => "Drag down",
-            TouchControl::Reset => "Reset (API)",
-            TouchControl::Confirm => "Confirm (API)",
-            TouchControl::Cancel => "Cancel (API)",
-        },
+        Control::Mouse(control) => control.label(),
+        Control::Touch(control) => control.label(),
         Control::Keyboard(_) => unreachable!(),
     }
 }
 
-fn action_label(action: Action) -> &'static str {
+pub(super) fn action_label(action: &Action) -> &str {
     match action {
         Action::MoveLeft => "Move left",
         Action::MoveRight => "Move right",
@@ -385,5 +488,59 @@ fn action_label(action: Action) -> &'static str {
         Action::CameraDown => "Camera down",
         Action::CameraZoomIn => "Camera zoom in",
         Action::CameraZoomOut => "Camera zoom out",
+        Action::Named(name) => name.as_str(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_action_search_and_removal_cover_both_contexts() -> anyhow::Result<()> {
+        let default = ActionMap::default();
+        let mut map = default.clone();
+        let name = ActionName::new("signal_beacon")?;
+        let action = Action::Named(name);
+        let other = ActionName::new("reset_beacon")?;
+        Change::CreateAction(name).apply(&mut map);
+        Change::CreateAction(other).apply(&mut map);
+        let key = Control::Keyboard(zeph_input::Key::F10);
+        let device = Control::Gamepad(GamepadControl::LeftTrigger);
+        for (context, control) in [(Context::Gameplay, key), (Context::Menu, device)] {
+            Change::Add(Binding {
+                action,
+                context,
+                control,
+                modifiers: Default::default(),
+            })
+            .apply(&mut map);
+        }
+        assert!(matches_action(
+            "signal_beacon keyboard",
+            "Gameplay",
+            Context::Gameplay,
+            action,
+            &map
+        ));
+        assert!(matches_action(
+            "signal_beacon gamepad",
+            "Menu",
+            Context::Menu,
+            action,
+            &map
+        ));
+        assert!(!matches_action(
+            "signal_beacon keyboard",
+            "Menu",
+            Context::Menu,
+            action,
+            &map
+        ));
+        Change::RemoveAction(name).apply(&mut map);
+        assert_eq!(map.named_actions, [other]);
+        assert_eq!(map.bindings, default.bindings);
+        map.validate()?;
+        Ok(())
     }
 }

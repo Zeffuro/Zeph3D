@@ -13,12 +13,16 @@ mod gameplay;
 pub mod physics;
 mod plugin_motion;
 mod pose_tracking;
+#[cfg(feature = "luau")]
+mod script_camera;
 mod script_state;
 mod scripted_motion;
 mod static_transforms;
 
 #[cfg(feature = "wasm")]
 pub use entity_wasm::{EntityWasmModule, validate_entity_wasm};
+#[cfg(feature = "luau")]
+pub use script_camera::CameraRequest;
 pub use script_state::validate_gameplay_values;
 pub use static_transforms::StaticTransformEdit;
 pub use zeph_ecs::EntityId;

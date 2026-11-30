@@ -1,16 +1,18 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use zeph_rhi::{
     Draw, Frame, HdrTemporalInputs, IndexedTransparency, LightingPlan, LightingStage, SHADOW_SIZE,
     graph::CompiledGraph,
 };
 
 use super::{
-    AoShade, DrawGeometry, Lighting, MaterialPass, ShadePhase, depth_attachment, shadow_tile,
+    AoShade, DrawGeometry, Lighting, MaterialPass, ShadePhase, depth_attachment,
+    materials::MaterialRadiance, shadow_tile,
 };
 use crate::{
     ascii::AsciiResolve,
     attachments::color_attachment,
     fxaa::Fxaa,
+    render::radiance_3d::{ShadeCache, VERTEX_STRIDE},
     texture::Textures,
     timing::Timing,
     visibility::{IndexedGeometry, IndexedShadeSubmission, Visibility},
@@ -40,7 +42,6 @@ pub(crate) struct HdrTemporalPass<'a> {
 }
 
 pub(crate) struct LightingOutput<'a> {
-    #[cfg(windows)]
     pub device: &'a wgpu::Device,
     pub output: &'a wgpu::TextureView,
     pub depth: &'a wgpu::TextureView,
@@ -49,6 +50,7 @@ pub(crate) struct LightingOutput<'a> {
     pub weighted: Option<&'a weighted::Targets>,
     pub fxaa: Option<&'a Fxaa>,
     pub temporal: Option<&'a HdrTemporalPass<'a>>,
+    pub radiance: Option<&'a mut ShadeCache>,
     pub cull: Option<&'a Visibility>,
     pub ray_shadows: bool,
     pub overlay: Option<(&'a wgpu::Buffer, &'a Textures)>,
@@ -60,7 +62,6 @@ impl Lighting {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         LightingOutput {
-            #[cfg(windows)]
             device,
             output,
             depth,
@@ -69,6 +70,7 @@ impl Lighting {
             weighted,
             fxaa,
             temporal,
+            mut radiance,
             cull,
             ray_shadows,
             overlay,
@@ -143,6 +145,7 @@ impl Lighting {
             .as_ref()
             .filter(|_| lighting.shows_particles());
         let mut composition_depth = None;
+        let mut radiance_vertices = None;
         #[cfg(windows)]
         let mut upscaled_resolve = None;
         for (stage, _) in plan.steps() {
@@ -168,6 +171,16 @@ impl Lighting {
                     if let Some(temporal) = temporal {
                         (temporal.upload)();
                     }
+                    continue;
+                }
+                LightingStage::Radiance3d => {
+                    let cache = radiance
+                        .as_deref_mut()
+                        .context("missing wgpu 3D radiance cache")?;
+                    let plan = lighting
+                        .radiance_3d
+                        .context("missing wgpu 3D radiance plan")?;
+                    radiance_vertices = Some((plan, cache.record(device, encoder, plan)?));
                     continue;
                 }
                 LightingStage::Cull => {
@@ -200,13 +213,17 @@ impl Lighting {
                 LightingStage::Shade => (
                     "HDR shade",
                     1,
-                    Some(
+                    Some(if radiance_vertices.is_some() {
+                        self.radiance_shade[ao.index()]
+                            .as_ref()
+                            .expect("prepared 3D radiance shade")
+                    } else {
                         velocity_shade
                             .and_then(|shade| shade.flat.as_ref())
                             .unwrap_or_else(|| {
                                 surface.map_or(&self.shade, |surface| surface.shade_pipeline(ao))
-                            }),
-                    ),
+                            })
+                    }),
                     Some(shade_weighted.map_or_else(
                         || {
                             color_attachment(
@@ -483,6 +500,12 @@ impl Lighting {
             if let (LightingStage::Shadow, Some(_)) = (stage, atlas) {
                 shadow_tile(&mut pass, 0, 0, SHADOW_SIZE);
             }
+            let indexed_radiance = radiance_vertices
+                .as_ref()
+                .filter(|(plan, _)| {
+                    stage == LightingStage::Shade && !plan.indexed_lookup_words().is_empty()
+                })
+                .map(|(_, buffer)| buffer);
             if !composing && vertices != 0 {
                 if let Some((_, previous_slot)) = indexed_motion {
                     let Some(FrameGeometry::Indexed(indexed)) = &geometry else {
@@ -490,7 +513,7 @@ impl Lighting {
                     };
                     self.draw_flat_hdr_motion(
                         &mut pass,
-                        indexed.camera,
+                        (indexed.camera, indexed_radiance),
                         surface.is_some(),
                         previous_slot,
                         vertices,
@@ -500,6 +523,14 @@ impl Lighting {
                     );
                 } else {
                     pass.set_vertex_buffer(0, self.vertices.slice(..));
+                    if stage == LightingStage::Shade
+                        && let Some((_, radiance)) = &radiance_vertices
+                    {
+                        pass.set_vertex_buffer(
+                            1,
+                            radiance.slice(..u64::from(vertices) * VERTEX_STRIDE),
+                        );
+                    }
                     pass.draw(0..vertices, 0..1);
                 }
             }
@@ -516,7 +547,15 @@ impl Lighting {
                     LightingStage::Surface => MaterialPass::Surface,
                     LightingStage::Shade | LightingStage::TemporalLayers => MaterialPass::Shade {
                         ao,
-                        velocity_shade: velocity_shade.and_then(|shade| shade.material.as_ref()),
+                        radiance: if stage == LightingStage::Shade {
+                            radiance_vertices
+                                .as_ref()
+                                .and_then(|(plan, buffer)| MaterialRadiance::new(buffer, plan))
+                        } else {
+                            None
+                        },
+                        indexed_radiance: indexed_radiance.is_some(),
+                        velocity_shade,
                         phase: if composing {
                             ShadePhase::Composition
                         } else if temporal.is_some() {
@@ -541,7 +580,7 @@ impl Lighting {
                         geometry,
                         frame.draws,
                         surface.is_some(),
-                        previous_slot,
+                        (previous_slot, indexed_radiance.is_some()),
                         submission,
                     );
                 } else {

@@ -241,6 +241,7 @@ mod tests {
                     material_uvs: &[],
                     draws: &[draw],
                     lighting: None,
+                    radiance_2d: None,
                     visibility: None,
                 },
                 0,
@@ -278,6 +279,7 @@ mod tests {
             material_uvs: &[],
             draws: &[sprite],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         assert!(validate(&frame, 0).is_ok());
@@ -334,6 +336,7 @@ mod tests {
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         assert!(validate(&frame, 0).is_ok());

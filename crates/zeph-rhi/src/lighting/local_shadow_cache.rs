@@ -194,10 +194,12 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: Some(LightingFrame {
+                radiance_3d: None,
                 uniforms,
                 vertices: &[],
                 environment: None,
             }),
+            radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(
                 VisibilityView::new(identity)?,
                 &mesh,
@@ -271,10 +273,12 @@ mod tests {
             material_uvs: &[],
             draws: &draw,
             lighting: Some(LightingFrame {
+                radiance_3d: None,
                 uniforms,
                 vertices: &[],
                 environment: None,
             }),
+            radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(view, &mesh, &original)),
         };
         let moved = Frame {
@@ -374,10 +378,12 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: Some(LightingFrame {
+                radiance_3d: None,
                 uniforms,
                 vertices,
                 environment: None,
             }),
+            radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(view, &mesh, instances)),
         };
         let mut cache = LocalShadowCache::default();

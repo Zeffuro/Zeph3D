@@ -157,6 +157,14 @@ impl ViewportTarget {
 }
 
 impl ScenePreview<ViewportTarget> {
+    pub fn invalidate_cooked_assets(&mut self) -> Result<()> {
+        self.scene = None;
+        self.reset_motion_history();
+        self.textures
+            .drain()
+            .try_for_each(|handle| self.target.viewport.unload_texture(handle))
+    }
+
     pub fn for_egui(
         state: &egui_wgpu::RenderState,
         requested_aa: AntiAliasing,

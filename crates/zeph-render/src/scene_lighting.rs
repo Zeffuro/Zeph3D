@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use zeph_asset::AssetId;
 use zeph_rhi::{
     AoUniform, FogUniform, LightingFrame, LightingUniforms, LightingVertex, LocalLightUniform,
-    MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, ShadowCascadeUniform,
+    MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, ShadowCascadeUniform, radiance_3d,
 };
 use zeph_scene::{EntityId, Runtime};
 
@@ -22,6 +22,7 @@ mod local_lights;
 mod local_shadow;
 mod mesh;
 mod probe;
+mod radiance;
 pub use ambient_occlusion::AmbientOcclusionSettings;
 use boxes::LightingBox;
 pub use cascades::ShadowCascadeSettings;
@@ -31,6 +32,7 @@ pub use grade::GradeSettings;
 pub use height_fog::HeightFogSettings;
 use local_lights::PreparedLocalLights;
 pub(crate) use mesh::{LightingMesh, MaterialPrimitive, append_flat};
+pub use radiance::RadianceCascades;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -363,6 +365,8 @@ pub struct HdrSettings {
     pub grade: Option<GradeSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambient_occlusion: Option<AmbientOcclusionSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radiance_cascades: Option<RadianceCascades>,
 }
 
 impl Default for HdrSettings {
@@ -380,6 +384,7 @@ impl Default for HdrSettings {
             bloom: None,
             grade: None,
             ambient_occlusion: None,
+            radiance_cascades: None,
         }
     }
 }
@@ -562,6 +567,9 @@ impl HdrSettings {
         if let Some(ao) = self.ambient_occlusion {
             ao.validate()?;
         }
+        if let Some(radiance) = self.radiance_cascades {
+            radiance_3d::validate_rays(radiance.rays_per_receiver)?;
+        }
         Ok(())
     }
 }
@@ -589,6 +597,9 @@ impl LightingScene {
 pub(super) struct PreparedLighting {
     pub(crate) vertices: Vec<LightingVertex>,
     pub(crate) material_mesh: LightingMesh,
+    radiance_3d: Option<Arc<radiance_3d::Plan>>,
+    radiance_settings: Option<RadianceCascades>,
+    radiance_cache: Option<radiance::Cache>,
     geometry_shadow: Option<GeometryShadow>,
     exposure_ev: f32,
     environment: probe::PreparedEnvironment,
@@ -643,14 +654,19 @@ impl PreparedLighting {
             scene.swatch_emission[1],
         );
         let material_mesh = LightingMesh::new(project, mesh_index as usize, &mut vertices)?;
-        Ok(Self::from_settings(
+        let mut prepared = Self::from_settings(
             &scene.settings,
             style,
             vertices,
             material_mesh,
             None,
             |_| None,
-        ))
+        );
+        if let Some(radiance) = scene.settings.radiance_cascades {
+            prepared.radiance_3d =
+                radiance.prepare(project, &prepared.vertices, &prepared.material_mesh)?;
+        }
+        Ok(prepared)
     }
 
     pub(super) fn for_geometry(
@@ -743,6 +759,9 @@ impl PreparedLighting {
         Self {
             vertices,
             material_mesh,
+            radiance_3d: None,
+            radiance_settings: settings.radiance_cascades,
+            radiance_cache: None,
             exposure_ev: settings.exposure_ev,
             environment: probe::PreparedEnvironment::from_settings(settings),
             geometry_shadow,
@@ -877,6 +896,7 @@ impl PreparedLighting {
         LightingFrame {
             vertices: &self.vertices,
             environment: None,
+            radiance_3d: self.radiance_3d.as_ref(),
             uniforms: LightingUniforms {
                 camera_matrix: camera.clip.to_cols_array_2d(),
                 light_matrix: light_matrix.to_cols_array_2d(),

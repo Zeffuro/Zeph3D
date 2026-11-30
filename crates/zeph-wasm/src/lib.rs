@@ -5,10 +5,15 @@ use wasmtime::{
     Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
 };
 use zeph_asset::MAX_WASM_PLUGIN_BYTES;
-use zeph_gameplay::{GameplayValue, UiActivation, UiWidgetPatches, UiWidgetStates};
+use zeph_gameplay::{
+    GameplayCatalog, GameplayValue, UiActivation, UiWidgetPatches, UiWidgetStates,
+};
+use zeph_input::InputFrame;
 
+mod catalog;
 mod gameplay;
 mod imports;
+mod input;
 mod properties;
 mod ui_widgets;
 
@@ -68,6 +73,18 @@ impl PluginEngine {
         if uses_gameplay {
             gameplay::link(&mut linker)?;
         }
+        let uses_catalog = module
+            .imports()
+            .any(|import| import.module() == catalog::NAMESPACE);
+        if uses_catalog {
+            catalog::link(&mut linker)?;
+        }
+        let uses_input = module
+            .imports()
+            .any(|import| import.module() == input::NAMESPACE);
+        if uses_input {
+            input::link(&mut linker)?;
+        }
         let uses_ui = module
             .imports()
             .any(|import| import.module() == ui_widgets::NAMESPACE);
@@ -84,6 +101,8 @@ impl PluginEngine {
         Ok(PluginModule {
             instance,
             uses_gameplay,
+            uses_catalog,
+            uses_input,
             uses_ui,
             uses_ui_events,
         })
@@ -93,11 +112,21 @@ impl PluginEngine {
 pub struct PluginModule {
     instance: InstancePre<Host>,
     uses_gameplay: bool,
+    uses_catalog: bool,
+    uses_input: bool,
     uses_ui: bool,
     uses_ui_events: bool,
 }
 
 impl PluginModule {
+    pub fn uses_gameplay_catalog(&self) -> bool {
+        self.uses_catalog
+    }
+
+    pub fn uses_action_input(&self) -> bool {
+        self.uses_input
+    }
+
     pub fn instantiate(&self, capabilities: Capabilities) -> Result<Plugin> {
         self.instantiate_with_properties(capabilities, None)
     }
@@ -126,7 +155,9 @@ impl PluginModule {
                 actors: Vec::new(),
                 commands: Vec::new(),
                 scene_values: None,
+                catalog: None,
                 gameplay_writes: BTreeMap::new(),
+                input: None,
                 ui_widgets: None,
                 ui_events: Vec::new(),
                 ui_writes: UiWidgetPatches::new(),
@@ -156,6 +187,8 @@ impl PluginModule {
             store,
             update,
             uses_gameplay: self.uses_gameplay,
+            uses_catalog: self.uses_catalog,
+            uses_input: self.uses_input,
             uses_ui: self.uses_ui,
             uses_ui_events: self.uses_ui_events,
             faulted: false,
@@ -167,12 +200,20 @@ pub struct Plugin {
     store: Store<Host>,
     update: TypedFunc<i64, ()>,
     uses_gameplay: bool,
+    uses_catalog: bool,
+    uses_input: bool,
     uses_ui: bool,
     uses_ui_events: bool,
     faulted: bool,
 }
 
 impl Plugin {
+    pub fn set_gameplay_catalog(&mut self, catalog: Option<&GameplayCatalog>) {
+        if self.uses_catalog {
+            self.store.data_mut().catalog = catalog.cloned();
+        }
+    }
+
     pub fn new(bytes: &[u8], capabilities: Capabilities) -> Result<Self> {
         static ENGINE: OnceLock<Result<PluginEngine>> = OnceLock::new();
         let engine = ENGINE
@@ -183,7 +224,9 @@ impl Plugin {
     }
 
     pub fn step(&mut self, tick: u64, actors: &[Actor]) -> Result<&[Command]> {
-        Ok(&self.step_inner(tick, actors, None, None, &[])?.commands)
+        Ok(&self
+            .step_inner(tick, actors, None, None, &[], None)?
+            .commands)
     }
 
     pub fn step_with_gameplay(
@@ -192,7 +235,7 @@ impl Plugin {
         actors: &[Actor],
         values: &mut BTreeMap<String, GameplayValue>,
     ) -> Result<(&[Command], BTreeMap<String, GameplayValue>)> {
-        let host = self.step_inner(tick, actors, Some(values), None, &[])?;
+        let host = self.step_inner(tick, actors, Some(values), None, &[], None)?;
         Ok((&host.commands, std::mem::take(&mut host.gameplay_writes)))
     }
 
@@ -214,7 +257,19 @@ impl Plugin {
         ui: &mut UiWidgetStates,
         events: &[UiActivation],
     ) -> Result<(&[Command], BTreeMap<String, GameplayValue>, UiWidgetPatches)> {
-        let host = self.step_inner(tick, actors, Some(values), Some(ui), events)?;
+        self.step_with_scene_input(tick, actors, values, ui, events, None)
+    }
+
+    pub fn step_with_scene_input(
+        &mut self,
+        tick: u64,
+        actors: &[Actor],
+        values: &mut BTreeMap<String, GameplayValue>,
+        ui: &mut UiWidgetStates,
+        events: &[UiActivation],
+        input: Option<&mut InputFrame>,
+    ) -> Result<(&[Command], BTreeMap<String, GameplayValue>, UiWidgetPatches)> {
+        let host = self.step_inner(tick, actors, Some(values), Some(ui), events, input)?;
         Ok((
             &host.commands,
             std::mem::take(&mut host.gameplay_writes),
@@ -229,6 +284,7 @@ impl Plugin {
         mut values: Option<&mut BTreeMap<String, GameplayValue>>,
         mut ui: Option<&mut UiWidgetStates>,
         events: &[UiActivation],
+        mut input: Option<&mut InputFrame>,
     ) -> Result<&mut Host> {
         ensure!(!self.faulted, "Wasm plugin instance faulted");
         ensure!(actors.len() <= MAX_ACTORS, "too many Wasm plugin actors");
@@ -252,6 +308,9 @@ impl Plugin {
         if self.uses_gameplay {
             host.scene_values = values.as_deref_mut().map(std::mem::take);
         }
+        if self.uses_input {
+            host.input = input.as_deref_mut().map(std::mem::take);
+        }
         if self.uses_ui {
             host.ui_widgets = ui.as_deref_mut().map(std::mem::take);
         }
@@ -266,6 +325,9 @@ impl Plugin {
         host.ui_events.clear();
         if let Some(scene_values) = host.scene_values.take() {
             *values.expect("scene variable storage was moved into the host") = scene_values;
+        }
+        if let Some(frame) = host.input.take() {
+            *input.expect("input frame was moved into the host") = frame;
         }
         if let Some(widgets) = host.ui_widgets.take() {
             *ui.expect("UI widget storage was moved into the host") = widgets;
@@ -289,7 +351,9 @@ struct Host {
     actors: Vec<Actor>,
     commands: Vec<Command>,
     scene_values: Option<BTreeMap<String, GameplayValue>>,
+    catalog: Option<GameplayCatalog>,
     gameplay_writes: BTreeMap<String, GameplayValue>,
+    input: Option<InputFrame>,
     ui_widgets: Option<UiWidgetStates>,
     ui_events: Vec<UiActivation>,
     ui_writes: UiWidgetPatches,

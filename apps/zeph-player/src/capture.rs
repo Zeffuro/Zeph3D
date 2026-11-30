@@ -120,7 +120,7 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
             for step in 0..tick {
                 scene.frame(project, canvas, fixed_time(step))?;
                 if scene.has_fixed_actor_input() {
-                    scene.apply_input(Default::default())?;
+                    scene.apply_input(&Default::default())?;
                 }
             }
             scene

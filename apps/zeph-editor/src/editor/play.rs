@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -20,6 +21,7 @@ mod audio;
 mod positions;
 mod recording;
 mod ui_actions;
+mod view_input;
 
 const CLOCK_SCALE: u128 = 1_000_000_000;
 const MAX_CATCH_UP: u32 = 4;
@@ -58,6 +60,7 @@ pub(super) enum ViewCommand {
 #[derive(Default)]
 pub(super) struct Play {
     pub session: Option<Session>,
+    pub(super) save_directory: Option<PathBuf>,
     pub(super) audio: audio::Controller,
     last_recording: Option<Recording>,
     recording_path: String,
@@ -108,6 +111,15 @@ impl Play {
 impl Session {
     fn new(project: &Project, scene: usize, ui_test: Option<PreviewSettings>) -> Result<Self> {
         let mut renderer = SceneRenderer::new(project, scene)?;
+        let mut input = renderer
+            .supports_action_replay(project)
+            .then(|| {
+                super::input::RuntimeInput::new(
+                    project.input_map(),
+                    project.scenes[scene].duel().is_some(),
+                )
+            })
+            .transpose()?;
         if let Some(menu) = renderer.menu_mut() {
             if let Some(settings) = ui_test {
                 menu.set_test_insets(settings.insets);
@@ -118,6 +130,9 @@ impl Session {
                 }),
                 [0.0; 4],
             )?;
+            if let Some(input) = &mut input {
+                input.sync_menu(menu)?;
+            }
         }
         Ok(Self {
             scene,
@@ -132,15 +147,7 @@ impl Session {
             position_dialog: None,
             recording: None,
             reported_script_faults: HashSet::new(),
-            input: project.scenes[scene]
-                .supports_replay()
-                .then(|| {
-                    super::input::RuntimeInput::new(
-                        project.input_map(),
-                        project.scenes[scene].duel().is_some(),
-                    )
-                })
-                .transpose()?,
+            input,
         })
     }
 
@@ -678,145 +685,6 @@ impl Editor {
             input.reset_after_restore();
         }
         self.preview_pending = true;
-        Ok(())
-    }
-
-    pub(super) fn game_view_input(
-        &mut self,
-        ui: &egui::Ui,
-        response: &egui::Response,
-    ) -> Result<()> {
-        if let Some(session) = self.play.session.as_mut() {
-            if session.position_dialog.is_some() {
-                ui.ctx()
-                    .memory_mut(|memory| memory.surrender_focus(response.id));
-                return Ok(());
-            }
-            let dimensions = session.dimensions();
-            if let Some(input) = &mut session.input {
-                let menu_had_input = session
-                    .renderer
-                    .menu()
-                    .is_some_and(zeph_ui::menu::Menu::captures_gameplay);
-                let navigation = session.renderer.has_navigation();
-                if std::mem::take(&mut session.focus_test_view)
-                    || (navigation
-                        && !menu_had_input
-                        && response.clicked_by(egui::PointerButton::Secondary))
-                {
-                    response.request_focus();
-                }
-                let scroll_used = match input.sample(response, &mut session.renderer, dimensions) {
-                    Ok((changed, scroll_used)) => {
-                        self.preview_pending |= changed;
-                        scroll_used
-                    }
-                    Err(error) => {
-                        self.error = Some(format!("Game view: {error:#}"));
-                        false
-                    }
-                };
-                session.collect_menu_input();
-                if navigation
-                    && response.hovered()
-                    && !menu_had_input
-                    && !session
-                        .renderer
-                        .menu()
-                        .is_some_and(zeph_ui::menu::Menu::captures_gameplay)
-                    && let Some(point) = response.interact_pointer_pos()
-                {
-                    use zeph_render::NavigationPointer;
-                    let modifiers = ui.input(|input| input.modifiers);
-                    let intent = if response.clicked_by(egui::PointerButton::Primary) {
-                        Some(NavigationPointer::Select {
-                            additive: modifiers.shift,
-                        })
-                    } else if response.clicked_by(egui::PointerButton::Secondary) {
-                        if modifiers.ctrl && session.renderer.has_baked_navigation() {
-                            Some(NavigationPointer::ToggleBlocker)
-                        } else {
-                            Some(NavigationPointer::Move {
-                                queued: modifiers.shift,
-                            })
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(intent) = intent {
-                        let relative = (point - response.rect.min) / response.rect.size();
-                        let position = [
-                            f64::from(relative.x * dimensions[0]),
-                            f64::from(relative.y * dimensions[1]),
-                        ];
-                        session.navigation_pointer(position, intent)?;
-                        self.preview_pending = true;
-                    }
-                    return Ok(());
-                }
-                if session.renderer.has_character()
-                    && response.hovered()
-                    && !session
-                        .renderer
-                        .menu()
-                        .is_some_and(zeph_ui::menu::Menu::captures_gameplay)
-                {
-                    if response.dragged_by(egui::PointerButton::Secondary) {
-                        let delta = response.drag_delta();
-                        session.change_view(ViewCommand::Orbit {
-                            yaw: -delta.x * 0.012,
-                            pitch: -delta.y * 0.012,
-                        })?;
-                    }
-                    let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-                    if scroll != 0.0 && !scroll_used {
-                        session.change_view(ViewCommand::Zoom {
-                            distance_delta: -scroll * 0.006,
-                        })?;
-                    }
-                }
-                return Ok(());
-            }
-        }
-        if response.clicked() {
-            response.request_focus();
-        }
-        if !response.has_focus() || ui.ctx().text_edit_focused() || ui.ctx().any_popup_open() {
-            return Ok(());
-        }
-        let (rotation, zoom, projection) = ui.input(|input| {
-            if !input.focused {
-                return ([0.0, 0.0], 0.0, false);
-            }
-            let axis = |positive, negative| {
-                i8::from(input.key_pressed(positive)) as f32
-                    - i8::from(input.key_pressed(negative)) as f32
-            };
-            let rotation = [
-                axis(egui::Key::ArrowRight, egui::Key::ArrowLeft) * 0.10,
-                axis(egui::Key::ArrowUp, egui::Key::ArrowDown) * 0.10,
-            ];
-            let zoom = if response.hovered() {
-                -input.smooth_scroll_delta.y * 0.006
-            } else {
-                0.0
-            };
-            (rotation, zoom, input.key_pressed(egui::Key::P))
-        });
-        if rotation != [0.0, 0.0] {
-            self.change_game_view(ViewCommand::Orbit {
-                yaw: rotation[0],
-                pitch: rotation[1],
-            })?;
-        }
-        if zoom != 0.0 {
-            self.change_game_view(ViewCommand::Zoom {
-                distance_delta: zoom,
-            })?;
-        }
-        if projection {
-            self.change_game_view(ViewCommand::ToggleProjection)?;
-        }
         Ok(())
     }
 

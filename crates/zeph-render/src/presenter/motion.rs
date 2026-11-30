@@ -45,7 +45,7 @@ pub struct MotionFrame<'a> {
 #[derive(Default)]
 struct Sample {
     view: Option<View>,
-    checkpoint_shot: bool,
+    camera_shot: Option<u64>,
     camera_motion_cut: Option<(u64, usize)>,
     instances: HashMap<EntityId, InstanceSpan>,
     vertices: Vec<MotionVertex>,
@@ -144,7 +144,7 @@ impl MotionCorners {
 impl Sample {
     fn clear(&mut self) {
         self.view = None;
-        self.checkpoint_shot = false;
+        self.camera_shot = None;
         self.camera_motion_cut = None;
         self.instances.clear();
         self.vertices.clear();
@@ -176,8 +176,8 @@ impl MotionHistory {
         self.ready = false;
     }
 
-    pub(super) fn use_checkpoint_shot(&mut self, active: bool) {
-        self.pending.checkpoint_shot = active;
+    pub(super) fn use_camera_shot(&mut self, start: Option<u64>) {
+        self.pending.camera_shot = start;
     }
 
     pub(super) fn use_camera_motion_cut(&mut self, cut: Option<(u64, usize)>) {
@@ -311,7 +311,7 @@ impl MotionHistory {
     fn compatible(&self) -> bool {
         self.pending.view.is_some()
             && self.previous.view == self.pending.view
-            && self.previous.checkpoint_shot == self.pending.checkpoint_shot
+            && self.previous.camera_shot == self.pending.camera_shot
             && self.previous.camera_motion_cut == self.pending.camera_motion_cut
             && self.previous.hdr.clip.is_some() == self.pending.hdr.clip.is_some()
     }

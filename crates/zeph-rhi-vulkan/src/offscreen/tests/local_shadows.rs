@@ -119,10 +119,12 @@ fn native_local_shadows_sample_spot_and_point_tiles_after_resize() -> Result<()>
             material_uvs: if textured { &uvs } else { &[] },
             draws: if textured { &draws } else { &[] },
             lighting: Some(LightingFrame {
+                radiance_3d: None,
                 environment: None,
                 vertices: if textured { &receiver } else { &opaque },
                 uniforms: make_uniforms(spot, casts),
             }),
+            radiance_2d: None,
             visibility: None,
         };
         for size in [

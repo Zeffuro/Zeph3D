@@ -151,7 +151,7 @@ fn waystation_scout_motion_and_picking_share_resident_scenery() -> Result<()> {
         "held": ["move_forward"], "pressed": [], "released": []
     }))?;
     for _ in 0..10 {
-        renderer.apply_input(move_forward)?;
+        renderer.apply_input(&move_forward)?;
     }
     let (frame, motion) = renderer.frame_at_current_pose_with_motion(
         &project,

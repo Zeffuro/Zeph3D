@@ -43,22 +43,47 @@ pub(crate) fn browse_project() -> anyhow::Result<Option<std::path::PathBuf>> {
 pub(crate) fn browse_project_parent(
     initial_directory: Option<&std::path::Path>,
 ) -> anyhow::Result<Option<std::path::PathBuf>> {
+    browse_folder(
+        windows::core::w!("Choose a parent folder for the new project"),
+        initial_directory,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn browse_export_parent(
+    initial_directory: &std::path::Path,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    browse_folder(
+        windows::core::w!("Choose a parent folder for the export"),
+        Some(initial_directory),
+    )
+}
+
+#[cfg(windows)]
+fn browse_folder(
+    title: windows::core::PCWSTR,
+    initial_directory: Option<&std::path::Path>,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::{
-        Foundation::ERROR_CANCELLED,
+        Foundation::{ERROR_CANCELLED, HWND},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::Shell::{
             FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
             FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
         },
     };
-    use windows::core::{HRESULT, PCWSTR, w};
+    use windows::core::{HRESULT, PCWSTR};
+    use windows_sys::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
 
     let _apartment = ComApartment::enter()?;
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(w!("Choose a parent folder for the new project"))?;
+        dialog.SetTitle(title)?;
         dialog.SetOptions(
             dialog.GetOptions()?
                 | FOS_PICKFOLDERS
@@ -74,7 +99,11 @@ pub(crate) fn browse_project_parent(
                 let _ = dialog.SetFolder(&folder);
             }
         }
-        match dialog.Show(None) {
+        let foreground = GetForegroundWindow();
+        let owner = (GetWindowThreadProcessId(foreground, std::ptr::null_mut())
+            == GetCurrentThreadId())
+        .then_some(HWND(foreground));
+        match dialog.Show(owner) {
             Ok(()) => {}
             Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
                 return Ok(None);
@@ -257,6 +286,38 @@ pub(crate) fn browse_asset_source(
         ),
         Some(if source.is_dir() { &source } else { root }),
     )
+}
+
+#[cfg(windows)]
+pub(crate) fn browse_branding_icon(root: &std::path::Path) -> anyhow::Result<Option<String>> {
+    use anyhow::Context;
+    use windows_sys::w;
+
+    let assets = root.join("assets");
+    let initial = if assets.is_dir() { &assets } else { root };
+    let Some(file) = browse_file(
+        w!("Choose a game icon"),
+        w!("PNG images\0*.png\0"),
+        Some(initial),
+    )?
+    else {
+        return Ok(None);
+    };
+    let file = file.canonicalize()?;
+    let project = root.canonicalize()?;
+    let relative = file
+        .strip_prefix(project)
+        .context("Choose a PNG under the project's assets folder")?;
+    let path = relative
+        .to_str()
+        .context("The icon path must be valid Unicode")?
+        .replace('\\', "/");
+    let branding = zeph_render::ProjectBranding {
+        icon: Some(path.clone()),
+        ..Default::default()
+    };
+    branding.validate()?;
+    Ok(Some(path))
 }
 
 #[cfg(windows)]

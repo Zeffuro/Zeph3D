@@ -69,11 +69,13 @@ fn native_cascaded_shadow_atlas_survives_scene_switch_and_viewport_resize() -> R
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     let frame = |uniforms| Frame {
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &vertices,
             uniforms,
         }),
@@ -114,6 +116,7 @@ fn native_cascaded_shadow_atlas_survives_scene_switch_and_viewport_resize() -> R
         let shadowed = offscreen.draw_rgba8(Frame {
             lighting: Some(LightingFrame {
                 environment: None,
+                radiance_3d: None,
                 vertices: &occluded,
                 uniforms: diagnostic,
             }),

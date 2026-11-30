@@ -81,6 +81,13 @@ impl Timing {
         }
     }
 
+    pub(crate) fn compute_start(&self, pass_index: u32) -> wgpu::ComputePassTimestampWrites<'_> {
+        wgpu::ComputePassTimestampWrites {
+            end_of_pass_write_index: None,
+            ..self.compute_writes(pass_index)
+        }
+    }
+
     pub(crate) fn resolve<const N: usize>(&self, encoder: &mut wgpu::CommandEncoder) {
         self.resolve_passes(encoder, N);
     }

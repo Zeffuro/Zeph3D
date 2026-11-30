@@ -165,15 +165,42 @@ impl Editor {
                 {
                     let mut enabled = status.requested;
                     if ui.checkbox(&mut enabled, status.owner).changed() {
-                        toggle = Some((status.owner, enabled));
+                        toggle = Some((status.owner.to_owned(), enabled));
                     }
                     if let Some(reason) = &status.reason {
                         ui.label(reason);
                     }
                 }
             }
+            for (package, requested, reason) in self.extensions.packages.statuses(&self.extensions.current().enabled_extensions) {
+                if matches(Category::Extensions, &format!("extensions packages {}", package.owner)) {
+                    let mut enabled = requested;
+                    if ui.checkbox(&mut enabled, &package.owner).changed() {
+                        toggle = Some((package.owner.clone(), enabled));
+                    }
+                    if let Some(reason) = reason {
+                        ui.label(reason);
+                    }
+                }
+            }
             if let Some((owner, enabled)) = toggle {
-                self.set_extension_enabled(owner, enabled)?;
+                self.set_extension_enabled(&owner, enabled)?;
+            }
+            if matches(Category::Extensions, "extensions install local plugin package manifest") {
+                ui.add(egui::TextEdit::singleline(&mut self.extensions.packages.path)
+                    .char_limit(4096).hint_text("Local package manifest path"));
+                let path = self.extensions.packages.path.trim();
+                if ui.add_enabled(!path.is_empty(), egui::Button::new("Install package"))
+                    .on_hover_text("Grants scene access, an undoable entity command, and optional Wasm actor behavior")
+                    .clicked()
+                {
+                    let path = std::path::PathBuf::from(path);
+                    self.install_extension_package(&path)?;
+                    self.extensions.packages.path.clear();
+                }
+                for problem in &self.extensions.packages.problems {
+                    ui.label(problem);
+                }
             }
             if !found {
                 ui.label("No matching preferences");

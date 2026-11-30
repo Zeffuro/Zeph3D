@@ -26,7 +26,7 @@ impl EditorApp {
                 self.editor_mode_switch(ui);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let run_width = 3.0 * ICON_SIZE.x + 2.0 * ui.spacing().item_spacing.x;
+                    let run_width = 4.0 * ICON_SIZE.x + 3.0 * ui.spacing().item_spacing.x;
                     ui.allocate_ui_with_layout(
                         vec2(run_width, ICON_SIZE.y),
                         Layout::left_to_right(Align::Center),
@@ -76,19 +76,20 @@ impl EditorApp {
             .toolbar_action(ui, PLAY_STOP, "Stop editor play", |ui, label| {
                 Icon::Stop.button(ui, label)
             });
-        let label = "External Run";
-        let response = Icon::ExternalRun.button(ui, label);
-        let hover = self
-            .editor
-            .action_shortcut_text(ui.ctx(), RUN_CURRENT_SCENE)
-            .map_or_else(
-                || "Run in the standalone player".to_owned(),
-                |shortcut| format!("Run current scene in the standalone player ({shortcut})"),
+        ui.add_enabled_ui(!self.exporter.player_running(), |ui| {
+            self.editor.toolbar_action(
+                ui,
+                RUN_CURRENT_SCENE,
+                "Run current scene externally",
+                |ui, label| Icon::ExternalRun.button(ui, label),
             );
+        });
+        let label = "Standalone run options";
+        let response = Icon::RunOptions.button(ui, label);
         egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.scene_run_menu(ui));
-        response.on_hover_text(format!("{label}\n{hover}"));
+        response.on_hover_text(label);
     }
 }
 
@@ -101,6 +102,7 @@ enum Icon {
     Pause,
     Stop,
     ExternalRun,
+    RunOptions,
     Search,
 }
 
@@ -179,6 +181,9 @@ impl Icon {
                 path(vec![point(-1.0, 1.0), point(6.0, -6.0)]);
                 path(vec![point(1.5, -6.0), point(6.0, -6.0), point(6.0, -1.5)]);
             }
+            Self::RunOptions => {
+                path(vec![point(-5.0, -2.0), point(0.0, 3.0), point(5.0, -2.0)]);
+            }
             Self::Search => {
                 painter.circle_stroke(point(-1.5, -1.5), 4.5, stroke);
                 path(vec![point(2.0, 2.0), point(6.0, 6.0)]);
@@ -198,7 +203,8 @@ mod tests {
     use crate::editor::{Document, workspace::SceneRunAction};
 
     #[test]
-    fn workbench_tools_keep_their_edge_anchors_and_external_run_opens() -> anyhow::Result<()> {
+    fn workbench_tools_keep_their_edge_anchors_and_separate_run_from_options() -> anyhow::Result<()>
+    {
         let project = tempfile::tempdir()?;
         let manifest = project.path().join("project.json");
         fs::write(
@@ -266,7 +272,7 @@ mod tests {
         };
         let (save, stop, run) = positions(&draw(&mut app, 880.0, Vec::new()));
         assert!(save.x < 40.0);
-        assert!(run.x > 850.0);
+        assert!(run.x > 820.0);
         assert_eq!(save.y, stop.y);
         assert!(stop.x < run.x);
 
@@ -329,18 +335,41 @@ mod tests {
             draw(app, 410.0, vec![button(false)]);
             draw(app, 410.0, Vec::new())
         };
-        let menu = click(&mut app, narrow_run);
-        let current = menu
+        let options = narrow
             .shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Run current scene externally" => {
+                egui::Shape::Path(path)
+                    if path.points.len() == 3
+                        && path.points[1] - path.points[0] == vec2(5.0, 5.0)
+                        && path.points[2] - path.points[1] == vec2(5.0, -5.0) =>
+                {
+                    Some(path.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Standalone run options icon");
+        let menu = click(&mut app, options);
+        assert!(app.editor.scene_run_action.is_none());
+        assert!(menu.shapes.iter().any(|clipped| matches!(&clipped.shape,
+            egui::Shape::Text(text) if text.galley.text() == "Use project graphics"
+        )));
+        let settings = menu
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Open Project Settings" => {
                     Some(text.visual_bounding_rect().center())
                 }
                 _ => None,
             })
-            .expect("Standalone run menu");
-        click(&mut app, current);
+            .expect("Project Settings entry");
+        click(&mut app, settings);
+        assert!(
+            app.tool_windows
+                .contains(super::super::Panel::ProjectSettings)
+        );
+        click(&mut app, narrow_run);
         assert!(matches!(
             app.editor.scene_run_action,
             Some(SceneRunAction::Current)

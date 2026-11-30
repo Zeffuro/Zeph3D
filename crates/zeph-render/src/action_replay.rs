@@ -55,6 +55,10 @@ struct TimedRuntimeInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the public replay event payload inline"
+)]
 pub enum RuntimeInput {
     Menu {
         input: RecordedInput,
@@ -121,8 +125,8 @@ impl Recorder {
 
     pub fn push_frame(&mut self, tick: u32, input: InputFrame) {
         if input != self.carried {
+            self.carried = input.clone().without_edges();
             self.data.frames.push(TimedFrame { tick, input });
-            self.carried = input.without_edges();
         }
     }
 
@@ -299,8 +303,10 @@ impl Recording {
         let mut orders = self.navigation.into_iter().peekable();
         let mut frames = self.frames.into_iter().peekable();
         let mut carried = InputFrame::default();
-        let advance_scene =
-            project.scenes[index].has_game_components() || scene.requires_input_tick_simulation();
+        let definition = &project.scenes[index];
+        let advance_scene = definition.has_game_components()
+            || definition.has_luau_scripts()
+            || scene.requires_input_tick_simulation();
         let mut scene_tick = 0;
         for tick in 0..self.ticks {
             while let Some(order) = orders.next_if(|order| order.tick == tick) {
@@ -311,7 +317,7 @@ impl Recording {
             let frame = frames
                 .next_if(|frame| frame.tick == tick)
                 .map_or(carried, |frame| frame.input);
-            let gameplay = apply_replay_frame(frame, scene)
+            let gameplay = apply_replay_frame(&frame, scene)
                 .with_context(|| format!("action frame at tick {tick}"))?;
             carried = frame.without_edges();
             if gameplay {
@@ -345,7 +351,7 @@ impl Recording {
                 .next_if(|item| item.tick == tick)
                 .map_or(carried, |frame| frame.input);
             scene
-                .apply_action_input(frame)
+                .apply_action_input(&frame)
                 .with_context(|| format!("action frame at tick {tick}"))?;
             carried = frame.without_edges();
             advance_replay_tick(scene, tick)?;
@@ -415,30 +421,17 @@ impl RuntimeInput {
     }
 }
 
-pub fn apply_replay_frame(frame: InputFrame, scene: &mut SceneRenderer) -> Result<bool> {
+pub fn apply_replay_frame(frame: &InputFrame, scene: &mut SceneRenderer) -> Result<bool> {
     if let Some(menu) = scene.menu_mut()
-        && menu.route_frame(&frame)?
+        && menu.route_frame(frame)?
     {
+        scene.clear_script_action_input();
         scene.dispatch_gameplay_ui_actions()?;
         return Ok(false);
     }
     let gameplay = frame.context == zeph_input::Context::Gameplay;
     scene.apply_action_input(frame)?;
     Ok(gameplay)
-}
-
-impl SceneRenderer {
-    pub fn apply_action_input(&mut self, frame: InputFrame) -> Result<()> {
-        if frame.context == zeph_input::Context::Gameplay {
-            let [first, second, ..] = frame.players;
-            if self.has_duel() {
-                self.apply_player_inputs([first, second])?;
-            } else {
-                self.apply_input(first)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 pub fn advance_replay_tick(scene: &mut SceneRenderer, tick: u32) -> Result<()> {
@@ -457,14 +450,20 @@ fn scenario_hash(project: &Project, scene: &SceneRenderer, index: usize) -> Resu
     {
         authored["runtime_ui"] = serde_json::to_value(root)?;
     }
-    fingerprint(&(
+    let scenario = (
         authored,
         definition.entities().map(|world| &world.entities),
         definition
             .runtime_ui_id()
             .and_then(|id| project.runtime_ui(id)),
         scene.menu().map(|menu| menu.snapshot()),
-    ))
+    );
+    let catalog = project.gameplay_catalog();
+    if (definition.has_luau_scripts() || scene.uses_wasm_catalog()) && !catalog.is_empty() {
+        fingerprint(&(scenario, catalog))
+    } else {
+        fingerprint(&scenario)
+    }
 }
 
 fn fingerprint(value: &impl Serialize) -> Result<String> {

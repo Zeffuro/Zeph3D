@@ -15,7 +15,7 @@ use crate::{
     visibility::IndexedVisibility,
 };
 
-use super::{GeometryPass, Lighting, Materials};
+use super::{GeometryPass, Lighting, Materials, Radiance};
 
 #[derive(Default)]
 pub(crate) struct DrawKinds {
@@ -86,9 +86,15 @@ impl Lighting {
                 .as_mut()
                 .expect("HDR material resources were allocated");
             if indexed {
+                let radiance = self
+                    .radiance
+                    .as_ref()
+                    .filter(|_| frame.uses_3d_radiance())
+                    .and_then(Radiance::indexed_bindings)
+                    .map(|(layout, _)| layout);
                 materials.prepare_indexed(
                     frame,
-                    &self.bindings,
+                    (&self.bindings, radiance),
                     slots,
                     textures,
                     self.anti_aliasing,
@@ -192,7 +198,7 @@ impl Lighting {
         });
         if !streams.kinds.particles && !streams.kinds.sprites[1] {
             if let Some((materials, buffers)) = materials {
-                materials.record_batch(cmd, pass, sets, buffers, true, 0);
+                materials.record_batch(cmd, pass, sets, (buffers, None), true, 0);
             }
             return;
         }

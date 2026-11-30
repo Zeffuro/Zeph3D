@@ -4,12 +4,14 @@ Start here for project management, entity editing, reusable scenes, Play and exp
 
 [Documentation](README.md) / [Zeph3D](../README.md)
 
+Open **Help → Documentation** for the online manual or **Help → GitHub** for the engine repository. Both links are also available on the **Projects** screen.
+
 ## Start with a playable project
 
 1. Choose **New project** from Projects or **File → New Project…** from the editor. Enter a name, choose a new folder, select **Third Person**, and create the project. After a successful creation, the editor uses that project's parent folder for the next suggestion. Edit the suggested path or use **Browse…** to choose somewhere else.
 2. Press **F5**. Hold the right mouse button to look around, move with WASD relative to the camera, and jump with Space. Cross both pads to collect the gold pickups. Watch the HUD counter. Press **E** near the beacon to activate the checkpoint, then **R** to respawn at it. Open **Pause → Course Guide** for the course controls or **Pause → Settings** to try UI scale and control hints.
 3. Use **Scene Settings → Character** to change movement, camera, or [trigger colliders](gameplay.md#add-a-character-trigger). Select either pad's trigger in the Hierarchy to edit its [pickup counter connection](gameplay.md#connect-a-trigger-to-a-hud-label). In **Prefabs**, use the linked course marker to place another beacon. Open **Runtime UI** to [make your own full-screen page](runtime-ui.md#add-a-custom-full-screen-page), or select **Checkpoint sparks** to [preview its particles](#author-particle-emitters).
-4. Stop Play and save your changes. Open **Project → Export project…** to validate and export, then use **Run** in the Export window to try the package.
+4. Stop Play and save your changes. Open **Project → Export project…** to validate and export, then use **Run package** in the Export window to try it.
 
 ## Find scenes, objects, scripts, and text
 
@@ -21,9 +23,13 @@ Use **Ctrl+Shift+F** (**Cmd+Shift+F** on macOS) to search literal text in Luau f
 
 1. In a Third Person project, drop a glTF or GLB from your file manager onto the **Viewport**. Keep any files referenced by the glTF in their original relative folders. The editor imports the model and its dependencies and places the new entity where you release.
 2. The new entity opens in the Inspector with its cooked materials. To raise the visual while leaving its pivot in place, choose **Add Component → Visual Offset**. Click **Y** once, enter a height, and press **Enter**.
-3. Right-click the entity in the Hierarchy and choose **Save Branch as Prefab…**. Drag the saved prefab out of the **Prefabs** dock twice to place linked copies.
+3. Select the entity, press **F1**, search for **make prefab**, and choose **Save selection as prefab…**. Drag the saved prefab out of the **Prefabs** dock twice to place linked copies.
 4. Expand the first copy and change its member’s **Translation Y**. Change **Scale Y** on the second member, then scroll to **Apply to prefab** in the Prefabs dock. Both copies inherit the new scale, and the first keeps its own height.
 5. Save and press **F5** to check the layout in Play. Stop Play before exporting.
+
+To update the model, edit the managed copy or a dependency under your project's `source/` folder. Press **F1**, search for **Reimport a changed asset**, and choose **Review changes…** to see affected assets and their changed inputs. Confirm **Reimport** to rebuild the reviewed assets together. For one source, select the file in **Asset Sources** and choose **Details → Reimport changed dependents**. The editor refreshes the loaded assets in place and preserves unsaved edits and Undo history. During Play, the refresh takes effect when you stop the session. Scene and prefab references keep their asset IDs.
+
+To inspect a cooked asset, select it and open **Details**. **Dependencies** shows files that need attention first and labels the primary source, external glTF inputs and generated material textures. Click a linked filename to reveal it in **Assets** or **Sources**.
 
 ## Edit the Showcase
 
@@ -57,9 +63,17 @@ Launch `zeph-editor` without arguments to browse for a project or choose one fro
 
 Open **Project → Project Settings** to edit the project name and default scene or open the Input Map. Open **Edit → Editor Preferences** to choose a color scheme, a bundled or custom font, viewport anti-aliasing, or enabled extensions. These preferences are local to the workspace. **Window → Panels → Plugin Tools** opens tools from enabled plugins. The included **showcase-tools** plugin provides **Insert marker** and **Register signal recipe** in both that panel and Find Action. Its marker has a **Marker size** field in the Inspector.
 
+## Install a local extension
+
+In Showcase, open **Editor Preferences → Extensions**. Enter `source/survey-tools.zephextension.json` and choose **Install package**. The sample requires a Wasm-enabled editor and the enabled Showcase Tools extension. Press **F1** and open **Survey Tools**, then choose **Place survey beacon**. The same command is available in Find Action and takes one Undo step.
+
+Select the beacon and change **Height** under its Rust Script properties. Press **F5** to see the actor move to that height. The extension checkbox controls its editor dock and command. Existing beacons keep their authored properties, and Checked export includes their referenced Wasm behavior.
+
 **Window → Plugin Panels** opens the named panels contributed by enabled plugins. You can also find them by name with **F1**. **Scene Summary** is a named panel from the included plugin. Move its tab or dock it alongside any other editor view. Save the layout to restore it next time.
 
-Each settings panel opens in a resizable window and is focused if already open. **Dock in workbench** moves it to the main workspace, and **Undock** in the tab's context menu moves it back. Project Settings shares the editor's undo history and has a **Save project** button. Direct control uses `tool_window` with `panel` set to `"project_settings"` or `"preferences"` and `operation` set to `"open"`, `"dock"` or `"close"`.
+Each settings panel opens in a resizable window and is focused if already open. **Dock in workbench** moves it to the main workspace, and **Undock** in the tab's context menu moves it back. Project Settings shares the editor's undo history and has a **Save project** button. Open **Gameplay Catalog** there to author project-wide items, quests and dialogue. [Gameplay Catalog guide](gameplay.md#author-shared-items-quests-and-dialogue)
+
+Direct control uses `tool_window` with `panel` set to `"project_settings"` or `"preferences"` and `operation` set to `"open"`, `"dock"` or `"close"`.
 
 ## Entities and viewport navigation
 
@@ -98,6 +112,12 @@ Open **Inspector → Camera → Motion** for a placed camera, or edit a saved ca
 With a **Follow target** selected, enable **Camera collision** and apply the follow settings. On each blocking entity, choose **Add Component → Camera Obstacle**. The box is centered on the entity and defaults to a local half extent of 1 scene unit on each axis. The entity's model transform positions, rotates, and scales the box. If the parent hierarchy shears the box, collision uses an enclosing box. The sphere probe starts at the follow target plus **Pivot height** and uses **Probe radius** to keep clearance. The camera pulls in immediately when blocked and returns as the obstruction clears, using **Recovery damping** in seconds.
 
 For a path, set **Motion** to **Path** and create the first key. Navigate with the editor camera, set **Capture time**, and choose **Capture viewport key**. Each key stores a pose and lens. Set how the camera leaves each key with **Hold**, **Linear**, or **Smooth**. Scrub the path in Edit mode, and use **Use for Play** to make it the active shot. Enable **Repeat in Play** for a loop. The **Camera Motion Workshop** in Showcase includes both camera setups.
+
+### Reveal a character checkpoint
+
+In a character scene with a checkpoint, save a perspective view from the viewport’s **Camera settings…**, then choose **Use for checkpoint shot**. Enable **Face checkpoint** to turn the character toward the checkpoint on interaction. Set **Checkpoint hold** and **Ease back** in ticks and choose **Apply shot settings**. Use zero for an immediate return. With a positive ease duration, Interact again to begin the return early. Movement and orbit resume when the perspective follow camera takes over.
+
+To animate a checkpoint or Luau shot, set **Motion** to **Path** on its saved perspective view. Choose **Look through** to preview the path, then click a timeline key to select it and scrub to its pose. The path starts when the shot begins and runs for the configured hold. After the final key, the camera holds that pose unless **Repeat during shot** is enabled. An early return starts from the last displayed pose.
 
 Toggle **View → Construction grid** to show the world axes and move-snap spacing in Edit. The grid uses the Move grid value in the viewport's snap controls and displays coarser multiples as you zoom out. Front and Back use XY, Left and Right use YZ, and Top and Bottom use XZ.
 
@@ -140,9 +160,17 @@ Play **Streamed Spatial Audio** to hear the moving chime. **Pause** suspends out
 
 To keep a position from Play, open **Character and Camera Course**, move the character, and pause. Choose **Apply Positions**, check **Character**, and choose **Apply and Stop**. The dialog shows the local positions before and during Play. Each apply is one undoable edit. Ordinary **Stop** discards gameplay changes.
 
-In **Action Input Workshop**, click the game view to steer with WASD or the arrow keys. Press **R** to reset. Touch dragging steers on touch devices. On Windows, use an XInput controller's directional pad or left stick. Use **Shift+F1** or click another panel to return keyboard focus to the editor. Open **Project → Input Map** to browse gameplay and menu actions, edit their bindings, or apply an All devices, Keyboard, Gamepad or Touch preset. Stop Play before authoring bindings. Save the project to include its revised bindings in an export.
+In **Action Input Workshop**, click the game view to steer with WASD or the arrow keys. Press **R** to reset. Touch dragging steers on touch devices. Use the D-pad or left stick of an XInput controller on Windows or an evdev gamepad on Linux. Use **Shift+F1** or click another panel to return keyboard focus to the editor. Open **Project → Input Map** to browse gameplay and menu actions, edit their bindings, or apply an All devices, Keyboard, Gamepad or Touch preset. Stop Play before authoring bindings. Save the project to include its revised bindings in an export.
 
-Open **Character and Camera Course** and start Play. Use WASD or arrows to move, **Space** to jump, **E** near the checkpoint beacon, and **R** to respawn. On Windows XInput, use the left stick or D-pad, right bumper, Y, and X respectively. Orbit with **I J K L**, the right stick, or right-drag. Zoom with **U O**, the left and right triggers, or the scroll wheel. Stop Play to change the keyboard or gamepad bindings under **Project → Input Map**. **Escape** opens the pause menu. In the standalone player **Shift+Space** controls transport, including when started with `--paused`. In Edit mode, **Inspector → Scene properties → Character** exposes the motor, camera rig, interaction, respawn, and terrain settings.
+Choose **Add binding → Keyboard** or click an existing keyboard binding. Press a key or hold the modifiers and press the key to capture the chord. The capture includes Insert, punctuation, and the function keys your platform reports.
+
+Choose **Add binding → Mouse**, then click or scroll in the capture area. Hold any modifiers you want in the binding. A wheel direction produces a press and release in the same game tick. On Windows and Linux, choose **Gamepad (press to bind)** to record a button, stick direction, or trigger. Linux reads gamepads through the desktop session’s existing access to `/dev/input/event*`. The **Gamepad** submenu also lets you select a control by name.
+
+To add a project action, enter a name such as `signal_beacon` and select **Add action**. Open its Gameplay row and choose **Add binding**. You can capture a keyboard chord or select a supported gamepad or touch control. Presets keep project actions and their bindings. [Read the action in Luau](gameplay.md#read-a-project-input-action).
+
+The D-pad, stick directions, stick clicks, face buttons, bumpers, Start, Back and triggers can each have their own binding. In the same input context, a specific binding takes priority over a combined default such as **B or Start**. Binding **B button** to a different action leaves Start on the combined binding. Stick directions and triggers act as buttons when they cross their thresholds.
+
+Open **Character and Camera Course** and start Play. Use WASD or arrows to move, **Space** to jump, **E** near the checkpoint beacon, and **R** to respawn. With a gamepad on Windows or Linux, use the left stick or D-pad, right bumper, the top face button, and the left face button respectively. Orbit with **I J K L**, the right stick, or right-drag. Zoom with **U O**, the left and right triggers, or the scroll wheel. Stop Play to change the keyboard or gamepad bindings under **Project → Input Map**. **Escape** opens the pause menu. In the standalone player **Shift+Space** controls transport, including when started with `--paused`. In Edit mode, **Inspector → Scene properties → Character** exposes the motor, camera rig, interaction, respawn, and terrain settings.
 
 In **Root Motion Course**, hold a movement key to advance the stride clip. Its planar translation follows the input direction, and the capsule motor handles collisions, grounding, and jumping. **Inspector → Scene properties → Character → Root motion** sets the cooked animation, root joint, playback rate, distance scale, and looping. **Avatar entity** binds the same clip to a child of the character actor. The robot's limbs and vertical motion follow the clip while the capsule controls where it stands. Select a cooked animation in Assets to change the source. Direct control uses `set_character`, and `inspect_play_frame` reports the clip phase and requested movement.
 
@@ -160,7 +188,7 @@ Play **Navigation and Formations** to move six units around a divider. Left-clic
 
 In **Lane Battle**, right-click to move the hero and meet the enemy wave in the gap. Press **F** to burst when hostiles are in range and the HUD shows **Ready**. Reach the enemy core and reduce its health to zero. The default gamepad left bumper also casts. Press **R** or gamepad **X** to restart. In Edit mode, the **Lane battle** section of the navigation board configures both teams, their goals, the core, and the hero's ability and resources.
 
-In **Duel Lab**, start Play and click the viewport to focus it. Player one uses **A/D** to move and **F** to strike. Player two uses **J/L** and **K**. **R** restarts the round. The first two Windows XInput controllers also use separate player slots. The blue overlays show hurt boxes, yellow shows push boxes, and red shows strike boxes. Inspect recent commands in **Input → Duel input history**. Stop Play to edit strike frames, damage, and collision boxes under **Inspector → Scene → Duel frame data**.
+In **Duel Lab**, start Play and click the viewport to focus it. Player one uses **A/D** to move and **F** to strike. Player two uses **J/L** and **K**. **R** restarts the round. The first two gamepads on Windows or Linux also use separate player slots. The blue overlays show hurt boxes, yellow shows push boxes, and red shows strike boxes. Inspect recent commands in **Input → Duel input history**. Stop Play to edit strike frames, damage, and collision boxes under **Inspector → Scene → Duel frame data**.
 
 ## Edit the hierarchy
 
@@ -214,10 +242,14 @@ Direct control provides the `bake_navigation` action and the `inspect_navigation
 
 Open **Window → Profiler** to capture the visible viewport. Drag the dock divider for more room. CPU viewport update time includes scene extraction, preparation and submission. GPU viewport time covers the encoded viewport commands. These scopes exclude egui composition, presentation and input latency. The panel shows pass order, submitted work and cached textures. **Collider view** switches supported physics scenes to outlines. Capture pauses when the Profiler or viewport is hidden, and the Console keeps a bounded message history.
 
-Use **Play → External Run → Run current scene externally** (**Shift+F6**) or **Run specific scene externally…** (**Ctrl+Shift+F5**) to launch the project in the standalone player beside the editor. Save pending changes when prompted. Use **Stop standalone player** to end that session.
+Use the toolbar's **Run current scene externally** button (**Shift+F6**) to launch the active scene in the standalone player. The adjacent dropdown offers **Run specific scene externally…** (**Ctrl+Shift+F5**), graphics options for that launch, **Open Project Settings**, and **Stop standalone player** during a session. Save pending changes when prompted.
 
-Open **Project → Export project…** to validate or export the current committed revision, including unsaved edits. Choose a player executable and an unused output directory whose parent exists. The **Standalone** profile checks the project and its runtime assets. The **Checked** profile also runs the packaged player's project check before installation. The Export dock reports progress and records the last successful package. Use **Run** to launch that package.
+Open **Project → Export project…** to export the current committed revision, including unsaved edits. Enter an unused output folder under an existing parent. On Windows, **Choose parent folder…** places the package under a folder you pick. **Player and runtime options** lets you override the player beside the editor.
 
-To update an existing package, enable **Replace existing package** in the Export dock. The packer CLI also accepts `--replace`. The output volume must support atomic directory exchange. The receipt shows the folder holding the complete previous package.
+**Validate dependencies** runs preflight. **Checked**, the default in the Export window, also runs the packaged player's project check before installation. **Standalone** validates and assembles the package. After export, use **Open package folder** or **Run package**.
+
+Use **Game icon and title…** in Export to open the project's **Branding** settings. Enter a game window title or choose a square PNG under the project's `assets/` folder, then select **Apply branding**. Games use the Zeph3D icon by default. Windows exports also use the selected icon for the packaged executable.
+
+To update an existing package, enable **Replace existing package**. The packer CLI also accepts `--replace`. The output volume must support atomic directory exchange. The receipt shows the folder holding the complete previous package.
 
 On WSL, choose an output folder on the Linux filesystem so atomic installation is available.

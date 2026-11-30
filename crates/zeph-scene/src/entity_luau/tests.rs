@@ -24,6 +24,63 @@ const TRANSLATE: &str = r#"
 "#;
 
 #[test]
+fn named_script_input_edges_survive_zero_ticks_and_reach_all_attachments_once() -> Result<()> {
+    let mut runtime = Runtime::default();
+    let mut observers = Vec::new();
+    for name in ["first", "second"] {
+        let entity = runtime.spawn(None, LocalTransform::default(), None, None)?;
+        runtime.attach_luau(
+            entity,
+            name,
+            r#"
+            return function(tick, actors, _, _, gameplay)
+                local signal = gameplay.actions[1].signal_beacon
+                if tick == 1 then
+                    assert(signal.held and signal.pressed and not signal.released)
+                elseif tick == 2 then
+                    assert(signal.held and not signal.pressed and not signal.released)
+                elseif tick == 3 then
+                    assert(not signal.held and not signal.pressed and signal.released)
+                else
+                    assert(signal == nil)
+                end
+                return {{actors[1].id, tick, 0, 0}}
+            end
+            "#,
+            1.0,
+        )?;
+        observers.push(entity);
+    }
+    let frame = |held: bool| {
+        let action = serde_json::json!([{"named": "signal_beacon"}]);
+        let state = if held {
+            serde_json::json!({"held": action, "pressed": action, "released": []})
+        } else {
+            serde_json::json!({"held": [], "pressed": [], "released": action})
+        };
+        let empty = serde_json::json!({"held": [], "pressed": [], "released": []});
+        serde_json::from_value(serde_json::json!({
+            "context": "gameplay",
+            "players": [state, empty, empty, empty],
+        }))
+    };
+    runtime.set_script_input(Some(frame(true)?));
+    assert_eq!(runtime.advance_current_pose(Duration::ZERO)?.time.tick, 0);
+    assert_eq!(runtime.advance_current_pose(FRAME * 2)?.time.tick, 2);
+    for &entity in &observers {
+        assert_eq!(runtime.luau_fault(entity), None);
+        assert_eq!(runtime.local_translation(entity), Some(Vec3::X * 2.0));
+    }
+    runtime.set_script_input(Some(frame(false)?));
+    assert_eq!(runtime.advance_current_pose(FRAME * 2)?.time.tick, 4);
+    for entity in observers {
+        assert_eq!(runtime.luau_fault(entity), None);
+        assert_eq!(runtime.local_translation(entity), Some(Vec3::X * 4.0));
+    }
+    Ok(())
+}
+
+#[test]
 fn script_widget_receives_trigger_without_gameplay_variables() -> Result<()> {
     let mut runtime = Runtime::default();
     runtime.set_initial_ui_widgets(

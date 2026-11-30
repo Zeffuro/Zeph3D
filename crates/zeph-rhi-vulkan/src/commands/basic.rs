@@ -5,6 +5,7 @@ use crate::{
     multisample,
     oit::OitTargets,
     pipeline::MATERIAL_UV_BINDING,
+    radiance_2d::receives_lighting,
     target::{Destination, DrawTarget},
     visibility::IndexedDraw,
 };
@@ -187,7 +188,9 @@ impl Commands {
         let device = &self.gpu.device;
         let cmd = self.command;
         let timer = self.timer();
-        timer.start(0);
+        if frame.radiance_2d.is_none() {
+            timer.start(0);
+        }
         let fxaa = self.fxaa.as_ref();
         let overlays = plan.has_overlay();
         let color_view = fxaa.map_or(target.color_view, |fxaa| fxaa.image.view);
@@ -282,6 +285,12 @@ impl Commands {
     ) {
         let device = &self.gpu.device;
         let cmd = self.command;
+        let lit_sprite = frame.radiance_2d.map(|_| {
+            self.radiance_2d
+                .as_ref()
+                .expect("prepared radiance cascades")
+                .sprite()
+        });
         unsafe {
             if !frame.draws.is_empty() {
                 device.cmd_bind_vertex_buffers(cmd, 0, &[self.vertices.handle()], &[0]);
@@ -307,6 +316,7 @@ impl Commands {
             }
             let mut prepared = self.draw_descriptors.prepared();
             for &draw in frame.draws {
+                let lit = lit_sprite.filter(|_| receives_lighting(draw));
                 let (pipeline, count) = match draw.raster_texture() {
                     None if draw.is_particle() => (target.pipelines.particle(), 0),
                     None => (&target.pipelines.color, 0),
@@ -320,7 +330,13 @@ impl Commands {
                     Some(DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_)) => {
                         unreachable!("screen overlay raster texture")
                     }
-                    Some(DrawTexture::Sprite(_)) => (target.pipelines.sprite(draw.alpha), 1),
+                    Some(DrawTexture::Sprite(_)) => (
+                        lit.map_or_else(
+                            || target.pipelines.sprite(draw.alpha),
+                            |(pipeline, _)| pipeline,
+                        ),
+                        1,
+                    ),
                     Some(DrawTexture::Material { separate_uvs, .. }) => (
                         target.pipelines.material(draw.alpha, false, separate_uvs),
                         2,
@@ -336,12 +352,19 @@ impl Commands {
                 }
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.handle);
                 if let Some(descriptors) = descriptors {
+                    let lit_sets;
+                    let sets = if let Some((_, field)) = lit {
+                        lit_sets = [descriptors[0], field];
+                        &lit_sets[..]
+                    } else {
+                        &descriptors[..count]
+                    };
                     device.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
                         pipeline.layout,
                         TEXTURE_SET,
-                        &descriptors[..count],
+                        sets,
                         &[],
                     );
                 }

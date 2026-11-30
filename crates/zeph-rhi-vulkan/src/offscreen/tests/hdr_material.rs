@@ -110,6 +110,7 @@ fn native_hdr_material_coverage_blending_and_cache_survive_reuse() -> Result<()>
             material_uvs: &uvs,
             draws,
             lighting: Some(LightingFrame {
+                radiance_3d: None,
                 environment: None,
                 vertices: &legacy,
                 uniforms: LightingUniforms {
@@ -138,6 +139,7 @@ fn native_hdr_material_coverage_blending_and_cache_survive_reuse() -> Result<()>
                     environment_irradiance: Default::default(),
                 },
             }),
+            radiance_2d: None,
             visibility: None,
         };
         let probe = |pixels: &[u8], x| {

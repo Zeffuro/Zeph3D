@@ -21,6 +21,15 @@ use super::{
 
 mod settings;
 
+pub(super) fn consume_plain_key(events: &mut Vec<egui::Event>, key: Key) -> bool {
+    let previous = events.len();
+    events.retain(|event| {
+        !matches!(event, egui::Event::Key { key: pressed_key, pressed: true, modifiers, .. }
+            if *pressed_key == key && modifiers.matches_exact(Modifiers::NONE))
+    });
+    events.len() != previous
+}
+
 const FILE: &str = ".zeph-editor-keymap.json";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 8192;

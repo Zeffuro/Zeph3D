@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use anyhow::Result;
 use glam::Mat4;
 use zeph_rhi::{
     AlphaMode, Draw, Extent, Frame, HdrMotion, HdrTemporalInputs, LightingStage,
-    ResidentVisibilityInstances, TextureHandle, Vertex,
+    ResidentVisibilityInstances, TextureHandle, Vertex, radiance_3d::Plan,
 };
 
 use crate::{
@@ -70,12 +70,14 @@ impl Temporal {
         render: &mut RenderDevice,
         frame: Frame<'_>,
         explicit_flat: bool,
+        visualize_motion: bool,
     ) -> Result<()> {
         render.prepare_temporal_indexed_hdr_motion(
             frame,
             &self.settings,
             self.history.each_ref().map(|slot| &slot.depth),
             explicit_flat,
+            visualize_motion,
         )
     }
 
@@ -112,6 +114,7 @@ impl Temporal {
         let previous = prior.filter(|(_, old)| {
             continuous
                 && pose.environment == old.environment
+                && (visualize_motion || pose.same_radiance(old))
                 && match reprojection {
                     HdrReprojection::Camera => {
                         pose.same_geometry(old)
@@ -330,6 +333,7 @@ pub(super) struct HdrPose {
     clip: Mat4,
     eye: [f32; 4],
     environment: Option<(TextureHandle, bool)>,
+    radiance: Option<Weak<Plan>>,
 }
 
 enum HdrGeometry {
@@ -381,6 +385,10 @@ impl HdrPose {
             environment: lighting
                 .environment
                 .map(|handle| (handle, lighting.shows_sky())),
+            radiance: lighting
+                .radiance_3d
+                .filter(|_| frame.uses_3d_radiance())
+                .map(Arc::downgrade),
         }
     }
 
@@ -391,6 +399,14 @@ impl HdrPose {
         match (&self.geometry, &other.geometry) {
             (HdrGeometry::Indexed(a), HdrGeometry::Indexed(b)) => a.same_geometry(b),
             (HdrGeometry::Stream(a), HdrGeometry::Stream(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn same_radiance(&self, previous: &Self) -> bool {
+        match (&self.radiance, &previous.radiance) {
+            (Some(current), Some(old)) => Weak::ptr_eq(current, old),
+            (None, None) => true,
             _ => false,
         }
     }

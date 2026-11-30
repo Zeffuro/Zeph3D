@@ -14,6 +14,7 @@ pub(in crate::editor) struct ImportPlacement {
     pub document: PathBuf,
     pub scene: String,
     pub revision: u64,
+    pub wayland_generation: Option<u64>,
     pub destination: ImportDestination,
 }
 

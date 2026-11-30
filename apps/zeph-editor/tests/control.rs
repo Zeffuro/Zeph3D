@@ -21,6 +21,9 @@ mod clipboard;
 mod duel;
 #[path = "control/duplicate.rs"]
 mod duplicate;
+#[cfg(feature = "wasm")]
+#[path = "control/extension_packages.rs"]
+mod extension_packages;
 #[path = "control/extensions.rs"]
 mod extensions;
 #[path = "control/hdr.rs"]

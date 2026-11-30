@@ -15,13 +15,17 @@ use crate::{
     render::{FrameTarget, RenderDevice},
     request_adapter,
     temporal_target::TemporalTarget,
+    texture_upload::TextureUploads,
 };
+
+mod texture_upload;
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const COLOR_USAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::COPY_SRC);
 
 pub struct WgpuOffscreen {
+    texture_uploads: TextureUploads,
     pub(super) render: RenderDevice,
     output: wgpu::Texture,
     view: wgpu::TextureView,
@@ -177,6 +181,7 @@ impl WgpuOffscreen {
                 (output, view, staging)
             })?;
         Ok(Self {
+            texture_uploads: TextureUploads::default(),
             render,
             output,
             view,
@@ -703,6 +708,7 @@ mod tests {
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         let pixels = target.draw_rgba8(frame)?;
@@ -771,6 +777,7 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         })?;
         let (pixels, remainder) = pixels.as_chunks::<4>();
@@ -842,11 +849,13 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         let lit_frame = |uniforms| Frame {
             lighting: Some(LightingFrame {
                 environment: None,
+                radiance_3d: None,
                 vertices: &vertices,
                 uniforms,
             }),
@@ -925,6 +934,7 @@ mod tests {
         let imported = |handle| Frame {
             lighting: Some(LightingFrame {
                 environment: Some(handle),
+                radiance_3d: None,
                 vertices: &vertices,
                 uniforms: LightingUniforms {
                     settings: [0.0, 2.0, 0.0, 0.0],
@@ -968,6 +978,7 @@ mod tests {
         let pole = target.draw_rgba8(Frame {
             lighting: Some(LightingFrame {
                 environment: None,
+                radiance_3d: None,
                 vertices: &pole_quad,
                 uniforms: LightingUniforms {
                     eye: [0.0, 1.0, 0.0, 1.0],
@@ -1046,6 +1057,7 @@ mod tests {
         let highlight = target.draw_rgba8(Frame {
             lighting: Some(LightingFrame {
                 environment: None,
+                radiance_3d: None,
                 vertices: &mirror,
                 uniforms: LightingUniforms {
                     light_matrix: identity,

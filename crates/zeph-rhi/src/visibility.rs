@@ -803,6 +803,7 @@ impl<'a> VisibilityFrame<'a> {
             vertices: &vertices,
             draws: if vertices.is_empty() { &[] } else { &draws },
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         })
     }

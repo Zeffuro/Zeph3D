@@ -60,6 +60,43 @@ fn runtime_ui_design_uses_the_workbench_inspector() -> Result<()> {
     assert!(output.shapes.iter().any(|shape| {
         matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Text")
     }));
+    app.editor.select_ui_widget(None)?;
+    app.open_help(&ctx);
+    let mut help = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 620.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.show_help(ui.ctx()),
+        )
+    };
+    help(vec![]);
+    help(vec![egui::Event::Text("set_hud_gameplay_label".into())]);
+    help(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert_eq!(
+        app.editor
+            .selected_ui_widget()
+            .map(|selection| selection.widget),
+        Some(1)
+    );
+    assert!(!app.editor.session.is_dirty());
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.ui(ui, &mut eframe::Frame::_new_kittest());
+    });
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Gameplay text")
+    }));
     Ok(())
 }
 
@@ -141,7 +178,17 @@ fn project_export_opens_in_a_window_and_can_dock_again() -> Result<()> {
     };
     draw();
     let output = draw();
-    for label in ["Dock in workbench", "Output folder", "Validate"] {
+    let mut labels = vec![
+        "Dock in workbench",
+        "Output folder",
+        "Checked",
+        "Validate dependencies",
+        "Player and runtime options",
+    ];
+    if cfg!(windows) {
+        labels.push("Choose parent folder…");
+    }
+    for label in labels {
         assert!(
             output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)

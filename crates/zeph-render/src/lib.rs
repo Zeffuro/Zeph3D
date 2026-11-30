@@ -1,6 +1,7 @@
 pub mod action_replay;
 pub mod ascii;
 mod asset_placement;
+mod branding;
 mod camera;
 mod character;
 mod colliders;
@@ -10,6 +11,7 @@ mod duel;
 pub mod editing;
 mod entity_runtime;
 mod entity_scene;
+mod gameplay_saves;
 mod gameplay_variables;
 mod geometry;
 mod hybrid;
@@ -28,14 +30,17 @@ mod recipe;
 mod recipe_package;
 mod runtime_ui;
 mod ui_components;
+pub use gameplay_saves::{GameplaySaveSettings, SaveSlotAction};
 pub use runtime_ui::{
-    GameplayUiAction, GameplayVisibilityBinding, HudGameplayLabelBinding, PlayerSettingsLabels,
-    SceneUiAction,
+    GameplayUiAction, GameplayVisibilityBinding, HudGameplayLabelBinding, PlayerControls,
+    PlayerSettingsLabels, SceneUiAction,
 };
 pub use zeph_gameplay::{
-    GameplayItem, GameplayItems, GameplayNumber, GameplayNumberOperation, GameplayValue,
-    GameplayValueAction, MAX_GAMEPLAY_ITEMS, MAX_GAMEPLAY_ITEMS_JSON_BYTES,
-    MAX_GAMEPLAY_TEXT_BYTES,
+    CatalogDialogue, CatalogDialogueChoice, CatalogDraft, CatalogItem, CatalogQuest,
+    CatalogQuestStage, GameplayCatalog, GameplayItem, GameplayItems, GameplayNumber,
+    GameplayNumberOperation, GameplayValue, GameplayValueAction, MAX_DIALOGUE_CHOICES,
+    MAX_GAMEPLAY_ITEMS, MAX_GAMEPLAY_ITEMS_JSON_BYTES, MAX_GAMEPLAY_TEXT_BYTES, MAX_QUEST_STAGES,
+    valid_gameplay_name,
 };
 mod scene_2d;
 mod scene_audio;
@@ -67,10 +72,11 @@ use zeph_asset::{
 };
 
 pub use asset_placement::{AssetPlacementShape, LoadAssetPlacement};
+pub use branding::{BrandingIcon, ProjectBranding, default_branding_icon};
 pub use camera::{
     CameraDisplay, CameraFollow, CameraFollowCollision, CameraInterpolation, CameraKey,
-    CameraMotion, CameraOffsetSpace, CameraPath, CameraPose, EditorAxisView, EditorCamera,
-    EditorProjection, SceneCamera, SceneCameras,
+    CameraMotion, CameraOffsetSpace, CameraPath, CameraPose, CheckpointShotSettings,
+    EditorAxisView, EditorCamera, EditorProjection, SceneCamera, SceneCameras,
 };
 pub use character::{
     CharacterCollider, CharacterCollisionSettings, CharacterSettings, CharacterSnapshot,
@@ -80,6 +86,7 @@ pub use character::{
     TrialTargetSettings, TrialTargetSnapshot, TriggerConnection, validate_trigger_connections,
 };
 pub use duel::{DuelBox, DuelInputFrame, DuelRules, DuelSettings, DuelSnapshot, DuelStrike};
+pub use editing::PreparedCookedRefresh;
 #[cfg(feature = "wasm")]
 pub use entity_runtime::{pack_rust_script_properties, rust_script_properties};
 pub use entity_scene::{
@@ -106,8 +113,8 @@ pub use prefab::{
     TransformOverride, validate_prefab_library,
 };
 pub use presenter::{
-    DecalReport, DuelReport, MeshLodReport, MotionFrame, MotionHistory, NavigationPointer,
-    SceneFrame, SceneRenderer,
+    DecalReport, DuelReport, IndexedTextureDemand, MeshLodReport, MotionFrame, MotionHistory,
+    NavigationPointer, SceneFrame, SceneRenderer,
 };
 pub use project_meshes::AuthoredBatching;
 pub use recipe::{
@@ -129,7 +136,7 @@ pub use scene_documents::{PreparedManifest, SceneDocuments};
 pub use scene_lighting::{
     AmbientOcclusionSettings, BloomSettings, FogSettings, GradeSettings, HdrSettings,
     HeightFogSettings, LightingEnvironment, LightingOverrides, LightingView, LocalLight,
-    SceneEffects, ShadowCascadeSettings, SpotCone,
+    RadianceCascades, SceneEffects, ShadowCascadeSettings, SpotCone,
 };
 pub use scene_physics::{
     ColliderFilter, CollisionLayer, ConstraintMotion, MAX_COLLISION_LAYERS, MAX_PHYSICS_HINGES,
@@ -160,6 +167,8 @@ pub use zeph_text::FONT_NOTICES;
 pub struct Project {
     version: u32,
     pub title: String,
+    #[serde(default, skip_serializing_if = "ProjectBranding::is_empty")]
+    branding: ProjectBranding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_id: Option<zeph_streamline::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +192,10 @@ pub struct Project {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     game_variables: BTreeMap<String, GameplayValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gameplay_saves: Option<GameplaySaveSettings>,
+    #[serde(default, skip_serializing_if = "GameplayCatalog::is_empty")]
+    gameplay_catalog: GameplayCatalog,
     #[serde(default, skip_serializing_if = "PrefabLibrary::is_empty")]
     prefabs: PrefabLibrary,
     #[serde(
@@ -488,6 +501,7 @@ impl Project {
             (project.scenes, project.scene_documents) = scene_documents::read(directory, files)?;
         }
         ensure!(!project.title.trim().is_empty(), "project title is empty");
+        project.branding.validate()?;
         ensure!(
             project.project_id.is_none_or(|id| !id.is_nil()),
             "project_id must be a nonzero UUID"
@@ -507,6 +521,13 @@ impl Project {
         }
         validate_recipe_library(&project.recipes)?;
         zeph_scene::validate_gameplay_values(&project.game_variables).context("game variables")?;
+        if let Some(settings) = project.gameplay_saves() {
+            ensure!(
+                project.project_id().is_some(),
+                "gameplay saves require a stable project_id"
+            );
+            settings.validate(project.game_variables())?;
+        }
         material_library::validate_library(&project.materials)?;
         project.validate_prefab_materials(&project.prefabs)?;
         project.refresh_inherited_runtime_ui();
@@ -581,6 +602,28 @@ impl Project {
         static DEFAULT: std::sync::LazyLock<zeph_input::ActionMap> =
             std::sync::LazyLock::new(zeph_input::ActionMap::default);
         self.input_bindings.as_ref().unwrap_or(&DEFAULT)
+    }
+
+    pub fn scene_uses_action_input(&self, index: usize) -> bool {
+        self.scenes[index].uses_action_input() || self.scene_uses_named_input(index)
+    }
+
+    pub fn scene_supports_replay(&self, index: usize) -> bool {
+        self.scenes[index].supports_replay() || self.scene_uses_named_input(index)
+    }
+
+    pub fn scene_may_support_replay(&self, index: usize) -> bool {
+        self.scene_supports_replay(index)
+            || (cfg!(feature = "wasm")
+                && self.scenes[index]
+                    .entities()
+                    .is_some_and(EntityScene::has_wasm_scripts))
+    }
+
+    fn scene_uses_named_input(&self, index: usize) -> bool {
+        cfg!(feature = "luau")
+            && !self.input_map().named_actions.is_empty()
+            && self.scenes[index].has_luau_scripts()
     }
 
     pub fn asset_ids(&self) -> impl Iterator<Item = &AssetId> {
@@ -714,6 +757,8 @@ impl Project {
         id: &AssetId,
         document: &zeph_ui::Document,
     ) -> Result<()> {
+        runtime_ui::validate_menu_actions(document, self.input_map())
+            .with_context(|| format!("runtime UI document {id}"))?;
         if let Some(ui) = self
             .default_runtime_ui
             .as_ref()
@@ -750,6 +795,10 @@ impl Project {
         ensure!(
             ui.script_widgets.is_empty() || scene.entities().is_some(),
             "{scope} needs authored entities to expose UI widgets to scripts"
+        );
+        ensure!(
+            ui.player_controls.is_none() || scene.duel().is_none(),
+            "{scope} cannot use player controls with the fixed local duel layout"
         );
         let values = self.gameplay_variables_for(scene.entities());
         self.validate_ui_document_binding(ui, document, &scope, &values)?;
@@ -803,6 +852,11 @@ impl Project {
                 .validate(document)
                 .with_context(|| scope.to_owned())?;
         }
+        if let Some(controls) = ui.player_controls {
+            controls
+                .validate(document)
+                .with_context(|| scope.to_owned())?;
+        }
         ui.validate_gameplay_widgets(document)
             .with_context(|| scope.to_owned())?;
         runtime_ui::progress::validate(document, values).with_context(|| scope.to_owned())?;
@@ -832,6 +886,14 @@ impl Project {
                         "widget {widget} action {id} belongs on {:?}",
                         action.layer()
                     );
+                } else if PlayerControls::is_action(id.as_str()) {
+                    ensure!(
+                        ui.player_controls
+                            .is_some_and(|controls| controls.page == layer),
+                        "widget {widget} action {id} requires its player controls page"
+                    );
+                } else if id.as_str().starts_with(SaveSlotAction::PREFIX) {
+                    gameplay_saves::validate_action(self.gameplay_saves(), widget, layer, id)?;
                 } else if let Some(action) = runtime_ui::SceneUiAction::from_id(id.as_str()) {
                     ensure!(
                         action.available_on(layer),
@@ -1056,6 +1118,10 @@ impl Scene {
             .is_some_and(EntityScene::has_game_components)
     }
 
+    pub fn has_luau_scripts(&self) -> bool {
+        self.entities().is_some_and(EntityScene::has_luau_scripts)
+    }
+
     pub fn player_settings_labels(&self) -> Option<PlayerSettingsLabels> {
         self.effective_runtime_ui()?.player_settings
     }
@@ -1107,6 +1173,10 @@ impl Scene {
 
     pub fn runtime_ui_startup_page(&self) -> Option<zeph_ui::Layer> {
         self.effective_runtime_ui()?.startup_page
+    }
+
+    pub fn player_controls(&self) -> Option<PlayerControls> {
+        self.effective_runtime_ui()?.player_controls
     }
 
     pub fn entities(&self) -> Option<&EntityScene> {

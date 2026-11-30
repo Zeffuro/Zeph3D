@@ -21,6 +21,7 @@ fn indexed_frame<'a>(
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: Some(VisibilityFrame::with_mesh(view, mesh, instances)),
     }
 }
@@ -240,6 +241,7 @@ fn native_visibility_matches_cpu_set_and_draw_and_resets_indirect_count() -> Res
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: Some(batch),
     };
     let gpu = output.draw_rgba8(frame)?;

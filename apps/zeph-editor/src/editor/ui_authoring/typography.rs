@@ -24,27 +24,8 @@ pub(super) fn controls(
     if scene.uses_shaped_ui_font() {
         face_picker(ui, node, picker, fonts, unicode_label);
     }
-    property_row(ui, "Font size", |ui, _| {
-        ui.horizontal_wrapped(|ui| {
-            let before = node.resolved_font_size(scene.uses_shaped_ui_font());
-            let mut size = before;
-            inputs.number(
-                ui,
-                egui::DragValue::new(&mut size)
-                    .range(Node::FONT_SIZE_RANGE)
-                    .suffix(" px"),
-            );
-            if size != before {
-                node.font_size = Some(size);
-            }
-            if ui
-                .add_enabled(node.font_size.is_some(), egui::Button::new("Reset"))
-                .clicked()
-            {
-                node.font_size = None;
-            }
-        })
-    });
+    let size = node.resolved_font_size(scene.uses_shaped_ui_font());
+    font_size(ui, node, inputs, size);
     let shaped = scene.uses_shaped_ui_font() && node.uses_proportional_text();
     property_section(ui, "Spacing and alignment", false, searching, |ui| {
         let format = &mut node.text_format;
@@ -85,6 +66,44 @@ pub(super) fn controls(
         searching,
         |ui| effects(ui, &mut node.text_effects, inputs),
     );
+}
+
+pub(super) fn entry_controls(
+    ui: &mut egui::Ui,
+    scene: &Scene,
+    node: &mut Node,
+    picker: &mut AssetPicker,
+    fonts: &Arc<[AssetId]>,
+    inputs: &mut WidgetInputs<'_>,
+) {
+    if scene.uses_shaped_ui_font() {
+        face_picker(ui, node, picker, fonts, true);
+    }
+    let size = node.font_size.unwrap_or(12.0);
+    font_size(ui, node, inputs, size);
+}
+
+fn font_size(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>, before: f32) {
+    property_row(ui, "Font size", |ui, _| {
+        ui.horizontal_wrapped(|ui| {
+            let mut size = before;
+            inputs.number(
+                ui,
+                egui::DragValue::new(&mut size)
+                    .range(Node::FONT_SIZE_RANGE)
+                    .suffix(" px"),
+            );
+            if size != before {
+                node.font_size = Some(size);
+            }
+            if ui
+                .add_enabled(node.font_size.is_some(), egui::Button::new("Reset"))
+                .clicked()
+            {
+                node.font_size = None;
+            }
+        })
+    });
 }
 
 fn effects(ui: &mut egui::Ui, effects: &mut TextEffects, inputs: &mut WidgetInputs<'_>) {
@@ -174,7 +193,9 @@ fn face_picker(
                     (TextFace::Pixel, "Pixel"),
                     (TextFace::Proportional, "Ubuntu Light"),
                 ] {
-                    if unicode_label && face == TextFace::Pixel {
+                    if unicode_label && face == TextFace::Pixel
+                        || node.kind == Widget::TextEntry && face != TextFace::Default
+                    {
                         continue;
                     }
                     if ui

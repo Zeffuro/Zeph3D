@@ -5,7 +5,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use glam::Vec3;
-use zeph_luau::{Actor, Capabilities, GameplayInput, GameplayWrites, Script};
+use zeph_luau::{
+    Actor, CameraInput, Capabilities, GameplayExtensions, GameplayInput, GameplayWrites, Script,
+};
 use zeph_schedule::{Access, SystemContext, SystemError};
 
 use crate::{
@@ -133,12 +135,19 @@ impl Runtime {
         self.entity_luau.faults.contains_key(&entity)
     }
 
-    pub fn has_luau_gameplay(&self) -> bool {
+    pub fn has_luau_scripts(&self) -> bool {
         !self.entity_luau.faults.is_empty()
+    }
+
+    pub fn has_luau_gameplay(&self) -> bool {
+        self.has_luau_scripts()
             && self.resources.get::<ScriptState>().is_some_and(|state| {
                 !state.values.is_empty()
                     || !state.widgets.states.is_empty()
                     || state.ui_events.enabled
+                    || state.input.is_some()
+                    || state.catalog.is_some()
+                    || state.camera.is_some()
             })
     }
 }
@@ -147,15 +156,24 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
     let tick = context.time().tick;
     let mut visibility = Vec::new();
     let mut state = context.resources.get_mut::<ScriptState>()?;
+    state.begin_input_tick(tick);
     let ScriptState {
         values,
         widgets,
         triggers,
         ui_events,
+        input,
+        catalog,
+        camera,
         luau,
         ..
     } = &mut *state;
-    let use_gameplay = !values.is_empty() || !widgets.states.is_empty() || ui_events.enabled;
+    let use_gameplay = !values.is_empty()
+        || !widgets.states.is_empty()
+        || ui_events.enabled
+        || input.is_some()
+        || catalog.is_some()
+        || camera.is_some();
     let events = ui_events.at_tick(tick);
     for attachment in luau {
         let mut pose = context.components.get_mut::<Pose>(attachment.entity)?;
@@ -174,7 +192,12 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                 .step_with_speed(tick, &[actor], attachment.speed)
                 .map(|moves| (moves, GameplayWrites::default()))
         } else {
-            attachment.script.step_with_gameplay(
+            let has_target = |name: &str| {
+                camera
+                    .as_ref()
+                    .is_some_and(|camera| camera.targets.contains_key(name))
+            };
+            attachment.script.step_with_gameplay_extensions(
                 tick,
                 &[actor],
                 attachment.speed,
@@ -183,6 +206,17 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                     values,
                     ui: &widgets.states,
                     ui_events: events,
+                    actions: input.as_ref(),
+                },
+                GameplayExtensions {
+                    catalog: catalog.as_ref(),
+                    camera: camera.as_ref().map(|camera| CameraInput {
+                        views: &camera.views,
+                        has_target: &has_target,
+                        active: camera.active,
+                        scripted: camera.scripted,
+                        can_request: camera.accepts_requests && camera.pending.is_none(),
+                    }),
                 },
             )
         };
@@ -198,6 +232,12 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                     *values.get_mut(&name).expect("validated gameplay variable") = value;
                 }
                 widgets.apply(writes.ui);
+                if let Some(command) = writes.camera {
+                    camera
+                        .as_mut()
+                        .expect("validated camera grant")
+                        .capture(command);
+                }
             }
             Err(error) => {
                 let _ = attachment.fault.set(error.to_string());

@@ -1,0 +1,11 @@
+(module
+  (import "zeph_properties_v1" "property_f32" (func $property (param i32 i32) (result f32)))
+  (import "zeph_v1" "move_actor" (func $move (param i32 f32 f32 f32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "height")
+  (func (export "abi_version") (result i32)
+    i32.const 1)
+  (func (export "update") (param i64)
+    (call $move (i32.const 1) (f32.const 0)
+      (call $property (i32.const 0) (i32.const 6))
+      (f32.const 0))))

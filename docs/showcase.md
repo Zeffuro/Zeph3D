@@ -4,6 +4,10 @@ Open the Showcase project in Zeph3D and search the **Project** panel by scene na
 
 ## Scene walkthroughs
 
+Open **2D Radiance Cascades** to see colored light from three emitters and shadows from thin walls. One emitter and one wall move over a four-second loop. The light follows the canvas when the window is resized.
+
+To enable this lighting on a `sprite_tiles` scene, add `radiance_cascades` inside `geometry`. Set `resolution` to the light grid size, from 1 to 128 cells per axis, and `ambient` to a linear RGB multiplier. Author up to 64 opaque `blocks` using `[left, top, right, bottom]` bounds in canvas coordinates. Omit `emission` for a dark blocker, or supply a linear RGB emission value. A block can move with `motion`, which takes an `[x, y]` `offset` and a positive `period_seconds`. It reaches the offset halfway through the period and returns to its starting bounds at the end. The result modulates the canvas sprites and tiles, and screen overlays retain their original colors.
+
 The `hybrid` scene starts at an isometric angle with a cooked mesh and camera-facing sprites in the same world. Press **I** to switch projection, and click an object to select it.
 
 Open **Translucent World Sprites** to see overlapping camera-facing signal rings. **Inspector → Scene → World sprites** edits the position, size, tint and opacity of each ring. The `set_hybrid_sprite` editor action takes a scene ID, a zero-based `index`, and the complete `sprite` object.
@@ -40,6 +44,14 @@ Open **Height Fog** and expand **Inspector → Height fog**. Set the world-space
 
 Open **HDR Bloom** to compare bright and subdued emissive swatches. Set Threshold and Intensity in **Inspector → Bloom**, then choose **Apply bloom**. **Preview bloom only** isolates the glow. The player exposes the same view as `--lighting-view bloom`.
 
+Open **3D Radiance Cascades** to see emissive surfaces light the floor around a thin blocker. In **3D Radiance Materials**, light from a textured emitter passes through a perforated screen and illuminates the patterned tiles below. The double-sided tile reflects indirect light on its visible back face.
+
+Set `radiance_cascades` in `hdr_lighting` scene geometry with `rays_per_receiver` from 64 to 256, or use an empty object for 256. Moving or resizing the camera reuses the scene's lighting cache. Indirect light shades flat HDR geometry and streamed opaque or cutout materials. The ray pass samples base-level textures for emissive color and binary cutout opacity.
+
+**3D Radiance Indexed** shows four lanterns drawn as cooked mesh instances. The indexed renderer applies indirect light at the active mesh detail level. In indexed mesh and authored scenes, set `radiance_cascades` inside the scene's `hdr` settings. Changes to geometry, instance transforms or materials rebuild that scene's lighting cache.
+
+The planner allows up to 128 MiB of radiance buffers per scene. An oversized plan reports its required bytes and the limit. Graphics devices also enforce their own buffer and dispatch limits. The optional `rays_per_receiver` setting accepts 64–256 and defaults to 256. A lower ray count reduces the trace workload and can help a scene fit the budget.
+
 Open **HDR Color Grading** and expand **Inspector → Color grade** to adjust Contrast, Saturation, and RGB gain. **Preview ungraded** switches to the original colors for comparison. The player exposes the same view as `--lighting-view ungraded`.
 
 Open **Screen-Space Ambient Occlusion** and expand **Inspector → Ambient occlusion** to adjust the world-space radius and intensity. The AO factor and linear depth views are also available in the player with `--lighting-view ao` and `--lighting-view depth`.
@@ -63,7 +75,9 @@ cargo run --locked -p zeph-player -- --backend wgpu
 
 The player opens the depth-tested cube by default. Press **Tab** to cycle through showcase scenes. Press **Space** to pause animation, use the **arrow keys** to orbit, use **+** and **−** to zoom, and press **Esc** to close the window. Run with `--list-scenes` to see every scene ID.
 
-Native Vulkan is the default for windowed playback on Windows and Linux. Presentation requires Vulkan 1.3 and swapchain maintenance1 so the player can wait for presentation during resizing and shutdown. Choose `--backend wgpu` for Direct3D 12 on Windows, Vulkan on Linux, or Metal on macOS.
+Native Vulkan is the default for windowed playback on Windows and Linux. Presentation requires Vulkan 1.3 and swapchain maintenance1 so the player can wait for presentation during resizing and shutdown. On Windows, the player retries with Direct3D 12 when the default Vulkan renderer cannot initialize. Explicit backend selection still applies. Choose `--backend wgpu` for Direct3D 12 on Windows, Vulkan on Linux, or Metal on macOS.
+
+For standalone wgpu playback and captures on a machine with multiple GPUs, set `WGPU_POWER_PREF=low` to prefer a lower-power adapter or `WGPU_POWER_PREF=high` to prefer a high-performance adapter. The default is `high`. The player prints the selected adapter and graphics API.
 
 Press **F3** to toggle FPS, frame time, p95, CPU preparation time, and render settings. Start with `--stats` to show the overlay immediately. Add `--gpu-timing` for GPU time. Timestamp readback can affect live FPS, so use a separate headless run for repeatable comparisons.
 Use `--size 1920x1080` to request a window size in physical pixels or set the exact size of a headless benchmark.

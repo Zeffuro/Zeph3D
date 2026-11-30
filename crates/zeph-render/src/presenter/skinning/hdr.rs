@@ -164,6 +164,7 @@ impl SceneRenderer {
             Ok((world.tick(), world.sample_seconds()))
         })?;
         lighting.prepare_mesh(camera);
+        lighting.refresh_streamed_radiance(project)?;
         if let Some(particles) = &mut self.particles {
             particles.append_hdr(
                 (runtime, &self.entity_skins.events),

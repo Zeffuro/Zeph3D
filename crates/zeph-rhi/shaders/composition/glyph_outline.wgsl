@@ -26,20 +26,24 @@ fn outline_sample(atlas: texture_2d<f32>, sampling: sampler, uv: vec2f, bounds: 
 }
 
 fn outline_coverage(atlas: texture_2d<f32>, sampling: sampler, vertex: BlendVertex) -> f32 {
-    var coverage = outline_sample(atlas, sampling, vertex.uv, vertex.bounds);
-    let directions = array<vec2f, 8>(
-        vec2f(1.0, 0.0), vec2f(0.707107, 0.707107),
-        vec2f(0.0, 1.0), vec2f(-0.707107, 0.707107),
-        vec2f(-1.0, 0.0), vec2f(-0.707107, -0.707107),
-        vec2f(0.0, -1.0), vec2f(0.707107, -0.707107),
-    );
+    let uv = vertex.uv;
+    let bounds = vertex.bounds;
+    var coverage = outline_sample(atlas, sampling, uv, bounds);
     // Sample a disk at two distances to cover thin stems as the stroke grows.
     for (var ring = 1u; ring <= 2u; ring++) {
         let radius = vertex.radii * (f32(ring) * 0.5);
-        for (var i = 0u; i < 8u; i++) {
-            let uv = vertex.uv + directions[i] * radius;
-            coverage = max(coverage, outline_sample(atlas, sampling, uv, vertex.bounds));
-        }
+        let horizontal = vec2f(radius.x, 0.0);
+        let vertical = vec2f(0.0, radius.y);
+        let diagonal = radius * 0.707107;
+        let crossed = vec2f(-diagonal.x, diagonal.y);
+        coverage = max(coverage, outline_sample(atlas, sampling, uv + horizontal, bounds));
+        coverage = max(coverage, outline_sample(atlas, sampling, uv + diagonal, bounds));
+        coverage = max(coverage, outline_sample(atlas, sampling, uv + vertical, bounds));
+        coverage = max(coverage, outline_sample(atlas, sampling, uv + crossed, bounds));
+        coverage = max(coverage, outline_sample(atlas, sampling, uv - horizontal, bounds));
+        coverage = max(coverage, outline_sample(atlas, sampling, uv - diagonal, bounds));
+        coverage = max(coverage, outline_sample(atlas, sampling, uv - vertical, bounds));
+        coverage = max(coverage, outline_sample(atlas, sampling, uv - crossed, bounds));
     }
     return coverage;
 }

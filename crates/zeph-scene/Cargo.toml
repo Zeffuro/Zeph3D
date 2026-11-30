@@ -15,10 +15,12 @@ anyhow.workspace = true
 glam.workspace = true
 zeph-ecs.workspace = true
 zeph-gameplay.workspace = true
+zeph-input.workspace = true
 zeph-luau = { workspace = true, optional = true }
 zeph-physics.workspace = true
 zeph-schedule.workspace = true
 zeph-wasm = { workspace = true, optional = true }
 
 [dev-dependencies]
+serde_json.workspace = true
 wat = "1"

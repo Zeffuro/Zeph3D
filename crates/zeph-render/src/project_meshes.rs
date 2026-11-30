@@ -203,7 +203,7 @@ fn validate_pending_textures<'a>(
     Ok(())
 }
 
-fn validate_decal_color_space(id: &AssetId, texture: &Texture) -> Result<()> {
+pub(super) fn validate_decal_color_space(id: &AssetId, texture: &Texture) -> Result<()> {
     ensure!(texture.srgb(), "projected decal texture {id} must be sRGB");
     Ok(())
 }
@@ -242,25 +242,31 @@ impl Project {
             }
         }
         for scene in &self.scenes {
-            if let Geometry::MeshVisibility(grid) = &scene.geometry {
-                if !grid.additional_meshes.is_empty() {
-                    crate::scene_visibility::validate_meshes(self, grid)
-                        .with_context(|| format!("scene {:?}", scene.id))?;
-                } else {
-                    let mesh = &self.meshes[self.mesh_ids[&grid.mesh] as usize];
-                    check_streamed_mesh(&grid.mesh, mesh)?;
-                    if grid.cooked_materials {
-                        crate::scene_visibility::validate_mesh(mesh, grid.instance_count())
-                            .with_context(|| format!("scene {:?}", scene.id))?;
-                    }
-                    ensure!(
-                        !grid.lods || !mesh.lods().is_empty(),
-                        "scene {:?} requires a mesh cooked with indexed detail levels",
-                        scene.id
-                    );
-                }
+            self.validate_scene_mesh_assets(scene)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_scene_mesh_assets(&self, scene: &crate::Scene) -> Result<()> {
+        match &scene.geometry {
+            Geometry::MeshVisibility(grid) if !grid.additional_meshes.is_empty() => {
+                crate::scene_visibility::validate_meshes(self, grid)
+                    .with_context(|| format!("scene {:?}", scene.id))?;
             }
-            if let Geometry::Hybrid(hybrid) = &scene.geometry {
+            Geometry::MeshVisibility(grid) => {
+                let mesh = &self.meshes[self.mesh_ids[&grid.mesh] as usize];
+                check_streamed_mesh(&grid.mesh, mesh)?;
+                if grid.cooked_materials {
+                    crate::scene_visibility::validate_mesh(mesh, grid.instance_count())
+                        .with_context(|| format!("scene {:?}", scene.id))?;
+                }
+                ensure!(
+                    !grid.lods || !mesh.lods().is_empty(),
+                    "scene {:?} requires a mesh cooked with indexed detail levels",
+                    scene.id
+                );
+            }
+            Geometry::Hybrid(hybrid) => {
                 let mesh = &self.meshes[self.mesh_ids[&hybrid.mesh] as usize];
                 ensure!(
                     expanded_vertices(mesh) + hybrid.sprites.len() * QUAD_VERTICES <= MAX_VERTICES,
@@ -268,16 +274,14 @@ impl Project {
                     scene.id
                 );
             }
-            match &scene.geometry {
-                Geometry::Mesh { asset, .. } => {
-                    check_streamed_mesh(asset, &self.meshes[self.mesh_ids[asset] as usize])?;
-                }
-                Geometry::HdrLighting(lighting) => {
-                    let asset = &lighting.asset;
-                    check_streamed_mesh(asset, &self.meshes[self.mesh_ids[asset] as usize])?;
-                }
-                _ => {}
+            Geometry::Mesh { asset, .. } => {
+                check_streamed_mesh(asset, &self.meshes[self.mesh_ids[asset] as usize])?;
             }
+            Geometry::HdrLighting(lighting) => {
+                let asset = &lighting.asset;
+                check_streamed_mesh(asset, &self.meshes[self.mesh_ids[asset] as usize])?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -381,7 +385,9 @@ impl Project {
         avatar: Option<&SkinAsset>,
     ) -> Result<()> {
         self.scenes[index].validate_light_attachments_for(Some(scene))?;
-        self.scenes[index].cameras.validate_entity_targets(scene)?;
+        self.scenes[index]
+            .cameras
+            .validate_entity_targets(scene, self.scenes[index].projection)?;
         let values = self.gameplay_variables_for(Some(scene));
         crate::gameplay_variables::validate_triggers(Some(scene), &values)?;
         if self.cooked_asset_root.is_some() {

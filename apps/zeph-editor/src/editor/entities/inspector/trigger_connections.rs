@@ -17,9 +17,14 @@ use crate::editor::{
 pub(super) struct Draft {
     source: Vec<TriggerConnection>,
     connections: Vec<TriggerConnection>,
+    reveal: bool,
 }
 
 impl Draft {
+    pub(super) fn reveal(&mut self) {
+        self.reveal = true;
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -45,12 +50,23 @@ impl Draft {
             Some(project) => project.gameplay_variables_for(Some(selection.authored)),
             None => Cow::Borrowed(&selection.authored.gameplay_values),
         };
-        let apply = property_section(ui, "Trigger events", true, !filter.is_empty(), |ui| {
+        let reveal = std::mem::take(&mut self.reveal);
+        let controls = |ui: &mut egui::Ui| {
             ui.add_enabled_ui(!previewing, |ui| self.controls(ui, &values))
                 .inner
-        })
-        .unwrap_or_default();
-        if !apply {
+        };
+        let apply = if reveal {
+            let response = egui::CollapsingHeader::new("Trigger events")
+                .open(Some(true))
+                .show(ui, controls);
+            response
+                .header_response
+                .scroll_to_me(Some(egui::Align::TOP));
+            response.body_returned
+        } else {
+            property_section(ui, "Trigger events", true, !filter.is_empty(), controls)
+        };
+        if apply != Some(true) {
             return None;
         }
         let mut character = character.clone();

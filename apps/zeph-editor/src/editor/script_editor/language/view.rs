@@ -644,6 +644,31 @@ fn paint_gutter(
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
+pub(in crate::editor::script_editor) fn snippet_layout(
+    ui: &egui::Ui,
+    source: &str,
+    rust: bool,
+    bracket_colors: bool,
+) -> egui::text::LayoutJob {
+    let mut job = if rust {
+        layout_tokens(
+            ui,
+            source,
+            &[],
+            &[],
+            rust_lexical::tokens(source),
+            bracket_colors,
+            0,
+        )
+    } else {
+        layout_source(ui, source, &[], &[], bracket_colors)
+    };
+    job.wrap.max_width = f32::INFINITY;
+    job.wrap.break_anywhere = false;
+    job
+}
+
 fn layout_source(
     ui: &egui::Ui,
     source: &str,

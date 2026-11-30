@@ -14,3 +14,6 @@ zeph-fs.workspace = true
 zeph-render.workspace = true
 zeph-showcase-game.workspace = true
 zeph-streamline = { workspace = true, features = ["setup"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

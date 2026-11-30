@@ -98,6 +98,7 @@ mod tests {
                         values: &values,
                         ui: &BTreeMap::new(),
                         ui_events: &[],
+                        actions: None,
                     },
                 )
                 .map(|(_, writes)| writes)

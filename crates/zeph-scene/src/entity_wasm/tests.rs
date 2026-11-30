@@ -13,6 +13,80 @@ use super::*;
 const TICK: Duration = Duration::from_nanos(16_666_667);
 
 #[test]
+fn wasm_action_edges_are_shared_across_script_languages_and_ticks() -> Result<()> {
+    let module = EntityWasmModule::compile(&wat::parse_str(
+        r#"(module
+        (import "zeph_input_v1" "action_state" (func $action (param i32 i32 i32) (result i32)))
+        (import "zeph_v1" "position" (func $position (param i32 i32) (result f32)))
+        (import "zeph_v1" "move_actor" (func $move (param i32 f32 f32 f32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "signal_beacon")
+        (func (export "abi_version") (result i32) i32.const 1)
+        (func (export "update") (param i64)
+            (if (call $action (i32.const 1) (i32.const 0) (i32.const 13)) (then unreachable))
+            (call $move (i32.const 1)
+                (f32.add (call $position (i32.const 1) (i32.const 0))
+                         (f32.convert_i32_u (call $action (i32.const 2) (i32.const 0) (i32.const 13))))
+                (f32.const 0) (f32.const 0))))"#,
+    )?)?;
+    let frame = |held: bool, pressed: bool, released: bool| {
+        let action = |present: bool| present.then(|| serde_json::json!({"named": "signal_beacon"}));
+        let actions = |present| action(present).into_iter().collect::<Vec<_>>();
+        let state = serde_json::json!({"held": actions(held), "pressed": actions(pressed), "released": actions(released)});
+        let empty = serde_json::json!({"held": [], "pressed": [], "released": []});
+        serde_json::from_value(serde_json::json!({
+            "context": "gameplay", "players": [empty, state, empty, empty],
+        }))
+    };
+    for wasm_first in [false, true] {
+        let mut runtime = Runtime::default();
+        let wasm = runtime.spawn(None, LocalTransform::default(), None, None)?;
+        if wasm_first {
+            runtime.attach_wasm(wasm, &module)?;
+        }
+        #[cfg(feature = "luau")]
+        let luau = {
+            let entity = runtime.spawn(None, LocalTransform::default(), None, None)?;
+            runtime.attach_luau(entity, "action observer", r#"
+                return function(_, actors, _, _, gameplay)
+                    local state = gameplay and gameplay.actions[2].signal_beacon
+                    local bits = if state then (if state.held then 1 else 0)
+                        + (if state.pressed then 2 else 0) + (if state.released then 4 else 0) else 0
+                    local actor = actors[1]
+                    return {{actor.id, actor[2] + bits, 0, 0}}
+                end
+            "#, 1.0)?;
+            entity
+        };
+        if !wasm_first {
+            runtime.attach_wasm(wasm, &module)?;
+        }
+        assert!(runtime.has_wasm_action_input());
+        for (tick, input, x) in [
+            (2, Some(frame(true, true, false)?), 4.0),
+            (4, Some(frame(false, false, true)?), 8.0),
+            (6, Some(frame(false, true, true)?), 14.0),
+            (8, None, 14.0),
+        ] {
+            runtime.set_script_input(input);
+            assert_eq!(
+                runtime.advance_current_pose(Duration::ZERO)?.time.tick,
+                tick - 2
+            );
+            assert_eq!(runtime.advance_current_pose(TICK * 2)?.time.tick, tick);
+            assert_eq!(runtime.wasm_fault(wasm), None);
+            assert_eq!(runtime.local_translation(wasm), Some(Vec3::X * x));
+            #[cfg(feature = "luau")]
+            {
+                assert_eq!(runtime.luau_fault(luau), None);
+                assert_eq!(runtime.local_translation(luau), Some(Vec3::X * x));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn entity_wasm_gameplay_reads_writes_and_discards_a_faulted_update() -> Result<()> {
     let template = r#"(module
         (import "zeph_gameplay_v1" "read_integer" (func $integer (param i32 i32) (result i64)))

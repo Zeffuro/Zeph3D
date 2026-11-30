@@ -1,6 +1,8 @@
 mod composition;
 mod effects;
+mod geometry;
 mod materials;
+mod radiance_3d;
 mod resources;
 mod shadows;
 mod surface;
@@ -11,7 +13,7 @@ use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
     AntiAliasing, Frame, LightingFrame, LightingInputs, LightingPlan, LightingResource,
-    LightingStage, LightingVertex, TextureHandle, Transition, Usage,
+    LightingStage, TextureHandle, Transition, Usage,
 };
 
 use crate::{
@@ -28,7 +30,9 @@ use crate::{
 
 pub(crate) use composition::DrawStreams;
 use effects::{AliasState, BloomTarget};
+use geometry::{GeometryPass, geometry_pipeline};
 use materials::Materials;
+use radiance_3d::Radiance;
 use resources::{Bindings, Environment, EnvironmentUpload, Inputs, VERTEX_OFFSET};
 use shadows::Shadows;
 use surface::SurfacePipelines;
@@ -51,6 +55,7 @@ pub(crate) struct Lighting {
     target: Option<Target>,
     shadows: Shadows,
     shade_pipeline: Pipeline,
+    radiance: Option<Radiance>,
     sky_pipeline: Option<Pipeline>,
     surface_pipelines: Option<SurfacePipelines>,
     world_guide_pipeline: Option<Pipeline>,
@@ -80,6 +85,7 @@ impl Lighting {
             target: None,
             shadows,
             shade_pipeline,
+            radiance: None,
             sky_pipeline: None,
             surface_pipelines: None,
             world_guide_pipeline: None,
@@ -174,6 +180,15 @@ impl Lighting {
     }
 
     pub fn prepare_effects(&mut self, frame: LightingFrame<'_>, plan: &LightingPlan) -> Result<()> {
+        if plan.uses_radiance_3d() {
+            if self.radiance.is_none() {
+                self.radiance = Some(Radiance::new(&self.gpu)?);
+            }
+            self.radiance
+                .as_mut()
+                .expect("allocated 3D radiance resources")
+                .prepare(&self.gpu, &self.bindings, frame, self.anti_aliasing)?;
+        }
         if frame.uses_ao() && self.surface_pipelines.is_none() {
             self.surface_pipelines = Some(SurfacePipelines::new(
                 self.gpu.clone(),
@@ -201,7 +216,13 @@ impl Lighting {
             .context("upload Vulkan lighting uniforms and geometry")
     }
 
-    pub fn on_submit(&mut self) {
+    pub fn on_submit(&mut self, plan: &LightingPlan) {
+        if plan.uses_radiance_3d() {
+            self.radiance
+                .as_mut()
+                .expect("prepared 3D radiance")
+                .on_submit();
+        }
         self.environment_submitted = true;
         self.shadows.local_cache.commit();
     }
@@ -264,6 +285,19 @@ impl Lighting {
                 buffers,
             )
         });
+        let radiance = streams
+            .plan
+            .uses_radiance_3d()
+            .then(|| self.radiance.as_ref().expect("prepared 3D radiance"));
+        let radiance_shade = radiance.map(|lighting| lighting.shade(surface.is_some()));
+        let radiance_materials = radiance_shade
+            .zip(lighting.radiance_3d)
+            .filter(|(_, plan)| plan.material_vertex_count() != 0)
+            .map(|((_, buffer), plan)| materials::RadianceStream {
+                buffer,
+                offset: plan.material_vertex_offset(),
+                vertex_count: plan.material_vertex_count(),
+            });
         for (stage, planned) in streams.plan.steps() {
             if stage == LightingStage::Present {
                 output.record_overlay(device, cmd);
@@ -281,6 +315,9 @@ impl Lighting {
                     .plan
                     .resource(transition.resource)
                     .expect("lighting graph image has a Vulkan binding");
+                if resource == LightingResource::RadianceVertices {
+                    continue;
+                }
                 barriers[count] = match resource {
                     LightingResource::FxaaSource => fxaa
                         .expect("prepared HDR FXAA source")
@@ -319,6 +356,11 @@ impl Lighting {
                 LightingStage::Upload => continue,
                 LightingStage::Cull => unreachable!("Vulkan uses CPU visibility"),
                 LightingStage::RayShadowMask => unreachable!("native Vulkan has no ray mask"),
+                LightingStage::Radiance3d => {
+                    timer.start(1);
+                    radiance.expect("prepared 3D radiance").record(device, cmd);
+                    continue;
+                }
                 LightingStage::Shadow | LightingStage::LocalShadow => {
                     self.record_shadow(
                         cmd,
@@ -353,7 +395,13 @@ impl Lighting {
                 }
                 LightingStage::Shade => (
                     1,
-                    surface_pipelines.map_or(&self.shade_pipeline, |pipelines| &pipelines.shade),
+                    radiance_shade.map_or_else(
+                        || {
+                            surface_pipelines
+                                .map_or(&self.shade_pipeline, |pipelines| &pipelines.shade)
+                        },
+                        |(pipeline, _)| pipeline,
+                    ),
                     output.extent,
                     Some(if let Some(oit) = streams.oit {
                         oit.opaque_attachment(lighting.shade_clear(frame.clear))
@@ -508,7 +556,9 @@ impl Lighting {
                 1 + usize::from(sampled.is_some()) + usize::from(extra_sampled.is_some());
             let fullscreen = matches!(stage, LightingStage::Bloom | LightingStage::ToneMap);
             let shade = GeometryPass::shade(surface.is_some());
-            timer.start(index);
+            if stage != LightingStage::Shade || radiance.is_none() {
+                timer.start(index);
+            }
             unsafe {
                 device.cmd_begin_rendering(cmd, &info);
                 device.cmd_set_viewport(cmd, 0, &[viewport]);
@@ -538,11 +588,16 @@ impl Lighting {
                         &[],
                     );
                     if !fullscreen {
+                        let extra = radiance_shade
+                            .filter(|_| stage == LightingStage::Shade)
+                            .map(|(_, buffer)| buffer);
+                        let buffers = [self.inputs.buffer.handle(), extra.unwrap_or_default()];
+                        let count = 1 + usize::from(extra.is_some());
                         device.cmd_bind_vertex_buffers(
                             cmd,
                             0,
-                            &[self.inputs.buffer.handle()],
-                            &[VERTEX_OFFSET],
+                            &buffers[..count],
+                            &[VERTEX_OFFSET, 0][..count],
                         );
                     }
                     device.cmd_draw(cmd, if fullscreen { 3 } else { vertices }, 1, 0, 0);
@@ -554,7 +609,15 @@ impl Lighting {
                 };
                 if let Some(pass) = pass {
                     if let Some((materials, buffers)) = materials {
-                        materials.record_batch(cmd, pass, &sets[..set_count], buffers, false, 0);
+                        let stream = radiance_materials.filter(|_| pass.is_shade());
+                        materials.record_batch(
+                            cmd,
+                            pass,
+                            &sets[..set_count],
+                            (buffers, stream),
+                            false,
+                            0,
+                        );
                     }
                     self.record_indexed(cmd, pass, &sets[..set_count], &streams, 0);
                 }
@@ -596,6 +659,7 @@ impl Lighting {
             }
             LightingResource::LocalShadow => (self.shadows.local().image.handle, Aspect::DEPTH),
             LightingResource::RayShadowMask => unreachable!("native Vulkan has no ray mask"),
+            LightingResource::RadianceVertices => unreachable!("3D radiance uses buffer barriers"),
             LightingResource::Hdr => (target.hdr.handle, Aspect::COLOR),
             LightingResource::MultisampledHdr => {
                 return multisample::color_barrier(
@@ -716,121 +780,6 @@ fn fullscreen_pipeline(
             depth: false,
             blend: Blend::Replace,
             anti_aliasing: AntiAliasing::Off,
-        },
-    )
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum GeometryPass {
-    Shadow,
-    ShadowFar,
-    LocalShadow,
-    Shade,
-    Surface,
-    ShadeAo,
-}
-
-impl GeometryPass {
-    fn shade(ao: bool) -> Self {
-        if ao { Self::ShadeAo } else { Self::Shade }
-    }
-
-    fn is_shadow(self) -> bool {
-        matches!(self, Self::Shadow | Self::ShadowFar | Self::LocalShadow)
-    }
-
-    fn is_shade(self) -> bool {
-        matches!(self, Self::Shade | Self::ShadeAo)
-    }
-}
-
-fn geometry_pipeline(
-    gpu: Rc<Gpu>,
-    bindings: &Bindings,
-    pass: GeometryPass,
-    anti_aliasing: AntiAliasing,
-) -> Result<Pipeline> {
-    let vertex = [vk::VertexInputBindingDescription::default()
-        .stride(size_of::<LightingVertex>() as u32)
-        .input_rate(vk::VertexInputRate::VERTEX)];
-    let attr = |location, format, offset| {
-        vk::VertexInputAttributeDescription::default()
-            .location(location)
-            .format(format)
-            .offset(offset as u32)
-    };
-    let attributes = [
-        attr(
-            0,
-            vk::Format::R32G32B32_SFLOAT,
-            std::mem::offset_of!(LightingVertex, position),
-        ),
-        attr(
-            1,
-            vk::Format::R32G32B32_SFLOAT,
-            std::mem::offset_of!(LightingVertex, normal),
-        ),
-        attr(
-            2,
-            vk::Format::R32G32B32A32_SFLOAT,
-            std::mem::offset_of!(LightingVertex, albedo_metallic),
-        ),
-        attr(
-            3,
-            vk::Format::R32_SFLOAT,
-            std::mem::offset_of!(LightingVertex, roughness),
-        ),
-        attr(
-            4,
-            vk::Format::R32_SFLOAT,
-            std::mem::offset_of!(LightingVertex, emission),
-        ),
-    ];
-    let layouts = [
-        bindings.uniform_layout,
-        bindings.shade_layout,
-        bindings.sampled_layout,
-    ];
-    let (vertex_name, fragment, color, layout_count, attribute_count) = match pass {
-        GeometryPass::Shadow => (c"vs_shadow", None, None, 1, 1),
-        GeometryPass::ShadowFar => (c"vs_shadow_far", None, None, 1, 1),
-        GeometryPass::LocalShadow => (c"vs_local_shadow", None, None, 1, 1),
-        GeometryPass::Shade => (
-            c"vs_lit",
-            Some(c"fs_lit"),
-            Some(HDR_FORMAT),
-            2,
-            attributes.len(),
-        ),
-        GeometryPass::Surface => (
-            c"vs_lit",
-            Some(c"fs_surface"),
-            Some(HDR_FORMAT),
-            1,
-            attributes.len(),
-        ),
-        GeometryPass::ShadeAo => (
-            c"vs_lit",
-            Some(c"fs_lit_ao"),
-            Some(HDR_FORMAT),
-            3,
-            attributes.len(),
-        ),
-    };
-    Pipeline::new(
-        gpu,
-        &layouts[..layout_count],
-        Graphics {
-            shader: include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv")),
-            vertex: vertex_name,
-            fragment,
-            input: vk::PipelineVertexInputStateCreateInfo::default()
-                .vertex_binding_descriptions(&vertex)
-                .vertex_attribute_descriptions(&attributes[..attribute_count]),
-            colors: color.as_slice(),
-            depth: true,
-            blend: Blend::Replace,
-            anti_aliasing,
         },
     )
 }

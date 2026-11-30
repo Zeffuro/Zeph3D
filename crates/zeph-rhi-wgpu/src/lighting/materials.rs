@@ -1,13 +1,67 @@
 use anyhow::Result;
-use zeph_rhi::{AlphaMode, Draw};
+use zeph_rhi::{AlphaMode, Draw, radiance_3d::Plan};
 
-use super::{AoShade, HDR_FORMAT, composition::WorldSprites, pipeline::geometry_pipeline};
-use crate::{gpu_errors, render::MATERIAL_VERTEX_BUFFERS, texture::Textures};
+use super::{
+    AoShade, HDR_FORMAT, composition::WorldSprites, pipeline::geometry_pipeline,
+    velocity::VelocityShade,
+};
+use crate::{
+    gpu_errors,
+    render::{MATERIAL_VERTEX_BUFFERS, radiance_3d::VERTEX_STRIDE},
+    texture::Textures,
+};
+
+const MATERIAL_RADIANCE_SLOT: u32 = MATERIAL_VERTEX_BUFFERS.len() as u32;
+const MATERIAL_RADIANCE_STRIDE: u64 = 2 * VERTEX_STRIDE;
+pub(super) const RADIANCE_VERTEX_BUFFERS: [wgpu::VertexBufferLayout<'static>; 4] = {
+    let [vertices, details, uvs] = MATERIAL_VERTEX_BUFFERS;
+    [
+        vertices,
+        details,
+        uvs,
+        wgpu::VertexBufferLayout {
+            array_stride: MATERIAL_RADIANCE_STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 13,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: VERTEX_STRIDE,
+                    shader_location: 14,
+                },
+            ],
+        },
+    ]
+};
 
 pub(crate) struct DrawGeometry<'a> {
     pub(crate) vertices: &'a wgpu::Buffer,
     pub(crate) material_buffers: Option<[&'a wgpu::Buffer; 2]>,
     pub(crate) textures: &'a Textures,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MaterialRadiance<'a> {
+    vertices: wgpu::BufferSlice<'a>,
+    vertex_count: u32,
+}
+
+impl<'a> MaterialRadiance<'a> {
+    pub(super) fn new(buffer: &'a wgpu::Buffer, plan: &Plan) -> Option<Self> {
+        let vertex_count = plan.material_vertex_count();
+        (vertex_count != 0).then(|| {
+            let offset = plan.material_vertex_offset();
+            Self {
+                vertices: buffer
+                    .slice(offset..offset + u64::from(vertex_count) * MATERIAL_RADIANCE_STRIDE),
+                vertex_count,
+            }
+        })
+    }
 }
 
 #[derive(Default)]
@@ -17,6 +71,8 @@ pub(super) struct MaterialPipelines {
     shades: [Option<[wgpu::RenderPipeline; 2]>; 2],
     opaque_depth_shade: Option<wgpu::RenderPipeline>,
     coverage: [Option<wgpu::RenderPipeline>; 2],
+    radiance_shades: [Option<wgpu::RenderPipeline>; 3],
+    radiance_coverage: [Option<wgpu::RenderPipeline>; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -39,7 +95,9 @@ pub(super) enum MaterialPass<'a> {
     Shade {
         ao: AoShade,
         phase: ShadePhase,
-        velocity_shade: Option<&'a wgpu::RenderPipeline>,
+        radiance: Option<MaterialRadiance<'a>>,
+        indexed_radiance: bool,
+        velocity_shade: Option<&'a VelocityShade>,
         world_guides: Option<&'a wgpu::RenderPipeline>,
         world_sprites: Option<&'a WorldSprites>,
         particles: Option<&'a wgpu::RenderPipeline>,
@@ -54,7 +112,7 @@ impl MaterialPipelines {
         shade_layouts: [Option<&wgpu::BindGroupLayout>; 4],
         cascaded: bool,
         local_shadows: bool,
-        (samples, coverage, ao): (u32, bool, AoShade),
+        (samples, coverage, ao, radiance): (u32, bool, AoShade, bool),
     ) -> Result<()> {
         let [scene, _, _, materials] = shade_layouts;
         let geometry_layouts = [scene, None, None, materials];
@@ -108,6 +166,9 @@ impl MaterialPipelines {
                 },
             )?);
         }
+        if radiance {
+            self.prepare_radiance(device, shader, &shade_layouts, (samples, coverage, ao))?;
+        }
         if ao == AoShade::OpaqueDepth {
             if self.opaque_depth_shade.is_none() {
                 self.opaque_depth_shade = Some(gpu_errors(
@@ -116,7 +177,7 @@ impl MaterialPipelines {
                     || {
                         create(
                             "vs_hdr_material",
-                            "fs_hdr_material_ao_depth",
+                            shade_fragment(ao),
                             Some(HDR_FORMAT),
                             &shade_layouts,
                             AlphaMode::Opaque,
@@ -127,14 +188,10 @@ impl MaterialPipelines {
             }
             return Ok(());
         }
+        let fragment = shade_fragment(ao);
         let ao = ao.enabled();
         let shade = &mut self.shades[usize::from(ao)];
         if shade.is_none() {
-            let fragment = if ao {
-                "fs_hdr_material_ao"
-            } else {
-                "fs_hdr_material"
-            };
             *shade = Some(gpu_errors(
                 device,
                 "creating wgpu HDR material shade",
@@ -172,6 +229,43 @@ impl MaterialPipelines {
         Ok(())
     }
 
+    fn prepare_radiance(
+        &mut self,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layouts: &[Option<&wgpu::BindGroupLayout>; 4],
+        (samples, coverage, ao): (u32, bool, AoShade),
+    ) -> Result<()> {
+        let create = |fragment, alpha| {
+            geometry_pipeline(
+                device,
+                shader,
+                layouts,
+                ("vs_hdr_material_radiance", &RADIANCE_VERTEX_BUFFERS),
+                Some((fragment, Some(HDR_FORMAT))),
+                Some(alpha),
+                samples,
+            )
+        };
+        let solid = &mut self.radiance_shades[ao.index()];
+        if solid.is_none() {
+            *solid = Some(gpu_errors(
+                device,
+                "creating wgpu HDR material radiance shade",
+                || create(shade_fragment(ao), AlphaMode::Opaque),
+            )?);
+        }
+        let coverage_slot = &mut self.radiance_coverage[usize::from(ao.enabled())];
+        if coverage && ao != AoShade::OpaqueDepth && coverage_slot.is_none() {
+            *coverage_slot = Some(gpu_errors(
+                device,
+                "creating wgpu HDR material radiance coverage",
+                || create(coverage_fragment(ao.enabled()), AlphaMode::Coverage),
+            )?);
+        }
+        Ok(())
+    }
+
     pub(super) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -192,6 +286,13 @@ impl MaterialPipelines {
             for (slot, buffer) in buffers.iter().enumerate() {
                 pass.set_vertex_buffer(1 + slot as u32, buffer.slice(..));
             }
+            if let MaterialPass::Shade {
+                radiance: Some(radiance),
+                ..
+            } = stage
+            {
+                pass.set_vertex_buffer(MATERIAL_RADIANCE_SLOT, radiance.vertices);
+            }
         } else if world_guides.is_none() && world_sprites.is_none() && particles.is_none() {
             return;
         }
@@ -205,7 +306,7 @@ impl MaterialPipelines {
             let bindings = draw.lighting_material_bindings();
             let sprite = draw.hdr_world_sprite();
             let pipeline = match bindings {
-                Some(_) if geometry.material_buffers.is_some() => self.pipeline(stage, draw.alpha),
+                Some(_) if geometry.material_buffers.is_some() => self.pipeline(stage, draw),
                 _ if draw.is_hdr_world_guide() => world_guides,
                 _ if sprite.is_some() => world_sprites.map(|sprites| sprites.pipeline(draw.alpha)),
                 _ if draw.is_particle() => particles,
@@ -231,11 +332,13 @@ impl MaterialPipelines {
     fn pipeline<'a>(
         &'a self,
         stage: MaterialPass<'a>,
-        alpha: AlphaMode,
+        draw: &Draw,
     ) -> Option<&'a wgpu::RenderPipeline> {
+        let alpha = draw.alpha;
         if let MaterialPass::Shade {
             ao,
             phase,
+            radiance,
             velocity_shade,
             ..
         } = stage
@@ -245,6 +348,31 @@ impl MaterialPipelines {
                 || matches!(phase, ShadePhase::Composition) && !blended
             {
                 return None;
+            }
+            if !blended
+                && radiance.is_some_and(|radiance| {
+                    draw.first_vertex
+                        .checked_add(draw.vertex_count)
+                        .is_some_and(|end| end <= radiance.vertex_count)
+                })
+            {
+                if let Some(pipeline) =
+                    velocity_shade.and_then(|shade| shade.material_radiance.as_ref())
+                {
+                    return Some(pipeline);
+                }
+                let solid = self.radiance_shades[ao.index()]
+                    .as_ref()
+                    .expect("prepared wgpu HDR material radiance shade");
+                return Some(
+                    if alpha == AlphaMode::Coverage && ao != AoShade::OpaqueDepth {
+                        self.radiance_coverage[usize::from(ao.enabled())]
+                            .as_ref()
+                            .unwrap_or(solid)
+                    } else {
+                        solid
+                    },
+                );
             }
             if ao == AoShade::OpaqueDepth {
                 debug_assert!(alpha == AlphaMode::Opaque);
@@ -260,11 +388,13 @@ impl MaterialPipelines {
                 .expect("prepared wgpu HDR material shade");
             let pipeline = match alpha {
                 AlphaMode::Blend => blend,
-                _ => velocity_shade.unwrap_or(if alpha == AlphaMode::Coverage {
-                    self.coverage[usize::from(ao)].as_ref().unwrap_or(solid)
-                } else {
-                    solid
-                }),
+                _ => velocity_shade
+                    .and_then(|shade| shade.material.as_ref())
+                    .unwrap_or(if alpha == AlphaMode::Coverage {
+                        self.coverage[usize::from(ao)].as_ref().unwrap_or(solid)
+                    } else {
+                        solid
+                    }),
             };
             return Some(pipeline);
         }
@@ -281,6 +411,14 @@ impl MaterialPipelines {
             slot.as_ref()
                 .expect("prepared wgpu HDR material geometry pipeline"),
         )
+    }
+}
+
+fn shade_fragment(ao: AoShade) -> &'static str {
+    match ao {
+        AoShade::Off => "fs_hdr_material",
+        AoShade::Positions => "fs_hdr_material_ao",
+        AoShade::OpaqueDepth => "fs_hdr_material_ao_depth",
     }
 }
 

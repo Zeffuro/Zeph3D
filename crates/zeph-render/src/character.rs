@@ -16,11 +16,14 @@ use zeph_physics::{
 };
 use zeph_scene::{EntityId, FIXED_HZ, Runtime};
 
-use crate::{EditorCamera, Entity, EntityScene, Project};
+use crate::{CheckpointShotSettings, Entity, EntityScene, Project, camera::ShotCamera};
 
 mod checkpoint_shot;
 mod collision;
 mod root_motion;
+#[cfg(feature = "luau")]
+mod scripted_shot;
+mod snapshot;
 mod trial;
 mod trigger_connections;
 mod triggers;
@@ -29,6 +32,7 @@ use checkpoint_shot::CheckpointShot;
 pub use collision::CharacterCollisionSettings;
 use root_motion::RootMotion;
 pub use root_motion::{RootMotionSettings, RootMotionSnapshot};
+pub use snapshot::CharacterSnapshot;
 use trial::Trial;
 pub use trial::{
     ProjectileSnapshot, TrialContactSettings, TrialDelivery, TrialSettings, TrialSnapshot,
@@ -207,6 +211,17 @@ impl CharacterSettings {
     }
 }
 
+impl EntityScene {
+    pub fn has_character_collider(&self, entity: &str) -> bool {
+        self.character.as_ref().is_some_and(|settings| {
+            settings
+                .colliders
+                .iter()
+                .any(|collider| collider.entity == entity)
+        })
+    }
+}
+
 impl PlatformMotion {
     fn validate(self) -> Result<()> {
         ensure!(
@@ -276,39 +291,14 @@ pub(super) struct CharacterScene {
     tick: u64,
     last_interaction: Option<usize>,
     checkpoint_shot: Option<CheckpointShot>,
+    shot_yaw_offset: Option<f32>,
+    #[cfg(feature = "luau")]
+    scripted_shots: scripted_shot::ScriptedShots,
     respawns: u64,
     trial: Option<Trial>,
     root_motion: Option<RootMotion>,
     triggers: triggers::Triggers,
     connections: trigger_connections::Connections,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CharacterSnapshot<'a> {
-    pub tick: u64,
-    pub feet: [f32; 3],
-    pub velocity: [f32; 3],
-    pub grounded: bool,
-    pub ground: Option<&'a str>,
-    pub ground_normal: [f32; 3],
-    pub hit_ceiling: bool,
-    pub camera_eye: [f32; 3],
-    pub camera_target: [f32; 3],
-    pub camera_distance: f32,
-    pub camera_obstructed: bool,
-    pub checkpoint: [f32; 3],
-    pub last_interaction: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checkpoint_shot: Option<bool>,
-    pub respawns: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trial: Option<TrialSnapshot<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub root_motion: Option<RootMotionSnapshot>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub trigger_events: &'a [CharacterTriggerEvent],
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub overlapping_triggers: Vec<&'a str>,
 }
 
 impl CharacterScene {
@@ -329,7 +319,7 @@ impl CharacterScene {
         scene: &EntityScene,
         entities: &HashMap<EntityId, String>,
         runtime: &mut Runtime,
-        checkpoint_camera: Option<(EditorCamera, u16)>,
+        checkpoint_camera: Option<(ShotCamera, &CheckpointShotSettings)>,
     ) -> Result<Self> {
         let root_motion = settings
             .root_motion
@@ -442,6 +432,9 @@ impl CharacterScene {
             tick: 0,
             last_interaction: None,
             checkpoint_shot: checkpoint_camera.map(CheckpointShot::new),
+            shot_yaw_offset: None,
+            #[cfg(feature = "luau")]
+            scripted_shots: scripted_shot::ScriptedShots::default(),
             respawns: 0,
             trial,
             root_motion,
@@ -452,10 +445,6 @@ impl CharacterScene {
 
     pub fn camera(&self) -> &CameraRig {
         &self.camera
-    }
-
-    pub fn shot_camera(&self) -> Option<&EditorCamera> {
-        self.checkpoint_shot.as_ref()?.camera_at(self.tick)
     }
 
     pub fn position(&self) -> Vec3 {
@@ -475,7 +464,7 @@ impl CharacterScene {
         }
     }
 
-    pub fn step(&mut self, actions: PlayerActions, runtime: &mut Runtime) -> Result<()> {
+    pub fn step(&mut self, actions: &PlayerActions, runtime: &mut Runtime) -> Result<()> {
         let dt = self.world.fixed_dt();
         let tick = self
             .tick
@@ -504,10 +493,19 @@ impl CharacterScene {
         }
         let reset = actions.pressed(Action::Reset);
         let restart = reset && self.trial.is_some();
-        let shot_active = self
+        #[cfg(feature = "luau")]
+        let scripted_target = self.apply_script_camera_request(runtime, tick, reset);
+        let checkpoint_active = self
             .checkpoint_shot
             .as_ref()
-            .is_some_and(|shot| shot.camera_at(tick).is_some());
+            .is_some_and(|shot| shot.active_at(tick));
+        if checkpoint_active
+            && actions.pressed(Action::Interact)
+            && let Some(shot) = &mut self.checkpoint_shot
+        {
+            shot.skip_hold(tick);
+        }
+        let shot_active = self.shot_at(tick).is_some();
         let active = !restart && !shot_active && self.trial.as_ref().is_none_or(Trial::active);
         let [x, z] = if active { actions.movement() } else { [0.0; 2] };
         let movement = Vec3::new(x, 0.0, z).clamp_length_max(1.0);
@@ -548,22 +546,31 @@ impl CharacterScene {
             let yaw = root_step
                 .expect("yaw extraction needs root motion")
                 .total_yaw();
-            let rotation = Quat::from_rotation_y(yaw) * self.authored_rotation;
+            let offset = self.shot_yaw_offset.unwrap_or_default();
+            let rotation = Quat::from_rotation_y(yaw + offset) * self.authored_rotation;
             self.facing = heading_direction(rotation);
             Some(rotation)
         } else {
             None
         };
-        self.interact(
+        let target = self.interact(
             active && actions.pressed(Action::Interact),
             state.feet,
             tick,
         )?;
+        #[cfg(feature = "luau")]
+        let target = scripted_target
+            .and_then(|target| (target - state.feet).with_y(0.0).try_normalize())
+            .or(target);
+        let turned = self.apply_shot_facing(target, &mut rotation);
         let respawn = self.respawn.destination(state.feet, reset);
         if let Some(destination) = respawn {
             if let Some(shot) = &mut self.checkpoint_shot {
                 shot.clear();
             }
+            #[cfg(feature = "luau")]
+            self.scripted_shots.clear();
+            self.shot_yaw_offset = None;
             let destination = if restart {
                 self.original_spawn
             } else {
@@ -577,12 +584,17 @@ impl CharacterScene {
                 camera_cast(&self.world, cast, self.camera_mask)
             })?;
             self.respawns = self.respawns.saturating_add(1);
-            if extract_yaw {
+            if extract_yaw || turned {
                 self.facing = heading_direction(self.authored_rotation);
                 rotation = Some(self.authored_rotation);
             }
         }
-        let [yaw, pitch, zoom] = if shot_active {
+        let locks_camera = self.locks_camera_at(tick);
+        if locks_camera {
+            self.orbit = Vec2::ZERO;
+            self.zoom = 0.0;
+        }
+        let [yaw, pitch, zoom] = if shot_active || locks_camera {
             [0.0; 3]
         } else {
             actions.camera()
@@ -657,6 +669,14 @@ impl CharacterScene {
             );
         }
         self.tick = tick;
+        #[cfg(feature = "luau")]
+        if self.scripted_shots.enabled() {
+            runtime.set_script_camera_status(
+                self.shot_at(tick).is_some(),
+                self.scripted_shots.active_at(tick).is_some(),
+                respawn.is_none(),
+            );
+        }
         Ok(())
     }
 
@@ -670,7 +690,7 @@ impl CharacterScene {
         }
     }
 
-    fn interact(&mut self, pressed: bool, feet: Vec3, tick: u64) -> Result<()> {
+    fn interact(&mut self, pressed: bool, feet: Vec3, tick: u64) -> Result<Option<Vec3>> {
         let origin = feet + Vec3::Y * self.motor_config.height * 0.5;
         let candidates = self
             .targets
@@ -700,12 +720,16 @@ impl CharacterScene {
             {
                 self.respawn.set_checkpoint(probe.state().feet)?;
                 self.last_interaction = Some(id);
-                if let Some(shot) = &mut self.checkpoint_shot {
-                    shot.start(tick);
+                if let Some(shot) = &mut self.checkpoint_shot
+                    && shot.start(tick)
+                {
+                    return Ok((self.targets[id].position - feet)
+                        .with_y(0.0)
+                        .try_normalize());
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn aim(&self) -> trial::Aim {
@@ -716,7 +740,7 @@ impl CharacterScene {
     }
 
     fn heading_angle(&self) -> f32 {
-        (-self.facing.x).atan2(-self.facing.z)
+        facing_yaw(self.facing)
     }
 
     pub fn trial_summary(&self) -> Option<TrialSummary> {
@@ -754,51 +778,16 @@ impl CharacterScene {
     pub(crate) fn respawns(&self) -> u64 {
         self.respawns
     }
-
-    pub fn snapshot(&self) -> CharacterSnapshot<'_> {
-        let state = self.motor.state();
-        let shot = self.shot_camera().copied();
-        CharacterSnapshot {
-            tick: self.tick,
-            feet: state.feet.to_array(),
-            velocity: state.velocity.to_array(),
-            grounded: state.grounded,
-            ground: state.ground.and_then(|body| {
-                self.terrain
-                    .iter()
-                    .find(|item| item.body == body)
-                    .map(|item| item.name.as_str())
-                    .or_else(|| (self.heightfield == Some(body)).then_some("terrain"))
-            }),
-            ground_normal: state.ground_normal.to_array(),
-            hit_ceiling: state.hit_ceiling,
-            camera_eye: shot.map_or_else(|| self.camera.eye().to_array(), EditorCamera::eye),
-            camera_target: shot
-                .map_or_else(|| self.camera.target().to_array(), EditorCamera::target),
-            camera_distance: shot.map_or_else(|| self.camera.distance(), EditorCamera::distance),
-            camera_obstructed: shot.is_none() && self.camera.obstructed(),
-            checkpoint: self.respawn.checkpoint().to_array(),
-            last_interaction: self.last_interaction.map(|id| self.targets[id].id.as_str()),
-            checkpoint_shot: self.checkpoint_shot.as_ref().map(|_| shot.is_some()),
-            respawns: self.respawns,
-            trigger_events: self.triggers.events(),
-            overlapping_triggers: self.triggers.overlapping(),
-            trial: self
-                .trial
-                .as_ref()
-                .map(|trial| trial.snapshot(self.tick, self.aim())),
-            root_motion: self.root_motion.as_ref().map(|root| {
-                let mut snapshot = root.snapshot();
-                snapshot.heading_degrees =
-                    root.extract_yaw.then(|| self.heading_angle().to_degrees());
-                snapshot
-            }),
-        }
-    }
 }
 
 fn heading_direction(rotation: Quat) -> Vec3 {
-    (rotation * Vec3::NEG_Z).with_y(0.0).normalize()
+    (rotation * Vec3::NEG_Z)
+        .with_y(0.0)
+        .normalize_or(Vec3::NEG_Z)
+}
+
+fn facing_yaw(facing: Vec3) -> f32 {
+    (-facing.x).atan2(-facing.z)
 }
 
 fn spawn_motor(

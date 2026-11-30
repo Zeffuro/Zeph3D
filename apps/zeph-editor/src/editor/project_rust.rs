@@ -26,6 +26,7 @@ mod standalone;
 #[cfg(test)]
 mod tests;
 
+pub(super) use build::Diagnostic;
 use build::{BuildJob, Candidate, ModuleName, require_source, scaffold};
 
 pub(super) const SCRIPT_TEMPLATE: &str = build::SOURCE;
@@ -56,6 +57,7 @@ struct Completed {
     status: String,
     failed: bool,
     log: String,
+    diagnostics: Vec<Diagnostic>,
 }
 
 fn module_name(id: &AssetId) -> Result<ModuleName> {
@@ -145,6 +147,7 @@ impl Editor {
                     status,
                     failed: true,
                     log: String::new(),
+                    diagnostics: Vec::new(),
                 });
             }
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
@@ -159,12 +162,13 @@ impl Editor {
         build || play || cancel
     }
 
-    pub(super) fn rust_build_status(&self, ui: &mut egui::Ui, asset: &AssetId, path: &str) {
+    pub(super) fn rust_build_status(&mut self, ui: &mut egui::Ui, asset: &AssetId, path: &str) {
         let completed = self
             .project_rust
             .completed
             .as_ref()
             .filter(|result| &result.asset == asset);
+        let mut selected = None;
         ui.horizontal(|ui| {
             let button = ui.add_enabled(completed.is_some(), egui::Button::new("Build Output"));
             if let Some(result) = completed {
@@ -174,6 +178,16 @@ impl Editor {
                     .show(|ui| {
                         egui::ScrollArea::both().max_height(180.0).show(ui, |ui| {
                             ui.label(&result.status);
+                            for diagnostic in &result.diagnostics {
+                                if ui
+                                    .link(&diagnostic.label)
+                                    .on_hover_text(&diagnostic.message)
+                                    .clicked()
+                                {
+                                    selected = Some(diagnostic.clone());
+                                    ui.close();
+                                }
+                            }
                             ui.monospace(&result.log);
                         });
                     });
@@ -196,6 +210,15 @@ impl Editor {
             ui.add(egui::Label::new(egui::RichText::new(path).weak()).truncate())
                 .on_hover_text(path);
         });
+        if let Some(diagnostic) = selected {
+            if let Err(error) =
+                self.script_editor
+                    .open_rust_diagnostic(&self.assets, asset.clone(), &diagnostic)
+            {
+                self.error = Some(format!("Build Output: {error:#}"));
+            }
+            ui.ctx().request_repaint();
+        }
     }
 
     pub(super) fn start_rust_build(&mut self, asset: &AssetId, play: bool) -> Result<()> {
@@ -265,6 +288,7 @@ impl Editor {
             status,
             failed,
             log: report.log,
+            diagnostics: report.diagnostics,
         });
         ctx.request_repaint();
         !was_playing && self.play.active()

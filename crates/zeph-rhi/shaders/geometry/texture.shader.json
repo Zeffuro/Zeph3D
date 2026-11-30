@@ -3,7 +3,9 @@
   "source": "texture.slang",
   "entry_points": [
     { "name": "vs_main", "stage": "vertex" },
-    { "name": "fs_main", "stage": "fragment" }
+    { "name": "fs_main", "stage": "fragment" },
+    { "name": "vs_blend", "stage": "vertex" },
+    { "name": "fs_blend", "stage": "fragment" }
   ],
   "bindings": [
     { "name": "albedo_texture", "set": 0, "binding": 0, "kind": "sampled_texture_2d_float4" },

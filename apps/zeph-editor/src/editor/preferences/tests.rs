@@ -90,6 +90,54 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
 }
 
 #[test]
+fn export_presets_round_trip_with_other_workspace_preferences() {
+    use crate::editor::exporter::{PresetEdit, Target};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(FILE);
+    fs::write(
+        &path,
+        br#"{"version":1,"construction_grid":true,"future":"keep"}"#,
+    )
+    .unwrap();
+    let (mut prefs, error) = Preferences::load(root.path());
+    assert!(error.is_none());
+    assert!(prefs.current().export_presets.is_empty());
+    let mut values = prefs.current().clone();
+    PresetEdit::Save {
+        name: "  Studio QA  ".into(),
+        preset: Preset {
+            target: Target::Linux,
+            output: " releases/studio qa ".into(),
+            player: " tools/zeph-player ".into(),
+            nvidia: zeph_streamline::ExportPolicy::IfAvailable,
+            ..Preset::default()
+        },
+    }
+    .apply(&mut values.export_presets)
+    .unwrap();
+    prefs.apply(values.clone()).unwrap();
+    let restored = Preferences::load(root.path()).0;
+    assert_eq!(restored.current(), &values);
+    let serialized: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(serialized["future"], "keep");
+    assert_eq!(
+        serialized["export_presets"]["Studio QA"],
+        json!({
+            "target":"linux", "output":"releases/studio qa", "player":"tools/zeph-player",
+            "nvidia":"if_available", "profile":"checked"
+        })
+    );
+    PresetEdit::Remove("Studio QA".into())
+        .apply(&mut values.export_presets)
+        .unwrap();
+    prefs.apply(values).unwrap();
+    let serialized: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(serialized.get("export_presets").is_none());
+    assert_eq!(serialized["future"], "keep");
+}
+
+#[test]
 fn invalid_documents_remain_unchanged_until_explicit_reset() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(FILE);

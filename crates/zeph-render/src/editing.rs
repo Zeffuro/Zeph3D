@@ -19,6 +19,7 @@ mod clipboard_tests;
 mod component_migration;
 #[cfg(test)]
 mod component_tests;
+mod cooked_refresh;
 mod demo_conversion;
 #[cfg(test)]
 mod duplicate_tests;
@@ -36,6 +37,7 @@ mod visibility;
 
 use changes::Change;
 pub use component_migration::{ComponentMigration, ComponentMigrationStep};
+pub use cooked_refresh::PreparedCookedRefresh;
 pub use demo_conversion::DemoConversionPreview;
 pub use effects::SceneEditEffects;
 pub use properties::{
@@ -137,6 +139,16 @@ pub enum EditCommand {
     },
     SetProjectTitle {
         title: String,
+    },
+    SetProjectBranding {
+        branding: crate::ProjectBranding,
+    },
+    SetGameplayCatalog {
+        catalog: crate::GameplayCatalog,
+    },
+    SetGameplaySaves {
+        settings: Option<crate::GameplaySaveSettings>,
+        project_id: zeph_streamline::Uuid,
     },
     SetProjectSettings {
         settings: crate::settings::SettingsPatch,
@@ -426,6 +438,10 @@ pub struct ProjectInspection<'a> {
     pub default_scene: &'a str,
     pub scenes: Vec<SceneListEntry<'a>>,
     pub assets: Vec<&'a AssetId>,
+    #[serde(skip_serializing_if = "crate::GameplayCatalog::is_empty")]
+    pub gameplay_catalog: &'a crate::GameplayCatalog,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gameplay_saves: Option<&'a crate::GameplaySaveSettings>,
     pub can_undo: bool,
     pub can_redo: bool,
 }
@@ -568,6 +584,8 @@ impl EditSession {
                 })
                 .collect(),
             assets,
+            gameplay_catalog: project.gameplay_catalog(),
+            gameplay_saves: project.gameplay_saves(),
             can_undo: self.can_undo(),
             can_redo: self.can_redo(),
         }
@@ -794,6 +812,7 @@ impl EditSession {
                             | EditCommand::EditRuntimeUi { .. }
                             | EditCommand::SetGameplayValue { .. }
                             | EditCommand::SetGameVariable { .. }
+                            | EditCommand::SetGameplaySaves { .. }
                             | EditCommand::SetGameplayUiAction { .. }
                             | EditCommand::SetHudGameplayLabel { .. }
                             | EditCommand::SetWidgetGameplayVisibility { .. }
@@ -1023,12 +1042,31 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         }
         EditCommand::SetInputMap { map } => {
             map.validate().context("validate input bindings")?;
+            for id in project.runtime_ui_asset_ids() {
+                if let Some(document) = project.runtime_ui(id) {
+                    crate::runtime_ui::validate_menu_actions(document, &map)
+                        .with_context(|| format!("runtime UI document {id}"))?;
+                }
+            }
             let map = (!map.is_default()).then_some(map);
             Change::InputBindings(mem::replace(&mut project.input_bindings, map))
         }
         EditCommand::SetProjectTitle { title } => {
             ensure!(!title.trim().is_empty(), "project title is empty");
             Change::ProjectTitle(mem::replace(&mut project.title, title))
+        }
+        EditCommand::SetProjectBranding { branding } => {
+            branding.validate()?;
+            Change::ProjectBranding(mem::replace(&mut project.branding, branding))
+        }
+        EditCommand::SetGameplayCatalog { catalog } => {
+            Change::GameplayCatalog(mem::replace(&mut project.gameplay_catalog, catalog))
+        }
+        EditCommand::SetGameplaySaves {
+            settings,
+            project_id,
+        } => {
+            return gameplay::set_save_settings(project, settings, project_id);
         }
         EditCommand::SetProjectSettings { settings } => {
             Change::ProjectSettings(mem::replace(&mut project.settings, settings))
@@ -1050,9 +1088,10 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
                 configuration.is_none_or(|config| config.application_id != Some(0)),
                 "NVIDIA application_id must be nonzero"
             );
-            Change::NvidiaSettings(
+            Change::ProjectIdentity(
                 project.project_id.replace(project_id),
                 mem::replace(&mut project.nvidia, configuration),
+                project.gameplay_saves.clone(),
             )
         }
         EditCommand::SetDefaultScene { scene } => {

@@ -59,7 +59,7 @@ impl Changes {
         }
     }
 
-    fn combine(&mut self, other: Self) {
+    pub(super) fn combine(&mut self, other: Self) {
         self.rearm |= other.rearm;
         self.all |= other.all;
         if self.all {
@@ -196,21 +196,42 @@ impl Signal {
     }
 }
 
-pub(super) fn subscribe(root: &Path, signal: Arc<Signal>) -> Result<RecommendedWatcher> {
-    let root = project_root(root)?;
-    let event_root = root.clone();
-    let mut watcher = RecommendedWatcher::new(
+pub(super) struct Subscriptions {
+    _project: RecommendedWatcher,
+    cooked: Option<RecommendedWatcher>,
+    cooked_paused: bool,
+}
+
+impl Subscriptions {
+    pub fn pause_cooked(&mut self) {
+        self.cooked = None;
+        self.cooked_paused = true;
+    }
+
+    pub fn active(&self) -> bool {
+        !self.cooked_paused
+    }
+}
+
+fn watcher(root: PathBuf, signal: Arc<Signal>) -> Result<RecommendedWatcher> {
+    Ok(RecommendedWatcher::new(
         move |event| {
-            if let Some(changes) = Changes::from_event(&event_root, event) {
+            if let Some(changes) = Changes::from_event(&root, event) {
                 signal.queue(changes);
             }
         },
         Config::default().with_follow_symlinks(false),
-    )?;
-    watcher
+    )?)
+}
+
+pub(super) fn subscribe(root: &Path, signal: Arc<Signal>) -> Result<Subscriptions> {
+    let root = project_root(root)?;
+    let mut project = watcher(root.clone(), signal.clone())?;
+    project
         .watch(&root, RecursiveMode::NonRecursive)
         .context("Watch project directory")?;
-    for (area, _) in AREAS {
+    let mut cooked = None;
+    for (area, source) in AREAS {
         let path = root.join(area);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -220,12 +241,21 @@ pub(super) fn subscribe(root: &Path, signal: Arc<Signal>) -> Result<RecommendedW
             }
         };
         if metadata.is_dir() && path.canonicalize().ok().as_ref() == Some(&path) {
-            watcher
+            let subscription = if source {
+                &mut project
+            } else {
+                cooked.insert(watcher(root.clone(), signal.clone())?)
+            };
+            subscription
                 .watch(&path, RecursiveMode::Recursive)
                 .with_context(|| format!("Watch {area}/"))?;
         }
     }
-    Ok(watcher)
+    Ok(Subscriptions {
+        _project: project,
+        cooked,
+        cooked_paused: false,
+    })
 }
 
 #[cfg(test)]

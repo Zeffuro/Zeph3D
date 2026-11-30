@@ -143,6 +143,80 @@ fn unicode_pointer_graphemes_and_composition_share_the_shaped_cursor() -> Result
 }
 
 #[test]
+fn imported_entry_face_shapes_draft_preedit_selection_and_saved_value() -> Result<()> {
+    use zeph_text::{GlyphSource, Typeface};
+
+    let mut document = Document::from_json(include_bytes!(
+        "../../../../../projects/showcase/assets/ui/text-entry.json"
+    ))?;
+    let font = AssetId::parse("font/profile")?;
+    let node = document
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == NAME)
+        .unwrap();
+    node.typeface = Some(font.clone());
+    node.font_size = Some(40.0);
+    let face = Arc::new(Typeface::from_bytes(
+        include_bytes!("../../../../zeph-text/fonts/Ubuntu-Light.ttf").to_vec(),
+    )?);
+    let mut menu = Menu::new(document)?;
+    menu.set_entry_typeface(font, Arc::clone(&face));
+    menu.layout([960.0, 600.0], [0.0; 4])?;
+    open_settings(&mut menu)?;
+    menu.command(Command::Activate)?;
+    type_name(&mut menu, "é👋")?;
+    let line = zeph_text::edit_line_with_typeface("é👋", Some(&face));
+    let view = menu.ui().text_view(NAME).unwrap();
+    let glyphs = view.glyphs.unwrap();
+    assert_eq!(glyphs[0].source, GlyphSource::Project);
+    assert_eq!(glyphs[1].source, GlyphSource::Bundled);
+    assert!(view.glyph_size > 20.0 && view.glyph_size < 40.0);
+    let before_emoji = line.stops[1].1;
+    let point = [
+        view.bounds.min[0] + (before_emoji - view.scroll) * view.glyph_size,
+        view.bounds.center()[1],
+    ];
+    assert_eq!(
+        menu.ui().text_ime_area().unwrap().1.min[0],
+        view.bounds.min[0] + (line.stops[2].1 - view.scroll) * view.glyph_size
+    );
+    menu.command(Command::Pointer {
+        id: 1,
+        phase: PointerPhase::Down,
+        position: point,
+    })?;
+    menu.command(Command::Pointer {
+        id: 1,
+        phase: PointerPhase::Up,
+        position: point,
+    })?;
+    assert_eq!(menu.ui().text_view(NAME).unwrap().caret, Some(2));
+    edit(
+        &mut menu,
+        TextEdit::Preedit {
+            text: "g".into(),
+            cursor: Some([1, 1]),
+        },
+    )?;
+    let view = menu.ui().text_view(NAME).unwrap();
+    assert_eq!(view.composition, Some(2..3));
+    let descender = &view.glyphs.unwrap()[1];
+    assert_eq!(descender.source, GlyphSource::Project);
+    assert!(descender.max[1] > 1.0);
+    assert!(view.text_top + descender.max[1] * view.glyph_size <= view.bounds.max[1]);
+    edit(&mut menu, TextEdit::ImeCommit { text: "g".into() })?;
+    edit(&mut menu, TextEdit::Next { backwards: false })?;
+    let view = menu.ui().text_view(NAME).unwrap();
+    assert_eq!(view.text, "ég👋");
+    assert!(view.caret.is_none());
+    assert_eq!(view.glyphs.unwrap()[1].source, GlyphSource::Project);
+    menu.command(Command::Activate)?;
+    assert_eq!(menu.snapshot().saved.profile_name, "ég👋");
+    Ok(())
+}
+
+#[test]
 fn field_owns_pointer_selection_and_bounded_ascii_replacement() -> Result<()> {
     let mut menu = profile()?;
     open_settings(&mut menu)?;

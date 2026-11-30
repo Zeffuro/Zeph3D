@@ -98,9 +98,11 @@ fn check_moving_indexed_cutout(target: &mut WgpuOffscreen) -> Result<()> {
         draws: &draws,
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &[],
             uniforms,
         }),
+        radiance_2d: None,
         visibility: Some(VisibilityFrame::with_mesh(view, &mesh, batch)),
     };
     let before = target.draw_rgba8(frame(&initial))?;
@@ -337,9 +339,11 @@ fn check_shadows(target: &mut WgpuOffscreen) -> Result<()> {
         draws: &draws,
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &receiver,
             uniforms,
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let unshadowed = target.draw_rgba8(frame(uniforms))?;

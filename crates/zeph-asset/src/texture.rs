@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder};
+use basisu::{DecodeFlags, SourceFormat, TargetFormat, Transcoder, is_format_supported};
 use ktx2::{ColorModel, Format, Reader, SupercompressionScheme, TransferFunction};
 
 use crate::{Asset, AssetKind, MAX_FILE_BYTES};
+
+mod zstandard;
 
 pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
 const MAX_DECODED_BYTES: u64 = 96 * 1024 * 1024;
@@ -26,8 +28,10 @@ pub struct Texture {
 struct Metadata {
     width: u32,
     height: u32,
+    level_count: u32,
     srgb: bool,
     encoding: Encoding,
+    zstandard: bool,
 }
 
 pub struct TexturePixels {
@@ -76,64 +80,110 @@ impl Texture {
         [self.meta.width, self.meta.height]
     }
 
+    pub fn mip_count(&self) -> u32 {
+        self.meta.level_count
+    }
+
+    pub fn rgba8_payload_bytes(&self, first_level: u32) -> Option<u64> {
+        let meta = self.meta;
+        (meta.encoding == Encoding::Rgba8 && first_level < meta.level_count)
+            .then(|| meta.payload_bytes(first_level, false))
+    }
+
+    /// Returns whether the mip suffix uses BC7 and its total upload payload bytes.
+    pub fn mip_payload_layout(&self, first_level: u32, prefer_bc7: bool) -> Option<(bool, u64)> {
+        let meta = self.meta;
+        (first_level < meta.level_count).then(|| {
+            let bc7 = meta.uses_bc7(first_level, prefer_bc7);
+            (bc7, meta.payload_bytes(first_level, bc7))
+        })
+    }
+
     pub fn ktx2(&self) -> &[u8] {
         &self.ktx
     }
 
     pub fn transcode(&self, prefer_bc7: bool) -> Result<TexturePixels> {
+        self.transcode_from(0, prefer_bc7)
+    }
+
+    pub fn transcode_from(&self, first_level: u32, prefer_bc7: bool) -> Result<TexturePixels> {
         let Metadata {
             width,
             height,
+            level_count,
             srgb,
-            encoding,
+            zstandard,
+            ..
         } = self.meta;
-        let can_use_bc7 = prefer_bc7 && width.is_multiple_of(4) && height.is_multiple_of(4);
-        let (bc7, mips) = if encoding == Encoding::Rgba8 {
-            let reader = Reader::new(self.ktx.as_slice()).context("read RGBA8 mip levels")?;
-            (
-                false,
-                reader.levels().map(|mip| mip.data.to_vec()).collect(),
-            )
-        } else {
-            let decoder = Transcoder::new(&self.ktx)
-                .map_err(|error| anyhow::anyhow!("open Basis texture: {error:?}"))?;
-            let source = if encoding == Encoding::Uastc {
-                SourceFormat::UastcLdr
+        ensure!(
+            first_level < level_count,
+            "texture mip {first_level} is out of range"
+        );
+        let output_width = (width >> first_level).max(1);
+        let output_height = (height >> first_level).max(1);
+        let bc7 = self.meta.uses_bc7(first_level, prefer_bc7);
+        let mips = if let Some(source_format) = self.meta.basis_source() {
+            let inflated;
+            let (source, start, decoder_size) = if zstandard {
+                let reader = Reader::new(self.ktx.as_slice()).context("read UASTC mip levels")?;
+                inflated = zstandard::inflate_uastc(&reader, first_level)?;
+                (inflated.as_slice(), 0, (output_width, output_height))
             } else {
-                SourceFormat::Etc1s
+                (self.ktx.as_slice(), first_level, (width, height))
             };
+            let decoder = Transcoder::new(source)
+                .map_err(|error| anyhow::anyhow!("open Basis texture: {error:?}"))?;
             ensure!(
-                decoder.source_format() == source
-                    && decoder.base_dimensions() == (width, height)
+                decoder.source_format() == source_format
+                    && decoder.base_dimensions() == decoder_size
+                    && decoder.level_count() == level_count - first_level + start
                     && !decoder.is_video(),
                 "invalid Basis 2D texture"
             );
-            let bc7 = can_use_bc7 && decoder.supports(TargetFormat::Bc7Rgba);
             let target = if bc7 {
                 TargetFormat::Bc7Rgba
             } else {
                 TargetFormat::Rgba32
             };
-            let mips = (0..decoder.level_count())
-                .map(|level| {
+            (start..decoder.level_count())
+                .enumerate()
+                .map(|(index, level)| {
+                    let original_level = first_level + index as u32;
                     let mip = decoder
                         .transcode(level, target, DecodeFlags::NONE)
                         .map_err(|error| {
-                            anyhow::anyhow!("transcode Basis mip {level}: {error:?}")
+                            anyhow::anyhow!("transcode Basis mip {original_level}: {error:?}")
                         })?;
-                    let expected = mip_bytes(width, height, level, if bc7 { 4 } else { 1 });
+                    let expected =
+                        mip_bytes(width, height, original_level, if bc7 { 4 } else { 1 });
                     ensure!(
                         mip.len() as u64 == expected,
-                        "Basis mip {level} returned an invalid size"
+                        "Basis mip {original_level} returned an invalid size"
                     );
                     Ok(mip)
                 })
-                .collect::<Result<_>>()?;
-            (bc7, mips)
+                .collect::<Result<_>>()?
+        } else {
+            let reader = Reader::new(self.ktx.as_slice()).context("read RGBA8 mip levels")?;
+            reader
+                .levels()
+                .enumerate()
+                .skip(first_level as usize)
+                .map(|(index, mip)| {
+                    if !zstandard {
+                        return Ok(mip.data.to_vec());
+                    }
+                    let mut pixels = vec![0; mip.uncompressed_byte_length as usize];
+                    zstandard::inflate(mip.data, &mut pixels)
+                        .with_context(|| format!("inflate RGBA8 mip {index}"))?;
+                    Ok(pixels)
+                })
+                .collect::<Result<_>>()?
         };
         Ok(TexturePixels {
-            width,
-            height,
+            width: output_width,
+            height: output_height,
             srgb,
             bc7,
             mips,
@@ -142,6 +192,30 @@ impl Texture {
 }
 
 impl Metadata {
+    fn basis_source(self) -> Option<SourceFormat> {
+        match self.encoding {
+            Encoding::Rgba8 => None,
+            Encoding::Uastc => Some(SourceFormat::UastcLdr),
+            Encoding::Etc1s => Some(SourceFormat::Etc1s),
+        }
+    }
+
+    fn uses_bc7(self, first_level: u32, prefer_bc7: bool) -> bool {
+        prefer_bc7
+            && (self.width >> first_level).max(1).is_multiple_of(4)
+            && (self.height >> first_level).max(1).is_multiple_of(4)
+            && self
+                .basis_source()
+                .is_some_and(|source| is_format_supported(TargetFormat::Bc7Rgba, source))
+    }
+
+    fn payload_bytes(self, first_level: u32, bc7: bool) -> u64 {
+        let block = if bc7 { 4 } else { 1 };
+        (first_level..self.level_count)
+            .map(|level| mip_bytes(self.width, self.height, level, block))
+            .sum()
+    }
+
     fn inspect(reader: &Reader<&[u8]>) -> Result<Self> {
         let header = reader.header();
         let width = header.pixel_width;
@@ -171,14 +245,27 @@ impl Metadata {
             }
         }
         let transfer = reader.transfer_function();
+        let zstandard = header.supercompression_scheme == Some(SupercompressionScheme::Zstandard);
+        if zstandard {
+            ensure!(
+                header.index.sgd_byte_offset == 0 && header.index.sgd_byte_length == 0,
+                "Zstandard KTX2 cannot contain supercompression global data"
+            );
+        }
         let (encoding, srgb) = match (header.format, header.supercompression_scheme) {
-            (Some(Format::R8G8B8A8_SRGB), None) if transfer == Some(TransferFunction::SRGB) => {
+            (Some(Format::R8G8B8A8_SRGB), None | Some(SupercompressionScheme::Zstandard))
+                if transfer == Some(TransferFunction::SRGB) =>
+            {
                 (Encoding::Rgba8, true)
             }
-            (Some(Format::R8G8B8A8_UNORM), None) if transfer == Some(TransferFunction::Linear) => {
+            (Some(Format::R8G8B8A8_UNORM), None | Some(SupercompressionScheme::Zstandard))
+                if transfer == Some(TransferFunction::Linear) =>
+            {
                 (Encoding::Rgba8, false)
             }
-            (None, None) if reader.color_model() == Some(ColorModel::UASTC) => {
+            (None, None | Some(SupercompressionScheme::Zstandard))
+                if reader.color_model() == Some(ColorModel::UASTC) =>
+            {
                 (Encoding::Uastc, srgb_transfer(transfer)?)
             }
             (None, Some(SupercompressionScheme::BasisLZ))
@@ -187,7 +274,7 @@ impl Metadata {
                 (Encoding::Etc1s, srgb_transfer(transfer)?)
             }
             _ => bail!(
-                "unsupported KTX2 format, transfer function or supercompression (expected RGBA8, UASTC without Zstandard, or ETC1S)"
+                "unsupported KTX2 format, transfer function or supercompression (expected RGBA8, UASTC, or ETC1S)"
             ),
         };
         let mut decoded_size = 0;
@@ -207,7 +294,12 @@ impl Metadata {
                 );
             } else {
                 ensure!(
-                    mip.data.len() as u64 == expected && mip.uncompressed_byte_length == expected,
+                    mip.uncompressed_byte_length == expected
+                        && if zstandard {
+                            !mip.data.is_empty()
+                        } else {
+                            mip.data.len() as u64 == expected
+                        },
                     "invalid KTX2 byte length for mip {index}"
                 );
             }
@@ -219,8 +311,10 @@ impl Metadata {
         Ok(Self {
             width,
             height,
+            level_count: header.level_count,
             srgb,
             encoding,
+            zstandard,
         })
     }
 }
@@ -246,6 +340,8 @@ mod tests {
 
     const ODD_RGBA: &[u8] = include_bytes!("../tests/fixtures/odd-rgba.ktx2");
     const ODD_UASTC: &[u8] = include_bytes!("../tests/fixtures/odd-uastc.ktx2");
+    const ODD_RGBA_ZSTD: &[u8] = include_bytes!("../tests/fixtures/odd-rgba-zstd.ktx2");
+    const ODD_UASTC_ZSTD: &[u8] = include_bytes!("../tests/fixtures/odd-uastc-zstd.ktx2");
 
     #[test]
     fn odd_dimensions_keep_all_mips_in_rgba8() -> Result<()> {
@@ -305,6 +401,101 @@ mod tests {
         let mut malformed = ODD_RGBA.to_vec();
         malformed[96..104].copy_from_slice(&1_u64.to_le_bytes());
         assert!(Texture::from_ktx2(malformed).is_err());
+    }
+
+    #[test]
+    fn zstandard_preserves_every_odd_mip_and_the_original_payload() -> Result<()> {
+        for (raw, compressed) in [(ODD_RGBA, ODD_RGBA_ZSTD), (ODD_UASTC, ODD_UASTC_ZSTD)] {
+            let original = Texture::from_ktx2(raw.to_vec())?;
+            let wrapped = Texture::from_ktx2(compressed.to_vec())?;
+            assert_eq!(wrapped.ktx2(), compressed);
+            assert_eq!(original.dimensions(), wrapped.dimensions());
+            assert_eq!(original.srgb(), wrapped.srgb());
+            let pixels = wrapped.transcode(true)?;
+            assert!(!pixels.bc7);
+            assert_eq!(pixels.mips, original.transcode(true)?.mips);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mip_suffix_keeps_odd_dimensions_and_exact_bytes() -> Result<()> {
+        for fixture in [ODD_RGBA, ODD_UASTC, ODD_RGBA_ZSTD, ODD_UASTC_ZSTD] {
+            let texture = Texture::from_ktx2(fixture.to_vec())?;
+            let full = texture.transcode(false)?;
+            for (level, dimensions) in [(1, [3, 2]), (2, [1, 1])] {
+                let suffix = texture.transcode_from(level, true)?;
+                assert_eq!([suffix.width, suffix.height], dimensions);
+                assert_eq!(suffix.srgb, full.srgb);
+                assert!(!suffix.bc7);
+                assert_eq!(suffix.mips, full.mips[level as usize..]);
+            }
+            assert!(texture.transcode_from(texture.mip_count(), false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mip_suffix_checks_bc7_alignment_at_its_new_base() -> Result<()> {
+        let asset = Asset::decode(include_bytes!(
+            "../../../projects/showcase/assets/texture/checker.zasset"
+        ))?;
+        let etc1s =
+            Texture::from_ktx2(include_bytes!("../tests/fixtures/checker-etc1s.ktx2").to_vec())?;
+        for texture in [Texture::decode(&asset)?, etc1s] {
+            let full = texture.transcode(true)?;
+            let suffix = texture.transcode_from(1, true)?;
+            assert_eq!([suffix.width, suffix.height], [64, 64]);
+            assert!(suffix.bc7);
+            assert_eq!(suffix.mips, full.mips[1..]);
+
+            let tail = texture.transcode_from(6, true)?;
+            assert_eq!([tail.width, tail.height], [2, 2]);
+            assert!(!tail.bc7);
+            assert_eq!(tail.mips, texture.transcode(false)?.mips[6..]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mip_suffix_skips_unrequested_zstandard_data() -> Result<()> {
+        use ktx2::{Header, LevelIndex};
+
+        for compressed in [ODD_RGBA_ZSTD, ODD_UASTC_ZSTD] {
+            let raw = Texture::from_ktx2(compressed.to_vec())?.transcode(false)?;
+            let mut corrupt = compressed.to_vec();
+            let start = Header::LENGTH;
+            let first =
+                LevelIndex::from_bytes(corrupt[start..start + LevelIndex::LENGTH].try_into()?);
+            corrupt[first.byte_offset as usize] ^= 1;
+            let texture = Texture::from_ktx2(corrupt)?;
+            assert_eq!(texture.mip_payload_layout(0, false), Some((false, 168)));
+            assert!(texture.transcode(false).is_err());
+            assert_eq!(texture.transcode_from(1, false)?.mips, raw.mips[1..]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zstandard_rejects_wrong_declared_size_and_a_corrupt_tail_mip() -> Result<()> {
+        use ktx2::{Header, LevelIndex};
+
+        let mut wrong_size = ODD_RGBA_ZSTD.to_vec();
+        let end = Header::LENGTH + LevelIndex::LENGTH;
+        let mut first = LevelIndex::from_bytes(wrong_size[Header::LENGTH..end].try_into()?);
+        first.uncompressed_byte_length += 1;
+        wrong_size[Header::LENGTH..end].copy_from_slice(&first.as_bytes());
+        assert!(Texture::from_ktx2(wrong_size).is_err());
+
+        for compressed in [ODD_RGBA_ZSTD, ODD_UASTC_ZSTD] {
+            let mut corrupt = compressed.to_vec();
+            let start = Header::LENGTH + 2 * LevelIndex::LENGTH;
+            let tail =
+                LevelIndex::from_bytes(corrupt[start..start + LevelIndex::LENGTH].try_into()?);
+            corrupt[tail.byte_offset as usize] ^= 1;
+            assert!(Texture::from_ktx2(corrupt)?.transcode(false).is_err());
+        }
+        Ok(())
     }
 
     fn mip_sizes(pixels: &TexturePixels) -> Vec<usize> {

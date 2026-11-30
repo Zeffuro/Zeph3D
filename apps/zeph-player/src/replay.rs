@@ -64,11 +64,6 @@ pub(super) struct Playback {
 pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playback> {
     let index = project.scene_index(args.scene.as_deref())?;
     let definition = &project.scenes[index];
-    ensure!(
-        definition.supports_replay(),
-        "scene {} does not support replay",
-        definition.id
-    );
     let replay =
         ReplayFile::load(path).with_context(|| format!("read input replay {}", path.display()))?;
     let (ticks, seed) = match &replay {
@@ -80,6 +75,12 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
         "input replay seed does not match the scene; a navigation board requires its authored seed"
     );
     let mut scene = args.make_scene(project, index)?;
+    ensure!(
+        scene.supports_action_replay(project)
+            || (definition.has_luau_scripts() && matches!(replay, ReplayFile::Actions(_))),
+        "scene {} does not support replay",
+        definition.id
+    );
     if let Some(menu) = scene.menu_mut() {
         menu.layout([CANVAS.width as f32, CANVAS.height as f32], [0.0; 4])?;
     }
@@ -126,7 +127,12 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
             definition.id, ticks
         );
     } else {
-        ensure!(definition.has_game_components(), "missing input actor");
+        ensure!(
+            definition.has_game_components()
+                || definition.has_luau_scripts()
+                || scene.requires_input_tick_simulation(),
+            "missing input actor"
+        );
         println!("Game component replay {}: tick={ticks}", definition.id);
     }
     if let Some(character) = scene.character_snapshot() {
@@ -197,8 +203,13 @@ impl Replay {
         } else {
             Router::new(project.input_map())?
         };
+        if let Some(menu) = scene.menu() {
+            menu.sync_router(&mut router)?;
+        }
         let mut events = self.events.into_iter().peekable();
-        let advance_scene = project.scenes[scene.scene_index()].has_game_components()
+        let definition = &project.scenes[scene.scene_index()];
+        let advance_scene = definition.has_game_components()
+            || definition.has_luau_scripts()
             || scene.requires_input_tick_simulation();
         let mut scene_tick = 0;
         for tick in 0..self.ticks {

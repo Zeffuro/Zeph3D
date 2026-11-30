@@ -1,6 +1,6 @@
 use eframe::egui;
 
-use super::{EditorApp, Panel, documents, main_menu, tool_windows};
+use super::{EditorApp, Panel, documents, help, main_menu, tool_windows};
 use crate::editor::actions::{
     APPLY_PLAY_POSITIONS, COPY, CREATE_SCENE, DUPLICATE, FIND, FIND_IN_FILES, FRAME_SELECTION,
     MIGRATE_COMPONENTS, PASTE, PLAY_MUTE_AUDIO, PLAY_PAUSE, PLAY_START, PLAY_STEP, PLAY_STOP, REDO,
@@ -23,6 +23,16 @@ impl EditorApp {
                     .clicked()
                 {
                     self.open_help(ui.ctx());
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .hyperlink_to("Documentation", help::DOCUMENTATION_URL)
+                    .clicked()
+                {
+                    ui.close();
+                }
+                if ui.hyperlink_to("GitHub", help::GITHUB_URL).clicked() {
                     ui.close();
                 }
             });
@@ -198,9 +208,14 @@ impl EditorApp {
         });
         if self.editor.extensions.dock_panels().next().is_some() {
             ui.menu_button("Plugin Panels", |ui| {
-                let panels: Vec<_> = self.editor.extensions.dock_panels().collect();
-                for (id, panel) in panels {
-                    self.tool_menu_item(ui, Panel::Plugin(id), panel.label);
+                let panels: Vec<_> = self
+                    .editor
+                    .extensions
+                    .dock_panels()
+                    .map(|(id, label)| (id, label.to_owned()))
+                    .collect();
+                for (id, label) in panels {
+                    self.tool_menu_item(ui, Panel::Plugin(id), &label);
                 }
             });
         }

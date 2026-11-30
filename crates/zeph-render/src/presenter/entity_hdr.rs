@@ -156,6 +156,7 @@ impl SceneRenderer {
         authored.hdr_view = Some(camera);
         lighting.update_attached_lights(runtime);
         lighting.prepare_mesh(camera);
+        lighting.refresh_streamed_radiance(project)?;
         let mesh = &mut lighting.material_mesh;
         if let Some(decals) = &mut self.decals {
             decals.update(runtime, project, self.terrain.as_ref(), &mesh.materials);

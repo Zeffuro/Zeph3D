@@ -135,9 +135,9 @@ cargo run --locked --release -p zeph-bench --features texture-bench -- textures 
 
 ## Compile Slang shaders
 
-Set `SLANGC` to your `slangc` executable to build the native Vulkan color and texture pipelines from Slang. Ordinary builds compile the shared WGSL with Naga for Vulkan. The wgpu renderer uses WGSL.
+Set `SLANGC` to your `slangc` executable to build the native Vulkan vertex-color, scalar PBR, cutout sprite and blended sprite pipelines from Slang. Ordinary builds compile the shared WGSL with Naga for Vulkan. The wgpu renderer uses WGSL.
 
-`zeph-shaderc` compiles the entries in a shader manifest to SPIR-V, checks the reflected descriptor layout, and writes Rust binding metadata.
+`zeph-shaderc` compiles the entries in a shader manifest to SPIR-V, checks the reflected descriptor layout, and writes Rust binding metadata. The texture manifest covers both the cutout and blended vertex and fragment entry points.
 
 ```powershell
 cargo run --locked -p zeph-shaderc -- crates/zeph-rhi/shaders/geometry/texture.shader.json target/textured-shader

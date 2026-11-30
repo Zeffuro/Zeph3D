@@ -8,7 +8,7 @@ use zeph_ui::{Document, Intent, Layer, LayerConfig, SCHEMA_VERSION, Widget};
 use super::Change;
 use crate::{
     Project, RuntimeUiMode,
-    runtime_ui::{self, UiRoot},
+    runtime_ui::{self, PlayerControls, UiRoot},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -16,6 +16,7 @@ use crate::{
 pub enum RuntimeUiStarter {
     Blank { page: Layer },
     Hud,
+    Controls,
     Title { start_scene: Option<String> },
 }
 
@@ -257,8 +258,15 @@ pub(in crate::editing) fn create(
 ) -> Result<Change> {
     let index = project.runtime_ui_creation_target(scene, &id)?;
     let target = &project.scenes[index];
+    let mut root = UiRoot::authored(id.clone(), font.clone());
+    if matches!(starter, RuntimeUiStarter::Controls) {
+        root.player_controls = Some(PlayerControls {
+            page: Layer::named("controls")?,
+            bindings: 12,
+            status: 13,
+        });
+    }
     let document = starter.build(&target.title, scene)?;
-    let root = UiRoot::authored(id.clone(), font.clone());
     root.validate()?;
     runtime_ui::validate_document(&id, &document)?;
     project.validate_scene_ui_binding(target, &root, &document)?;
@@ -304,6 +312,7 @@ impl RuntimeUiStarter {
                 });
             }
             Self::Hud => HUD.as_bytes(),
+            Self::Controls => include_bytes!("starter/controls.json"),
             Self::Title { .. } => include_bytes!("starter/title.json"),
         })?;
         let title: String = title.chars().filter(|ch| !ch.is_control()).collect();
@@ -313,7 +322,11 @@ impl RuntimeUiStarter {
         } else {
             &title[..title.floor_char_boundary(144)]
         };
-        let heading = if matches!(self, Self::Hud) { 2 } else { 3 };
+        let heading = match self {
+            Self::Hud | Self::Controls => 2,
+            Self::Title { .. } => 3,
+            Self::Blank { .. } => unreachable!("blank starter has no heading"),
+        };
         document
             .nodes
             .iter_mut()
@@ -365,6 +378,80 @@ mod tests {
 
     use super::*;
     use crate::editing::{EditCommand, EditSession};
+
+    #[test]
+    fn controls_starter_attaches_and_reopens_with_visible_focusable_controls() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let manifest = project.path().join("project.json");
+        fs::write(
+            &manifest,
+            br#"{"version":1,"title":"Studio","default_scene":"main",
+                "scenes":[{"id":"main","title":"Flight Deck","background":[0,0,0],
+                           "geometry":{"type":"entities","entities":[]}}]}"#,
+        )?;
+        let font = AssetId::parse("texture/shaped-ui-font")?;
+        let asset_root = project.path().join("assets");
+        fs::create_dir_all(asset_root.join("texture"))?;
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../projects/showcase/assets/texture/shaped-ui-font.zasset"),
+            asset_root.join(font.relative_path()),
+        )?;
+        let mut session = EditSession::load_manifest(&manifest)?;
+        let initial = session.manifest_json()?;
+        let id = AssetId::parse("ui/flight-deck")?;
+        session.execute(EditCommand::CreateRuntimeUi {
+            scene: "main".into(),
+            document: id.clone(),
+            font,
+            starter: RuntimeUiStarter::Controls,
+        })?;
+        let saved = session.manifest_json()?;
+        session.execute(EditCommand::Undo {})?;
+        assert_eq!(session.manifest_json()?, initial);
+        session.execute(EditCommand::Redo {})?;
+        assert_eq!(session.manifest_json()?, saved);
+        fs::write(&manifest, saved)?;
+
+        let reopened = Project::load_manifest(&manifest)?;
+        let controls = reopened.scenes[0].player_controls().unwrap();
+        let document = reopened.runtime_ui(&id).unwrap();
+        assert_eq!(document.startup_layer, Layer::Hud);
+        assert_eq!(
+            document.layer_config(controls.page).unwrap().focus,
+            Some(controls.bindings)
+        );
+        assert!(document.nodes.iter().any(|node| node.text == "Flight Deck"));
+        let mut menu = Menu::new(document.clone())?;
+        for viewport in [[960.0, 540.0], [540.0, 960.0], [3440.0, 1440.0]] {
+            for (page, required) in [
+                (Layer::Hud, &[3][..]),
+                (Layer::Pause, &[6, 7]),
+                (
+                    controls.page,
+                    &[controls.bindings, controls.status, 15, 16, 17],
+                ),
+            ] {
+                menu.set_preview(Some((page, [12.0; 4])));
+                menu.layout(viewport, [0.0; 4])?;
+                for id in required {
+                    let item = menu
+                        .ui()
+                        .items()
+                        .iter()
+                        .find(|item| item.id == *id)
+                        .unwrap();
+                    assert!(!item.rect.is_empty(), "{page:?}: {id} at {viewport:?}");
+                    assert_eq!(
+                        item.rect.intersect(item.clip),
+                        item.rect,
+                        "{page:?}: {id} at {viewport:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn title_starter_keeps_controls_visible_at_landscape_and_portrait_sizes() -> Result<()> {

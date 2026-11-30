@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use zeph_render::settings::GraphicsPreset;
 
-use super::EditorApp;
+use super::{EditorApp, Panel};
 use crate::editor::actions::{RUN_CURRENT_SCENE, RUN_SPECIFIC_SCENE, SAVE};
 use crate::editor::exporter::PlayBackend;
 
@@ -39,14 +39,19 @@ impl EditorApp {
                 );
                 ui.separator();
             }
+            let preset_label = |preset: GraphicsPreset| match preset {
+                GraphicsPreset::Project => "Use project graphics",
+                _ => preset.label(),
+            };
+            ui.label("Graphics preset for this run");
             egui::ComboBox::from_id_salt("external-run-graphics")
-                .selected_text(self.exporter.source_preset.label())
+                .selected_text(preset_label(self.exporter.source_preset))
                 .show_ui(ui, |ui| {
                     for preset in GraphicsPreset::ALL {
                         ui.selectable_value(
                             &mut self.exporter.source_preset,
                             preset,
-                            preset.label(),
+                            preset_label(preset),
                         );
                     }
                 })
@@ -58,6 +63,14 @@ impl EditorApp {
         });
         if running && ui.button("Stop standalone player").clicked() {
             self.exporter.stop_player();
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Open Project Settings").clicked() {
+            if let Err(error) = self.open_tool(Panel::ProjectSettings) {
+                self.editor.error = Some(format!("Open Project Settings: {error:#}"));
+            }
+            self.viewport_focused = false;
             ui.close();
         }
     }

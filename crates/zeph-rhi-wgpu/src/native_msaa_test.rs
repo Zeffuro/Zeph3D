@@ -55,6 +55,7 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     let base = Frame {
@@ -124,6 +125,7 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
     let hdr = multisample.draw_rgba8(Frame {
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &geometry,
             uniforms: LightingUniforms {
                 camera_matrix: identity,

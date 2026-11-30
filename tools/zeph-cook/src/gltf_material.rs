@@ -7,12 +7,15 @@ use gltf::{
     texture::{Info, MagFilter, MinFilter, Sampler, WrappingMode},
 };
 use zeph_asset::{
-    Asset, AssetId, AssetKind, CookedAssetDir, Dependency, DependencyKind, ImportedAlphaMode,
-    ImportedMagFilter, ImportedMaterial, ImportedMinFilter, ImportedSampler, ImportedWrap,
-    MAX_FILE_BYTES, MeshMaterial, MeshMaterials, Texture, embedded_texture_id, encode,
+    Asset, AssetId, AssetKind, Dependency, DependencyKind, ImportedAlphaMode, ImportedMagFilter,
+    ImportedMaterial, ImportedMinFilter, ImportedSampler, ImportedWrap, MAX_FILE_BYTES,
+    MeshMaterial, MeshMaterials, Texture, embedded_texture_id, encode,
 };
 
-use crate::{gltf_image, gltf_source::SourceDocument, rgba_ktx};
+use crate::{
+    gltf_image, gltf_shared_texture::SharedTextures, gltf_source::SourceDocument, image_source,
+    rgba_ktx,
+};
 
 const SRGB_ROLES: [bool; 5] = [true, false, false, false, true];
 const MAX_MATERIALS: usize = 128;
@@ -140,7 +143,7 @@ impl MaterialCooker {
         primitive_materials: Vec<Option<u16>>,
         source: &mut SourceDocument,
         texture_budget: usize,
-        shared: Option<&CookedAssetDir>,
+        shared: Option<&SharedTextures>,
     ) -> Result<Option<MeshMaterials>> {
         if self.materials.is_empty() {
             return Ok(None);
@@ -150,28 +153,60 @@ impl MaterialCooker {
         let mut textures = BTreeMap::new();
         let mut dependencies = BTreeMap::new();
         let mut texture_ids: HashMap<(usize, bool), AssetId> = HashMap::new();
-        for (index, transfers) in self.images {
+        for (index, mut transfers) in self.images {
             let image_budget = shared.map_or(texture_budget, |_| MAX_FILE_BYTES);
-            let pixels =
-                gltf_image::decode(source, index, &mut remaining_source_bytes, image_budget)
-                    .with_context(|| format!("import glTF image {index}"))?;
+            let context = || format!("import glTF image {index}");
+            let image = gltf_image::read(source, index, &mut remaining_source_bytes)
+                .with_context(context)?;
+            let decoder = image.decoder(image_budget).with_context(context)?;
+            let memo = shared.and_then(|shared| shared.memo(&image));
+            if let Some(memo) = &memo {
+                for (srgb, needed) in [false, true].into_iter().zip(&mut transfers) {
+                    if *needed
+                        && let Some(dependency) = memo
+                            .lookup(srgb, decoder.dimensions())
+                            .with_context(context)?
+                    {
+                        texture_ids.insert((index, srgb), dependency.id.clone());
+                        dependencies.insert(dependency.id.clone(), dependency);
+                        *needed = false;
+                    }
+                }
+            }
+            if !transfers.into_iter().any(|needed| needed) {
+                continue;
+            }
+            let pixels = image_source::decode_pixels(decoder, "glTF").with_context(context)?;
             for (srgb, needed) in [false, true].into_iter().zip(transfers) {
                 if !needed {
                     continue;
                 }
                 let ktx = rgba_ktx::encode(&pixels, srgb);
                 let id = embedded_texture_id(&ktx);
-                if let Some(directory) = shared {
-                    if let Entry::Vacant(entry) = dependencies.entry(id.clone()) {
-                        let asset =
-                            encode(&id, AssetKind::Texture, Texture::SCHEMA_VERSION, &[], &ktx)?;
-                        let dependency = Dependency {
-                            kind: DependencyKind::Asset,
-                            id: id.clone(),
-                            hash: Asset::decode(&asset)?.hash,
-                        };
-                        directory.install_shared_texture(&dependency, &asset)?;
-                        entry.insert(dependency);
+                if let Some(shared) = shared {
+                    let dependency = match dependencies.entry(id.clone()) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let asset = encode(
+                                &id,
+                                AssetKind::Texture,
+                                Texture::SCHEMA_VERSION,
+                                &[],
+                                &ktx,
+                            )?;
+                            let dependency = Dependency {
+                                kind: DependencyKind::Asset,
+                                id: id.clone(),
+                                hash: Asset::decode(&asset)?.hash,
+                            };
+                            shared
+                                .directory
+                                .install_shared_texture(&dependency, &asset)?;
+                            entry.insert(dependency)
+                        }
+                    };
+                    if let Some(memo) = &memo {
+                        memo.record(srgb, dependency)?;
                     }
                 } else if let Entry::Vacant(entry) = textures.entry(id.clone()) {
                     remaining_texture_bytes = remaining_texture_bytes

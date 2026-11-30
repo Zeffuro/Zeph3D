@@ -7,16 +7,19 @@ use eframe::egui;
 use zeph_asset::AssetId;
 
 use super::{
-    AssetBrowser, AssetSceneAction, BrowserKind, ImportRequest, MAX_DETAIL, MAX_QUERY, MoveRequest,
-    Outcome,
+    AssetBrowser, AssetSceneAction, BrowserKind, ImportRequest, MAX_QUERY, MoveRequest, Outcome,
+    PreviewRefresh,
     browse::Area,
     index::{DependencyState, IndexedFile},
     row_actions::SceneCreation,
     source, thumbnail_texture,
 };
 
+mod dependencies;
+mod reimport_review;
 #[cfg(test)]
 mod tests;
+pub(super) use reimport_review::ReimportReview;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Layout {
@@ -125,6 +128,17 @@ impl AssetBrowser {
                 let refresh = ui
                     .add_enabled(can_refresh, egui::Button::new("Refresh"))
                     .clicked();
+                if self.area == Area::Sources
+                    && ui
+                        .add_enabled(can_refresh, egui::Button::new("Review changes…"))
+                        .on_hover_text(
+                            "Review the cooked assets affected by changed project sources",
+                        )
+                        .clicked()
+                    && let Err(error) = self.start_reimport_review()
+                {
+                    self.failure(error);
+                }
                 let toggle_details = ui
                     .add_enabled(
                         self.detail_index().is_some()
@@ -199,6 +213,7 @@ impl AssetBrowser {
         }
         self.show_details_window(ui, &mut create);
         self.show_import_window(ui.ctx());
+        self.show_reimport_review(ui.ctx());
         if let Some((number, action)) = create.requested {
             let path = self.index.files[number].path.clone();
             match self.select(Some(path)) {
@@ -348,24 +363,54 @@ impl AssetBrowser {
         };
         let position = egui::pos2(x, panel.top());
         let mut open = true;
+        let mut reveal = None;
+        let mesh_preview = asset.is_some_and(|number| self.mesh_preview_available(number));
+        if !mesh_preview {
+            self.mesh_preview.tab_open = false;
+        }
+        let height = if mesh_preview {
+            410.0
+        } else if asset.is_some_and(|number| !self.index.files[number].dependencies.is_empty()) {
+            320.0
+        } else {
+            220.0
+        };
         egui::Window::new("Asset details")
             .id(ui.make_persistent_id("asset-details"))
             .open(&mut open)
             .default_pos(position)
             .default_width(width)
-            .default_height(220.0)
-            .max_height(380.0)
+            .default_height(height)
+            .max_height(if mesh_preview { height } else { 380.0 })
             .vscroll(true)
             .show(ui.ctx(), |ui| {
                 if let Some(number) = asset {
-                    self.show_detail(ui, number, create);
-                    self.show_move(ui, number);
-                    self.show_reimport(ui, number);
+                    if mesh_preview {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.mesh_preview.tab_open, false, "Overview");
+                            ui.selectable_value(
+                                &mut self.mesh_preview.tab_open,
+                                true,
+                                "Preview & materials",
+                            );
+                        });
+                        ui.separator();
+                    }
+                    if self.mesh_preview.tab_open {
+                        reveal = self.show_mesh_preview(ui, number);
+                    } else {
+                        reveal = self.show_detail(ui, number, create);
+                        self.show_move(ui, number);
+                        self.show_reimport(ui, number);
+                    }
                 } else if let Some(path) = &file {
                     ui.label(path_label(path));
                     ui.weak(super::files::file_type_label(path));
                 }
             });
+        if open && let Some(number) = reveal {
+            self.reveal_row(number);
+        }
         self.details_open = open;
     }
 
@@ -522,10 +567,26 @@ impl AssetBrowser {
                 }
             }
             Outcome::Reimported(report) => {
-                ui.label(format!(
-                    "Reimported {} assets. Reopen the project to load the new versions.",
-                    report.assets.len()
-                ));
+                ui.label(format!("Reimported {} assets.", report.assets.len()));
+                match &self.reimport_notice.status {
+                    PreviewRefresh::Idle | PreviewRefresh::Updated => {}
+                    PreviewRefresh::Pending | PreviewRefresh::Loading => {
+                        ui.weak("Refreshing editor assets…");
+                    }
+                    PreviewRefresh::AfterPlay => {
+                        ui.weak("Editor assets refresh after Play stops.");
+                    }
+                    PreviewRefresh::AfterEdit => {
+                        ui.weak("Editor assets refresh when the current edit ends.");
+                    }
+                    PreviewRefresh::Failed(error) => {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "Preview refresh failed. See details.",
+                        )
+                        .on_hover_text(error);
+                    }
+                }
                 if let Some(path) = &report.retained_backup {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
@@ -653,7 +714,12 @@ impl AssetBrowser {
         }
     }
 
-    fn show_detail(&mut self, ui: &mut egui::Ui, number: usize, create: &mut SceneCreation) {
+    fn show_detail(
+        &mut self,
+        ui: &mut egui::Ui,
+        number: usize,
+        create: &mut SceneCreation,
+    ) -> Option<usize> {
         let file = &self.index.files[number];
         ui.label(path_label(&file.path));
         ui.weak(file.kind.label());
@@ -682,31 +748,7 @@ impl AssetBrowser {
                 ui.image(image);
             }
         }
-        if !file.dependencies.is_empty() {
-            egui::ScrollArea::vertical()
-                .id_salt("asset-dependencies")
-                .max_height(100.0)
-                .show(ui, |ui| {
-                    for dependency in self.index.detail(number).take(MAX_DETAIL) {
-                        let name = dependency.path.as_ref().map_or_else(
-                            || dependency.id.as_str().into(),
-                            |path| path_label(path).into_owned(),
-                        );
-                        let description = format!("{}, {}", dependency.state.label(), name);
-                        if dependency.state == DependencyState::Current {
-                            ui.label(description);
-                        } else {
-                            ui.colored_label(ui.visuals().warn_fg_color, description);
-                        }
-                    }
-                    if file.dependencies.len() > MAX_DETAIL {
-                        ui.weak(format!(
-                            "{} more dependencies",
-                            file.dependencies.len() - MAX_DETAIL
-                        ));
-                    }
-                });
-        }
+        dependencies::show(ui, self, number)
     }
 
     fn show_move(&mut self, ui: &mut egui::Ui, number: usize) {

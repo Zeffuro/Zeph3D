@@ -81,6 +81,7 @@ impl SceneRenderer {
                 }
             }
             lighting.prepare_mesh(camera);
+            lighting.refresh_streamed_radiance(project)?;
             let mesh = &mut lighting.material_mesh;
             let mesh_vertices = lighting.vertices.len() + mesh.vertices.len();
             hybrid::append_sprites(

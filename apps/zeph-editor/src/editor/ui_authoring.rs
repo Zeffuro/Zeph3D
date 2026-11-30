@@ -324,6 +324,8 @@ impl Editor {
             self.ui_authoring.canvas_view = canvas_view::CanvasView::default();
         }
         self.ui_authoring.settings = settings;
+        #[cfg(target_os = "linux")]
+        self.invalidate_wayland_file_drops();
         self.ui_authoring.invalidate();
         self.navigation.abandon_capture();
         self.preview_pending = true;
@@ -339,8 +341,13 @@ impl Editor {
         previous: Option<(AssetId, Option<Layer>)>,
         opens_ui: bool,
     ) -> bool {
-        if !opens_ui && self.ui_attachment() == previous {
+        let attachment_changed = self.ui_attachment() != previous;
+        if !opens_ui && !attachment_changed {
             return false;
+        }
+        #[cfg(target_os = "linux")]
+        if attachment_changed {
+            self.invalidate_wayland_file_drops();
         }
         self.ui_authoring.creation = None;
         if opens_ui || self.ui_design_active() {

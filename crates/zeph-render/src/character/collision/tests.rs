@@ -44,7 +44,7 @@ fn course() -> Result<EditSession> {
 fn play(project: &Project) -> Result<SceneRenderer> {
     let mut scene = SceneRenderer::new(project, 0)?;
     for _ in 0..30 {
-        scene.apply_input(PlayerActions::default())?;
+        scene.apply_input(&PlayerActions::default())?;
     }
     Ok(scene)
 }

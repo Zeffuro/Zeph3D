@@ -100,6 +100,7 @@ fn native_material_uvs_sample_each_role_across_alpha_and_aa_modes() -> Result<()
                     material_uvs: &[],
                     draws: &legacy_draws,
                     lighting: None,
+                    radiance_2d: None,
                     visibility: None,
                 };
                 let baseline = target.draw_rgba8(frame)?;

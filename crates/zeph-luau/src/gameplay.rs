@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 
 use mlua::{Lua, Table, Value};
 use zeph_gameplay::{
-    GameplayItems, GameplayNumber, GameplayValue, UiActivation, UiWidgetPatch, UiWidgetPatches,
-    UiWidgetStates, valid_gameplay_text,
+    GameplayCatalog, GameplayItems, GameplayNumber, GameplayValue, UiActivation, UiWidgetPatch,
+    UiWidgetPatches, UiWidgetStates, valid_gameplay_text,
 };
+use zeph_input::InputFrame;
 
-use crate::{Error, vm_error};
+use crate::{CameraCommand, CameraInput, Error, gameplay_camera, vm_error};
 
 pub struct TriggerEvent {
     pub trigger: Box<str>,
@@ -18,6 +19,13 @@ pub struct GameplayInput<'a> {
     pub values: &'a BTreeMap<String, GameplayValue>,
     pub ui: &'a UiWidgetStates,
     pub ui_events: &'a [UiActivation],
+    pub actions: Option<&'a InputFrame>,
+}
+
+#[derive(Default)]
+pub struct GameplayExtensions<'a> {
+    pub catalog: Option<&'a GameplayCatalog>,
+    pub camera: Option<CameraInput<'a>>,
 }
 
 #[derive(Default)]
@@ -25,6 +33,7 @@ pub struct GameplayWrites {
     pub values: BTreeMap<String, GameplayValue>,
     pub visible: Option<bool>,
     pub ui: UiWidgetPatches,
+    pub camera: Option<CameraCommand>,
 }
 
 #[derive(Default)]
@@ -58,6 +67,8 @@ pub(super) fn snapshot(
     lua: &Lua,
     input: &GameplayInput<'_>,
     item_snapshots: &mut ItemSnapshots,
+    catalog: Option<Table>,
+    camera: Option<&CameraInput<'_>>,
 ) -> mlua::Result<Table> {
     item_snapshots.retain(input.values);
     let triggers = lua.create_table_with_capacity(input.triggers.len(), 0)?;
@@ -116,17 +127,52 @@ pub(super) fn snapshot(
     }
     ui_events.set_readonly(true);
 
-    let context = lua.create_table_with_capacity(0, 5)?;
+    let fields = 6 + usize::from(catalog.is_some()) + usize::from(camera.is_some());
+    let context = lua.create_table_with_capacity(0, fields)?;
     context.raw_set("triggers", triggers)?;
     context.raw_set("integers", integers)?;
     context.raw_set("values", values)?;
     context.raw_set("ui", ui)?;
     context.raw_set("ui_events", ui_events)?;
+    context.raw_set("actions", snapshot_actions(lua, input.actions)?)?;
+    if let Some(catalog) = catalog {
+        context.raw_set("catalog", catalog)?;
+    }
+    if let Some(camera) = camera {
+        context.raw_set("camera", gameplay_camera::snapshot(lua, camera)?)?;
+    }
     context.set_readonly(true);
     Ok(context)
 }
 
-pub(super) fn decode(output: Value, input: &GameplayInput<'_>) -> Result<GameplayWrites, Error> {
+fn snapshot_actions(lua: &Lua, frame: Option<&InputFrame>) -> mlua::Result<Table> {
+    let actions = lua.create_table_with_capacity(4, 0)?;
+    for index in 0..4 {
+        let player = lua.create_table()?;
+        if let Some(frame) = frame {
+            let input = &frame.players[index];
+            for (action, state) in input.active_actions() {
+                let row = lua.create_table_with_capacity(0, 4)?;
+                row.raw_set("held", state.held)?;
+                row.raw_set("pressed", state.pressed)?;
+                row.raw_set("released", state.released)?;
+                row.raw_set("strength", input.strength(action))?;
+                row.set_readonly(true);
+                player.raw_set(action.name(), row)?;
+            }
+        }
+        player.set_readonly(true);
+        actions.raw_set(index + 1, player)?;
+    }
+    actions.set_readonly(true);
+    Ok(actions)
+}
+
+pub(super) fn decode(
+    output: Value,
+    input: &GameplayInput<'_>,
+    camera: Option<&CameraInput<'_>>,
+) -> Result<GameplayWrites, Error> {
     let mut writes = GameplayWrites::default();
     if output.is_nil() {
         return Ok(writes);
@@ -169,6 +215,7 @@ pub(super) fn decode(output: Value, input: &GameplayInput<'_>) -> Result<Gamepla
                 }
             }
             b"ui" => writes.ui = decode_ui(value, input.ui)?,
+            b"camera" => writes.camera = Some(gameplay_camera::decode(value, camera)?),
             _ => return Err(Error::InvalidBatch("unknown gameplay write")),
         }
     }

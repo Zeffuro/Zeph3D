@@ -66,6 +66,7 @@ struct LitVertex {
     @location(2) albedo_metallic: vec4<f32>,
     @location(3) roughness: f32,
     @location(4) emission: f32,
+    @location(5) radiance: vec3f,
 };
 
 @vertex
@@ -92,8 +93,21 @@ fn vs_lit(
 ) -> LitVertex {
     return LitVertex(
         hdr_camera_clip(vec4<f32>(position, 1.0)),
-        position, normal, albedo_metallic, roughness, emission,
+        position, normal, albedo_metallic, roughness, emission, vec3f(0.0),
     );
+}
+
+@vertex
+fn vs_lit_radiance(
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) albedo_metallic: vec4f,
+    @location(3) roughness: f32,
+    @location(4) emission: f32,
+    @location(5) radiance: vec3f,
+) -> LitVertex {
+    return LitVertex(hdr_camera_clip(vec4f(position, 1.0)), position, normal,
+                     albedo_metallic, roughness, emission, radiance);
 }
 
 fn unit(v: vec3<f32>) -> vec3<f32> {
@@ -509,6 +523,9 @@ fn shade_surface(
     }
     if lighting.settings.z != 4.0 {
         color += emission;
+        if any(vertex.radiance > vec3f(0.0)) {
+            color += vertex.radiance * albedo * (1.0 - metallic);
+        }
     }
     if lighting.settings.z == 0.0 || lighting.settings.z == 3.0 || lighting.settings.z == 7.0 || lighting.settings.z == 8.0 {
         color = fogged(color, vertex.position);
@@ -565,6 +582,8 @@ struct HdrMaterialVertex {
     @location(7) @interpolate(flat) scale_cutoff: vec2<f32>,
     @location(8) metal_normal_uv: vec4<f32>,
     @location(9) occlusion_emissive_uv: vec4<f32>,
+    @location(10) radiance_front: vec3f,
+    @location(11) radiance_back: vec3f,
 };
 
 struct HdrShadowVertex {
@@ -574,8 +593,7 @@ struct HdrShadowVertex {
     @location(2) @interpolate(flat) side_mode_cutoff: vec3<f32>,
 };
 
-@vertex
-fn vs_hdr_material(
+struct HdrMaterialInput {
     @location(0) world: vec4<f32>,
     @location(1) color: vec4<f32>,
     @location(2) uv: vec2<f32>,
@@ -589,12 +607,29 @@ fn vs_hdr_material(
     @location(10) normal_uv: vec2<f32>,
     @location(11) occlusion_uv: vec2<f32>,
     @location(12) emissive_uv: vec2<f32>,
-) -> HdrMaterialVertex {
+};
+
+fn hdr_material_vertex(input: HdrMaterialInput, radiance_front: vec3f, radiance_back: vec3f) -> HdrMaterialVertex {
     return HdrMaterialVertex(
-        hdr_camera_clip(world), world.xyz, color, normal_roughness, flags_metallic.xyw,
-        uv, tangent, emissive_occlusion, vec2<f32>(normal_scale, alpha_cutoff),
-        vec4<f32>(metal_uv, normal_uv), vec4<f32>(occlusion_uv, emissive_uv),
+        hdr_camera_clip(input.world), input.world.xyz, input.color, input.normal_roughness,
+        input.flags_metallic.xyw, input.uv, input.tangent, input.emissive_occlusion,
+        vec2f(input.normal_scale, input.alpha_cutoff), vec4f(input.metal_uv, input.normal_uv),
+        vec4f(input.occlusion_uv, input.emissive_uv), radiance_front, radiance_back,
     );
+}
+
+@vertex
+fn vs_hdr_material(input: HdrMaterialInput) -> HdrMaterialVertex {
+    return hdr_material_vertex(input, vec3f(0.0), vec3f(0.0));
+}
+
+@vertex
+fn vs_hdr_material_radiance(
+    input: HdrMaterialInput,
+    @location(13) radiance_front: vec3f,
+    @location(14) radiance_back: vec3f,
+) -> HdrMaterialVertex {
+    return hdr_material_vertex(input, radiance_front, radiance_back);
 }
 
 @vertex
@@ -692,7 +727,8 @@ fn hdr_shade_sample(vertex: HdrMaterialVertex, front: bool, ambient: f32, base: 
     let normal = direction * hdr_mapped_normal(geometric, vertex.tangent, encoded, vertex.scale_cutoff.x);
     let albedo = vec4<f32>(base.rgb, vertex.flags_metallic.z * packed.y);
     let roughness = (vertex.normal_roughness.w - 1.0) * packed.x;
-    let surface = LitVertex(vertex.clip, vertex.position, normal, albedo, roughness, 0.0);
+    let radiance = select(vertex.radiance_front, vertex.radiance_back, direction < 0.0);
+    let surface = LitVertex(vertex.clip, vertex.position, normal, albedo, roughness, 0.0, radiance);
     let color = shade_surface(surface, ambient, mix(1.0, occlusion, vertex.emissive_occlusion.w), emission, geometric * direction);
     let alpha = select(1.0, base.a, mode == 2.0);
     return vec4<f32>(color.rgb * alpha, alpha);
@@ -705,7 +741,7 @@ fn fs_hdr_material(vertex: HdrMaterialVertex, @builtin(front_facing) front: bool
 
 fn hdr_material_ambient(vertex: HdrMaterialVertex, front: bool) -> f32 {
     let geometric = hdr_normal_direction(vertex, front) * unit(vertex.normal_roughness.xyz);
-    let surface = LitVertex(vertex.clip, vertex.position, geometric, vec4<f32>(0.0), 0.0, 0.0);
+    let surface = LitVertex(vertex.clip, vertex.position, geometric, vec4<f32>(0.0), 0.0, 0.0, vec3f(0.0));
     return ambient_visibility(surface);
 }
 

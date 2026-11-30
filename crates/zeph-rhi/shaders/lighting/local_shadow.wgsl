@@ -40,6 +40,16 @@ fn point_shadow_face(direction: vec3f) -> u32 {
     return 4u + u32(direction.z < 0.0);
 }
 
+fn local_shadow_tap(
+    texel: vec2i, max_texel: vec2i, tile: vec2i,
+    depth: f32, gradient: vec2f, sample_point: vec2f,
+) -> f32 {
+    let pixel = clamp(texel, vec2i(0), max_texel);
+    let occluder = textureLoad(local_shadow_map, tile + pixel, 0);
+    let receiver = depth + dot(gradient, vec2f(pixel) - sample_point);
+    return f32(receiver >= occluder);
+}
+
 fn local_shadow_visibility(local: LocalLight, position: vec3f, normal: vec3f) -> f32 {
     let from_light = position - local.position_range.xyz;
     let face = u32(local.cone.z) - 1u
@@ -73,18 +83,16 @@ fn local_shadow_visibility(local: LocalLight, position: vec3f, normal: vec3f) ->
         gradient = (2.0 * depth_scale / (f32(side) * plane))
             * vec2f(dot(normal, x) / dot(x, x), -dot(normal, y) / dot(y, y));
     }
-    var rows = vec2f(0.0);
-    for (var y = 0; y < 2; y++) {
-        var values = vec2f(0.0);
-        for (var x = 0; x < 2; x++) {
-            let pixel = clamp(base + vec2i(x, y), vec2i(0), vec2i(side - 1));
-            let occluder = textureLoad(local_shadow_map, tile + pixel, 0);
-            let receiver = ndc.z + bias + dot(gradient, vec2f(pixel) - sample_point);
-            values[x] = f32(receiver >= occluder);
-        }
-        rows[y] = mix(values.x, values.y, weight.x);
-    }
-    return mix(rows.x, rows.y, weight.y);
+    // Fixed taps avoid dynamic vector writes that FXC tries to unroll with the light loop.
+    let max_texel = vec2i(side - 1);
+    let depth = ndc.z + bias;
+    let top_left = local_shadow_tap(base, max_texel, tile, depth, gradient, sample_point);
+    let top_right = local_shadow_tap(base + vec2i(1, 0), max_texel, tile, depth, gradient, sample_point);
+    let bottom_left = local_shadow_tap(base + vec2i(0, 1), max_texel, tile, depth, gradient, sample_point);
+    let bottom_right = local_shadow_tap(base + vec2i(1, 1), max_texel, tile, depth, gradient, sample_point);
+    let top = mix(top_left, top_right, weight.x);
+    let bottom = mix(bottom_left, bottom_right, weight.x);
+    return mix(top, bottom, weight.y);
 }
 
 fn local_shadow_debug(position: vec3f, normal: vec3f) -> f32 {

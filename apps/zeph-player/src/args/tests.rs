@@ -396,6 +396,70 @@ fn custom_size_is_available_for_windows_and_headless_timing() -> Result<()> {
 }
 
 #[test]
+fn texture_mip_budget_checks_inherited_antialiasing() -> Result<()> {
+    let project = Project::read_manifest(br#"{
+        "version":1,"title":"Test","default_scene":"main",
+        "settings":{"anti_aliasing":"taa"},
+        "scenes":[{"id":"main","title":"Main","background":[0,0,0],"geometry":{"type":"entities","entities":[]}}]
+    }"#.as_slice())?;
+    let values = [
+        "--headless",
+        "--scene",
+        "main",
+        "--frames",
+        "1",
+        "--gpu-timing",
+        "--timings-json",
+        "timing.json",
+        "--camera-path",
+        "route.json",
+        "--texture-mip-budget-mib",
+        "512",
+    ];
+    let mut args = Args::parse(values.into_iter().map(OsString::from))?.unwrap();
+    let error = args.resolve_settings(&project).unwrap_err();
+    assert!(error.to_string().contains("requires AA off"));
+
+    let mut args = Args::parse(
+        values
+            .into_iter()
+            .chain(["--aa", "off"])
+            .map(OsString::from),
+    )?
+    .unwrap();
+    args.resolve_settings(&project)?;
+    assert_eq!(args.texture_mip_budget_mib, Some(512));
+    assert_eq!(args.graphics.anti_aliasing, AntiAliasing::Off);
+
+    let window = ["--texture-mip-budget-mib", "512", "--aa", "off"];
+    let mut live = Args::parse(window.into_iter().map(OsString::from))?.unwrap();
+    live.resolve_settings(&project)?;
+    assert!(!live.headless && live.camera_path.is_none());
+    assert!(
+        Args::parse(
+            window
+                .into_iter()
+                .chain(["--check-project"])
+                .map(OsString::from)
+        )
+        .is_err()
+    );
+    let mut upscaled = Args::parse(
+        window
+            .into_iter()
+            .chain(["--upscaling", "dlss-quality"])
+            .map(OsString::from),
+    )?
+    .unwrap();
+    let error = upscaled.resolve_settings(&project).unwrap_err();
+    assert!(
+        error.to_string().contains("--texture-mip-budget-mib"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
 fn animation_events_require_a_scene_and_bounded_tick_count() -> Result<()> {
     let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
     for (ticks, expected) in [("0", 0), ("36000", 36_000)] {
@@ -686,6 +750,25 @@ fn headless_capture_has_separate_timing_and_backend_options() -> Result<()> {
     assert!(parse(&["--capture", "image.png", "--overview"]).is_err());
     let overview = parse(&["--capture-all", "out", "--overview"])?.unwrap();
     assert!(overview.overview && matches!(overview.backend, Backend::Wgpu));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn direct3d12_startup_fallback_requires_implicit_native_vulkan() -> Result<()> {
+    let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+    let automatic = parse(&[])?.unwrap();
+    assert_eq!(
+        automatic.can_fallback_to_direct3d12(),
+        zeph_rhi_wgpu::direct3d12_backend_allowed()
+    );
+    for flags in [
+        ["--backend", "vulkan"],
+        ["--backend", "wgpu"],
+        ["--aa", "taa"],
+    ] {
+        assert!(!parse(&flags)?.unwrap().can_fallback_to_direct3d12());
+    }
     Ok(())
 }
 

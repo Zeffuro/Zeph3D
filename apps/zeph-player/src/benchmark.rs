@@ -9,7 +9,7 @@ use crate::{
     capture::{CANVAS, fixed_time},
     offscreen::{Offscreen, report_anti_aliasing},
     temporal::{History, Sample},
-    textures::upload_offscreen,
+    textures::residency::Residency,
     timings::{Mode, Run, Scopes, Timings},
 };
 
@@ -42,9 +42,14 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     scene.measure_frame_updates();
     let mut target = Offscreen::for_args(args, extent)?;
     let mut textures = SceneTextureCache::default();
-    scene.prepare_textures_batched(project, &mut textures, |sources| {
-        upload_offscreen(&mut target, sources, args.texture_rgba8)
-    })?;
+    let mut residency = Residency::prepare(
+        &scene,
+        project,
+        &mut target,
+        &mut textures,
+        args.texture_mip_budget_mib,
+        args.texture_rgba8,
+    )?;
     let sprite = project.scenes[index].texture_id();
     let mut temporal = History::new(args.graphics.anti_aliasing);
     let mut timings = Timings::new(args);
@@ -53,7 +58,7 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
             zeph_profile::scope!("Headless benchmark frame");
             let start = Instant::now();
             if frame_index > 0 && scene.has_fixed_actor_input() {
-                scene.apply_input(Default::default())?;
+                scene.apply_input(&Default::default())?;
             }
             let time = fixed_time(u64::from(frame_index));
             let camera = camera_path.as_ref().map(|path| path.pose(frame_index));
@@ -85,6 +90,9 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
                 } else {
                     scene.frame(project, extent, time)?
                 };
+                if let Some(residency) = &mut residency {
+                    residency.update(&frame, extent, frame_index, &mut target, &mut textures)?;
+                }
                 frame.with_textures(&textures, sprite, |frame| {
                     prepare = prepare_start.elapsed();
                     timings.observe_frame(frame);
@@ -138,5 +146,8 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
         println!("Temporal AA history: {samples} sample(s)");
     }
     target.report_ray_shadows(args);
+    if let Some(residency) = &residency {
+        residency.report();
+    }
     Ok(())
 }

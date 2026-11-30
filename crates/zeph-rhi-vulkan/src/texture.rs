@@ -53,6 +53,7 @@ pub(crate) struct TextureBindings {
     pub detail_layout: vk::DescriptorSetLayout,
     samplers: HashMap<TextureSampler, vk::Sampler>,
     pending_upload: Option<PendingUpload>,
+    queued_upload: Option<PendingUpload>,
     gpu: Rc<Gpu>,
 }
 
@@ -63,6 +64,7 @@ impl TextureBindings {
             detail_layout: vk::DescriptorSetLayout::null(),
             samplers: HashMap::new(),
             pending_upload: None,
+            queued_upload: None,
             gpu,
         };
         let device = &result.gpu.device;
@@ -111,7 +113,10 @@ impl TextureBindings {
 impl Drop for TextureBindings {
     fn drop(&mut self) {
         let _ = self.retire_pending();
-        if let Some(upload) = self.pending_upload.take() {
+        for upload in [self.pending_upload.take(), self.queued_upload.take()]
+            .into_iter()
+            .flatten()
+        {
             // Vulkan may still access the transfer's objects and device.
             std::mem::forget(upload);
         }

@@ -1,5 +1,6 @@
 mod abi;
 pub mod ability;
+mod catalog;
 pub mod character;
 pub mod duel;
 #[cfg(all(feature = "reload", debug_assertions))]
@@ -13,6 +14,11 @@ mod values;
 use std::fmt;
 
 pub use abi::*;
+pub use catalog::{
+    CatalogDialogue, CatalogDialogueChoice, CatalogDraft, CatalogError, CatalogItem, CatalogQuest,
+    CatalogQuestStage, GameplayCatalog, MAX_CATALOG_RECORDS, MAX_DIALOGUE_CHOICES,
+    MAX_QUEST_STAGES,
+};
 pub use logic::{INITIAL_POSITION, Logic};
 mod items;
 pub use items::{GameplayItem, GameplayItems, MAX_GAMEPLAY_ITEMS, MAX_GAMEPLAY_ITEMS_JSON_BYTES};

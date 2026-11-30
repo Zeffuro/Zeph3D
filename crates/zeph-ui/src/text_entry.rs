@@ -1,11 +1,12 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
-use zeph_text::{EditLine, Glyph};
+use zeph_asset::AssetId;
+use zeph_text::{EditLine, Glyph, Typeface};
 
-use crate::{Item, Rect, Ui, Widget, WidgetId};
+use crate::{Item, Node, Rect, Ui, Widget, WidgetId};
 
 pub const MAX_ENTRY_BYTES: usize = 64;
 
@@ -91,6 +92,8 @@ pub struct TextView<'a> {
     pub bounds: Rect,
     pub glyph_size: f32,
     #[serde(skip)]
+    pub text_top: f32,
+    #[serde(skip)]
     pub caret_x: Option<f32>,
     #[serde(skip)]
     pub selection_x: [f32; 2],
@@ -108,8 +111,29 @@ pub struct TextView<'a> {
 pub(crate) struct Entry {
     value: String,
     geometry: Geometry,
+    face: Option<EntryFace>,
     draft: Option<Draft>,
     unicode: bool,
+}
+
+struct EntryFace {
+    id: AssetId,
+    typeface: Arc<Typeface>,
+    geometry: Geometry,
+    extents: [f32; 2],
+}
+
+impl Entry {
+    fn face(&self, node: &Node) -> Option<&EntryFace> {
+        self.face
+            .as_ref()
+            .filter(|face| Some(&face.id) == node.typeface.as_ref())
+    }
+
+    fn saved_geometry(&self, node: &Node) -> &Geometry {
+        self.face(node)
+            .map_or(&self.geometry, |face| &face.geometry)
+    }
 }
 
 #[derive(Default)]
@@ -119,10 +143,10 @@ struct Geometry {
 }
 
 impl Geometry {
-    fn new(text: &str, unicode: bool) -> Self {
+    fn new(text: &str, unicode: bool, typeface: Option<&Typeface>) -> Self {
         if unicode {
             return Self {
-                line: zeph_text::edit_line(text),
+                line: zeph_text::edit_line_with_typeface(text, typeface),
                 bitmap: String::new(),
             };
         }
@@ -182,6 +206,7 @@ struct Draft {
     widget: WidgetId,
     text: String,
     geometry: Geometry,
+    typeface: Option<Arc<Typeface>>,
     anchor: usize,
     caret: usize,
     scroll: f32,
@@ -220,7 +245,7 @@ impl Draft {
         }
         let end = selection.start + insert.len();
         self.text.replace_range(selection, insert);
-        self.geometry = Geometry::new(&self.text, unicode);
+        self.geometry = Geometry::new(&self.text, unicode, self.typeface.as_deref());
         self.caret = self.geometry.forward_stop(end);
         self.anchor = self.caret;
         Ok(true)
@@ -247,7 +272,7 @@ impl Draft {
         let start = selection.start;
         let mut display = self.text.clone();
         display.replace_range(selection, insert);
-        let geometry = Geometry::new(&display, true);
+        let geometry = Geometry::new(&display, true, self.typeface.as_deref());
         let marked = start..start + insert.len();
         let focus = cursor.map(|[left, right]| {
             let at = |byte: usize| geometry.forward_stop(start + byte.min(insert.len()));
@@ -291,7 +316,7 @@ impl Draft {
                 }
                 let caret = range.start;
                 self.text.replace_range(range, "");
-                self.geometry = Geometry::new(&self.text, unicode);
+                self.geometry = Geometry::new(&self.text, unicode, self.typeface.as_deref());
                 self.caret = self.geometry.forward_stop(caret);
                 self.anchor = self.caret;
                 true
@@ -321,19 +346,40 @@ impl Draft {
     }
 }
 
-fn field(item: &Item, scale: f32) -> (Rect, f32) {
+fn field(item: &Item, scale: f32, font_size: f32, extents: [f32; 2]) -> (Rect, f32, f32) {
     let padding = (8.0 * scale).min(item.rect.size()[0] * 0.5);
     let bounds = Rect {
         min: [item.rect.min[0] + padding, item.rect.min[1]],
         max: [item.rect.max[0] - padding, item.rect.max[1]],
     };
-    (bounds, (12.0 * scale).min(bounds.size()[1]))
+    let height = bounds.size()[1];
+    let size = (font_size * scale).min(height / (extents[1] - extents[0]));
+    let top = -extents[0] * size;
+    let bottom = (height - extents[1] * size).max(top);
+    let offset = ((height - size) * 0.5).clamp(top, bottom);
+    (bounds, size, bounds.min[1] + offset)
 }
 
 impl Ui {
     pub fn enable_unicode_entry(&mut self) {
         self.entry.unicode = true;
-        self.entry.geometry = Geometry::new(&self.entry.value, true);
+        self.entry.geometry = Geometry::new(&self.entry.value, true, None);
+    }
+
+    pub(crate) fn set_entry_typeface(&mut self, id: AssetId, typeface: Arc<Typeface>) {
+        self.finish_entry(false);
+        if !self.entry.unicode {
+            self.enable_unicode_entry();
+        }
+        let geometry = Geometry::new(&self.entry.value, true, Some(&typeface));
+        let extents = zeph_text::edit_line_extents(Some(&typeface));
+        self.entry.face = Some(EntryFace {
+            id,
+            typeface,
+            geometry,
+            extents,
+        });
+        self.invalidate_paint();
     }
 
     pub fn text_ime(&self) -> bool {
@@ -375,10 +421,20 @@ impl Ui {
 
     pub fn text_view(&self, id: WidgetId) -> Option<TextView<'_>> {
         let item = self.item(id)?;
-        if self.document.nodes[item.node_index].kind != Widget::TextEntry {
+        let node = &self.document.nodes[item.node_index];
+        if node.kind != Widget::TextEntry {
             return None;
         }
-        let (bounds, glyph_size) = field(item, self.scale());
+        let extents = if self.entry.unicode && (node.font_size.is_some() || node.typeface.is_some())
+        {
+            self.entry
+                .face(node)
+                .map_or_else(|| zeph_text::edit_line_extents(None), |face| face.extents)
+        } else {
+            [0.0, 1.0]
+        };
+        let (bounds, glyph_size, text_top) =
+            field(item, self.scale(), node.font_size.unwrap_or(12.0), extents);
         let draft = self.entry.draft.as_ref().filter(|draft| draft.widget == id);
         let (text, geometry, caret, selection, composition) = match draft {
             Some(Draft {
@@ -400,7 +456,7 @@ impl Ui {
             ),
             None => (
                 self.entry.value.as_str(),
-                &self.entry.geometry,
+                self.entry.saved_geometry(node),
                 None,
                 0..0,
                 None,
@@ -439,6 +495,7 @@ impl Ui {
             composition,
             bounds,
             glyph_size,
+            text_top,
             caret_x,
             composition_x,
             scroll,
@@ -467,21 +524,32 @@ impl Ui {
     pub(crate) fn update_entry(&mut self, value: &str) {
         if self.entry.value != value {
             value.clone_into(&mut self.entry.value);
-            self.entry.geometry = Geometry::new(value, self.entry.unicode);
+            self.entry.geometry = Geometry::new(value, self.entry.unicode, None);
+            if let Some(face) = &mut self.entry.face {
+                face.geometry = Geometry::new(value, true, Some(&face.typeface));
+            }
             self.invalidate_paint();
         }
     }
 
     pub(crate) fn begin_entry(&mut self, id: WidgetId) -> bool {
-        if self.text_view(id).is_none() {
+        let Some(node) = self
+            .item(id)
+            .map(|item| &self.document.nodes[item.node_index])
+        else {
+            return false;
+        };
+        if node.kind != Widget::TextEntry {
             return false;
         }
         if !self.editing_text() {
             let caret = self.entry.value.len();
+            let typeface = self.entry.face(node).map(|face| Arc::clone(&face.typeface));
             self.entry.draft = Some(Draft {
                 widget: id,
                 text: self.entry.value.clone(),
-                geometry: Geometry::new(&self.entry.value, self.entry.unicode),
+                geometry: Geometry::new(&self.entry.value, self.entry.unicode, typeface.as_deref()),
+                typeface,
                 caret,
                 anchor: caret,
                 scroll: 0.0,
@@ -555,11 +623,13 @@ impl Ui {
     fn entry_position(&self, id: WidgetId, x: f32) -> Option<usize> {
         let view = self.text_view(id)?;
         let offset = (x - view.bounds.min[0]) / view.glyph_size.max(f32::EPSILON);
+        let node = &self.document.nodes[self.item(id)?.node_index];
         let geometry = self
             .entry
             .draft
             .as_ref()
-            .map_or(&self.entry.geometry, |draft| &draft.geometry);
+            .filter(|draft| draft.widget == id)
+            .map_or_else(|| self.entry.saved_geometry(node), |draft| &draft.geometry);
         Some(geometry.byte_at(view.scroll + offset))
     }
 

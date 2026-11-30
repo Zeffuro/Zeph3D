@@ -242,16 +242,27 @@ fn draw_placement(ui: &egui::Ui, rect: egui::Rect, pointer: egui::Pos2, label: &
     for offset in [egui::vec2(4.0, 0.0), egui::vec2(0.0, 4.0)] {
         painter.line_segment([pointer - offset, pointer + offset], stroke);
     }
-    let (align, x) = if pointer.x > rect.center().x {
-        (egui::Align2::RIGHT_CENTER, -16.0)
-    } else {
-        (egui::Align2::LEFT_CENTER, 16.0)
-    };
-    painter.text(
-        pointer + egui::vec2(x, 0.0),
-        align,
-        label,
+    let text = painter.layout_no_wrap(
+        label.into(),
         egui::TextStyle::Small.resolve(ui.style()),
         ui.visuals().text_color(),
     );
+    let padding = egui::vec2(6.0, 3.0);
+    let size = text.size() + 2.0 * padding;
+    let x = if pointer.x > rect.center().x {
+        pointer.x - 16.0 - size.x
+    } else {
+        pointer.x + 16.0
+    };
+    let above = pointer.y - 14.0 - size.y;
+    let y = if above >= rect.top() {
+        above
+    } else {
+        pointer.y + 14.0
+    };
+    let min = rect.min + egui::vec2(2.0, 2.0);
+    let max = (rect.max - size - egui::vec2(2.0, 2.0)).max(min);
+    let label_rect = egui::Rect::from_min_size(egui::pos2(x, y).clamp(min, max), size);
+    painter.rect_filled(label_rect, 4.0, ui.visuals().panel_fill);
+    painter.galley(label_rect.min + padding, text, ui.visuals().text_color());
 }

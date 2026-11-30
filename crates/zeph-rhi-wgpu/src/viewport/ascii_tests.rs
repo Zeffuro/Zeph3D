@@ -55,6 +55,7 @@ fn live_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
             alpha: AlphaMode::Opaque,
         }],
         lighting: None,
+        radiance_2d: None,
         visibility: None,
     };
     viewport.draw(frame)?;
@@ -189,6 +190,7 @@ fn native_ascii_keeps_full_resolution_screen_overlays() -> Result<()> {
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         Ok((

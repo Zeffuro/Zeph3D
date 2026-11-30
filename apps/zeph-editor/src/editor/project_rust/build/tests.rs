@@ -63,14 +63,14 @@ fn project_rust_rejects_invalid_sibling_before_starting_cargo() -> Result<()> {
     fs::write(&sibling, b"pub const SPEED: f32 = \0;")?;
 
     let state = temp.path().join("state");
-    let mut log = String::new();
+    let mut messages = Messages::default();
     let error = build(
         temp.path(),
         &state,
         &name,
         false,
         &AtomicBool::new(false),
-        &mut log,
+        &mut messages,
     )
     .err()
     .context("invalid sibling source was accepted")?;
@@ -80,7 +80,7 @@ fn project_rust_rejects_invalid_sibling_before_starting_cargo() -> Result<()> {
         "{details}"
     );
     assert!(!state.exists());
-    assert!(log.is_empty());
+    assert!(messages.log.is_empty());
     Ok(())
 }
 
@@ -128,14 +128,14 @@ fn project_rust_rejects_build_configuration_edits_before_cargo() -> Result<()> {
     )?;
 
     let state = temp.path().join("state");
-    let mut log = String::new();
+    let mut messages = Messages::default();
     let error = build(
         temp.path(),
         &state,
         &name,
         false,
         &AtomicBool::new(false),
-        &mut log,
+        &mut messages,
     )
     .err()
     .context("modified Cargo.toml was accepted")?;
@@ -146,7 +146,7 @@ fn project_rust_rejects_build_configuration_edits_before_cargo() -> Result<()> {
         "{error:#}"
     );
     assert!(!state.exists());
-    assert!(log.is_empty());
+    assert!(messages.log.is_empty());
     Ok(())
 }
 
@@ -199,10 +199,53 @@ fn project_rust_keeps_a_bounded_log_tail() -> Result<()> {
 }
 
 #[test]
+fn project_rust_compiler_locations_only_link_registered_source_spans() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let name = ModuleName::parse("motion")?;
+    let id = AssetId::parse("plugin/motion")?;
+    let entry = scaffold(temp.path(), &name)?;
+    let source = "// é\r\nfn broken() { let _ = MISSING; }\r\n";
+    fs::write(entry.with_file_name("piece.rs"), source)?;
+    let snapshot = SourceSnapshot::read(temp.path(), &id)?;
+    let message = serde_json::json!({
+        "reason": "compiler-message",
+        "message": {
+            "message": "cannot find value `MISSING`", "level": "error",
+            "rendered": "error: cannot find value `MISSING`\n",
+            "spans": [
+                {"file_name": "src/piece.rs", "is_primary": true,
+                 "line_start": 2, "column_start": 23, "byte_start": 29},
+                {"file_name": "src/lib.rs", "is_primary": false,
+                 "line_start": 1, "column_start": 1, "byte_start": 0},
+                {"file_name": "src/../secret.rs", "is_primary": true,
+                 "line_start": 1, "column_start": 1, "byte_start": 0}
+            ]
+        }
+    });
+    let rows = format!("discarded partial line\n{message}\n{{\"reason\":\"build-finished\"}}\n");
+    let mut messages = Messages::default();
+    messages.append_compiler_output(rows.as_bytes(), Some(&snapshot))?;
+    let [diagnostic] = messages.diagnostics.as_slice() else {
+        anyhow::bail!("Expected one source link");
+    };
+    assert_eq!(diagnostic.relative, Path::new("piece.rs"));
+    assert_eq!(diagnostic.label, "src/piece.rs:2:23");
+    assert_eq!(diagnostic.byte, source.find("MISSING").unwrap());
+    assert_eq!(diagnostic.source_hash, blake3::hash(source.as_bytes()));
+    assert!(messages.log.contains("error: cannot find value `MISSING`"));
+    let mut stale = Messages::default();
+    stale.append_compiler_output(rows.as_bytes(), None)?;
+    assert!(stale.diagnostics.is_empty());
+    assert_eq!(stale.log, messages.log);
+    Ok(())
+}
+
+#[test]
 fn project_rust_cancels_before_spawning_cargo() -> Result<()> {
     let mut command = Command::new("an executable that does not exist");
     let capture = tempfile::tempfile()?;
-    let error = run(&mut command, &capture, &AtomicBool::new(true)).unwrap_err();
+    let compiler = tempfile::tempfile()?;
+    let error = run(&mut command, &capture, &compiler, &AtomicBool::new(true)).unwrap_err();
     assert_eq!(error.to_string(), "Rust build cancelled");
     Ok(())
 }

@@ -4,9 +4,11 @@ use anyhow::{Context, Result, bail, ensure};
 use zeph_ui::WidgetId;
 
 use zeph_asset::AssetId;
+use zeph_streamline::Uuid;
 
 use crate::{
-    GameplayUiAction, GameplayValue, GameplayVisibilityBinding, HudGameplayLabelBinding, Project,
+    GameplaySaveSettings, GameplayUiAction, GameplayValue, GameplayVisibilityBinding,
+    HudGameplayLabelBinding, Project, SaveSlotAction,
 };
 
 use super::changes::{Change, entity_scene_mut};
@@ -122,6 +124,9 @@ pub(super) fn set_game_variable(
     }
     zeph_scene::validate_gameplay_values(&defaults).context("game variables")?;
     if defaults != project.game_variables {
+        if let Some(settings) = project.gameplay_saves() {
+            settings.validate(&defaults)?;
+        }
         project.validate_default_runtime_ui_gameplay(&defaults)?;
         for scene in &project.scenes {
             crate::gameplay_variables::validate_scene(scene, &defaults)
@@ -142,6 +147,47 @@ pub(super) fn set_game_variable(
         &mut project.game_variables,
         defaults,
     )))
+}
+
+pub(super) fn set_save_settings(
+    project: &mut Project,
+    settings: Option<GameplaySaveSettings>,
+    project_id: Uuid,
+) -> Result<Change> {
+    ensure!(!project_id.is_nil(), "project_id must be a nonzero UUID");
+    ensure!(
+        project.project_id().is_none_or(|id| id == project_id),
+        "The title already has a stable project ID"
+    );
+    if let Some(settings) = &settings {
+        settings.validate(project.game_variables())?;
+    }
+    if settings != project.gameplay_saves {
+        for root in project.authored_runtime_ui_roots() {
+            if let Some(document) = project.runtime_ui(root.document()) {
+                document.visit_host_actions(|widget, layer, id| {
+                    if id.as_str().starts_with(SaveSlotAction::PREFIX) {
+                        crate::gameplay_saves::validate_action(
+                            settings.as_ref(),
+                            widget,
+                            layer,
+                            id,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    let previous_id = project.project_id;
+    if settings.is_some() {
+        project.project_id = Some(project_id);
+    }
+    Ok(Change::ProjectIdentity(
+        previous_id,
+        project.nvidia,
+        mem::replace(&mut project.gameplay_saves, settings),
+    ))
 }
 
 pub(super) fn set_ui_action(

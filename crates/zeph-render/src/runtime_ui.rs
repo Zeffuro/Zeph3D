@@ -8,9 +8,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeph_asset::{AssetId, RuntimeAssetDir, Texture, runtime_relative_path};
-use zeph_input::{
-    Action, ActionMap, Binding, Context as InputContext, Control, GamepadControl, Key,
-};
+use zeph_input::{Action, ActionMap};
+#[cfg(test)]
+use zeph_input::{Context as InputContext, Control, Key};
 use zeph_rhi::{Extent, MAX_VERTICES, Vertex};
 use zeph_ui::{Document, Layer, MAX_DOCUMENT_BYTES, Widget, WidgetId, menu::Menu};
 
@@ -44,7 +44,11 @@ mod button_actions;
 mod gameplay_actions;
 mod gameplay_labels;
 mod gameplay_visibility;
+mod input_hints;
+use input_hints::action_hint;
 pub(crate) mod images;
+mod player_controls;
+pub use player_controls::PlayerControls;
 pub(crate) mod progress;
 mod script_widgets;
 pub use attachments::RuntimeUiMode;
@@ -82,6 +86,8 @@ pub(super) struct UiRoot {
     shaped_font: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) player_settings: Option<PlayerSettingsLabels>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) player_controls: Option<PlayerControls>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trial_hud: Option<TrialHud>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +168,7 @@ impl UiRoot {
             startup_page: None,
             shaped_font: true,
             player_settings: None,
+            player_controls: None,
             trial_hud: None,
             lane_hud: None,
             duel_hud: None,
@@ -179,6 +186,9 @@ impl UiRoot {
             "runtime UI font {} must start with texture/",
             self.font
         );
+        if let Some(controls) = self.player_controls {
+            controls.validate_reference()?;
+        }
         let huds = [self.trial_hud, self.lane_hud, self.duel_hud];
         ensure!(
             huds.into_iter().flatten().count() <= 1,
@@ -364,6 +374,22 @@ impl crate::Project {
     }
 }
 
+pub(super) fn validate_menu_actions(
+    document: &Document,
+    map: &zeph_input::ActionMap,
+) -> Result<()> {
+    for node in &document.nodes {
+        if let Some(name) = node.menu_action.as_deref() {
+            ensure!(
+                map.named_actions.contains(name),
+                "UI widget {} needs Input Map action {name:?}",
+                node.id
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_document(id: &AssetId, document: &Document) -> Result<()> {
     Menu::validate_document(document).with_context(|| format!("validate runtime menu {id}"))?;
     validate_world_budget(document, crate::input_workshop::VERTICES, None, None)
@@ -469,7 +495,16 @@ impl RuntimeUi {
             .iter()
             .any(|node| node.text_effects.draw_layers() > 1);
         if shaped_font {
+            let entry_typeface = document
+                .nodes
+                .iter()
+                .find(|node| node.kind == zeph_ui::Widget::TextEntry)
+                .and_then(|node| node.typeface.as_ref())
+                .map(|id| (id.clone(), std::sync::Arc::clone(&typefaces[id].layout)));
             menu.enable_unicode_entry();
+            if let Some((id, typeface)) = entry_typeface {
+                menu.set_entry_typeface(id, typeface);
+            }
         }
         Ok(Self {
             menu,
@@ -599,7 +634,12 @@ impl RuntimeUi {
     }
 
     pub fn bind_combat_actions(&mut self, labels: TrialHud, map: &ActionMap) -> Result<()> {
-        self.combat_restart = action_hint(map, Action::Reset, "RESTART");
+        let restart = action_hint(map, Action::Reset, "RESTART");
+        if self.combat_restart != restart {
+            self.combat_restart = restart;
+            self.trial_status = None;
+            self.lane_status = None;
+        }
         if let Some(controls) = labels.controls {
             self.menu
                 .set_label(controls, action_hint(map, Action::Ability, "USE ABILITY"))?;
@@ -790,70 +830,6 @@ fn combat_heading<'a>(cache: &'a mut Option<String>, menu: &Menu, heading: Widge
             .map_or_else(String::new, |node| node.text.clone())
     })
 }
-fn action_hint(map: &ActionMap, action: Action, label: &str) -> String {
-    let candidates = || {
-        map.bindings
-            .iter()
-            .filter(|binding| binding.context == InputContext::Gameplay && binding.action == action)
-    };
-    let keyboard = candidates().find_map(|binding| {
-        let Control::Keyboard(key) = binding.control else {
-            return None;
-        };
-        Some(key_chord(*binding, key))
-    });
-    let controller = candidates().find_map(|binding| {
-        let Control::Gamepad(button) = binding.control else {
-            return None;
-        };
-        Some(gamepad_label(button))
-    });
-    match (keyboard, controller) {
-        (Some(key), Some(pad)) => format!("{key} / {pad} {label}"),
-        (Some(key), None) => format!("{key} {label}"),
-        (None, Some(pad)) => format!("{pad} {label}"),
-        (None, None) => format!("{label} UNBOUND"),
-    }
-}
-
-fn key_chord(binding: Binding, key: Key) -> String {
-    let mut keys = String::new();
-    for (enabled, component) in [
-        (binding.modifiers.control, "CTRL+"),
-        (binding.modifiers.shift, "SHIFT+"),
-        (binding.modifiers.alt, "ALT+"),
-        (binding.modifiers.logo, "META+"),
-    ] {
-        if enabled {
-            keys.push_str(component);
-        }
-    }
-    let name = format!("{key:?}").to_ascii_uppercase();
-    keys.push_str(name.strip_prefix("DIGIT").unwrap_or(&name));
-    keys
-}
-
-fn gamepad_label(button: GamepadControl) -> &'static str {
-    match button {
-        GamepadControl::Left => "PAD LEFT",
-        GamepadControl::Right => "PAD RIGHT",
-        GamepadControl::Up => "PAD UP",
-        GamepadControl::Down => "PAD DOWN",
-        GamepadControl::Reset => "X",
-        GamepadControl::Confirm => "A",
-        GamepadControl::Cancel => "B/START",
-        GamepadControl::Jump => "RB",
-        GamepadControl::Interact => "Y",
-        GamepadControl::Ability => "LB",
-        GamepadControl::LookLeft => "RS LEFT",
-        GamepadControl::LookRight => "RS RIGHT",
-        GamepadControl::LookUp => "RS UP",
-        GamepadControl::LookDown => "RS DOWN",
-        GamepadControl::LeftTrigger => "LT",
-        GamepadControl::RightTrigger => "RT",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,17 +889,15 @@ mod tests {
         assert!(validate_world_budget(&document, world_limit, Some(labels), None).is_err());
         let mut ui = RuntimeUi::new(document, &std::collections::HashMap::new(), false)?;
         ui.bind_combat_actions(labels, &map)?;
-        ui.set_trial(
-            labels,
-            crate::TrialSummary {
-                health: 80,
-                hostile_remaining: 0,
-                won: true,
-                lost: false,
-                cooldown_remaining: 6,
-            },
-        )?;
-        let node = |id| {
+        let won = crate::TrialSummary {
+            health: 80,
+            hostile_remaining: 0,
+            won: true,
+            lost: false,
+            cooldown_remaining: 6,
+        };
+        ui.set_trial(labels, won)?;
+        let node = |ui: &RuntimeUi, id| {
             ui.menu
                 .ui()
                 .document()
@@ -931,10 +905,20 @@ mod tests {
                 .iter()
                 .find(|node| node.id == id)
                 .unwrap()
+                .text
+                .clone()
         };
-        assert_eq!(node(3).text, "TRIAL COMPLETE");
-        assert_eq!(node(4).text, "T / X RESTART");
-        assert_eq!(node(6).text, "Q / LB USE ABILITY");
+        assert_eq!(node(&ui, 3), "TRIAL COMPLETE");
+        assert_eq!(node(&ui, 4), "T / X RESTART");
+        assert_eq!(node(&ui, 6), "Q / LB USE ABILITY");
+        map.bindings
+            .iter_mut()
+            .find(|binding| binding.control == Control::Keyboard(Key::T))
+            .unwrap()
+            .control = Control::Mouse(zeph_input::MouseControl::WheelUp);
+        ui.bind_combat_actions(labels, &map)?;
+        ui.set_trial(labels, won)?;
+        assert_eq!(node(&ui, 4), "WHEEL UP / X RESTART");
         ui.hide_combat_labels(labels)?;
         assert!(
             ui.menu

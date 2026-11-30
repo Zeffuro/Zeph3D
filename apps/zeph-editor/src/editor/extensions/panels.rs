@@ -20,17 +20,28 @@ pub(super) fn marker_tools(ui: &mut egui::Ui, context: PanelContext<'_>) -> Opti
 }
 
 pub(super) fn scene_summary(ui: &mut egui::Ui, context: PanelContext<'_>) -> Option<&'static str> {
-    let index = context.project.scene_index(Some(context.scene)).ok()?;
-    let scene = &context.project.scenes[index];
+    draw_scene_summary(ui, context.project, context.scene, context.selected_entity);
+    None
+}
+
+fn draw_scene_summary(
+    ui: &mut egui::Ui,
+    project: &zeph_render::Project,
+    scene_id: &str,
+    selected_entity: Option<&str>,
+) {
+    let Ok(index) = project.scene_index(Some(scene_id)) else {
+        return;
+    };
+    let scene = &project.scenes[index];
     ui.heading(&scene.title);
-    ui.label(format!("Scene ID: {}", context.scene));
+    ui.label(format!("Scene ID: {scene_id}"));
     if let Some(entities) = scene.entities() {
         ui.label(format!("Entities: {}", entities.entities.len()));
     }
-    if let Some(entity) = context.selected_entity {
+    if let Some(entity) = selected_entity {
         ui.label(format!("Selected entity: {entity}"));
     }
-    None
 }
 
 impl Editor {
@@ -58,6 +69,34 @@ impl Editor {
     }
 
     pub(in crate::editor) fn extension_dock(&mut self, ui: &mut egui::Ui, id: PanelId) {
+        if let Some(package) = self.extensions.packages.dock(id) {
+            let command = package.editor.command;
+            let clicked = egui::ScrollArea::vertical()
+                .show(ui, |ui| {
+                    draw_scene_summary(
+                        ui,
+                        self.session.project(),
+                        &self.selected,
+                        self.entities.selected(),
+                    );
+                    let reason = self.create_cube_unavailable();
+                    let response = ui.add_enabled(
+                        reason.is_none(),
+                        egui::Button::new(package.editor.command_label.as_str()),
+                    );
+                    if let Some(reason) = reason {
+                        response.on_disabled_hover_text(reason);
+                        false
+                    } else {
+                        response.clicked()
+                    }
+                })
+                .inner;
+            if clicked && let Err(error) = self.invoke_action(command.as_str(), None) {
+                self.error = Some(format!("{error:#}"));
+            }
+            return;
+        }
         let Some(panel) = self.extensions.dock_panel(id) else {
             return;
         };

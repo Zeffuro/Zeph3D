@@ -40,12 +40,17 @@ impl RenderDevice {
             .and_then(opaque_material)
             .map(|_| self.textures.lighting_material_layout(&self.device))
             .transpose()?;
+        let lighting = frame.lighting.unwrap();
+        let radiance = frame.uses_3d_radiance()
+            && lighting
+                .radiance_3d
+                .is_some_and(|plan| plan.material_vertex_count() != 0);
         self.lighting[0]
             .as_mut()
             .expect("prepared temporal lighting")
             .prepare_velocity(
                 &self.device,
-                (material_layout, frame.lighting.unwrap().uses_ao()),
+                (material_layout, lighting.uses_ao(), radiance),
                 motion,
                 settings,
                 previous_depths,

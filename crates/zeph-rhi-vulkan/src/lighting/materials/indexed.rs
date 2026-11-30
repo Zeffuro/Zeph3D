@@ -1,5 +1,7 @@
+use std::ffi::CStr;
+
 use crate::{
-    lighting::{DrawStreams, Lighting},
+    lighting::{DrawStreams, Lighting, Radiance},
     oit::ACCUMULATION_FORMATS,
     visibility::{IndexedGeometry, material_attributes, material_bindings},
 };
@@ -8,6 +10,22 @@ use zeph_rhi::IndexedBlendRun;
 use super::*;
 
 const FACE_STAGE: vk::ShaderStageFlags = vk::ShaderStageFlags::VERTEX;
+
+macro_rules! indexed_entry {
+    ($entry:literal) => {
+        (
+            CStr::from_bytes_with_nul(concat!($entry, "\0").as_bytes())
+                .expect("invalid indexed shader entry name"),
+            include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/indexed_lighting_",
+                $entry,
+                ".spv"
+            ))
+            .as_slice(),
+        )
+    };
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum IndexedShade {
@@ -20,12 +38,13 @@ impl Materials {
     pub(in crate::lighting) fn prepare_indexed(
         &mut self,
         frame: Frame<'_>,
-        lighting: &Bindings,
+        layouts: (&Bindings, Option<vk::DescriptorSetLayout>),
         slots: &TextureSlots<Texture>,
         textures: &mut TextureBindings,
         anti_aliasing: AntiAliasing,
         blend: Option<Blend>,
     ) -> Result<()> {
+        let (lighting, radiance) = layouts;
         self.prepare_sets(frame.draws, slots, textures, anti_aliasing)?;
         let frame = frame.lighting.expect("indexed HDR frame was validated");
         let passes = [
@@ -56,7 +75,7 @@ impl Materials {
                     let alpha = alpha.for_samples(samples(mode).as_raw());
                     let shade = indexed_shade(pass, solid);
                     self.prepare_indexed_pipeline(
-                        lighting,
+                        (lighting, radiance.filter(|_| pass.is_shade())),
                         pass,
                         alpha,
                         mode,
@@ -68,7 +87,7 @@ impl Materials {
         }
         if let Some(blend) = blend {
             self.prepare_indexed_pipeline(
-                lighting,
+                (lighting, None),
                 GeometryPass::shade(frame.uses_ao()),
                 AlphaMode::Blend,
                 anti_aliasing,
@@ -81,14 +100,18 @@ impl Materials {
 
     fn prepare_indexed_pipeline(
         &mut self,
-        lighting: &Bindings,
+        layouts: (&Bindings, Option<vk::DescriptorSetLayout>),
         pass: GeometryPass,
         alpha: AlphaMode,
         anti_aliasing: AntiAliasing,
         blend: Blend,
         shade: IndexedShade,
     ) -> Result<()> {
-        let Entry::Vacant(entry) = self.indexed_pipelines.entry((pass, alpha, shade)) else {
+        let (lighting, radiance) = layouts;
+        let Entry::Vacant(entry) =
+            self.indexed_pipelines
+                .entry((pass, alpha, shade, radiance.is_some()))
+        else {
             return Ok(());
         };
         ensure!(
@@ -98,40 +121,50 @@ impl Materials {
         let bindings = material_bindings();
         let attributes = material_attributes();
         let shadow_fragment = if alpha.is_masked() {
-            c"fs_hdr_indexed_shadow_mask"
+            indexed_entry!("fs_hdr_indexed_shadow_mask")
         } else {
-            c"fs_hdr_shadow"
+            indexed_entry!("fs_hdr_shadow")
         };
-        let material_vertex = match alpha {
-            AlphaMode::Opaque => c"vs_hdr_indexed_material",
-            AlphaMode::Mask | AlphaMode::Coverage => c"vs_hdr_indexed_mask",
-            AlphaMode::Blend => c"vs_hdr_indexed_blend",
+        let material_vertex = match (alpha, radiance.is_some()) {
+            (AlphaMode::Opaque, true) => indexed_entry!("vs_hdr_indexed_radiance"),
+            (AlphaMode::Mask | AlphaMode::Coverage, true) => {
+                indexed_entry!("vs_hdr_indexed_radiance_mask")
+            }
+            (AlphaMode::Opaque, false) => indexed_entry!("vs_hdr_indexed_material"),
+            (AlphaMode::Mask | AlphaMode::Coverage, false) => indexed_entry!("vs_hdr_indexed_mask"),
+            (AlphaMode::Blend, _) => indexed_entry!("vs_hdr_indexed_blend"),
         };
-        let (vertex, fragment) = match pass {
-            GeometryPass::Shadow => (c"vs_hdr_indexed_shadow", shadow_fragment),
-            GeometryPass::ShadowFar => (c"vs_hdr_indexed_shadow_far", shadow_fragment),
-            GeometryPass::LocalShadow => (c"vs_hdr_indexed_local_shadow", shadow_fragment),
-            GeometryPass::Surface => (material_vertex, c"fs_hdr_surface"),
+        let ((vertex, vertex_shader), (fragment, fragment_shader)) = match pass {
+            GeometryPass::Shadow => (indexed_entry!("vs_hdr_indexed_shadow"), shadow_fragment),
+            GeometryPass::ShadowFar => {
+                (indexed_entry!("vs_hdr_indexed_shadow_far"), shadow_fragment)
+            }
+            GeometryPass::LocalShadow => (
+                indexed_entry!("vs_hdr_indexed_local_shadow"),
+                shadow_fragment,
+            ),
+            GeometryPass::Surface => (material_vertex, indexed_entry!("fs_hdr_surface")),
             GeometryPass::Shade if shade == IndexedShade::Weighted => {
-                (material_vertex, c"fs_hdr_indexed_weighted")
+                (material_vertex, indexed_entry!("fs_hdr_indexed_weighted"))
             }
-            GeometryPass::ShadeAo if shade == IndexedShade::Weighted => {
-                (material_vertex, c"fs_hdr_indexed_weighted_ao")
-            }
+            GeometryPass::ShadeAo if shade == IndexedShade::Weighted => (
+                material_vertex,
+                indexed_entry!("fs_hdr_indexed_weighted_ao"),
+            ),
             GeometryPass::Shade if shade == IndexedShade::Solid => {
-                (material_vertex, c"fs_hdr_indexed_solid")
+                (material_vertex, indexed_entry!("fs_hdr_indexed_solid"))
             }
             GeometryPass::ShadeAo if shade == IndexedShade::Solid => {
-                (material_vertex, c"fs_hdr_indexed_solid_ao")
+                (material_vertex, indexed_entry!("fs_hdr_indexed_solid_ao"))
             }
             GeometryPass::Shade if alpha == AlphaMode::Coverage => {
-                (material_vertex, c"fs_hdr_coverage")
+                (material_vertex, indexed_entry!("fs_hdr_coverage"))
             }
             GeometryPass::ShadeAo if alpha == AlphaMode::Coverage => {
-                (material_vertex, c"fs_hdr_coverage_ao")
+                (material_vertex, indexed_entry!("fs_hdr_coverage_ao"))
             }
-            GeometryPass::Shade => (material_vertex, c"fs_hdr_material"),
-            GeometryPass::ShadeAo => (material_vertex, c"fs_hdr_material_ao"),
+            GeometryPass::Shade => (material_vertex, indexed_entry!("fs_hdr_material")),
+            GeometryPass::ShadeAo => (material_vertex, indexed_entry!("fs_hdr_material_ao")),
         };
         let face = (pass == GeometryPass::LocalShadow).then(|| {
             vk::PushConstantRange::default()
@@ -145,16 +178,16 @@ impl Materials {
         } else {
             &[HDR_FORMAT]
         };
-        let pipeline = Pipeline::with_push_constants(
+        let pipeline = Pipeline::with_fragment_shader(
             self.gpu.clone(),
             &[
-                lighting.uniform_layout,
+                radiance.unwrap_or(lighting.uniform_layout),
                 lighting.shade_layout,
                 lighting.sampled_layout,
                 self.layout,
             ],
             Graphics {
-                shader: include_bytes!(concat!(env!("OUT_DIR"), "/indexed_lighting.spv")),
+                shader: vertex_shader,
                 vertex,
                 fragment: Some(fragment),
                 input: vk::PipelineVertexInputStateCreateInfo::default()
@@ -165,6 +198,7 @@ impl Materials {
                 blend,
                 anti_aliasing,
             },
+            fragment_shader,
             face.as_slice(),
         )
         .with_context(|| format!("create Vulkan indexed HDR pipeline for {pass:?} ({shade:?})"))?;
@@ -179,9 +213,17 @@ impl Materials {
         sets: &[vk::DescriptorSet],
         geometry: IndexedGeometry<'_>,
         tile: u32,
+        radiance: Option<vk::DescriptorSet>,
     ) {
         let device = &self.gpu.device;
         let bind_point = vk::PipelineBindPoint::GRAPHICS;
+        let bound = radiance.map(|set| {
+            let mut bound = [vk::DescriptorSet::null(); 3];
+            bound[..sets.len()].copy_from_slice(sets);
+            bound[0] = set;
+            bound
+        });
+        let sets = bound.as_ref().map_or(sets, |bound| &bound[..sets.len()]);
         geometry.bind(device, cmd);
         let mut active = vk::Pipeline::null();
         let mut material = None;
@@ -200,7 +242,7 @@ impl Materials {
                 draw.alpha.for_samples(1)
             };
             let shade = indexed_shade(pass, draw.solid);
-            let pipeline = &self.indexed_pipelines[&(pass, alpha, shade)];
+            let pipeline = &self.indexed_pipelines[&(pass, alpha, shade, radiance.is_some())];
             unsafe {
                 if active != pipeline.handle {
                     device.cmd_bind_pipeline(cmd, bind_point, pipeline.handle);
@@ -237,7 +279,8 @@ impl Materials {
     ) {
         let device = &self.gpu.device;
         let bind_point = vk::PipelineBindPoint::GRAPHICS;
-        let pipeline = &self.indexed_pipelines[&(pass, AlphaMode::Blend, blend_shade(weighted))];
+        let pipeline =
+            &self.indexed_pipelines[&(pass, AlphaMode::Blend, blend_shade(weighted), false)];
         geometry.bind(device, cmd);
         unsafe {
             device.cmd_bind_pipeline(cmd, bind_point, pipeline.handle);
@@ -316,6 +359,7 @@ impl Lighting {
                     &[self.bindings.uniform],
                     geometry,
                     face,
+                    None,
                 );
         }
     }
@@ -334,10 +378,16 @@ impl Lighting {
             GeometryPass::LocalShadow => batch.shadow_geometry(2 + tile as usize),
             GeometryPass::Shade | GeometryPass::Surface | GeometryPass::ShadeAo => batch.geometry(),
         }) {
+            let radiance = self
+                .radiance
+                .as_ref()
+                .filter(|_| pass.is_shade() && streams.plan.uses_radiance_3d())
+                .and_then(Radiance::indexed_bindings)
+                .map(|(_, set)| set);
             self.materials
                 .as_ref()
                 .expect("indexed HDR material resources were prepared")
-                .record_indexed(cmd, pass, sets, geometry, tile);
+                .record_indexed(cmd, pass, sets, geometry, tile, radiance);
         }
     }
 

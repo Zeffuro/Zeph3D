@@ -57,6 +57,7 @@ fn native_ascii_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
                 alpha: AlphaMode::Opaque,
             }],
             lighting: None,
+            radiance_2d: None,
             visibility: None,
         };
         for format in [vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_UNORM] {

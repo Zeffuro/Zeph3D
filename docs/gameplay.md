@@ -64,6 +64,12 @@ end
 
 Integers are signed 32-bit values. Number accepts finite double-precision values. Toggles use booleans. Text accepts up to 64 printable ASCII characters. Each script sees the writes from earlier attachments on the same tick. The runtime validates both results before applying their writes. The Luau tools provide `ZephGameplayContext` and `ZephGameplayWrites` types. `gameplay.integers` and the `integers` write field access Integer variables.
 
+### Play a scripted camera shot
+
+Open the [Chest Reveal sample](../projects/showcase/chest-reveal.project.json) and start Play. Press **E** to reveal the chest and turn the scout toward it while the camera moves in through three authored keys. Press **E** again to ease back early from the current view. Movement and orbit resume when the camera returns to the live follow view.
+
+In your scene, save a perspective view with **Scene** display, then enable **Allow Luau camera shots** in **Camera Settings**. Use the camera ID shown beside the view name. The optional `face` value can come from an [Entity property](script-api.md#entity-property), which gives the designer a target picker in the Inspector. [Luau camera commands](script-api.md#gameplaycamera)
+
 ### Share a value across scenes
 
 Open **Project Settings → Game Variables** and add `score` as an Integer. Choose `game/score` when binding a HUD label, button action, or trigger connection. The `game/` prefix lets a scene declare its own `score` independently.
@@ -76,6 +82,80 @@ return {}, {values = {["game/score"] = score + 1}}
 ```
 
 In a project Rust script, use `gameplay::integer("game/score")` and `gameplay::set_integer("game/score", new_score)`. Game variables keep their current values when a button starts or restarts a scene. Scene variables take their new scene's starting values. Starting Play or opening the standalone game initializes both scopes from their authored defaults.
+
+### Save and load game variables
+
+Open **Project Settings → Save Slots**, enable save slots, and choose which Game Variables a slot should store. Give each slot a unique ID such as `checkpoint` or `backup`, then choose **Apply save slots**. The save version identifies compatible game data. Increase it when a release should reject older slot data.
+
+In **UI Design**, select a button on Pause or a named page. Under **Behavior → Action**, choose **Save slot** or **Load slot** and select the slot. Save the project to include the configuration and buttons in a Checked export. A new session starts with defaults until the player chooses Load.
+
+Loading restores the selected variables and updates their HUD bindings in the current scene. The current scene, character state, scene variables, and other Game Variables keep their live values. Missing, damaged, or incompatible data leaves the game state intact. Standalone saves use the local player's game-save directory and the project's stable ID, so moving a package keeps its slots. Editor Play uses a separate directory for testing.
+
+### Read a project input action
+
+In **Project → Input Map**, add `signal_beacon` and give it a Gameplay binding. Add a project Toggle named `relay-fired` if you want to try the example. Attach this Luau script to an entity and press the binding in Play or the exported game.
+
+```luau
+return function(tick, actors, speed, properties, gameplay)
+    local signal = gameplay and gameplay.actions[1].signal_beacon
+    if signal and signal.pressed then
+        return {}, { values = { ["game/relay-fired"] = true } }
+    end
+    return {}
+end
+```
+
+The four Luau player tables are read-only. An action appears when it is held, pressed, or released during that fixed tick.
+
+In project Rust, choose **Insert… → Input actions** in Scripts. With the same project Toggle declared, also insert **Gameplay variables** and add this to your fixed update.
+
+```rust
+if input::action(1, "signal_beacon").pressed {
+    gameplay::set_toggle("game/relay-fired", true);
+}
+```
+
+Both languages read the current fixed tick's gameplay actions for player slots 1–4. A short tap or wheel pulse can set both `pressed` and `released` on the same tick. Menu input is unavailable through these script APIs. Use the name from Input Map, such as the built-in `jump` or your own `signal_beacon`. Keep that name when rebinding so scripts and action recordings continue to refer to the same action. [Rust input reference](script-api.md#inputaction)
+
+For variable-speed movement, aim or charging, read `action.strength` in Luau or `input::strength(1, "signal_beacon")` in Rust. The value ranges from 0 to 1. Sticks and triggers report their current position beyond the dead zone. A held keyboard, D-pad or other digital binding contributes full strength. When multiple inputs hold the same action, the strongest value wins.
+
+### Let players record a binding
+
+Open the [Beacon Station project](../projects/showcase/player-controls.project.json) and run it externally, or try its Checked export. Open **Pause → Controls**, select **Signal beacon**, and choose **Change binding**. Press a key or chord, use a mouse button or wheel direction in the prompt, or start a touch in the prompt and tap or drag and release. On Windows and Linux, select a gamepad row to record a button, trigger, or stick direction. Escape cancels capture. Gamepad Back also cancels while capturing a gamepad row.
+
+A successful change takes effect immediately and persists in the player's local controls preferences. A bound Tap sends one press and release when the contact lifts. **Restore defaults** clears the player overrides. Pause navigation keeps its authored bindings. Escape, Tab, and Shift+Space are reserved in the player capture flow. The player reports conflicts and keeps the current binding if it cannot save a change. For a portable configuration, `--player-settings local.json` puts controls in `local.json.controls.json`.
+
+For a scene without local UI, select **Attach UI…** in the Hierarchy, choose **HUD with Controls**, then select **Create & Attach**. The starter adds a HUD Pause button and a **Pause → Controls** page. Edit the widgets in UI Design and save the project. **Run current scene externally** to try capture, cancellation and Restore defaults before exporting. The in-editor UI preview shows the layout. The standalone player fills the binding list and stores the player's changes.
+
+To add Controls manually to an existing Runtime UI document, create a named modal page with an unbound Item list, a status label with room for mouse capture, and buttons using `controls/capture` and `controls/reset` as their Host Action IDs. Set `runtime_ui.player_controls` to the page name and the `bindings` and `status` widget IDs, as in Beacon Station. The page requires the modal policy that pauses simulation and captures pointer, navigation, and gameplay input. The fixed local duel layout retains its authored controls.
+
+### Author shared items, quests and dialogue
+
+Open **Project → Project Settings → Gameplay Catalog**. Choose **Items**, **Quests**, or **Dialogue** and search by name or ID. Dialogue also matches the speaker and line text. To create a record, enter a stable lowercase ID, add the entry, then fill in its fields. Quests can link to a required item and a dialogue entry. Open a link picker and type a name, ID, or part of a dialogue line to narrow the targets. Use **Apply catalog** to validate all edits together, then save the project.
+
+A dialogue entry can link to a next line and offer up to eight player choices. Use **Add choice**, enter its label, and select a destination dialogue. Move choices up or down to change the order presented to scripts. Keep each choice ID stable so gameplay can recognize it after a label or order change. Update affected links before deleting a destination dialogue or required item.
+
+The catalog has room for 4,096 records total. Changing a name, objective, or line keeps its ID and incoming links. Play and Checked exports carry the same authored catalog. In Luau fixed updates, use the read-only `gameplay.catalog` lookups.
+
+| Lookup | Record fields |
+| --- | --- |
+| `item(id)` | `id`, `name`, `description` |
+| `quest(id)` | `id`, `title`, `objective`, optional `required_item` and `dialogue` IDs, and a 1-based `stages` array |
+| `dialogue(id)` | `id`, `speaker`, `text`, optional `next` ID, and a 1-based `choices` array with `id`, `label`, and `next` on each row |
+
+An absent catalog or a missing record returns `nil` at its respective lookup. A dialogue with no choices returns an empty choice array. Keep the player's current dialogue and quest state in gameplay variables.
+
+Open [Relay Briefing](../projects/showcase/gameplay-catalog.project.json) and choose **Ask for directions** or **Ask about the fuse**. The [Luau script](../projects/showcase/assets/script/quest-catalog.luau) uses the selected row ID to follow the authored destination. Its HUD uses an Item list for replies, so use labels of up to 64 printable ASCII bytes in this example.
+
+For a project Rust script, choose **Scripts → Insert… → Gameplay catalog**. The helper reads the same authored records into a reusable buffer during fixed update. [Rust catalog reference](script-api.md#catalogitem)
+
+### Add quest stages
+
+In **Gameplay Catalog → Quests**, select a quest and choose **Add stage**. Give each stage a stable ID, a description of the objective, and a completion signal. Select a required item when the stage depends on equipment in the player's inventory. A quest can have up to 16 stages. The order in the Catalog determines the order read by scripts.
+
+Luau reads each row as `id`, `objective`, `signal`, and optional `required_item`. A quest with no stages returns an empty array. The game can compare the current stage's signal with an incoming UI signal, confirm any required item, and update the stage ID and completion flag in Game Variables. Save Slots can store those variables alongside the inventory. Keep saved stage IDs stable and advance the save version when a catalog change makes older saves incompatible.
+
+Open [Relay Repair](../projects/showcase/relay-repair.project.json) and accept the repair job at camp. Take the fuse, use **Travel and saves** to reach the ridge, install the fuse, and return to report the repair. The same menu can save the current stage and equipment and restore them after reopening the game. The [quest script](../projects/showcase/assets/script/relay-repair.luau) shows the signal and inventory checks.
 
 ### Keep an inventory or quest list
 
@@ -147,7 +227,7 @@ Each attached script receives the same batch on the next fixed update. Paused pa
 
 1. Select an entity and choose **Add Component → Rust Script → Rust Script…**. Name the script and choose **Create Script**. The editor creates the project crate under `source/rust/<name>/` and opens its `src/lib.rs` in Scripts.
 2. Select **Build & Play**. The editor saves the source, runs Cargo in the background, and attaches the compiled asset. The starter moves the selected entity along X. Stop Play, change the speed in the source, and select **Build & Play** again.
-3. Use **Build Output** at the bottom of Scripts for compiler messages. When a rebuild fails, you can still start Play with the last successful artifact. Save the project to keep the attachment. Export picks up its compiled `plugin/<name>` asset.
+3. Use **Build Output** at the bottom of Scripts for compiler messages. Select a linked file, line, and column to jump to the source. When a rebuild fails, you can still start Play with the last successful artifact. Save the project to keep the attachment. Export picks up its compiled `plugin/<name>` asset.
 
 **Rust Tools** uses rust-analyzer to complete names from Rust modules in the same generated crate and report source diagnostics in **Problems**. Press **Ctrl+Space** for suggestions or **Tab** to accept an inline suggestion. Bundled tools start when you open Rust source. To use a local language server, install the `rust-analyzer` component and select **Enable Rust Tools**, or set `ZEPH_RUST_ANALYZER` to the absolute server path. File-local completion is available when Rust Tools is off. Continue to use **Build Output** for compiler errors.
 

@@ -21,7 +21,7 @@ impl Workshop {
         self.position.to_array()
     }
 
-    pub fn step(&mut self, actions: PlayerActions) {
+    pub fn step(&mut self, actions: &PlayerActions) {
         if actions.pressed(Action::Reset) {
             self.position = Vec2::ZERO;
             return;

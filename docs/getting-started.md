@@ -30,7 +30,9 @@ Run a scene inside the editor with **F5**. To see it in a separate player window
 
 ## Find the right tool
 
-Press **F1** while editing or choose **Find a workflow** on the Projects screen. Search for what you want to do, such as “import a mesh,” “title screen,” or “map movement.” The results show where to go and can open the relevant panel.
+Press **F1** while editing or choose **Find a workflow** on the Projects screen. Search for a task, a panel, or a related editor command ID. Use **Up** and **Down** to choose a result and **Enter** to open its panel in an open project. **Read manual** opens the selected workflow in the online guide.
+
+Open **Documentation** or **GitHub** from the Help menu or the Projects screen.
 
 See [Import assets](assets.md#import-in-the-editor), [Build a title screen](runtime-ui.md#build-a-title-screen), and [Write a Luau script](gameplay.md#use-luau-gameplay) for complete editor workflows. To let a script or AI work in an open editor window, see [Control a visible editor](editor-control.md#control-a-visible-editor).
 
@@ -43,3 +45,15 @@ cargo build --locked --release -p zeph-editor -p zeph-player --all-features
 ```
 
 Open `target/release/zeph-editor` (`zeph-editor.exe` on Windows). The player built beside it is used for standalone launches. See [standalone player commands](showcase.md#standalone-player-from-a-terminal) and the [verification guide](verification.md) for engine development and automation.
+
+### Build a portable Windows x64 release
+
+Use a Windows MSVC toolchain to build the editor and its shipping tools with the Visual C++ runtime linked into the executables.
+
+```powershell
+cargo --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","target-feature=+crt-static"]' build `
+  --locked --release --all-features --target x86_64-pc-windows-msvc `
+  -p zeph-editor -p zeph-player -p zeph-cook -p zeph-pack
+```
+
+Open `zeph-editor.exe` from `target/x86_64-pc-windows-msvc/release` and export with its neighboring player. SDK-free packages from that player have no separate Visual C++ runtime dependency. Optional vendor SDKs can have their own runtime requirements.

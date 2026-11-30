@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "title": "Relay Repair",
+  "project_id": "829c1330-0925-4a98-ab38-48c2a9452cb0",
+  "default_scene": "relay-camp",
+  "game_variables": {
+    "quest_title": "",
+    "quest_status": "",
+    "quest_stage": "",
+    "quest_complete": false,
+    "quest_gear": { "items": [] }
+  },
+  "gameplay_saves": {
+    "version": 1,
+    "slots": ["checkpoint"],
+    "variables": ["quest_stage", "quest_complete", "quest_gear"]
+  },
+  "gameplay_catalog": {
+    "items": {
+      "ceramic-fuse": { "name": "Ceramic fuse", "description": "The spare fuse for the ridge relay." }
+    },
+    "quests": {
+      "restore-relay": {
+        "title": "Restore the relay",
+        "objective": "Repair the ridge transmitter and report back.",
+        "required_item": "ceramic-fuse",
+        "stages": [
+          { "id": "collect", "objective": "Take the spare fuse from camp.", "signal": "collect-fuse" },
+          { "id": "install", "objective": "Install the fuse at the ridge station.", "signal": "install-fuse", "required_item": "ceramic-fuse" },
+          { "id": "report", "objective": "Return to camp and report the repair.", "signal": "report-repair" }
+        ]
+      }
+    }
+  },
+  "scenes": [
+    {
+      "id": "relay-camp",
+      "title": "Relay Camp",
+      "background": [0.035, 0.073, 0.068],
+      "projection": "perspective",
+      "runtime_ui": {
+        "document": "ui/relay-repair",
+        "font": "texture/canvas-font",
+        "gameplay_labels": [
+          { "widget": 2, "variable": "place", "prefix": "" },
+          { "widget": 3, "variable": "game/quest_title", "prefix": "" },
+          { "widget": 4, "variable": "game/quest_status", "prefix": "" },
+          { "widget": 5, "variable": "objective", "prefix": "" },
+          { "widget": 6, "variable": "notice", "prefix": "" }
+        ],
+        "script_widgets": {
+          "accept": 10, "collect": 11, "install": 12, "report": 13, "travel-ridge": 14, "travel-camp": 15
+        }
+      },
+      "geometry": {
+        "type": "entities",
+        "gameplay_values": { "location": "camp", "place": "Relay Camp", "objective": "", "notice": "" },
+        "entities": [
+          { "id": "quest", "name": "Relay quest", "components": [
+            { "type": "zeph/luau-script", "version": 1, "fields": { "source": "script/relay-repair" }, "required": true }
+          ] }
+        ]
+      }
+    },
+    {
+      "id": "ridge-station",
+      "title": "Ridge Station",
+      "background": [0.057, 0.051, 0.096],
+      "projection": "perspective",
+      "runtime_ui": {
+        "document": "ui/relay-repair",
+        "font": "texture/canvas-font",
+        "gameplay_labels": [
+          { "widget": 2, "variable": "place", "prefix": "" },
+          { "widget": 3, "variable": "game/quest_title", "prefix": "" },
+          { "widget": 4, "variable": "game/quest_status", "prefix": "" },
+          { "widget": 5, "variable": "objective", "prefix": "" },
+          { "widget": 6, "variable": "notice", "prefix": "" }
+        ],
+        "script_widgets": {
+          "accept": 10, "collect": 11, "install": 12, "report": 13, "travel-ridge": 14, "travel-camp": 15
+        }
+      },
+      "geometry": {
+        "type": "entities",
+        "gameplay_values": { "location": "ridge", "place": "Ridge Station", "objective": "", "notice": "" },
+        "entities": [
+          { "id": "quest", "name": "Relay quest", "components": [
+            { "type": "zeph/luau-script", "version": 1, "fields": { "source": "script/relay-repair" }, "required": true }
+          ] }
+        ]
+      }
+    }
+  ],
+  "runtime_ui_overrides": {
+    "ui/relay-repair": {
+      "schema_version": 3,
+      "reference_resolution": [960, 540],
+      "startup_layer": "hud",
+      "layers": [
+        { "layer": "hud", "focus": 10 }, { "layer": "pause", "focus": 16 }
+      ],
+      "nodes": [
+        { "id": 1, "layer": "hud", "kind": { "type": "panel" }, "layout": { "size": [880, 440], "offset": [40, 50] } },
+        { "id": 2, "layer": "hud", "kind": { "type": "label" }, "font_size": 16, "layout": { "size": [526, 28], "offset": [70, 77] } },
+        { "id": 3, "layer": "hud", "kind": { "type": "label" }, "font_size": 30, "layout": { "size": [526, 56], "offset": [70, 114] } },
+        { "id": 4, "layer": "hud", "kind": { "type": "label" }, "font_size": 16, "layout": { "size": [526, 30], "offset": [70, 178] } },
+        { "id": 5, "layer": "hud", "kind": { "type": "label" }, "font_size": 16, "layout": { "size": [526, 32], "offset": [70, 216] } },
+        { "id": 6, "layer": "hud", "kind": { "type": "label" }, "font_size": 14, "layout": { "size": [526, 30], "offset": [70, 248] } },
+        { "id": 7, "layer": "hud", "kind": { "type": "label" }, "text": "Equipment", "font_size": 17, "layout": { "size": [235, 32], "offset": [646, 84] } },
+        { "id": 8, "layer": "hud", "kind": { "type": "item_list", "rows": 3, "variable": "game/quest_gear" }, "layout": { "size": [235, 117], "offset": [646, 123] } },
+        { "id": 10, "layer": "hud", "text": "Accept job", "kind": { "type": "button", "intent": { "host_action": { "id": "ui-signal/accept" } } }, "layout": { "size": [260, 49], "offset": [70, 310] } },
+        { "id": 11, "layer": "hud", "text": "Take spare fuse", "kind": { "type": "button", "intent": { "host_action": { "id": "ui-signal/collect-fuse" } } }, "layout": { "size": [260, 49], "offset": [70, 310] } },
+        { "id": 12, "layer": "hud", "text": "Install fuse", "kind": { "type": "button", "intent": { "host_action": { "id": "ui-signal/install-fuse" } } }, "layout": { "size": [260, 49], "offset": [70, 310] } },
+        { "id": 13, "layer": "hud", "text": "Report repair", "kind": { "type": "button", "intent": { "host_action": { "id": "ui-signal/report-repair" } } }, "layout": { "size": [260, 49], "offset": [70, 310] } },
+        { "id": 14, "layer": "pause", "text": "Travel to ridge", "kind": { "type": "button", "intent": { "host_action": { "id": "scene/start/ridge-station" } } }, "layout": { "size": [260, 49], "offset": [70, 374] } },
+        { "id": 15, "layer": "pause", "text": "Return to camp", "kind": { "type": "button", "intent": { "host_action": { "id": "scene/start/relay-camp" } } }, "layout": { "size": [260, 49], "offset": [70, 374] } },
+        { "id": 16, "layer": "pause", "text": "Save progress", "kind": { "type": "button", "intent": { "host_action": { "id": "save_slot/save/checkpoint" } } }, "layout": { "size": [235, 49], "offset": [646, 310] } },
+        { "id": 17, "layer": "pause", "text": "Load progress", "kind": { "type": "button", "intent": { "host_action": { "id": "save_slot/load/checkpoint" } } }, "layout": { "size": [235, 49], "offset": [646, 374] } },
+        { "id": 18, "layer": "hud", "text": "Travel and saves", "kind": { "type": "button", "intent": "pause" }, "layout": { "size": [235, 49], "offset": [646, 374] } },
+        { "id": 19, "layer": "pause", "text": "Resume", "kind": { "type": "button", "intent": "resume" }, "layout": { "size": [235, 42], "offset": [646, 431] } }
+      ]
+    }
+  }
+}

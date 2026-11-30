@@ -276,6 +276,7 @@ fn quad(z: f32, [bottom, top]: [f32; 2]) -> [[f32; 4]; 4] {
 fn lighting(ao: bool) -> LightingFrame<'static> {
     LightingFrame {
         environment: None,
+        radiance_3d: None,
         vertices: &[],
         uniforms: LightingUniforms {
             camera_matrix: IDENTITY,

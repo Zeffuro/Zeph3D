@@ -1,10 +1,16 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anyhow::{Context, Result, ensure};
 use zeph_rhi::{
-    Extent, LightingMaterialBindings, SAMPLER_BINDING, TEXTURE_BINDING, TextureAddressMode,
-    TextureFilter, TextureFormat, TextureHandle, TextureMipFilter, TextureSampler, TextureSlots,
-    TextureUpload, TextureUploadStage, texture_upload_plan,
+    Extent, LightingMaterialBindings, OwnedTextureUpload, SAMPLER_BINDING, TEXTURE_BINDING,
+    TextureAddressMode, TextureFilter, TextureFormat, TextureHandle, TextureMipFilter,
+    TextureSampler, TextureSlots, TextureUpload, TextureUploadStage, texture_upload_plan,
 };
 
 use crate::gpu_errors;
@@ -30,6 +36,45 @@ struct TextureBinding {
     view: wgpu::TextureView,
     environment_view: Option<wgpu::TextureView>,
     group: wgpu::BindGroup,
+}
+
+pub(super) struct TextureUploader {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+pub(super) struct PendingTextureBinding {
+    binding: TextureBinding,
+    complete: Arc<AtomicBool>,
+}
+
+impl PendingTextureBinding {
+    pub(super) fn is_ready(&self) -> bool {
+        self.complete.load(Ordering::Acquire)
+    }
+}
+
+impl TextureUploader {
+    pub(super) fn submit(self, upload: OwnedTextureUpload) -> Result<PendingTextureBinding> {
+        zeph_profile::scope!("Queue wgpu texture replacement");
+        let upload = upload.as_upload();
+        validate_upload(upload, self.device.limits().max_texture_dimension_2d)?;
+        let (texture, binding) = gpu_errors(&self.device, "creating queued wgpu texture", || {
+            create_binding(&self.device, &self.layout, &self.sampler, &upload)
+        })?;
+        gpu_errors(&self.device, "submitting queued wgpu texture", || {
+            queue_sampled_texture_upload(&self.queue, true, || {
+                write_mips(&self.queue, &texture, &upload);
+            });
+        })?;
+        let complete = Arc::new(AtomicBool::new(false));
+        let completed = complete.clone();
+        self.queue
+            .on_submitted_work_done(move || completed.store(true, Ordering::Release));
+        Ok(PendingTextureBinding { binding, complete })
+    }
 }
 
 impl Textures {
@@ -310,6 +355,20 @@ impl Textures {
             .expect("prepared wgpu HDR material bindings")
     }
 
+    pub(super) fn uploader(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> TextureUploader {
+        TextureUploader {
+            device: device.clone(),
+            queue: queue.clone(),
+            layout: self.layout.clone(),
+            sampler: self.samplers[&TextureSampler::default()].clone(),
+        }
+    }
+
+    pub(super) fn publish_upload(&mut self, pending: PendingTextureBinding) -> TextureHandle {
+        debug_assert!(pending.is_ready());
+        self.bindings.insert(pending.binding)
+    }
+
     pub(super) fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -321,18 +380,20 @@ impl Textures {
         }
         let limit = device.limits().max_texture_dimension_2d;
         for upload in uploads {
-            upload.validate()?;
-            let Extent { width, height } = upload.extent;
-            ensure!(
-                width <= limit && height <= limit,
-                "wgpu texture extent {width}x{height} exceeds the device limit of {limit}"
-            );
+            validate_upload(*upload, limit)?;
         }
 
         let bindings: Vec<_> = gpu_errors(device, "creating wgpu texture batch", || {
             uploads
                 .iter()
-                .map(|upload| self.create_binding(device, upload))
+                .map(|upload| {
+                    create_binding(
+                        device,
+                        &self.layout,
+                        &self.samplers[&TextureSampler::default()],
+                        upload,
+                    )
+                })
                 .collect()
         })?;
         gpu_errors(device, "uploading wgpu texture batch", || {
@@ -347,44 +408,50 @@ impl Textures {
             .map(|(_, binding)| self.bindings.insert(binding))
             .collect())
     }
+}
 
-    fn create_binding(
-        &self,
-        device: &wgpu::Device,
-        upload: &TextureUpload<'_>,
-    ) -> (wgpu::Texture, TextureBinding) {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Showcase sampled texture"),
-            size: extent_2d(upload.extent),
-            mip_level_count: upload.mips.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: native_format(upload.format),
-            usage: USAGE,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let environment_view = (upload.format == TextureFormat::Rgba16Float).then(|| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            })
-        });
-        let group = texture_group(
-            device,
-            &self.layout,
-            &view,
-            &self.samplers[&TextureSampler::default()],
-        );
-        (
-            texture,
-            TextureBinding {
-                view,
-                environment_view,
-                group,
-            },
-        )
-    }
+fn validate_upload(upload: TextureUpload<'_>, limit: u32) -> Result<()> {
+    upload.validate()?;
+    let Extent { width, height } = upload.extent;
+    ensure!(
+        width <= limit && height <= limit,
+        "wgpu texture extent {width}x{height} exceeds the device limit of {limit}"
+    );
+    Ok(())
+}
+
+fn create_binding(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    upload: &TextureUpload<'_>,
+) -> (wgpu::Texture, TextureBinding) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Showcase sampled texture"),
+        size: extent_2d(upload.extent),
+        mip_level_count: upload.mips.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: native_format(upload.format),
+        usage: USAGE,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let environment_view = (upload.format == TextureFormat::Rgba16Float).then(|| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        })
+    });
+    let group = texture_group(device, layout, &view, sampler);
+    (
+        texture,
+        TextureBinding {
+            view,
+            environment_view,
+            group,
+        },
+    )
 }
 
 fn write_mips(queue: &wgpu::Queue, texture: &wgpu::Texture, upload: &TextureUpload<'_>) {

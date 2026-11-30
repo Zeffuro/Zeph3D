@@ -76,6 +76,9 @@ impl<'a> PreparedTemporal<'a> {
             visualize_motion,
             ..
         } = request;
+        if frame.radiance_2d.is_some() {
+            return Ok(None);
+        }
         let hdr_clip = if let Some(lighting) = frame.lighting {
             if frame.clear[3] != 1.0
                 || !matches!(lighting.uniforms.settings[2], 0.0 | 8.0)
@@ -174,6 +177,7 @@ impl<'a> PreparedTemporal<'a> {
                     render,
                     frame,
                     reprojection == HdrReprojection::Mixed,
+                    visualize_motion,
                 )?;
             }
             Some(transparency)

@@ -1,6 +1,10 @@
 mod drop_ui;
 mod placement;
 pub(in crate::editor) use drop_ui::file_drop_target;
+#[cfg(target_os = "linux")]
+pub(in crate::editor) use drop_ui::{
+    WaylandFileDrops, capture_x11_file_drop, invalidate_wayland_file_drops,
+};
 pub(in crate::editor) use placement::{
     ImportDestination, ImportPlacement, is_model_source, is_texture_source,
 };

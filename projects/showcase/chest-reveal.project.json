@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "title": "Chest Reveal",
+  "default_scene": "chest-reveal",
+  "materials": {
+    "paving": { "version": 1, "base_color": [0.16, 0.26, 0.29] },
+    "wall": { "version": 1, "base_color": [0.28, 0.32, 0.32] },
+    "trim": { "version": 1, "base_color": [0.42, 0.55, 0.54] },
+    "scout": { "version": 1, "base_color": [0.18, 0.61, 0.67] },
+    "visor": { "version": 1, "base_color": [0.05, 0.20, 0.28] },
+    "case": { "version": 1, "base_color": [0.45, 0.22, 0.08] },
+    "brass": { "version": 1, "base_color": [0.87, 0.57, 0.16] }
+  },
+  "scenes": [
+    {
+      "id": "chest-reveal",
+      "title": "Chest Reveal",
+      "background": [0.055, 0.085, 0.11],
+      "style": "standard",
+      "projection": "perspective",
+      "cameras": {
+        "scripted_shots": true,
+        "views": [
+          { "id": "chest-wide", "name": "Chest Wide", "display": "scene", "pose": {
+            "target": [0.9, 0.7, -0.65], "yaw": 0.9, "pitch": -0.36, "distance": 7.4,
+            "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 52
+          } }
+        ],
+        "motion": {
+          "chest-wide": { "type": "path", "repeat": false, "keys": [
+            { "time": 0.0, "interpolation": "smooth", "pose": {
+              "target": [0.9, 0.7, -0.65], "yaw": 0.9, "pitch": -0.36, "distance": 7.4,
+              "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 52
+            } },
+            { "time": 0.5, "interpolation": "smooth", "pose": {
+              "target": [1.55, 0.75, -1.55], "yaw": 0.72, "pitch": -0.29, "distance": 6.2,
+              "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 50
+            } },
+            { "time": 1.0, "interpolation": "smooth", "pose": {
+              "target": [1.9, 0.72, -2.1], "yaw": 0.55, "pitch": -0.24, "distance": 5.1,
+              "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 49
+            } }
+          ] }
+        }
+      },
+      "runtime_ui": { "document": "ui/chest-reveal", "font": "texture/shaped-ui-font", "shaped_font": true },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "scout", "name": "Scout", "transform": { "translation": [0, 0.03, 1.5] } },
+          { "id": "scout-body", "name": "Body", "parent": "scout", "transform": { "translation": [0, 0.52, 0], "scale": [0.22, 0.38, 0.18] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "scout" } },
+          { "id": "scout-head", "name": "Helmet", "parent": "scout", "transform": { "translation": [0, 1.08, 0], "scale": [0.20, 0.19, 0.19] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "scout" } },
+          { "id": "scout-visor", "name": "Visor", "parent": "scout", "transform": { "translation": [0, 1.09, -0.19], "scale": [0.17, 0.075, 0.02] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "visor" } },
+          { "id": "scout-pack", "name": "Pack", "parent": "scout", "transform": { "translation": [0, 0.68, 0.18], "scale": [0.17, 0.17, 0.08] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "visor" } },
+          { "id": "floor", "name": "Court", "transform": { "translation": [0, -0.25, -1], "scale": [5.9, 0.25, 4.9] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "paving" } },
+          { "id": "rear-wall", "name": "Rear wall", "transform": { "translation": [0, 1.4, -5.7], "scale": [5.9, 1.4, 0.2] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "wall" } },
+          { "id": "west-pier", "name": "West pier", "transform": { "translation": [-3.8, 1.48, -5.1], "scale": [0.38, 1.48, 0.42] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "trim" } },
+          { "id": "east-pier", "name": "East pier", "transform": { "translation": [3.8, 1.48, -5.1], "scale": [0.38, 1.48, 0.42] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "trim" } },
+          { "id": "layline", "name": "Court inlay", "transform": { "translation": [0, 0.009, -1.3], "scale": [5.0, 0.008, 0.07] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "trim" } },
+          { "id": "plinth", "name": "Chest plinth", "transform": { "translation": [2.0, 0.16, -2.4], "scale": [1.0, 0.16, 0.75] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "trim" } },
+          { "id": "relic-chest", "name": "Relic chest", "transform": { "translation": [2.0, 0.32, -2.4] },
+            "components": [
+              { "type": "zeph/luau-script", "version": 1, "required": true, "fields": {
+                "source": "script/chest-reveal",
+                "script_property/script/chest-reveal/look_at": { "type": "entity", "value": "relic-chest" }
+              } }
+            ]
+          },
+          { "id": "chest-base", "name": "Chest body", "parent": "relic-chest", "transform": { "translation": [0, 0.25, 0], "scale": [0.70, 0.25, 0.44] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "case" } },
+          { "id": "chest-lid", "name": "Chest lid", "parent": "relic-chest", "transform": { "translation": [0, 0.57, 0], "scale": [0.73, 0.09, 0.46] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "brass" } },
+          { "id": "chest-latch", "name": "Latch", "parent": "relic-chest", "transform": { "translation": [0, 0.38, 0.452], "scale": [0.13, 0.12, 0.025] }, "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "brass" } }
+        ],
+        "character": {
+          "actor": "scout",
+          "camera": { "distance": 4.8, "target_height": 1.02, "pitch": 0.25 },
+          "colliders": [ { "entity": "floor" }, { "entity": "rear-wall" }, { "entity": "plinth" } ]
+        }
+      }
+    }
+  ],
+  "runtime_ui_overrides": {
+    "ui/chest-reveal": {
+      "schema_version": 3,
+      "reference_resolution": [960, 540],
+      "startup_layer": "hud",
+      "nodes": [
+        { "id": 1, "layer": "hud", "kind": { "type": "panel" }, "layout": { "size": [372, 82], "offset": [24, 24] } },
+        { "id": 2, "parent": 1, "kind": { "type": "shaped_label" }, "text": "Chest Reveal", "font_size": 23, "layout": { "size": [336, 31], "offset": [18, 10] } },
+        { "id": 3, "parent": 1, "kind": { "type": "shaped_label" }, "text": "E reveals the chest. Press E again to return early.", "font_size": 14, "layout": { "size": [336, 22], "offset": [18, 48] } }
+      ]
+    }
+  }
+}

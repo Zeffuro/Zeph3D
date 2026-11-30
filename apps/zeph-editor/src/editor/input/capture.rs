@@ -1,43 +1,35 @@
 use anyhow::Result;
 use eframe::egui;
 use zeph_input::{
-    Control, Device, DeviceKind, Event, Gamepads, Key, Modifiers, Router, TouchControl,
+    ActionMap, Control, Device, DeviceKind, Gamepads, Key, Modifiers, MouseControl, Router,
 };
 use zeph_render::SceneRenderer;
-use zeph_ui::menu::{Command as MenuCommand, Menu, PointerPhase, touch_pointer_id};
+use zeph_ui::menu::{Command as MenuCommand, Menu, PointerPhase, TouchScope};
 use zeph_ui::{MAX_ENTRY_BYTES, TextEdit, TextMotion, entry_char, entry_prefix};
 
 const TOUCH: Device = Device {
     kind: DeviceKind::Touch,
     id: 0,
 };
-const TOUCH_DEAD_ZONE: f32 = 24.0;
+mod mouse;
+pub(super) mod touch;
 
-fn touch_phase(phase: egui::TouchPhase) -> PointerPhase {
-    match phase {
-        egui::TouchPhase::Start => PointerPhase::Down,
-        egui::TouchPhase::Move => PointerPhase::Move,
-        egui::TouchPhase::End => PointerPhase::Up,
-        egui::TouchPhase::Cancel => PointerPhase::Cancel,
-    }
-}
+use mouse::MouseCapture;
+pub(in crate::editor) use mouse::MouseUse;
+pub(super) use mouse::mouse_button;
+use touch::{GameplayTouch, TouchEvent, emulated_pointer, has_touch, window_focused};
 
 #[derive(Default)]
 pub(super) struct Capture {
     view: Option<(egui::Id, egui::Rect)>,
     composing: bool,
     ime_owner: bool,
-    touch: Option<Touch>,
+    touch: GameplayTouch,
+    mouse: MouseCapture,
+    mapped_vertical_wheel: bool,
     gamepads: Gamepads,
     #[cfg(test)]
     use_synthetic_input: bool,
-}
-
-struct Touch {
-    device: egui::TouchDeviceId,
-    id: egui::TouchId,
-    origin: egui::Pos2,
-    directions: [bool; 4],
 }
 
 pub(super) enum MenuTarget<'a> {
@@ -74,12 +66,25 @@ impl MenuTarget<'_> {
 }
 
 impl Capture {
+    pub fn new(map: &ActionMap) -> Self {
+        Self {
+            mapped_vertical_wheel: map.bindings.iter().any(|binding| {
+                matches!(
+                    binding.control,
+                    Control::Mouse(MouseControl::WheelUp | MouseControl::WheelDown)
+                )
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn release(&mut self, router: &mut Router) -> bool {
         if self.view.take().is_none() {
             return false;
         }
         self.ime_owner = false;
         router.clear_keyboards();
+        router.clear_mouse();
         router.clear_device(TOUCH);
         for id in 0..4 {
             router.clear_device(Device {
@@ -87,12 +92,14 @@ impl Capture {
                 id,
             });
         }
-        self.reset_devices();
+        self.touch = GameplayTouch::default();
+        self.gamepads.reset();
         true
     }
 
     pub fn reset_devices(&mut self) {
-        self.touch = None;
+        self.touch = GameplayTouch::default();
+        self.mouse = MouseCapture::default();
         self.gamepads.reset();
     }
 
@@ -134,14 +141,18 @@ impl Capture {
             && !ctx.text_edit_focused()
             && ctx.memory(|memory| memory.has_focus(id))
             && ctx.input(|input| {
-                input.focused
-                    && !input.events.iter().any(|event| match event {
-                        egui::Event::PointerButton {
-                            pos, pressed: true, ..
-                        } => !rect.contains(*pos),
-                        egui::Event::Ime(_) => !self.ime_owner,
-                        _ => false,
-                    })
+                window_focused(input)
+                    && !input
+                        .events
+                        .iter()
+                        .enumerate()
+                        .any(|(index, event)| match event {
+                            egui::Event::PointerButton {
+                                pos, pressed: true, ..
+                            } if !emulated_pointer(&input.events, index) => !rect.contains(*pos),
+                            egui::Event::Ime(_) => !self.ime_owner,
+                            _ => false,
+                        })
             })
     }
 
@@ -151,42 +162,59 @@ impl Capture {
         response: &egui::Response,
         mut target: MenuTarget<'_>,
         dimensions: [f32; 2],
-    ) -> Result<(bool, bool)> {
+    ) -> Result<(bool, MouseUse)> {
         let ctx = &response.ctx;
+        let mut mouse_used = MouseUse::default();
+        let touch_frame = ctx.input(has_touch);
+        if self.mapped_vertical_wheel {
+            mouse_used.camera_scroll = Some(0.0);
+        }
         if Self::escape_capture(ctx) {
             self.release(router);
-            return Ok((false, false));
+            self.mouse.add_held(&mut mouse_used);
+            return Ok((false, mouse_used));
         }
         let started_inside = ctx.input(|input| {
-            input.events.iter().any(|event| match event {
-                egui::Event::Touch {
-                    phase: egui::TouchPhase::Start,
-                    pos,
-                    ..
-                } => response.rect.contains(*pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    ..
-                } => response.hovered() && response.rect.contains(*pos),
-                _ => false,
-            })
+            input
+                .events
+                .iter()
+                .enumerate()
+                .any(|(index, event)| match event {
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Start,
+                        pos,
+                        ..
+                    } => pos.is_finite() && response.rect.contains(*pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: true,
+                        modifiers: mods,
+                    } if !emulated_pointer(&input.events, index) => {
+                        response.hovered()
+                            && response.rect.contains(*pos)
+                            && (*button == egui::PointerButton::Primary
+                                || router
+                                    .has_mouse_binding(mouse_button(*button), modifiers(*mods)))
+                    }
+                    _ => false,
+                })
         });
-        if response.clicked() || started_inside {
+        if started_inside || (!touch_frame && response.clicked()) {
             response.request_focus();
         }
         if response.has_focus() {
             self.view = Some((response.id, response.rect));
         }
         if !self.is_current(ctx) {
+            self.mouse.add_held(&mut mouse_used);
             if self.release(router)
                 && let Some(menu) = target.menu_mut()
             {
                 menu.clear_pointers();
-                return Ok((true, false));
+                return Ok((true, mouse_used));
             }
-            return Ok((false, false));
+            return Ok((false, mouse_used));
         }
         ctx.memory_mut(|memory| {
             memory.set_focus_lock_filter(
@@ -202,19 +230,24 @@ impl Capture {
         let before = target.menu().map(|menu| menu.ui().paint_revision());
         if let Some(menu) = target.menu_mut() {
             menu.layout(dimensions, [0.0; 4])?;
+            menu.sync_router(router)?;
         }
-        let mut scroll_used = false;
+        self.sync_touch_scope(
+            router,
+            target
+                .menu()
+                .map_or(TouchScope::Gameplay, Menu::touch_scope),
+        );
         let mut gameplay_changed = false;
         let mut copied = None;
+        let line_scroll = ctx.options(|options| options.input_options.line_scroll_speed);
         let sampled = ctx.input(|input| {
-            let touch_frame = input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Touch { .. }));
-            for event in &input.events {
+            for (index, event) in input.events.iter().enumerate() {
+                let editing_text = target.menu().is_some_and(|menu| menu.ui().editing_text());
                 if let Some(menu) = target.menu_mut()
-                    && menu.ui().editing_text()
+                    && editing_text
                 {
+                    router.clear_mouse();
                     if matches!(event, egui::Event::Copy | egui::Event::Cut) {
                         if let Some(text) = menu.ui().selected_entry_text() {
                             copied = Some(text.to_owned());
@@ -256,30 +289,35 @@ impl Capture {
                         pos,
                         ..
                     } => {
-                        let handled = if let Some(menu) = target.menu_mut() {
-                            Self::route_pointer(
-                                menu,
-                                router,
-                                response.rect,
-                                touch_pointer_id(device_id.0, id.0),
-                                touch_phase(phase),
+                        if self.touch.route(
+                            router,
+                            target.menu_mut(),
+                            TouchEvent {
+                                id: (device_id, id),
+                                phase,
                                 pos,
-                                dimensions,
-                            )?
-                        } else {
-                            false
-                        };
-                        if !handled {
-                            self.touch_event(router, device_id, id, phase, pos, response.rect)?;
+                            },
+                            response.rect,
+                            dimensions,
+                        )? {
+                            mouse_used.consume_button(egui::PointerButton::Primary);
                         }
                     }
                     egui::Event::PointerButton {
                         pos,
-                        button: egui::PointerButton::Primary,
+                        button,
                         pressed,
-                        ..
-                    } if !touch_frame => {
-                        if let Some(menu) = target.menu_mut() {
+                        modifiers: mods,
+                    } if !emulated_pointer(&input.events, index) => {
+                        let accepted = !editing_text && response.rect.contains(pos);
+                        if self
+                            .mouse
+                            .button(router, button, pressed, modifiers(mods), accepted)?
+                        {
+                            mouse_used.consume_button(button);
+                        } else if button == egui::PointerButton::Primary
+                            && let Some(menu) = target.menu_mut()
+                        {
                             let phase = if pressed {
                                 PointerPhase::Down
                             } else {
@@ -296,7 +334,7 @@ impl Capture {
                             )?;
                         }
                     }
-                    egui::Event::PointerMoved(pos) if !touch_frame => {
+                    egui::Event::PointerMoved(pos) if !emulated_pointer(&input.events, index) => {
                         if let Some(menu) = target.menu_mut() {
                             Self::route_pointer(
                                 menu,
@@ -309,10 +347,27 @@ impl Capture {
                             )?;
                         }
                     }
-                    egui::Event::MouseWheel { unit, delta, .. }
-                        if response.hovered() && delta.y != 0.0 =>
-                    {
-                        if let Some(menu) = target.menu_mut()
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers: mods,
+                        ..
+                    } if response.hovered() => {
+                        let [vertical, horizontal] =
+                            MouseControl::wheel(delta.x.into(), delta.y.into());
+                        let mods = modifiers(mods);
+                        let mut used = false;
+                        if !editing_text {
+                            for control in [vertical, horizontal].into_iter().flatten() {
+                                if router.has_mouse_binding(control, mods) {
+                                    router.mouse_wheel(control, mods)?;
+                                    used |= Some(control) == vertical;
+                                }
+                            }
+                        }
+                        if !used
+                            && vertical.is_some()
+                            && let Some(menu) = target.menu_mut()
                             && let Some(point) = input.pointer.hover_pos()
                             && let Some(position) = menu_position(response.rect, point, dimensions)
                         {
@@ -321,23 +376,42 @@ impl Capture {
                                 egui::MouseWheelUnit::Line => -delta.y,
                                 egui::MouseWheelUnit::Page => -delta.y * 5.0,
                             };
-                            scroll_used |= menu.command(MenuCommand::Scroll { position, rows })?;
+                            used = menu.command(MenuCommand::Scroll { position, rows })?;
+                        }
+                        if vertical.is_some() {
+                            let points = match unit {
+                                egui::MouseWheelUnit::Point => delta.y,
+                                egui::MouseWheelUnit::Line => delta.y * line_scroll,
+                                egui::MouseWheelUnit::Page => {
+                                    delta.y * input.viewport_rect().height()
+                                }
+                            };
+                            mouse_used.camera_wheel(points, used, self.mapped_vertical_wheel);
                         }
                     }
                     _ => {}
                 }
                 gameplay_changed |= target.dispatch_gameplay_actions()?;
+                self.sync_touch_scope(
+                    router,
+                    target
+                        .menu()
+                        .map_or(TouchScope::Gameplay, Menu::touch_scope),
+                );
             }
-            router.keyboard_modifiers(modifiers(input.modifiers))
+            let mods = modifiers(input.modifiers);
+            router.keyboard_modifiers(mods)?;
+            router.mouse_modifiers(mods)
         });
         if let Some(text) = copied {
             ctx.copy_text(text);
         }
         sampled?;
+        self.mouse.add_held(&mut mouse_used);
         self.sample_gamepads(router)?;
         self.ime_owner = target.menu().is_some_and(|menu| menu.ui().text_ime());
         if let Some(menu) = target.menu() {
-            if let Some((field, caret)) = menu.ui().text_ime_area() {
+            if let Some((_, caret)) = menu.ui().text_ime_area() {
                 let at = |point: [f32; 2]| {
                     response.rect.min
                         + egui::vec2(
@@ -345,23 +419,22 @@ impl Capture {
                             point[1] / dimensions[1] * response.rect.height(),
                         )
                 };
+                let caret = egui::Rect::from_min_max(at(caret.min), at(caret.max));
                 ctx.output_mut(|output| {
                     output.ime = Some(egui::output::IMEOutput {
-                        rect: egui::Rect::from_min_max(at(field.min), at(field.max)),
-                        cursor_rect: egui::Rect::from_min_max(at(caret.min), at(caret.max)),
+                        // egui-winit forwards rect as the native IME anchor.
+                        rect: caret,
+                        cursor_rect: caret,
                         should_interrupt_composition: false,
                     });
                 });
             }
-            if menu.captures_gameplay() {
-                self.cancel_gameplay_touch(router);
-            }
             return Ok((
                 gameplay_changed || before != Some(menu.ui().paint_revision()),
-                scroll_used,
+                mouse_used,
             ));
         }
-        Ok((false, false))
+        Ok((gameplay_changed, mouse_used))
     }
 
     fn sample_gamepads(&mut self, router: &mut Router) -> Result<()> {
@@ -370,7 +443,7 @@ impl Capture {
             return Ok(());
         }
         let mut result = Ok(());
-        self.gamepads.poll(|event| {
+        self.gamepads.poll_with_axes(|event| {
             if result.is_ok() {
                 result = router.event(event);
             }
@@ -378,10 +451,8 @@ impl Capture {
         result
     }
 
-    pub fn cancel_gameplay_touch(&mut self, router: &mut Router) {
-        if self.touch.take().is_some() {
-            router.clear_device(TOUCH);
-        }
+    pub fn sync_touch_scope(&mut self, router: &mut Router, scope: TouchScope) {
+        self.touch.sync_scope(scope, router);
     }
 
     fn route_pointer(
@@ -403,62 +474,6 @@ impl Capture {
         })?;
         menu.sync_router(router)?;
         Ok(handled)
-    }
-
-    fn touch_event(
-        &mut self,
-        router: &mut Router,
-        device: egui::TouchDeviceId,
-        id: egui::TouchId,
-        phase: egui::TouchPhase,
-        position: egui::Pos2,
-        rect: egui::Rect,
-    ) -> Result<()> {
-        if self.touch.is_none() && phase == egui::TouchPhase::Start && rect.contains(position) {
-            self.touch = Some(Touch {
-                device,
-                id,
-                origin: position,
-                directions: [false; 4],
-            });
-        }
-        let Some(touch) = self
-            .touch
-            .as_mut()
-            .filter(|touch| (touch.device, touch.id) == (device, id))
-        else {
-            return Ok(());
-        };
-        let ended = matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel);
-        let delta = position - touch.origin;
-        let directions = if ended {
-            [false; 4]
-        } else {
-            [-delta.x, delta.x, -delta.y, delta.y].map(|distance| distance > TOUCH_DEAD_ZONE)
-        };
-        for (index, control) in [
-            TouchControl::Left,
-            TouchControl::Right,
-            TouchControl::Up,
-            TouchControl::Down,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if touch.directions[index] != directions[index] {
-                router.event(Event::Button {
-                    device: TOUCH,
-                    control: Control::Touch(control),
-                    pressed: directions[index],
-                    modifiers: Modifiers::default(),
-                })?;
-            }
-        }
-        touch.directions = directions;
-        if ended {
-            self.touch = None;
-        }
-        Ok(())
     }
 }
 
@@ -605,6 +620,42 @@ pub(super) fn game_key(key: egui::Key) -> Option<Key> {
         Ui::F10 => Key::F10,
         Ui::F11 => Key::F11,
         Ui::F12 => Key::F12,
+        Ui::Insert => Key::Insert,
+        Ui::Backtick => Key::Backquote,
+        Ui::Backslash => Key::Backslash,
+        Ui::OpenBracket => Key::BracketLeft,
+        Ui::CloseBracket => Key::BracketRight,
+        Ui::Comma => Key::Comma,
+        Ui::Equals => Key::Equal,
+        Ui::IntlBackslash => Key::IntlBackslash,
+        Ui::Minus => Key::Minus,
+        Ui::Period => Key::Period,
+        Ui::Quote => Key::Quote,
+        Ui::Semicolon => Key::Semicolon,
+        Ui::Slash => Key::Slash,
+        Ui::F13 => Key::F13,
+        Ui::F14 => Key::F14,
+        Ui::F15 => Key::F15,
+        Ui::F16 => Key::F16,
+        Ui::F17 => Key::F17,
+        Ui::F18 => Key::F18,
+        Ui::F19 => Key::F19,
+        Ui::F20 => Key::F20,
+        Ui::F21 => Key::F21,
+        Ui::F22 => Key::F22,
+        Ui::F23 => Key::F23,
+        Ui::F24 => Key::F24,
+        Ui::F25 => Key::F25,
+        Ui::F26 => Key::F26,
+        Ui::F27 => Key::F27,
+        Ui::F28 => Key::F28,
+        Ui::F29 => Key::F29,
+        Ui::F30 => Key::F30,
+        Ui::F31 => Key::F31,
+        Ui::F32 => Key::F32,
+        Ui::F33 => Key::F33,
+        Ui::F34 => Key::F34,
+        Ui::F35 => Key::F35,
         _ => return None,
     })
 }

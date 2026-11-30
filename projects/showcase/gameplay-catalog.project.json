@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "title": "Relay Briefing",
+  "default_scene": "relay-briefing",
+  "game_variables": {
+    "quest_title": "",
+    "objective": "",
+    "briefing": "",
+    "follow_up": "",
+    "gear": { "items": [] },
+    "current_dialogue": "",
+    "dialogue_reply": "",
+    "dialogue_choices": { "items": [] }
+  },
+  "gameplay_catalog": {
+    "items": {
+      "ceramic-fuse": { "name": "Ceramic fuse", "description": "A spare fuse for the ridge relay." }
+    },
+    "quests": {
+      "restore-relay": {
+        "title": "Restore the relay",
+        "objective": "Replace the relay fuse at the ridge station.",
+        "required_item": "ceramic-fuse",
+        "dialogue": "briefing"
+      }
+    },
+    "dialogues": {
+      "briefing": {
+        "speaker": "Engineer",
+        "text": "Take a spare fuse to the ridge.",
+        "next": "return",
+        "choices": [
+          { "id": "route", "label": "Ask for directions", "next": "ridge-route" },
+          { "id": "fuse", "label": "Ask about the fuse", "next": "fuse-advice" }
+        ]
+      },
+      "ridge-route": {
+        "speaker": "Engineer",
+        "text": "Follow the trail posts past the windbreak.",
+        "choices": [ { "id": "back", "label": "Back to the briefing", "next": "briefing" } ]
+      },
+      "fuse-advice": {
+        "speaker": "Engineer",
+        "text": "Turn off the relay before swapping the fuse.",
+        "choices": [ { "id": "back", "label": "Back to the briefing", "next": "briefing" } ]
+      },
+      "return": { "speaker": "Engineer", "text": "Report back when the beacon lights." }
+    }
+  },
+  "scenes": [
+    {
+      "id": "relay-briefing",
+      "title": "Relay Briefing",
+      "background": [0.026, 0.052, 0.083],
+      "style": "standard",
+      "projection": "perspective",
+      "runtime_ui": {
+        "document": "ui/relay-briefing",
+        "font": "texture/canvas-font",
+        "gameplay_labels": [
+          { "widget": 1, "variable": "game/quest_title", "prefix": "" },
+          { "widget": 2, "variable": "game/objective", "prefix": "" },
+          { "widget": 3, "variable": "game/briefing", "prefix": "" },
+          { "widget": 4, "variable": "game/follow_up", "prefix": "" }
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "briefing-script",
+            "name": "Relay briefing script",
+            "components": [
+              { "type": "zeph/luau-script", "version": 1, "fields": { "source": "script/quest-catalog" }, "required": true }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "runtime_ui_overrides": {
+    "ui/relay-briefing": {
+      "schema_version": 3,
+      "reference_resolution": [960, 540],
+      "startup_layer": "hud",
+      "layers": [ { "layer": "hud" } ],
+      "nodes": [
+        { "id": 1, "layer": "hud", "kind": { "type": "label" }, "font_size": 25, "layout": { "size": [740, 35], "offset": [30, 24] } },
+        { "id": 2, "layer": "hud", "kind": { "type": "label" }, "font_size": 16, "layout": { "size": [740, 34], "offset": [30, 70] } },
+        { "id": 3, "layer": "hud", "kind": { "type": "label" }, "font_size": 16, "layout": { "size": [740, 34], "offset": [30, 118] } },
+        { "id": 4, "layer": "hud", "kind": { "type": "label" }, "font_size": 16, "layout": { "size": [740, 34], "offset": [30, 152] } },
+        { "id": 5, "layer": "hud", "kind": { "type": "label" }, "text": "Equipment", "font_size": 18, "layout": { "size": [360, 32], "offset": [30, 201] } },
+        { "id": 6, "layer": "hud", "kind": { "type": "item_list", "rows": 2, "variable": "game/gear" }, "layout": { "size": [360, 88], "offset": [30, 238] } },
+        { "id": 7, "layer": "hud", "kind": { "type": "item_list", "rows": 3, "variable": "game/dialogue_choices", "selection": "game/dialogue_reply" }, "layout": { "size": [400, 111], "offset": [30, 351] } }
+      ]
+    }
+  }
+}

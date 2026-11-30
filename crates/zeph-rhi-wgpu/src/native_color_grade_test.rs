@@ -78,9 +78,11 @@ fn check_grade(target: &mut WgpuOffscreen) -> Result<()> {
         draws: &[],
         lighting: Some(LightingFrame {
             environment: None,
+            radiance_3d: None,
             vertices: &vertices,
             uniforms,
         }),
+        radiance_2d: None,
         visibility: None,
     };
     let graded = target.draw_rgba8(frame(uniforms))?;
