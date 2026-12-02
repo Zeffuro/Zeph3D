@@ -22,6 +22,7 @@ mod history;
 mod integration;
 mod motion_display;
 mod surfaces;
+mod terrain;
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -37,6 +38,7 @@ pub(crate) struct EncodedTemporal {
 use motion_display::MotionDisplay;
 use surfaces::SurfacePass;
 pub(super) use surfaces::supported as materials_supported;
+use terrain::TerrainPass;
 
 const LINEAR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const JITTER: [[f32; 2]; TEMPORAL_SAMPLES as usize] = [
@@ -154,6 +156,7 @@ pub(crate) struct Temporal {
     settings: wgpu::Buffer,
     vertices: Option<wgpu::Buffer>,
     surfaces: Option<SurfacePass>,
+    terrain: Option<TerrainPass>,
     indexed: Option<Box<IndexedTemporalPass>>,
     hdr: Option<Box<HdrResolve>>,
     motion_display: Option<MotionDisplay>,
@@ -206,25 +209,19 @@ impl Temporal {
             let raster = pipeline(
                 device,
                 &raster_shader,
-                "Viewport temporal raster",
+                ("Viewport temporal raster", None),
                 ("vs_temporal", "fs_temporal"),
                 &[
                     vertex_layout(&[position, color, normal, view]),
                     MOTION_LAYOUT,
                 ],
                 &[target(LINEAR_FORMAT), target(LINEAR_FORMAT)],
-                Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Greater),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
+                Some(raster_depth_state()),
             );
             let resolve = pipeline(
                 device,
                 &resolve_shader,
-                "Viewport temporal resolve",
+                ("Viewport temporal resolve", None),
                 ("vs_fullscreen", "fs_resolve"),
                 &[],
                 &[target(LINEAR_FORMAT)],
@@ -233,7 +230,7 @@ impl Temporal {
             let present = pipeline(
                 device,
                 &resolve_shader,
-                "Viewport temporal present",
+                ("Viewport temporal present", None),
                 ("vs_fullscreen", "fs_present"),
                 &[],
                 &[target(output_format)],
@@ -327,6 +324,7 @@ impl Temporal {
                 settings,
                 vertices: None,
                 surfaces: None,
+                terrain: None,
                 indexed: None,
                 hdr: None,
                 motion_display: None,
@@ -447,8 +445,10 @@ impl Temporal {
                 },
             )
         };
+        let terrain = self.terrain_appearance(frame);
         let previous = self.committed.as_ref().filter(|sample| {
             continuous
+                && sample.terrain == terrain
                 && sample.visualize_motion == visualize_motion
                 && match (&geometry, &sample.geometry) {
                     (Geometry::Stream(_), Geometry::Stream(_)) => true,
@@ -541,6 +541,7 @@ impl Temporal {
         for (stage, _) in plan.steps() {
             match stage {
                 TemporalStage::Upload => {
+                    render.write_terrain(frame);
                     render
                         .queue
                         .write_buffer(&self.settings, 0, bytemuck::bytes_of(&settings));
@@ -599,6 +600,7 @@ impl Temporal {
             samples,
             visualize_motion,
             geometry,
+            terrain,
         });
         Ok(EncodedTemporal {
             samples,
@@ -664,6 +666,13 @@ impl Temporal {
             && count > 0
         {
             self.bind_vertices(&mut pass, offset);
+            let first = frame.terrain.map_or(0, |paint| {
+                self.terrain
+                    .as_ref()
+                    .expect("prepared Standard temporal terrain pipeline")
+                    .draw(render, &mut pass, self.write ^ 1, paint.vertices);
+                paint.vertices
+            });
             if textured {
                 let surfaces = self.surfaces.as_ref().unwrap();
                 for draw in frame
@@ -674,16 +683,20 @@ impl Temporal {
                     if draw.texture.is_some() {
                         surfaces.draw(render, &mut pass, draw, self.write ^ 1);
                     } else {
-                        self.draw_colored(&mut pass, vertex_range(draw));
+                        let range = vertex_range(draw);
+                        self.draw_colored(&mut pass, range.start.max(first)..range.end);
                     }
                 }
             } else {
-                self.draw_colored(&mut pass, 0..count);
+                self.draw_colored(&mut pass, first..count);
             }
         }
     }
 
     fn draw_colored(&self, pass: &mut wgpu::RenderPass<'_>, vertices: std::ops::Range<u32>) {
+        if vertices.is_empty() {
+            return;
+        }
         pass.set_pipeline(&self.raster);
         pass.set_bind_group(0, &self.history[self.write ^ 1].raster_input, &[]);
         pass.draw(vertices, 0..1);
@@ -830,10 +843,20 @@ fn target(format: wgpu::TextureFormat) -> Option<wgpu::ColorTargetState> {
     })
 }
 
+fn raster_depth_state() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(wgpu::CompareFunction::Greater),
+        stencil: Default::default(),
+        bias: Default::default(),
+    }
+}
+
 fn pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
-    label: &str,
+    (label, layout): (&str, Option<&wgpu::PipelineLayout>),
     (vertex, fragment): (&str, &str),
     buffers: &[wgpu::VertexBufferLayout<'_>],
     targets: &[Option<wgpu::ColorTargetState>],
@@ -841,7 +864,7 @@ fn pipeline(
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
-        layout: None,
+        layout,
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some(vertex),

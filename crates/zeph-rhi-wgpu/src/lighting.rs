@@ -17,6 +17,7 @@ mod pipeline;
 mod radiance;
 mod ray_shadows;
 mod surface;
+mod terrain;
 mod velocity;
 use bloom::Bloom;
 use composition::{OverlayPipelines, WorldSprites, create_particle, create_world_guide};
@@ -70,6 +71,7 @@ pub(super) struct Lighting {
     local_shadows: Option<LocalShadows>,
     ray_shadows: Option<RayShadows>,
     shade: wgpu::RenderPipeline,
+    terrain_shade: [[Option<wgpu::RenderPipeline>; 3]; 2],
     radiance_shade: [Option<wgpu::RenderPipeline>; 3],
     sky: [Option<wgpu::RenderPipeline>; 2],
     resolve: wgpu::RenderPipeline,
@@ -260,6 +262,7 @@ impl Lighting {
                 local_shadows: None,
                 ray_shadows,
                 shade,
+                terrain_shade: Default::default(),
                 radiance_shade: [None, None, None],
                 sky: [None, None],
                 resolve,

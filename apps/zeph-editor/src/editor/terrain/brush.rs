@@ -11,6 +11,7 @@ use super::super::{
     Editor, PreviewRestart,
     viewport::{render_pixel, viewport_input_available},
 };
+use super::BrushMode;
 use super::adjust::{Adjustment, Kind as AdjustKind};
 
 #[cfg(test)]
@@ -19,6 +20,7 @@ mod tests;
 pub(super) struct Stroke {
     terrain: TerrainSettings,
     brush: TerrainBrush,
+    layer: Option<usize>,
     rect: Rect,
     camera: Option<EditorCamera>,
     pointer: Option<Pos2>,
@@ -30,12 +32,14 @@ impl Stroke {
     fn new(
         terrain: TerrainSettings,
         brush: TerrainBrush,
+        layer: Option<usize>,
         rect: Rect,
         camera: Option<EditorCamera>,
     ) -> Self {
         Self {
             terrain,
             brush,
+            layer,
             rect,
             camera,
             pointer: None,
@@ -63,16 +67,23 @@ impl Stroke {
                 self.brush.center = previous
                     .lerp(point, self.distance_to_stamp / distance)
                     .to_array();
-                self.terrain.sculpt(self.brush)?;
+                self.stamp()?;
                 self.distance_to_stamp += spacing;
             }
             self.distance_to_stamp -= distance;
         } else {
             self.brush.center = point.to_array();
-            self.terrain.sculpt(self.brush)?;
+            self.stamp()?;
             self.distance_to_stamp = spacing;
         }
         Ok(())
+    }
+
+    fn stamp(&mut self) -> Result<()> {
+        match self.layer {
+            Some(layer) => self.terrain.paint(layer, self.brush),
+            None => self.terrain.sculpt(self.brush),
+        }
     }
 }
 
@@ -362,19 +373,34 @@ impl Editor {
             let Some((_, Some([x, _, z]))) = input.hits.first().copied() else {
                 return Ok(());
             };
-            let terrain = self.terrain().context("No terrain to sculpt")?.clone();
-            self.session.begin_transaction()?;
+            let terrain = self.terrain().context("No terrain to edit")?.clone();
+            let layer = if self.terrain_tools.mode == BrushMode::Paint {
+                let Some(layer) = self.terrain_tools.selected_layer(&terrain) else {
+                    return Ok(());
+                };
+                Some(layer)
+            } else {
+                None
+            };
             let mut brush = self.terrain_brush([x, z]);
+            brush.amount = self.terrain_tools.strength();
             if input.lower {
                 brush.amount = -brush.amount.abs();
             }
-            self.terrain_tools.stroke =
-                Some(Stroke::new(terrain, brush, rect, self.editor_camera()));
+            self.session.begin_transaction()?;
+            self.terrain_tools.stroke = Some(Stroke::new(
+                terrain,
+                brush,
+                layer,
+                rect,
+                self.editor_camera(),
+            ));
         }
         let stroke = self.terrain_tools.stroke.as_mut().expect("terrain stroke");
         for (pointer, hit) in input.hits {
             stroke.sample(pointer, hit)?;
         }
+        let painted = stroke.layer.is_some();
         let terrain = stroke.terrain.clone();
         if self.terrain() != Some(&terrain) {
             self.session.preview_transaction([EditCommand::SetTerrain {
@@ -391,10 +417,20 @@ impl Editor {
                 self.clear_recipe_preview();
                 self.recipe_packages.clear_preview();
                 self.terrain_tools.reset_draft();
-                self.status = "Terrain sculpted".into();
+                self.status = if painted {
+                    "Terrain painted"
+                } else {
+                    "Terrain sculpted"
+                }
+                .into();
                 self.error = None;
             } else {
-                self.status = "No terrain heights changed. Check brush radius and strength.".into();
+                self.status = if painted {
+                    "No terrain paint changed. Check the layer, radius and opacity."
+                } else {
+                    "No terrain heights changed. Check brush radius and strength."
+                }
+                .into();
             }
         }
         Ok(())

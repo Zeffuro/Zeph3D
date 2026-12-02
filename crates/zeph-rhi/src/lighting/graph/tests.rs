@@ -56,6 +56,8 @@ fn hdr_input_upload_separates_flat_fetch_from_tone_map_overlay() -> anyhow::Resu
             uniforms,
             environment: None,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };
@@ -132,6 +134,8 @@ fn indexed_hdr_mixed_motion_uploads_flat_history_only_for_shading() -> anyhow::R
             vertices: &flat,
             environment: None,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: Some(VisibilityFrame::new(VisibilityView::new(camera)?, &[])),
     };
@@ -179,6 +183,83 @@ fn indexed_hdr_mixed_motion_uploads_flat_history_only_for_shading() -> anyhow::R
                 .any(|resource| resource.name() == "HDR flat motion vertices")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn indexed_hdr_world_layers_use_a_distinct_plan() -> anyhow::Result<()> {
+    use crate::{
+        AlphaMode, Draw, DrawTexture, LightingFrame, LightingUniforms, TextureSlots, Vertex,
+        VisibilityFrame, VisibilityView,
+    };
+
+    let camera = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j)));
+    let visibility = VisibilityFrame::new(VisibilityView::new(camera)?, &[]);
+    let frame = Frame {
+        clear: [0., 0., 0., 1.],
+        vertices: &[],
+        material_details: &[],
+        material_uvs: &[],
+        draws: &[],
+        lighting: Some(LightingFrame {
+            radiance_3d: None,
+            uniforms: LightingUniforms {
+                camera_matrix: camera,
+                ..LightingUniforms::zeroed()
+            },
+            vertices: &[],
+            environment: None,
+        }),
+        project_surfaces: &[],
+        terrain: None,
+        radiance_2d: None,
+        visibility: Some(visibility),
+    };
+    let mut textures = TextureSlots::default();
+    let draws = [Draw {
+        first_vertex: 0,
+        vertex_count: 3,
+        texture: Some(DrawTexture::WorldCutoutSprite(textures.insert(()))),
+        alpha: AlphaMode::Opaque,
+    }];
+    let vertices = [Vertex::default(); 3];
+    let mixed = Frame {
+        vertices: &vertices,
+        visibility: Some(visibility.with_stream_draws(&draws)),
+        ..frame
+    };
+    let mut indexed = IndexedFrameInputs::default();
+    indexed.shadows.reuse_local_atlas();
+    let plan = |frame, temporal| {
+        lighting_plan_with_visibility(FrameOutput::Color, frame, temporal, indexed, RasterAa::Off)
+    };
+    let indexed_only = plan(frame, None);
+    let with_sprite = plan(mixed, None);
+    assert!(!std::ptr::eq(indexed_only, with_sprite));
+    assert!(std::ptr::eq(with_sprite, plan(mixed, None)));
+    assert!(std::ptr::eq(indexed_only, plan(frame, None)));
+    let graph = with_sprite.graph();
+    let stream = graph
+        .resources()
+        .find(|r| r.name() == "frame vertices")
+        .unwrap()
+        .id();
+    let shade = graph
+        .passes()
+        .iter()
+        .find(|pass| pass.name() == "shade in linear HDR")
+        .unwrap();
+    assert!(shade.reads().contains(&(stream, Usage::Vertex)));
+
+    let temporal = plan(
+        mixed,
+        Some(HdrTemporalInputs::Indexed {
+            upload_history: false,
+        }),
+    );
+    let stages: Vec<_> = temporal.steps().map(|(stage, _)| stage).collect();
+    assert!(stages.contains(&LightingStage::TemporalDepthCopy));
+    assert!(stages.contains(&LightingStage::TemporalLayers));
     Ok(())
 }
 
@@ -305,6 +386,8 @@ fn cached_local_shadow_atlas_is_imported_only_for_sampling() -> anyhow::Result<(
             vertices: &[],
             environment: None,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: Some(VisibilityFrame::new(VisibilityView::new(identity)?, &[])),
     };
@@ -349,6 +432,8 @@ fn opaque_ao_frame(vertices: &[crate::LightingVertex]) -> Frame<'_> {
             vertices,
             environment: None,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     }

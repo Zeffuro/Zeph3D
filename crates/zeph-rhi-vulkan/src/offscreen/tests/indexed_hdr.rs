@@ -78,6 +78,7 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
         local_shadows: Default::default(),
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
+        grade_ranges: Default::default(),
     };
     let extent = Extent {
         width: 120,
@@ -144,6 +145,8 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
                 vertices: &[],
                 uniforms,
             }),
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(view, &mesh, active)),
         };

@@ -1,9 +1,14 @@
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use eframe::egui::{Color32, ColorImage};
 use glam::{DVec2, DVec3};
-use zeph_asset::Mesh;
+use zeph_asset::{AssetId, Mesh, MeshMaterials, MeshVertex, SkinAsset, Texture};
 
 use super::JobProgress;
+
+mod material;
+use material::{Map, Surface};
 
 const SIZE: usize = 144;
 const SAMPLE_SIZE: usize = SIZE * 2;
@@ -12,7 +17,11 @@ const MAX_TRIANGLES: usize = 200_000;
 const MAX_CANDIDATE_SAMPLES: usize = 12_000_000;
 const LIGHT: DVec3 = DVec3::new(-0.36, -0.48, 0.80);
 
-pub(super) fn draw(mesh: &Mesh, progress: &JobProgress) -> Result<Option<ColorImage>> {
+pub(in crate::editor::assets) fn draw(
+    mesh: &Mesh,
+    progress: &JobProgress,
+    external: impl Fn(&AssetId) -> Option<Texture>,
+) -> Result<Option<ColorImage>> {
     progress.check()?;
     let triangle_count = mesh
         .primitives()
@@ -22,12 +31,77 @@ pub(super) fn draw(mesh: &Mesh, progress: &JobProgress) -> Result<Option<ColorIm
     if triangle_count > MAX_TRIANGLES {
         return Ok(None);
     }
+    let table = mesh.imported_materials();
+    let maps = material::maps(table, progress, external)?;
+    draw_triangles(
+        || {
+            mesh.primitives()
+                .iter()
+                .enumerate()
+                .flat_map(|(slot, primitive)| {
+                    surfaces(
+                        &primitive.indices,
+                        move |i| primitive.vertices[i],
+                        table,
+                        &maps,
+                        slot,
+                    )
+                })
+        },
+        progress,
+    )
+}
 
-    let mut indexed = triangles(mesh);
+pub(in crate::editor::assets) fn draw_skin(
+    skin: &SkinAsset,
+    progress: &JobProgress,
+    external: impl Fn(&AssetId) -> Option<Texture>,
+) -> Result<Option<ColorImage>> {
+    progress.check()?;
+    let indices = skin.indices();
+    let count = indices.len() / 3;
+    if count > MAX_TRIANGLES {
+        return Ok(None);
+    }
+    let vertex = |i: usize| skin.vertices()[i].vertex;
+    let Some(skin_surfaces) = skin.surfaces() else {
+        let empty = BTreeMap::new();
+        return draw_triangles(|| surfaces(indices, vertex, None, &empty, 0), progress);
+    };
+    let table = skin_surfaces.materials.as_ref();
+    let maps = material::maps(table, progress, external)?;
+    let map_table = &maps;
+    draw_triangles(
+        || {
+            let mut start = 0;
+            skin_surfaces
+                .primitives
+                .iter()
+                .enumerate()
+                .flat_map(move |(slot, section)| {
+                    let end = start + section.index_count;
+                    let section_indices = &indices[start..end];
+                    start = end;
+                    surfaces(section_indices, vertex, table, map_table, slot)
+                })
+        },
+        progress,
+    )
+}
+
+fn draw_triangles<'a, I>(
+    triangles: impl Fn() -> I,
+    progress: &JobProgress,
+) -> Result<Option<ColorImage>>
+where
+    I: Iterator<Item = Surface<'a>>,
+{
+    progress.check()?;
+    let mut indexed = triangles();
     let Some(first) = indexed.next() else {
         return Ok(None);
     };
-    let origin = position(first[0]);
+    let origin = position(first.corners[0].position);
     let toward_camera = DVec3::new(3.0, 2.2, 4.0).normalize();
     let right = DVec3::Y.cross(toward_camera).normalize();
     let down = right.cross(toward_camera);
@@ -42,7 +116,7 @@ pub(super) fn draw(mesh: &Mesh, progress: &JobProgress) -> Result<Option<ColorIm
         if index.is_multiple_of(256) {
             progress.check()?;
         }
-        for point in triangle.map(project) {
+        for point in triangle.corners.map(|vertex| project(vertex.position)) {
             min = min.min(point.truncate());
             max = max.max(point.truncate());
         }
@@ -55,9 +129,10 @@ pub(super) fn draw(mesh: &Mesh, progress: &JobProgress) -> Result<Option<ColorIm
     let center = (min + max) * 0.5;
 
     let mut raster = Rasterizer::new();
-    for triangle in triangles(mesh) {
+    for triangle in triangles() {
         progress.check()?;
-        if !raster.draw(triangle.map(project), center, scale) {
+        let projected = triangle.corners.map(|vertex| project(vertex.position));
+        if !raster.draw(projected, center, scale, &triangle) {
             return Ok(None);
         }
     }
@@ -69,21 +144,34 @@ fn position(point: [f32; 3]) -> DVec3 {
     DVec3::from_array(point.map(f64::from))
 }
 
-fn triangles(mesh: &Mesh) -> impl Iterator<Item = [[f32; 3]; 3]> + '_ {
-    mesh.primitives().iter().flat_map(|primitive| {
-        primitive
-            .indices
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(move |indices| indices.map(|index| primitive.vertices[index as usize].position))
-    })
+fn surfaces<'a>(
+    indices: &'a [u32],
+    vertex: impl Fn(usize) -> MeshVertex + 'a,
+    table: Option<&'a MeshMaterials>,
+    maps: &'a BTreeMap<AssetId, Map>,
+    section: usize,
+) -> impl Iterator<Item = Surface<'a>> + 'a {
+    let material = table.and_then(|table| {
+        table.primitive_materials[section].map(|slot| &table.materials[usize::from(slot)])
+    });
+    let map = material
+        .and_then(|material| material.base_color_texture.as_ref())
+        .and_then(|id| maps.get(id));
+    indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(move |indices| Surface {
+            corners: indices.map(|index| vertex(index as usize)),
+            material,
+            map,
+        })
 }
 
 struct Rasterizer {
     remaining: usize,
     depths: Vec<f64>,
-    shades: Vec<u8>,
+    colors: Vec<[u8; 4]>,
 }
 
 impl Rasterizer {
@@ -91,11 +179,17 @@ impl Rasterizer {
         Self {
             remaining: MAX_CANDIDATE_SAMPLES,
             depths: vec![f64::NEG_INFINITY; SAMPLE_SIZE * SAMPLE_SIZE],
-            shades: vec![0; SAMPLE_SIZE * SAMPLE_SIZE],
+            colors: vec![[0; 4]; SAMPLE_SIZE * SAMPLE_SIZE],
         }
     }
 
-    fn draw(&mut self, triangle: [DVec3; 3], center: DVec2, scale: f64) -> bool {
+    fn draw(
+        &mut self,
+        triangle: [DVec3; 3],
+        center: DVec2,
+        scale: f64,
+        surface: &Surface<'_>,
+    ) -> bool {
         let [a, b, c] = triangle.map(|point| {
             (point.truncate() - center) * scale + DVec2::splat(SAMPLE_SIZE as f64 * 0.5)
         });
@@ -129,9 +223,11 @@ impl Rasterizer {
                         + wa * (triangle[0].z - triangle[2].z)
                         + wb * (triangle[1].z - triangle[2].z);
                     let index = y * SAMPLE_SIZE + x;
-                    if depth > self.depths[index] {
+                    if depth > self.depths[index]
+                        && let Some(color) = surface.color([wa, wb, wc], shade)
+                    {
                         self.depths[index] = depth;
-                        self.shades[index] = shade;
+                        self.colors[index] = color;
                     }
                 }
             }
@@ -140,7 +236,7 @@ impl Rasterizer {
     }
 
     fn finish(self) -> Option<ColorImage> {
-        if self.shades.iter().all(|&shade| shade == 0) {
+        if self.colors.iter().all(|color| color[3] == 0) {
             return None;
         }
 
@@ -149,15 +245,20 @@ impl Rasterizer {
             for x in 0..SIZE {
                 let i = y * 2 * SAMPLE_SIZE + x * 2;
                 let samples = [
-                    self.shades[i],
-                    self.shades[i + 1],
-                    self.shades[i + SAMPLE_SIZE],
-                    self.shades[i + SAMPLE_SIZE + 1],
+                    self.colors[i],
+                    self.colors[i + 1],
+                    self.colors[i + SAMPLE_SIZE],
+                    self.colors[i + SAMPLE_SIZE + 1],
                 ];
-                let gray = ((samples.into_iter().map(u16::from).sum::<u16>() + 2) / 4) as u8;
-                let covered = samples.into_iter().filter(|&shade| shade != 0).count();
-                let alpha = ((covered * 255 + 2) / 4) as u8;
-                pixels.push(Color32::from_rgba_premultiplied(gray, gray, gray, alpha));
+                let [r, g, b, a] = std::array::from_fn(|channel| {
+                    ((samples
+                        .iter()
+                        .map(|sample| u16::from(sample[channel]))
+                        .sum::<u16>()
+                        + 2)
+                        / 4) as u8
+                });
+                pixels.push(Color32::from_rgba_premultiplied(r, g, b, a));
             }
         }
         Some(ColorImage::new([SIZE, SIZE], pixels))
@@ -168,6 +269,19 @@ impl Rasterizer {
 mod tests {
     use super::*;
     use zeph_asset::{MeshPrimitive, MeshVertex};
+
+    fn neutral() -> Surface<'static> {
+        Surface {
+            corners: [MeshVertex {
+                position: [0.0; 3],
+                normal: [0.0; 3],
+                uv: [0.0; 2],
+                color: [1.0; 4],
+            }; 3],
+            material: None,
+            map: None,
+        }
+    }
 
     fn mesh(points: &[[f32; 3]], indices: Vec<u32>) -> Mesh {
         Mesh::new(vec![MeshPrimitive {
@@ -198,12 +312,14 @@ mod tests {
             let with_unused_vertex = mesh(&points, vec![0, 1, 2]);
             let without_unused_vertex = mesh(&points[..3], vec![0, 2, 1]);
             let progress = JobProgress::default();
-            let image = draw(&with_unused_vertex, &progress).unwrap().unwrap();
+            let image = draw(&with_unused_vertex, &progress, |_| None)
+                .unwrap()
+                .unwrap();
             assert_eq!(image.size, [SIZE, SIZE]);
             assert_eq!(image.pixels[0], Color32::TRANSPARENT);
             assert!(image.pixels.iter().filter(|color| color.a() == 255).count() > 1_000);
             assert_eq!(
-                draw(&without_unused_vertex, &progress).unwrap(),
+                draw(&without_unused_vertex, &progress, |_| None).unwrap(),
                 Some(image)
             );
         }
@@ -221,7 +337,7 @@ mod tests {
         let render = |triangles: &[[DVec3; 3]]| {
             let mut raster = Rasterizer::new();
             for &triangle in triangles {
-                assert!(raster.draw(triangle, DVec2::ZERO, 1.0));
+                assert!(raster.draw(triangle, DVec2::ZERO, 1.0, &neutral()));
             }
             raster.finish().unwrap()
         };
@@ -236,17 +352,17 @@ mod tests {
         let point = [[0.0; 3]];
         let progress = JobProgress::default();
         assert!(
-            draw(&mesh(&point, vec![0; 3]), &progress)
+            draw(&mesh(&point, vec![0; 3]), &progress, |_| None)
                 .unwrap()
                 .is_none()
         );
         let over_limit = mesh(&point, vec![0; (MAX_TRIANGLES + 1) * 3]);
-        assert!(draw(&over_limit, &progress).unwrap().is_none());
+        assert!(draw(&over_limit, &progress, |_| None).unwrap().is_none());
 
         let mut raster = Rasterizer::new();
         raster.remaining = 15;
         let triangle = [DVec3::ZERO, DVec3::X * 4.0, DVec3::Y * 4.0];
-        assert!(!raster.draw(triangle, DVec2::ZERO, 1.0));
+        assert!(!raster.draw(triangle, DVec2::ZERO, 1.0, &neutral()));
         assert!(raster.finish().is_none());
     }
 }

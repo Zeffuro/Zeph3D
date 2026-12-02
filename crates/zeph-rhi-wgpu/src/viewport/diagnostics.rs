@@ -177,12 +177,12 @@ impl ViewportSubmission {
         let local_shadow_faces = frame
             .lighting
             .map_or(0, |lighting| lighting.local_shadow_face_count());
-        let indexed_overlay = if frame.visibility.is_some()
+        let indexed_stream = if frame.visibility.is_some()
             && frame
                 .lighting
-                .is_some_and(|lighting| lighting.shows_overlay())
+                .is_none_or(|lighting| lighting.shows_overlay())
         {
-            frame.hdr_composition_draws()
+            frame.stream_draws()
         } else {
             &[]
         };
@@ -281,13 +281,13 @@ impl ViewportSubmission {
                         + shadow_draws
                         + camera_draws
                         + blend_runs
-                        + indexed_overlay.len(),
+                        + indexed_stream.len(),
                     direct_visibility_indices.map(|indices| {
                         3 * fullscreen_passes
                             + camera_passes * indices
                             + shadows.instances * solid_vertices
                             + blend_indices
-                            + if indexed_overlay.is_empty() {
+                            + if indexed_stream.is_empty() {
                                 0
                             } else {
                                 frame.vertices.len()
@@ -327,12 +327,19 @@ impl ViewportSubmission {
                     .count()
             };
             if gpu_visibility {
-                (passes, indexed_draws + overlay_draws + blend_runs, None)
+                (
+                    passes,
+                    indexed_draws + indexed_stream.len() + overlay_draws + blend_runs,
+                    None,
+                )
             } else if let Some(indices) = direct_visibility_indices {
                 (
                     passes,
-                    usize::from(indices > 0) * indexed_draws + overlay_draws + blend_runs,
-                    Some(indices + 3 * overlay_draws + blend_indices),
+                    usize::from(indices > 0) * indexed_draws
+                        + indexed_stream.len()
+                        + overlay_draws
+                        + blend_runs,
+                    Some(indices + frame.vertices.len() + 3 * overlay_draws + blend_indices),
                 )
             } else {
                 (
@@ -350,7 +357,7 @@ impl ViewportSubmission {
             direct_visibility_indices != Some(0)
                 && !(indexed_blend_work.is_some() && draw.alpha == AlphaMode::Blend)
         });
-        for draw in world_draws.chain(indexed_overlay) {
+        for draw in world_draws.chain(indexed_stream) {
             textured_draw_calls += usize::from(draw.raster_texture().is_some());
             match draw.alpha {
                 AlphaMode::Opaque => {}

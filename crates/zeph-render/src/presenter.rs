@@ -13,6 +13,8 @@ use crate::{
     camera::Camera,
     character::CharacterScene,
     navigation::NavigationScene,
+    physics_2d::PhysicsScene2d,
+    physics_3d::{RigidBodies3d, StandalonePhysics3d},
     picking::{AuthoredGeometry, AuthoredPickFrame, ViewportProjection},
     runtime_ui::RuntimeUi,
     scene_lighting::{LightingOverrides, PreparedLighting},
@@ -30,11 +32,16 @@ mod mesh_lod;
 mod motion;
 mod navigation;
 mod particles;
+mod project_shader;
 mod skinning;
 mod submit;
+mod visual_pointer;
 pub(crate) use submit::{SurfaceKind, SurfaceRange};
 #[cfg(all(test, feature = "luau"))]
 mod scripted_shot_tests;
+
+#[cfg(test)]
+mod character_fit_tests;
 mod world;
 pub use decals::DecalReport;
 use decals::DecalScene;
@@ -77,6 +84,7 @@ enum FramePose {
 
 pub struct SceneRenderer {
     scene: usize,
+    collision_layers: Vec<crate::CollisionLayer>,
     motion_source: OnceLock<u64>,
     runtime: Option<Runtime>,
     script_action_input: bool,
@@ -84,12 +92,14 @@ pub struct SceneRenderer {
     surfaces: MeshSurfaces,
     mesh_lod_samples: Vec<mesh_lod::Sample>,
     draws: Vec<Draw>,
-    overlay_draws: Vec<Draw>,
+    indexed_stream_draws: Vec<Draw>,
     radiance_2d_blocks: Vec<zeph_rhi::radiance_2d::Block>,
     elapsed: Duration,
+    pending_simulation_ticks: u128,
     sampled_current_pose: bool,
     frame_update_time: Option<Duration>,
     camera: Camera,
+    play_camera_heading: Option<world::PlayCameraHeading>,
     projection_capture: Option<ProjectionCapture>,
     pick_geometry: Option<HybridPickFrame>,
     pick_sprite_texture: Option<std::sync::Arc<hybrid::SpriteTexture>>,
@@ -98,6 +108,9 @@ pub struct SceneRenderer {
     collider_debug: bool,
     skinning: Option<SkinnedDraw>,
     entity_skins: EntitySkins,
+    animation_machines: bool,
+    behavior_machines: bool,
+    behavior_visual_pointer: bool,
     avatar: Option<Avatar>,
     animation_events: Option<Box<crate::skinned::EventTrack>>,
     lighting: Option<PreparedLighting>,
@@ -111,6 +124,9 @@ pub struct SceneRenderer {
     visibility_view: Option<(materials::View, Extent)>,
     input_workshop: Option<crate::input_workshop::Workshop>,
     character: Option<Box<CharacterScene>>,
+    physics_2d: Option<Box<PhysicsScene2d>>,
+    standalone_physics_3d: Option<Box<StandalonePhysics3d>>,
+    spatial_motors: Option<Box<crate::spatial_motors::SpatialMotors>>,
     navigation: Option<Box<NavigationScene>>,
     board_view: Option<Box<navigation::BoardView>>,
     board_projection: Option<ViewportProjection>,
@@ -169,11 +185,17 @@ impl SceneRenderer {
             authored: authored_geometry,
             hidden,
             character,
+            physics_2d,
+            standalone_physics_3d,
+            spatial_motors,
             navigation,
             board_view,
             duel,
             mut surfaces,
-            entity_skins,
+            mut entity_skins,
+            animation_machines,
+            behavior_machines,
+            behavior_visual_pointer,
             particles,
         } = if matches!(
             geometry,
@@ -189,8 +211,24 @@ impl SceneRenderer {
             world::build(definition, project, entities, play)?
         };
         if let Some((runtime, geometry)) = runtime.as_mut().zip(authored_geometry.as_ref()) {
-            world::attach_camera_tracking(definition, runtime, geometry, entities)?;
+            world::attach_camera_tracking(
+                definition,
+                runtime,
+                geometry,
+                entities,
+                project.collision_layers(),
+            )?;
         }
+        let play_camera_heading = match &authored_geometry {
+            Some(geometry)
+                if character
+                    .as_ref()
+                    .is_some_and(|actor| actor.uses_camera_yaw()) =>
+            {
+                world::PlayCameraHeading::new(definition, geometry)?
+            }
+            _ => None,
+        };
         if play && runtime.is_none() && !project.game_variables().is_empty() {
             let mut state = zeph_scene::Runtime::default();
             state.set_scoped_gameplay_values(Default::default(), project.game_variables())?;
@@ -296,18 +334,25 @@ impl SceneRenderer {
             && let Some(runtime) = &mut runtime
         {
             let foliage = authored_indexed::scene_foliage(entities);
+            let rotating = if play {
+                entities.changing_mesh_bases()?
+            } else {
+                Default::default()
+            };
             {
                 zeph_profile::scope!("Extract initial indexed pose");
                 runtime.advance_current_pose(Duration::ZERO)?;
             }
             runtime.with_render_world(|world| {
                 let static_world;
-                let instances = if avatar.is_some() {
+                let instances = if avatar.is_some() || !surfaces.sprites.is_empty() {
                     static_world = world
                         .instances()
                         .iter()
                         .copied()
-                        .filter(|instance| instance.visual != Visual::Skinned)
+                        .filter(|instance| {
+                            !matches!(instance.visual, Visual::Skinned | Visual::Sprite(_))
+                        })
                         .collect::<Vec<_>>();
                     static_world.as_slice()
                 } else {
@@ -315,10 +360,16 @@ impl SceneRenderer {
                 };
                 (!instances.is_empty())
                     .then(|| {
-                        let mut batch = authored_indexed::AuthoredIndexed::new(
+                        let skin_input = authored_indexed::SkinInput {
+                            sampler: &mut entity_skins,
+                            sampled_seconds: world.sample_seconds(),
+                            cursor_seconds: 0.0,
+                            character: character.as_deref(),
+                        };
+                        let mut batch = authored_indexed::AuthoredIndexed::with_skins(
                             project,
                             &surfaces.materials,
-                            instances,
+                            (instances, Some(skin_input)),
                             definition.source_mesh_coordinates,
                             if allows_indexed_translation {
                                 authored_indexed::GeometryReuse::Retain(previous)
@@ -333,9 +384,16 @@ impl SceneRenderer {
                                     .copied()
                                     .unwrap_or_default()
                             },
+                            |entity| {
+                                !rotating.is_empty()
+                                    && authored_geometry
+                                        .as_ref()
+                                        .and_then(|geometry| geometry.name(entity))
+                                        .is_some_and(|id| rotating.contains(id))
+                            },
                         )?;
-                        if play {
-                            batch.prepare_script_motion(
+                        if play || batch.has_skins() {
+                            batch.prepare_runtime_motion(
                                 entities,
                                 authored_geometry.as_ref().expect("authored entities"),
                             )?;
@@ -359,6 +417,10 @@ impl SceneRenderer {
         if let Some(batch) = &mut authored_indexed {
             batch.set_camera_distance_filter(settings.foliage_density.value.uses_distance_filter());
         }
+        let allows_indexed_translation = allows_indexed_translation
+            && authored_indexed
+                .as_ref()
+                .is_none_or(|batch| !batch.has_skins());
         let mut lighting = if let Geometry::HdrLighting(scene) = geometry {
             Some(PreparedLighting::new(project, scene, definition.style)?)
         } else {
@@ -424,6 +486,7 @@ impl SceneRenderer {
         }
         Ok(Self {
             scene,
+            collision_layers: project.collision_layers().to_vec(),
             motion_source: OnceLock::new(),
             runtime,
             script_action_input,
@@ -432,12 +495,14 @@ impl SceneRenderer {
             mesh_lod_samples: Vec::new(),
             decals,
             draws: Vec::new(),
-            overlay_draws: Vec::new(),
+            indexed_stream_draws: Vec::new(),
             radiance_2d_blocks: Vec::new(),
             elapsed: Duration::ZERO,
             sampled_current_pose: false,
+            pending_simulation_ticks: 0,
             frame_update_time: None,
             camera,
+            play_camera_heading,
             projection_capture: None,
             pick_geometry: None,
             pick_sprite_texture: match geometry {
@@ -449,6 +514,9 @@ impl SceneRenderer {
             collider_debug: false,
             skinning,
             entity_skins,
+            animation_machines,
+            behavior_machines,
+            behavior_visual_pointer,
             avatar,
             animation_events,
             lighting,
@@ -465,6 +533,9 @@ impl SceneRenderer {
             visibility_view: None,
             input_workshop: matches!(geometry, Geometry::InputWorkshop {}).then(Default::default),
             character,
+            physics_2d,
+            standalone_physics_3d,
+            spatial_motors,
             navigation,
             board_view,
             board_projection: None,
@@ -611,12 +682,25 @@ impl SceneRenderer {
         if self.has_duel() {
             return self.apply_player_inputs([actions, &zeph_input::PlayerActions::default()]);
         }
+        if self.animation_machines
+            && let Some(runtime) = &mut self.runtime
+        {
+            runtime
+                .set_fixed_gameplay_input::<crate::animation_machine_runtime::AnimationMachines>(
+                    actions,
+                );
+        }
+        if self.behavior_machines
+            && let Some(runtime) = &mut self.runtime
+        {
+            runtime.set_fixed_gameplay_input::<crate::behavior_machine_runtime::BehaviorMachines>(
+                actions,
+            );
+        }
         if let Some(workshop) = &mut self.input_workshop {
             workshop.step(actions);
         }
-        if let Some((character, runtime)) = self.character.as_mut().zip(self.runtime.as_mut()) {
-            character.step(actions, runtime)?;
-        }
+        self.step_actor_motion(actions)?;
         self.step_navigation(actions)
     }
 
@@ -632,6 +716,47 @@ impl SceneRenderer {
 
     pub fn character_snapshot(&self) -> Option<crate::CharacterSnapshot<'_>> {
         self.character.as_deref().map(CharacterScene::snapshot)
+    }
+
+    pub fn physics_2d_snapshot(&self) -> Option<crate::PhysicsSnapshot2d<'_>> {
+        self.physics_2d.as_deref().map(PhysicsScene2d::snapshot)
+    }
+
+    pub fn rigid_bodies_3d_report(&self) -> Option<Vec<crate::RigidBodySnapshot3d<'_>>> {
+        let (bodies, world) = self.rigid_bodies_3d()?;
+        Some(bodies.snapshots(world))
+    }
+
+    pub fn rigid_body_3d_snapshot(&self, entity: &str) -> Option<crate::RigidBodySnapshot3d<'_>> {
+        let (bodies, world) = self.rigid_bodies_3d()?;
+        bodies.snapshot(world, entity)
+    }
+
+    fn rigid_bodies_3d(&self) -> Option<(&RigidBodies3d, &zeph_physics::PhysicsWorld3d)> {
+        if let Some(character) = &self.character {
+            return Some((
+                character.rigid_bodies.as_ref()?,
+                character.collision_world(),
+            ));
+        }
+        let physics = self.standalone_physics_3d.as_ref()?;
+        Some((physics.rigid_bodies.as_ref()?, &physics.world))
+    }
+
+    fn has_rigid_bodies_3d(&self) -> bool {
+        self.rigid_bodies_3d().is_some()
+    }
+
+    pub fn spatial_motor_snapshots(&self) -> Option<Vec<crate::SpatialMotorSnapshot<'_>>> {
+        self.spatial_motors
+            .as_deref()
+            .map(crate::spatial_motors::SpatialMotors::snapshots)
+    }
+
+    pub fn has_movement_2d(&self) -> bool {
+        self.physics_2d
+            .as_deref()
+            .is_some_and(PhysicsScene2d::has_movement)
     }
 
     pub fn character_respawns(&self) -> Option<u64> {
@@ -662,7 +787,7 @@ impl SceneRenderer {
         }
         self.camera.projection = match self.camera.projection {
             Projection::Perspective => Projection::Isometric,
-            Projection::Isometric => Projection::Perspective,
+            Projection::Isometric | Projection::Orthographic => Projection::Perspective,
         };
     }
 
@@ -744,15 +869,13 @@ impl SceneRenderer {
     pub fn authored_pick_frame(&self, extent: Extent) -> Option<AuthoredPickFrame<'_>> {
         let authored = self.authored_geometry.as_ref()?;
         if let Some(batch) = &self.authored_indexed {
-            return authored.indexed_frame(extent, batch, &self.lighting.as_ref()?.vertices);
+            let flat = self
+                .lighting
+                .as_ref()
+                .map_or(&[][..], |lighting| lighting.vertices.as_slice());
+            return authored.indexed_frame(extent, batch, flat, &self.vertices);
         }
-        let lighting = self.lighting.as_ref().map(|lighting| {
-            (
-                lighting.vertices.as_slice(),
-                lighting.material_mesh.vertices.as_slice(),
-            )
-        });
-        authored.frame(extent, &self.vertices, lighting)
+        authored.frame(extent, &self.vertices, self.lighting.as_ref())
     }
 
     pub fn terrain_hit(&self, extent: Extent, cursor: [f64; 2]) -> Option<[f32; 3]> {
@@ -948,6 +1071,7 @@ impl SceneRenderer {
         self.vertices.clear();
         self.mesh_lod_samples.clear();
         self.surfaces.frame.clear();
+        self.surfaces.sync_script_outlines(self.runtime.as_mut());
         self.pick_geometry = None;
         self.terrain_pick = None;
         self.board_projection = None;
@@ -1061,6 +1185,7 @@ impl SceneRenderer {
                     .as_ref()
                     .is_none_or(|particles| !particles.has_emitters())
                 && scene.texture_id().is_none()
+                && self.surfaces.sprites.is_empty()
                 && matches!(
                     scene.geometry,
                     Geometry::Cube { .. }
@@ -1070,7 +1195,7 @@ impl SceneRenderer {
                         | Geometry::Skinned(_)
                         | Geometry::Entities(_)
                 ) {
-                motion
+                motion.as_deref_mut()
             } else {
                 None
             };
@@ -1213,6 +1338,17 @@ impl SceneRenderer {
                                     ),
                                 )?;
                             }
+                            Visual::Sprite(index)
+                                if matches!(scene.geometry, Geometry::Entities(_)) =>
+                            {
+                                self.surfaces.append_sprite(
+                                    index as usize,
+                                    instance,
+                                    view,
+                                    runtime,
+                                    &mut self.vertices,
+                                )?;
+                            }
                             Visual::Sprite(_) => {}
                             Visual::Collider(index) => match &scene.geometry {
                                 Geometry::Physics2d(definition) => colliders::draw_2d(
@@ -1239,6 +1375,17 @@ impl SceneRenderer {
                             && start < self.vertices.len()
                         {
                             authored.append(instance.entity, start..self.vertices.len());
+                        }
+                        if !self.surfaces.project_shaders.is_empty()
+                            && view.style == crate::ViewStyle::Standard
+                            && start < self.vertices.len()
+                        {
+                            self.surfaces.project_shaders.record(
+                                project,
+                                instance.entity,
+                                start..self.vertices.len(),
+                                &mut self.surfaces.frame.project_shaders,
+                            );
                         }
                         if let Some(decals) = &mut self.decals {
                             decals.record(zeph_scene::DrawInstance {
@@ -1336,8 +1483,9 @@ impl SceneRenderer {
                 &mut self.vertices,
             );
         }
-        let screen_overlay_start = self.runtime_ui.as_ref().map(|_| self.vertices.len() as u32);
-        let textured_start = if let Some(ui) = &mut self.runtime_ui {
+        let outline_start = self.vertices.len();
+        let mut screen_overlay_start = self.runtime_ui.as_ref().map(|_| outline_start as u32);
+        let mut textured_start = if let Some(ui) = &mut self.runtime_ui {
             if extent.has_area() {
                 gameplay_draw::update_hud(
                     ui,
@@ -1356,6 +1504,49 @@ impl SceneRenderer {
         } else {
             self.vertices.len()
         };
+        if extent.has_area()
+            && self.surfaces.has_outlines()
+            && let Some(runtime) = &self.runtime
+        {
+            let mut ranges = Vec::new();
+            let camera = (view(), extent);
+            let added = runtime.with_render_world(|world| {
+                self.surfaces.insert_outlines(
+                    project,
+                    (runtime, world.instances()),
+                    camera,
+                    None,
+                    (&mut self.vertices, &mut ranges, outline_start),
+                    |instance, outline, vertices| {
+                        skinning::outline::append(
+                            &mut self.entity_skins,
+                            instance,
+                            (
+                                world.sample_seconds(),
+                                elapsed.as_secs_f64(),
+                                self.character.as_deref(),
+                            ),
+                            camera,
+                            outline,
+                            vertices,
+                        )
+                    },
+                )
+            })?;
+            self.surfaces.frame.ranges.extend(ranges);
+            if let Some(start) = &mut screen_overlay_start {
+                *start += added as u32;
+            }
+            if textured_start >= outline_start {
+                textured_start += added;
+            }
+            if MOTION && let Some(history) = &mut motion {
+                history.record_unpaired(
+                    outline_start,
+                    &self.vertices[outline_start..outline_start + added],
+                );
+            }
+        }
         ensure!(
             self.vertices.len() <= zeph_rhi::MAX_VERTICES,
             "scene exceeds the vertex submission limit"
@@ -1438,11 +1629,19 @@ impl SceneRenderer {
             guide_end: None,
             materials: surface_data.map_or(&self.surfaces.materials, |(materials, _)| materials),
             decal_textures: self.decals.as_deref().map_or(&[], DecalScene::textures),
+            entity_sprites: &self.surfaces.sprites,
             surface_ranges: surface_data.map_or(&self.surfaces.frame.ranges, |(_, ranges)| ranges),
+            project_shaders: &self.surfaces.frame.project_shaders,
             blend_order: &self.surfaces.frame.blend_order,
             draws: &mut self.draws,
-            indexed_overlay_draws: None,
+            indexed_stream_draws: None,
+            indexed_sprite_ranges: &[],
             lighting,
+            terrain: self
+                .terrain
+                .as_ref()
+                .filter(|_| extent.has_area())
+                .and_then(TerrainMesh::surface),
             radiance_2d,
             environment_asset,
             visibility,

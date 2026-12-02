@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod ascii_test;
 mod basic;
+mod project_surface;
 
 use std::rc::Rc;
 
@@ -24,6 +25,7 @@ use crate::{
     radiance_2d::Radiance2d,
     screen_overlay::AsciiOverlay,
     target::{Destination, DrawTarget},
+    terrain::TerrainBindings,
     texture::{Texture, TextureBindings},
     visibility::IndexedVisibility,
     wsi::WsiSubmission,
@@ -84,6 +86,8 @@ pub(crate) struct Commands {
     material_details: Option<HostBuffer>,
     material_uvs: Option<HostBuffer>,
     draw_descriptors: DrawDescriptors,
+    project_surfaces: project_surface::Pipelines,
+    terrain: Option<TerrainBindings>,
     visibility: IndexedVisibility,
     mesh_staging: Option<HostBuffer>,
     oit: OitCache,
@@ -116,6 +120,8 @@ impl Commands {
             material_details: None,
             material_uvs: None,
             draw_descriptors: DrawDescriptors::default(),
+            project_surfaces: Default::default(),
+            terrain: None,
             visibility: IndexedVisibility::default(),
             mesh_staging: None,
             oit: OitCache::default(),
@@ -164,6 +170,9 @@ impl Commands {
     pub fn retire_texture(&mut self, texture: TextureHandle) -> Result<()> {
         self.wait()?;
         self.draw_descriptors.remove(texture);
+        if let Some(terrain) = &mut self.terrain {
+            terrain.retire_texture(texture);
+        }
         Ok(())
     }
 
@@ -226,7 +235,26 @@ impl Commands {
         mut lighting: Option<&mut Lighting>,
     ) -> Result<()> {
         debug_assert!(matches!(self.submission, Submission::Idle));
+        let terrain = if let Some(paint) = frame.terrain {
+            if self.terrain.is_none() {
+                self.terrain = Some(TerrainBindings::new(&self.gpu, bindings)?);
+            }
+            let terrain = self.terrain.as_mut().expect("allocated terrain bindings");
+            let set = terrain.prepare(paint, textures)?;
+            Some((terrain.layout(), set))
+        } else {
+            None
+        };
         let anti_aliasing = target.pipelines.anti_aliasing();
+        if !frame.project_surfaces.is_empty() {
+            self.project_surfaces.prepare(
+                &self.gpu,
+                target.format.format,
+                anti_aliasing,
+                bindings.layout,
+                frame,
+            )?;
+        }
         if anti_aliasing == AntiAliasing::Fxaa {
             if self.fxaa.as_ref().is_some_and(|fxaa| !fxaa.matches(target)) {
                 self.fxaa = None;
@@ -237,10 +265,7 @@ impl Commands {
         } else {
             self.fxaa = None;
         }
-        let requested = frame
-            .visibility
-            .as_ref()
-            .map_or(IndexedTransparency::Sorted, |batch| batch.transparency());
+        let requested = frame.indexed_transparency();
         if requested == IndexedTransparency::Sorted {
             self.oit.release_targets();
         }
@@ -291,7 +316,7 @@ impl Commands {
         self.timed_ascii = target.ascii.is_some();
         if let Some(output) = target.ascii {
             let mut draws = frame
-                .hdr_composition_draws()
+                .stream_draws()
                 .iter()
                 .copied()
                 .filter(|draw| {
@@ -340,6 +365,13 @@ impl Commands {
                 aa,
             );
             lighting.prepare_effects(frame_lighting, plan)?;
+            if let Some((layout, _)) = terrain {
+                lighting.prepare_terrain(
+                    layout,
+                    frame_lighting.uses_ao(),
+                    plan.uses_radiance_3d(),
+                )?;
+            }
             let kinds = lighting.prepare_draws(
                 frame,
                 textures,
@@ -347,13 +379,9 @@ impl Commands {
                 indexed_blend,
                 self.timed_ascii,
             )?;
-            if kinds.filtered_overlays {
-                self.draw_descriptors.prepare_filtered_overlays(
-                    &self.gpu,
-                    bindings,
-                    textures,
-                    frame.hdr_composition_draws(),
-                )?;
+            if kinds.custom_sprite_sampling {
+                self.draw_descriptors
+                    .prepare_hdr_sprites(&self.gpu, bindings, textures, frame)?;
             }
             let inputs = plan.inputs();
             lighting.upload_inputs(frame_lighting, target.format, inputs)?;
@@ -379,8 +407,9 @@ impl Commands {
                             .handle(),
                     ]
                 }),
+                terrain: terrain.map(|(_, set)| set),
                 textures,
-                filtered_overlays: self.draw_descriptors.prepared_sets(),
+                draw_descriptors: &self.draw_descriptors,
                 ascii_overlay: self.ascii_overlay.as_ref(),
                 kinds,
                 indexed: frame.visibility.as_ref().map(|_| &self.visibility),
@@ -399,12 +428,19 @@ impl Commands {
             lighting.on_submit(plan);
         } else {
             self.draw_descriptors
-                .prepare(&self.gpu, bindings, textures, frame.draws)?;
+                .prepare(&self.gpu, bindings, textures, frame)?;
             self.timed_passes = 1;
             self.surface_uses_bloom_slot = false;
             self.local_shadow_timed = false;
             let plan =
                 raster_plan_with_visibility(frame, target.frame_output(), visibility_inputs, aa);
+            target
+                .pipelines
+                .prepare_draws(frame.stream_draws(), bindings)?;
+            if let Some((layout, _)) = terrain {
+                target.pipelines.prepare_terrain(layout)?;
+            }
+            self.prepare_vertices(frame, plan.streams())?;
             let indexed = if let Some(batch) = &frame.visibility {
                 self.visibility.draw(
                     &batch.view,
@@ -414,8 +450,6 @@ impl Commands {
                     weighted,
                 )?
             } else {
-                target.pipelines.prepare_draws(frame.draws, bindings)?;
-                self.prepare_vertices(frame, plan.streams())?;
                 None
             };
             let cascade_groups = if let Some(lighting) = frame.radiance_2d {

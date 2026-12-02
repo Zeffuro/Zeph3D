@@ -7,12 +7,14 @@ mod lighting_material;
 mod mesh_upload;
 mod motion_graph;
 mod presentation;
+pub mod project_surface;
 pub mod radiance_2d;
 pub mod radiance_3d;
 pub mod radiance_geometry;
 pub mod render_bench;
 mod slots;
 mod temporal;
+mod terrain;
 mod texture;
 mod texture_bindings;
 mod visibility;
@@ -27,6 +29,10 @@ pub use buffer::{
 };
 pub use frame_streams::{VertexStream, VertexStreams};
 pub use latency::{LatencyInput, ReflexMode, ReflexReport};
+pub use terrain::{
+    HDR_TERRAIN_SHADER, HDR_TERRAIN_SURFACE_SHADER, MAX_TERRAIN_PAINT_AXIS,
+    STANDARD_TERRAIN_SAMPLING_SHADER, STANDARD_TERRAIN_SHADER, TerrainPaint, TerrainPaintUniforms,
+};
 mod visibility_inputs;
 pub use lighting::{
     AoUniform, ENVIRONMENT_BRDF_SIZE, ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS,
@@ -89,8 +95,10 @@ pub const MATERIAL_SHADER: &str = SHADER;
 pub const PARTICLE_SHADER: &str = include_str!("../shaders/composition/particle.wgsl");
 pub const HDR_WORLD_GUIDE_SHADER: &str =
     include_str!("../shaders/composition/hdr_world_guide.wgsl");
-pub const HDR_WORLD_SPRITE_SHADER: &str =
-    include_str!("../shaders/composition/hdr_world_sprite.wgsl");
+pub const HDR_WORLD_SPRITE_SHADER: &str = concat!(
+    include_str!("../shaders/composition/sprite_outline.wgsl"),
+    include_str!("../shaders/composition/hdr_world_sprite.wgsl")
+);
 pub const FXAA_SHADER: &str = include_str!("../shaders/post_process/fxaa.wgsl");
 pub const VISIBILITY_MATERIAL_SHADER: &str = concat!(
     include_str!("../shaders/visibility/input.wgsl"),
@@ -112,6 +120,7 @@ pub const INDEXED_OIT_RESOLVE_MSAA_WGSL: &str = concat!(
 );
 pub const TEXTURE_SHADER: &str = concat!(
     include_str!("../shaders/composition/glyph_outline.wgsl"),
+    include_str!("../shaders/composition/sprite_outline.wgsl"),
     include_str!("../shaders/geometry/texture.wgsl")
 );
 const ALBEDO: (&str, u32, u32) = texture_bindings::SLOTS[0];
@@ -151,6 +160,8 @@ pub struct Vertex {
 
 /// Marks UI glyph effects in the overlay vertex's view_metallic.w lane.
 pub const UI_TEXT_EFFECT: f32 = 2.0;
+/// Marks an outline quad with radius and pixel snapping in normal_roughness.xy and UV bounds in view_metallic.
+pub const SPRITE_OUTLINE: f32 = -2.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -190,10 +201,13 @@ pub struct Frame<'a> {
     /// In HDR frames the two material attribute arrays cover the world-material prefix.
     pub material_details: &'a [MaterialDetailVertex],
     pub material_uvs: &'a [MaterialUvVertex],
+    /// Indexed material ranges when visibility is present, otherwise streamed vertex ranges.
     pub draws: &'a [Draw],
     pub lighting: Option<LightingFrame<'a>>,
     pub visibility: Option<VisibilityFrame<'a>>,
     pub radiance_2d: Option<radiance_2d::Lighting<'a>>,
+    pub terrain: Option<TerrainPaint<'a>>,
+    pub project_surfaces: &'a [project_surface::SurfaceDraw<'a>],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,12 +243,27 @@ impl AlphaMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HdrWorldSpriteMode {
+    Opaque,
+    Blend,
+    Cutout,
+}
+
+impl HdrWorldSpriteMode {
+    pub const ALL: [Self; 3] = [Self::Opaque, Self::Blend, Self::Cutout];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawTexture {
     /// An untextured, depth-tested guide in the linear HDR scene.
     WorldGuide,
     Sprite(TextureHandle),
+    AtlasSprite(TextureHandle),
     /// A textured, depth-tested billboard before tone mapping.
     WorldSprite(TextureHandle),
+    WorldCutoutSprite(TextureHandle),
+    /// A cutout Sprite sampled at the atlas base mip.
+    WorldAtlasSprite(TextureHandle),
     /// A runtime UI draw composited over the scene.
     ScreenOverlay(Option<TextureHandle>),
     /// A runtime UI coverage atlas sampled linearly at its base mip.
@@ -272,7 +301,9 @@ impl Draw {
     pub fn raster_texture(self) -> Option<DrawTexture> {
         match self.texture {
             Some(DrawTexture::ScreenOverlay(texture)) => texture.map(DrawTexture::Sprite),
-            Some(DrawTexture::FilteredScreenOverlay(texture)) => Some(DrawTexture::Sprite(texture)),
+            Some(
+                DrawTexture::FilteredScreenOverlay(texture) | DrawTexture::AtlasSprite(texture),
+            ) => Some(DrawTexture::Sprite(texture)),
             texture => texture,
         }
     }
@@ -292,8 +323,27 @@ impl Draw {
                 mip_filter: TextureMipFilter::None,
                 ..TextureSampler::default()
             }
+        } else if matches!(
+            self.texture,
+            Some(DrawTexture::AtlasSprite(_) | DrawTexture::WorldAtlasSprite(_))
+        ) {
+            TextureSampler {
+                mip_filter: TextureMipFilter::None,
+                ..TextureSampler::default()
+            }
         } else {
             TextureSampler::default()
+        }
+    }
+
+    pub fn custom_sprite_sampling(&self) -> Option<(TextureHandle, TextureSampler)> {
+        match self.texture {
+            Some(
+                DrawTexture::AtlasSprite(texture)
+                | DrawTexture::WorldAtlasSprite(texture)
+                | DrawTexture::FilteredScreenOverlay(texture),
+            ) => Some((texture, self.sprite_sampler())),
+            _ => None,
         }
     }
 
@@ -325,17 +375,32 @@ impl Draw {
 
     pub fn hdr_world_sprite(&self) -> Option<TextureHandle> {
         match self.texture {
-            Some(DrawTexture::WorldSprite(handle)) => Some(handle),
+            Some(
+                DrawTexture::WorldSprite(handle)
+                | DrawTexture::WorldCutoutSprite(handle)
+                | DrawTexture::WorldAtlasSprite(handle),
+            ) => Some(handle),
+            _ => None,
+        }
+    }
+
+    pub fn hdr_world_sprite_mode(&self) -> Option<HdrWorldSpriteMode> {
+        match self.texture {
+            Some(DrawTexture::WorldSprite(_)) => Some(if self.alpha == AlphaMode::Blend {
+                HdrWorldSpriteMode::Blend
+            } else {
+                HdrWorldSpriteMode::Opaque
+            }),
+            Some(DrawTexture::WorldCutoutSprite(_) | DrawTexture::WorldAtlasSprite(_)) => {
+                Some(HdrWorldSpriteMode::Cutout)
+            }
             _ => None,
         }
     }
 
     pub fn writes_hdr_composition_depth(&self) -> bool {
         self.alpha == AlphaMode::Opaque
-            && matches!(
-                self.texture,
-                Some(DrawTexture::WorldGuide | DrawTexture::WorldSprite(_))
-            )
+            && (self.is_hdr_world_guide() || self.hdr_world_sprite().is_some())
     }
 
     pub fn has_separate_uvs(&self) -> bool {
@@ -358,7 +423,10 @@ impl Draw {
             None | Some(DrawTexture::WorldGuide | DrawTexture::ScreenOverlay(None)) => [None; 5],
             Some(
                 DrawTexture::Sprite(handle)
+                | DrawTexture::AtlasSprite(handle)
                 | DrawTexture::WorldSprite(handle)
+                | DrawTexture::WorldCutoutSprite(handle)
+                | DrawTexture::WorldAtlasSprite(handle)
                 | DrawTexture::ScreenOverlay(Some(handle))
                 | DrawTexture::FilteredScreenOverlay(handle)
                 | DrawTexture::SolidMaterial { white: handle },
@@ -398,8 +466,30 @@ impl<'a> Frame<'a> {
     }
 
     pub fn hdr_composition_draws(&self) -> &'a [Draw] {
+        self.stream_draws()
+    }
+
+    pub fn stream_draws(&self) -> &'a [Draw] {
         self.visibility
-            .map_or(self.draws, VisibilityFrame::overlay_draws)
+            .map_or(self.draws, VisibilityFrame::stream_draws)
+    }
+
+    pub fn indexed_transparency(&self) -> IndexedTransparency {
+        self.visibility
+            .map_or(IndexedTransparency::Sorted, |visibility| {
+                if visibility.transparency() == IndexedTransparency::Weighted
+                    && self.lighting.is_none()
+                    && visibility
+                        .stream_draws()
+                        .iter()
+                        .any(|draw| draw.is_screen_overlay())
+                {
+                    // The MSAA HUD pass resolves the shared multisampled color attachment.
+                    IndexedTransparency::Sorted
+                } else {
+                    visibility.transparency()
+                }
+            })
     }
 
     pub fn texture_handles(&self) -> impl Iterator<Item = TextureHandle> {
@@ -408,12 +498,21 @@ impl<'a> Frame<'a> {
             .chain(
                 self.visibility
                     .into_iter()
-                    .flat_map(VisibilityFrame::overlay_draws),
+                    .flat_map(VisibilityFrame::stream_draws),
             )
             .flat_map(Draw::textures)
+            .chain(
+                self.terrain
+                    .into_iter()
+                    .flat_map(|terrain| terrain.textures),
+            )
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_project_surfaces()?;
+        if let Some(terrain) = self.terrain {
+            terrain.validate(self)?;
+        }
         if let Some(radiance) = self.radiance_2d {
             radiance.validate()?;
             ensure!(
@@ -434,10 +533,6 @@ impl<'a> Frame<'a> {
             "alpha-to-coverage draws require an opaque background"
         );
         if let Some(visibility) = self.visibility {
-            ensure!(
-                self.material_details.is_empty() && self.material_uvs.is_empty(),
-                "indexed frames cannot include streamed material attributes"
-            );
             ensure!(
                 self.clear.iter().all(|value| (0.0..=1.0).contains(value)),
                 "invalid visibility clear color"
@@ -464,6 +559,10 @@ impl<'a> Frame<'a> {
             );
             if let Some(lighting) = self.lighting {
                 ensure!(
+                    self.material_details.is_empty() && self.material_uvs.is_empty(),
+                    "indexed HDR cannot include streamed material attributes"
+                );
+                ensure!(
                     visibility
                         .mesh()
                         .is_some_and(|mesh| mesh.material_vertex_count().is_some()),
@@ -474,12 +573,14 @@ impl<'a> Frame<'a> {
                     "indexed HDR lighting and visibility require the same camera"
                 );
                 lighting.validate()?;
-                let overlay = visibility.overlay_draws();
+                let overlay = visibility.stream_draws();
                 ensure!(
-                    overlay
-                        .iter()
-                        .all(|draw| draw.is_screen_overlay() && draw.is_hdr_overlay()),
-                    "indexed HDR composition accepts only screen overlays"
+                    overlay.iter().all(|draw| {
+                        (draw.is_screen_overlay() && draw.is_hdr_overlay())
+                            || (draw.alpha == AlphaMode::Opaque
+                                && draw.hdr_world_sprite_mode() == Some(HdrWorldSpriteMode::Cutout))
+                    }),
+                    "indexed HDR composition requires screen overlays or cutout world sprites"
                 );
                 if !overlay.is_empty() || !self.vertices.is_empty() {
                     lighting_material::validate(
@@ -491,10 +592,24 @@ impl<'a> Frame<'a> {
                     )?;
                 }
             } else {
+                let draws = visibility.stream_draws();
                 ensure!(
-                    self.vertices.is_empty() && visibility.overlay_draws().is_empty(),
-                    "visibility and other draws need separate submissions outside HDR"
+                    visibility.mesh().is_some() || (draws.is_empty() && self.vertices.is_empty()),
+                    "mixed indexed frames require a resident mesh"
                 );
+                ensure!(
+                    draws
+                        .iter()
+                        .all(|draw| draw.is_screen_overlay() || draw.alpha == AlphaMode::Opaque),
+                    "mixed indexed frames require opaque streamed world draws"
+                );
+                let indexed_alpha = !draws.is_empty()
+                    && (blended != 0
+                        || self
+                            .draws
+                            .iter()
+                            .any(|draw| draw.alpha == AlphaMode::Coverage));
+                self.validate_standard_stream(draws, indexed_alpha)?;
             }
             return Ok(());
         }
@@ -510,12 +625,16 @@ impl<'a> Frame<'a> {
             );
             return lighting.validate();
         }
+        self.validate_standard_stream(self.draws, false)
+    }
+
+    fn validate_standard_stream(&self, draws: &[Draw], indexed_alpha: bool) -> Result<()> {
         ensure!(
             self.vertices.len() <= MAX_VERTICES,
             "frame exceeds the vertex submission limit"
         );
         let (blended, alpha_coverage) =
-            self.draws
+            draws
                 .iter()
                 .fold((false, false), |(blend, coverage), draw| {
                     (
@@ -535,7 +654,7 @@ impl<'a> Frame<'a> {
         let mut covered = 0_u32;
         let mut detailed = false;
         let mut separate_uvs = false;
-        for draw in self.draws {
+        for draw in draws {
             ensure!(
                 draw.texture != Some(DrawTexture::WorldGuide)
                     && draw.hdr_world_sprite().is_none()
@@ -567,7 +686,7 @@ impl<'a> Frame<'a> {
                     "draws must cover consecutive triangle ranges"
                 );
             }
-            if (blended || alpha_coverage)
+            if (blended || alpha_coverage || (indexed_alpha && !draw.is_screen_overlay()))
                 && draw.raster_texture().is_none()
                 && draw.alpha == AlphaMode::Opaque
             {
@@ -615,6 +734,11 @@ impl<'a> Frame<'a> {
         self.draws
             .iter()
             .any(|draw| draw.raster_texture().is_some())
+            || (self.visibility.is_some()
+                && self
+                    .stream_draws()
+                    .iter()
+                    .any(|draw| draw.raster_texture().is_some()))
     }
 
     pub fn with_cpu_visibility<T>(self, draw: impl FnOnce(Frame<'_>) -> Result<T>) -> Result<T> {
@@ -838,6 +962,8 @@ mod tests {
                 material_uvs: &[],
                 draws,
                 lighting: None,
+                project_surfaces: &[],
+                terrain: None,
                 radiance_2d: None,
                 visibility: None,
             }
@@ -886,6 +1012,8 @@ mod tests {
             material_uvs: &[],
             draws: &[solid, blend],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };
@@ -989,6 +1117,8 @@ mod tests {
             material_uvs: &[],
             draws: &[solid, particle],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

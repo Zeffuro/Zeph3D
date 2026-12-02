@@ -9,6 +9,7 @@ mod runtime_locations;
 mod runtime_ui;
 mod script_assets;
 mod shared_textures;
+mod sprite_image_sequences;
 mod wasm_scripts;
 mod workflow;
 
@@ -391,9 +392,11 @@ fn exports_only_the_player_manifest_and_transitive_runtime_assets() -> Result<()
 #[test]
 fn exports_entity_meshes_and_checks_the_combined_expanded_vertex_limit() -> Result<()> {
     let fixture = Fixture::new()?;
-    fs::write(fixture.project.join(MANIFEST), ENTITY_PROJECT)?;
     let id = "mesh/piece";
-    fixture.write_asset(id, &mesh_with_triangles(id, &[], 1.0, 677)?)?;
+    let asset = mesh_with_triangles(id, &[], 1.0, 677)?;
+    fixture.write_asset(id, &asset)?;
+    let streamed = streamed_entity_project();
+    fs::write(fixture.project.join(MANIFEST), streamed)?;
     let error = fixture.pack().unwrap_err();
     assert!(
         format!("{error:#}").contains("entity scene exceeds the vertex submission limit"),
@@ -401,8 +404,7 @@ fn exports_entity_meshes_and_checks_the_combined_expanded_vertex_limit() -> Resu
     );
     fixture.assert_absent()?;
 
-    let asset = mesh(id, &[], 1.0)?;
-    fixture.write_asset(id, &asset)?;
+    fs::write(fixture.project.join(MANIFEST), ENTITY_PROJECT)?;
     fixture.pack()?;
     assert_eq!(
         names(&fixture.output.join("assets/mesh"))?,
@@ -424,6 +426,14 @@ fn exports_entity_meshes_and_checks_the_combined_expanded_vertex_limit() -> Resu
         [id, id]
     );
     Ok(())
+}
+
+fn streamed_entity_project() -> String {
+    ENTITY_PROJECT.replacen(
+        r#""type": "entities", "entities""#,
+        r#""type": "entities", "particle_emitters": {"root":{"enabled":false}}, "entities""#,
+        1,
+    )
 }
 
 #[test]

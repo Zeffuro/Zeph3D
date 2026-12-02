@@ -96,6 +96,10 @@ impl Project {
             );
         }
         for scene in &self.scenes {
+            scene
+                .cameras
+                .validate_collision_layers(layers)
+                .with_context(|| format!("scene {:?}", scene.id))?;
             if let Some(character) = scene
                 .entities()
                 .and_then(|entities| entities.character.as_ref())
@@ -103,6 +107,11 @@ impl Project {
                 character
                     .validate_collision_layers(layers)
                     .with_context(|| format!("scene {:?}, character", scene.id))?;
+            }
+            if let Some(entities) = scene.entities() {
+                entities
+                    .validate_box_trigger_layers(layers)
+                    .with_context(|| format!("scene {:?}", scene.id))?;
             }
             for (index, filter) in (0..)
                 .map_while(|body| scene.collider_filter(body))
@@ -112,6 +121,25 @@ impl Project {
                     .resolve(layers)
                     .with_context(|| format!("scene {:?}, body {index}", scene.id))?;
             }
+        }
+        Ok(())
+    }
+}
+
+impl crate::EntityScene {
+    pub(crate) fn box_triggers_3d(
+        &self,
+    ) -> impl Iterator<Item = (&str, &crate::components::BoxTrigger3d)> {
+        self.entities
+            .iter()
+            .filter_map(|entity| Some((entity.id.as_str(), entity.components.box_trigger_3d()?)))
+    }
+
+    pub(crate) fn validate_box_trigger_layers(&self, layers: &[CollisionLayer]) -> Result<()> {
+        for (id, trigger) in self.box_triggers_3d() {
+            trigger
+                .resolve_membership(layers)
+                .with_context(|| format!("membership for Box Trigger 3D {id:?}"))?;
         }
         Ok(())
     }

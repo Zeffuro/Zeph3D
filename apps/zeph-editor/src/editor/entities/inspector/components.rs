@@ -8,9 +8,12 @@ use std::{
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_editor::extensions::{ComponentWidgetContext, Contribution, ContributionRole};
+use zeph_render::BEHAVIOR_STATE_MACHINE_ID;
+use zeph_render::Project;
 use zeph_render::components::{
-    ComponentDescriptor, ComponentField, ComponentFieldKind, ComponentRecord, ComponentValue,
-    LUAU_SCRIPT_ID, WASM_SCRIPT_ID, descriptors,
+    ANIMATION_STATE_MACHINE_ID, ComponentDescriptor, ComponentField, ComponentFieldKind,
+    ComponentRecord, ComponentValue, LUAU_SCRIPT_ID, SPRITE_ANIMATION_ID, WASM_SCRIPT_ID,
+    descriptors,
 };
 use zeph_render::editing::{EditCommand, EntityPropertyEdit};
 use zeph_render::script_properties::ScriptValue;
@@ -23,8 +26,21 @@ use crate::editor::{
 use super::number_drag::{self, DragSample, NumberDrag, NumberField};
 use super::{
     InspectorAssets, InspectorEdit, InspectorMode, MIXED, SelectionView, matches_filter, section,
+    trigger_connections,
 };
 
+fn has_visual_controls(type_id: &str) -> bool {
+    matches!(
+        type_id,
+        ANIMATION_STATE_MACHINE_ID
+            | SPRITE_ANIMATION_ID
+            | zeph_render::components::PROJECT_SHADER_ID
+    )
+}
+
+mod outline_color;
+pub(super) mod physics_2d;
+pub(super) mod physics_3d;
 mod picker;
 mod references;
 mod script;
@@ -40,11 +56,13 @@ pub(super) struct ComponentInspector {
     script_name: String,
     luau_properties: script_properties_ui::Inspector,
     rust_properties: script_properties_ui::Inspector,
+    sensor_connections: trigger_connections::Draft,
 }
 
 type FieldKey = (&'static str, &'static str);
 
 struct ComponentControls<'a> {
+    project: Option<&'a Project>,
     project_root: Option<&'a std::path::Path>,
     mode: InspectorMode,
     drag: &'a mut Option<NumberDrag>,
@@ -85,6 +103,7 @@ struct AttachedComponent<'a> {
     widget: Option<&'static Contribution>,
     script_source: Option<AssetId>,
     fault: Option<&'a str>,
+    sensor_events: bool,
 }
 
 fn is_script(id: &str) -> bool {
@@ -103,6 +122,9 @@ fn matches_field(filter: &str, descriptor: &ComponentDescriptor, field: &Compone
     let alias = match (descriptor.id, field.id) {
         (LUAU_SCRIPT_ID, "source") => "create edit open script",
         (WASM_SCRIPT_ID, "source") => "create edit open rust script build module",
+        (zeph_render::components::OUTLINE_ID, "red" | "green" | "blue") => {
+            "color colour rgb hsv hsl hex"
+        }
         _ => "",
     };
     matches_filter(
@@ -122,6 +144,7 @@ impl ComponentInspector {
         self.invalid = None;
         self.luau_properties.clear_draft();
         self.rust_properties.clear_draft();
+        self.sensor_connections = Default::default();
     }
 
     pub(super) fn show(
@@ -134,6 +157,7 @@ impl ComponentInspector {
         drag: &mut Option<NumberDrag>,
     ) -> Option<InspectorEdit> {
         let mut controls = ComponentControls {
+            project: assets.project,
             project_root: assets.project_root,
             mode,
             drag,
@@ -142,6 +166,9 @@ impl ComponentInspector {
             plugin_assets: assets.plugins,
             asset_browser: assets.script_details.as_ref().map(|details| details.assets),
         };
+        if selection.entities.len() != 1 || !physics_2d::is_sensor(selection.active) {
+            self.sensor_connections = Default::default();
+        }
         for (component, inspector) in [
             (LUAU_SCRIPT_ID, &mut self.luau_properties),
             (WASM_SCRIPT_ID, &mut self.rust_properties),
@@ -158,7 +185,9 @@ impl ComponentInspector {
             }
         }
         let mut command = None;
-        for descriptor in descriptors() {
+        for descriptor in descriptors().iter().filter(|descriptor| {
+            !has_visual_controls(descriptor.id) && descriptor.id != BEHAVIOR_STATE_MACHINE_ID
+        }) {
             let show_all = matches_type(filter, descriptor);
             let widget = assets
                 .extensions
@@ -183,10 +212,19 @@ impl ComponentInspector {
                     .is_some_and(|(inspector, record)| {
                         inspector.matches(record, |labels| matches_filter(filter, labels))
                     });
+            let sensor_events = physics_2d::matches_trigger_events(
+                selection,
+                descriptor.id,
+                descriptor.label,
+                filter,
+            );
             let show_attached = show_all
                 || field_match
+                || (descriptor.id == zeph_render::components::CHARACTER_MOTOR_3D_ID
+                    && matches_name(filter, crate::editor::character::capsule_fit::LABEL))
                 || widget.is_some()
                 || script_properties_match
+                || sensor_events
                 || (fault.is_some()
                     && matches_filter(filter, &[descriptor.label, "runtime error fault"]))
                 || matches_name(filter, "remove component");
@@ -223,6 +261,7 @@ impl ComponentInspector {
                     _ => None,
                 },
                 fault,
+                sensor_events,
             };
             let edit = ui
                 .push_id(descriptor.id, |ui| {
@@ -289,7 +328,7 @@ impl ComponentInspector {
         let unavailable = "An unavailable version uses this component ID.";
         let partial = component.records.len() != selection.entities.len();
         if partial {
-            let conflict = script::add_conflict(selection, descriptor.id);
+            let conflict = add_conflict(selection, descriptor.id);
             ui.label(format!(
                 "Attached to {} of {} selected entities",
                 component.records.len(),
@@ -327,6 +366,55 @@ impl ComponentInspector {
         }
         if partial {
             return None;
+        }
+        if descriptor.id == zeph_render::components::CHARACTER_MOTOR_3D_ID
+            && selection.entities.len() == 1
+            && !component.blocked
+            && (component.show_all
+                || matches_filter(
+                    filter,
+                    &[
+                        "capsule",
+                        "feet offset",
+                        crate::editor::character::capsule_fit::LABEL,
+                    ],
+                ))
+            && let Some(visual) = ui
+                .add_enabled_ui(controls.idle(), |ui| {
+                    crate::editor::character::capsule_fit::choose_visual(
+                        ui,
+                        selection.authored,
+                        &selection.active.id,
+                    )
+                })
+                .inner
+        {
+            return Some(InspectorEdit::FitMotorCapsule {
+                actor: selection.active.id.clone(),
+                visual: visual.to_owned(),
+            });
+        }
+        if component.show_all
+            && selection.entities.len() == 1
+            && let Some(hint) = physics_2d::hint(selection.active, descriptor.id)
+                .or_else(|| physics_3d::hint(selection.active, descriptor.id))
+                .or_else(|| {
+                    (descriptor.id == zeph_render::components::OUTLINE_ID).then(|| match &selection
+                        .active
+                        .visual
+                    {
+                        Some(zeph_render::EntityVisual::Sprite { .. }) => {
+                            "Width is measured in source texels."
+                        }
+                        Some(zeph_render::EntityVisual::Skinned { asset, .. }) => controls
+                            .project
+                            .and_then(|project| project.skinned_outline_unavailable(asset))
+                            .unwrap_or("Width follows the animated model's scale."),
+                        _ => "Mesh width follows object scale. Use a closed opaque mesh.",
+                    })
+                })
+        {
+            ui.weak(hint);
         }
         if let Some(fault) = component.fault {
             ui.add(
@@ -376,6 +464,35 @@ impl ComponentInspector {
             })
         });
         for field in descriptor.fields {
+            if descriptor.id == zeph_render::components::OUTLINE_ID
+                && matches!(field.id, "red" | "green" | "blue")
+            {
+                if field.id == "red"
+                    && (component.show_all
+                        || descriptor.fields.iter().any(|f| {
+                            matches!(f.id, "red" | "green" | "blue")
+                                && matches_field(filter, descriptor, f)
+                        }))
+                {
+                    edit = outline_color::show(ui, selection, component, controls.idle()).or(edit);
+                }
+                continue;
+            }
+            if descriptor.id == zeph_render::components::OUTLINE_ID
+                && field.id == "pixelated"
+                && selection.entities.iter().any(|entity| {
+                    matches!(
+                        entity.visual,
+                        Some(
+                            zeph_render::EntityVisual::Cube
+                                | zeph_render::EntityVisual::Mesh { .. }
+                                | zeph_render::EntityVisual::Skinned { .. }
+                        )
+                    )
+                })
+            {
+                continue;
+            }
             if (component.show_all || matches_field(filter, descriptor, field))
                 && component.records.iter().all(|record| {
                     record
@@ -390,6 +507,17 @@ impl ComponentInspector {
                     .inner;
                 edit = value.or(edit);
             }
+        }
+        if component.sensor_events {
+            edit = physics_2d::trigger_events(
+                &mut self.sensor_connections,
+                ui,
+                selection,
+                controls.project,
+                filter,
+                controls.idle(),
+            )
+            .or(edit);
         }
         let inspector = match descriptor.id {
             LUAU_SCRIPT_ID => Some(&mut self.luau_properties),
@@ -627,26 +755,30 @@ impl ComponentInspector {
                 _ => None,
             }
         };
+        let help = zeph_render::components::field_description(descriptor.id, field.id);
         let (edit, reset) = if is_script(descriptor.id) {
             script_properties_ui::property_row(
                 ui,
                 field.label,
-                field.label,
+                help.unwrap_or(field.label),
                 toggle_label,
                 reset_enabled,
                 reset_help,
                 |ui, label| value(ui, Some(label)),
             )
         } else {
-            ui.horizontal_wrapped(|ui| {
+            let row = ui.horizontal_wrapped(|ui| {
                 let edit = value(ui, None);
                 let reset = ui
                     .add_enabled(reset_enabled, egui::Button::new("Default").small())
                     .on_hover_text(reset_help)
                     .clicked();
                 (edit, reset)
-            })
-            .inner
+            });
+            if let Some(help) = help {
+                row.response.on_hover_text(help);
+            }
+            row.inner
         };
         let edit =
             if script_field && selection.entities.len() == 1 && component.script_source.is_none() {
@@ -794,6 +926,12 @@ fn presence_edit(selection: &SelectionView<'_>, id: &str, present: bool) -> Edit
         component: id.to_owned(),
         present,
     })
+}
+
+pub(super) fn add_conflict(selection: &SelectionView<'_>, id: &str) -> Option<&'static str> {
+    physics_3d::add_conflict(selection, id)
+        .or_else(|| physics_2d::add_conflict(selection, id))
+        .or_else(|| script::add_conflict(selection, id))
 }
 
 fn unavailable(

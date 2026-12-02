@@ -77,6 +77,18 @@ impl Editor {
                     ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 }
             }
+            if matches(Category::Appearance, "appearance asset thumbnails previews mesh texture animation inspector grid") {
+                let mut candidate = self.extensions.current().clone();
+                let mut show = !candidate.hide_asset_thumbnails;
+                if ui.checkbox(&mut show, "Asset thumbnails")
+                    .on_hover_text("Show previews in Assets Grid and the Visual Inspector")
+                    .changed()
+                {
+                    candidate.hide_asset_thumbnails = !show;
+                    self.extensions.preferences.apply(candidate)?;
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
             if matches(Category::Viewport, "viewport anti-aliasing aa msaa fxaa samples") {
                 let mut mode = self.anti_aliasing;
                 ui.horizontal_wrapped(|ui| {

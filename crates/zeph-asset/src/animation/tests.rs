@@ -122,6 +122,26 @@ fn samples_hierarchy_shortest_rotation_weighted_skinning_and_loops() -> Result<(
 }
 
 #[test]
+fn layered_pose_applies_clamped_and_looping_clips_over_a_ground_blend() -> Result<()> {
+    let skin = fixture();
+    let mut pose = SkinPose::default();
+    skin.sample_layered_pose(
+        ([(0, 1.0), (1, 0.0)], 0.25),
+        ([(0, 3.0, false), (0, 2.0, true)], 0.5),
+        0.5,
+        &mut pose,
+    )?;
+    let expected = Vec3::new(0.875, 0.0, 0.0);
+    assert!(pose.joint_position(0).unwrap().abs_diff_eq(expected, 1e-6));
+    assert!(
+        pose.joint_position(1)
+            .unwrap()
+            .abs_diff_eq(expected + Vec3::Y, 1e-6)
+    );
+    Ok(())
+}
+
+#[test]
 fn in_place_pose_keeps_root_origin_and_clamps_clip_phase() -> Result<()> {
     let mut skin = fixture();
     skin.joints[0].rest.translation = [-4.0, 0.0, 5.0];
@@ -475,7 +495,7 @@ fn cooked_animation_roundtrips_and_rejects_corruption() -> Result<()> {
     assert_eq!(decoded, skin);
     assert_eq!(decoded.encode_payload(), payload);
 
-    let unsupported = wrap(SkinAsset::SURFACES_SCHEMA_VERSION + 1, &payload)?;
+    let unsupported = wrap(SkinAsset::JOINT_NAMES_SCHEMA_VERSION + 1, &payload)?;
     assert!(
         SkinAsset::decode(&Asset::decode(&unsupported)?)
             .unwrap_err()

@@ -4,6 +4,8 @@ use glam::{Mat4, Quat, Vec2};
 use zeph_gameplay::{GameplayNumber, GameplayValue};
 
 use super::*;
+mod properties;
+mod references;
 use crate::{
     LocalTransform, Visual,
     physics::{BodyDesc2d, PhysicsWorld2d, STEP_SECONDS},

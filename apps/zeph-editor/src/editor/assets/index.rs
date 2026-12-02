@@ -44,6 +44,7 @@ pub(super) struct Index {
     reference_animations: Arc<[AssetId]>,
     pub scripts: Arc<[AssetId]>,
     pub plugins: Arc<[AssetId]>,
+    pub shaders: Arc<[AssetId]>,
     pub environments: Arc<[AssetId]>,
     pub textures: Arc<[AssetId]>,
     pub fonts: Arc<[AssetId]>,
@@ -253,6 +254,9 @@ impl Index {
     }
 
     fn primary(&self, file: &IndexedFile) -> Option<(usize, Match)> {
+        if file.is_bundled_atlas() {
+            return None;
+        }
         let legacy = source::legacy_id(file.id.as_ref()?, false);
         file.dependencies
             .iter()
@@ -477,7 +481,10 @@ pub(super) fn scan(
             } else if file_type.is_file() {
                 let extension = source::extension(path);
                 let relative = (!source_area
-                    && matches!(extension.as_str(), "wav" | "luau" | "wasm" | "json"))
+                    && matches!(
+                        extension.as_str(),
+                        "wav" | "luau" | "wasm" | "json" | "wgsl"
+                    ))
                 .then(|| {
                     path.strip_prefix("assets")
                         .expect("runtime asset directory")
@@ -489,6 +496,8 @@ pub(super) fn scan(
                     .and_then(|path| index.runtime.as_ref()?.registered_id(path));
                 let kind = if registered.is_some() && extension == "json" {
                     Some(BrowserKind::RuntimeUi)
+                } else if registered.is_some() && extension == "wgsl" {
+                    Some(BrowserKind::Shader)
                 } else {
                     classify(path, &extension, source_area)
                 };
@@ -601,6 +610,7 @@ impl Index {
         let mut animations = Vec::new();
         let mut scripts = Vec::new();
         let mut plugins = Vec::new();
+        let mut shaders = Vec::new();
         let mut environments = Vec::new();
         let mut textures = Vec::new();
         let mut fonts = Vec::new();
@@ -614,6 +624,7 @@ impl Index {
                 match file.kind {
                     BrowserKind::Script => scripts.push(id.clone()),
                     BrowserKind::Plugin => plugins.push(id.clone()),
+                    BrowserKind::Shader => shaders.push(id.clone()),
                     BrowserKind::Audio
                         if ScriptAssetKind::of(id) == Some(ScriptAssetKind::Audio) =>
                     {
@@ -654,7 +665,7 @@ impl Index {
             self.identity_errors.push(issue);
             let count = self
                 .detail(row)
-                .filter(|dep| dep.state != DependencyState::Current)
+                .filter(|dep| dep.state.needs_attention())
                 .count();
             self.problems
                 .push(count + usize::from(file.error.is_some() || issue.is_some()));
@@ -669,6 +680,8 @@ impl Index {
         self.scripts = scripts.into();
         plugins.sort_unstable();
         self.plugins = plugins.into();
+        shaders.sort_unstable();
+        self.shaders = shaders.into();
         environments.sort_unstable();
         self.environments = environments.into();
         textures.sort_unstable();
@@ -683,6 +696,12 @@ impl Index {
     #[cfg(test)]
     pub(super) fn scale_fixture(count: usize) -> Result<Self> {
         scale::fixture(count)
+    }
+}
+
+impl IndexedFile {
+    fn is_bundled_atlas(&self) -> bool {
+        super::runtime_ui_font::is_bundled_atlas(self.id.as_ref(), self.hash)
     }
 }
 
@@ -702,6 +721,7 @@ fn classify(path: &Path, extension: &str, source: bool) -> Option<BrowserKind> {
         (false, "luau") => BrowserKind::Script,
         (false, "wasm") => BrowserKind::Plugin,
         (false, "json") if path.starts_with("assets/ui") => BrowserKind::RuntimeUi,
+        (false, "wgsl") if path.starts_with("assets/shader") => BrowserKind::Shader,
         (true, "wav") => BrowserKind::Audio,
         (true, "luau") => BrowserKind::Script,
         (true, "wasm" | "wat") => BrowserKind::Plugin,
@@ -808,6 +828,7 @@ fn plain_id(path: &Path, kind: BrowserKind) -> Result<AssetId> {
         BrowserKind::Script => id.script_relative_path()?,
         BrowserKind::Plugin => id.plugin_relative_path()?,
         BrowserKind::RuntimeUi => zeph_render::runtime_ui_relative_path(&id)?,
+        BrowserKind::Shader => zeph_asset::runtime_relative_path(&id)?,
         _ => unreachable!("uncooked asset"),
     };
     ensure!(

@@ -20,6 +20,80 @@ fn translation(renderer: &SceneRenderer, id: &str) -> [f32; 3] {
 }
 
 #[test]
+fn entity_luau_controls_rendered_outline_without_game_variables() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let scripts = root.path().join("assets/script");
+    fs::create_dir_all(&scripts)?;
+    fs::write(
+        scripts.join("highlight.luau"),
+        r#"
+        local step = 0
+        return function(_, _, _, _, gameplay)
+            step += 1
+            local o = gameplay.outline
+            if step == 1 then
+                assert(not o.enabled and o.width == 3)
+                return {}, {outline={enabled=true, width=6, color={r=.875,g=.25,b=.5}, pixelated=true}}
+            elseif step == 2 then
+                assert(o.enabled and o.pixelated and o.width == 6 and o.color.r == .875)
+                return {}, {outline={on_hover=true}}
+            elseif step == 3 then
+                assert(o.on_hover)
+                return {}, {outline={enabled=false, width=100}}
+            end
+            return {}
+        end
+    "#,
+    )?;
+    fs::write(
+        root.path().join("project.json"),
+        serde_json::to_vec(&json!({
+            "version":1,"title":"Outline","default_scene":"main",
+            "scenes":[{"id":"main","title":"Main","background":[0,0,0],"geometry":{
+                "type":"entities","entities":[{"id":"actor","name":"Actor","visual":{"type":"cube"},
+                    "components":[{"type":"zeph/outline","version":1,"fields":{"enabled":false}},
+                        {"type":"zeph/luau-script","version":1,"fields":{"source":"script/highlight"}}]}]}}]
+        }))?,
+    )?;
+    let project = Project::load(root.path())?;
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    let extent = zeph_rhi::Extent {
+        width: 640,
+        height: 480,
+    };
+    let drawn = |scene: &mut SceneRenderer, elapsed| -> Result<bool> {
+        Ok(scene
+            .frame_at_current_pose(&project, extent, elapsed)?
+            .vertices
+            .iter()
+            .any(|v| v.color == [0.875, 0.25, 0.5, 1.0]))
+    };
+    assert!(!drawn(&mut scene, Duration::ZERO)?);
+    assert!(drawn(&mut scene, Duration::from_millis(17))?);
+    assert!(!drawn(&mut scene, Duration::from_millis(34))?);
+    assert!(scene.uses_pointer_outlines());
+    let point = scene
+        .authored_pick_frame(extent)
+        .unwrap()
+        .view()
+        .project([0.0; 3])
+        .unwrap();
+    scene.update_visual_pointer(extent, Some(point));
+    assert!(drawn(&mut scene, Duration::from_millis(51))?);
+    assert!(
+        scene
+            .entity_script_fault("actor")
+            .unwrap()
+            .contains("outline width")
+    );
+    assert!(!drawn(
+        &mut SceneRenderer::authored(&project, 0)?,
+        Duration::ZERO
+    )?);
+    Ok(())
+}
+
+#[test]
 fn showcase_entity_luau_runs_isolated_only_in_play() -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
     let project = Project::load(&path)?;

@@ -4,7 +4,8 @@ use super::*;
 use crate::{
     SceneRenderer,
     components::{
-        ComponentValue, LUAU_SCRIPT_ID, SHARED_VISUAL_ID, VISUAL_OFFSET_ID, WASM_SCRIPT_ID,
+        BOX_COLLIDER_2D_ID, BOX_COLLIDER_3D_ID, ComponentValue, LUAU_SCRIPT_ID, RIGID_BODY_3D_ID,
+        SHARED_VISUAL_ID, VISUAL_OFFSET_ID, WASM_SCRIPT_ID,
     },
     script_properties::ScriptValue,
 };
@@ -235,6 +236,141 @@ fn component_multi_edit_is_atomic_and_undoable() -> Result<()> {
     assert_eq!(editor.manifest_json()?, edited);
     editor.execute(property(&both, offset_field("x", None)))?;
     assert_eq!(editor.manifest_json()?, attached);
+    Ok(())
+}
+
+#[test]
+fn rigid_body_3d_activates_under_a_fixed_uniform_parent_and_rejects_collider_descendants()
+-> Result<()> {
+    let mut document = project(json!([
+        {"id":"parent","name":"Parent","transform":{"rotation_degrees":[0,15,0],"scale":[2,1,2]}},
+        {"id":"prop","name":"Prop","parent":"parent","transform":{"scale":[0.5,-1,0.25]}},
+        {"id":"art","name":"Art","parent":"prop","visual":{"type":"cube"}},
+        {"id":"xy","name":"XY","components":[{"type":BOX_COLLIDER_2D_ID,"version":1}]}
+    ]));
+    document["scenes"][0]["projection"] = json!("orthographic");
+    let mut edit = session(&document)?;
+    let presence = |entity, component: &str| {
+        property(
+            &[entity],
+            EntityPropertyEdit::ComponentPresence {
+                component: component.into(),
+                present: true,
+            },
+        )
+    };
+    edit.execute(presence("prop", RIGID_BODY_3D_ID))?;
+    let staged = edit.manifest_json()?;
+    let rejected = edit
+        .execute(presence("prop", BOX_COLLIDER_3D_ID))
+        .unwrap_err();
+    assert!(format!("{rejected:#}").contains("uniform parent world scale"));
+    assert_eq!(edit.manifest_json()?, staged);
+    document["scenes"][0]["geometry"]["entities"][0]["transform"]["scale"] = json!([-2, 2, 2]);
+    let mut edit = session(&document)?;
+    edit.execute(presence("prop", BOX_COLLIDER_3D_ID))?;
+    let fixed = edit.manifest_json()?;
+    edit.execute(presence("prop", RIGID_BODY_3D_ID))?;
+    let active = edit.manifest_json()?;
+    let uneven_scale = property(
+        &["parent"],
+        EntityPropertyEdit::Transform {
+            property: EntityTransformField::Scale,
+            axis: EntityAxis::Y,
+            value: 1.0,
+        },
+    );
+    let rejected = edit.execute(uneven_scale).unwrap_err();
+    assert!(format!("{rejected:#}").contains("uniform parent world scale"));
+    assert_eq!(edit.manifest_json()?, active);
+    for component in [BOX_COLLIDER_3D_ID, BOX_COLLIDER_2D_ID] {
+        let rejected = edit.execute(presence("art", component)).unwrap_err();
+        assert!(format!("{rejected:#}").contains("fixed"));
+        assert_eq!(edit.manifest_json()?, active);
+    }
+    edit.execute(EditCommand::Undo {})?;
+    assert_eq!(edit.manifest_json()?, fixed);
+    edit.execute(EditCommand::Redo {})?;
+    assert_eq!(edit.manifest_json()?, active);
+    let reopened = EditSession::read_manifest(active.as_slice())?;
+    assert_eq!(reopened.manifest_json()?, active);
+    Ok(())
+}
+
+#[test]
+fn rigid_body_3d_preserves_legacy_checkpoint_and_trial_target_roles() -> Result<()> {
+    let mut document = project(json!([
+        {"id":"actor","name":"Character"},
+        {"id":"checkpoint","name":"Checkpoint"},
+        {"id":"spawn","name":"Spawn"},
+        {"id":"target","name":"Trial target"},
+        {"id":"target-group","name":"Group","parent":"target"},
+        {"id":"target-prop","name":"Prop","parent":"target-group","visual":{"type":"cube"}},
+        {"id":"checkpoint-prop","name":"Prop","parent":"checkpoint","visual":{"type":"cube"}}
+    ]));
+    let character = json!({
+        "actor":"actor","colliders":[],
+        "checkpoints":[{"entity":"checkpoint","spawn":"spawn"}],
+        "trial":{
+            "ability":{"targeting":{"kind":"ray","range":2.0},"damage":6,"cooldown_ticks":10},
+            "team":1,"health":100,"targets":[{"entity":"target","team":2,"health":6,"radius":0.25}]
+        }
+    });
+    document["scenes"][0]["geometry"]["character"] = character.clone();
+    let attach = |entity, component: &str| {
+        property(
+            &[entity],
+            EntityPropertyEdit::ComponentPresence {
+                component: component.into(),
+                present: true,
+            },
+        )
+    };
+    for (id, message) in [
+        ("checkpoint", "checkpoint target"),
+        ("spawn", "checkpoint spawn"),
+        ("target", "Trial target."),
+        ("target-prop", "Trial target branch"),
+    ] {
+        for (first, second) in [
+            (RIGID_BODY_3D_ID, BOX_COLLIDER_3D_ID),
+            (BOX_COLLIDER_3D_ID, RIGID_BODY_3D_ID),
+        ] {
+            let mut edit = session(&document)?;
+            edit.execute(attach(id, first))?;
+            let staged = edit.manifest_json()?;
+            let error = edit.execute(attach(id, second)).unwrap_err();
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+            assert_eq!(edit.manifest_json()?, staged);
+            assert_eq!(
+                EditSession::read_manifest(staged.as_slice())?.manifest_json()?,
+                staged
+            );
+        }
+    }
+
+    let mut edit = session(&document)?;
+    edit.execute(attach("checkpoint-prop", RIGID_BODY_3D_ID))?;
+    edit.execute(attach("checkpoint-prop", BOX_COLLIDER_3D_ID))?;
+    document["scenes"][0]["geometry"]
+        .as_object_mut()
+        .unwrap()
+        .remove("character");
+    let mut edit = session(&document)?;
+    edit.execute(attach("target-prop", RIGID_BODY_3D_ID))?;
+    edit.execute(attach("target-prop", BOX_COLLIDER_3D_ID))?;
+    let active = edit.manifest_json()?;
+    let error = edit
+        .execute(EditCommand::SetCharacter {
+            scene: "workshop".into(),
+            character: Some(Box::new(serde_json::from_value(character)?)),
+        })
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Trial target branch"),
+        "{error:#}"
+    );
+    assert_eq!(edit.manifest_json()?, active);
     Ok(())
 }
 

@@ -32,7 +32,7 @@ Start with `inspect` to discover scene and entity IDs and `actions` to list acti
 
 ## Apply a batch with zeph-edit
 
-Save the commands in a JSON file and run `zeph-edit apply PROJECT COMMANDS.json --output MANIFEST.json`.
+Save the commands in a JSON file and run `zeph-edit apply PROJECT COMMANDS.json` for a preview. Append `--save` to update the opened project or `--output MANIFEST.json` to create a copy. The CLI validates the whole command list before saving.
 
 ```json
 [
@@ -44,6 +44,52 @@ Save the commands in a JSON file and run `zeph-edit apply PROJECT COMMANDS.json 
   }
 ]
 ```
+
+## Inspect and edit entity properties
+
+Run `zeph-edit inspect-properties PROJECT` to discover registered component IDs and the field types, defaults and ranges. Run `zeph-edit inspect-properties PROJECT SCENE ENTITY` for that entity's effective values, including defaults and linked prefab values. The response includes the revision and the schema version of each attached component. The matching editor requests work in both `--control-live` and `--control-stdio`.
+
+```jsonl
+{"version":1,"id":1,"command":{"kind":"inspect_properties"}}
+{"version":1,"id":2,"command":{"kind":"inspect_properties","target":{"scene":"main","entity":"beacon"}}}
+```
+
+Save a property patch like this and run `zeph-edit set-properties PROJECT PATCH.json` to validate it. Append `--save` to persist it with the editor's external-change checks or `--output COPY.json` to write a new manifest. A freshly opened CLI session starts at revision 0. In editor control, send the same object as `patch` in a `set_properties` request and use the revision from the entity inspection. A successful batch reports `changed` and the resulting revision and can be undone in one step in the editor.
+
+```json
+{
+  "revision": 0,
+  "edits": [
+    {"scene":"main","entities":["beacon"],"component":"zeph/outline","fields":{"width":6,"red":0.8}},
+    {"scene":"main","entities":["beacon"],"component":"zeph/transform","fields":{"translation":[1,2,3]}}
+  ]
+}
+```
+
+Each row applies its fields to all listed entities. Use one row per entity and component, even when changing several fields. A failed field validation or stale revision leaves every value in the batch unchanged. For a field with a default, pass `null` to restore it. Transform has three vector fields, `translation`, `rotation_degrees` and `scale`. Use `"present":true` to attach a component, optionally including some fields in that row. Use `"present":false` without `fields` to remove it. Each field's `runtime` flags describe access from scripts attached to the entity in Play.
+
+Use `zeph/entity` with `{"name":"New Name"}` in `fields` to rename an entity while retaining its ID. Use `zeph/visual` to change the authored Visual. Set `definition` to a complete visual object such as `{"type":"sprite","texture":"texture/card","size":[2,1]}` or pass `null` to clear it. To change only part of an existing visual, omit `definition` and set the individual fields.
+
+- Sprite fields are `asset` for its `texture/` ID, `size` as `[width,height]`, and `facing` as `fixed`, `face_camera`, or `face_camera_upright`. A `null` facing resets it to `fixed`.
+- Mesh fields are `asset` for its `mesh/` ID and `material` for an authored material ID. A `null` material restores the mesh's embedded materials.
+
+An individual field edit retains all other visual settings on each targeted entity. The targets must all have a visual that supports the fields in the request.
+
+An attached script's declared properties appear with full authoring keys such as `script_property/script/probe/rate`. Copy that key into `fields`. Numbers and toggles use JSON numbers and booleans. Inspector integer, string, vector, entity and asset overrides use a tagged value such as `{"type":"integer","value":2}`. Use `null` to restore the declared default. The field's `runtime.component` and `runtime.field` give the address used by its attached script, such as `zeph/script-properties` and `rate`. The inspection also includes stored data whose schema is unavailable.
+
+Animation State Machine, Gameplay State Machine, Sprite Animation, Surface Shader and Box Trigger 3D expose a structured `definition` field. Read its typed value from an existing attachment to see its structure. A state machine using a shared graph includes `graph` in the definition. The field schema reports what `null` does. It restores the default Gameplay State Machine or Box Trigger 3D settings and removes an Animation State Machine, Sprite Animation or Surface Shader attachment that needs a definition.
+
+## Connect an MCP client
+
+Configure the client to launch `zeph-edit mcp PROJECT` over stdio. The server opens an authoring session for a project directory or manifest. Its tools discover scenes and entities, list property schemas, read effective values, apply property batches, and run other typed edits. Use the revision returned by inspection when submitting changes.
+
+The server also lists two read-only resources, `zeph://reference/editor-control` and `zeph://reference/script-api`. Clients can read the command examples and script reference shipped with the running executable. For a stdio client configured with `command` and `args`, use the absolute path to `zeph-edit` as the command and `["mcp", "/absolute/path/to/project.json"]` as the arguments.
+
+Use `save_project` to save to the opened project. The server checks whether the manifest or its split scene files changed on disk. Use `save_copy` with a new `.json` or `.zephproject` filename in the project directory to keep the current edits in a separate manifest. A copy of a split project gets independent scene files. The session remains on the original project after saving the copy.
+
+On script components, `attachment_enabled` reports whether a script is assigned and enabled. A field's `runtime.read` and `runtime.write` describe what a running attachment in a player with that scripting language can do. You can inspect and edit the authored defaults while an attachment is disabled.
+
+To edit a visible window, connect to the editor's live control session described above.
 
 ## Windowless control and command reference
 
@@ -108,6 +154,8 @@ Add `--record-action-replay ACTIONS.json` when running a physical input trace to
 
 To record directly in the editor, select an action-input scene and open **Project → Input Map → Record Play**. Stop Play, enter a new filename in the Input dock, then select **Save replay**. The player opens it with the same `--input-replay` option. Direct control uses `play` with `operation:"start_recording"`, followed by `save_play_recording` after Stop.
 
+A recording covers one run of one scene. **Pause → Restart** resets the scene during ordinary Play. During Record Play, the menu click is captured and the scene stays paused. To record a fresh run, stop Play, save the take you want to keep, then choose **Record Play** again.
+
 To record a standalone run, launch an action-input scene with `--scene character-course --record-action-replay ACTIONS.json` and close its window normally to save. Launch the same scene with `--input-replay ACTIONS.json` to replay it.
 
 For `character-course`, `inspect_play_frame` includes the actor, ground, camera, and checkpoint state. The same replay format drives the standalone player, which prints a `Character` snapshot. Invoke `set_character` with a scene ID and the desired `character` settings from `inspect` to edit the authored configuration.
@@ -144,6 +192,8 @@ Use `copy_widget_branch` with `document` and a root `widget` ID to capture a gro
 
 Use `define_component` with `name` and source root `widget`, and `insert_component` with `name`, destination `page`, and optional `parent`. Edits to the source propagate in the same undo step. Use `reset_component_widget` to clear the selected widget's local overrides, `make_component_independent` to keep the expanded branch as regular widgets, or `remove_component_source` to unregister a source without linked instances. The last three edits take `widget`.
 The Assets dock refreshes automatically after filesystem changes under `source/` and `assets/`. **Refresh** starts a scan on demand. Use `inspect_assets` with optional `offset` and `limit` to query the index, job status, watcher state, and `scan_generation`. Use `filter_assets` with `query` and optional `asset_kind`, `select_asset` with a project-relative `path`, and `refresh_assets` to rescan. Send `import_asset` with `request` containing `kind`, `source`, `id`, and optional absolute `cooker` path. Use `cancel_asset_job` to cancel the active worker job.
+
+For the bundled HUD atlas, `inspect_assets` reports the build input with `state` set to `bundled` and `path` set to `null`.
 
 Send `move_asset` with a `request` containing the asset `id` and a project-relative `destination`. Use forward slashes. Wait for the `moved` outcome and a null `job` in `inspect_assets` before using the refreshed index. If `move_warning` is present, the location change succeeded and the old path needs attention.
 

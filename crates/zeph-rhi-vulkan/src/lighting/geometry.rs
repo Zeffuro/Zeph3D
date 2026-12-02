@@ -42,7 +42,7 @@ pub(super) fn geometry_pipeline(
     pass: GeometryPass,
     anti_aliasing: AntiAliasing,
 ) -> Result<Pipeline> {
-    flat_pipeline(gpu, bindings, pass, anti_aliasing, false)
+    flat_pipeline(gpu, bindings, pass, anti_aliasing, false, None)
 }
 
 pub(super) fn radiance_pipeline(
@@ -51,7 +51,32 @@ pub(super) fn radiance_pipeline(
     anti_aliasing: AntiAliasing,
     ao: bool,
 ) -> Result<Pipeline> {
-    flat_pipeline(gpu, bindings, GeometryPass::shade(ao), anti_aliasing, true)
+    flat_pipeline(
+        gpu,
+        bindings,
+        GeometryPass::shade(ao),
+        anti_aliasing,
+        true,
+        None,
+    )
+}
+
+pub(super) fn terrain_pipeline(
+    gpu: Rc<Gpu>,
+    bindings: &Bindings,
+    anti_aliasing: AntiAliasing,
+    ao: bool,
+    radiance: bool,
+    layout: vk::DescriptorSetLayout,
+) -> Result<Pipeline> {
+    flat_pipeline(
+        gpu,
+        bindings,
+        GeometryPass::shade(ao),
+        anti_aliasing,
+        radiance,
+        Some(layout),
+    )
 }
 
 fn flat_pipeline(
@@ -60,6 +85,7 @@ fn flat_pipeline(
     pass: GeometryPass,
     anti_aliasing: AntiAliasing,
     radiance: bool,
+    terrain: Option<vk::DescriptorSetLayout>,
 ) -> Result<Pipeline> {
     let vertex = [
         vk::VertexInputBindingDescription::default()
@@ -108,9 +134,10 @@ fn flat_pipeline(
         bindings.uniform_layout,
         bindings.shade_layout,
         bindings.sampled_layout,
+        terrain.unwrap_or_default(),
     ];
     let lit_attribute_count = attributes.len() - 1 + usize::from(radiance);
-    let (vertex_name, fragment, color, layout_count, attribute_count) = match pass {
+    let (vertex_name, mut fragment, color, mut layout_count, attribute_count) = match pass {
         GeometryPass::Shadow => (c"vs_shadow", None, None, 1, 1),
         GeometryPass::ShadowFar => (c"vs_shadow_far", None, None, 1, 1),
         GeometryPass::LocalShadow => (c"vs_local_shadow", None, None, 1, 1),
@@ -136,11 +163,22 @@ fn flat_pipeline(
             lit_attribute_count,
         ),
     };
+    let shader: &[u8] = if terrain.is_some() {
+        fragment = Some(match pass {
+            GeometryPass::Shade => c"fs_terrain",
+            GeometryPass::ShadeAo => c"fs_terrain_ao",
+            _ => unreachable!("terrain pipelines shade flat geometry"),
+        });
+        layout_count = layouts.len();
+        include_bytes!(concat!(env!("OUT_DIR"), "/hdr_terrain.spv"))
+    } else {
+        include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv"))
+    };
     Pipeline::new(
         gpu,
         &layouts[..layout_count],
         Graphics {
-            shader: include_bytes!(concat!(env!("OUT_DIR"), "/lighting.spv")),
+            shader,
             vertex: if radiance {
                 c"vs_lit_radiance"
             } else {

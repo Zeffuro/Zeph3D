@@ -277,6 +277,8 @@ fn clear(color: [f32; 4]) -> Frame<'static> {
         vertices: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     }

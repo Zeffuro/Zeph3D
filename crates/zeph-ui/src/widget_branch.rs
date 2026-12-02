@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Document, Intent, Layer, MAX_DOCUMENT_BYTES, MAX_NODES, Node, SCHEMA_VERSION, TextStyle,
-    Widget, WidgetId, document::Index,
+    ButtonAppearance, Document, Intent, Layer, MAX_DOCUMENT_BYTES, MAX_NODES, Node, SCHEMA_VERSION,
+    TextStyle, Widget, WidgetId, document::Index,
 };
 
 pub const WIDGET_BRANCH_CLIPBOARD_PREFIX: &str = "zeph3d:widget-branch:1\n";
@@ -17,6 +17,12 @@ pub struct WidgetBranch {
     pub(crate) nodes: Vec<Node>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     text_styles: BTreeMap<String, TextStyle>,
+    #[serde(
+        default,
+        deserialize_with = "crate::button_appearance::deserialize_appearances",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    button_appearances: BTreeMap<String, ButtonAppearance>,
 }
 
 impl WidgetBranch {
@@ -46,6 +52,7 @@ impl WidgetBranch {
             .collect();
         let ids: BTreeSet<_> = nodes.iter().map(|node| node.id).collect();
         let mut text_styles = BTreeMap::new();
+        let mut button_appearances = BTreeMap::new();
         for node in &mut nodes {
             if node.id == root {
                 node.parent = None;
@@ -55,11 +62,16 @@ impl WidgetBranch {
             if let Some(name) = node.text_style.as_deref() {
                 text_styles.insert(name.to_owned(), document.text_styles[name].clone());
             }
+            if let Some(name) = node.button_appearance.as_deref() {
+                button_appearances
+                    .insert(name.to_owned(), document.button_appearances[name].clone());
+            }
         }
         Ok(Self {
             root,
             nodes,
             text_styles,
+            button_appearances,
         })
     }
 
@@ -126,6 +138,13 @@ impl WidgetBranch {
                 let style = &self.text_styles[name];
                 if draft.text_styles.get(name) != Some(style) {
                     node.unlink_text_style(style.clone());
+                }
+            }
+            if let Some(name) = node.button_appearance.as_deref() {
+                let appearance = &self.button_appearances[name];
+                if draft.button_appearances.get(name) != Some(appearance) {
+                    node.button_appearance = None;
+                    node.button_fills = Some(Box::new(appearance.fills));
                 }
             }
             node.id = ids[&node.id];
@@ -202,6 +221,13 @@ impl WidgetBranch {
                     .as_deref()
                     .is_none_or(|name| self.text_styles.contains_key(name)),
                 "Missing UI branch text style"
+            );
+            ensure!(
+                node.button_appearance
+                    .as_deref()
+                    .is_none_or(|name| self.button_appearances.contains_key(name)
+                        && node.button_fills.is_none()),
+                "Missing or conflicting UI branch button appearance"
             );
             ensure!(
                 [

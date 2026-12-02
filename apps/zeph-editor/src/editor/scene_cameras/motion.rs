@@ -1,13 +1,14 @@
 use anyhow::Result;
 use eframe::egui;
 use zeph_render::{
-    CameraFollow, CameraFollowCollision, CameraInterpolation, CameraKey, CameraMotion,
-    CameraOffsetSpace, CameraPath, CameraPose, EditorCamera, EditorProjection, Scene, SceneCamera,
+    CameraInterpolation, CameraKey, CameraMotion, CameraPath, CameraPose, CollisionLayer,
+    EditorCamera, EditorProjection, Scene, SceneCamera,
 };
 
 use super::{Change, lens};
 use crate::editor::Editor;
 
+mod follow;
 mod timeline;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,12 +34,6 @@ impl Mode {
             Some(CameraMotion::Path(_)) => Self::Path,
         }
     }
-}
-
-#[derive(Clone)]
-struct FollowDraft {
-    original: Option<CameraFollow>,
-    settings: CameraFollow,
 }
 
 #[derive(Default)]
@@ -69,7 +64,7 @@ impl Editor {
         {
             return EditorCamera::from_pose(last.pose);
         }
-        view.preview_camera(scene, seconds)
+        view.preview_camera_with_layers(scene, seconds, self.session.project().collision_layers())
     }
 
     pub(super) fn scrub_scene_camera(&mut self, camera: String, seconds: f64) {
@@ -90,8 +85,7 @@ impl Editor {
 
 pub(super) fn available(scene: &Scene, view: &SceneCamera) -> bool {
     scene.supports_authored_cameras()
-        || (scene.supports_shot_paths()
-            && scene.cameras.shot_views().any(|shot| shot.id == view.id))
+        && (scene.entities().is_some() || scene.cameras.allows_path(scene, view))
 }
 
 pub(super) fn settings(
@@ -100,18 +94,22 @@ pub(super) fn settings(
     view: &SceneCamera,
     capture: Option<CameraPose>,
     seconds: f64,
+    layers: &[CollisionLayer],
 ) -> Response {
     if !available(scene, view) {
         return Response::default();
     }
-    let shot = scene.supports_shot_paths();
+    let shot = scene.character().is_some();
+    let path_available = scene.cameras.allows_path(scene, view);
     let current = scene.cameras.motion(&view.id);
     let authored = Mode::authored(current);
     let mode_id = ui.make_persistent_id("motion-mode");
     let draft_id = ui.make_persistent_id("follow-draft");
     let mut mode = ui
         .data(|data| data.get_temp::<(Mode, Mode)>(mode_id))
-        .filter(|(original, _)| *original == authored)
+        .filter(|(original, draft)| {
+            *original == authored && (*draft != Mode::Path || path_available)
+        })
         .map_or(authored, |(_, draft)| draft);
     let previous_mode = mode;
     ui.horizontal_wrapped(|ui| {
@@ -120,15 +118,17 @@ pub(super) fn settings(
             .selected_text(mode.label())
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut mode, Mode::Fixed, Mode::Fixed.label());
-                if !shot && scene.entities().is_some() {
+                if scene.entities().is_some() {
                     ui.selectable_value(&mut mode, Mode::Follow, Mode::Follow.label());
                 }
-                ui.selectable_value(&mut mode, Mode::Path, Mode::Path.label());
+                if path_available {
+                    ui.selectable_value(&mut mode, Mode::Path, Mode::Path.label());
+                }
             });
     });
 
     if mode != previous_mode {
-        ui.data_mut(|data| data.remove::<FollowDraft>(draft_id));
+        follow::discard(ui, draft_id);
     }
     ui.data_mut(|data| data.insert_temp(mode_id, (authored, mode)));
     let mut response = Response::default();
@@ -141,7 +141,7 @@ pub(super) fn settings(
                 Some(CameraMotion::Follow(follow)) => Some(follow),
                 _ => None,
             };
-            if let Some(follow) = follow_settings(ui, scene, view, draft_id, original) {
+            if let Some(follow) = follow::settings(ui, scene, view, draft_id, original, layers) {
                 response.change = Some(change(Some(CameraMotion::Follow(follow))));
             }
         }
@@ -154,9 +154,13 @@ pub(super) fn settings(
             if ui.button("Create path").clicked() {
                 let capture = capture
                     .filter(|pose| !shot || pose.projection == EditorProjection::Perspective);
-                match capture
-                    .map_or_else(|| view.authored_camera(scene).map(EditorCamera::pose), Ok)
-                {
+                match capture.map_or_else(
+                    || {
+                        view.authored_camera_with_layers(scene, layers)
+                            .map(EditorCamera::pose)
+                    },
+                    Ok,
+                ) {
                     Ok(pose) => {
                         response.change = Some(change(Some(CameraMotion::Path(CameraPath {
                             keys: vec![CameraKey {
@@ -176,158 +180,6 @@ pub(super) fn settings(
         }
     }
     response
-}
-
-fn follow_settings(
-    ui: &mut egui::Ui,
-    scene: &Scene,
-    view: &SceneCamera,
-    id: egui::Id,
-    original: Option<&CameraFollow>,
-) -> Option<CameraFollow> {
-    let mut draft = ui
-        .data(|data| data.get_temp::<FollowDraft>(id))
-        .filter(|draft| draft.original.as_ref() == original)
-        .map_or_else(
-            || original.cloned().unwrap_or_default(),
-            |draft| draft.settings,
-        );
-    target_picker(ui, scene, view, "Follow target", &mut draft.follow);
-    if draft.follow.is_none() {
-        draft.collision = None;
-    }
-    target_picker(ui, scene, view, "Look At target", &mut draft.look_at);
-    ui.add_enabled_ui(draft.follow.is_some(), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Offset space");
-            ui.selectable_value(&mut draft.offset_space, CameraOffsetSpace::World, "World");
-            ui.selectable_value(&mut draft.offset_space, CameraOffsetSpace::Target, "Target");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Offset");
-            for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut draft.offset) {
-                ui.add(
-                    egui::DragValue::new(value)
-                        .prefix(format!("{axis} "))
-                        .range(-1.0e12..=1.0e12)
-                        .speed(0.1),
-                );
-            }
-        });
-        time_field(
-            ui,
-            "Position damping",
-            &mut draft.position_damping,
-            CameraFollow::MAX_DAMPING,
-        );
-        collision_settings(ui, &mut draft.collision);
-    });
-    ui.add_enabled_ui(draft.look_at.is_some(), |ui| {
-        time_field(
-            ui,
-            "Aim damping",
-            &mut draft.aim_damping,
-            CameraFollow::MAX_DAMPING,
-        );
-    });
-    ui.horizontal_wrapped(|ui| {
-        let label = ui.label("Teleport distance");
-        ui.add(
-            egui::DragValue::new(&mut draft.teleport_distance)
-                .range(0.0..=1.0e12)
-                .speed(0.1),
-        )
-        .labelled_by(label.id);
-    });
-    if ui
-        .add_enabled(
-            (draft.follow.is_some() || draft.look_at.is_some()) && original != Some(&draft),
-            egui::Button::new("Apply follow"),
-        )
-        .clicked()
-    {
-        ui.data_mut(|data| data.remove::<FollowDraft>(id));
-        Some(draft)
-    } else {
-        ui.data_mut(|data| {
-            data.insert_temp(
-                id,
-                FollowDraft {
-                    original: original.cloned(),
-                    settings: draft,
-                },
-            );
-        });
-        None
-    }
-}
-
-fn collision_settings(ui: &mut egui::Ui, collision: &mut Option<CameraFollowCollision>) {
-    let mut enabled = collision.is_some();
-    if ui
-        .checkbox(&mut enabled, "Camera collision")
-        .on_hover_text(
-            "Use Add Component → Camera Obstacle on blocking entities. The sphere probe pulls the camera in immediately and recovers smoothly when clear.",
-        )
-        .changed()
-    {
-        *collision = enabled.then(CameraFollowCollision::default);
-    }
-    if let Some(collision) = collision {
-        for (name, value, range) in [
-            ("Probe radius", &mut collision.radius, 0.01..=10.0),
-            ("Pivot height", &mut collision.pivot_height, -100.0..=100.0),
-        ] {
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label(name);
-                ui.add(egui::DragValue::new(value).range(range).speed(0.01))
-                    .labelled_by(label.id);
-            });
-        }
-        time_field(
-            ui,
-            "Recovery damping",
-            &mut collision.recovery_damping,
-            CameraFollow::MAX_DAMPING,
-        );
-    }
-}
-
-fn target_picker(
-    ui: &mut egui::Ui,
-    scene: &Scene,
-    view: &SceneCamera,
-    label: &str,
-    target: &mut Option<String>,
-) {
-    let Some(entities) = scene.entities() else {
-        return;
-    };
-    let selected = target
-        .as_ref()
-        .and_then(|id| entities.entities.iter().find(|entity| &entity.id == id));
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        egui::ComboBox::from_id_salt(label)
-            .selected_text(selected.map_or("None", |entity| entity.name.as_str()))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(target, None, "None");
-                for entity in &entities.entities {
-                    if view.attached_to.as_ref() == Some(&entity.id) {
-                        continue;
-                    }
-                    if ui
-                        .selectable_label(
-                            target.as_ref() == Some(&entity.id),
-                            format!("{} ({})", entity.name, entity.id),
-                        )
-                        .clicked()
-                    {
-                        *target = Some(entity.id.clone());
-                    }
-                }
-            });
-    });
 }
 
 fn time_field(ui: &mut egui::Ui, name: &str, time: &mut f32, max: f32) {

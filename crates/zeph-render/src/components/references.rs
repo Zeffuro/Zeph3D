@@ -12,8 +12,9 @@ use crate::{
 };
 
 use super::{
-    AuthoredComponent, ComponentDescriptor, ComponentField, ComponentFieldKind, ComponentRecord,
-    ComponentSet, ComponentValue, DecodedComponent, LUAU_SCRIPT_ID, WASM_SCRIPT_ID,
+    AuthoredComponent, BEHAVIOR_STATE_MACHINE_LABEL, ComponentDescriptor, ComponentField,
+    ComponentFieldKind, ComponentRecord, ComponentSet, ComponentValue, DecodedComponent,
+    LUAU_SCRIPT_ID, WASM_SCRIPT_ID,
 };
 
 pub const SHARED_VISUAL_ID: &str = "zeph/shared-visual";
@@ -185,7 +186,7 @@ pub(crate) struct EntityReference<'a> {
 
 impl EntityReference<'_> {
     pub(crate) fn allows_self(&self) -> bool {
-        self.component.is_none()
+        self.component.is_none() || self.component == Some(BEHAVIOR_STATE_MACHINE_LABEL)
     }
 
     fn with_target(&self, target: String) -> Result<Value> {
@@ -213,6 +214,36 @@ impl fmt::Display for EntityReference<'_> {
 }
 
 impl ComponentRecord {
+    pub(crate) fn behavior_graph_binding(&self) -> Option<&crate::BehaviorGraphBinding> {
+        match &self.decoded {
+            DecodedComponent::BehaviorGraphBinding(binding, _) => Some(binding),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_behavior_graph_binding(
+        &self,
+        binding: &crate::BehaviorGraphBinding,
+    ) -> Result<Self> {
+        ensure!(
+            self.behavior_graph_binding().is_some(),
+            "component must already use a gameplay graph"
+        );
+        let Value::Object(fields) = serde_json::to_value(binding)? else {
+            unreachable!("gameplay graph binding serializes to a struct")
+        };
+        let mut authored = self.authored.as_ref().clone();
+        authored.fields = fields;
+        ComponentRecord::new(authored)
+    }
+
+    pub(super) fn behavior_state_machine(&self) -> Option<&crate::BehaviorStateMachine> {
+        match &self.decoded {
+            DecodedComponent::BehaviorStateMachine(machine) => Some(machine),
+            _ => None,
+        }
+    }
+
     pub fn shared_visual_override(&self) -> Option<&EntityVisual> {
         match &self.decoded {
             DecodedComponent::SharedVisual(shared) => shared.visual.as_ref(),
@@ -255,7 +286,32 @@ impl ComponentRecord {
                     component: None,
                 })
             });
-        ordinary.chain(script)
+        let behavior = self
+            .behavior_state_machine()
+            .into_iter()
+            .flat_map(|machine| {
+                machine
+                    .trigger_references()
+                    .map(|(target, _)| EntityReference {
+                        field: "trigger",
+                        target,
+                        component: Some(BEHAVIOR_STATE_MACHINE_LABEL),
+                    })
+            });
+        let binding = self
+            .behavior_graph_binding()
+            .into_iter()
+            .flat_map(|binding| {
+                binding
+                    .sensors
+                    .iter()
+                    .map(|(slot, target)| EntityReference {
+                        field: slot,
+                        target,
+                        component: Some(BEHAVIOR_STATE_MACHINE_LABEL),
+                    })
+            });
+        ordinary.chain(script).chain(behavior).chain(binding)
     }
 
     pub fn remap_entity_references(
@@ -269,6 +325,34 @@ impl ComponentRecord {
     }
 
     fn remapped(&self, remap: &impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        if let Some(binding) = self.behavior_graph_binding() {
+            let mut binding = binding.clone();
+            let mut changed = false;
+            for target in binding.sensors.values_mut() {
+                if let Some(next) = remap(target).filter(|next| next != target) {
+                    *target = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok(None);
+            }
+            let mut authored = (*self.authored).clone();
+            authored.fields = serde_json::from_value(serde_json::to_value(binding)?)?;
+            return Self::new(authored).map(Some);
+        }
+        if let Some(machine) = self.behavior_state_machine() {
+            let mut machine = machine.clone();
+            if !machine.remap_triggers(remap) {
+                return Ok(None);
+            }
+            let mut authored = (*self.authored).clone();
+            authored.fields = serde_json::to_value(machine)?
+                .as_object()
+                .expect("behavior graph serializes to an object")
+                .clone();
+            return Self::new(authored).map(Some);
+        }
         let mut authored = None;
         for reference in self.entity_references() {
             if let Some(target) =

@@ -46,6 +46,10 @@ struct LightingUniforms {
     view_depth: vec4<f32>,
     height_fog: HeightFogUniform,
     shadow_cascades: ShadowCascadeUniform,
+    local_shadows: array<vec4f, 33>,
+    sky_matrix: mat4x4f,
+    environment_irradiance: array<vec4f, 9>,
+    grade_ranges: array<vec4f, 3>,
 };
 
 @group(0) @binding(0) var<uniform> lighting: LightingUniforms;
@@ -72,7 +76,19 @@ fn apply_grade(color: vec3<f32>, grade: GradeUniform) -> vec3<f32> {
     let saturated = mix(vec3<f32>(luma), color, grade.contrast_saturation.y);
     let pivot = vec3<f32>(0.18);
     let contrasted = pivot + (saturated - pivot) * grade.contrast_saturation.x;
-    return clamp(contrasted * grade.gain.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var graded = contrasted * grade.gain.rgb;
+    let ranges = lighting.grade_ranges;
+    if ranges[2].w != 0.0 {
+        let warmth = grade.contrast_saturation.z;
+        let tint = grade.contrast_saturation.w;
+        graded *= vec3f(1.0) + warmth * vec3f(0.25, 0.0, -0.25) + tint * vec3f(0.125, -0.125, 0.125);
+        let brightness = sqrt(clamp(luma, 0.0, 1.0));
+        let shadow = 1.0 - smoothstep(0.0, 0.5, brightness);
+        let highlight = smoothstep(0.5, 1.0, brightness);
+        graded *= vec3f(1.0) + shadow * ranges[0].rgb + (1.0 - shadow - highlight) * ranges[1].rgb + highlight * ranges[2].rgb;
+        graded = (graded - ranges[0].w) / (1.0 - ranges[0].w - ranges[1].w);
+    }
+    return clamp(graded, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn encode_srgb(color: vec3<f32>) -> vec3<f32> {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use zeph_gameplay::{GameplayValue, GameplayValueAction};
 use zeph_scene::Runtime;
 
-use super::{CharacterCollider, CharacterTriggerEvent, CharacterTriggerPhase};
+use super::CharacterTriggerPhase;
 
 pub const MAX_TRIGGER_CONNECTIONS: usize = 32;
 
@@ -47,7 +47,7 @@ pub fn validate_trigger_connections(
     Ok(())
 }
 
-pub(super) struct Connections(HashMap<String, Vec<Connection>>);
+pub(crate) struct Connections(HashMap<String, Vec<Connection>>);
 
 struct Connection {
     authored: TriggerConnection,
@@ -55,14 +55,15 @@ struct Connection {
 }
 
 impl Connections {
-    pub fn new(colliders: &[CharacterCollider]) -> Self {
+    pub(crate) fn new<'a>(
+        authored: impl IntoIterator<Item = (&'a str, &'a [TriggerConnection])>,
+    ) -> Self {
         Self(
-            colliders
-                .iter()
-                .filter(|collider| !collider.connections.is_empty())
-                .map(|collider| {
-                    let connections = collider
-                        .connections
+            authored
+                .into_iter()
+                .filter(|(_, connections)| !connections.is_empty())
+                .map(|(entity, connections)| {
+                    let connections = connections
                         .iter()
                         .cloned()
                         .map(|authored| Connection {
@@ -70,32 +71,30 @@ impl Connections {
                             fired: false,
                         })
                         .collect();
-                    (collider.entity.clone(), connections)
+                    (entity.to_owned(), connections)
                 })
                 .collect(),
         )
     }
 
-    pub fn dispatch(
+    pub(crate) fn dispatch<'a>(
         &mut self,
-        events: &[CharacterTriggerEvent],
+        events: impl IntoIterator<Item = (&'a str, CharacterTriggerPhase)>,
         runtime: &mut Runtime,
     ) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }
-        for event in events {
-            let Some(connections) = self.0.get_mut(event.trigger.as_ref()) else {
+        for (trigger, phase) in events {
+            let Some(connections) = self.0.get_mut(trigger) else {
                 continue;
             };
             for connection in connections {
                 let authored = &connection.authored;
-                if !connection.fired && authored.event == event.phase {
+                if !connection.fired && authored.event == phase {
                     runtime
                         .apply_gameplay_action(&authored.variable, &authored.action)
-                        .with_context(|| {
-                            format!("trigger {:?} {:?}", event.trigger, event.phase)
-                        })?;
+                        .with_context(|| format!("trigger {trigger:?} {phase:?}"))?;
                     connection.fired = authored.once;
                 }
             }

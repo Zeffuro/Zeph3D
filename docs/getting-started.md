@@ -7,15 +7,15 @@ Start in **Zeph3D Editor**. Open it from your shortcut or launch the editor exec
 ## Create your first scene
 
 1. On **Projects**, choose **New project**, enter a name, and choose a folder. **Initialize a local Git repository** is optional. Click **Create project**.
-2. Open **Main** in the **Project** panel. In **Hierarchy**, choose **Add root** and search for **Cube**. Select the result to add it to the scene.
+2. Open **Main** in the **Scenes** panel. In **Hierarchy**, choose **Add root** and search for **Cube**. Select the result to add it to the scene.
 3. Select the cube, choose **Move** in the viewport, and drag an axis handle. Its local values update in **Inspector → Transform**. Press **Ctrl+Z** to undo.
 4. Save with **Ctrl+S** and press **F5** to try the scene in the editor. Choose **Stop** in the viewport to return to editing.
 
-Use **+ New scene** in the **Project** panel to add another scene. **Scene → Scene Settings** opens the current scene's settings.
+Use **+ New scene** in the **Scenes** panel to add another scene. **Scene → Scene Settings** opens the current scene's settings.
 
 ## Try the Showcase
 
-Choose **Open project** and open the `projects/showcase` folder or its `project.json` in the source checkout. In an open project, use **File → Open Project…**. Search the **Project** panel for a scene to try.
+Choose **Open project** and open the `projects/showcase` folder or its `project.json` in the source checkout. In an open project, use **File → Open Project…**. Search the **Scenes** panel for a scene to try.
 
 New projects use `project.zephproject` for project settings and an index of the JSON scene files under `scenes/`. Open the project folder or drop its `.zephproject` file onto the editor.
 

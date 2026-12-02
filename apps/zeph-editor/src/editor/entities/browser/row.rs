@@ -158,7 +158,7 @@ impl EntityEditor {
         scene: &EntityScene,
         row: Row,
         frame: &mut RowFrame<'_>,
-        availability: Availability,
+        availability: Option<Availability<'_>>,
     ) -> Option<RowAction> {
         let height = frame.height;
         let entity = &scene.entities[row.node];
@@ -178,7 +178,7 @@ impl EntityEditor {
 
         ui.push_id((self.scene_id.as_deref(), id), |ui| {
             ui.horizontal(|ui| {
-                let buttons = state::row_controls_width(ui);
+                let buttons = availability.map_or(0.0, |_| state::row_controls_width(ui));
                 hierarchy_indent(ui, row.depth, buttons);
                 let collapsible = self.tree.has_children(row.node) && !self.tree.filtered();
                 if hierarchy_disclosure(
@@ -214,7 +214,8 @@ impl EntityEditor {
                     .or(entity.visual.as_ref());
                 let kind = EntityKind::of(visual);
                 let sense = match (state.locked, collapsible) {
-                    (false, _) => egui::Sense::click_and_drag(),
+                    (false, _) if availability.is_some() => egui::Sense::click_and_drag(),
+                    (false, _) => egui::Sense::click(),
                     (true, true) => egui::Sense::click(),
                     (true, false) => egui::Sense::hover(),
                 };
@@ -254,7 +255,8 @@ impl EntityEditor {
                         !state.locked,
                     );
                 }
-                let action = if let Some(state) = state::row_controls(ui, height, state, inherited)
+                let action = if let Some(state) =
+                    availability.and_then(|_| state::row_controls(ui, height, state, inherited))
                 {
                     Some(RowAction::SetEditorState {
                         entity: id.to_owned(),
@@ -277,7 +279,7 @@ impl EntityEditor {
                     Some(RowAction::Toggle(row.node))
                 } else if state.locked {
                     None
-                } else {
+                } else if let Some(availability) = availability {
                     let context_action = egui::Popup::context_menu(&response)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
@@ -295,9 +297,9 @@ impl EntityEditor {
                                 return self
                                     .creation_catalog
                                     .search(ui, opening, availability)
-                                    .map(|preset| RowAction::AddChild {
+                                    .map(|choice| RowAction::AddChild {
                                         parent: id.to_owned(),
-                                        preset,
+                                        choice,
                                     });
                             }
                             let can_save_prefab = member.is_none()
@@ -318,6 +320,8 @@ impl EntityEditor {
                         .and_then(|popup| popup.inner);
                     context_action
                         .or_else(|| response.clicked().then(|| RowAction::Select(id.to_owned())))
+                } else {
+                    response.clicked().then(|| RowAction::Select(id.to_owned()))
                 };
                 frame.paints.push(RowPaint {
                     node: row.node,
@@ -474,6 +478,7 @@ enum EntityKind {
     Cube,
     Mesh,
     Skinned,
+    Sprite,
 }
 
 impl EntityKind {
@@ -483,6 +488,7 @@ impl EntityKind {
             Some(EntityVisual::Cube) => Self::Cube,
             Some(EntityVisual::Mesh { .. }) => Self::Mesh,
             Some(EntityVisual::Skinned { .. }) => Self::Skinned,
+            Some(EntityVisual::Sprite { .. }) => Self::Sprite,
         }
     }
 
@@ -492,6 +498,7 @@ impl EntityKind {
             Self::Cube => "Cube",
             Self::Mesh => "Mesh",
             Self::Skinned => "Skinned mesh",
+            Self::Sprite => "Sprite",
         }
     }
 
@@ -509,6 +516,13 @@ impl EntityKind {
             paint_link(painter, center, stroke);
         } else if matches!(self, Self::Group) {
             paint_node(painter, center, stroke);
+        } else if matches!(self, Self::Sprite) {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, vec2(11.0, 8.0)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
         } else {
             paint_cube(painter, center, stroke);
         }

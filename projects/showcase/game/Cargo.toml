@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+luau = ["zeph-render/luau"]
+wasm = ["zeph-render/wasm"]
+
 [dependencies]
 anyhow.workspace = true
 glam.workspace = true
@@ -11,3 +15,7 @@ serde_json.workspace = true
 zeph-render.workspace = true
 zeph-scene.workspace = true
 zeph-schedule.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wat = "1"

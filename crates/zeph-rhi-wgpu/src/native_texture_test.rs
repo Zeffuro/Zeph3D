@@ -74,6 +74,8 @@ fn native_sprite_blend_respects_depth_and_antialiasing() -> Result<()> {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

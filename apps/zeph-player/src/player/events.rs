@@ -24,6 +24,21 @@ impl ApplicationHandler for Player {
             .settings
             .as_ref()
             .and_then(super::settings::Screen::deadline);
+        let playing_cues = self.audio.settle_cues();
+        if let Some(deadline) = self.quit_after_cue {
+            if !playing_cues || now >= deadline {
+                events.exit();
+            } else {
+                events.set_control_flow(ControlFlow::WaitUntil(
+                    deadline.min(now + std::time::Duration::from_millis(32)),
+                ));
+            }
+            return;
+        }
+        if playing_cues {
+            let deadline = now + std::time::Duration::from_millis(32);
+            wake_at = Some(wake_at.map_or(deadline, |other| deadline.min(other)));
+        }
         if let Some((deadline, output)) = self.pacer.deadline().zip(self.output.as_ref()) {
             if deadline > now {
                 wake_at = Some(wake_at.map_or(deadline, |other| deadline.min(other)));
@@ -66,6 +81,10 @@ impl ApplicationHandler for Player {
     fn suspended(&mut self, _events: &ActiveEventLoop) {
         self.audio.pause();
         self.suspended = true;
+        if let Some(output) = &mut self.output {
+            output.cursor = None;
+        }
+        self.scene.update_visual_pointer(Extent::default(), None);
         self.pacer.clear();
         self.stats.reset();
         self.invalidate_temporal();
@@ -86,6 +105,11 @@ impl ApplicationHandler for Player {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.quit_after_cue.is_some()
+            && !matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed)
+        {
+            return;
+        }
         let uses_action_input = self.uses_action_input();
         let runtime_ui = self.scene.menu().is_some() && self.args.frames.is_none();
         let editing_text = runtime_ui
@@ -168,9 +192,13 @@ impl ApplicationHandler for Player {
             WindowEvent::Focused(focused) => {
                 output.focused = focused;
                 if !focused {
+                    output.cursor = None;
                     output.character_orbit = false;
                     output.shift_pressed = false;
                     output.control_pressed = false;
+                    if self.scene.update_visual_pointer(Extent::default(), None) {
+                        output.window.request_redraw();
+                    }
                 }
                 self.refresh_input();
             }
@@ -191,6 +219,8 @@ impl ApplicationHandler for Player {
             WindowEvent::Occluded(hidden) => {
                 output.occluded = hidden;
                 if hidden {
+                    output.cursor = None;
+                    self.scene.update_visual_pointer(Extent::default(), None);
                     self.pacer.clear();
                     self.stats.reset();
                     if let Some(history) = &mut self.temporal {
@@ -315,6 +345,9 @@ impl ApplicationHandler for Player {
                     }
                 }
                 output.cursor = Some([position.x, position.y]);
+                if self.scene.uses_visual_pointer() {
+                    output.window.request_redraw();
+                }
                 if runtime_ui {
                     ui::pointer(
                         &mut self.input,
@@ -328,6 +361,9 @@ impl ApplicationHandler for Player {
             }
             WindowEvent::CursorLeft { .. } => {
                 output.cursor = None;
+                if self.scene.uses_visual_pointer() {
+                    output.window.request_redraw();
+                }
                 output.character_orbit = false;
                 if let Some(menu) = self.scene.menu_mut() {
                     let _ = menu.command(zeph_ui::menu::Command::Pointer {

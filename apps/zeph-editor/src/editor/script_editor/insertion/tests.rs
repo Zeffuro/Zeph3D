@@ -254,3 +254,133 @@ fn script_insert_rust_input_actions_preserves_the_starter_and_rejects_duplicates
     );
     Ok(())
 }
+
+#[test]
+fn script_insert_rust_outline_preserves_crlf_and_rejects_duplicate_modules() -> Result<()> {
+    let mut dialog = Dialog::new(1, true);
+    dialog.action = Action::RustOutline;
+    let original = "#![no_std]\r\n// An outline helper can be inserted here.\r\n";
+    let (offset, helper) = dialog.proposal(original)?;
+    assert_eq!(offset, original.len());
+    assert!(helper.contains("pub fn get() -> Option<Style>"));
+    assert!(helper.contains("pub fn set(style: Style) -> bool"));
+    assert!(!helper.replace("\r\n", "").contains('\n'));
+    assert!(dialog.proposal(&format!("{original}{helper}")).is_err());
+    assert!(
+        dialog
+            .proposal("pub mod /* existing */ r#outline;")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn script_insert_rust_entity_properties_uses_the_opt_in_abi() -> Result<()> {
+    let mut dialog = Dialog::new(1, true);
+    dialog.action = Action::RustEntityProperties;
+    let original = "#![no_std]\r\n";
+    let (offset, helper) = dialog.proposal(original)?;
+    assert_eq!(offset, original.len());
+    assert!(helper.contains("wasm_import_module = \"zeph_entity_properties_v1\""));
+    assert!(helper.contains("pub fn get(component: &str, field: &str) -> Option<Value>"));
+    assert!(helper.contains("pub fn set(component: &str, field: &str, value: Value) -> bool"));
+    assert!(helper.contains("pub fn get(field: &str) -> Option<Value>"));
+    assert!(helper.contains("pub fn set(field: &str, value: Value) -> bool"));
+    assert!(helper.contains("pub fn get_text<'a>(field: &str, output: &'a mut [u8])"));
+    assert!(helper.contains("pub fn set_text(field: &str, value: &str) -> bool"));
+    assert!(!helper.replace("\r\n", "").contains('\n'));
+    assert!(dialog.proposal(&format!("{original}{helper}")).is_err());
+    assert!(
+        dialog
+            .proposal("pub mod /* existing */ r#entity_properties;")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "wasm")]
+fn script_insert_upgrades_legacy_entity_properties() -> Result<()> {
+    let mut dialog = Dialog::new(1, true);
+    dialog.action = Action::RustEntityProperties;
+    let previous = include_str!("rust_entity_properties.rs").replace('\n', "\r\n");
+    let (offset, short) = dialog.proposal(&previous)?;
+    assert_eq!(offset, previous.len());
+    assert!(short.contains("pub mod props {"));
+    assert!(!short.contains("wasm_import_module"));
+    assert!(!short.replace("\r\n", "").contains('\n'));
+    assert!(dialog.proposal(&format!("{previous}{short}")).is_err());
+    let nested = format!("mod nested {{\r\n{previous}}}\r\n");
+    assert!(dialog.proposal(&nested).is_err());
+    assert!(
+        dialog
+            .proposal(&format!("mod entity_properties {{}}\r\n{nested}"))
+            .is_err()
+    );
+
+    let (_, entity) = dialog.proposal("pub mod /* custom */ r#props;")?;
+    assert!(entity.contains("pub mod entity_properties {"));
+    assert!(!entity.contains("pub mod props {"));
+    Ok(())
+}
+
+#[test]
+fn script_insert_rust_entity_references_uses_typed_numeric_handles() -> Result<()> {
+    let mut dialog = Dialog::new(1, true);
+    dialog.action = Action::RustEntityReferences;
+    let original = "#![no_std]\r\n";
+    let (offset, helper) = dialog.proposal(original)?;
+    assert_eq!(offset, original.len());
+    assert!(helper.contains("wasm_import_module = \"zeph_entity_refs_v1\""));
+    assert!(helper.contains("pub fn get(field: &str) -> Option<Entity>"));
+    assert!(helper.contains("pub fn set_translation(self, value: [f32; 3]) -> bool"));
+    assert!(helper.contains("pub fn set_outline_width(self, value: f32) -> bool"));
+    assert!(
+        helper
+            .contains("pub fn field(self, component: &str, field: &str) -> Option<ComponentField>")
+    );
+    assert!(helper.contains("pub fn boolean(self) -> Option<bool>"));
+    assert!(helper.contains("pub fn set_number(self, value: f32) -> bool"));
+    assert!(helper.contains("pub fn vector3(self) -> Option<[f32; 3]>"));
+    assert!(!helper.replace("\r\n", "").contains('\n'));
+    assert!(dialog.proposal(&format!("{original}{helper}")).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "wasm")]
+fn script_insert_upgrades_legacy_entity_references_in_place() -> Result<()> {
+    let mut dialog = Dialog::new(1, true);
+    dialog.action = Action::RustEntityReferences;
+    let complete = include_str!("rust_entity_references.rs");
+    let old_tail = concat!(
+        "            unsafe { write(self.0.get(), field as u32, tag, x, y, z) != 0 }\n",
+        "        }\n    }\n"
+    );
+    let body_end = complete.find(old_tail).unwrap() + old_tail.len();
+    let previous = format!("{}}}\n", &complete[..body_end]);
+    let before = "#![no_std]\nfn earlier() {}\n";
+    let after = "fn update() { let _ = entities::get(\"door\"); }\n";
+    for ending in ["\n", "\r\n"] {
+        let mut source = format!("{before}{previous}{after}").replace('\n', ending);
+        let (offset, field_methods) = dialog.proposal(&source)?;
+        assert_eq!(&source[offset..offset + 1], "}");
+        assert!(field_methods.contains("fn resolve_native("));
+        assert!(!field_methods.contains("pub mod entities"));
+        let expected = format!("{before}{complete}{after}").replace('\n', ending);
+        source.insert_str(offset, &field_methods);
+        assert_eq!(source, expected);
+        assert!(syn::parse_file(&source).is_ok());
+        assert!(dialog.proposal(&source).is_err());
+    }
+
+    for foreign in [
+        "pub mod /* custom */ r#entities;".to_owned(),
+        format!("mod nested {{\n{previous}}}\n"),
+        format!("mod entities {{}}\n/*\n{previous}*/\n"),
+        previous.replace("fn outline_enabled", "fn visible"),
+    ] {
+        assert!(dialog.proposal(&foreign).is_err());
+    }
+    Ok(())
+}

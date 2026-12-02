@@ -7,10 +7,14 @@ use zeph_asset::AssetId;
 
 use crate::components::{ComponentRecord, ComponentValue, validate_entity_reference_path};
 
+mod runtime;
+
+pub use zeph_gameplay::script_properties::COMPONENT_ID as RUNTIME_COMPONENT_ID;
+
 const DIRECTIVE: &str = "@property";
 pub(crate) const OVERRIDE_PREFIX: &str = "script_property/";
 pub(crate) const MAX_PROPERTIES: usize = 32;
-pub const MAX_PROPERTY_STRING_CHARS: usize = 256;
+pub const MAX_PROPERTY_STRING_CHARS: usize = zeph_gameplay::script_properties::MAX_STRING_CHARS;
 const MAX_PACKED_SCHEMA_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -86,10 +90,12 @@ pub struct ScriptProperties {
     fields: Vec<ScriptProperty>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct ScriptProperty {
     pub name: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub kind: ScriptPropertyKind,
     pub asset_kind: Option<ScriptAssetKind>,
     pub default: ComponentValue,
@@ -103,6 +109,8 @@ struct Declaration {
     name: String,
     default: Value,
     label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     #[serde(rename = "type")]
     kind: Option<ScriptPropertyKind>,
     #[serde(
@@ -147,18 +155,29 @@ impl ScriptProperties {
     ) -> Result<Self> {
         let mut fields = Vec::new();
         let mut names = HashSet::new();
+        let doc_marker = if comment == "//" { '/' } else { '-' };
+        let mut documentation = String::new();
         for (index, line) in source.lines().enumerate() {
             let line = after_comments(line.trim_start());
             if line.is_empty() {
+                documentation.clear();
                 continue;
             }
             let Some(line) = line.strip_prefix(comment) else {
                 break;
             };
+            if let Some(text) = line.strip_prefix(doc_marker).filter(|s| s.starts_with(' ')) {
+                if !documentation.is_empty() {
+                    documentation.push('\n');
+                }
+                documentation.push_str(text.trim());
+                continue;
+            }
             let Some(json) = line
                 .strip_prefix(DIRECTIVE)
                 .filter(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
             else {
+                documentation.clear();
                 continue;
             };
             let field = (|| {
@@ -166,7 +185,16 @@ impl ScriptProperties {
                     fields.len() < MAX_PROPERTIES,
                     "expected at most {MAX_PROPERTIES} properties"
                 );
-                let declaration = serde_json::from_str::<Declaration>(json.trim())?;
+                let mut declaration = serde_json::from_str::<Declaration>(json.trim())?;
+                if declaration.description.is_none() && !documentation.trim().is_empty() {
+                    declaration.description = Some(
+                        documentation
+                            .chars()
+                            .filter(|c| !c.is_control() || *c == '\n')
+                            .take(512)
+                            .collect(),
+                    );
+                }
                 let field = ScriptProperty::from_declaration(declaration)?;
                 ensure!(
                     names.insert(field.name.clone()),
@@ -177,6 +205,7 @@ impl ScriptProperties {
             })()
             .with_context(|| format!("Script properties, line {}", index + 1))?;
             fields.push(field);
+            documentation.clear();
         }
         Ok(Self { fields })
     }
@@ -298,6 +327,7 @@ impl ScriptProperty {
             name: self.name.clone(),
             default,
             label: Some(self.label.clone()),
+            description: self.description.clone(),
             kind: Some(self.kind),
             asset_kind: self.asset_kind,
             min,
@@ -310,12 +340,21 @@ impl ScriptProperty {
             name,
             default,
             label,
+            description,
             kind,
             asset_kind,
             min,
             max,
         } = declaration;
         validate_name(&name)?;
+        if let Some(text) = &description {
+            ensure!(
+                !text.trim().is_empty()
+                    && text.chars().count() <= 512
+                    && !text.chars().any(|c| c.is_control() && c != '\n'),
+                "property description must contain 1 to 512 characters of text"
+            );
+        }
         let label = label.unwrap_or_else(|| name.replace('_', " "));
         ensure!(
             label == label.trim()
@@ -389,6 +428,7 @@ impl ScriptProperty {
         let field = Self {
             name,
             label,
+            description,
             kind,
             asset_kind,
             default,
@@ -560,7 +600,7 @@ fn integer(value: &Value) -> Result<i32> {
 }
 
 fn valid_string(value: &str) -> bool {
-    value.chars().count() <= MAX_PROPERTY_STRING_CHARS && !value.chars().any(char::is_control)
+    zeph_gameplay::script_properties::valid_string(value)
 }
 
 #[cfg(test)]

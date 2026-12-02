@@ -24,13 +24,14 @@ use super::DIAGNOSTIC_IDLE;
 
 mod definition;
 mod diagnostics;
+mod hover;
 mod protocol;
 mod transport;
 mod view;
 pub(super) use definition::Location;
 #[cfg(feature = "wasm")]
 pub(super) use view::snippet_layout;
-pub(super) use view::source_id;
+pub(super) use view::{char_to_byte, source_id};
 
 #[cfg(test)]
 mod tests;
@@ -60,6 +61,8 @@ struct PendingCompletion {
 pub(super) struct Language {
     worker: Option<Worker>,
     reply: Option<Analysis>,
+    property_reply: Option<Analysis>,
+    property_catalog: view::PropertyCatalog,
     diagnostics: Option<Diagnostics>,
     revision: u64,
     caret: Option<usize>,
@@ -80,6 +83,8 @@ pub(super) struct Language {
     navigation: view::Navigation,
     outline: view::Outline,
     definition: definition::Definition,
+    hover: hover::Hover,
+    hover_supported: bool,
     pub(super) bracket_colors: Option<bool>,
 }
 
@@ -107,6 +112,7 @@ impl Language {
         self.diagnostics = None;
         self.close_completions();
         self.definition.clear();
+        self.hover.clear();
         let now = Instant::now();
         self.pending_at = Some(
             now + if fresh_document {
@@ -139,6 +145,7 @@ impl Language {
             return;
         }
         self.worker = None;
+        self.reset_hover_worker();
         self.error = None;
         self.diagnostics_error = None;
         self.rust_crate = Some(root.to_owned());
@@ -155,6 +162,7 @@ impl Language {
         if self.rust_crate.as_deref() == Some(root) && self.worker.is_some() {
             // rust-analyzer reloads the disk version asynchronously after didClose.
             self.worker = None;
+            self.reset_hover_worker();
             self.rust_crate = None;
             self.refresh_analysis();
         }
@@ -182,6 +190,7 @@ impl Language {
         match project.and_then(|project| Worker::start(project, ctx.clone())) {
             Ok(worker) => {
                 self.worker = Some(worker);
+                self.reset_hover_worker();
                 self.error = None;
                 self.diagnostics_error = None;
                 self.token_revision = None;
@@ -210,7 +219,9 @@ impl Language {
                     } else if reply.completions.is_empty() {
                         self.requested_cursor = None;
                     }
-                    self.selected = 0;
+                    if self.property_reply.is_none() {
+                        self.selected = 0;
+                    }
                     self.reply = Some(reply);
                 }
                 Ok(WorkerReply::Diagnostics(diagnostics))
@@ -224,12 +235,15 @@ impl Language {
                 Ok(WorkerReply::Definition { request, result }) => {
                     self.definition.receive(request, result);
                 }
+                Ok(WorkerReply::HoverSupported) => self.hover_supported = true,
+                Ok(WorkerReply::Hover(result)) => self.hover.receive(result),
                 Ok(_) => {}
                 Err(error) => failure = Some(error),
             }
         }
         if let Some(error) = failure {
             self.worker = None;
+            self.reset_hover_worker();
             self.reply = None;
             self.diagnostics = None;
             self.close_completions();
@@ -304,6 +318,7 @@ impl Language {
         {
             ctx.request_repaint_after(ready - now);
         }
+        self.update_hover(ctx, now);
     }
 
     fn submit(&mut self, job: Work, ctx: &egui::Context) -> bool {
@@ -320,6 +335,7 @@ impl Language {
                 self.poll();
                 if self.worker.is_some() {
                     self.worker = None;
+                    self.reset_hover_worker();
                     self.close_completions();
                     self.definition.worker_stopped();
                     self.error = Some("Script language server stopped".into());
@@ -350,6 +366,7 @@ impl Language {
     }
 
     fn close_completions(&mut self) {
+        self.property_reply = None;
         self.pending_completion = None;
         self.requested_cursor = None;
         self.completion_menu = false;
@@ -377,6 +394,7 @@ enum Work {
     Analyze(Job),
     Diagnose(u64),
     Define { request: u64, job: Job },
+    Hover(hover::Probe),
 }
 
 struct Analysis {
@@ -395,6 +413,8 @@ enum WorkerReply {
         request: u64,
         result: Result<Vec<Location>>,
     },
+    HoverSupported,
+    Hover(Vec<hover::Section>),
 }
 
 struct Worker {
@@ -456,6 +476,12 @@ fn run(
     ctx: &egui::Context,
 ) -> Result<()> {
     let mut server = project.connect(cancelled.clone())?;
+    if server.hover_provider {
+        if results.send(Ok(WorkerReply::HoverSupported)).is_err() {
+            return Ok(());
+        }
+        ctx.request_repaint();
+    }
     let mut open = OpenDocuments::default();
     let mut analyzed_source = None;
     while let Ok(work) = requests.recv() {
@@ -472,6 +498,7 @@ fn run(
                 let result = definition::lookup(&mut server, &mut open, job);
                 WorkerReply::Definition { request, result }
             }
+            Work::Hover(probe) => WorkerReply::Hover(hover::lookup(&mut server, &open, probe)?),
             Work::Diagnose(revision) => {
                 let (Some((uri, current)), Some(source)) = (&open.active, &analyzed_source) else {
                     continue;

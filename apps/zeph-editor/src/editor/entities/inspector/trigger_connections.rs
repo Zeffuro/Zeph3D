@@ -4,17 +4,19 @@ use eframe::egui;
 use zeph_render::{
     CharacterTriggerPhase as Phase, GameplayValue, GameplayValueAction as Action,
     MAX_TRIGGER_CONNECTIONS, Project, TriggerConnection, editing::EditCommand,
-    validate_trigger_connections,
+    editing::EntityPropertyEdit, validate_trigger_connections,
 };
 
 use super::{InspectorEdit, SelectionView, property_row};
 use crate::editor::{
     gameplay_fields::{action_value_field, action_value_label, choose_action, choose_variable},
+    physics_colliders::edit_layer_selection,
     workbench_inspector::property_section,
 };
 
 #[derive(Default)]
 pub(super) struct Draft {
+    target: Option<(String, String)>,
     source: Vec<TriggerConnection>,
     connections: Vec<TriggerConnection>,
     reveal: bool,
@@ -36,24 +38,49 @@ impl Draft {
         if selection.entities.len() != 1 {
             return None;
         }
-        let character = selection.authored.character.as_ref()?;
-        let (index, collider) = character
-            .colliders
-            .iter()
-            .enumerate()
-            .find(|(_, collider)| collider.trigger && collider.entity == selection.active.id)?;
-        if self.source != collider.connections {
-            self.source.clone_from(&collider.connections);
-            self.connections.clone_from(&collider.connections);
-        }
-        let values = match project {
-            Some(project) => project.gameplay_variables_for(Some(selection.authored)),
-            None => Cow::Borrowed(&selection.authored.gameplay_values),
+        let character = selection.authored.character.as_ref();
+        let legacy = character.and_then(|character| {
+            character
+                .colliders
+                .iter()
+                .enumerate()
+                .find(|(_, collider)| collider.trigger && collider.entity == selection.active.id)
+        });
+        let hierarchy = selection.active.components.box_trigger_3d();
+        let source = if let Some(trigger) = hierarchy {
+            &trigger.connections
+        } else {
+            &legacy?.1.connections
         };
+        self.sync(selection, source);
+        let values = gameplay_values(selection, project);
         let reveal = std::mem::take(&mut self.reveal);
+        let mut membership = hierarchy.and_then(|trigger| trigger.membership.clone());
         let controls = |ui: &mut egui::Ui| {
-            ui.add_enabled_ui(!previewing, |ui| self.controls(ui, &values))
-                .inner
+            ui.add_enabled_ui(!previewing, |ui| {
+                if hierarchy.is_some() {
+                    edit_layer_selection(
+                        ui,
+                        "Membership",
+                        "A scene Character Controller detects this trigger if its Trigger mask includes one of these layers.",
+                        project.map_or(&[][..], Project::collision_layers),
+                        &mut membership,
+                    );
+                }
+                let phases: &[Phase] = if character.is_some()
+                    || source.iter().any(|connection| connection.event == Phase::Interacted)
+                {
+                    &[Phase::Entered, Phase::Exited, Phase::Interacted]
+                } else {
+                    &[Phase::Entered, Phase::Exited]
+                };
+                self.controls(
+                    ui,
+                    &values,
+                    phases,
+                )
+            })
+            .inner
         };
         let apply = if reveal {
             let response = egui::CollapsingHeader::new("Trigger events")
@@ -66,23 +93,53 @@ impl Draft {
         } else {
             property_section(ui, "Trigger events", true, !filter.is_empty(), controls)
         };
-        if apply != Some(true) {
-            return None;
+        let connections = apply.flatten();
+        if let Some(trigger) = hierarchy {
+            if membership == trigger.membership && connections.is_none() {
+                return None;
+            }
+            return Some(InspectorEdit::Apply(selection.edit(
+                EntityPropertyEdit::BoxTrigger3d {
+                    value: Box::new(zeph_render::components::BoxTrigger3d {
+                        membership,
+                        connections: connections.unwrap_or_else(|| trigger.connections.clone()),
+                    }),
+                },
+            )));
         }
-        let mut character = character.clone();
-        character.colliders[index]
-            .connections
-            .clone_from(&self.connections);
+        let connections = connections?;
+        let mut character = character?.clone();
+        character.colliders[legacy?.0].connections = connections;
         Some(InspectorEdit::Apply(EditCommand::SetCharacter {
             scene: selection.scene.into(),
             character: Some(Box::new(character)),
         }))
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, values: &BTreeMap<String, GameplayValue>) -> bool {
+    pub(super) fn sync(&mut self, selection: &SelectionView<'_>, source: &[TriggerConnection]) {
+        let target = (selection.scene, selection.active.id.as_str());
+        if self
+            .target
+            .as_ref()
+            .map(|(scene, entity)| (scene.as_str(), entity.as_str()))
+            != Some(target)
+            || self.source.as_slice() != source
+        {
+            self.target = Some((target.0.into(), target.1.into()));
+            self.source = source.to_vec();
+            self.connections.clone_from(&self.source);
+        }
+    }
+
+    pub(super) fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        values: &BTreeMap<String, GameplayValue>,
+        phases: &[Phase],
+    ) -> Option<Vec<TriggerConnection>> {
         if values.is_empty() {
             ui.weak("Add a variable in Scene Settings or Project Settings to connect it here.");
-            return false;
+            return None;
         }
         let mut remove = None;
         for (index, connection) in self.connections.iter_mut().enumerate() {
@@ -92,7 +149,7 @@ impl Draft {
                         egui::ComboBox::from_id_salt("phase")
                             .selected_text(phase_label(connection.event))
                             .show_ui(ui, |ui| {
-                                for phase in [Phase::Entered, Phase::Exited, Phase::Interacted] {
+                                for &phase in phases {
                                     ui.selectable_value(
                                         &mut connection.event,
                                         phase,
@@ -120,26 +177,24 @@ impl Draft {
         if let Some(index) = remove {
             self.connections.remove(index);
         }
-        let next = [Phase::Entered, Phase::Exited, Phase::Interacted]
-            .into_iter()
-            .find_map(|event| {
-                values
-                    .iter()
-                    .find(|(name, _)| {
-                        !self
-                            .connections
-                            .iter()
-                            .any(|row| row.event == event && &row.variable == *name)
-                    })
-                    .map(|(name, value)| TriggerConnection {
-                        event,
-                        variable: name.clone(),
-                        action: Action::Set {
-                            value: value.clone(),
-                        },
-                        once: false,
-                    })
-            });
+        let next = phases.iter().copied().find_map(|event| {
+            values
+                .iter()
+                .find(|(name, _)| {
+                    !self
+                        .connections
+                        .iter()
+                        .any(|row| row.event == event && &row.variable == *name)
+                })
+                .map(|(name, value)| TriggerConnection {
+                    event,
+                    variable: name.clone(),
+                    action: Action::Set {
+                        value: value.clone(),
+                    },
+                    once: false,
+                })
+        });
         let changed = self.connections != self.source;
         let validation = changed
             .then(|| validate_trigger_connections(&self.connections, values).err())
@@ -172,7 +227,17 @@ impl Draft {
         if let Some(error) = validation {
             ui.colored_label(ui.visuals().error_fg_color, error.to_string());
         }
-        apply
+        apply.then(|| self.connections.clone())
+    }
+}
+
+pub(super) fn gameplay_values<'a>(
+    selection: &SelectionView<'a>,
+    project: Option<&'a Project>,
+) -> Cow<'a, BTreeMap<String, GameplayValue>> {
+    match project {
+        Some(project) => project.gameplay_variables_for(Some(selection.authored)),
+        None => Cow::Borrowed(&selection.authored.gameplay_values),
     }
 }
 

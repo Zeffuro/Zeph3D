@@ -9,6 +9,8 @@ use anyhow::{Context, Result, ensure};
 use crate::{AssetId, RuntimeAssetDir};
 
 const PCM_MONO_48KHZ: [u8; 16] = [1, 0, 1, 0, 0x80, 0xbb, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0];
+const MAX_CUE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CUE_SECONDS: u64 = 2;
 
 pub fn load_audio_path(project: &Path, id: &AssetId) -> Result<PathBuf> {
     RuntimeAssetDir::open(&project.join("assets"))?.load_audio_path(id)
@@ -21,9 +23,36 @@ impl RuntimeAssetDir {
         open_wave(&path)?;
         Ok(path)
     }
+
+    pub fn load_audio_cue_path(&self, id: &AssetId) -> Result<PathBuf> {
+        id.audio_relative_path()?;
+        let path = self.require(id)?;
+        open_cue_wave(&path)?;
+        Ok(path)
+    }
 }
 
 pub fn open_wave(path: &Path) -> Result<(File, u64)> {
+    open_wave_for(path, false)
+}
+
+pub fn open_cue_wave(path: &Path) -> Result<(File, u64)> {
+    open_wave_for(path, true)
+}
+
+pub fn read_cue_wave(path: &Path) -> Result<Vec<u8>> {
+    let (wave, size) = open_cue_wave(path)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    wave.take(size).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == size,
+        "button sound changed while reading"
+    );
+    validate_wave_for(&mut std::io::Cursor::new(&bytes), size, true)?;
+    Ok(bytes)
+}
+
+fn open_wave_for(path: &Path, cue: bool) -> Result<(File, u64)> {
     ensure!(path.is_file(), "{} is not a regular file", path.display());
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let metadata = file.metadata()?;
@@ -33,12 +62,17 @@ pub fn open_wave(path: &Path) -> Result<(File, u64)> {
         path.display()
     );
     let size = metadata.len();
-    validate_wave(&mut file, size).with_context(|| format!("validate {}", path.display()))?;
+    validate_wave_for(&mut file, size, cue)
+        .with_context(|| format!("validate {}", path.display()))?;
     file.rewind()?;
     Ok((file, size))
 }
 
-fn validate_wave(file: &mut (impl Read + Seek), size: u64) -> Result<()> {
+fn validate_wave_for(file: &mut (impl Read + Seek), size: u64, cue: bool) -> Result<()> {
+    ensure!(
+        !cue || size <= MAX_CUE_BYTES,
+        "button sound must fit within 2 MiB including WAV metadata"
+    );
     let mut riff = [0; 12];
     file.read_exact(&mut riff).context("read WAV header")?;
     ensure!(
@@ -48,7 +82,7 @@ fn validate_wave(file: &mut (impl Read + Seek), size: u64) -> Result<()> {
     let end = 8 + u64::from(u32::from_le_bytes(riff[4..8].try_into()?));
     ensure!(end == size, "WAV RIFF length does not match the file");
     let mut offset = 12;
-    let mut format_found = false;
+    let mut pcm = None;
     let mut data_found = false;
     for _ in 0..128 {
         if offset == end {
@@ -64,21 +98,31 @@ fn validate_wave(file: &mut (impl Read + Seek), size: u64) -> Result<()> {
         match &chunk[..4] {
             b"fmt " => {
                 ensure!(
-                    !format_found && matches!(length, 16 | 18),
+                    pcm.is_none() && matches!(length, 16 | 18),
                     "invalid WAV format chunk"
                 );
                 let mut format = [0; 18];
                 file.read_exact(&mut format[..length as usize])?;
-                ensure!(
-                    format[..16] == PCM_MONO_48KHZ && format[16..] == [0, 0],
-                    "expected mono 48 kHz signed 16-bit PCM WAV"
-                );
-                format_found = true;
+                pcm = Some(if cue {
+                    validate_cue_format(format)?
+                } else {
+                    ensure!(
+                        format[..16] == PCM_MONO_48KHZ && format[16..] == [0, 0],
+                        "expected mono 48 kHz signed 16-bit PCM WAV"
+                    );
+                    (2, 96_000)
+                });
             }
             b"data" => {
+                let (block, bytes_per_second) =
+                    pcm.context("WAV PCM data must follow its format")?;
                 ensure!(
-                    format_found && !data_found && length > 0 && length.is_multiple_of(2),
+                    !data_found && length > 0 && length.is_multiple_of(block),
                     "invalid WAV PCM data chunk"
+                );
+                ensure!(
+                    !cue || length <= bytes_per_second * MAX_CUE_SECONDS,
+                    "button sound must be at most {MAX_CUE_SECONDS} seconds"
                 );
                 data_found = true;
             }
@@ -90,11 +134,35 @@ fn validate_wave(file: &mut (impl Read + Seek), size: u64) -> Result<()> {
     Ok(())
 }
 
+fn validate_cue_format(format: [u8; 18]) -> Result<(u64, u64)> {
+    let encoding = u16::from_le_bytes([format[0], format[1]]);
+    let channels = u16::from_le_bytes([format[2], format[3]]);
+    let sample_rate = u32::from_le_bytes(format[4..8].try_into()?);
+    let byte_rate = u32::from_le_bytes(format[8..12].try_into()?);
+    let block = u16::from_le_bytes([format[12], format[13]]);
+    let bits = u16::from_le_bytes([format[14], format[15]]);
+    ensure!(
+        encoding == 1
+            && (1..=2).contains(&channels)
+            && (8_000..=192_000).contains(&sample_rate)
+            && bits == 16
+            && block == 2 * channels
+            && byte_rate == u32::from(block) * sample_rate
+            && format[16..] == [0, 0],
+        "button sound requires mono or stereo signed 16-bit PCM WAV at 8–192 kHz"
+    );
+    Ok((u64::from(block), u64::from(byte_rate)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    fn validate_wave(file: &mut (impl Read + Seek), size: u64) -> Result<()> {
+        validate_wave_for(file, size, false)
+    }
 
     fn wave(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
         let mut wave = b"RIFF\0\0\0\0WAVE".to_vec();

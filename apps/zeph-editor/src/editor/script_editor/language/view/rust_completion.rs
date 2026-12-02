@@ -196,6 +196,7 @@ mod tests {
             path: "lib.rs".into(),
             text: source.into(),
             saved: source.into(),
+            save_error: None,
             revision: 1,
             #[cfg(feature = "luau")]
             syntax_error: None,

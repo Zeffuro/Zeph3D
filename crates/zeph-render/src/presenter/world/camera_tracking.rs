@@ -1,25 +1,95 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use glam::{Mat4, Quat, Vec3};
+use zeph_physics::PhysicsWorld3d;
 use zeph_scene::{EntityId, FIXED_HZ, Runtime};
 
 use crate::{
-    CameraFollow, CameraMotion, EditorCamera, EntityScene, Scene, SceneCamera,
-    camera::{FollowSample, ObstacleBox, RigidPose, SceneObstacles, sweep_boxes},
+    CameraFollow, CameraMotion, CollisionLayer, EditorCamera, EntityScene, Scene, SceneCamera,
+    camera::{
+        CameraBlockers, FollowSample, ObstacleBox, ObstacleShape, RigidPose, SceneObstacles,
+        sweep_obstacles,
+    },
     picking::AuthoredGeometry,
 };
 
 type WorldPose = (Mat4, Quat);
 
+pub(in crate::presenter) enum PlayCameraHeading {
+    Fixed(Quat),
+    Mounted(EntityId),
+    Follow(String),
+}
+
+impl PlayCameraHeading {
+    pub(in crate::presenter) fn new(
+        scene: &Scene,
+        geometry: &AuthoredGeometry,
+    ) -> Result<Option<Self>> {
+        let Some(view) = scene.play_camera_view() else {
+            return Ok(None);
+        };
+        let heading = match scene.cameras.motion(&view.id) {
+            Some(CameraMotion::Follow(_)) => Self::Follow(view.id.clone()),
+            Some(CameraMotion::Path(_)) => return Ok(None),
+            None => {
+                if let Some(anchor) = &view.attached_to {
+                    let (entity, _) = geometry
+                        .entities()
+                        .find(|(_, id)| *id == anchor.as_str())
+                        .context("Play camera mount is missing from the runtime scene")?;
+                    Self::Mounted(entity)
+                } else {
+                    Self::Fixed(view.base_camera(scene)?.rotation())
+                }
+            }
+        };
+        Ok(Some(heading))
+    }
+
+    pub(super) fn read(&self, runtime: &Runtime) -> Result<Vec3> {
+        let rotation = match self {
+            Self::Fixed(rotation) => *rotation,
+            Self::Mounted(entity) => {
+                runtime
+                    .fixed_rigid_transform(*entity)
+                    .context("Missing fixed Play camera mount pose")?
+                    .1
+            }
+            Self::Follow(id) => {
+                let states = runtime
+                    .fixed_pose_state::<CameraViews>()
+                    .context("Missing fixed Follow camera tracking state")?;
+                states
+                    .views
+                    .iter()
+                    .find(|state| state.id == id.as_str())
+                    .context("Missing fixed Play camera Follow pose")?
+                    .sample
+                    .fixed_rotation()
+            }
+        };
+        let forward = (rotation * Vec3::NEG_Z).with_y(0.0);
+        // A vertical view has no ground-facing forward. Use its screen-right axis.
+        if forward.length_squared() <= 1e-8 {
+            Ok(Vec3::Y.cross(rotation * Vec3::X).normalize())
+        } else {
+            Ok(forward.normalize())
+        }
+    }
+}
+
 struct CameraViews {
     views: Vec<FollowView>,
     obstacles: Vec<TrackedObstacle>,
+    terrain: Option<Arc<PhysicsWorld3d>>,
 }
 
 struct TrackedObstacle {
     entity: EntityId,
-    half_extents: Vec3,
+    shape: ObstacleShape,
     bounds: Option<ObstacleBox>,
     moved: bool,
 }
@@ -33,7 +103,7 @@ struct FollowView {
     authored: EditorCamera,
     base: EditorCamera,
     sample: FollowSample,
-    blockers: Vec<usize>,
+    blockers: CameraBlockers,
 }
 
 impl FollowView {
@@ -50,6 +120,7 @@ pub(in crate::presenter) fn attach_camera_tracking(
     runtime: &mut Runtime,
     geometry: &AuthoredGeometry,
     entities: Option<&EntityScene>,
+    layers: &[CollisionLayer],
 ) -> Result<()> {
     let views = scene.cameras.views.iter().filter_map(|camera| {
         let CameraMotion::Follow(settings) = scene.cameras.motion(&camera.id)? else {
@@ -69,28 +140,32 @@ pub(in crate::presenter) fn attach_camera_tracking(
         let scene = entities
             .or_else(|| scene.entities())
             .context("Camera collision requires an entity scene")?;
-        Some(SceneObstacles::new(scene)?)
+        let sources = views
+            .clone()
+            .filter_map(|(_, settings)| settings.collision.map(|collision| collision.source));
+        Some(SceneObstacles::new(scene, layers, sources)?)
     } else {
         None
     };
     let obstacles = authored_obstacles
         .iter()
-        .flat_map(SceneObstacles::marked)
-        .map(|(name, half_extents)| {
+        .flat_map(SceneObstacles::boxes)
+        .map(|(name, shape)| {
             let entity =
                 entity(name).context("Camera obstacle is missing from the runtime scene")?;
             Ok(TrackedObstacle {
                 entity,
-                half_extents,
+                shape,
                 moved: false,
                 bounds: runtime
                     .fixed_world_transform(entity)
-                    .map(|pose| ObstacleBox::at(half_extents, pose)),
+                    .map(|pose| shape.at(pose)),
             })
         })
         .collect::<Result<Vec<_>>>()?;
     let poses = |id| runtime.fixed_rigid_transform(id);
     let mut states = Vec::new();
+    let mut terrain = None;
     for (camera, settings) in views {
         let authored = camera.base_camera(scene)?;
         let mount = camera.attached_to.as_deref().and_then(entity);
@@ -100,18 +175,30 @@ pub(in crate::presenter) fn attach_camera_tracking(
             .unwrap_or(authored);
         let target = settings.follow.as_deref().and_then(entity);
         let aim = settings.look_at.as_deref().and_then(entity);
-        let blockers = settings
-            .collision
-            .and(authored_obstacles.as_ref())
-            .map_or_else(Vec::new, |marked| {
-                marked.blockers(settings.follow.as_deref(), camera.attached_to.as_deref())
-            });
+        let blockers = if let Some(obstacles) = &authored_obstacles {
+            let blockers = obstacles.blockers(settings, camera.attached_to.as_deref(), layers)?;
+            if blockers.terrain && terrain.is_none() {
+                terrain = Some(obstacles.terrain_probe(scene)?);
+            }
+            blockers
+        } else {
+            CameraBlockers::default()
+        };
         let sample = FollowSample::new(
             base,
             settings,
             target.and_then(poses),
             aim.and_then(poses),
-            |origin, delta, radius| cast(&obstacles, &blockers, origin, delta, radius),
+            |origin, delta, radius| {
+                cast(
+                    &obstacles,
+                    terrain.as_deref(),
+                    &blockers,
+                    origin,
+                    delta,
+                    radius,
+                )
+            },
         );
         states.push(FollowView {
             id: camera.id.clone(),
@@ -136,6 +223,7 @@ pub(in crate::presenter) fn attach_camera_tracking(
         CameraViews {
             views: states,
             obstacles,
+            terrain,
         },
         entities,
         step,
@@ -145,13 +233,18 @@ pub(in crate::presenter) fn attach_camera_tracking(
 
 fn cast(
     obstacles: &[TrackedObstacle],
-    blockers: &[usize],
+    terrain: Option<&PhysicsWorld3d>,
+    blockers: &CameraBlockers,
     origin: Vec3,
     delta: Vec3,
     radius: f32,
 ) -> Option<f32> {
-    sweep_boxes(
-        blockers.iter().filter_map(|&index| obstacles[index].bounds),
+    sweep_obstacles(
+        blockers
+            .boxes
+            .iter()
+            .filter_map(|&index| obstacles[index].bounds),
+        terrain.filter(|_| blockers.terrain),
         origin,
         delta,
         radius,
@@ -160,7 +253,7 @@ fn cast(
 
 fn step(states: &mut CameraViews, read: &mut dyn FnMut(EntityId) -> Option<WorldPose>) {
     for obstacle in &mut states.obstacles {
-        let bounds = read(obstacle.entity).map(|pose| ObstacleBox::at(obstacle.half_extents, pose));
+        let bounds = read(obstacle.entity).map(|pose| obstacle.shape.at(pose));
         obstacle.moved = bounds != obstacle.bounds;
         obstacle.bounds = bounds;
     }
@@ -175,7 +268,16 @@ fn step(states: &mut CameraViews, read: &mut dyn FnMut(EntityId) -> Option<World
             target,
             aim,
             1.0 / FIXED_HZ as f32,
-            |origin, delta, radius| cast(&states.obstacles, &view.blockers, origin, delta, radius),
+            |origin, delta, radius| {
+                cast(
+                    &states.obstacles,
+                    states.terrain.as_deref(),
+                    &view.blockers,
+                    origin,
+                    delta,
+                    radius,
+                )
+            },
         );
     }
 }
@@ -184,6 +286,7 @@ pub(super) fn sample(
     runtime: Option<&Runtime>,
     scene: &Scene,
     view: &SceneCamera,
+    layers: &[CollisionLayer],
 ) -> Result<EditorCamera> {
     if let Some(runtime) = runtime
         && let Some(states) = runtime.fixed_pose_state::<CameraViews>()
@@ -199,29 +302,35 @@ pub(super) fn sample(
         });
         let camera = state.sample.sampled(state.base, alpha)?;
         if alpha < 1.0
-            && !state.blockers.is_empty()
+            && (state.blockers.terrain || !state.blockers.boxes.is_empty())
             && let Some(collision) = state.settings.collision
             && let Some((target, _)) = state
                 .target
                 .and_then(|id| runtime.extracted_rigid_transform(id))
         {
             return collision.constrain(camera, target, |origin, delta, radius| {
-                let boxes = state.blockers.iter().filter_map(|&index| {
+                let boxes = state.blockers.boxes.iter().filter_map(|&index| {
                     let obstacle = &states.obstacles[index];
                     if obstacle.moved {
                         runtime
                             .extracted_world_transform(obstacle.entity)
-                            .map(|pose| ObstacleBox::at(obstacle.half_extents, pose))
+                            .map(|pose| obstacle.shape.at(pose))
                     } else {
                         obstacle.bounds
                     }
                 });
-                sweep_boxes(boxes, origin, delta, radius)
+                sweep_obstacles(
+                    boxes,
+                    states.terrain.as_deref().filter(|_| state.blockers.terrain),
+                    origin,
+                    delta,
+                    radius,
+                )
             });
         }
         return Ok(camera);
     }
-    view.authored_camera(scene)
+    view.authored_camera_with_layers(scene, layers)
 }
 
 pub(super) fn cut(runtime: Option<&Runtime>, view: &SceneCamera) -> Option<(u64, usize)> {

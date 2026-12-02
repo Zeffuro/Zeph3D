@@ -4,6 +4,10 @@ mod foliage;
 mod foliage_density;
 mod game;
 mod luau;
+mod outline;
+mod physics_2d;
+mod physics_3d;
+mod project_shader;
 mod references;
 mod wasm;
 
@@ -24,15 +28,32 @@ pub(crate) use decal::ProjectedDecal;
 pub(crate) use foliage::FoliageWind;
 use foliage_density::FoliageDensity;
 pub use game::{
-    GameComponent, GameComponentRegistration, RuntimeComponentSnapshot, register_game_components,
+    GameComponent, GameComponentRegistration, GameScriptField, RuntimeComponentSnapshot,
+    register_game_components,
 };
 pub use luau::LUAU_SCRIPT_ID;
+pub use outline::OUTLINE_ID;
+pub(crate) use outline::Outline;
+pub use physics_2d::{
+    BOX_COLLIDER_2D_ID, CHARACTER_BODY_2D_ID, CIRCLE_COLLIDER_2D_ID, CharacterBody2d, Collider2d,
+    ColliderShape2d, RIGID_BODY_2D_ID, RigidBody2d, TOP_DOWN_MOVEMENT_ID, TopDownMovement,
+};
+pub(crate) use physics_3d::rigid_body_parent_basis;
+pub use physics_3d::{
+    BOX_COLLIDER_3D_ID, BOX_TRIGGER_3D_ID, BoxTrigger3d, CHARACTER_MOTOR_3D_ID,
+    CharacterMotorSettings3d, RIGID_BODY_3D_ID, RigidBody3d,
+};
+pub use project_shader::PROJECT_SHADER_ID;
 pub use references::SHARED_VISUAL_ID;
 pub(crate) use references::validate_entity_reference_path;
 use references::{SHARED_VISUAL_DESCRIPTOR, SHARED_VISUAL_V1, SharedVisual};
 pub use wasm::WASM_SCRIPT_ID;
 
 pub const VISUAL_OFFSET_ID: &str = "zeph/visual-offset";
+pub const ANIMATION_STATE_MACHINE_ID: &str = "zeph/animation-state-machine";
+pub const BEHAVIOR_STATE_MACHINE_ID: &str = "zeph/behavior-state-machine";
+const BEHAVIOR_STATE_MACHINE_LABEL: &str = "Gameplay State Machine";
+pub const SPRITE_ANIMATION_ID: &str = "zeph/sprite-animation";
 const MAX_ID_BYTES: usize = 96;
 pub(crate) const MAX_COMPONENTS: usize = 16;
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
@@ -111,7 +132,7 @@ const VISUAL_OFFSET_FIELDS: [ComponentField; 4] = [
     axis("z", "Z"),
 ];
 
-static DESCRIPTORS: [ComponentDescriptor; 8] = [
+static DESCRIPTORS: &[ComponentDescriptor] = &[
     ComponentDescriptor {
         id: VISUAL_OFFSET_ID,
         version: 1,
@@ -123,18 +144,68 @@ static DESCRIPTORS: [ComponentDescriptor; 8] = [
     SHARED_VISUAL_DESCRIPTOR,
     camera_obstacle::DESCRIPTOR,
     decal::DESCRIPTOR,
+    outline::DESCRIPTOR,
+    project_shader::DESCRIPTOR,
     foliage::DESCRIPTOR,
     foliage_density::DESCRIPTOR,
     luau::DESCRIPTOR,
     wasm::DESCRIPTOR,
+    physics_2d::CHARACTER_BODY,
+    physics_2d::RIGID_BODY,
+    physics_2d::BOX_COLLIDER,
+    physics_2d::CIRCLE_COLLIDER,
+    physics_2d::TOP_DOWN_MOVEMENT,
+    physics_3d::CHARACTER_MOTOR,
+    physics_3d::BOX_COLLIDER,
+    physics_3d::BOX_TRIGGER,
+    physics_3d::RIGID_BODY,
+    ComponentDescriptor {
+        id: ANIMATION_STATE_MACHINE_ID,
+        version: 1,
+        label: "Animation State Machine",
+        fields: &[],
+        decode: decode_animation_state_machine,
+        migrate_from: None,
+    },
+    ComponentDescriptor {
+        id: BEHAVIOR_STATE_MACHINE_ID,
+        version: 1,
+        label: BEHAVIOR_STATE_MACHINE_LABEL,
+        fields: &[],
+        decode: decode_behavior_state_machine,
+        migrate_from: None,
+    },
+    ComponentDescriptor {
+        id: SPRITE_ANIMATION_ID,
+        version: 1,
+        label: "Sprite Animation",
+        fields: &[],
+        decode: decode_sprite_animation,
+        migrate_from: None,
+    },
 ];
 
 pub fn descriptors() -> &'static [ComponentDescriptor] {
-    game::current_descriptors().unwrap_or(&DESCRIPTORS)
+    game::current_descriptors().unwrap_or(DESCRIPTORS)
 }
 
 pub fn descriptor(id: &str) -> Option<&'static ComponentDescriptor> {
     descriptors().iter().find(|schema| schema.id == id)
+}
+
+pub fn field_description(id: &str, field: &str) -> Option<&'static str> {
+    match (id, field) {
+        (OUTLINE_ID, "enabled") => Some("Draw a contour around the attached visual."),
+        (OUTLINE_ID, "width") => {
+            Some("Sprites use source texels. Meshes use hundredths of the normalized model unit.")
+        }
+        (OUTLINE_ID, "on_hover") => {
+            Some("Show the outline while the pointer is over the visible part of this entity.")
+        }
+        (OUTLINE_ID, "pixelated") => Some("Use stepped edges for a Sprite outline."),
+        (OUTLINE_ID, "red" | "green" | "blue") => Some("Linear color channel of the contour."),
+        _ => game::field_description(id, field),
+    }
 }
 
 fn versioned_descriptor(id: &str, version: u32) -> Option<&'static ComponentDescriptor> {
@@ -170,16 +241,83 @@ enum DecodedComponent {
     SharedVisual(Arc<SharedVisual>),
     CameraObstacle(Option<glam::Vec3>),
     ProjectedDecal(Arc<ProjectedDecal>),
+    Outline(Outline),
+    ProjectShader(Arc<crate::project_shaders::Binding>),
     FoliageWind(FoliageWind),
     FoliageDensity(FoliageDensity),
     Luau(Arc<luau::Binding>),
     Wasm(Arc<wasm::Binding>),
+    CharacterBody2d(CharacterBody2d),
+    RigidBody2d(RigidBody2d),
+    Collider2d(Collider2d),
+    TopDownMovement(TopDownMovement),
+    CharacterMotor3d(CharacterMotorSettings3d),
+    BoxCollider3d,
+    BoxTrigger3d(Arc<BoxTrigger3d>),
+    RigidBody3d(RigidBody3d),
+    AnimationStateMachine(Arc<crate::AnimationStateMachine>),
+    AnimationGraphBinding(Arc<crate::AnimationGraphBinding>),
+    BehaviorStateMachine(Arc<crate::BehaviorStateMachine>),
+    BehaviorGraphBinding(
+        Arc<crate::BehaviorGraphBinding>,
+        Option<Arc<crate::BehaviorStateMachine>>,
+    ),
+    SpriteAnimation(Arc<crate::SpriteAnimation>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+fn decode_animation_state_machine(fields: &Map<String, Value>) -> Result<DecodedComponent> {
+    if fields.contains_key("graph") {
+        let binding: crate::AnimationGraphBinding =
+            serde_json::from_value(Value::Object(fields.clone()))?;
+        binding.validate()?;
+        return Ok(DecodedComponent::AnimationGraphBinding(Arc::new(binding)));
+    }
+    let machine: crate::AnimationStateMachine =
+        serde_json::from_value(Value::Object(fields.clone()))?;
+    machine.validate()?;
+    Ok(DecodedComponent::AnimationStateMachine(Arc::new(machine)))
+}
+
+fn decode_sprite_animation(fields: &Map<String, Value>) -> Result<DecodedComponent> {
+    let animation: crate::SpriteAnimation = serde_json::from_value(Value::Object(fields.clone()))?;
+    animation.validate()?;
+    Ok(DecodedComponent::SpriteAnimation(Arc::new(animation)))
+}
+
+fn decode_behavior_state_machine(fields: &Map<String, Value>) -> Result<DecodedComponent> {
+    if fields.contains_key("graph") {
+        let binding: crate::BehaviorGraphBinding =
+            serde_json::from_value(Value::Object(fields.clone()))?;
+        binding.validate()?;
+        return Ok(DecodedComponent::BehaviorGraphBinding(
+            Arc::new(binding),
+            None,
+        ));
+    }
+    let machine: crate::BehaviorStateMachine =
+        serde_json::from_value(Value::Object(fields.clone()))?;
+    machine.validate()?;
+    Ok(DecodedComponent::BehaviorStateMachine(Arc::new(machine)))
+}
+
+#[derive(Clone, Debug)]
 pub struct ComponentRecord {
     authored: Arc<AuthoredComponent>,
     decoded: DecodedComponent,
+}
+
+impl PartialEq for ComponentRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.authored == other.authored
+            && (self.decoded == other.decoded
+                || matches!(
+                    (&self.decoded, &other.decoded),
+                    (
+                        DecodedComponent::BehaviorGraphBinding(..),
+                        DecodedComponent::BehaviorGraphBinding(..)
+                    )
+                ))
+    }
 }
 
 impl Serialize for ComponentRecord {
@@ -375,6 +513,147 @@ impl<'de> Deserialize<'de> for ComponentSet {
 }
 
 impl ComponentSet {
+    pub fn behavior_state_machine(&self) -> Option<&crate::BehaviorStateMachine> {
+        self.get(BEHAVIOR_STATE_MACHINE_ID)?
+            .behavior_state_machine()
+    }
+
+    pub fn behavior_graph_binding(&self) -> Option<&crate::BehaviorGraphBinding> {
+        self.get(BEHAVIOR_STATE_MACHINE_ID)?
+            .behavior_graph_binding()
+    }
+
+    pub(crate) fn effective_behavior_state_machine(&self) -> Option<&crate::BehaviorStateMachine> {
+        match &self.get(BEHAVIOR_STATE_MACHINE_ID)?.decoded {
+            DecodedComponent::BehaviorGraphBinding(_, Some(machine))
+            | DecodedComponent::BehaviorStateMachine(machine) => Some(machine),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve_behavior_graph(
+        &mut self,
+        graphs: &std::collections::BTreeMap<zeph_asset::AssetId, crate::BehaviorStateMachine>,
+    ) -> Result<()> {
+        let Some(record) = self
+            .0
+            .iter_mut()
+            .find(|row| row.id() == BEHAVIOR_STATE_MACHINE_ID)
+        else {
+            return Ok(());
+        };
+        if let DecodedComponent::BehaviorGraphBinding(binding, resolved) = &mut record.decoded {
+            let graph = graphs
+                .get(&binding.graph)
+                .with_context(|| format!("missing gameplay graph asset {}", binding.graph))?;
+            *resolved = Some(Arc::new(binding.resolve(graph)?));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_resolved_behavior_graph(&mut self) {
+        for record in &mut self.0 {
+            if let DecodedComponent::BehaviorGraphBinding(_, resolved) = &mut record.decoded {
+                *resolved = None;
+            }
+        }
+    }
+
+    pub(crate) fn set_behavior_graph_binding(
+        &mut self,
+        binding: Option<&crate::BehaviorGraphBinding>,
+    ) -> Result<()> {
+        self.set_typed_component(BEHAVIOR_STATE_MACHINE_ID, binding)
+    }
+
+    pub(crate) fn set_behavior_state_machine(
+        &mut self,
+        machine: Option<&crate::BehaviorStateMachine>,
+    ) -> Result<()> {
+        self.set_typed_component(BEHAVIOR_STATE_MACHINE_ID, machine)
+    }
+
+    pub fn animation_state_machine(&self) -> Option<&crate::AnimationStateMachine> {
+        match &self.get(ANIMATION_STATE_MACHINE_ID)?.decoded {
+            DecodedComponent::AnimationStateMachine(machine) => Some(machine),
+            _ => None,
+        }
+    }
+
+    pub fn animation_graph_binding(&self) -> Option<&crate::AnimationGraphBinding> {
+        match &self.get(ANIMATION_STATE_MACHINE_ID)?.decoded {
+            DecodedComponent::AnimationGraphBinding(binding) => Some(binding),
+            _ => None,
+        }
+    }
+
+    pub fn has_animation_state_machine(&self) -> bool {
+        self.get(ANIMATION_STATE_MACHINE_ID).is_some_and(|record| {
+            matches!(
+                &record.decoded,
+                DecodedComponent::AnimationStateMachine(_)
+                    | DecodedComponent::AnimationGraphBinding(_)
+            )
+        })
+    }
+
+    pub(crate) fn set_animation_graph_binding(
+        &mut self,
+        binding: Option<&crate::AnimationGraphBinding>,
+    ) -> Result<()> {
+        self.set_typed_component(ANIMATION_STATE_MACHINE_ID, binding)
+    }
+
+    pub(crate) fn set_animation_state_machine(
+        &mut self,
+        machine: Option<&crate::AnimationStateMachine>,
+    ) -> Result<()> {
+        self.set_typed_component(ANIMATION_STATE_MACHINE_ID, machine)
+    }
+
+    pub fn sprite_animation(&self) -> Option<&crate::SpriteAnimation> {
+        self.sprite_animation_data().map(Arc::as_ref)
+    }
+
+    pub(crate) fn shared_sprite_animation(&self) -> Option<Arc<crate::SpriteAnimation>> {
+        self.sprite_animation_data().cloned()
+    }
+
+    fn sprite_animation_data(&self) -> Option<&Arc<crate::SpriteAnimation>> {
+        match &self.get(SPRITE_ANIMATION_ID)?.decoded {
+            DecodedComponent::SpriteAnimation(animation) => Some(animation),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_sprite_animation(
+        &mut self,
+        animation: Option<&crate::SpriteAnimation>,
+    ) -> Result<()> {
+        if let Some(animation) = animation {
+            animation.validate()?;
+        }
+        self.set_typed_component(SPRITE_ANIMATION_ID, animation)
+    }
+
+    fn set_typed_component(&mut self, id: &str, value: Option<&impl Serialize>) -> Result<()> {
+        let record = value
+            .map(|value| {
+                let Value::Object(fields) = serde_json::to_value(value)? else {
+                    unreachable!("typed component serializes to a struct")
+                };
+                ComponentRecord::new(AuthoredComponent {
+                    id: id.to_owned(),
+                    version: 1,
+                    fields,
+                    required: true,
+                })
+            })
+            .transpose()?;
+        self.replace(id, record);
+        self.validate()
+    }
+
     pub(crate) fn script_property_assets(&self) -> impl Iterator<Item = &AssetId> {
         self.0.iter().flat_map(|record| match &record.decoded {
             DecodedComponent::Luau(binding) => binding.property_assets.as_slice(),
@@ -413,6 +692,23 @@ impl ComponentSet {
                 "duplicate component type {:?}",
                 record.id()
             );
+        }
+        if self.get(BOX_COLLIDER_2D_ID).is_some() {
+            self.validate_collider_2d(BOX_COLLIDER_2D_ID)?;
+        }
+        ensure!(
+            self.rigid_body_2d().is_none() || !self.rigid_body_2d_conflicts(RIGID_BODY_2D_ID),
+            "Rigid Body 2D cannot share an entity with Character Body 2D or Top-Down Movement"
+        );
+        if self.rigid_body_3d().is_some()
+            && let Some(reason) = self.rigid_body_3d_conflict(RIGID_BODY_3D_ID)
+        {
+            bail!("{reason}");
+        }
+        if self.box_trigger_3d().is_some()
+            && let Some(reason) = self.box_trigger_3d_conflict(BOX_TRIGGER_3D_ID)
+        {
+            bail!("{reason}");
         }
         Ok(())
     }
@@ -463,10 +759,25 @@ impl ComponentSet {
         let schema =
             registered.with_context(|| format!("component type {id:?} is not registered"))?;
         if present {
+            self.validate_collider_2d(id)?;
+            ensure!(
+                !self.rigid_body_2d_conflicts(id),
+                "Rigid Body 2D cannot share an entity with Character Body 2D or Top-Down Movement"
+            );
+            if let Some(reason) = self
+                .box_trigger_3d_conflict(id)
+                .or_else(|| self.rigid_body_3d_conflict(id))
+            {
+                bail!("{reason}");
+            }
             ensure!(
                 self.0.len() < MAX_COMPONENTS,
                 "an entity may have at most {MAX_COMPONENTS} components"
             );
+            if id == BEHAVIOR_STATE_MACHINE_ID {
+                return self
+                    .set_behavior_state_machine(Some(&crate::BehaviorStateMachine::default()));
+            }
             let record = ComponentRecord::new(AuthoredComponent {
                 id: schema.id.to_owned(),
                 version: schema.version,
@@ -618,7 +929,21 @@ fn decode_script_override_asset(
     decode().with_context(|| format!("script property {id:?}"))
 }
 
+pub(crate) use game::script_fields;
 pub(crate) use game::{attach_game_component, inspect_game_components};
+pub fn documented_script_fields() -> impl Iterator<
+    Item = (
+        zeph_gameplay::properties::references::NativeField,
+        Option<&'static str>,
+    ),
+> {
+    descriptors()
+        .iter()
+        .flat_map(|schema| game::script_fields(schema.id))
+        .map(|(_, field)| (field, field_description(field.component, field.id)))
+}
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(crate) use game::bind_game_script_fields;
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {
     ensure!(

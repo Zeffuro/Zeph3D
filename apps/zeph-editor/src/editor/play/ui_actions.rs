@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use zeph_render::{SaveSlotAction, SceneUiAction};
 use zeph_ui::menu::Command as MenuCommand;
 
-use super::{Command, Editor, Session};
+use super::{Editor, Session};
 
 impl Session {
     pub(super) fn allow_scene_actions(&mut self) -> Result<()> {
@@ -33,6 +33,7 @@ impl Editor {
         let Some(menu) = session.renderer.menu_mut() else {
             return Ok(false);
         };
+        self.play.audio.collect_cues(self.session.project(), menu);
         let current = menu.ui().layer();
         // Consume all scene actions for this input batch, including inactive-page actions.
         let mut next = None;
@@ -71,7 +72,7 @@ impl Editor {
             .as_ref()
             .and_then(|id| SceneUiAction::from_id(id.as_str()))
         {
-            Some(SceneUiAction::Quit) => self.change_play(Command::Stop)?,
+            Some(SceneUiAction::Quit) => self.stop_play(true)?,
             Some(SceneUiAction::Start(target)) => {
                 let project = self.session.project();
                 let index = project.scene_index(Some(target))?;
@@ -133,6 +134,7 @@ mod tests {
     use zeph_ui::Layer;
 
     use super::*;
+    use crate::editor::play::Command;
     use crate::preview::PreviewSettings;
 
     #[test]

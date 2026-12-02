@@ -3,6 +3,7 @@ use super::{
     LightingVertex, MaterialDetailVertex, MaterialUvVertex, Options, Result, SIZE, Vertex,
     WgpuOffscreen, material_draw, pixel, quad, resolved, upload,
 };
+use zeph_rhi::{Extent, TextureFormat, TextureUpload};
 
 #[test]
 #[ignore = "requires a native wgpu adapter"]
@@ -20,6 +21,86 @@ fn native_hdr_world_guides_preserve_depth_and_lighting_views() -> Result<()> {
 #[ignore = "requires a native wgpu adapter"]
 fn native_hdr_world_sprites_interleave_with_material_draws() -> Result<()> {
     check_at_each_aa(|target| check_world_guides(target, true))
+}
+
+#[test]
+#[ignore = "requires a native wgpu adapter"]
+fn native_hdr_world_sprite_cutout_preserves_depth_and_atlas_mip() -> Result<()> {
+    check_at_each_aa(|target| {
+        let cel = [[255, 0, 0, 127], [255, 0, 0, 128], [0, 0, 255, 255]];
+        let full = upload(target, &cel)?;
+        let rear = upload(target, &[[0, 255, 0, 255]])?;
+        let neighbor = [255, 0, 255, 255];
+        let texels = [cel[0], cel[1], cel[2], neighbor];
+        let mut mips = vec![(0..64 * 64).flat_map(|i| texels[(i % 64) / 16]).collect()];
+        mips.extend((0..6).rev().map(|level| neighbor.repeat(1 << (2 * level))));
+        let atlas = target.upload_texture(TextureUpload {
+            extent: Extent {
+                width: 64,
+                height: 64,
+            },
+            format: TextureFormat::Rgba8Unorm,
+            mips: &mips,
+        })?;
+        let sprite = |z, u_scale| {
+            quad([-0.5, -0.25], z).map(|[x, y, z, u]| Vertex {
+                clip_position: [x, y, z, 1.0],
+                color: [1.0; 4],
+                uv: [u * u_scale, 0.5],
+                ..Default::default()
+            })
+        };
+        let mut uniforms: LightingUniforms = bytemuck::Zeroable::zeroed();
+        let identity = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j)));
+        uniforms.camera_matrix = identity;
+        uniforms.light_matrix = identity;
+        uniforms.sun[2] = 1.0;
+        uniforms.view_depth = [0.0, 0.0, -1.0, 2.0];
+        let tone = resolved(1.0);
+        let cutout = [[0, tone, 0, 255], [tone, 0, 0, 255], [0, 0, tone, 255]];
+        for (texture, u_scale, expected) in [
+            (DrawTexture::WorldCutoutSprite(full), 1.0, cutout),
+            (DrawTexture::WorldAtlasSprite(atlas), 0.75, cutout),
+            (
+                DrawTexture::WorldCutoutSprite(atlas),
+                0.75,
+                [[tone, 0, tone, 255]; 3],
+            ),
+        ] {
+            let vertices = [sprite(0.75, u_scale), sprite(0.5, 1.0)].concat();
+            let draws = [(0, texture), (6, DrawTexture::WorldSprite(rear))].map(
+                |(first_vertex, texture)| Draw {
+                    first_vertex,
+                    vertex_count: 6,
+                    texture: Some(texture),
+                    alpha: AlphaMode::Opaque,
+                },
+            );
+            let pixels = target.draw_rgba8(Frame {
+                clear: [0.0, 0.0, 0.0, 1.0],
+                vertices: &vertices,
+                material_details: &[],
+                material_uvs: &[],
+                draws: &draws,
+                lighting: Some(LightingFrame {
+                    vertices: &[],
+                    uniforms,
+                    environment: None,
+                    radiance_3d: None,
+                }),
+                project_surfaces: &[],
+                terrain: None,
+                radiance_2d: None,
+                visibility: None,
+            })?;
+            assert_eq!(
+                [25, 29, 33].map(|x| pixel(&pixels, x)),
+                expected,
+                "{texture:?}"
+            );
+        }
+        Ok(())
+    })
 }
 
 fn check_at_each_aa(check: fn(&mut WgpuOffscreen) -> Result<()>) -> Result<()> {
@@ -124,6 +205,8 @@ fn check_world_guides(target: &mut WgpuOffscreen, textured: bool) -> Result<()> 
             vertices: &[],
             ..lighting
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };
@@ -318,6 +401,8 @@ fn check_composition(target: &mut WgpuOffscreen) -> Result<()> {
             vertices: &legacy,
             uniforms,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

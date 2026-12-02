@@ -2,7 +2,7 @@ use glam::Mat4;
 use zeph_rhi::{
     AntiAliasing, DrawTexture, HDR_TEMPORAL_COMPOSE_PASS, HDR_TEMPORAL_DEPTH_COPY_PASS,
     HDR_TEMPORAL_LAYERS_PASS, HDR_TEMPORAL_RESOLVE_PASS, HdrMotion, LightingFrame,
-    LightingUniforms, LightingVertex, TextureFormat, TextureHandle, TextureUpload, Usage,
+    LightingUniforms, LightingVertex, TextureFormat, TextureUpload, Usage,
 };
 
 use super::*;
@@ -76,7 +76,15 @@ fn viewport_temporal_hdr_preserves_linear_motion_and_composition() -> Result<()>
         mips: &[vec![255; 4]],
         format: TextureFormat::Rgba8Srgb,
     })?;
-    verify_post_history_layers(&mut viewport, Some(sprite))?;
+    for front in [
+        DrawTexture::WorldSprite(sprite),
+        DrawTexture::WorldAtlasSprite(sprite),
+    ] {
+        verify_post_history_layers(
+            &mut viewport,
+            Some([front, DrawTexture::WorldSprite(sprite)]),
+        )?;
+    }
 
     let mut msaa = WgpuViewport::new_with_anti_aliasing(
         &adapter,
@@ -172,7 +180,7 @@ fn verify_camera_reprojection(viewport: &mut WgpuViewport) -> Result<()> {
 
 fn verify_post_history_layers(
     viewport: &mut WgpuViewport,
-    sprite: Option<TextureHandle>,
+    sprites: Option<[DrawTexture; 2]>,
 ) -> Result<()> {
     let geometry = world_quad([-0.9, -0.9, 0.9, 0.9], 0.2, BLUE);
     let motion = geometry.map(|vertex| {
@@ -184,7 +192,7 @@ fn verify_post_history_layers(
         }
     });
     let sample = |viewport: &mut WgpuViewport, frame, continuous| {
-        if sprite.is_some() {
+        if sprites.is_some() {
             let report = viewport
                 .draw_temporal_hdr_motion(
                     frame,
@@ -218,13 +226,13 @@ fn verify_post_history_layers(
         Draw {
             first_vertex: 0,
             vertex_count: 6,
-            texture: Some(sprite.map_or(DrawTexture::WorldGuide, DrawTexture::WorldSprite)),
+            texture: Some(sprites.map_or(DrawTexture::WorldGuide, |[front, _]| front)),
             alpha: AlphaMode::Opaque,
         },
         Draw {
             first_vertex: 6,
             vertex_count: 6,
-            texture: sprite.map(DrawTexture::WorldSprite),
+            texture: sprites.map(|[_, rear]| rear),
             alpha: AlphaMode::Blend,
         },
         Draw {
@@ -401,6 +409,8 @@ fn world(vertices: &[LightingVertex]) -> Frame<'_> {
                 ..LightingUniforms::zeroed()
             },
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     }

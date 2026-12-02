@@ -134,7 +134,9 @@ fn rust_module_creation_focuses_the_new_source_after_confirmation() -> Result<()
         }
     };
     let initial = frame(editor, Vec::new());
-    click(editor, point(&initial, "New Module…")?);
+    click(editor, point(&initial, "File")?);
+    let file_menu = frame(editor, Vec::new());
+    click(editor, point(&file_menu, "New Module…")?);
     frame(editor, Vec::new());
     let named = frame(editor, vec![egui::Event::Text("movement".into())]);
     click(editor, point(&named, "Create Module")?);

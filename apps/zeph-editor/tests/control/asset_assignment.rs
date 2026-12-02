@@ -62,6 +62,8 @@ fn newly_cooked_mesh_visual_validates_and_round_trips_as_one_edit() -> Result<()
             set("mesh/wrong-id"),
             set("mesh/large"),
             inspect(),
+            invoke("undo"),
+            inspect(),
             set("mesh/new"),
             inspect(),
             set("mesh/new"),
@@ -75,15 +77,11 @@ fn newly_cooked_mesh_visual_validates_and_round_trips_as_one_edit() -> Result<()
     for (index, reply) in replies.iter().enumerate() {
         assert_eq!(
             reply.get("error").is_some(),
-            (1..=3).contains(&index),
+            (1..=2).contains(&index),
             "{reply}"
         );
     }
-    for (index, detail) in [
-        (1, "mesh/missing"),
-        (2, "declares ID"),
-        (3, "vertex submission limit"),
-    ] {
+    for (index, detail) in [(1, "mesh/missing"), (2, "declares ID")] {
         assert!(
             replies[index].to_string().contains(detail),
             "{}",
@@ -92,24 +90,22 @@ fn newly_cooked_mesh_visual_validates_and_round_trips_as_one_edit() -> Result<()
     }
     let state = |index: usize| &replies[index]["result"];
     let geometry = |index| &state(index)["scene"]["geometry"];
-    assert_eq!(geometry(0), geometry(4));
-    assert_eq!(state(4)["revision"], 0);
-    assert_eq!(state(4)["dirty"], false);
-    for (before, after) in geometry(0)["entities"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(geometry(6)["entities"].as_array().unwrap())
-    {
-        let mut expected = before.clone();
-        expected["visual"] = visual("mesh/new");
-        assert_eq!(&expected, after);
+    assert!(state(4)["scene"].get("hdr").is_none());
+    assert_eq!(state(4)["revision"], 1);
+    assert_eq!(state(4)["dirty"], true);
+    assert_eq!(geometry(6), geometry(0));
+    assert_eq!(state(6)["dirty"], false);
+    for (index, asset) in [(4, "mesh/large"), (8, "mesh/new")] {
+        let mut expected = geometry(0).clone();
+        for entity in expected["entities"].as_array_mut().unwrap() {
+            entity["visual"] = visual(asset);
+        }
+        assert_eq!(&expected, geometry(index));
     }
-    assert_eq!(state(6)["revision"], 1);
-    assert_eq!(geometry(9), geometry(0));
-    assert_eq!(state(9)["dirty"], false);
-    assert_eq!(geometry(11), geometry(6));
+    assert_eq!(geometry(11), geometry(0));
+    assert_eq!(state(11)["dirty"], false);
+    assert_eq!(geometry(13), geometry(8));
     let reopened = request_all(project, &[inspect()])?;
-    assert_eq!(reopened[0]["result"]["scene"]["geometry"], *geometry(6));
+    assert_eq!(reopened[0]["result"]["scene"]["geometry"], *geometry(8));
     Ok(())
 }

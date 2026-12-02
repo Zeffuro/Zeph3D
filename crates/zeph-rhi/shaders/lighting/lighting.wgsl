@@ -141,7 +141,10 @@ fn cascade_blend(position: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(smoothstep(range.x, range.y, view_depth), smoothstep(range.z, range.w, view_depth));
 }
 
-fn sample_cascade(matrix: mat4x4<f32>, world: vec4<f32>, normal: vec3<f32>, side: i32, tile_x: i32, bias: f32) -> f32 {
+fn sample_directional_shadow(
+    matrix: mat4x4<f32>, world: vec4<f32>, normal: vec3<f32>,
+    extent: vec2<i32>, tile_x: i32, bias: f32,
+) -> f32 {
     let x = vec3<f32>(matrix[0].x, matrix[1].x, matrix[2].x);
     let y = vec3<f32>(matrix[0].y, matrix[1].y, matrix[2].y);
     let z = vec3<f32>(matrix[0].z, matrix[1].z, matrix[2].z);
@@ -149,8 +152,8 @@ fn sample_cascade(matrix: mat4x4<f32>, world: vec4<f32>, normal: vec3<f32>, side
     let denominator = select(-1.0, 1.0, slope >= 0.0) * max(abs(slope), 0.15 * length(z));
     // Predict the receiver's depth at each PCF tap to avoid biasing the whole footprint.
     let gradient = vec2<f32>(dot(normal, x) / dot(x, x), -dot(normal, y) / dot(y, y))
-        * (-2.0 * dot(z, z) / (f32(side) * denominator));
-    return filter_shadow(matrix * world, vec2<i32>(side), tile_x, bias, gradient);
+        * (vec2<f32>(-2.0 * dot(z, z)) / (vec2<f32>(extent) * denominator));
+    return filter_shadow(matrix * world, extent, tile_x, bias, gradient);
 }
 
 fn cascade_visibility(position: vec3<f32>, normal: vec3<f32>, n_dot_l: f32, blend: vec2<f32>) -> f32 {
@@ -162,25 +165,27 @@ fn cascade_visibility(position: vec3<f32>, normal: vec3<f32>, n_dot_l: f32, blen
     let bias = max(vec2<f32>(0.00015), lighting.shadow_cascades.bias.xy * (0.30 + (1.0 - n_dot_l) * 0.45));
     var visibility = 1.0;
     if blend.x < 1.0 {
-        visibility = sample_cascade(lighting.light_matrix, world, normal, side, 0, bias.x);
+        visibility = sample_directional_shadow(lighting.light_matrix, world, normal, vec2<i32>(side), 0, bias.x);
     }
     if blend.x > 0.0 {
-        let far = sample_cascade(lighting.shadow_cascades.far_matrix, world, normal, side, side, bias.y);
+        let far = sample_directional_shadow(lighting.shadow_cascades.far_matrix, world, normal, vec2<i32>(side), side, bias.y);
         visibility = mix(visibility, far, blend.x);
     }
     return mix(visibility, 1.0, blend.y);
 }
 
-fn shadow_visibility(position: vec3<f32>, normal: vec3<f32>, n_dot_l: f32) -> f32 {
+fn shadow_visibility(position: vec3<f32>, normal: vec3<f32>, geometric: vec3<f32>, n_dot_l: f32) -> f32 {
     if lighting.local_light_count.y != 0u {
         return 1.0;
     }
     if lighting.shadow_cascades.depth.w > 0.0 {
         return cascade_visibility(position, normal, n_dot_l, cascade_blend(position));
     }
-    let clip = lighting.light_matrix * vec4<f32>(position, 1.0);
     let bias = 0.0007 + (1.0 - n_dot_l) * 0.0015;
-    return filter_shadow(clip, vec2<i32>(textureDimensions(shadow_map)), 0, bias, vec2<f32>(0.0));
+    return sample_directional_shadow(
+        lighting.light_matrix, vec4<f32>(position, 1.0), unit(geometric),
+        vec2<i32>(textureDimensions(shadow_map)), 0, bias,
+    );
 }
 
 fn sample_environment(direction: vec3<f32>, mip: f32) -> vec3<f32> {
@@ -457,7 +462,7 @@ fn shade_surface(
         let n_dot_l = clamp(dot(normal, lighting.sun.xyz), 0.0, 1.0);
         let outside = vec3<f32>(0.38, 0.38, 0.40);
         if lighting.shadow_cascades.depth.w == 0.0 {
-            return vec4<f32>(outside * (0.45 + 0.55 * shadow_visibility(vertex.position, normal, n_dot_l)), 1.0);
+            return vec4<f32>(outside * (0.45 + 0.55 * shadow_visibility(vertex.position, normal, geometric, n_dot_l)), 1.0);
         }
         let blend = cascade_blend(vertex.position);
         let tint = mix(vec3<f32>(0.20, 0.70, 0.33), vec3<f32>(0.25, 0.50, 0.95), blend.x);
@@ -512,7 +517,7 @@ fn shade_surface(
     let n_dot_l = max(dot(n, l), 0.0);
     if lighting.sun.w > 0.0 && lighting.settings.z != 4.0 && n_dot_l > 0.0 {
         color += direct_light(v, n, l, albedo, metallic, roughness, f0)
-            * shadow_visibility(vertex.position, n, n_dot_l)
+            * shadow_visibility(vertex.position, n, geometric, n_dot_l)
             * lighting.sun.w * vec3<f32>(1.0, 0.94, 0.84);
     }
     if lighting.local_light_count.x > 0u && lighting.settings.z != 4.0 {

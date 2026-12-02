@@ -1,5 +1,6 @@
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -41,13 +42,29 @@ pub(in crate::editor) fn module_name(name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(format!("{}.rs", portable.as_str())))
 }
 
-pub(in crate::editor) fn create_module(
+#[cfg(test)]
+fn create_module(
     root: &Path,
     id: &AssetId,
     name: &str,
     entry_source: Option<(&Path, &str, &str)>,
     save_entry: impl FnOnce(&Path, &str, &str) -> Result<()>,
 ) -> Result<(PathBuf, String)> {
+    create_module_with_source(root, id, name, entry_source, "", save_entry)
+}
+
+pub(in crate::editor) fn create_module_with_source(
+    root: &Path,
+    id: &AssetId,
+    name: &str,
+    entry_source: Option<(&Path, &str, &str)>,
+    module_source: &str,
+    save_entry: impl FnOnce(&Path, &str, &str) -> Result<()>,
+) -> Result<(PathBuf, String)> {
+    ensure!(
+        module_source.len() <= MAX_SCRIPT_SOURCE_BYTES && !module_source.contains('\0'),
+        "Expected Rust source within 64 KiB without NUL bytes"
+    );
     let relative = module_name(name)?;
     let entry = path(root, id, Path::new("lib.rs"))?;
     let _lock = lock_entry(&entry)?;
@@ -75,14 +92,15 @@ pub(in crate::editor) fn create_module(
     );
     ensure_available(directory, &relative, name)?;
 
-    let stage = tempfile::NamedTempFile::new_in(directory)?;
+    let mut stage = tempfile::NamedTempFile::new_in(directory)?;
+    stage.write_all(module_source.as_bytes())?;
     stage.as_file().sync_all()?;
     let own_file = stage
         .persist_noclobber(&module)
         .with_context(|| format!("Create {}", relative.display()))?;
     let owner = Handle::from_file(own_file);
     if let Err(error) = save_entry(&entry, &saved, &updated) {
-        rollback_module(&module, owner)
+        rollback_module(&module, owner, module_source)
             .with_context(|| format!("{error:#}. Review the new file at {}", module.display()))?;
         return Err(error);
     }
@@ -138,10 +156,13 @@ fn ensure_available(directory: &Path, relative: &Path, name: &str) -> Result<()>
     Ok(())
 }
 
-fn rollback_module(path: &Path, owner: io::Result<Handle>) -> Result<()> {
+fn rollback_module(path: &Path, owner: io::Result<Handle>, source: &str) -> Result<()> {
     let metadata = checked_metadata(path)?;
     ensure!(
-        metadata.is_file() && metadata.len() == 0 && Handle::from_path(path)? == owner?,
+        metadata.is_file()
+            && metadata.len() == source.len() as u64
+            && Handle::from_path(path)? == owner?
+            && read_source(path)? == source,
         "The module file changed during creation and was kept"
     );
     fs::remove_file(path)?;

@@ -121,11 +121,54 @@ fn v3_surfaces_roundtrip_with_an_identical_v2_core() -> Result<()> {
     assert_eq!(loaded, textured);
     assert_eq!(loaded.encode_payload(), payload);
     assert_eq!(loaded.clip_name(1), Some("Rest"));
+    assert_eq!(loaded.joint_name(0), None);
     let mut sidedness_only = surfaces()?;
     sidedness_only.materials = None;
     sidedness_only.primitives[0].uv_sets = None;
     let sidedness_only = imported()?.with_surfaces(sidedness_only)?;
     assert_eq!(decode(&sidedness_only.encode_payload())?, sidedness_only);
+    Ok(())
+}
+
+#[test]
+fn joint_name_metadata_rejects_invalid_lengths_and_payloads() -> Result<()> {
+    let boundary = "x".repeat(SkinAsset::MAX_JOINT_NAME_BYTES);
+    let skin = imported()?.with_joint_names(vec![None, Some(boundary.clone())])?;
+    let decode_named = |payload: &[u8]| {
+        let bytes = encode(
+            &AssetId::parse("anim/joint-names")?,
+            AssetKind::Animation,
+            SkinAsset::JOINT_NAMES_SCHEMA_VERSION,
+            &[],
+            payload,
+        )?;
+        SkinAsset::decode(&Asset::decode(&bytes)?)
+    };
+    let payload = skin.encode_payload();
+    assert_eq!(
+        decode_named(&payload)?.joint_name(1),
+        Some(boundary.as_str())
+    );
+    assert!(imported()?.with_joint_names(vec![None]).is_err());
+    assert!(
+        imported()?
+            .with_joint_names(vec![None, Some(boundary + "x")])
+            .is_err()
+    );
+
+    let mut malformed = payload.clone();
+    malformed[SECTION_START + 2] = 0xff;
+    assert!(decode_named(&malformed).is_err());
+    assert!(decode_named(&payload[..SECTION_START + 2]).is_err());
+
+    malformed = payload;
+    malformed[SECTION_START + 2 + SkinAsset::MAX_JOINT_NAME_BYTES] = 2;
+    assert!(
+        decode_named(&malformed)
+            .unwrap_err()
+            .to_string()
+            .contains("surfaces flag")
+    );
     Ok(())
 }
 

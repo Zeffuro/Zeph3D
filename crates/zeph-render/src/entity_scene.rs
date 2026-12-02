@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
-use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize, Serializer};
 use zeph_asset::AssetId;
 use zeph_gameplay::GameplayValue;
@@ -12,13 +12,15 @@ use crate::{
     prefab::{PrefabInstance, PrefabMember},
 };
 
+mod behavior;
 mod editor_state;
+mod script_targets;
 mod transform;
 
 pub use editor_state::EntityEditorState;
 
 pub const MAX_SCENE_ENTITIES: usize = 10_000;
-const MAX_WORLD_COMPONENT: f32 = 1_000_000.0;
+use zeph_gameplay::properties::{MAX_WORLD_COMPONENT, valid_world_transform};
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +36,8 @@ pub struct EntityScene {
     pub duel: Option<Box<crate::DuelSettings>>,
     #[serde(default, deserialize_with = "crate::recipe::deserialize_unique_map")]
     pub particle_emitters: BTreeMap<String, crate::ParticleEmitterSettings>,
+    #[serde(default, deserialize_with = "crate::recipe::deserialize_unique_map")]
+    pub sensor_connections: BTreeMap<String, Vec<crate::TriggerConnection>>,
     #[serde(
         default,
         alias = "gameplay_integers",
@@ -66,6 +70,8 @@ impl Serialize for EntityScene {
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             particle_emitters: &'a BTreeMap<String, crate::ParticleEmitterSettings>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            sensor_connections: &'a BTreeMap<String, Vec<crate::TriggerConnection>>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             gameplay_values: &'a BTreeMap<String, GameplayValue>,
             #[serde(skip_serializing_if = "Option::is_none")]
             terrain: &'a Option<crate::TerrainSettings>,
@@ -86,6 +92,7 @@ impl Serialize for EntityScene {
             navigation: &self.navigation,
             duel: &self.duel,
             particle_emitters: &self.particle_emitters,
+            sensor_connections: &self.sensor_connections,
             gameplay_values: &self.gameplay_values,
             terrain: &self.terrain,
             editor_states: &self.editor_states,
@@ -113,6 +120,12 @@ pub struct Entity {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EntityVisual {
     Cube,
+    Sprite {
+        texture: AssetId,
+        size: [f32; 2],
+        #[serde(default, skip_serializing_if = "SpriteFacing::is_fixed")]
+        facing: SpriteFacing,
+    },
     Mesh {
         asset: AssetId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,7 +140,38 @@ pub enum EntityVisual {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpriteFacing {
+    #[default]
+    Fixed,
+    FaceCamera,
+    FaceCameraUpright,
+}
+
+impl SpriteFacing {
+    pub(crate) fn is_fixed(&self) -> bool {
+        *self == Self::Fixed
+    }
+}
+
 impl Entity {
+    pub(crate) fn sprite_texture(&self) -> Option<&AssetId> {
+        match &self.visual {
+            Some(EntityVisual::Sprite { texture, .. }) => Some(texture),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sprite_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.sprite_texture().into_iter().chain(
+            self.components
+                .sprite_animation()
+                .into_iter()
+                .flat_map(crate::SpriteAnimation::image_textures),
+        )
+    }
+
     pub(crate) fn decal_texture(&self) -> Option<&AssetId> {
         self.components.projected_decal()?.texture.as_ref()
     }
@@ -139,7 +183,7 @@ impl Entity {
             .chain(self.components.shared_visual_override())
             .filter_map(|visual| match visual {
                 EntityVisual::Mesh { asset, .. } => Some(asset),
-                EntityVisual::Cube | EntityVisual::Skinned { .. } => None,
+                _ => None,
             })
     }
 
@@ -251,7 +295,7 @@ impl EntityScene {
         )))
     }
 
-    fn path_to_root<'a>(
+    pub(crate) fn path_to_root<'a>(
         &'a self,
         mut entity: &'a Entity,
         mut lookup: impl FnMut(&str) -> Option<&'a Entity>,
@@ -271,16 +315,19 @@ impl EntityScene {
     pub(crate) fn visit_selected_visuals(
         &self,
         ids: &[String],
-        visit: impl FnMut(&EntityVisual, Mat4) -> Result<()>,
+        mut visit: impl FnMut(&EntityVisual, Mat4) -> Result<()>,
     ) -> Result<()> {
         let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
-        self.visit_visual_transforms(|entity| selected.contains(entity.id.as_str()), visit)
+        self.visit_visual_transforms(
+            |entity| selected.contains(entity.id.as_str()),
+            |_, visual, world| visit(visual, world),
+        )
     }
 
     pub(crate) fn visit_visual_transforms<'a>(
         &'a self,
         mut include: impl FnMut(&Entity) -> bool,
-        mut visit: impl FnMut(&'a EntityVisual, Mat4) -> Result<()>,
+        mut visit: impl FnMut(&'a Entity, &'a EntityVisual, Mat4) -> Result<()>,
     ) -> Result<()> {
         let (order, parents) = self.layout()?;
         let mut world = vec![Mat4::IDENTITY; self.entities.len()];
@@ -300,7 +347,7 @@ impl EntityScene {
                 } else {
                     world[index] * Mat4::from_translation(offset)
                 };
-                visit(visual, visual_world)?;
+                visit(entity, visual, visual_world)?;
             }
         }
         Ok(())
@@ -330,10 +377,11 @@ impl EntityScene {
     pub(crate) fn validate_structure(&self) -> Result<()> {
         zeph_scene::validate_gameplay_values(&self.gameplay_values)?;
         let (order, parents) = self.layout()?;
+        self.validate_behavior_motion(&order, &parents)?;
         let mut world = vec![Mat4::IDENTITY; self.entities.len()];
         let mut luau_scripts = 0;
         let mut wasm_scripts = 0;
-        for index in order {
+        for &index in &order {
             let entity = &self.entities[index];
             ensure!(
                 valid_entity_name(&entity.name),
@@ -344,6 +392,7 @@ impl EntityScene {
                 .components
                 .validate()
                 .with_context(|| format!("components of entity {:?}", entity.id))?;
+            entity.validate_animation_owner()?;
             if let Some((source, _)) = entity.components.active_luau() {
                 luau_scripts += 1;
                 ensure!(
@@ -384,7 +433,35 @@ impl EntityScene {
                 crate::skinned::validate_marker_fields(markers)
                     .with_context(|| format!("animation markers of entity {:?}", entity.id))?;
             }
+            if let Some(EntityVisual::Sprite { size, .. }) = &entity.visual {
+                ensure!(
+                    size.iter()
+                        .all(|&value| value > 0.0 && value <= MAX_WORLD_COMPONENT),
+                    "sprite size for entity {:?} must be finite, positive and at most {MAX_WORLD_COMPONENT}",
+                    entity.id
+                );
+            }
             world[index] = world_matrix(entity, parents[index].map(|parent| world[parent]))?;
+        }
+        self.validate_spatial_motors(&order, &parents, &world)?;
+        crate::physics_2d::validate_hierarchy(self, &order, &parents, &world)?;
+        let mut lookup = self.entity_lookup();
+        for (id, connections) in &self.sensor_connections {
+            ensure!(
+                lookup(id).is_some_and(|entity| entity.components.collider_2d().is_some()),
+                "sensor connections for {id:?} require a 2D collider"
+            );
+            ensure!(
+                !connections.is_empty()
+                    && connections.len() <= crate::MAX_TRIGGER_CONNECTIONS
+                    && connections.iter().all(|connection| matches!(
+                        connection.event,
+                        crate::CharacterTriggerPhase::Entered
+                            | crate::CharacterTriggerPhase::Exited
+                    )),
+                "2D collider {id:?} needs 1 to {} Enter or Exit connections",
+                crate::MAX_TRIGGER_CONNECTIONS
+            );
         }
         if let Some(character) = &self.character {
             character.validate(self)?;
@@ -406,6 +483,56 @@ impl EntityScene {
         self.entities
             .iter()
             .any(|entity| entity.components.game_components().next().is_some())
+    }
+
+    pub(crate) fn animation_machines(
+        &self,
+    ) -> impl Iterator<Item = (&str, &crate::AnimationStateMachine)> {
+        self.entities.iter().filter_map(|entity| {
+            Some((
+                entity.id.as_str(),
+                entity.components.animation_state_machine()?,
+            ))
+        })
+    }
+
+    pub fn animation_controller_applies(&self, entity: &str) -> bool {
+        self.animation_controller_resolver()(entity).is_some()
+    }
+
+    pub fn animation_2d_controller_for(&self, id: &str) -> Option<&str> {
+        self.animation_2d_controller_resolver()(id)
+    }
+
+    pub(crate) fn animation_2d_controller_resolver<'a>(
+        &'a self,
+    ) -> impl FnMut(&str) -> Option<&'a str> + 'a {
+        let mut lookup = self.entity_lookup();
+        move |id| {
+            std::iter::successors(lookup(id), |entity| lookup(entity.parent.as_deref()?))
+                .take(self.entities.len())
+                .find(|entity| crate::physics_2d::movement_speed(entity).is_some())
+                .map(|entity| entity.id.as_str())
+        }
+    }
+
+    pub(crate) fn animation_controller_resolver<'a>(
+        &'a self,
+    ) -> impl FnMut(&str) -> Option<&'a str> + 'a {
+        let mut lookup = self.entity_lookup();
+        let player = self
+            .character
+            .as_ref()
+            .map(|settings| settings.actor.as_str());
+        move |id| {
+            std::iter::successors(lookup(id), |entity| lookup(entity.parent.as_deref()?))
+                .take(self.entities.len())
+                .find(|entity| {
+                    player == Some(entity.id.as_str())
+                        || entity.components.character_motor_3d().is_some()
+                })
+                .map(|entity| entity.id.as_str())
+        }
     }
 
     pub(crate) fn has_luau_scripts(&self) -> bool {
@@ -447,6 +574,7 @@ impl EntityScene {
                 .validate_runtime()
                 .with_context(|| format!("components of entity {:?}", entity.id))?;
         }
+        self.validate_behavior_triggers()?;
         Ok(())
     }
 
@@ -479,9 +607,11 @@ impl EntityScene {
         self.entities.iter().filter_map(Entity::skin_id)
     }
 
-    pub(crate) fn visual_resolver<'a>(
-        &'a self,
-    ) -> impl FnMut(&'a Entity) -> Option<&'a EntityVisual> {
+    pub(crate) fn sprite_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.entities.iter().flat_map(Entity::sprite_texture_ids)
+    }
+
+    pub fn visual_resolver<'a>(&'a self) -> impl FnMut(&'a Entity) -> Option<&'a EntityVisual> {
         let mut lookup = self.entity_lookup();
         move |entity| {
             entity
@@ -568,8 +698,12 @@ impl EntityScene {
     }
 }
 
+pub(crate) const MAX_ENTITY_NAME_CHARS: usize = 120;
+
 pub(crate) fn valid_entity_name(name: &str) -> bool {
-    !name.trim().is_empty() && name.chars().count() <= 120 && !name.chars().any(char::is_control)
+    !name.trim().is_empty()
+        && name.chars().count() <= MAX_ENTITY_NAME_CHARS
+        && !name.chars().any(char::is_control)
 }
 
 pub(crate) fn validate_entity_id(id: &str) -> Result<()> {
@@ -584,26 +718,14 @@ pub(crate) fn validate_entity_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn world_matrix(entity: &Entity, parent: Option<Mat4>) -> Result<Mat4> {
+pub(crate) fn world_matrix(entity: &Entity, parent: Option<Mat4>) -> Result<Mat4> {
     let local = entity
         .transform
         .matrix()
         .with_context(|| format!("entity {:?}", entity.id))?;
     let matrix = parent.map_or(local, |parent| parent * local);
-    let linear = Mat3::from_mat4(matrix);
-    let determinant = linear.determinant();
     ensure!(
-        matrix
-            .to_cols_array()
-            .into_iter()
-            .all(|v| v.abs() <= MAX_WORLD_COMPONENT)
-            && determinant.is_finite()
-            && determinant != 0.0
-            && linear
-                .inverse()
-                .to_cols_array()
-                .into_iter()
-                .all(|v| v.abs() <= MAX_WORLD_COMPONENT),
+        valid_world_transform(matrix),
         "entity {:?} has an out-of-range or singular world transform",
         entity.id
     );

@@ -544,6 +544,8 @@ fn inactive_slots_invalidate_live_depth_and_preserve_static_local_depth() -> any
         material_uvs: &[],
         draws: &[],
         lighting: Some(lighting),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: Some(VisibilityFrame::with_mesh(view, &mesh, resident)),
     };

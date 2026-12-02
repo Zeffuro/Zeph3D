@@ -25,7 +25,7 @@ mod scaffold;
 
 pub(in crate::editor) use diagnostics::Diagnostic;
 use diagnostics::Messages;
-pub(super) use scaffold::{ModuleName, SOURCE, require_source, scaffold};
+pub(super) use scaffold::{ModuleName, SOURCE, require_source, scaffold, scaffold_source};
 
 const TARGET: &str = "wasm32-unknown-unknown";
 const BUILD_TIMEOUT: Duration = Duration::from_secs(120);

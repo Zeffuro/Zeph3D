@@ -33,6 +33,12 @@ typedef struct {
     zeph_mode mode;
 } zeph_audio;
 
+typedef struct {
+    ma_sound sound;
+    ma_audio_buffer_ref buffer;
+    float* pcm;
+} zeph_sound;
+
 #if defined(_MSC_VER)
 __declspec(thread) static zeph_audio* mixing_engine;
 #else
@@ -243,23 +249,79 @@ typedef char zeph_path_char;
 
 int zeph_audio_stream(zeph_audio* audio, const zeph_path_char* path, int looping,
                       const float* position, float gain, ma_sound** output) {
-    ma_sound* sound = malloc(sizeof(*sound));
+    zeph_sound* sound = calloc(1, sizeof(*sound));
     if (sound == NULL) {
         return MA_OUT_OF_MEMORY;
     }
     ma_uint32 flags = MA_SOUND_FLAG_STREAM | (looping ? MA_SOUND_FLAG_LOOPING : 0);
-    ma_result result = zeph_init_stream(&audio->engine, path, flags, NULL, NULL, sound);
+    ma_result result = zeph_init_stream(&audio->engine, path, flags, NULL, NULL, &sound->sound);
     if (result != MA_SUCCESS) {
         free(sound);
         return result;
     }
-    zeph_audio_position(sound, position, gain);
-    *output = sound;
+    zeph_audio_position(&sound->sound, position, gain);
+    *output = &sound->sound;
+    return MA_SUCCESS;
+}
+
+static ma_result zeph_decode_cue(zeph_sound* sound, const void* bytes, size_t size) {
+    const ma_decoder_config config = ma_decoder_config_init(
+        ma_format_f32, ZEPH_AUDIO_CHANNELS, ZEPH_AUDIO_RATE);
+    ma_decoder decoder;
+    ma_result result = ma_decoder_init_memory(bytes, size, &config, &decoder);
+    if (result != MA_SUCCESS) {
+        return result;
+    }
+    ma_uint64 frames = 0;
+    result = ma_decoder_get_length_in_pcm_frames(&decoder, &frames);
+    if (result == MA_SUCCESS && (frames == 0 || frames > 2 * ZEPH_AUDIO_RATE)) {
+        result = MA_OUT_OF_RANGE;
+    }
+    if (result == MA_SUCCESS) {
+        sound->pcm = malloc((size_t)frames * ZEPH_AUDIO_CHANNELS * sizeof(float));
+        if (sound->pcm == NULL) {
+            result = MA_OUT_OF_MEMORY;
+        }
+    }
+    if (result == MA_SUCCESS) {
+        ma_uint64 read = 0;
+        result = ma_decoder_read_pcm_frames(&decoder, sound->pcm, frames, &read);
+        if (read == frames && (result == MA_SUCCESS || result == MA_AT_END)) {
+            result = ma_audio_buffer_ref_init(
+                ma_format_f32, ZEPH_AUDIO_CHANNELS, sound->pcm, frames, &sound->buffer);
+            sound->buffer.sampleRate = ZEPH_AUDIO_RATE;
+        } else if (result == MA_SUCCESS) {
+            result = MA_INVALID_DATA;
+        }
+    }
+    ma_decoder_uninit(&decoder);
+    return result;
+}
+
+int zeph_audio_cue(zeph_audio* audio, const void* bytes, size_t size, float gain,
+                   ma_sound** output) {
+    zeph_sound* sound = calloc(1, sizeof(*sound));
+    if (sound == NULL) {
+        return MA_OUT_OF_MEMORY;
+    }
+    ma_result result = zeph_decode_cue(sound, bytes, size);
+    if (result == MA_SUCCESS) {
+        result = ma_sound_init_from_data_source(
+            &audio->engine, &sound->buffer, MA_SOUND_FLAG_NO_SPATIALIZATION, NULL, &sound->sound);
+    }
+    if (result != MA_SUCCESS) {
+        free(sound->pcm);
+        free(sound);
+        return result;
+    }
+    ma_sound_set_volume(&sound->sound, gain);
+    *output = &sound->sound;
     return MA_SUCCESS;
 }
 
 void zeph_audio_remove(ma_sound* sound) {
     ma_sound_uninit(sound);
+    free(((zeph_sound*)sound)->pcm);
     free(sound);
 }
 
@@ -269,4 +331,12 @@ int zeph_audio_play(ma_sound* sound) {
 
 int zeph_audio_pause(ma_sound* sound) {
     return ma_sound_stop(sound);
+}
+
+int zeph_audio_cue_finished(ma_sound* sound) {
+    return ma_sound_at_end(sound);
+}
+
+void zeph_audio_gain(ma_sound* sound, float gain) {
+    ma_sound_set_volume(sound, gain);
 }

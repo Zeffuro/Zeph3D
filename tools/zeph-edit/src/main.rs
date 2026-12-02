@@ -8,11 +8,30 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use zeph_render::{
     SceneDocuments,
-    editing::{ComponentMigration, EditCommand, EditSession},
+    editing::{
+        ComponentMigration, EditCommand, EditSession, PropertyPatch,
+        document::{ProjectDocument, install_copy},
+        property_schema,
+    },
     is_project_descriptor,
 };
 
-const HELP: &str = "Usage:\n  zeph-edit inspect <project-dir-or-manifest> [scene-id]\n  zeph-edit apply <project-dir-or-manifest> <commands.json> [--output <manifest>]\n  zeph-edit migrate-components <project-dir-or-manifest> [--output <manifest.json>]\n  zeph-edit split-scenes <project-dir-or-manifest> --output <manifest>\n\nCommands are a JSON array, for example:\n  [{\"command\":\"set_scene_title\",\"scene\":\"cube\",\"title\":\"Preview\"}, {\"command\":\"undo\"}]\n\nWithout --output, apply prints the resulting project summary. --output creates a new manifest file. Use .zephproject for a split project descriptor.";
+mod mcp;
+
+const HELP: &str = r#"Usage:
+  zeph-edit inspect <project-dir-or-manifest> [scene-id]
+  zeph-edit inspect-properties <project-dir-or-manifest> [scene-id entity-id]
+  zeph-edit set-properties <project-dir-or-manifest> <patch.json> [--save | --output <manifest>]
+  zeph-edit mcp <project-dir-or-manifest>
+  zeph-edit apply <project-dir-or-manifest> <commands.json> [--save | --output <manifest>]
+  zeph-edit migrate-components <project-dir-or-manifest> [--output <manifest.json>]
+  zeph-edit split-scenes <project-dir-or-manifest> --output <manifest>
+
+Commands are a JSON array, for example:
+  [{"command":"set_scene_title","scene":"cube","title":"Preview"}, {"command":"undo"}]
+
+By default, edits are previews. --save updates the opened project after validation.
+--output creates a new manifest file. Use .zephproject for a split project descriptor."#;
 
 fn main() -> Result<()> {
     zeph_showcase_game::register()?;
@@ -23,6 +42,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let root = PathBuf::from(args.next().context(HELP)?);
+    if action == "mcp" {
+        ensure!(args.next().is_none(), "{HELP}");
+        return mcp::serve(&root);
+    }
     let mut stdout = io::stdout().lock();
     match action.to_str() {
         Some("inspect") => {
@@ -37,42 +60,53 @@ fn main() -> Result<()> {
             }
             writeln!(stdout)?;
         }
-        Some("apply") => {
-            let commands = PathBuf::from(args.next().context(HELP)?);
-            let output = match args.next() {
-                Some(flag) if flag == "--output" => Some(PathBuf::from(args.next().context(HELP)?)),
-                None => None,
+        Some("inspect-properties") => {
+            let scene = args.next();
+            let entity = args.next();
+            ensure!(args.next().is_none(), "{HELP}");
+            let session = load_project(&root)?;
+            let properties = match (scene, entity) {
+                (Some(scene), Some(entity)) => session.inspect_entity_properties(
+                    scene.to_str().context("scene ID must be UTF-8")?,
+                    entity.to_str().context("entity ID must be UTF-8")?,
+                )?,
+                (None, None) => property_schema(),
                 _ => bail!("{HELP}"),
             };
-            ensure!(args.next().is_none(), "{HELP}");
+            serde_json::to_writer_pretty(&mut stdout, &properties)?;
+            writeln!(stdout)?;
+        }
+        Some("set-properties") => {
+            let input = PathBuf::from(args.next().context(HELP)?);
+            let destination = EditDestination::parse(args)?;
+            let file = File::open(&input)
+                .with_context(|| format!("open property patch {}", input.display()))?;
+            let patch: PropertyPatch = serde_json::from_reader(BufReader::new(file))
+                .with_context(|| format!("parse property patch {}", input.display()))?;
+            let (mut document, mut session) = ProjectDocument::load(&root)?;
+            let result = session.apply_property_patch(patch)?;
+            destination.save(&mut document, &mut session)?;
+            serde_json::to_writer_pretty(&mut stdout, &result)?;
+            writeln!(stdout)?;
+        }
+        Some("apply") => {
+            let commands = PathBuf::from(args.next().context(HELP)?);
+            let destination = EditDestination::parse(args)?;
             let file = File::open(&commands)
                 .with_context(|| format!("open commands {}", commands.display()))?;
             let commands: Vec<EditCommand> = serde_json::from_reader(BufReader::new(file))
                 .with_context(|| format!("parse commands {}", commands.display()))?;
-            let mut session = load_project(&root)?;
+            let (mut document, mut session) = ProjectDocument::load(&root)?;
             for (index, command) in commands.into_iter().enumerate() {
                 session
                     .execute(command)
                     .with_context(|| format!("command {}", index + 1))?;
             }
-            if let Some(output) = output {
-                session.validate_runtime_ui_sources(
-                    output
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new(".")),
-                )?;
-                let independent = SceneDocuments::default();
-                let prepared = session.prepare_manifest(
-                    parent(&output),
-                    is_project_descriptor(&output).then_some(&independent),
-                )?;
-                install_manifest(&output, prepared.bytes())?;
-                prepared.commit();
-            } else {
+            if matches!(destination, EditDestination::Preview) {
                 serde_json::to_writer_pretty(&mut stdout, &session.inspect())?;
                 writeln!(stdout)?;
             }
+            destination.save(&mut document, &mut session)?;
         }
         Some("migrate-components") => {
             let output = match args.next() {
@@ -97,7 +131,7 @@ fn main() -> Result<()> {
                         .manifest()
                         .context("there are no component records to upgrade")?;
                     session.validate_runtime_ui_sources(dir)?;
-                    install_manifest(&path, bytes)?;
+                    install_copy(&path, bytes)?;
                     Ok(path)
                 })
                 .transpose()?;
@@ -134,7 +168,7 @@ fn main() -> Result<()> {
             let session = load_project(&root)?;
             let prepared =
                 session.prepare_manifest(&directory, Some(&SceneDocuments::default()))?;
-            install_manifest(&output, prepared.bytes())?;
+            install_copy(&output, prepared.bytes())?;
             prepared.commit();
             writeln!(stdout, "{}", output.display())?;
         }
@@ -151,14 +185,41 @@ fn load_project(path: &Path) -> Result<EditSession> {
     }
 }
 
-fn install_manifest(path: &Path, manifest: &[u8]) -> Result<()> {
-    let parent = parent(path);
-    let mut file = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("create temporary manifest in {}", parent.display()))?;
-    file.write_all(manifest)?;
-    file.as_file().sync_all()?;
-    file.persist_noclobber(path)
-        .with_context(|| format!("install manifest {}", path.display()))?;
+enum EditDestination {
+    Preview,
+    Original,
+    Copy(PathBuf),
+}
+
+impl EditDestination {
+    fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self> {
+        let destination = match args.next() {
+            None => Self::Preview,
+            Some(flag) if flag == "--save" => Self::Original,
+            Some(flag) if flag == "--output" => Self::Copy(args.next().context(HELP)?.into()),
+            _ => bail!("{HELP}"),
+        };
+        ensure!(args.next().is_none(), "{HELP}");
+        Ok(destination)
+    }
+
+    fn save(self, document: &mut ProjectDocument, session: &mut EditSession) -> Result<()> {
+        match self {
+            Self::Preview => Ok(()),
+            Self::Original => document.save(session),
+            Self::Copy(path) => write_session(session, &path),
+        }
+    }
+}
+
+fn write_session(session: &EditSession, output: &Path) -> Result<()> {
+    let root = parent(output);
+    session.validate_runtime_ui_sources(root)?;
+    let independent = SceneDocuments::default();
+    let prepared =
+        session.prepare_manifest(root, is_project_descriptor(output).then_some(&independent))?;
+    install_copy(output, prepared.bytes())?;
+    prepared.commit();
     Ok(())
 }
 

@@ -40,7 +40,7 @@ impl MotionDisplay {
             let pipeline = pipeline(
                 device,
                 &shader,
-                "Temporal motion visualization",
+                ("Temporal motion visualization", None),
                 ("vs_display", "fs_temporal_motion_display"),
                 &[],
                 &[target(DISPLAY_FORMAT)],

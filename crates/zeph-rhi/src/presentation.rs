@@ -247,6 +247,8 @@ enum RasterFilter {
     Overlay,
     TexturedOverlay,
     Msaa4x,
+    OffIndexedOverlay,
+    Msaa4xIndexedOverlay,
     AsciiOverlay,
     FxaaAsciiOverlay,
     Msaa4xAsciiOverlay,
@@ -256,7 +258,8 @@ impl RasterFilter {
     const VARIANTS: usize = Self::Msaa4xAsciiOverlay as usize + 1;
 
     fn for_frame(frame: Frame<'_>, aa: RasterAa, destination: FrameOutput) -> Self {
-        if destination.is_ascii() && frame.draws.iter().any(|draw| draw.is_screen_overlay()) {
+        let draws = frame.stream_draws();
+        if destination.is_ascii() && draws.iter().any(|draw| draw.is_screen_overlay()) {
             return match aa {
                 RasterAa::Off => Self::AsciiOverlay,
                 RasterAa::Fxaa => Self::FxaaAsciiOverlay,
@@ -264,12 +267,21 @@ impl RasterFilter {
             };
         }
         match aa {
-            RasterAa::Off => return Self::Off,
-            RasterAa::Msaa4x => return Self::Msaa4x,
+            RasterAa::Off | RasterAa::Msaa4x => {
+                let separate =
+                    frame.visibility.is_some() && draws.iter().any(|draw| draw.is_screen_overlay());
+                return match (aa, separate) {
+                    (RasterAa::Off, false) => Self::Off,
+                    (RasterAa::Off, true) => Self::OffIndexedOverlay,
+                    (RasterAa::Msaa4x, false) => Self::Msaa4x,
+                    (RasterAa::Msaa4x, true) => Self::Msaa4xIndexedOverlay,
+                    (RasterAa::Fxaa, _) => unreachable!(),
+                };
+            }
             RasterAa::Fxaa => {}
         }
         let mut filter = Self::Fxaa;
-        for &draw in frame.draws {
+        for &draw in draws {
             if draw.is_screen_overlay() {
                 if draw.textures().next().is_some() {
                     return Self::TexturedOverlay;
@@ -281,7 +293,13 @@ impl RasterFilter {
     }
 
     fn overlays_before_ascii(self) -> bool {
-        matches!(self, Self::Overlay | Self::TexturedOverlay)
+        matches!(
+            self,
+            Self::Overlay
+                | Self::TexturedOverlay
+                | Self::OffIndexedOverlay
+                | Self::Msaa4xIndexedOverlay
+        )
     }
 
     fn overlays_after_ascii(self) -> bool {
@@ -299,7 +317,10 @@ impl RasterFilter {
     }
 
     fn msaa(self) -> bool {
-        matches!(self, Self::Msaa4x | Self::Msaa4xAsciiOverlay)
+        matches!(
+            self,
+            Self::Msaa4x | Self::Msaa4xIndexedOverlay | Self::Msaa4xAsciiOverlay
+        )
     }
 }
 
@@ -368,6 +389,22 @@ pub fn premultiplied_viewport_plan(
     )
 }
 
+type StreamedRasterPlans = [OnceLock<Box<RasterPlan>>; VertexStreams::VARIANTS];
+
+struct RasterPlans {
+    base: OnceLock<Box<RasterPlan>>,
+    streamed: OnceLock<Box<StreamedRasterPlans>>,
+}
+
+impl RasterPlans {
+    const fn new() -> Self {
+        Self {
+            base: OnceLock::new(),
+            streamed: OnceLock::new(),
+        }
+    }
+}
+
 fn plan(
     textured: bool,
     visibility: bool,
@@ -382,8 +419,8 @@ fn plan(
     const BASE_VARIANTS: usize = BASE + 2 * (INDEXED - 1);
     const VARIANTS: usize = RasterFilter::VARIANTS * BASE_VARIANTS;
     const DESTINATIONS: usize = FrameOutput::VARIANTS + 1;
-    static PLANS: [[OnceLock<Box<RasterPlan>>; VARIANTS]; DESTINATIONS] =
-        [const { [const { OnceLock::new() }; VARIANTS] }; DESTINATIONS];
+    static PLANS: [[RasterPlans; VARIANTS]; DESTINATIONS] =
+        [const { [const { RasterPlans::new() }; VARIANTS] }; DESTINATIONS];
     let destination_key = if premultiplied {
         FrameOutput::VARIANTS
     } else {
@@ -394,10 +431,15 @@ fn plan(
     let key = if indexed_key == 0 {
         usize::from(textured) + usize::from(visibility) * 2 + streams.index() * 4
     } else {
-        debug_assert_eq!(streams.index(), 0);
         BASE + 2 * (indexed_key - 1) + usize::from(textured)
     };
-    PLANS[destination_key][key + BASE_VARIANTS * filter as usize].get_or_init(|| {
+    let plans = &PLANS[destination_key][key + BASE_VARIANTS * filter as usize];
+    let cached = if indexed_key != 0 && streams.index() != 0 {
+        &plans.streamed.get_or_init(Box::default)[streams.index()]
+    } else {
+        &plans.base
+    };
+    cached.get_or_init(|| {
         let mut graph = RenderGraph::default();
         let (color, display) = destination.graph_colors(&mut graph, "offscreen color");
         let depth_label = match (destination.is_ascii(), filter.msaa()) {
@@ -420,8 +462,10 @@ fn plan(
         let upload = (!writes.is_empty()).then(|| {
             let name = if indexed_key == 0 {
                 "upload frame vertices"
-            } else {
+            } else if inputs.is_empty() {
                 "upload indexed visibility inputs"
+            } else {
+                "upload indexed visibility and frame vertices"
             };
             graph.add_pass(name, &[], &writes)
         });
@@ -482,7 +526,13 @@ fn plan(
             Usage::ColorAttachment
         };
         let opaque = weighted.map_or(raster_color, |targets| targets.opaque);
-        let mut writes = vec![(opaque, color_usage), (depth, Usage::DepthAttachment)];
+        let resolve_after_overlay =
+            filter == RasterFilter::Msaa4xIndexedOverlay && multisampled_color.is_some();
+        let mut writes = Vec::with_capacity(3);
+        if !resolve_after_overlay {
+            writes.push((opaque, color_usage));
+        }
+        writes.push((depth, Usage::DepthAttachment));
         writes.extend(multisampled_color.map(|source| (source, Usage::ColorAttachment)));
         let draw = graph.add_pass("draw", &reads, &writes);
         let weighted = weighted.map(|targets| {
@@ -508,13 +558,17 @@ fn plan(
             reads
         };
         let overlay = filter.overlays_before_ascii().then(|| {
+            let mut writes = vec![(depth, Usage::DepthAttachment)];
+            if resolve_after_overlay {
+                writes.push((scene_color, Usage::ResolveDestination));
+                writes.extend(multisampled_color.map(|source| (source, Usage::ColorAttachment)));
+            } else {
+                writes.push((scene_color, Usage::ColorAttachment));
+            }
             graph.add_pass(
                 "screen overlays",
-                &overlay_reads(filter == RasterFilter::TexturedOverlay),
-                &[
-                    (scene_color, Usage::ColorAttachment),
-                    (depth, Usage::DepthAttachment),
-                ],
+                &overlay_reads(filter != RasterFilter::Overlay),
+                &writes,
             )
         });
         let premultiply = straight.map(|source| {
@@ -605,6 +659,10 @@ impl RasterPlan {
 
     pub fn has_overlay(&self) -> bool {
         self.overlay.is_some() || self.ascii_overlay.is_some()
+    }
+
+    pub fn resolves_after_overlay(&self) -> bool {
+        self.overlay.is_some() && self.multisampled_color.is_some()
     }
 
     pub fn steps(&self) -> impl Iterator<Item = (RasterStage, &[Transition])> {

@@ -199,6 +199,8 @@ mod tests {
                 vertices: &[],
                 environment: None,
             }),
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(
                 VisibilityView::new(identity)?,
@@ -278,6 +280,8 @@ mod tests {
                 vertices: &[],
                 environment: None,
             }),
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(view, &mesh, &original)),
         };
@@ -383,6 +387,8 @@ mod tests {
                 vertices,
                 environment: None,
             }),
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(view, &mesh, instances)),
         };

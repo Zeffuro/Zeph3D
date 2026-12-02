@@ -31,7 +31,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>]\n  zeph-cook texture <source.png|source.jpg|source.jpeg|source.ktx2> <asset-id> <output.zasset> [--linear] [--ktx <executable>]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook font <source.ttf|source.otf> <font-id> <output.zasset>\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook environment <source.hdr|source.png|source.jpg> <asset-id> <output.zasset>\n\nTexture options:\n  --linear uses linear instead of sRGB for PNG or JPEG.\n  --ktx (or KTX) selects UASTC encoding for PNG. PNG and JPEG otherwise use built-in RGBA8.";
+    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>]\n  zeph-cook texture <source.png|source.jpg|source.jpeg|source.ktx2> <asset-id> <output.zasset> [--linear] [--ktx <executable>]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook font <source.ttf|source.otf> <font-id> <output.zasset>\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook bind-clips <donor.gltf|donor.glb|donor.zasset> <asset-id> <output.zasset> --target <target.zasset>\n  zeph-cook environment <source.hdr|source.png|source.jpg> <asset-id> <output.zasset>\n\nTexture options:\n  --linear uses linear instead of sRGB for PNG or JPEG.\n  --ktx (or KTX) selects UASTC encoding for PNG. PNG and JPEG otherwise use built-in RGBA8.";
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     if command.is_none() || command.as_deref().is_some_and(|arg| arg == "--help") {
@@ -52,7 +52,8 @@ fn run() -> Result<()> {
         "output must end in .zasset"
     );
 
-    let bytes = match command.as_deref().and_then(std::ffi::OsStr::to_str) {
+    let command = command.as_deref().and_then(std::ffi::OsStr::to_str);
+    let bytes = match command {
         Some("mesh") => {
             let mut lods = false;
             let mut shared = None;
@@ -78,6 +79,12 @@ fn run() -> Result<()> {
         Some("anim") => {
             ensure!(args.next().is_none(), "{HELP}");
             animation::cook(&source, &id)?
+        }
+        Some("bind-clips") => {
+            ensure!(args.next().is_some_and(|flag| flag == "--target"), "{HELP}");
+            let target = PathBuf::from(args.next().context(HELP)?);
+            ensure!(args.next().is_none(), "{HELP}");
+            gltf_skin::bind_clips(&source, &id, &target)?
         }
         Some("environment") => {
             ensure!(args.next().is_none(), "{HELP}");
@@ -113,8 +120,12 @@ fn run() -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist(&output)
-        .with_context(|| format!("install {}", output.display()))?;
+    if command == Some("bind-clips") {
+        temp.persist_noclobber(&output)
+    } else {
+        temp.persist(&output)
+    }
+    .with_context(|| format!("install {}", output.display()))?;
     println!(
         "Cooked {id} into {} ({} bytes)",
         output.display(),

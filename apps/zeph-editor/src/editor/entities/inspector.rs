@@ -3,8 +3,9 @@ use std::{path::Path, sync::Arc};
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_editor::extensions::Registry;
+use zeph_render::components::{ANIMATION_STATE_MACHINE_ID, BOX_COLLIDER_3D_ID, RIGID_BODY_3D_ID};
 use zeph_render::editing::{EditCommand, EntityPropertyEdit, ReparentMode};
-use zeph_render::{Entity, EntityScene, MaterialLibrary, Project};
+use zeph_render::{BEHAVIOR_STATE_MACHINE_ID, Entity, EntityScene, MaterialLibrary, Project};
 
 use super::{DragUpdate, EntityEditor, InspectorEdit, InspectorMode, Tree};
 use crate::editor::{
@@ -15,6 +16,7 @@ use crate::editor::{
     },
 };
 
+mod behavior_machine;
 mod components;
 mod number_drag;
 #[cfg(test)]
@@ -27,12 +29,49 @@ use number_drag::NumberDrag;
 use transform::AxisField;
 
 const MIXED: &str = "—";
+const RIGID_BODY_3D_LABEL: &str = "Rigid Body 3D";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::editor) enum StateMachine {
+    Gameplay,
+    Animation,
+}
+
+impl StateMachine {
+    pub(in crate::editor) fn label(self) -> &'static str {
+        match self {
+            Self::Gameplay => "Gameplay State Machine",
+            Self::Animation => "Animation State Machine",
+        }
+    }
+
+    fn component(self) -> &'static str {
+        match self {
+            Self::Gameplay => BEHAVIOR_STATE_MACHINE_ID,
+            Self::Animation => ANIMATION_STATE_MACHINE_ID,
+        }
+    }
+}
+
+pub(in crate::editor) enum StateMachineTarget {
+    Add,
+    Existing,
+}
+
+pub(in crate::editor) enum RigidBody3dTarget {
+    Add,
+    Existing {
+        shape_conflict: Option<&'static str>,
+    },
+}
 
 #[derive(Default)]
 pub(super) struct Inspector {
     filter: String,
     visual: visual::VisualInspector,
     components: components::ComponentInspector,
+    add_component_query: Option<&'static str>,
+    behavior: behavior_machine::Inspector,
     triggers: trigger_connections::Draft,
     drag: Option<NumberDrag>,
     block_drag_until_release: bool,
@@ -44,6 +83,8 @@ pub(in crate::editor) struct InspectorAssets<'a> {
     pub project: Option<&'a Project>,
     pub project_root: Option<&'a Path>,
     pub meshes: &'a Arc<[AssetId]>,
+    pub textures: Option<&'a Arc<[AssetId]>>,
+    pub previews: Option<&'a AssetBrowser>,
     pub scripts: Option<&'a Arc<[AssetId]>>,
     pub plugins: Option<&'a Arc<[AssetId]>>,
     pub script_details: Option<ScriptDetails<'a>>,
@@ -62,6 +103,7 @@ pub(in crate::editor) struct AnimationAssets<'a> {
     pub catalog: &'a Arc<[AssetId]>,
     pub project: &'a Project,
     pub revision: u64,
+    pub playing: bool,
 }
 
 struct SelectionView<'a> {
@@ -100,6 +142,15 @@ impl<'a> SelectionView<'a> {
         self.tree.entity(self.authored, id)
     }
 
+    fn rigid_body_activation_conflict(&self, entity: &'a Entity) -> Option<&'static str> {
+        let descendants = self
+            .tree
+            .descendants(&entity.id)
+            .map(|index| &self.authored.entities[index]);
+        self.authored
+            .rigid_body_3d_activation_conflict(entity, |id| self.entity(id), descendants)
+    }
+
     fn edit(&self, property: EntityPropertyEdit) -> EditCommand {
         EditCommand::SetEntityProperty {
             scene: self.scene.to_owned(),
@@ -119,9 +170,137 @@ impl<'a> SelectionView<'a> {
 }
 
 impl EntityEditor {
+    pub(in crate::editor) fn drag_scope(&self) -> Arc<()> {
+        Arc::clone(&self.tree.drag_scope)
+    }
+
+    pub(in crate::editor) fn discard_state_machine_drafts(&mut self) {
+        self.inspector.visual.discard_animation_machine_draft();
+        self.inspector.behavior = Default::default();
+    }
+
     pub(in crate::editor) fn reveal_trigger_events(&mut self) {
         self.inspector.filter.clear();
         self.inspector.triggers.reveal();
+    }
+
+    pub(in crate::editor) fn state_machine_target(
+        &self,
+        machine: StateMachine,
+        scene_id: &str,
+        scene: &EntityScene,
+        project: &Project,
+    ) -> Result<StateMachineTarget, &'static str> {
+        let selection_hint = match machine {
+            StateMachine::Gameplay => "Select one entity in the Hierarchy.",
+            StateMachine::Animation => {
+                "Select one skinned visual or animated Sprite in the Hierarchy."
+            }
+        };
+        let id = self
+            .selected()
+            .filter(|_| self.selection_count() == 1 && self.scene_id.as_deref() == Some(scene_id))
+            .ok_or(selection_hint)?;
+        let entity = self.tree.entity(scene, id).ok_or(selection_hint)?;
+        if let Some(record) = entity.components.get(machine.component()) {
+            return if record.descriptor().is_some() {
+                Ok(StateMachineTarget::Existing)
+            } else {
+                Err("This entity already has an unavailable version of this component.")
+            };
+        }
+        if machine == StateMachine::Animation {
+            let selection = SelectionView::new(
+                scene_id,
+                scene,
+                entity,
+                &self.tree,
+                &self.draft.as_ref().ok_or(selection_hint)?.selection,
+            )
+            .ok_or(selection_hint)?;
+            visual::machine_start(&selection, Some(project))?;
+        }
+        Ok(StateMachineTarget::Add)
+    }
+
+    pub(in crate::editor) fn reveal_state_machine(&mut self, machine: StateMachine) {
+        self.inspector.add_component_query = None;
+        self.inspector.filter = machine.label().to_owned();
+    }
+
+    pub(in crate::editor) fn open_state_machine_picker(&mut self, machine: StateMachine) {
+        self.inspector.filter.clear();
+        self.inspector.add_component_query = Some(machine.label());
+    }
+
+    pub(in crate::editor) fn rigid_body_3d_target(
+        &self,
+        scene_id: &str,
+        scene: &EntityScene,
+    ) -> Result<RigidBody3dTarget, &'static str> {
+        let selection_hint = "Select one prop in the Hierarchy, or add a Cube with Add root.";
+        let id = self
+            .selected()
+            .filter(|_| self.selection_count() == 1 && self.scene_id.as_deref() == Some(scene_id))
+            .ok_or(selection_hint)?;
+        let entity = self.tree.entity(scene, id).ok_or(selection_hint)?;
+        let draft = self.draft.as_ref().ok_or(selection_hint)?;
+        let selection = SelectionView::new(scene_id, scene, entity, &self.tree, &draft.selection)
+            .ok_or(selection_hint)?;
+        let components = &entity.components;
+        let shape_conflict = if components.has_box_collider_3d() {
+            None
+        } else if components.get(BOX_COLLIDER_3D_ID).is_some() {
+            Some("This entity has an unavailable version of Box Collider 3D.")
+        } else {
+            components::add_conflict(&selection, BOX_COLLIDER_3D_ID)
+                .or_else(|| selection.rigid_body_activation_conflict(entity))
+        };
+        if components.rigid_body_3d().is_some() {
+            return Ok(RigidBody3dTarget::Existing { shape_conflict });
+        }
+        if components.get(RIGID_BODY_3D_ID).is_some() {
+            return Err("This entity has an unavailable version of Rigid Body 3D.");
+        }
+        if let Some(reason) =
+            components::add_conflict(&selection, RIGID_BODY_3D_ID).or(shape_conflict)
+        {
+            return Err(reason);
+        }
+        Ok(RigidBody3dTarget::Add)
+    }
+
+    pub(in crate::editor) fn open_rigid_body_3d_picker(&mut self) {
+        self.inspector.filter.clear();
+        self.inspector.add_component_query = Some(RIGID_BODY_3D_LABEL);
+    }
+
+    pub(in crate::editor) fn reveal_rigid_body_3d(&mut self) {
+        self.inspector.add_component_query = None;
+        self.inspector.filter = RIGID_BODY_3D_LABEL.to_owned();
+    }
+
+    pub(in crate::editor) fn behavior_graph_target<'a>(
+        &self,
+        scene: &'a EntityScene,
+    ) -> Option<&'a Entity> {
+        let id = self.selected().filter(|_| self.selection_count() == 1)?;
+        let entity = self.tree.entity(scene, id)?;
+        entity
+            .components
+            .get(BEHAVIOR_STATE_MACHINE_ID)
+            .is_none_or(|record| record.descriptor().is_some())
+            .then_some(entity)
+    }
+
+    pub(in crate::editor) fn assign_behavior_graph(
+        &mut self,
+        scene: &str,
+        entity: &str,
+        graph: AssetId,
+    ) {
+        self.inspector.filter.clear();
+        self.inspector.behavior.assign_graph(scene, entity, graph);
     }
 
     pub fn inspector_header(
@@ -131,6 +310,7 @@ impl EntityEditor {
         scene: &EntityScene,
         mode: InspectorMode,
         editable: bool,
+        project: Option<&Project>,
     ) -> (bool, Option<EditCommand>) {
         self.ensure_scene(scene_id, scene);
         let Some(active) = self.selected().and_then(|id| self.tree.entity(scene, id)) else {
@@ -152,6 +332,14 @@ impl EntityEditor {
             .as_ref()
             .map_or(&[][..], |draft| draft.selection.as_slice());
         let button_width = components::add_button_width(ui);
+        let add_query = if !editable {
+            self.inspector.add_component_query = None;
+            None
+        } else if ui.input(|input| input.focused) {
+            self.inspector.add_component_query.take()
+        } else {
+            None
+        };
         let edit = inspector_toolbar(
             ui,
             ("inspector-header", scene_id),
@@ -160,9 +348,11 @@ impl EntityEditor {
             button_width,
             |ui| {
                 ui.push_id((&active.id, selected), |ui| {
-                    self.inspector.components.picker(ui, editable, || {
-                        SelectionView::new(scene_id, scene, active, &self.tree, selected)
-                    })
+                    self.inspector
+                        .components
+                        .picker(ui, editable, project, add_query, || {
+                            SelectionView::new(scene_id, scene, active, &self.tree, selected)
+                        })
                 })
                 .inner
             },
@@ -245,14 +435,25 @@ impl EntityEditor {
         let selection = SelectionView::new(scene_id, scene, active, &self.tree, &draft.selection)?;
         let event = ui
             .push_id((scene_id, &active.id, &draft.selection), |ui| {
-                let mut command = None;
                 let filter = self.inspector.filter.trim().to_lowercase();
+                let editable = !previewing
+                    && self.inspector.drag.is_none()
+                    && !assets
+                        .animation
+                        .as_ref()
+                        .is_some_and(|assets| assets.playing);
+                let mut command =
+                    components::physics_2d::movement_setup(ui, &filter, &selection, editable);
+                command =
+                    components::physics_3d::rigid_body_setup(ui, &filter, &selection, editable)
+                        .or(command);
 
                 if transform::matches_transform(&filter) {
-                    command = section(ui, &filter, "Transform", |ui| {
+                    let transform = section(ui, &filter, "Transform", |ui| {
                         self.inspector
                             .transform(ui, &filter, &selection, &draft.transform, mode)
                     });
+                    command = transform.or(command);
                 }
                 if matches_filter(&filter, &["entity", "name", "parent", "delete"]) {
                     let identity = section(ui, &filter, "Entity", |ui| {
@@ -299,11 +500,18 @@ impl EntityEditor {
                         &mut self.inspector.drag,
                     )
                     .or(command);
+                let behavior = self
+                    .inspector
+                    .behavior
+                    .show(ui, &selection, assets.project, &filter, previewing)
+                    .or(components);
                 let triggers = matches_filter(
                     &filter,
                     &[
                         "trigger",
                         "trigger events",
+                        "box trigger 3d",
+                        "membership",
                         "connections",
                         "entered",
                         "exited",
@@ -322,7 +530,7 @@ impl EntityEditor {
                     )
                 })
                 .flatten();
-                triggers.or(components)
+                triggers.or(behavior)
             })
             .inner;
         if !matches!(
@@ -342,6 +550,8 @@ impl Inspector {
     pub(super) fn clear_edit(&mut self) {
         self.visual.clear_edit();
         self.components = Default::default();
+        self.add_component_query = None;
+        self.behavior = Default::default();
         self.triggers = Default::default();
         self.cancel_drag();
         self.invalid_number = None;
@@ -441,8 +651,8 @@ fn identity(
                 });
             }
         }
-        if matches_filter(filter, &["entity", "delete"])
-            && ui
+        if matches_filter(filter, &["entity", "delete"]) {
+            let delete = ui
                 .add_enabled(
                     !selection.linked && !tree.has_children(node),
                     egui::Button::new("Delete entity"),
@@ -451,13 +661,25 @@ fn identity(
                     "Detach the prefab before deleting a linked entity."
                 } else {
                     "Move or delete its children first"
-                })
-                .clicked()
-        {
-            command = Some(EditCommand::DeleteEntity {
-                scene: selection.scene.to_owned(),
-                entity: active.id.clone(),
-            });
+                });
+            let delete = if selection
+                .authored
+                .character
+                .as_ref()
+                .is_some_and(|config| config.actor == active.id)
+            {
+                delete.on_hover_text(
+                    "Also removes the entity's Character Controller. Undo restores both.",
+                )
+            } else {
+                delete
+            };
+            if delete.clicked() {
+                command = Some(EditCommand::DeleteEntity {
+                    scene: selection.scene.to_owned(),
+                    entity: active.id.clone(),
+                });
+            }
         }
     }
     command

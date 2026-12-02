@@ -5,7 +5,7 @@ use eframe::egui;
 use serde_json::{Value, json};
 use zeph_editor::extensions::{
     API_VERSION, ActionOperation, Capability, Contribution, ContributionRole, Descriptor, PanelId,
-    Registry,
+    Registry, package::EditorTool,
 };
 use zeph_render::{
     Entity, EntityTransform, EntityVisual,
@@ -18,6 +18,7 @@ use super::{
     Editor,
     appearance::{FontEdit, Settings as AppearanceSettings},
     assets::{BrowserKind, ImportRequest},
+    layout::Panel,
     preferences::{Preferences, Values},
     scene_entities,
 };
@@ -111,6 +112,7 @@ pub(super) struct Extensions {
     font_edit: FontEdit,
     property_drafts: BTreeMap<&'static str, PropertyDraft>,
     sync_panels: bool,
+    panel_focus: Option<(PanelId, Panel)>,
 }
 
 struct PropertyDraft {
@@ -137,6 +139,7 @@ impl Extensions {
                 font_edit: FontEdit::default(),
                 property_drafts: BTreeMap::new(),
                 sync_panels: false,
+                panel_focus: None,
             },
             error,
         )
@@ -148,6 +151,11 @@ impl Extensions {
 
     pub(super) fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    pub(super) fn take_panel_focus(&mut self) -> Option<Panel> {
+        let (source, target) = self.panel_focus.take()?;
+        self.packages.dock(source).map(|_| target)
     }
 
     pub fn current(&self) -> &Values {
@@ -377,10 +385,11 @@ impl Editor {
         let mut candidate = self.extensions.current().clone();
         candidate.viewport_anti_aliasing = AntiAliasing::Off.as_str().into();
         candidate.viewport_resolution = Default::default();
-        candidate.construction_grid = false;
+        candidate.construction_grid = Values::default().construction_grid;
         candidate.lightweight_preview = false;
         candidate.fast_indexed_drag = None;
         candidate.hide_asset_drop_preview = false;
+        candidate.hide_asset_thumbnails = false;
         candidate.console_timestamps = Default::default();
         candidate.search_double_shift = false;
         candidate.script_diagnostic_delay_ms =
@@ -423,9 +432,19 @@ impl Editor {
                 (
                     package.editor.command.as_str(),
                     package.editor.command_label.as_str(),
-                    self.create_cube_unavailable(),
+                    self.package_action_unavailable(package.editor.tool),
                 )
             }))
+    }
+
+    fn package_action_unavailable(&self, tool: EditorTool) -> Option<&'static str> {
+        match tool {
+            EditorTool::SceneTools => self.create_cube_unavailable(),
+            EditorTool::AssetReview => self
+                .assets
+                .is_busy()
+                .then_some("An asset job is already running"),
+        }
     }
 
     fn create_cube_unavailable(&self) -> Option<&'static str> {
@@ -469,12 +488,22 @@ impl Editor {
 
     pub(super) fn invoke_extension_action(&mut self, id: &str) -> Result<()> {
         if let Some(package) = self.extensions.packages.action(id).cloned() {
-            if let Some(reason) = self.create_cube_unavailable() {
+            if let Some(reason) = self.package_action_unavailable(package.editor.tool) {
                 anyhow::bail!("{reason}");
             }
+            if package.editor.tool == EditorTool::AssetReview {
+                self.assets.scan_asset_review_sources()?;
+                let dock = package.editor.dock;
+                self.extensions.panel_focus = Some((dock, Panel::Plugin(dock)));
+                return Ok(());
+            }
             let components = Self::package_components(&package)?;
-            let edit =
-                self.create_cube_edit(&package.owner, &package.editor.entity_name, components)?;
+            let name = package
+                .editor
+                .entity_name
+                .as_deref()
+                .context("Missing package entity name")?;
+            let edit = self.create_cube_edit(&package.owner, name, components)?;
             if package.runtime.is_some() {
                 self.session.begin_transaction()?;
                 let preview = self.session.preview_transaction([edit.clone()]);

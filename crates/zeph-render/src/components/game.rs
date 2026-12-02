@@ -3,7 +3,11 @@ use std::{collections::BTreeSet, sync::OnceLock};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use zeph_gameplay::properties::{PropertyValue, references::NativeField};
 use zeph_scene::{EntityId, Runtime};
+
+mod script_fields;
+pub use script_fields::GameScriptField;
 
 use super::{
     AuthoredComponent, ComponentDescriptor, ComponentField, ComponentFieldKind, ComponentRecord,
@@ -13,10 +17,27 @@ use super::{
 pub trait GameComponent: Sized + Send + Sync + 'static {
     /// Schema versions in increasing order. The last entry is used for new records.
     const SCHEMAS: &'static [ComponentDescriptor];
+    const SCRIPT_FIELDS: &'static [GameScriptField<Self>] = &[];
 
     fn from_record(record: &ComponentRecord, local_translation: [f32; 3]) -> Result<Self>;
     fn add_systems(runtime: &mut Runtime);
-    fn runtime_fields(&self, local_translation: [f32; 3]) -> Map<String, Value>;
+    fn runtime_fields(&self, local_translation: [f32; 3]) -> Map<String, Value> {
+        Self::SCRIPT_FIELDS
+            .iter()
+            .map(|member| {
+                let value = match member.read(self, local_translation) {
+                    PropertyValue::Bool(v) => Value::from(v),
+                    PropertyValue::Number(v) => serde_json::json!(v),
+                    PropertyValue::Vector3(v) => serde_json::json!(v),
+                };
+                (member.descriptor.id.to_owned(), value)
+            })
+            .collect()
+    }
+
+    fn field_description(_field: &str) -> Option<&'static str> {
+        None
+    }
 
     fn migrate(_from: u32, _to: u32, _fields: &mut Map<String, Value>) -> Result<()> {
         Ok(())
@@ -43,6 +64,11 @@ impl ComponentDescriptor {
 
 pub struct GameComponentRegistration {
     schemas: &'static [ComponentDescriptor],
+    field_description: fn(&str) -> Option<&'static str>,
+    validate_script_fields: fn(&ComponentDescriptor) -> Result<()>,
+    script_fields: fn() -> Vec<(&'static ComponentField, NativeField)>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    bind_fields: fn(&mut Runtime, EntityId) -> Result<()>,
     attach: fn(&mut Runtime, EntityId, &ComponentRecord) -> Result<()>,
     add_systems: fn(&mut Runtime),
     inspect: fn(&Runtime, EntityId) -> Option<Map<String, Value>>,
@@ -53,6 +79,11 @@ impl GameComponentRegistration {
     pub const fn of<T: GameComponent>() -> Self {
         Self {
             schemas: T::SCHEMAS,
+            field_description: T::field_description,
+            validate_script_fields: script_fields::validate::<T>,
+            script_fields: || script_fields::descriptors::<T>().collect(),
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            bind_fields: Runtime::register_native_script_fields::<script_fields::Adapter<T>>,
             attach: attach::<T>,
             add_systems: T::add_systems,
             inspect: inspect::<T>,
@@ -101,29 +132,10 @@ pub fn register_game_components(registrations: &'static [GameComponentRegistrati
             previous = schema.version;
             let mut fields = BTreeSet::new();
             for field in schema.fields {
-                ensure!(
-                    !field.id.is_empty()
-                        && field.id.len() <= 96
-                        && field.id.bytes().all(|byte| {
-                            byte.is_ascii_lowercase()
-                                || byte.is_ascii_digit()
-                                || matches!(byte, b'-' | b'_')
-                        })
-                        && !field.label.is_empty()
-                        && fields.insert(field.id),
-                    "invalid or duplicate field {:?} on game component {:?}",
-                    field.id,
-                    schema.id
-                );
-                if let ComponentFieldKind::Number { min, max, .. } = field.kind {
-                    ensure!(
-                        min.is_finite() && max.is_finite() && min <= max,
-                        "invalid field range"
-                    );
-                }
-                field.decode(&serde_json::to_value(&field.default)?)?;
+                validate_field(field, &mut fields)?;
             }
         }
+        (registration.validate_script_fields)(current)?;
         descriptors.push(*current);
     }
     let registry = GameRegistry {
@@ -136,6 +148,44 @@ pub fn register_game_components(registrations: &'static [GameComponentRegistrati
     }
 }
 
+fn validate_field(field: &ComponentField, fields: &mut BTreeSet<&'static str>) -> Result<()> {
+    ensure!(
+        !field.id.is_empty()
+            && field.id.len() <= 96
+            && field.id.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+            && !field.label.is_empty()
+            && fields.insert(field.id),
+        "invalid or duplicate field {:?}",
+        field.id
+    );
+    if let ComponentFieldKind::Number { min, max, .. } = field.kind {
+        ensure!(
+            min.is_finite() && max.is_finite() && min <= max,
+            "invalid field range"
+        );
+    }
+    field.decode(&serde_json::to_value(&field.default)?)?;
+    Ok(())
+}
+
+pub(crate) fn script_fields(id: &str) -> Vec<(&'static ComponentField, NativeField)> {
+    registration(id)
+        .map(|r| (r.script_fields)())
+        .unwrap_or_default()
+}
+
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(crate) fn bind_game_script_fields(
+    runtime: &mut Runtime,
+    entity: EntityId,
+    record: &ComponentRecord,
+) -> Result<()> {
+    let r = registration(record.id()).context("game component was not registered")?;
+    (r.bind_fields)(runtime, entity)
+}
+
 pub(super) fn current_descriptors() -> Option<&'static [ComponentDescriptor]> {
     Some(&REGISTRY.get()?.descriptors)
 }
@@ -146,6 +196,10 @@ fn registration(id: &str) -> Option<&'static GameComponentRegistration> {
         .registrations
         .iter()
         .find(|registration| registration.schemas[0].id == id)
+}
+
+pub(super) fn field_description(id: &str, field: &str) -> Option<&'static str> {
+    (registration(id)?.field_description)(field)
 }
 
 pub(super) fn versioned_descriptor(id: &str, version: u32) -> Option<&'static ComponentDescriptor> {

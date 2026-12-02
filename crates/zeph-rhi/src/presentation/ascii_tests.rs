@@ -26,6 +26,8 @@ fn ascii_graphs_composite_hud_at_output_resolution_before_readback() {
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::tree::Tree;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Selection {
     members: HashSet<String>,
     active: Option<String>,

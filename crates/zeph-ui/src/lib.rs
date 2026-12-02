@@ -1,3 +1,5 @@
+mod button_appearance;
+mod button_audio;
 mod choices;
 mod document;
 mod item_scroll;
@@ -22,6 +24,10 @@ use document::{Index, validate_text};
 use layout::{Viewport, Visibility};
 use scroll::{Capture, Panels};
 
+pub use button_appearance::{
+    ButtonAppearance, ButtonFills, ButtonFrame, ButtonSounds, MAX_BUTTON_APPEARANCES,
+};
+pub use button_audio::MAX_BUTTON_SOUND_EVENTS;
 pub use choices::{ChoiceRows, ItemRows, MAX_VISIBLE_ITEM_ROWS, Rows};
 pub use document::{
     Anchor, Choice, Direction, Document, Flow, Image, ImageAlpha, ImageFit, Intent, Layer,
@@ -65,6 +71,7 @@ pub struct Ui {
     focus: BTreeMap<Layer, WidgetId>,
     hover: Option<WidgetId>,
     hover_position: Option<[f32; 2]>,
+    button_audio: button_audio::Events,
     pointers: BTreeMap<u64, PointerCapture>,
     lists: Lists,
     item_selections: Vec<(WidgetId, String)>,
@@ -81,6 +88,7 @@ pub struct Ui {
 #[derive(Clone, Copy)]
 struct PointerCapture {
     widget: WidgetId,
+    button_point: Option<[f32; 2]>,
     horizontal_span: [f32; 2],
     choice: Option<Press>,
     item_scroll: Option<item_scroll::Capture>,
@@ -114,6 +122,7 @@ impl Ui {
             focus: BTreeMap::new(),
             hover: None,
             hover_position: None,
+            button_audio: Default::default(),
             pointers: BTreeMap::new(),
             control_hints: true,
             runtime_hidden: Vec::new(),
@@ -136,6 +145,7 @@ impl Ui {
         self.sections.reset(&document);
         self.document = document;
         self.index = index;
+        self.button_audio.clear();
         self.runtime_hidden.clear();
         self.script_flags.clear();
         self.focus
@@ -436,6 +446,12 @@ impl Ui {
         self.hover
     }
 
+    pub fn button_pressed(&self, widget: WidgetId) -> bool {
+        self.pointers
+            .values()
+            .any(|capture| capture.widget == widget && self.pressed_capture(*capture))
+    }
+
     pub fn navigate(&mut self, direction: Direction) -> Option<Intent> {
         let focused = self.focus()?;
         let current = *self.navigation_item(focused)?;
@@ -444,6 +460,9 @@ impl Ui {
                 self.change_focus(current.layer, edge.to);
                 self.reveal_active_item(edge.to);
                 self.reveal_focus(edge.to);
+                if edge.from != edge.to {
+                    self.emit_button_sound(edge.to, |sounds| &sounds.focus);
+                }
                 None
             }
             NavigationTarget::Slider(slider) => {
@@ -539,6 +558,10 @@ impl Ui {
         self.activation_intent(focused)
     }
 
+    pub fn has_pointer_target(&self, point: [f32; 2]) -> bool {
+        self.hit_test(point).is_some() || self.scroll_panel_at(point).is_some()
+    }
+
     pub fn hit_test(&self, point: [f32; 2]) -> Option<WidgetId> {
         self.pointer_item_at(point)
             .filter(|item| item.enabled)
@@ -567,8 +590,14 @@ impl Ui {
     }
 
     pub fn pointer_hover(&mut self, point: Option<[f32; 2]>) {
+        let previous = self.hover;
         self.hover_position = point.filter(|point| point.iter().all(|value| value.is_finite()));
         self.refresh_hover();
+        if self.hover != previous
+            && let Some(id) = self.hover
+        {
+            self.emit_button_sound(id, |sounds| &sounds.hover);
+        }
     }
 
     pub fn pointer_down(&mut self, pointer: u64, point: [f32; 2]) -> Option<Intent> {
@@ -598,6 +627,13 @@ impl Ui {
         }
         let capture = PointerCapture {
             widget: id,
+            button_point: hit
+                .filter(|item| {
+                    self.document
+                        .button_fills(&self.document.nodes[item.node_index])
+                        .is_some()
+                })
+                .map(|_| point),
             horizontal_span: hit.map_or([0.0; 2], |item| [item.rect.min[0], item.rect.max[0]]),
             choice: self
                 .row_at(id, point)
@@ -606,6 +642,9 @@ impl Ui {
             panel: panel.map(|panel| self.capture_panel(panel, point)),
         };
         self.pointers.insert(pointer, capture);
+        if capture.button_point.is_some() {
+            self.invalidate_paint();
+        }
         if let Some(item) = hit {
             self.change_focus(item.layer, id);
             self.focus_text_at(id, point[0]);
@@ -622,25 +661,32 @@ impl Ui {
             return None;
         }
         let mut capture = *self.pointers.get(&pointer)?;
+        let pressed = self.pressed_capture(capture);
+        if let Some(position) = &mut capture.button_point {
+            *position = point;
+        }
         if let Some(scroll) = capture.item_scroll {
             self.drag_item_scrollbar(capture.widget, scroll, point[1]);
             return None;
         }
         if let Some(panel) = capture.panel.as_mut() {
             self.drag_panel(panel, point[1]);
-            self.pointers.insert(pointer, capture);
+            self.update_pointer_capture(pointer, capture, pressed);
             return None;
         }
         if capture.choice.is_some() {
             self.move_choice_capture(pointer, capture, point[1]);
             return None;
         }
+        if capture.button_point.is_some() {
+            self.update_pointer_capture(pointer, capture, pressed);
+        }
         self.extend_text_at(capture.widget, point[0]);
         self.slide_at(capture, point[0])
     }
 
     pub fn pointer_up(&mut self, pointer: u64, point: [f32; 2]) -> Option<Intent> {
-        let mut capture = self.pointers.remove(&pointer)?;
+        let mut capture = self.take_capture(pointer)?;
         let id = capture.widget;
         if !point.iter().all(|value| value.is_finite()) {
             return None;
@@ -680,12 +726,41 @@ impl Ui {
     }
 
     pub fn pointer_cancel(&mut self, pointer: u64) {
-        self.pointers.remove(&pointer);
+        self.take_capture(pointer);
     }
 
     pub fn clear_pointers(&mut self) {
+        if self
+            .pointers
+            .values()
+            .any(|capture| capture.button_point.is_some())
+        {
+            self.invalidate_paint();
+        }
         self.pointers.clear();
         self.pointer_hover(None);
+    }
+
+    fn update_pointer_capture(&mut self, pointer: u64, capture: PointerCapture, pressed: bool) {
+        self.pointers.insert(pointer, capture);
+        if self.pressed_capture(capture) != pressed {
+            self.invalidate_paint();
+        }
+    }
+
+    fn take_capture(&mut self, pointer: u64) -> Option<PointerCapture> {
+        let capture = self.pointers.remove(&pointer)?;
+        if capture.button_point.is_some() {
+            self.invalidate_paint();
+        }
+        Some(capture)
+    }
+
+    fn pressed_capture(&self, capture: PointerCapture) -> bool {
+        capture.button_point.is_some_and(|point| {
+            capture.panel.is_none_or(|panel| !panel.drag.moved)
+                && self.hit_test(point) == Some(capture.widget)
+        })
     }
 
     fn slide_at(&mut self, capture: PointerCapture, x: f32) -> Option<Intent> {
@@ -726,7 +801,11 @@ impl Ui {
     fn activation_intent(&mut self, id: WidgetId) -> Option<Intent> {
         let item = self.item(id).filter(|item| item.enabled)?;
         match self.document.nodes[item.node_index].kind {
-            Widget::Button { ref intent } => Some(intent.clone()),
+            Widget::Button { ref intent } => {
+                let intent = intent.clone();
+                self.emit_button_sound(id, |sounds| &sounds.activate);
+                Some(intent)
+            }
             Widget::Section { .. } => {
                 self.toggle_section(item.node_index);
                 None

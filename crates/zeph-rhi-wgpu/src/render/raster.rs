@@ -1,7 +1,7 @@
 use anyhow::Result;
 use zeph_rhi::{
-    AlphaMode, Draw, DrawTexture, Extent, Frame, IndexedTransparency, RasterPlan, TEXTURE_SET,
-    TextureHandle, TextureSampler, VisibilityView,
+    AlphaMode, Draw, DrawTexture, Extent, Frame, IndexedTransparency, RasterPlan,
+    STANDARD_TERRAIN_SHADER, TEXTURE_SET, TextureHandle, TextureSampler, VisibilityView,
 };
 
 use crate::{
@@ -11,7 +11,10 @@ use crate::{
 
 use super::{
     Pipelines, RenderDevice,
-    pipelines::{create_material_pipeline, create_particle_pipeline},
+    pipelines::{
+        VERTEX_ATTRIBUTES, create_material_pipeline, create_particle_pipeline, create_pipeline,
+        vertex_layout,
+    },
 };
 
 impl RenderDevice {
@@ -115,10 +118,46 @@ impl RenderDevice {
     pub(super) fn prepare_raster_draws(&mut self, frame: Frame<'_>) -> Result<()> {
         self.prepare_material_buffers(frame)?;
         let samples = attachments::sample_count(self.anti_aliasing);
-        for draw in frame.draws {
-            if let Some(texture) = draw.filtered_overlay_texture() {
-                self.textures
-                    .prepare(&self.device, texture, draw.sprite_sampler())?;
+        if !frame.project_surfaces.is_empty() {
+            self.project_surfaces.prepare(
+                &self.device,
+                self.textures.layout(),
+                self.color_format,
+                samples,
+                frame,
+            )?;
+        }
+        if frame.terrain.is_some() && self.pipelines.terrain.is_none() {
+            let terrain = self
+                .terrain
+                .as_ref()
+                .expect("prepared wgpu terrain bindings");
+            self.pipelines.terrain = Some(gpu_errors(
+                &self.device,
+                "creating Standard terrain pipeline",
+                || {
+                    let layout =
+                        self.device
+                            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("Standard terrain layout"),
+                                bind_group_layouts: &[Some(&terrain.layout)],
+                                immediate_size: 0,
+                            });
+                    create_pipeline(
+                        &self.device,
+                        self.color_format,
+                        STANDARD_TERRAIN_SHADER,
+                        ("vs_material", "fs_standard_terrain"),
+                        Some(&layout),
+                        &[vertex_layout(&VERTEX_ATTRIBUTES)],
+                        (Some(samples), false, None),
+                    )
+                },
+            )?);
+        }
+        for draw in frame.stream_draws() {
+            if let Some((texture, sampler)) = draw.custom_sprite_sampling() {
+                self.textures.prepare(&self.device, texture, sampler)?;
             }
             let maps = match draw.raster_texture() {
                 None if draw.is_particle() && self.pipelines.particle.is_none() => {
@@ -201,22 +240,20 @@ impl RenderDevice {
         let [r, g, b, a] = frame.clear.map(f64::from);
         let clear = wgpu::Color { r, g, b, a };
         let index = u32::from(gpu_visibility);
-        let color = weighted.map_or_else(
+        let mut color = weighted.map_or_else(
             || {
                 attachments::color_attachment(
                     scene_output,
-                    plan.multisampled_color().map(|_| {
-                        &self
-                            .multisampled_color
-                            .as_ref()
-                            .expect("prepared multisample color")
-                            .1
-                    }),
+                    self.raster_multisampled_color(plan),
                     clear,
                 )
             },
             |targets| targets.opaque_attachment(clear),
         );
+        if plan.resolves_after_overlay() {
+            color.resolve_target = None;
+            color.ops.store = wgpu::StoreOp::Store;
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Showcase pass"),
             color_attachments: &[Some(color)],
@@ -225,7 +262,7 @@ impl RenderDevice {
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0),
                     store: if weighted.is_some()
-                        || (overlays && plan.ascii_cells().is_none())
+                        || (overlays && frame.visibility.is_none() && plan.ascii_cells().is_none())
                         || plan.ascii_depth().is_some()
                     {
                         wgpu::StoreOp::Store
@@ -236,7 +273,9 @@ impl RenderDevice {
                 stencil_ops: None,
             }),
             timestamp_writes: timing.and_then(|timing| {
-                let ends_interval = weighted.is_none() && fxaa.is_none();
+                let ends_interval = weighted.is_none()
+                    && fxaa.is_none()
+                    && (!overlays || plan.ascii_cells().is_some());
                 match (frame.radiance_2d.is_some(), ends_interval) {
                     (false, true) => Some(timing.pass_writes(index)),
                     (false, false) => Some(timing.pass_start(index)),
@@ -246,6 +285,15 @@ impl RenderDevice {
             }),
             ..Default::default()
         });
+        self.draw_stream(
+            &mut pass,
+            &self.pipelines,
+            frame,
+            frame
+                .stream_draws()
+                .iter()
+                .filter(|draw| !overlays || !draw.is_screen_overlay()),
+        );
         if frame.visibility.is_some() {
             self.visibility.draw(
                 &mut pass,
@@ -254,17 +302,17 @@ impl RenderDevice {
                 gpu_visibility,
                 weighted.is_none(),
             );
-        } else {
-            self.draw_stream(
-                &mut pass,
-                &self.pipelines,
-                frame,
-                frame
-                    .draws
-                    .iter()
-                    .filter(|draw| !overlays || !draw.is_screen_overlay()),
-            );
         }
+    }
+
+    fn raster_multisampled_color(&self, plan: &RasterPlan) -> Option<&wgpu::TextureView> {
+        plan.multisampled_color().map(|_| {
+            &self
+                .multisampled_color
+                .as_ref()
+                .expect("prepared multisample color")
+                .1
+        })
     }
 
     pub(super) fn encode_raster_weighted_resolve(
@@ -312,29 +360,27 @@ impl RenderDevice {
         output: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         frame: Frame<'_>,
-        store_depth: bool,
+        plan: &RasterPlan,
     ) {
         let index = u32::from(self.uses_visibility_compute(frame));
+        let mut color = attachments::color_attachment(
+            output,
+            self.raster_multisampled_color(plan),
+            wgpu::Color::TRANSPARENT,
+        );
+        color.ops.load = wgpu::LoadOp::Load;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Screen overlay"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: output,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[Some(color)],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: if store_depth {
-                        wgpu::StoreOp::Store
+                    load: if frame.visibility.is_some() {
+                        wgpu::LoadOp::Clear(0.0)
                     } else {
-                        wgpu::StoreOp::Discard
+                        wgpu::LoadOp::Load
                     },
+                    store: wgpu::StoreOp::Discard,
                 }),
                 stencil_ops: None,
             }),
@@ -345,7 +391,10 @@ impl RenderDevice {
             &mut pass,
             &self.pipelines,
             frame,
-            frame.draws.iter().filter(|draw| draw.is_screen_overlay()),
+            frame
+                .stream_draws()
+                .iter()
+                .filter(|draw| draw.is_screen_overlay()),
         );
     }
 
@@ -363,7 +412,10 @@ impl RenderDevice {
             &mut pass,
             pipelines,
             frame,
-            frame.draws.iter().filter(|draw| draw.is_screen_overlay()),
+            frame
+                .stream_draws()
+                .iter()
+                .filter(|draw| draw.is_screen_overlay()),
         );
     }
 
@@ -374,17 +426,68 @@ impl RenderDevice {
         frame: Frame<'_>,
         draws: impl Iterator<Item = &'a Draw>,
     ) {
-        if !frame.draws.is_empty() {
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
+        let mut draws = draws.peekable();
+        if draws.peek().is_none() {
+            return;
         }
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
         let material_uvs = (!frame.material_uvs.is_empty()).then(|| self.material_uv_buffer());
         if material_uvs.is_none() && !frame.material_details.is_empty() {
             pass.set_vertex_buffer(1, self.detail_buffer().slice(..));
         }
         let samples = attachments::sample_count(self.anti_aliasing);
         for draw in draws {
+            let mut first_vertex = draw.first_vertex;
+            let end_vertex = first_vertex + draw.vertex_count;
+            if first_vertex == 0
+                && !draw.is_screen_overlay()
+                && let Some(paint) = frame.terrain
+            {
+                pass.set_pipeline(
+                    pipelines
+                        .terrain
+                        .as_ref()
+                        .expect("prepared Standard terrain pipeline"),
+                );
+                pass.set_bind_group(0, self.terrain.as_ref().unwrap().group(), &[]);
+                pass.draw(0..paint.vertices, 0..1);
+                first_vertex = paint.vertices;
+                if first_vertex == end_vertex {
+                    continue;
+                }
+            }
             let texture = draw.raster_texture();
             let alpha = draw.alpha.for_samples(samples);
+            if let Some(surface) = frame.project_surface(*draw) {
+                let kind = zeph_rhi::project_surface::SurfaceKind::from_draw(*draw)
+                    .expect("validated project surface draw");
+                let sampled = match texture {
+                    Some(DrawTexture::Sprite(handle)) => {
+                        Some(self.draw_texture(handle, draw.sprite_sampler()))
+                    }
+                    Some(DrawTexture::Material {
+                        base_color,
+                        samplers: [sampler, _],
+                        ..
+                    })
+                    | Some(DrawTexture::DetailedMaterial {
+                        base_color,
+                        samplers: [sampler, ..],
+                        ..
+                    }) => Some(self.draw_texture(base_color, sampler)),
+                    _ => None,
+                };
+                self.project_surfaces.bind(
+                    pass,
+                    self.color_format,
+                    samples,
+                    surface,
+                    kind,
+                    sampled,
+                );
+                pass.draw(first_vertex..end_vertex, 0..1);
+                continue;
+            }
             if let Some(uvs) = material_uvs {
                 let has_details = alpha.is_masked()
                     || matches!(texture, Some(DrawTexture::DetailedMaterial { .. }));
@@ -406,12 +509,18 @@ impl RenderDevice {
                 Some(
                     DrawTexture::WorldGuide
                     | DrawTexture::WorldSprite(_)
+                    | DrawTexture::WorldCutoutSprite(_)
+                    | DrawTexture::WorldAtlasSprite(_)
                     | DrawTexture::SolidMaterial { .. },
                 ) => {
                     unreachable!("HDR world draws require HDR lighting")
                 }
-                Some(DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_)) => {
-                    unreachable!("normalized overlay texture")
+                Some(
+                    DrawTexture::ScreenOverlay(_)
+                    | DrawTexture::FilteredScreenOverlay(_)
+                    | DrawTexture::AtlasSprite(_),
+                ) => {
+                    unreachable!("normalized raster texture")
                 }
                 Some(DrawTexture::Sprite(texture)) => {
                     if frame.radiance_2d.is_some() && !draw.is_screen_overlay() {
@@ -449,10 +558,7 @@ impl RenderDevice {
                     maps.bind(pass, &self.textures);
                 }
             }
-            pass.draw(
-                draw.first_vertex..draw.first_vertex + draw.vertex_count,
-                0..1,
-            );
+            pass.draw(first_vertex..end_vertex, 0..1);
         }
     }
 

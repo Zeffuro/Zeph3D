@@ -212,6 +212,8 @@ fn native_alpha_to_coverage_masks_color_and_depth_in_all_raster_paths() -> Resul
                         vertices: &[],
                         uniforms,
                     }),
+                    project_surfaces: &[],
+                    terrain: None,
                     radiance_2d: None,
                     visibility,
                 })

@@ -33,7 +33,7 @@ fn component_reference_pickers_filter_targets_and_issue_typed_edits() -> anyhow:
                 ..Default::default()
             },
             |ui| {
-                editor.inspector_header(ui, "workshop", &scene, mode, true);
+                editor.inspector_header(ui, "workshop", &scene, mode, true, None);
                 edit = editor.inspector(
                     ui,
                     "workshop",
@@ -42,6 +42,8 @@ fn component_reference_pickers_filter_targets_and_issue_typed_edits() -> anyhow:
                         project: None,
                         project_root: None,
                         meshes: &catalog,
+                        textures: None,
+                        previews: None,
                         scripts: None,
                         plugins: None,
                         script_details: None,
@@ -164,6 +166,8 @@ fn luau_script_inspector_picks_a_stable_id_and_requests_creation() -> anyhow::Re
                         project: None,
                         project_root: Some(std::path::Path::new(".")),
                         meshes: &Default::default(),
+                        textures: None,
+                        previews: None,
                         scripts: Some(&scripts),
                         plugins: None,
                         script_details: None,
@@ -317,7 +321,7 @@ fn add_component_picker_blocks_a_second_active_script_driver() -> anyhow::Result
             },
             |ui| {
                 edit = editor
-                    .inspector_header(ui, "workshop", scene, InspectorMode::Idle, true)
+                    .inspector_header(ui, "workshop", scene, InspectorMode::Idle, true, None)
                     .1;
             },
         );

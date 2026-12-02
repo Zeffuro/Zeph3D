@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "title": "Paper Grove Trail",
+  "default_scene": "trail",
+  "materials": {
+    "meadow": { "version": 1, "base_color": [0.46, 0.76, 0.39], "roughness": 0.95 },
+    "earth": { "version": 1, "base_color": [0.54, 0.31, 0.20], "roughness": 0.96 },
+    "path": { "version": 1, "base_color": [0.94, 0.74, 0.43], "roughness": 0.93 },
+    "stone": { "version": 1, "base_color": [0.58, 0.61, 0.58], "roughness": 0.9 }
+  },
+  "scenes": [{
+    "id": "trail", "title": "Red Flag Clearing", "projection": "perspective", "background": [0.59, 0.77, 0.83],
+    "cameras": {
+      "play": "overlook",
+      "views": [{
+        "id": "overlook", "name": "Trail overlook", "attached_to": "camera",
+        "pose": { "target": [0, 0.8, 0], "yaw": 0.24, "pitch": -0.46, "distance": 15, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 42 }
+      }]
+    },
+    "runtime_ui": {
+      "document": "ui/paper-grove-trail", "font": "texture/shaped-ui-font", "shaped_font": true,
+      "gameplay_labels": [{ "widget": 2, "variable": "finish_status", "prefix": "" }]
+    },
+    "geometry": {
+      "type": "entities",
+      "entities": [
+        { "id": "player", "name": "Walker", "transform": { "translation": [0, 0.02, 3.6] } },
+        { "id": "traveler", "name": "Paper walker", "parent": "player", "transform": { "translation": [0, 0.89, 0] },
+          "visual": { "type": "sprite", "texture": "texture/grove-walker-idle", "size": [1.78, 1.78], "facing": "face_camera_upright" },
+          "components": [
+            { "type": "zeph/sprite-animation", "version": 1, "fields": {
+              "initial": "Idle", "clips": [
+                { "name": "Idle", "fps": 1, "frames": [{ "texture": "texture/grove-walker-idle" }] },
+                { "name": "Walk", "fps": 7, "frames": [{ "texture": "texture/grove-walker-step-a" }, { "texture": "texture/grove-walker-step-b" }] }
+              ]
+            } },
+            { "type": "zeph/animation-state-machine", "version": 1, "fields": {
+              "initial": "Idle", "states": [{ "name": "Idle", "clip": "Idle", "looping": true }, { "name": "Walk", "clip": "Walk", "looping": true }],
+              "transitions": [
+                { "from": "Idle", "to": "Walk", "when": { "type": "controller_speed", "speed": "horizontal", "comparison": "above", "meters_per_second": 0.1 } },
+                { "from": "Walk", "to": "Idle", "when": { "type": "controller_speed", "speed": "horizontal", "comparison": "at_or_below", "meters_per_second": 0.1 } }
+              ]
+            } }
+          ] },
+        { "id": "goal", "name": "Red flag goal", "transform": { "translation": [0, 0.9, -3.55], "scale": [0.9, 0.9, 0.65] },
+          "visual": { "type": "sprite", "texture": "texture/grove-red-flag", "size": [2, 2], "facing": "face_camera_upright" } },
+        { "id": "pines", "name": "Pines" },
+        { "id": "trailhead-pine", "name": "Trailhead pine", "parent": "pines", "transform": { "translation": [-2.7, 1.65, 2.85] },
+          "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [1.22, 3.3], "facing": "face_camera_upright" } },
+        { "id": "sunny-pine", "name": "Sunny pine", "parent": "pines", "transform": { "translation": [2.65, 1.25, 2.1] },
+          "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [0.92, 2.5], "facing": "face_camera_upright" } },
+        { "id": "west-pine", "name": "West pine", "parent": "pines", "transform": { "translation": [-1.65, 1.78, -0.65] },
+          "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [1.31, 3.56], "facing": "face_camera_upright" } },
+        { "id": "east-pine", "name": "East pine", "parent": "pines", "transform": { "translation": [2.15, 1.85, -1.05] },
+          "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [1.36, 3.7], "facing": "face_camera_upright" } },
+        { "id": "ridge-pine", "name": "Ridge pine", "parent": "pines", "transform": { "translation": [-3.35, 2.05, -3.9] },
+          "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [1.51, 4.1], "facing": "face_camera_upright" } },
+        { "id": "ridge-sapling", "name": "Ridge sapling", "parent": "pines", "transform": { "translation": [-2.45, 1.15, -3.3] },
+          "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [0.85, 2.3], "facing": "face_camera_upright" } },
+        { "id": "clearing-pine", "name": "Clearing pine", "parent": "pines", "transform": { "translation": [3.3, 1.67, -4.15] },
+          "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [1.23, 3.34], "facing": "face_camera_upright" } },
+        { "id": "meadow", "name": "Meadow floor", "transform": { "translation": [0, -0.16, 0], "scale": [4.25, 0.16, 5.2] } },
+        { "id": "grass", "name": "Grass", "parent": "meadow", "transform": { "scale": [0.8, 0.8, 0.8] },
+          "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "meadow" } },
+        { "id": "soil", "name": "Earth beneath meadow", "parent": "meadow", "transform": { "translation": [0, -1.8, 0], "scale": [0.79, 0.64, 0.79] },
+          "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "earth" } },
+        { "id": "path", "name": "Footpath", "transform": { "translation": [0, 0.008, 0], "scale": [0.88, 0.008, 3.84] },
+          "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "path" } },
+        { "id": "stones", "name": "Trail stones" },
+        { "id": "trail-stone", "name": "Trail stone", "parent": "stones", "transform": { "translation": [1.48, 0.2, 1.15], "rotation_degrees": [0, 21, 0], "scale": [0.58, 0.6, 0.54] },
+          "visual": { "type": "mesh", "asset": "mesh/grove-rock", "material": "stone" } },
+        { "id": "small-stone", "name": "Trail pebble", "parent": "stones", "transform": { "translation": [1.34, 0.09, 1.7], "scale": [0.27, 0.3, 0.28] },
+          "visual": { "type": "mesh", "asset": "mesh/grove-rock", "material": "stone" } },
+        { "id": "ridge-stone", "name": "Ridge stone", "parent": "stones", "transform": { "translation": [-1.65, 0.16, -2.95], "rotation_degrees": [0, -32, 0], "scale": [0.47, 0.47, 0.5] },
+          "visual": { "type": "mesh", "asset": "mesh/grove-rock", "material": "stone" } },
+        { "id": "camera", "name": "Trail overlook", "transform": { "translation": [3.3, 7.6, 13.4], "rotation_degrees": [-27, 14, 0] } }
+      ],
+      "gameplay_values": { "finish_status": "Walk to the red flag with WASD" },
+      "character": {
+        "actor": "player", "movement_basis": "world",
+        "motor": { "radius": 0.27, "height": 1.35, "speed": 3.2, "jump_enabled": false },
+        "respawn": { "kill_plane": -4 },
+        "colliders": [
+          { "entity": "meadow" },
+          { "entity": "goal", "trigger": true, "connections": [
+            { "event": "entered", "variable": "finish_status", "action": { "type": "set", "value": "Flag reached! Pause to restart" }, "once": true }
+          ] }
+        ]
+      }
+    }
+  }]
+}

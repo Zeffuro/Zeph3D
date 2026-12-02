@@ -28,6 +28,26 @@ pub(super) fn set_value(
     if let Some(value) = value {
         set_typed_value(&mut values, name, value)?;
     } else {
+        if let Some((entity, _)) = entities
+            .behavior_machines()
+            .find(|(_, machine)| machine.reads_or_writes(&name))
+        {
+            bail!(
+                "Disconnect gameplay variable {name:?} from the gameplay state machine on {entity:?} before removing it"
+            );
+        }
+        for entity in &entities.entities {
+            if project.animation_machine(entity)?.is_some_and(|machine| {
+                machine
+                    .value_references()
+                    .any(|(variable, _)| variable == name)
+            }) {
+                bail!(
+                    "Disconnect gameplay variable {name:?} from the animation state machine on {:?} before removing it",
+                    entity.id
+                );
+            }
+        }
         if let Some(collider) = entities.character.as_ref().and_then(|character| {
             character.colliders.iter().find(|collider| {
                 collider
@@ -39,6 +59,25 @@ pub(super) fn set_value(
             bail!(
                 "Disconnect gameplay variable {name:?} from trigger {:?} before removing it",
                 collider.entity
+            );
+        }
+        if let Some((sensor, _)) = entities.sensor_connections.iter().find(|(_, connections)| {
+            connections
+                .iter()
+                .any(|connection| connection.variable == name)
+        }) {
+            bail!(
+                "Disconnect gameplay variable {name:?} from 2D sensor {sensor:?} before removing it"
+            );
+        }
+        if let Some((id, _)) = entities.box_triggers_3d().find(|(_, trigger)| {
+            trigger
+                .connections
+                .iter()
+                .any(|connection| connection.variable == name)
+        }) {
+            bail!(
+                "Disconnect gameplay variable {name:?} from Box Trigger 3D {id:?} before removing it"
             );
         }
         if let Some(label) = definition.runtime_ui.as_ref().and_then(|ui| {
@@ -128,9 +167,25 @@ pub(super) fn set_game_variable(
             settings.validate(&defaults)?;
         }
         project.validate_default_runtime_ui_gameplay(&defaults)?;
+        project.validate_prefab_animation_machines(
+            &project.prefabs,
+            project.input_map(),
+            &defaults,
+        )?;
+        project.validate_prefab_behavior_machines(
+            &project.prefabs,
+            project.input_map(),
+            &defaults,
+        )?;
         for scene in &project.scenes {
             crate::gameplay_variables::validate_scene(scene, &defaults)
                 .with_context(|| format!("game variables used by scene {:?}", scene.id))?;
+            if let Some(entities) = scene.entities() {
+                let values = crate::gameplay_variables::declarations(Some(entities), &defaults);
+                project
+                    .validate_scene_animation_machines(entities, project.input_map(), &values)
+                    .with_context(|| format!("game variables used by scene {:?}", scene.id))?;
+            }
             for document in scene
                 .runtime_ui_bindings()
                 .filter_map(|ui| project.runtime_ui(ui.document()))

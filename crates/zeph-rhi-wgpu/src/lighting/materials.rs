@@ -304,13 +304,14 @@ impl MaterialPipelines {
         let mut last_pipeline = None;
         for draw in draws {
             let bindings = draw.lighting_material_bindings();
-            let sprite = draw.hdr_world_sprite();
+            let sprite = draw.hdr_world_sprite_mode();
             let pipeline = match bindings {
                 Some(_) if geometry.material_buffers.is_some() => self.pipeline(stage, draw),
                 _ if draw.is_hdr_world_guide() => world_guides,
-                _ if sprite.is_some() => world_sprites.map(|sprites| sprites.pipeline(draw.alpha)),
                 _ if draw.is_particle() => particles,
-                _ => None,
+                _ => world_sprites
+                    .zip(sprite)
+                    .map(|(sprites, mode)| sprites.pipeline(mode)),
             };
             let Some(pipeline) = pipeline else { continue };
             if last_pipeline != Some(pipeline) {
@@ -319,8 +320,8 @@ impl MaterialPipelines {
             }
             if let Some(bindings) = bindings {
                 pass.set_bind_group(3, geometry.textures.lighting_material(bindings), &[]);
-            } else if let Some(texture) = sprite {
-                WorldSprites::bind(pass, geometry, texture);
+            } else if let Some(texture) = draw.hdr_world_sprite() {
+                WorldSprites::bind(pass, geometry.textures, draw, texture);
             }
             pass.draw(
                 draw.first_vertex..draw.first_vertex + draw.vertex_count,

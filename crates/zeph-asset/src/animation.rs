@@ -1,3 +1,4 @@
+mod append;
 mod format;
 mod pose;
 mod surfaces;
@@ -102,6 +103,7 @@ pub struct SkinAsset {
     joints: Vec<SkeletonJoint>,
     inverse_bind: Vec<DMat4>,
     skeleton_hash: ContentHash,
+    joint_names: Vec<Option<String>>,
     clip_names: Option<Vec<String>>,
     clips: Vec<AnimationClip>,
     vertices: Vec<SkinVertex>,
@@ -119,6 +121,8 @@ impl SkinAsset {
     pub const SCHEMA_VERSION: u16 = 1;
     pub const IMPORTED_SCHEMA_VERSION: u16 = 2;
     pub const SURFACES_SCHEMA_VERSION: u16 = 3;
+    pub const JOINT_NAMES_SCHEMA_VERSION: u16 = 4;
+    pub const MAX_JOINT_NAME_BYTES: usize = u8::MAX as usize;
 
     pub fn new(
         joints: Vec<SkeletonJoint>,
@@ -175,12 +179,7 @@ impl SkinAsset {
         let names = imported.as_ref().map(|data| data.clip_names.as_slice());
         if let Some(names) = names {
             ensure!(
-                names.len() == clips.len()
-                    && names.iter().all(|name| {
-                        !name.trim().is_empty()
-                            && name.len() <= u8::MAX as usize
-                            && !name.chars().any(char::is_control)
-                    }),
+                names.len() == clips.len() && names.iter().all(|name| valid_clip_name(name)),
                 "imported clips require nonblank display names of at most 255 bytes"
             );
         }
@@ -228,6 +227,7 @@ impl SkinAsset {
             joints,
             inverse_bind,
             skeleton_hash,
+            joint_names: Vec::new(),
             clip_names,
             clips,
             vertices,
@@ -238,7 +238,9 @@ impl SkinAsset {
     }
 
     pub fn schema_version(&self) -> u16 {
-        if self.surfaces.is_some() {
+        if !self.joint_names.is_empty() {
+            Self::JOINT_NAMES_SCHEMA_VERSION
+        } else if self.surfaces.is_some() {
             Self::SURFACES_SCHEMA_VERSION
         } else if self.clip_names.is_some() {
             Self::IMPORTED_SCHEMA_VERSION
@@ -249,6 +251,39 @@ impl SkinAsset {
 
     pub fn clip_name(&self, index: usize) -> Option<&str> {
         self.clip_names.as_ref()?.get(index).map(String::as_str)
+    }
+
+    pub fn joint_name(&self, index: usize) -> Option<&str> {
+        self.joint_names.get(index)?.as_deref()
+    }
+
+    pub fn with_joint_names(mut self, names: Vec<Option<String>>) -> Result<Self> {
+        ensure!(
+            self.clip_names.is_some(),
+            "joint names require imported bindings"
+        );
+        ensure!(
+            names.len() == self.joints.len(),
+            "joint names must align with the skeleton joints"
+        );
+        ensure!(
+            names
+                .iter()
+                .flatten()
+                .all(|name| { (1..=Self::MAX_JOINT_NAME_BYTES).contains(&name.len()) }),
+            "joint names must contain 1 to {} bytes",
+            Self::MAX_JOINT_NAME_BYTES
+        );
+        self.joint_names = if names.iter().any(Option::is_some) {
+            names
+        } else {
+            Vec::new()
+        };
+        let core_bytes = self.encoded_core_size()?;
+        if let Some(surfaces) = &self.surfaces {
+            surfaces.validate(self.vertices.len(), &self.indices, core_bytes)?;
+        }
+        Ok(self)
     }
 
     pub fn joints(&self) -> &[SkeletonJoint] {
@@ -276,14 +311,11 @@ impl SkinAsset {
             self.clip_names.is_some(),
             "skin surfaces require imported bindings"
         );
-        let core_bytes = format::encoded_size(
-            &self.joints,
-            &self.clips,
-            &self.vertices,
+        surfaces.validate(
+            self.vertices.len(),
             &self.indices,
-            self.clip_names.as_deref(),
+            self.encoded_core_size()?,
         )?;
-        surfaces.validate(self.vertices.len(), &self.indices, core_bytes)?;
         self.surfaces = Some(surfaces);
         Ok(self)
     }
@@ -291,6 +323,10 @@ impl SkinAsset {
     pub fn surfaces(&self) -> Option<&SkinSurfaces> {
         self.surfaces.as_ref()
     }
+}
+
+fn valid_clip_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= u8::MAX as usize && !name.chars().any(char::is_control)
 }
 
 fn validate_inverse_bind(columns: [[f32; 4]; 4]) -> Result<DMat4> {

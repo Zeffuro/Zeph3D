@@ -33,14 +33,20 @@ impl AssetBrowser {
             }
             return None;
         }
+        let hash = file.hash.expect("model preview requires an indexed hash");
         let key = Key {
             path: file.path.clone(),
-            hash: file.hash.expect("mesh preview requires an indexed hash"),
+            hash,
+            preview_hash: self.model_preview_hash(number, hash),
         };
-        let Some(result) = self.mesh_preview.get(&self.root, key, self.scan_generation) else {
+        let sources = self.model_map_sources(number);
+        let Some(result) = self
+            .mesh_preview
+            .get(&self.root, key, self.scan_generation, sources)
+        else {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak("Loading mesh preview");
+                ui.weak("Loading model preview");
             });
             ui.ctx().request_repaint_after(Duration::from_millis(50));
             return None;
@@ -48,13 +54,15 @@ impl AssetBrowser {
         let preview = match result {
             Ok(preview) => preview,
             Err(error) => {
-                ui.colored_label(ui.visuals().warn_fg_color, "Mesh preview unavailable")
+                ui.colored_label(ui.visuals().warn_fg_color, "Model preview unavailable")
                     .on_hover_text(format!("{error:#}"));
                 return None;
             }
         };
 
-        let (reveal, load) = preview.show(ui, &file.path, &mut self.thumbnails, |id| {
+        let thumbnails = self.thumbnails.get_mut();
+        let grid_thumbnails = self.grid_thumbnails.get_mut();
+        let (reveal, load) = preview.show(ui, &file.path, thumbnails, |id| {
             let (state, target) = self.index.cooked_dependency(number, id)?;
             let texture = target.and_then(|number| {
                 let file = &self.index.files[number];
@@ -64,7 +72,7 @@ impl AssetBrowser {
                     hash: file.hash,
                     preview_failed: file
                         .hash
-                        .is_some_and(|hash| self.grid_thumbnails.failed(&file.path, hash)),
+                        .is_some_and(|hash| grid_thumbnails.failed(&file.path, hash)),
                 })
             });
             let state = if target.is_some() && texture.is_none() {

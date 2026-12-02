@@ -11,6 +11,10 @@ use crate::{
 
 use super::*;
 
+mod foot_placement;
+mod sprite_animation;
+mod terrain;
+
 const MESH: &str = "mesh/first";
 const FOLLOWING_MESH: &str = "mesh/second";
 const ANIMATION: &str = "anim/refresh";
@@ -137,6 +141,122 @@ fn mesh_scene(id: &str, asset: &str) -> Value {
 }
 
 #[test]
+fn sprite_texture_edits_and_refresh_keep_history_and_asset_discovery_in_sync() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let second = "texture/second";
+    fixture.copy("texture/swatch-base-color", second)?;
+    let id = AssetId::parse(second)?;
+    let mut session = fixture.session(
+        vec![scene(
+            "world",
+            json!({"type":"entities", "entities":[{"id":"target", "name":"Target"}]}),
+        )],
+        json!({}),
+    )?;
+    let set_sprite = |texture: &str, size: [f32; 2]| -> Result<EditCommand> {
+        Ok(EditCommand::SetEntityVisual {
+            scene: "world".into(),
+            entity: "target".into(),
+            visual: Some(crate::EntityVisual::Sprite {
+                texture: AssetId::parse(texture)?,
+                size,
+                facing: Default::default(),
+            }),
+        })
+    };
+    let original = session.manifest_json()?;
+    for (texture, size, message) in [
+        (
+            "texture/missing",
+            [1.0; 2],
+            "sprite texture texture/missing",
+        ),
+        (MESH, [1.0; 2], "sprite texture mesh/first"),
+        (TEXTURE, [0.0, 1.0], "sprite size"),
+        (TEXTURE, [1.0, f32::INFINITY], "sprite size"),
+    ] {
+        let error = session.execute(set_sprite(texture, size)?).unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+        assert_eq!(session.manifest_json()?, original);
+        assert!(!session.can_undo());
+    }
+    session.execute(set_sprite(TEXTURE, [2.0, 3.0])?)?;
+    let project = session.project();
+    assert_eq!(
+        project.entity_vertex_count(project.scenes[0].entities().unwrap())?,
+        6
+    );
+    session.execute(EditCommand::SetEntityHdr {
+        scene: "world".into(),
+        hdr: Some(Box::default()),
+    })?;
+    assert!(session.project().scenes[0].hdr().is_some());
+    session.execute(set_sprite(second, [2.0, 3.0])?)?;
+    let edited = session.manifest_json()?;
+    let before = session.project().textures[&id].clone();
+    session.execute(EditCommand::Undo {})?;
+    assert!(
+        !session
+            .project()
+            .cooked_asset_ids()
+            .any(|asset| asset == &id)
+    );
+
+    fixture.copy("texture/checker", second)?;
+    assert!(session.apply_cooked_refresh(fixture.load(&[second])?)?);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, edited);
+    assert!(
+        session
+            .project()
+            .cooked_asset_ids()
+            .any(|asset| asset == &id)
+    );
+    assert_ne!(session.project().textures[&id], before);
+    let reopened = Project::read_with_assets(fixture.0.path(), edited.as_slice())?;
+    assert_eq!(reopened.textures[&id], session.project().textures[&id]);
+    Ok(())
+}
+
+#[test]
+fn sprite_cooked_assets_include_prefab_definitions_and_scene_overrides() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let assigned = "texture/instance";
+    fixture.copy("texture/swatch-base-color", assigned)?;
+    let mut manifest = json!({
+        "version": 1, "title": "Sprites", "default_scene": "world",
+        "scenes": [scene("world", json!({
+            "type": "entities",
+            "entities": [{"id":"placed", "name":"Placed"}],
+            "prefab_instances": [{"anchor":"placed", "prefab":"sign", "overrides": {
+                "art":{"visual":{"type":"sprite", "texture":assigned, "size":[1,1]}}
+            }}]
+        }))],
+        "prefabs": {"sign":{"version":1, "entities":[
+            {"id":"art", "name":"Art", "visual":{"type":"sprite", "texture":TEXTURE, "size":[1,1]}}
+        ]}}
+    });
+    let project =
+        Project::read_with_assets(fixture.0.path(), serde_json::to_vec(&manifest)?.as_slice())?;
+    let expected = BTreeSet::from([TEXTURE, assigned]);
+    assert_eq!(
+        project
+            .cooked_asset_ids()
+            .map(AssetId::as_str)
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
+    assert!(project.textures.contains_key(&AssetId::parse(TEXTURE)?));
+    assert!(project.textures.contains_key(&AssetId::parse(assigned)?));
+    manifest["prefabs"]["sign"]["entities"][0]["visual"]["texture"] = json!("texture/missing");
+    let error =
+        Project::read_with_assets(fixture.0.path(), serde_json::to_vec(&manifest)?.as_slice())
+            .unwrap_err();
+    assert!(format!("{error:#}").contains("sprite texture texture/missing"));
+    Ok(())
+}
+
+#[test]
 fn cooked_refresh_updates_resident_kinds_and_preserves_dirty_history() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.sky(0)?;
@@ -179,6 +299,15 @@ fn cooked_refresh_updates_resident_kinds_and_preserves_dirty_history() -> Result
     let revision = session.revision();
     let saved_revision = session.saved_revision();
 
+    let first = session.project.mesh_ids[&AssetId::parse(MESH)?] as usize;
+    let second = session.project.mesh_ids[&AssetId::parse(FOLLOWING_MESH)?] as usize;
+    for (index, vertices) in [(first, 42), (second, 43)] {
+        session.project.mesh_geometry[index]
+            .vertices_without_normal_maps
+            .set(vertices)
+            .unwrap();
+    }
+
     fixture.copy("mesh/lod-panel", MESH)?;
     fixture.copy("anim/gltf-signal-arm", ANIMATION)?;
     fixture.copy("texture/signal-ring", TEXTURE)?;
@@ -204,6 +333,18 @@ fn cooked_refresh_updates_resident_kinds_and_preserves_dirty_history() -> Result
     let first = project.mesh_ids[&AssetId::parse(MESH)?];
     let second = project.mesh_ids[&AssetId::parse(FOLLOWING_MESH)?];
     assert!(second > first + 1);
+    assert_eq!(
+        project.mesh_geometry[first as usize]
+            .vertices_without_normal_maps
+            .get(),
+        None
+    );
+    assert_eq!(
+        project.mesh_geometry[second as usize]
+            .vertices_without_normal_maps
+            .get(),
+        Some(&43)
+    );
     assert!(
         project.mesh_lods[first as usize]
             .meshes()
@@ -279,6 +420,11 @@ fn incompatible_cooked_refresh_restores_caches_and_both_history_branches() -> Re
     let assets = CookedAssetDir::open(&fixture.assets())?;
     let old_mesh = assets.load_mesh(&mesh)?;
     let old_texture = assets.load_texture(&texture)?;
+    let index = session.project.mesh_ids[&mesh] as usize;
+    session.project.mesh_geometry[index]
+        .vertices_without_normal_maps
+        .set(42)
+        .unwrap();
 
     fixture.copy("mesh/lod-panel", MESH)?;
     fixture.copy("texture/signal-ring", TEXTURE)?;
@@ -291,6 +437,12 @@ fn incompatible_cooked_refresh_restores_caches_and_both_history_branches() -> Re
     assert_eq!(
         session.project.meshes[session.project.mesh_ids[&mesh] as usize],
         old_mesh
+    );
+    assert_eq!(
+        session.project.mesh_geometry[index]
+            .vertices_without_normal_maps
+            .get(),
+        Some(&42)
     );
     assert_eq!(session.project.textures[&texture], old_texture);
     assert_eq!(

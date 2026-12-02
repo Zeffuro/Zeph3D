@@ -162,7 +162,10 @@ impl AsciiPass {
         render.prepare_offscreen(extent, frame, destination.ascii(self.source))?;
         if self.raster_overlay.is_none()
             && frame.lighting.is_none()
-            && frame.draws.iter().any(|draw| draw.is_screen_overlay())
+            && frame
+                .stream_draws()
+                .iter()
+                .any(|draw| draw.is_screen_overlay())
         {
             self.raster_overlay = Some(gpu_errors(
                 &render.device,

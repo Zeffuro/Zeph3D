@@ -115,6 +115,7 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
         local_shadows: Default::default(),
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
+        grade_ranges: Default::default(),
         shadow_cascades: ShadowCascadeUniform {
             far_matrix: identity,
             depth: [3.0, 4.0, 9.0, 10.0],
@@ -133,6 +134,8 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
             vertices: &legacy,
             uniforms,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

@@ -10,7 +10,96 @@ use crate::{
 
 use super::*;
 
+mod runtime_properties;
+
 const TICK: Duration = Duration::from_nanos(16_666_667);
+
+#[test]
+fn entity_wasm_outline_updates_are_scoped_validated_and_transactional() -> Result<()> {
+    use zeph_gameplay::OutlineStyle;
+
+    let module = EntityWasmModule::compile(&wat::parse_str(
+        r#"(module
+        (import "zeph_outline_v1" "read" (func $read (param i32) (result i32)))
+        (import "zeph_outline_v1" "write" (func $write (param i32 f32 f32 f32 f32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "abi_version") (result i32) i32.const 1)
+        (func $assert (param i32)
+            (if (i32.eqz (local.get 0)) (then unreachable)))
+        (func (export "update") (param $tick i64)
+            (if (i32.eqz (call $read (i32.const 1))) (then
+                (call $assert (i32.eqz (call $write (i32.const 7)
+                    (f32.const 3) (f32.const 1) (f32.const 0.5) (f32.const 0))))
+                (return)))
+            (if (i64.eq (local.get $tick) (i64.const 1)) (then
+                (call $assert (i32.eq (i32.load (i32.const 1)) (i32.const 0)))
+                (call $assert (f32.eq (f32.load (i32.const 5)) (f32.const 2)))
+                (call $assert (call $write (i32.const 7)
+                    (f32.const 3) (f32.const 1) (f32.const 0.5) (f32.const 0)))
+                (call $assert (i32.eqz (call $write (i32.const 0)
+                    (f32.const 9) (f32.const 0) (f32.const 0) (f32.const 0))))
+                (call $assert (i32.eqz (call $write (i32.const 0)
+                    (f32.const 1) (f32.const 0) (f32.const nan) (f32.const 0))))
+                (call $assert (call $read (i32.const 1)))
+            ))
+            (call $assert (i32.eq (i32.load (i32.const 1)) (i32.const 7)))
+            (call $assert (f32.eq (f32.load (i32.const 5)) (f32.const 3)))
+            (call $assert (f32.eq (f32.load (i32.const 9)) (f32.const 1)))
+            (call $assert (f32.eq (f32.load (i32.const 13)) (f32.const 0.5)))
+            (call $assert (f32.eq (f32.load (i32.const 17)) (f32.const 0)))
+            (if (i64.eq (local.get $tick) (i64.const 2)) (then
+                (call $assert (call $write (i32.const 0)
+                    (f32.const 8) (f32.const 0) (f32.const 0) (f32.const 1)))
+                unreachable))))"#,
+    )?)?;
+    let original = OutlineStyle {
+        enabled: false,
+        width: 2.0,
+        color: [0.0, 0.25, 1.0],
+        pixelated: false,
+        on_hover: false,
+    };
+    let expected = OutlineStyle {
+        enabled: true,
+        width: 3.0,
+        color: [1.0, 0.5, 0.0],
+        pixelated: true,
+        on_hover: true,
+    };
+    let mut runtime = Runtime::default();
+    let entity = runtime.spawn(None, LocalTransform::default(), None, None)?;
+    let other = runtime.spawn(None, LocalTransform::default(), None, None)?;
+    let missing = runtime.spawn(None, LocalTransform::default(), None, None)?;
+    runtime.bind_script_outline(entity, original)?;
+    runtime.bind_script_outline(other, original)?;
+    runtime.attach_wasm(entity, &module)?;
+    runtime.attach_wasm(missing, &module)?;
+    let mut changes = Vec::new();
+    runtime.advance_current_pose(TICK)?;
+    runtime.drain_script_outline_changes(|id, style| changes.push((id, style)));
+    assert_eq!(changes, [(entity, expected)]);
+    assert_eq!(runtime.wasm_fault(entity), None);
+    assert_eq!(runtime.wasm_fault(missing), None);
+
+    runtime.advance_current_pose(TICK)?;
+    assert!(
+        runtime
+            .wasm_fault(entity)
+            .unwrap_or_default()
+            .contains("unreachable")
+    );
+    assert_eq!(runtime.wasm_fault(missing), None);
+    runtime.drain_script_outline_changes(|id, style| changes.push((id, style)));
+    assert_eq!(changes, [(entity, expected)]);
+    let state = runtime
+        .resources
+        .get::<ScriptState>()
+        .expect("script state");
+    assert_eq!(state.outlines.get(entity), Some(expected));
+    assert_eq!(state.outlines.get(other), Some(original));
+    assert_eq!(state.outlines.get(missing), None);
+    Ok(())
+}
 
 #[test]
 fn wasm_action_edges_are_shared_across_script_languages_and_ticks() -> Result<()> {

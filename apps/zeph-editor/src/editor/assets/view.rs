@@ -71,9 +71,18 @@ impl ImportForm {
 }
 
 impl AssetBrowser {
+    pub(in crate::editor) fn shaders(&self) -> &std::sync::Arc<[AssetId]> {
+        &self.index.shaders
+    }
+
+    pub(in crate::editor) fn selected_shader(&self) -> Option<&AssetId> {
+        let file = &self.index.files[self.detail_index()?];
+        (file.kind == BrowserKind::Shader).then_some(file.id.as_ref()?)
+    }
+
     #[cfg(test)]
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        self.show_with_scene_creation(ui, true, true);
+        self.show_with_scene_creation(ui, true, true, None, true);
     }
 
     pub fn show_with_scene_creation(
@@ -81,7 +90,10 @@ impl AssetBrowser {
         ui: &mut egui::Ui,
         editable: bool,
         can_place: bool,
+        sprite_placement_disabled: Option<&'static str>,
+        show_thumbnails: bool,
     ) -> Option<AssetSceneAction> {
+        self.repaint_thumbnails(ui.ctx(), false);
         self.show_file_drop(ui);
         #[cfg(test)]
         {
@@ -95,6 +107,7 @@ impl AssetBrowser {
         let mut create = SceneCreation {
             editable,
             can_place,
+            sprite_placement_disabled,
             requested: None,
         };
         let toggle_import = ui
@@ -186,10 +199,13 @@ impl AssetBrowser {
             });
         }
         if self.area != Area::Files && self.displayed().is_empty() && !self.is_busy() {
-            let filtered = !self.query.trim().is_empty()
-                || self.kind.is_some()
-                || !self.folder.trim().is_empty();
-            ui.weak(match (self.area, filtered) {
+            let scoped = !self.query.trim().is_empty() || !self.folder.trim().is_empty();
+            let empty_textures =
+                !scoped && self.kind == Some(BrowserKind::Texture) && self.textures().is_empty();
+            ui.weak(match (self.area, scoped || self.kind.is_some()) {
+                (Area::Assets, _) if empty_textures || self.index.files.is_empty() => {
+                    "Drop files here to import assets"
+                }
                 (_, true) => "No matches for these filters",
                 (Area::Assets, false) => "Drop files here to import assets",
                 (Area::Sources, false) => "Imported source files appear here",
@@ -197,7 +213,7 @@ impl AssetBrowser {
             });
         }
         let selection = match (self.area, self.layout) {
-            (Area::Assets, Layout::Grid) => self.show_grid(ui, &mut create),
+            (Area::Assets, Layout::Grid) => self.show_grid(ui, show_thumbnails, &mut create),
             (Area::Assets | Area::Sources, _) => self.show_list(ui, &mut create),
             (Area::Files, _) => {
                 self.show_files(ui, &mut create);
@@ -526,17 +542,27 @@ impl AssetBrowser {
                 ui.label(format!("Imported {id}"));
             }
             Outcome::Intake(report) => {
-                if let Some(id) = report.imported.last() {
-                    if report.imported.len() == 1 {
-                        ui.label(format!("Imported {id}"));
-                    } else {
-                        ui.menu_button(
-                            format!("Imported {} assets", report.imported.len()),
-                            |ui| {
+                if report.opened_sources == 1 {
+                    ui.label("Opened source in Scripts");
+                } else if report.opened_sources > 1 {
+                    ui.label(format!(
+                        "Opened {} sources in Scripts",
+                        report.opened_sources
+                    ));
+                }
+                for (label, assets) in [("Imported", &report.imported), ("Reused", &report.reused)]
+                {
+                    match assets.as_slice() {
+                        [] => {}
+                        [id] => {
+                            ui.label(format!("{label} {id}"));
+                        }
+                        _ => {
+                            ui.menu_button(format!("{label} {} assets", assets.len()), |ui| {
                                 egui::ScrollArea::vertical()
                                     .max_height(220.0)
                                     .show(ui, |ui| {
-                                        for id in &report.imported {
+                                        for id in assets {
                                             let indexed = self.index.move_row(id, true);
                                             if ui
                                                 .add_enabled(
@@ -551,8 +577,8 @@ impl AssetBrowser {
                                             }
                                         }
                                     });
-                            },
-                        );
+                            });
+                        }
                     }
                 }
                 if let Some(error) = report.errors.first() {
@@ -744,7 +770,7 @@ impl AssetBrowser {
         }
         if let Some((path, hash)) = self.thumbnail_key() {
             let path = path.to_owned();
-            if let Some(image) = thumbnail_texture(ui, &mut self.thumbnails, &path, hash) {
+            if let Some(image) = thumbnail_texture(ui, self.thumbnails.get_mut(), &path, hash) {
                 ui.image(image);
             }
         }

@@ -195,7 +195,7 @@ fn menu_pointer(event: TouchEvent, area: egui::Rect) -> Option<(PointerPhase, eg
     Some((phase, event.pos))
 }
 
-pub(in crate::editor::input) fn window_focused(input: &egui::InputState) -> bool {
+pub(in crate::editor) fn window_focused(input: &egui::InputState) -> bool {
     input.focused
         && !input
             .events

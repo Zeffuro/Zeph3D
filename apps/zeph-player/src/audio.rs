@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{BufWriter, Write},
     path::Path,
     time::Duration,
@@ -6,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use zeph_audio::{CHANNELS, Engine, Mode, Playback, SAMPLE_RATE, SourceId, SourceParams};
-use zeph_render::{Project, Scene, SceneAudio};
+use zeph_render::{Project, Scene, SceneAudio, SceneRenderer};
 
 use crate::capture::parent;
 
@@ -39,19 +40,47 @@ fn offline_mix(project: &Project, audio: &SceneAudio) -> Result<(Engine, SourceI
 }
 
 pub(super) fn check(project: &Project, scene: &Scene) -> Result<()> {
-    let Some(audio) = scene.audio() else {
+    if let Some(audio) = scene.audio() {
+        let (mut engine, _) = offline_mix(project, audio)?;
+        let mut samples = [0.0; BLOCK_SAMPLES];
+        engine.mix(&mut samples)?;
+        ensure!(
+            engine.mixed_frames() == BLOCK_FRAMES as u64 && samples.iter().all(|v| v.is_finite()),
+            "audio mixer returned invalid samples"
+        );
+        ensure!(
+            engine.realtime_allocation_attempts() == 0,
+            "audio mixer attempted allocation on the audio thread"
+        );
+    }
+    let cues: BTreeSet<_> = scene
+        .runtime_ui_id()
+        .and_then(|id| project.runtime_ui(id))
+        .into_iter()
+        .flat_map(zeph_ui::Document::button_sound_ids)
+        .collect();
+    if cues.is_empty() {
         return Ok(());
-    };
-    let (mut engine, _) = offline_mix(project, audio)?;
+    }
+    let mut playback = Playback::empty(Mode::Offline)?;
     let mut samples = [0.0; BLOCK_SAMPLES];
-    engine.mix(&mut samples)?;
+    for id in cues {
+        let path = project
+            .button_sound_path(id)
+            .with_context(|| format!("missing button sound {id}"))?;
+        let bytes = zeph_asset::read_cue_wave(path)?;
+        playback
+            .play_cue(&bytes, 1.0)
+            .with_context(|| format!("decode button sound {id}"))?;
+        playback.mix(&mut samples)?;
+        ensure!(
+            samples.iter().all(|v| v.is_finite()),
+            "button sound {id} returned invalid samples"
+        );
+    }
     ensure!(
-        engine.mixed_frames() == BLOCK_FRAMES as u64 && samples.iter().all(|v| v.is_finite()),
-        "audio mixer returned invalid samples"
-    );
-    ensure!(
-        engine.realtime_allocation_attempts() == 0,
-        "audio mixer attempted allocation on the audio thread"
+        playback.stats().realtime_allocation_attempts == 0,
+        "button sound mixer attempted allocation on the audio thread"
     );
     Ok(())
 }
@@ -119,13 +148,90 @@ pub(super) enum LiveAudio {
 
 impl LiveAudio {
     pub fn select(&mut self, project: &Project, scene: &Scene) {
-        self.clear();
-        if matches!(self, Self::Idle)
-            && let Some(audio) = scene.audio()
-        {
-            match open_playback(project, audio) {
-                Ok(playback) => *self = Self::Active(Box::new(playback)),
-                Err(error) => self.disable(error),
+        let result = if let Some(audio) = scene.audio() {
+            match self {
+                Self::Idle => open_playback(project, audio).map(|playback| {
+                    *self = Self::Active(Box::new(playback));
+                }),
+                Self::Active(playback) => stream_path(project, audio).and_then(|path| {
+                    playback.set_stream(path, params(audio, 0.0))?;
+                    playback.start_device()?;
+                    Ok(())
+                }),
+                Self::Disabled => Ok(()),
+            }
+        } else if let Self::Active(playback) = self {
+            playback.clear_stream().map_err(Into::into)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            if let Self::Active(playback) = self {
+                let _ = playback.clear_stream();
+            }
+            eprintln!("Zeph3D scene audio unavailable: {error:#}");
+        }
+        self.settle_cues();
+    }
+
+    pub fn button_sounds(&mut self, project: &Project, renderer: &mut SceneRenderer) -> bool {
+        let Some(menu) = renderer.menu_mut() else {
+            return false;
+        };
+        let mut played = false;
+        for id in menu.drain_button_sounds() {
+            if matches!(self, Self::Disabled) {
+                break;
+            }
+            match self.button_sound(project, &id) {
+                Ok(started) => played |= started,
+                Err(error) => eprintln!("Zeph3D button sound {id}: {error:#}"),
+            }
+        }
+        played
+    }
+
+    fn button_sound(&mut self, project: &Project, id: &zeph_asset::AssetId) -> Result<bool> {
+        let path = project
+            .button_sound_path(id)
+            .with_context(|| format!("missing button sound {id}"))?;
+        let bytes = zeph_asset::read_cue_wave(path)?;
+        if matches!(self, Self::Idle) {
+            let playback = match Playback::empty(Mode::DefaultDevice) {
+                Ok(playback) => playback,
+                Err(error) => {
+                    self.disable(error.into());
+                    return Ok(false);
+                }
+            };
+            *self = Self::Active(Box::new(playback));
+        }
+        if let Self::Active(playback) = self {
+            playback.play_cue(&bytes, 1.0)?;
+            if let Err(error) = playback.start_device() {
+                self.disable(error.into());
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn settle_cues(&mut self) -> bool {
+        let Self::Active(playback) = self else {
+            return false;
+        };
+        match playback.reap_cues() {
+            Ok(true) => true,
+            Ok(false) => {
+                if !playback.has_stream() {
+                    self.clear();
+                }
+                false
+            }
+            Err(error) => {
+                eprintln!("Zeph3D button sound: {error}");
+                false
             }
         }
     }
@@ -163,9 +269,7 @@ impl LiveAudio {
 
 fn open_playback(project: &Project, audio: &SceneAudio) -> Result<Playback> {
     let asset = audio.asset();
-    let path = project
-        .audio_path(asset)
-        .with_context(|| format!("missing audio asset {asset}"))?;
+    let path = stream_path(project, audio)?;
     let mut playback =
         Playback::open(Mode::DefaultDevice, path, params(audio, 0.0)).with_context(|| {
             format!(
@@ -177,6 +281,13 @@ fn open_playback(project: &Project, audio: &SceneAudio) -> Result<Playback> {
         .start_device()
         .context("start default output device")?;
     Ok(playback)
+}
+
+fn stream_path<'a>(project: &'a Project, audio: &SceneAudio) -> Result<&'a Path> {
+    let asset = audio.asset();
+    project
+        .audio_path(asset)
+        .with_context(|| format!("missing audio asset {asset}"))
 }
 
 #[cfg(test)]

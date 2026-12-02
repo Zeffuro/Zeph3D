@@ -69,6 +69,8 @@ fn native_sprite_blend_preserves_fractional_alpha_and_world_depth() -> Result<()
             material_details: &[],
             material_uvs: &[],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

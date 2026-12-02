@@ -4,9 +4,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use zeph_asset::content_hash;
+use zeph_asset::{AssetId, content_hash};
 
-use crate::{Entity, EntityScene, entity_scene::validate_entity_id};
+use crate::{BehaviorStateMachine, Entity, EntityScene, entity_scene::validate_entity_id};
 
 use super::{PREFAB_VERSION, PrefabLibrary};
 
@@ -54,6 +54,33 @@ impl ResolvedPrefabLibrary {
             .map(|definition| definition.entities.as_slice())
             .with_context(|| format!("unknown prefab {prefab:?}"))
     }
+
+    pub(crate) fn validate_behavior_graphs(
+        &self,
+        graphs: &BTreeMap<AssetId, BehaviorStateMachine>,
+    ) -> Result<()> {
+        for (id, prefab) in &self.0 {
+            if !prefab
+                .entities
+                .iter()
+                .any(|entity| entity.components.behavior_graph_binding().is_some())
+            {
+                continue;
+            }
+            (|| -> Result<()> {
+                let entities = prefab
+                    .entities
+                    .iter()
+                    .map(|entity| remap(entity, |path| generated_id(id, path), None))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut scene = EntityScene::new(entities);
+                scene.resolve_behavior_graphs(graphs)?;
+                scene.validate()
+            })()
+            .with_context(|| format!("gameplay graphs in prefab {id:?}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl<'a> LibraryResolver<'a> {
@@ -88,7 +115,10 @@ impl<'a> LibraryResolver<'a> {
             definition.entities.len() <= MAX_PREFAB_ENTITIES,
             "prefab {id:?} is limited to {MAX_PREFAB_ENTITIES} entities plus its scene anchor"
         );
-        let authored = EntityScene::new(definition.entities.clone());
+        let mut authored = EntityScene::new(definition.entities.clone());
+        for entity in &mut authored.entities {
+            entity.components.clear_resolved_behavior_graph();
+        }
         if definition.instances.is_empty() {
             authored.validate()?;
         } else {

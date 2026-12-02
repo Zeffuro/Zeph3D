@@ -34,7 +34,7 @@ impl Editor {
     ) -> Result<EditCommand> {
         ensure!(
             self.can_add_placed_camera(),
-            "Camera placement requires a static 3D entity scene with an available camera slot"
+            "Camera placement requires an entity scene with an available camera slot"
         );
         let scene = self.camera_scene().context("No scene is open")?;
         let camera = self
@@ -66,7 +66,7 @@ impl Editor {
             "camera lens projection perspective orthographic vertical fov height",
             "look through align to view play detach remove",
             "motion follow look at target damping path keys capture repeat scrub",
-            "collision obstacle probe radius pivot recovery spring arm",
+            "collision obstacle solid colliders layers mask probe radius pivot recovery spring arm",
             name(scene, view),
         ]) {
             return;
@@ -79,6 +79,7 @@ impl Editor {
             .then(|| self.editor_camera().map(EditorCamera::pose))
             .flatten();
         let seconds = self.camera_scrub_seconds(&view.id);
+        let layers = self.session.project().collision_layers();
         let response = ui.push_id((&self.selected, &view.id), |ui| {
             property_section(ui, "Camera", true, searching, |ui| {
                 ui.add_enabled_ui(editable, |ui| {
@@ -94,7 +95,7 @@ impl Editor {
                             change = Some(Change::Remove(view.id.clone()));
                         }
                     });
-                    let mut motion = motion::settings(ui, scene, view, capture, seconds);
+                    let mut motion = motion::settings(ui, scene, view, capture, seconds, layers);
                     if change.is_some() {
                         motion.change = change;
                     }

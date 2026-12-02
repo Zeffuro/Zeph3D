@@ -1,5 +1,5 @@
 use zeph_rhi::{
-    LocalLightUniform, ResidentVisibilityInstances, TextureSampler, VisibilityFrame,
+    LocalLightUniform, ResidentVisibilityInstances, TerrainPaint, TextureSampler, VisibilityFrame,
     VisibilityInstance, VisibilityMaterialVertex, VisibilityMesh, VisibilityView,
 };
 
@@ -92,6 +92,22 @@ fn native_hdr_flat_terrain_preserves_indexed_depth_and_temporal_history() -> Res
         let original = mixed(&fixed, 0.0)?;
         viewport.draw(original)?;
         let image = display(&viewport)?;
+        let blue = super::super::terrain::texel(&mut viewport, [0, 0, 255, 0])?;
+        let uniforms = super::super::terrain::solid_layer();
+        let mut unpainted = ground;
+        unpainted
+            .iter_mut()
+            .for_each(|vertex| vertex.albedo_metallic = [0.0; 4]);
+        let painted = |frame| Frame {
+            terrain: Some(TerrainPaint {
+                vertices: 6,
+                uniforms: &uniforms,
+                textures: [blue; 4],
+            }),
+            ..with_flat(frame, &unpainted)
+        };
+        viewport.draw(painted(original))?;
+        assert_eq!(image, display(&viewport)?, "texture paint with {aa:?}");
         let solid_frame = |frame| Frame {
             draws: &solid,
             ..frame
@@ -154,6 +170,20 @@ fn native_hdr_flat_terrain_preserves_indexed_depth_and_temporal_history() -> Res
                 solid_frame(mixed(&initial, 0.0)?),
                 solid_frame(mixed(&moved, 0.0)?),
                 42,
+            )?;
+            verify_explicit_history(
+                &mut viewport,
+                painted(mixed(&initial, 0.0)?),
+                painted(mixed(&moved, 0.0)?),
+                42,
+            )?;
+            verify_history(
+                &mut viewport,
+                painted(mixed(&initial, 0.0)?),
+                painted(mixed(&moved, 0.25)?),
+                "HDR shade and indexed velocity",
+                50,
+                Some(33),
             )?;
         }
     }
@@ -349,6 +379,20 @@ fn verify_explicit_history(
         history_pixel(&color_history(viewport)?, [red_x, 32])[3],
         0x3c00
     );
+    if let Some(paint) = moved.terrain {
+        assert_eq!(send(viewport, moved, &invalid, true)?.samples, 2);
+        let mut tiled = *paint.uniforms;
+        tiled.inverse_tile_sizes[0] = [2.0, 2.0, 0.0, 0.0];
+        let updated = Frame {
+            terrain: Some(TerrainPaint {
+                uniforms: &tiled,
+                ..paint
+            }),
+            ..moved
+        };
+        assert_eq!(send(viewport, updated, &invalid, true)?.samples, 1);
+        assert_eq!(send(viewport, updated, &invalid, true)?.samples, 2);
+    }
     Ok(())
 }
 

@@ -5,10 +5,22 @@ use rapier2d as rapier;
 
 use crate::{BodyHandle, BodyKind, PhysicsError, ShapeHandle};
 
+mod motor;
 #[path = "../world.rs"]
 mod world;
 
 pub use world::PhysicsWorld as PhysicsWorld2d;
+
+impl PhysicsWorld2d {
+    pub fn set_gravity_scale(&mut self, body: BodyHandle, scale: f32) -> Result<(), PhysicsError> {
+        if !scale.is_finite() {
+            return Err(PhysicsError::InvalidGravity);
+        }
+        let handle = self.resolve_body(body)?;
+        self.backend.bodies[handle].set_gravity_scale(scale, true);
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BodyDesc2d {

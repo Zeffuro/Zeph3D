@@ -59,7 +59,11 @@ impl Project {
         self.runtime_ui_creation_target(scene, document).map(drop)
     }
 
-    fn runtime_ui_creation_target(&self, scene: &str, document: &AssetId) -> Result<usize> {
+    pub(super) fn runtime_ui_creation_target(
+        &self,
+        scene: &str,
+        document: &AssetId,
+    ) -> Result<usize> {
         let index = unattached_scene(self, scene)?;
         let relative = runtime_ui::runtime_ui_relative_path(document)?;
         ensure!(
@@ -267,9 +271,20 @@ pub(in crate::editing) fn create(
         });
     }
     let document = starter.build(&target.title, scene)?;
+    attach_created_ui(project, index, root, document, font)
+}
+
+pub(super) fn attach_created_ui(
+    project: &mut Project,
+    scene: usize,
+    root: UiRoot,
+    document: Document,
+    font: AssetId,
+) -> Result<Change> {
+    let id = root.document().clone();
     root.validate()?;
     runtime_ui::validate_document(&id, &document)?;
-    project.validate_scene_ui_binding(target, &root, &document)?;
+    project.validate_scene_ui_binding(&project.scenes[scene], &root, &document)?;
     let texture = CookedAssetDir::open(
         project
             .cooked_asset_root
@@ -281,7 +296,7 @@ pub(in crate::editing) fn create(
     runtime_ui::validate_font(&font, texture.dimensions(), true)?;
     project.textures.insert(font, texture);
     let mut attachment = AttachmentChange {
-        scene: index,
+        scene,
         root: Some(root),
         mode: None,
         document: Some((id, Some(document))),
@@ -304,6 +319,7 @@ impl RuntimeUiStarter {
                     startup_layer: *page,
                     nodes: Vec::new(),
                     text_styles: Default::default(),
+                    button_appearances: Default::default(),
                     layers: vec![LayerConfig {
                         layer: *page,
                         focus: None,

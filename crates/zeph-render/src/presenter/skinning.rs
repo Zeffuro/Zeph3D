@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, bail};
 use glam::{Mat4, Vec3};
-use zeph_asset::{MeshSidedness, SkinAsset, SkinTangentFrame};
+use zeph_asset::{MeshSidedness, SkinAsset, SkinPrimitive, SkinTangentFrame};
 use zeph_rhi::{AlphaMode, MaterialUvVertex, Vertex};
 use zeph_scene::{DrawInstance, Visual};
 
@@ -21,9 +21,12 @@ mod avatar;
 mod entities;
 mod entity_events;
 mod hdr;
+mod indexed;
+pub(super) mod outline;
 pub(super) use avatar::Avatar;
 pub(crate) use entities::EntitySkins;
 pub(crate) use entity_events::EntityEventTracks;
+pub(super) use indexed::{IndexedSkinKey, IndexedSkinPrimitive};
 
 pub(super) struct SkinDrawInput<'a> {
     pub asset: &'a SkinAsset,
@@ -46,7 +49,7 @@ pub(super) fn draw_input<'a>(
 ) -> Result<SkinDrawInput<'a>> {
     let model = instance.transform;
     if let Visual::SkinnedEntity(slot) = instance.visual {
-        return entities.sample(slot, model, seconds, cursor_seconds);
+        return entities.sample(slot, model, seconds, cursor_seconds, character);
     }
     let draw = legacy.as_mut().context("missing animation sampler")?;
     if let Some(avatar) = avatar {
@@ -81,6 +84,8 @@ pub(super) struct SkinnedDraw {
     posed_tangents: Vec<[f32; 4]>,
     retained: Vec<RetainedFace>,
     needs_pose_frames: bool,
+    indexed: indexed::IndexedSkinDraw,
+    outline: Option<outline::Prepared>,
 }
 
 struct Primitive {
@@ -150,14 +155,11 @@ impl SkinnedDraw {
                 && material
                     .is_some_and(|index| surfaces.materials[index].definition.uses_normal_map())
             {
-                material_detail::append_indexed_tangents(
+                append_rest_tangents(
+                    asset,
+                    primitive,
+                    vertex_start,
                     &asset.indices()[corners.clone()],
-                    |index| asset.vertices()[index as usize].vertex,
-                    |index, primary| {
-                        primitive.uv_sets.as_ref().map_or(primary, |sets| {
-                            sets.coordinate(primary, (index - vertex_start) as usize, 2)
-                        })
-                    },
                     &mut draw.rest_tangents,
                 );
                 draw.needs_pose_frames = true;
@@ -285,6 +287,25 @@ impl SkinnedDraw {
     }
 }
 
+fn append_rest_tangents(
+    asset: &SkinAsset,
+    primitive: &SkinPrimitive,
+    vertex_start: u32,
+    indices: &[u32],
+    output: &mut Vec<[f32; 4]>,
+) {
+    material_detail::append_indexed_tangents(
+        indices,
+        |index| asset.vertices()[index as usize].vertex,
+        |index, primary| {
+            primitive.uv_sets.as_ref().map_or(primary, |sets| {
+                sets.coordinate(primary, (index - vertex_start) as usize, 2)
+            })
+        },
+        output,
+    );
+}
+
 fn pose_tangents(
     output: &mut Vec<[f32; 4]>,
     corners: &[u32],
@@ -292,13 +313,19 @@ fn pose_tangents(
     frames: &[SkinTangentFrame],
 ) {
     output.clear();
-    output.extend(corners.iter().zip(rest).map(|(&index, &[x, y, z, hand])| {
-        let frame = &frames[index as usize];
-        (frame.linear * Vec3::new(x, y, z))
-            .normalize_or_zero()
-            .extend(hand * frame.orientation)
-            .to_array()
-    }));
+    output.extend(
+        corners
+            .iter()
+            .zip(rest)
+            .map(|(&index, &tangent)| pose_tangent(tangent, &frames[index as usize])),
+    );
+}
+
+fn pose_tangent([x, y, z, hand]: [f32; 4], frame: &SkinTangentFrame) -> [f32; 4] {
+    (frame.linear * Vec3::new(x, y, z))
+        .normalize_or_zero()
+        .extend(hand * frame.orientation)
+        .to_array()
 }
 
 fn posed_depth(
@@ -333,6 +360,7 @@ mod tests {
             clip: Mat4::IDENTITY,
             eye: Vec3::Z,
             view_depth: Vec3::Z.extend(0.0),
+            level_back: Vec3::NEG_Z,
             style: ViewStyle::Standard,
             orthographic: true,
         };

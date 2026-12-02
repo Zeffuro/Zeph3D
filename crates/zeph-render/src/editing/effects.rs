@@ -36,6 +36,22 @@ impl SceneEditEffects {
             {
                 &mut self.entities
             }
+            Change::AnimationGraph {
+                ref id,
+                ref entities,
+                ..
+            } if entities.as_ref().is_some_and(|(index, _)| *index == scene)
+                || current
+                    .entities()
+                    .is_some_and(|entities| super::animation_graphs::uses(entities, id)) =>
+            {
+                &mut self.entities
+            }
+            Change::BehaviorGraph { ref entities, .. }
+                if entities.iter().any(|(index, _)| *index == scene) =>
+            {
+                &mut self.entities
+            }
             Change::RuntimeUi(ref id, _) if current.runtime_ui_id() == Some(id) => {
                 &mut self.runtime_ui
             }
@@ -48,6 +64,13 @@ impl SceneEditEffects {
             }
             Change::RuntimeUiAttachment(ref binding) if scene == binding.scene => {
                 &mut self.runtime_ui
+            }
+            Change::FinishMarker(index, _) if scene == index => {
+                if changed() {
+                    self.entities = true;
+                    self.runtime_ui = true;
+                }
+                return;
             }
             Change::GameVariables(_)
                 if current

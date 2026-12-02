@@ -553,7 +553,8 @@ pub struct VisibilityFrame<'a> {
     geometry: VisibilityGeometry<'a>,
     transparency: IndexedTransparency,
     lod_view: Option<VisibilityLodView>,
-    overlay_draws: &'a [Draw],
+    stream_draws: &'a [Draw],
+    deforming_geometry: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -569,7 +570,8 @@ impl<'a> VisibilityFrame<'a> {
             geometry: VisibilityGeometry::Cubes(instances),
             transparency: IndexedTransparency::Sorted,
             lod_view: None,
-            overlay_draws: &[],
+            stream_draws: &[],
+            deforming_geometry: false,
         }
     }
 
@@ -583,18 +585,33 @@ impl<'a> VisibilityFrame<'a> {
             geometry: VisibilityGeometry::Mesh(mesh, instances),
             transparency: IndexedTransparency::Sorted,
             lod_view: None,
-            overlay_draws: &[],
+            stream_draws: &[],
+            deforming_geometry: false,
         }
     }
 
     /// Bind screen-space draws to the separate HDR frame vertex stream.
-    pub fn with_overlay_draws(mut self, draws: &'a [Draw]) -> Self {
-        self.overlay_draws = draws;
+    pub fn with_overlay_draws(self, draws: &'a [Draw]) -> Self {
+        self.with_stream_draws(draws)
+    }
+
+    /// Bind streamed draws to `Frame::vertices` alongside the indexed mesh.
+    pub fn with_stream_draws(mut self, draws: &'a [Draw]) -> Self {
+        self.stream_draws = draws;
         self
     }
 
-    pub(crate) fn overlay_draws(self) -> &'a [Draw] {
-        self.overlay_draws
+    pub fn with_deforming_geometry(mut self, deforming: bool) -> Self {
+        self.deforming_geometry = deforming;
+        self
+    }
+
+    pub fn has_deforming_geometry(&self) -> bool {
+        self.deforming_geometry
+    }
+
+    pub(crate) fn stream_draws(self) -> &'a [Draw] {
+        self.stream_draws
     }
 
     pub fn with_transparency(mut self, transparency: IndexedTransparency) -> Self {
@@ -803,6 +820,8 @@ impl<'a> VisibilityFrame<'a> {
             vertices: &vertices,
             draws: if vertices.is_empty() { &[] } else { &draws },
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         })

@@ -118,6 +118,8 @@ fn native_fxaa_preserves_flat_color_alpha_and_overlays_after_filtering() -> Resu
             material_details: &[],
             material_uvs: &[],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

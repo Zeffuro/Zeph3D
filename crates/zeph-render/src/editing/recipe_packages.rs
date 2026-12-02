@@ -125,23 +125,12 @@ fn plan(
         }
     }
     let mut pending = PendingEntityAssets::default();
-    pending.prepare_decals(
-        project,
-        change
-            .prefabs
-            .values()
-            .flat_map(|prefab| &prefab.entities)
-            .filter_map(Entity::decal_texture),
-    )?;
-    pending.prepare_skins(
-        project,
-        change
-            .prefabs
-            .values()
-            .flat_map(|prefab| &prefab.entities)
-            .filter_map(Entity::skin_id),
-    )?;
+    let entities = || change.prefabs.values().flat_map(|prefab| &prefab.entities);
+    pending.prepare_decals(project, entities().filter_map(Entity::decal_texture))?;
+    pending.prepare_skins(project, entities().filter_map(Entity::skin_id))?;
+    pending.prepare_sprites(project, entities().flat_map(Entity::sprite_texture_ids))?;
     project.validate_prefab_skins(&change.prefabs, &pending)?;
+    project.validate_prefab_sprite_animations(&change.prefabs, &pending)?;
     pending.validate_textures(project, None)?;
     if summaries.iter().any(|summary| summary.changed) {
         change.scenes = refresh_scenes(
@@ -305,6 +294,8 @@ fn validate_bindings(
         };
         scene
             .resolve_prefabs_with(resolved)
+            .and_then(|()| scene.resolve_behavior_graphs(project.behavior_graphs()))
+            .and_then(|()| scene.validate())
             .with_context(|| format!("validate default placement for recipe {recipe:?}"))?;
         project.entity_vertex_count(&scene)?;
     }
@@ -354,6 +345,8 @@ fn refresh_scenes(
         if prefabs_changed || refreshed {
             draft
                 .resolve_prefabs_with(resolved)
+                .and_then(|()| draft.resolve_behavior_graphs(project.behavior_graphs()))
+                .and_then(|()| draft.validate())
                 .with_context(|| format!("resolve scene {:?} after package upgrade", scene.id))?;
             project.validate_entity_assets_with_pending(index, &draft, pending, None)?;
             if &draft != source {

@@ -27,6 +27,7 @@ pub(super) enum Change {
     HudGameplayLabels(usize, Vec<GameplayLabel>),
     GameplayVisibility(usize, Vec<GameplayVisibility>),
     RuntimeUiAttachment(Box<super::runtime_ui::AttachmentChange>),
+    FinishMarker(usize, Box<[Change; 2]>),
     DefaultRuntimeUi(Box<Option<crate::UiRoot>>),
     InputBindings(Option<zeph_input::ActionMap>),
     ProjectTitle(String),
@@ -55,6 +56,17 @@ pub(super) enum Change {
     HybridSprite(usize, usize, WorldSprite),
     AnimationPlayback(usize, AnimationPlayback),
     AnimationMarkers(usize, Vec<AnimationMarker>),
+    AnimationGraph {
+        id: AssetId,
+        graph: Option<Box<crate::AnimationStateMachine>>,
+        entities: Option<(usize, Box<EntityScene>)>,
+    },
+    BehaviorGraph {
+        id: AssetId,
+        graph: Option<Box<crate::BehaviorStateMachine>>,
+        prefabs: Option<PrefabLibrary>,
+        entities: Vec<(usize, EntityScene)>,
+    },
     LightingSettings(usize, Option<Box<HdrSettings>>),
     Entities(usize, Box<EntityScene>),
     Transform(usize, usize, EntityTransform),
@@ -110,10 +122,18 @@ impl Change {
             scene.cameras.validate(scene)
         };
         match self {
+            Self::AnimationGraph {
+                entities: Some((scene, _)),
+                ..
+            } => validate(&project.scenes[*scene]),
             Self::Entities(scene, _)
+            | Self::FinishMarker(scene, _)
             | Self::LightingSettings(scene, _)
             | Self::ConvertedScene(scene, _) => validate(&project.scenes[*scene]),
             Self::Prefabs(_, scenes) => scenes
+                .iter()
+                .try_for_each(|(scene, _)| validate(&project.scenes[*scene])),
+            Self::BehaviorGraph { entities, .. } => entities
                 .iter()
                 .try_for_each(|(scene, _)| validate(&project.scenes[*scene])),
             Self::RecipePackages(_) => project.scenes.iter().try_for_each(validate),
@@ -159,6 +179,9 @@ impl Change {
             Self::Transform(scene, entity, _) => Target::Transform(scene, entity),
             Self::AppendedScene(..)
             | Self::RuntimeUiAttachment(..)
+            | Self::FinishMarker(..)
+            | Self::AnimationGraph { .. }
+            | Self::BehaviorGraph { .. }
             | Self::DefaultRuntimeUi(..)
             | Self::ConvertedScene(..)
             | Self::Prefabs(..)
@@ -171,7 +194,40 @@ impl Change {
 
     fn swap(&mut self, project: &mut Project) {
         match self {
+            Self::AnimationGraph {
+                id,
+                graph,
+                entities,
+            } => {
+                *graph = match graph.take() {
+                    Some(value) => project.animation_graphs.insert(id.clone(), *value),
+                    None => project.animation_graphs.remove(id),
+                }
+                .map(Box::new);
+                if let Some((scene, saved)) = entities {
+                    mem::swap(entity_scene_mut(project, *scene), saved.as_mut());
+                }
+            }
+            Self::BehaviorGraph {
+                id,
+                graph,
+                prefabs,
+                entities,
+            } => {
+                *graph = match graph.take() {
+                    Some(value) => project.behavior_graphs.insert(id.clone(), *value),
+                    None => project.behavior_graphs.remove(id),
+                }
+                .map(Box::new);
+                if let Some(library) = prefabs {
+                    mem::swap(&mut project.prefabs, library);
+                }
+                for (scene, saved) in entities {
+                    mem::swap(entity_scene_mut(project, *scene), saved);
+                }
+            }
             Self::RuntimeUiAttachment(change) => change.swap(project),
+            Self::FinishMarker(_, changes) => reverse(project, changes.as_mut()),
             Self::DefaultRuntimeUi(root) => {
                 mem::swap(root.as_mut(), &mut project.default_runtime_ui);
                 project.refresh_inherited_runtime_ui();
@@ -337,6 +393,30 @@ impl Change {
 
     pub(super) fn differs(&self, project: &Project) -> bool {
         match self {
+            Self::AnimationGraph {
+                id,
+                graph,
+                entities,
+            } => {
+                project.animation_graphs().get(id) != graph.as_deref()
+                    || entities.as_ref().is_some_and(|(scene, saved)| {
+                        entity_scene(project, *scene) != saved.as_ref()
+                    })
+            }
+            Self::BehaviorGraph {
+                id,
+                graph,
+                prefabs,
+                entities,
+            } => {
+                project.behavior_graphs().get(id) != graph.as_deref()
+                    || prefabs
+                        .as_ref()
+                        .is_some_and(|library| &project.prefabs != library)
+                    || entities
+                        .iter()
+                        .any(|(scene, saved)| entity_scene(project, *scene) != saved)
+            }
             Self::RuntimeUi(id, value) => !super::runtime_ui::same_document(
                 project.runtime_ui_overrides.get(id),
                 value.as_ref(),
@@ -438,6 +518,7 @@ impl Change {
             ),
             Self::AppendedScene(..) | Self::ConvertedScene(..) => true,
             Self::RuntimeUiAttachment(change) => change.differs(project),
+            Self::FinishMarker(_, changes) => changes.iter().any(|change| change.differs(project)),
             Self::DefaultRuntimeUi(root) => **root != project.default_runtime_ui,
             Self::Prefabs(library, scenes) => {
                 &project.prefabs != library

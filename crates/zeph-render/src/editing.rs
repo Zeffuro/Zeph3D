@@ -13,6 +13,8 @@ use crate::{
     skinned::SkinnedScene, validate_color,
 };
 
+mod animation_graphs;
+mod behavior_graphs;
 mod changes;
 #[cfg(test)]
 mod clipboard_tests;
@@ -21,6 +23,7 @@ mod component_migration;
 mod component_tests;
 mod cooked_refresh;
 mod demo_conversion;
+pub mod document;
 #[cfg(test)]
 mod duplicate_tests;
 mod effects;
@@ -29,12 +32,16 @@ mod gameplay;
 mod history;
 mod lighting;
 mod prefabs;
+mod project_shaders;
 mod properties;
+mod property_access;
 mod recipe_packages;
 mod recipes;
 mod runtime_ui;
 mod visibility;
+mod visual_fields;
 
+pub use behavior_graphs::BehaviorGraphOwner;
 use changes::Change;
 pub use component_migration::{ComponentMigration, ComponentMigrationStep};
 pub use cooked_refresh::PreparedCookedRefresh;
@@ -44,11 +51,13 @@ pub use properties::{
     ENTITY_TRANSFORM_PROPERTIES, EntityAxis, EntityPropertyEdit, EntityTransformField,
     PropertyType, PropertyUnits, TransformProperty,
 };
+pub use property_access::{PropertyPatch, PropertyPatchOutcome, PropertyTarget, property_schema};
 pub use recipes::{
     RecipeConflict, RecipeMode, RecipePreview, RecipePreviewRow, RecipePreviewSummary,
     RecipeRefreshRequest, RecipeRequest,
 };
 pub use runtime_ui::{RuntimeUiEdit, RuntimeUiStarter, SiblingPlacement};
+pub use visual_fields::EntityVisualFields;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,11 +87,40 @@ struct EditorStateCommand {
     reason = "Boxing an edit payload would change the public command constructors"
 )]
 pub enum EditCommand {
+    SetAnimationGraph {
+        id: AssetId,
+        graph: crate::AnimationStateMachine,
+    },
+    ShareAnimationStateMachine {
+        scene: String,
+        entity: String,
+        id: AssetId,
+    },
+    SetBehaviorGraph {
+        id: AssetId,
+        graph: Box<crate::BehaviorStateMachine>,
+    },
+    MigrateBehaviorGraph {
+        id: AssetId,
+        graph: Box<crate::BehaviorStateMachine>,
+        bindings: Vec<(BehaviorGraphOwner, crate::BehaviorGraphBinding)>,
+    },
+    ShareBehaviorGraph {
+        scene: String,
+        entity: String,
+        id: AssetId,
+    },
     CreateRuntimeUi {
         scene: String,
         document: AssetId,
         font: AssetId,
         starter: RuntimeUiStarter,
+    },
+    MakeFinishMarker {
+        scene: String,
+        entity: String,
+        document: AssetId,
+        font: AssetId,
     },
     LinkRuntimeUi {
         scene: String,
@@ -164,6 +202,11 @@ pub enum EditCommand {
         scene: String,
     },
     CreateScene {
+        id: String,
+        title: String,
+    },
+    #[serde(rename = "create_scene_2d")]
+    CreateScene2d {
         id: String,
         title: String,
     },
@@ -281,6 +324,11 @@ pub enum EditCommand {
         scene: String,
         character: Option<Box<crate::CharacterSettings>>,
     },
+    SetSensorConnections2d {
+        scene: String,
+        entity: String,
+        connections: Vec<crate::TriggerConnection>,
+    },
     SetNavigation {
         scene: String,
         navigation: Option<Box<crate::NavigationSettings>>,
@@ -293,6 +341,10 @@ pub enum EditCommand {
         duel: Option<Box<crate::DuelSettings>>,
     },
     CreateEntity {
+        scene: String,
+        entity: Entity,
+    },
+    PlaceMeshOnGround {
         scene: String,
         entity: Entity,
     },
@@ -411,6 +463,7 @@ pub enum EditCommand {
 pub enum CameraProjection {
     Perspective,
     Isometric,
+    Orthographic,
 }
 
 impl From<Projection> for CameraProjection {
@@ -418,6 +471,7 @@ impl From<Projection> for CameraProjection {
         match projection {
             Projection::Perspective => Self::Perspective,
             Projection::Isometric => Self::Isometric,
+            Projection::Orthographic => Self::Orthographic,
         }
     }
 }
@@ -427,6 +481,7 @@ impl From<CameraProjection> for Projection {
         match projection {
             CameraProjection::Perspective => Self::Perspective,
             CameraProjection::Isometric => Self::Isometric,
+            CameraProjection::Orthographic => Self::Orthographic,
         }
     }
 }
@@ -596,6 +651,13 @@ impl EditSession {
         let mut assets: Vec<_> = scene
             .mesh_ids()
             .chain(scene.entity_skin_ids())
+            .chain(
+                scene
+                    .entities()
+                    .and_then(|entities| entities.terrain.as_ref())
+                    .into_iter()
+                    .flat_map(crate::TerrainSettings::texture_ids),
+            )
             .chain(
                 scene
                     .entities()
@@ -808,6 +870,7 @@ impl EditSession {
                     || matches!(
                         command,
                         EditCommand::SetEntityProperty { .. }
+                            | EditCommand::SetSensorConnections2d { .. }
                             | EditCommand::SetInputMap { .. }
                             | EditCommand::EditRuntimeUi { .. }
                             | EditCommand::SetGameplayValue { .. }
@@ -889,7 +952,14 @@ impl EditCommand {
         matches!(
             self,
             Self::CreateScene { .. }
+                | Self::SetAnimationGraph { .. }
+                | Self::ShareAnimationStateMachine { .. }
+                | Self::SetBehaviorGraph { .. }
+                | Self::MigrateBehaviorGraph { .. }
+                | Self::ShareBehaviorGraph { .. }
+                | Self::CreateScene2d { .. }
                 | Self::CreateRuntimeUi { .. }
+                | Self::MakeFinishMarker { .. }
                 | Self::LinkRuntimeUi { .. }
                 | Self::SetDefaultRuntimeUi { .. }
                 | Self::SetSceneRuntimeUiMode { .. }
@@ -934,6 +1004,7 @@ fn append_scene(
     id: String,
     title: String,
     geometry: Geometry,
+    projection: Projection,
 ) -> Result<Change> {
     crate::validate_scene_id(&id)?;
     ensure!(
@@ -945,10 +1016,11 @@ fn append_scene(
         title,
         editor_folder: None,
         cameras: Default::default(),
+        camera_terrain_probe: Default::default(),
         source_mesh_coordinates: false,
         background: [0.012, 0.021, 0.033],
         style: Default::default(),
-        projection: Default::default(),
+        projection,
         runtime_ui: None,
         runtime_ui_mode: None,
         inherited_runtime_ui: project
@@ -983,6 +1055,23 @@ fn apply(project: &mut Project, command: EditCommand) -> Result<Change> {
 
 fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> {
     let inverse = match command {
+        EditCommand::SetAnimationGraph { id, graph } => {
+            return animation_graphs::set(project, id, graph);
+        }
+        EditCommand::ShareAnimationStateMachine { scene, entity, id } => {
+            return animation_graphs::share(project, &scene, &entity, id);
+        }
+        EditCommand::SetBehaviorGraph { id, graph } => {
+            return behavior_graphs::set(project, id, *graph);
+        }
+        EditCommand::MigrateBehaviorGraph {
+            id,
+            graph,
+            bindings,
+        } => return behavior_graphs::migrate(project, id, *graph, bindings),
+        EditCommand::ShareBehaviorGraph { scene, entity, id } => {
+            return behavior_graphs::share(project, &scene, &entity, id);
+        }
         EditCommand::CreateRuntimeUi {
             scene,
             document,
@@ -991,6 +1080,12 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         } => {
             return runtime_ui::create(project, &scene, document, font, starter);
         }
+        EditCommand::MakeFinishMarker {
+            scene,
+            entity,
+            document,
+            font,
+        } => return runtime_ui::make_finish_marker(project, &scene, &entity, document, font),
         EditCommand::EditRuntimeUi {
             document,
             operation,
@@ -1042,6 +1137,32 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         }
         EditCommand::SetInputMap { map } => {
             map.validate().context("validate input bindings")?;
+            project.validate_animation_graph_actions(&map)?;
+            project.validate_behavior_graphs(&map)?;
+            project.validate_prefab_behavior_machines(
+                &project.prefabs,
+                &map,
+                project.game_variables(),
+            )?;
+            project.validate_prefab_animation_machines(
+                &project.prefabs,
+                &map,
+                project.game_variables(),
+            )?;
+            for scene in project.scenes.iter().filter_map(Scene::entities) {
+                let values = project.gameplay_variables_for(Some(scene));
+                project.validate_scene_animation_machines(scene, &map, &values)?;
+            }
+            for (id, machine) in project
+                .scenes
+                .iter()
+                .filter_map(Scene::entities)
+                .flat_map(crate::EntityScene::behavior_machines)
+            {
+                machine
+                    .validate_actions(&map)
+                    .with_context(|| format!("gameplay state machine on {id:?}"))?;
+            }
             for id in project.runtime_ui_asset_ids() {
                 if let Some(document) = project.runtime_ui(id) {
                     crate::runtime_ui::validate_menu_actions(document, &map)
@@ -1098,9 +1219,20 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
             project.scene_index(Some(&scene))?;
             Change::DefaultScene(mem::replace(&mut project.default_scene, scene))
         }
-        EditCommand::CreateScene { id, title } => {
-            append_scene(project, id, title, Geometry::Entities(Default::default()))?
-        }
+        EditCommand::CreateScene { id, title } => append_scene(
+            project,
+            id,
+            title,
+            Geometry::Entities(Default::default()),
+            Projection::default(),
+        )?,
+        EditCommand::CreateScene2d { id, title } => append_scene(
+            project,
+            id,
+            title,
+            Geometry::Entities(Default::default()),
+            Projection::Orthographic,
+        )?,
         EditCommand::ConvertDemoGeometry { scene, tick } => {
             return demo_conversion::apply(project, &scene, tick);
         }
@@ -1122,7 +1254,13 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
             project.validate_embedded_textures(&scene.asset, materials)?;
             let asset = scene.asset.clone();
             scene.loaded = Some(skin.clone());
-            let change = append_scene(project, id, title, Geometry::Skinned(scene))?;
+            let change = append_scene(
+                project,
+                id,
+                title,
+                Geometry::Skinned(scene),
+                Projection::default(),
+            )?;
             project.register_embedded_textures(materials);
             project.manifest_animation_ids.insert(asset);
             change
@@ -1165,9 +1303,14 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         }
         EditCommand::SetSceneCameras { scene, cameras } => {
             let index = project.scene_index(Some(&scene))?;
-            let scene = &mut project.scenes[index];
+            let scene = &project.scenes[index];
             cameras.validate(scene)?;
-            Change::SceneCameras(index, mem::replace(&mut scene.cameras, cameras))
+            cameras.validate_collision_layers(project.collision_layers())?;
+            project.validate_entity_render_settings(index, scene.hdr(), &cameras)?;
+            Change::SceneCameras(
+                index,
+                mem::replace(&mut project.scenes[index].cameras, cameras),
+            )
         }
         EditCommand::SetSceneBackground { scene, color } => {
             let index = project.scene_index(Some(&scene))?;
@@ -1181,6 +1324,13 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
             let index = project.scene_index(Some(&scene))?;
             let target = &mut project.scenes[index];
             ensure!(has_camera(target), "scene {scene:?} has no 3D camera");
+            ensure!(
+                projection == CameraProjection::Orthographic
+                    || !target
+                        .entities()
+                        .is_some_and(crate::EntityScene::has_physics_2d),
+                "Remove the 2D physics components before changing the scene projection"
+            );
             Change::Projection(
                 index,
                 mem::replace(&mut target.projection, projection.into()),
@@ -1301,9 +1451,7 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
                 .transpose()?;
             ensure!(
                 character.is_some()
-                    || source.navigation.is_some()
-                    || source.duel.is_some()
-                    || project.scenes[index].runtime_ui_id().is_none(),
+                    || entities::can_remove_character(&project.scenes[index], source),
                 "remove the scene's runtime UI reference before removing its action input"
             );
             let mut draft = source.clone();
@@ -1324,6 +1472,10 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         }
         EditCommand::SetNavigation { scene, navigation } => {
             let (index, source) = prefabs::authored(project, &scene)?;
+            ensure!(
+                navigation.is_none() || project.scenes[index].cameras.is_empty(),
+                "Navigation Board uses its own camera. Use a separate scene for the board to keep this scene's cameras"
+            );
             ensure!(
                 navigation.is_some()
                     || source.character.is_some()
@@ -1360,6 +1512,7 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
             return entities::replace(project, index, draft);
         }
         command @ (EditCommand::CreateEntity { .. }
+        | EditCommand::PlaceMeshOnGround { .. }
         | EditCommand::DuplicateEntities { .. }
         | EditCommand::PasteEntities { .. }
         | EditCommand::DeleteEntity { .. }
@@ -1368,6 +1521,7 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         | EditCommand::SetEntityEditorState { .. }
         | EditCommand::SetEntityVisual { .. }
         | EditCommand::SetParticleEmitter { .. }
+        | EditCommand::SetSensorConnections2d { .. }
         | EditCommand::SetTerrain { .. }
         | EditCommand::SculptTerrain { .. }
         | EditCommand::SetEntityProperty { .. }) => return entities::apply(project, command),

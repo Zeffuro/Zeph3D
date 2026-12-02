@@ -7,7 +7,9 @@ use anyhow::{Context, Result, ensure};
 use zeph_asset::{AssetId, SkinAsset};
 
 use crate::{
-    Entity, EntityClipboard, EntityScene, EntityTransform, Geometry, Project,
+    Entity, EntityClipboard, EntityScene, EntityTransform, FootPlacementBinding, Geometry, Project,
+    Scene,
+    components::ANIMATION_STATE_MACHINE_ID,
     prefab::{Placement, ResolvedPrefabLibrary},
     project_meshes::PendingEntityAssets,
 };
@@ -31,6 +33,7 @@ impl EditSession {
 pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Change> {
     let scene = match &command {
         EditCommand::CreateEntity { scene, .. }
+        | EditCommand::PlaceMeshOnGround { scene, .. }
         | EditCommand::DuplicateEntities { scene, .. }
         | EditCommand::PasteEntities { scene, .. }
         | EditCommand::DeleteEntity { scene, .. }
@@ -39,6 +42,7 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
         | EditCommand::SetEntityEditorState { scene, .. }
         | EditCommand::SetEntityVisual { scene, .. }
         | EditCommand::SetParticleEmitter { scene, .. }
+        | EditCommand::SetSensorConnections2d { scene, .. }
         | EditCommand::SetTerrain { scene, .. }
         | EditCommand::SculptTerrain { scene, .. }
         | EditCommand::SetEntityProperty { scene, .. } => scene,
@@ -51,6 +55,29 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
     let mut draft = source.clone();
     match command {
         EditCommand::CreateEntity { entity, .. } => draft.entities.push(entity),
+        EditCommand::PlaceMeshOnGround { mut entity, .. } => {
+            let Some(crate::EntityVisual::Mesh { asset, .. }) = &entity.visual else {
+                anyhow::bail!("Ground placement requires a static mesh");
+            };
+            ensure!(
+                entity.parent.is_none()
+                    && entity.transform.scale == [1.0; 3]
+                    && entity.transform.rotation_degrees == [0.0; 3],
+                "Ground placement requires an unrotated root with unit scale"
+            );
+            let mut pending = PendingEntityAssets::default();
+            pending.prepare_meshes(project, [asset])?;
+            let mesh = pending
+                .mesh(project, asset)
+                .context("Missing cooked placement mesh")?;
+            let shape = crate::asset_placement::mesh_shape(
+                mesh,
+                project.scenes[index].source_mesh_coordinates,
+            );
+            entity.transform.translation[1] -= shape.base_y();
+            draft.entities.push(entity);
+            return replace_with_pending(project, index, draft, None, pending);
+        }
         EditCommand::DuplicateEntities { entities, .. } => {
             let selected = source.select_subtrees(&entities)?;
             let library = source
@@ -90,8 +117,26 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
                 .iter()
                 .position(|row| row.id == entity)
                 .with_context(|| format!("unknown entity {entity:?}"))?;
+            if draft
+                .character
+                .as_ref()
+                .is_some_and(|character| character.actor == entity)
+            {
+                ensure!(
+                    can_remove_character(&project.scenes[index], source),
+                    "Assign a different Character Controller root or detach the scene's runtime UI before deleting {entity:?}"
+                );
+                draft.character = None;
+            } else if let Some(character) = &mut draft.character
+                && character
+                    .resolved_foot_placement()
+                    .is_some_and(|(visual, _)| visual == entity)
+            {
+                character.set_foot_placement(None);
+            }
             draft.entities.remove(position);
             draft.particle_emitters.remove(&entity);
+            draft.sensor_connections.remove(&entity);
             draft.editor_states.remove(&entity);
         }
         EditCommand::RenameEntity { entity, name, .. } => {
@@ -137,6 +182,23 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
             }
             return replace(project, index, draft);
         }
+        EditCommand::SetSensorConnections2d {
+            entity,
+            connections,
+            ..
+        } => {
+            let row = entity_mut(&mut draft, &entity)?;
+            ensure!(
+                row.components.collider_2d().is_some(),
+                "Add a 2D collider to {entity:?} before assigning connections"
+            );
+            if connections.is_empty() {
+                draft.sensor_connections.remove(&entity);
+            } else {
+                draft.sensor_connections.insert(entity, connections);
+            }
+            return replace(project, index, draft);
+        }
         EditCommand::SetTerrain { terrain, .. } => {
             draft.terrain = terrain;
             return replace(project, index, draft);
@@ -158,6 +220,10 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
     replace(project, index, draft)
 }
 
+pub(super) fn can_remove_character(scene: &Scene, entities: &EntityScene) -> bool {
+    entities.navigation.is_some() || entities.duel.is_some() || scene.runtime_ui_id().is_none()
+}
+
 fn set_property(
     draft: &mut EntityScene,
     ids: &[String],
@@ -171,6 +237,33 @@ fn set_property(
         ids.len() <= draft.entities.len(),
         "property edit has more targets than the scene has entities"
     );
+    if matches!(
+        property,
+        EntityPropertyEdit::ReplaceLocomotionWithAnimationStateMachine { .. }
+    ) {
+        let character = draft
+            .character
+            .as_mut()
+            .context("scene has no Character Controller")?;
+        ensure!(
+            character
+                .locomotion
+                .as_ref()
+                .is_some_and(|locomotion| ids.len() == 1 && ids[0] == locomotion.visual),
+            "select the single visual driven by Character Controller Locomotion"
+        );
+        let facing = character.resolved_facing();
+        if let Some((visual, joints)) = character.resolved_foot_placement() {
+            character.set_foot_placement(Some(Box::new(FootPlacementBinding {
+                visual: visual.into(),
+                joints: joints.clone(),
+            })));
+        }
+        character.locomotion = None;
+        if character.resolved_facing() != facing {
+            character.facing = Some(facing);
+        }
+    }
     let mut seen = HashSet::with_capacity(ids.len());
     for id in ids {
         ensure!(seen.insert(id), "duplicate entity {id:?} in property edit");
@@ -184,9 +277,58 @@ fn set_property(
             } => {
                 property.values_mut(&mut entity.transform)[axis.index()] = *value;
             }
+            EntityPropertyEdit::TransformFields { fields } => {
+                ensure!(!fields.is_empty(), "choose one or more transform fields");
+                for (&field, &value) in fields {
+                    *field.values_mut(&mut entity.transform) =
+                        value.unwrap_or_else(|| *field.values(&EntityTransform::default()));
+                }
+            }
             EntityPropertyEdit::Visual { value } => entity.visual.clone_from(value),
+            EntityPropertyEdit::VisualFields { fields } => fields
+                .apply(&mut entity.visual)
+                .with_context(|| format!("entity {id:?}"))?,
+            EntityPropertyEdit::AnimationStateMachine { value } => {
+                entity
+                    .components
+                    .set_animation_state_machine(value.as_deref())?;
+            }
+            EntityPropertyEdit::ReplaceLocomotionWithAnimationStateMachine { value } => {
+                ensure!(
+                    entity.components.get(ANIMATION_STATE_MACHINE_ID).is_none(),
+                    "this visual already has an Animation State Machine component"
+                );
+                entity.components.set_animation_state_machine(Some(value))?;
+            }
+            EntityPropertyEdit::AnimationGraphBinding { value } => {
+                entity
+                    .components
+                    .set_animation_graph_binding(value.as_deref())?;
+            }
+            EntityPropertyEdit::BehaviorStateMachine { value } => {
+                entity
+                    .components
+                    .set_behavior_state_machine(value.as_deref())?;
+            }
+            EntityPropertyEdit::BehaviorGraphBinding { value } => {
+                entity
+                    .components
+                    .set_behavior_graph_binding(value.as_deref())?;
+            }
+            EntityPropertyEdit::SpriteAnimation { value } => {
+                entity.components.set_sprite_animation(value.as_deref())?;
+            }
+            EntityPropertyEdit::ProjectShader { value } => {
+                entity.components.set_project_shader(value.as_deref())?;
+            }
+            EntityPropertyEdit::BoxTrigger3d { value } => {
+                entity.components.set_box_trigger_3d(value)?;
+            }
             EntityPropertyEdit::ComponentPresence { component, present } => {
                 entity.components.set_present(component, *present)?;
+                if entity.components.collider_2d().is_none() {
+                    draft.sensor_connections.remove(id);
+                }
             }
             EntityPropertyEdit::Component {
                 component,
@@ -287,13 +429,40 @@ pub(super) fn replace_with_avatar(
     snapshot: EntityScene,
     avatar: Option<(&AssetId, &SkinAsset)>,
 ) -> Result<Change> {
+    replace_with_pending(
+        project,
+        scene,
+        snapshot,
+        avatar,
+        PendingEntityAssets::default(),
+    )
+}
+
+fn replace_with_pending(
+    project: &mut Project,
+    scene: usize,
+    mut snapshot: EntityScene,
+    avatar: Option<(&AssetId, &SkinAsset)>,
+    mut pending: PendingEntityAssets,
+) -> Result<Change> {
+    snapshot.resolve_behavior_graphs(project.behavior_graphs())?;
     snapshot.validate()?;
-    let mut pending = PendingEntityAssets::default();
     pending.prepare_meshes(project, snapshot.mesh_ids())?;
     pending.prepare_skins(project, snapshot.skin_ids())?;
     pending.prepare_decals(
         project,
         snapshot.entities.iter().filter_map(Entity::decal_texture),
+    )?;
+    pending.prepare_sprites(project, snapshot.sprite_texture_ids())?;
+    pending.prepare_terrain_textures(
+        project,
+        snapshot
+            .terrain
+            .iter()
+            .flat_map(crate::TerrainSettings::texture_ids),
+        project.scenes[scene]
+            .entities()
+            .and_then(|entities| entities.terrain.as_ref()),
     )?;
     pending.validate_textures(project, avatar)?;
     project.validate_entity_assets_with_pending(

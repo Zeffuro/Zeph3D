@@ -5,28 +5,41 @@ use std::{
 
 use anyhow::{Context, Result};
 use glam::Vec3;
-use zeph_input::{ActionMap, InputFrame};
+use zeph_input::{ActionMap, InputFrame, PlayerActions};
 use zeph_scene::{LocalTransform, Runtime, Visual};
 
 use crate::{
     AnimationEventSnapshot, CameraMotion, EditorCamera, EntityAnimationEventSnapshot, Geometry,
     Project, Scene, SceneCamera,
+    animation_machine_runtime::{AnimationMachines, AnimationTarget},
+    behavior_machine_runtime::BehaviorMachines,
     character::CharacterScene,
     components::{RuntimeComponentSnapshot, inspect_game_components},
     demo_pose::{HIERARCHY_CHILDREN, spin},
     entity_runtime,
     navigation::NavigationScene,
+    physics_2d::PhysicsScene2d,
+    physics_3d::StandalonePhysics3d,
     picking::AuthoredGeometry,
+    spatial_motors::SpatialMotors,
 };
 
 use super::{EntitySkins, MeshSurfaces, SceneRenderer, duel, navigation, particles::ParticleScene};
 
 #[cfg(test)]
 mod camera_motion_tests;
+#[cfg(test)]
+mod camera_relative_tests;
 mod camera_tracking;
 #[cfg(test)]
 mod placed_camera_tests;
-pub(super) use camera_tracking::attach_camera_tracking;
+#[cfg(test)]
+mod rigid_body_2d_tests;
+#[cfg(test)]
+mod rigid_body_3d_tests;
+#[cfg(test)]
+mod spatial_motor_tests;
+pub(super) use camera_tracking::{PlayCameraHeading, attach_camera_tracking};
 
 impl SceneRenderer {
     pub fn refresh_input_hints(&mut self, project: &Project, map: &ActionMap) -> Result<()> {
@@ -65,7 +78,12 @@ impl SceneRenderer {
                 return path.sample_validated(self.camera_sample_seconds());
             }
             Some(CameraMotion::Follow(_)) => {
-                return camera_tracking::sample(self.runtime.as_ref(), scene, view);
+                return camera_tracking::sample(
+                    self.runtime.as_ref(),
+                    scene,
+                    view,
+                    &self.collision_layers,
+                );
             }
             None => {}
         }
@@ -80,7 +98,7 @@ impl SceneRenderer {
         if let Some((eye, rotation)) = mount {
             view.mounted_camera(eye, rotation)
         } else {
-            view.authored_camera(scene)
+            view.authored_camera_with_layers(scene, &self.collision_layers)
         }
     }
 
@@ -181,7 +199,13 @@ impl SceneRenderer {
     }
 
     pub fn requires_input_tick_simulation(&self) -> bool {
-        if self.script_action_input {
+        if self.script_action_input
+            || self.has_fixed_state_machines()
+            || self.play_camera_heading.is_some()
+        {
+            return true;
+        }
+        if self.has_movement_2d() || self.has_rigid_bodies_3d() || self.spatial_motors.is_some() {
             return true;
         }
         if !self.has_fixed_actor_input() {
@@ -215,7 +239,13 @@ impl SceneRenderer {
 
     pub fn continue_gameplay_from(&mut self, previous: &Self) {
         if let Some((current, previous)) = self.runtime.as_mut().zip(previous.runtime.as_ref()) {
-            current.continue_gameplay_from(previous);
+            if let Some(outputs) = current
+                .read_fixed_gameplay::<BehaviorMachines, _>(BehaviorMachines::entry_game_outputs)
+            {
+                current.continue_gameplay_from_where(previous, |name| !outputs.contains(name));
+            } else {
+                current.continue_gameplay_from(previous);
+            }
             if let Some(ui) = &mut self.runtime_ui {
                 ui.sync_gameplay_state(Some(current));
             }
@@ -256,6 +286,61 @@ impl SceneRenderer {
         Some(report)
     }
 
+    pub fn animation_machine_state(&self, entity: &str) -> Option<(String, f32)> {
+        self.runtime
+            .as_ref()?
+            .read_fixed_gameplay::<crate::animation_machine_runtime::AnimationMachines, _>(
+                |machines| machines.state(entity),
+            )?
+    }
+
+    pub fn behavior_machine_status(&self, entity: &str) -> Option<(String, u32)> {
+        self.runtime
+            .as_ref()?
+            .read_fixed_gameplay::<BehaviorMachines, _>(|machines| machines.status(entity))?
+    }
+
+    pub(crate) fn has_animation_machines(&self) -> bool {
+        self.animation_machines
+    }
+
+    pub(crate) fn has_fixed_state_machines(&self) -> bool {
+        self.animation_machines || self.behavior_machines
+    }
+
+    pub fn has_behavior_machines(&self) -> bool {
+        self.behavior_machines
+    }
+
+    pub fn has_character_animation(&self) -> bool {
+        self.has_animation_machines()
+            && (self.has_character() || self.has_movement_2d() || self.spatial_motors.is_some())
+    }
+
+    pub fn requires_synchronized_actor_ticks(&self) -> bool {
+        self.has_character_animation()
+            || self
+                .physics_2d
+                .as_deref()
+                .is_some_and(|scene| scene.has_dynamic_bodies)
+            || self.has_rigid_bodies_3d()
+            || self.spatial_motors.is_some()
+            || self.behavior_machines
+            || self.play_camera_heading.is_some()
+    }
+
+    pub fn animation_machine_report(&self) -> Result<Option<serde_json::Value>> {
+        self.runtime
+            .as_ref()
+            .and_then(|runtime| {
+                runtime
+                    .read_fixed_gameplay::<crate::animation_machine_runtime::AnimationMachines, _>(
+                        |machines| machines.report(),
+                    )
+            })
+            .transpose()
+    }
+
     /// Advance the fixed scheduler to the requested scene time without building a render frame.
     pub fn advance_simulation(&mut self, elapsed: Duration) -> Result<()> {
         self.advance_time(elapsed, true).map(|_| ())
@@ -289,7 +374,27 @@ impl SceneRenderer {
         let delta = elapsed
             .checked_sub(self.elapsed)
             .context("scene frame time went backwards")?;
+        if delta.is_zero()
+            && self.pending_simulation_ticks != 0
+            && self.has_fixed_state_machines()
+            && self.menu().is_some_and(zeph_ui::menu::Menu::is_paused)
+        {
+            return Ok(self.pending_simulation_ticks);
+        }
         let tick = if let Some(runtime) = &mut self.runtime {
+            if self.animation_machines {
+                let controller = self
+                    .character
+                    .as_deref()
+                    .map(CharacterScene::animation_controller_sample);
+                runtime.update_fixed_gameplay::<AnimationMachines>(|machines| {
+                    machines.sample_controllers(
+                        controller,
+                        |name| self.spatial_motors.as_deref()?.sample(name),
+                        |name| self.physics_2d.as_deref()?.movement_speed(name),
+                    );
+                });
+            }
             let timing = if current_pose {
                 runtime.advance_current_pose(delta)?
             } else {
@@ -301,6 +406,7 @@ impl SceneRenderer {
         };
         self.elapsed = elapsed;
         if let Some((runtime, timing)) = tick {
+            self.pending_simulation_ticks = timing.pending_ticks;
             if let Some(ui) = &mut self.runtime_ui {
                 ui.sync_gameplay_state(Some(runtime));
             }
@@ -312,6 +418,27 @@ impl SceneRenderer {
             let events = &mut self.entity_skins.events;
             if !events.is_empty() {
                 runtime.with_render_world(|world| events.advance(tick, world.instances()))?;
+            }
+            if self.animation_machines {
+                runtime.read_fixed_gameplay::<AnimationMachines, _>(|machines| {
+                    for (target, pose) in machines.poses() {
+                        match target {
+                            AnimationTarget::Skin(slot) => {
+                                self.entity_skins.set_machine_pose(slot, pose)
+                            }
+                            AnimationTarget::Sprite(slot) => {
+                                self.surfaces.set_sprite_pose(slot, pose.current)
+                            }
+                        }
+                    }
+                });
+                if timing.fixed_steps != 0
+                    && let Some(character) = &mut self.character
+                {
+                    character.solve_machine_foot_placement(runtime, |visual| {
+                        self.entity_skins.machine_pose(visual)
+                    })?;
+                }
             }
             return Ok(timing.pending_ticks);
         }
@@ -342,11 +469,95 @@ impl SceneRenderer {
             }
         } else {
             self.clear_script_action_input();
+            if self.requires_synchronized_actor_ticks()
+                && !self.menu().is_some_and(zeph_ui::menu::Menu::is_paused)
+            {
+                self.step_actor_motion(&PlayerActions::default())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn step_actor_motion(&mut self, actions: &PlayerActions) -> Result<()> {
+        if let Some(runtime) = &mut self.runtime {
+            if let Some(character) = &mut self.character {
+                let camera_heading = self
+                    .play_camera_heading
+                    .as_ref()
+                    .map(|camera| camera.read(runtime))
+                    .transpose()?;
+                character.step(actions, runtime, camera_heading)?;
+            }
+            if let Some(scene) = &mut self.physics_2d {
+                scene.step(actions, runtime)?;
+            }
+            if let Some(physics) = &mut self.standalone_physics_3d {
+                physics.step(runtime)?;
+            }
+            if let Some(motors) = &mut self.spatial_motors {
+                if let Some(character) = &mut self.character {
+                    motors.step(
+                        runtime,
+                        character.collision_world(),
+                        &character.trigger_areas,
+                    )?;
+                    character.dispatch_trigger_connections(motors.trigger_events(), runtime)?;
+                } else {
+                    let physics = self
+                        .standalone_physics_3d
+                        .as_mut()
+                        .context("missing world for Character Motor 3D")?;
+                    motors.step(runtime, &physics.world, &physics.trigger_areas)?;
+                    physics
+                        .connections
+                        .dispatch(motors.trigger_events(), runtime)?;
+                }
+                #[cfg(feature = "luau")]
+                runtime.publish_script_trigger_events(
+                    motors
+                        .trigger_events()
+                        .map(|(id, phase)| (id, phase.as_str())),
+                );
+            }
+            if self.behavior_machines {
+                let spatial = self
+                    .character
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(CharacterScene::trigger_events)
+                    .map(|event| (event.trigger.as_ref(), event.phase));
+                let planar = self
+                    .physics_2d
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(PhysicsScene2d::trigger_events);
+                let motors = self
+                    .spatial_motors
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(SpatialMotors::trigger_events);
+                runtime.update_fixed_gameplay::<BehaviorMachines>(|machines| {
+                    machines.add_triggers(spatial.chain(planar).chain(motors));
+                });
+            }
         }
         Ok(())
     }
 
     pub fn clear_script_action_input(&mut self) {
+        if self.animation_machines
+            && let Some(runtime) = &mut self.runtime
+        {
+            runtime
+                .set_fixed_gameplay_input::<crate::animation_machine_runtime::AnimationMachines>(
+                    &Default::default(),
+                );
+        }
+        if self.behavior_machines
+            && let Some(runtime) = &mut self.runtime
+        {
+            runtime.set_fixed_gameplay_input::<BehaviorMachines>(&PlayerActions::default());
+        }
         if self.script_action_input
             && let Some(runtime) = &mut self.runtime
         {
@@ -361,11 +572,17 @@ pub(super) struct WorldParts<'a> {
     pub(super) authored: Option<AuthoredGeometry>,
     pub(super) hidden: HashSet<&'a str>,
     pub(super) character: Option<Box<CharacterScene>>,
+    pub(super) physics_2d: Option<Box<PhysicsScene2d>>,
+    pub(super) standalone_physics_3d: Option<Box<StandalonePhysics3d>>,
+    pub(super) spatial_motors: Option<Box<SpatialMotors>>,
     pub(super) navigation: Option<Box<NavigationScene>>,
     pub(super) board_view: Option<Box<navigation::BoardView>>,
     pub(super) duel: Option<Box<duel::DuelScene>>,
     pub(super) surfaces: MeshSurfaces,
     pub(super) entity_skins: EntitySkins,
+    pub(super) animation_machines: bool,
+    pub(super) behavior_machines: bool,
+    pub(super) behavior_visual_pointer: bool,
     pub(super) particles: Option<ParticleScene>,
 }
 
@@ -394,7 +611,13 @@ pub(super) fn build<'a>(
     let mut hidden = HashSet::new();
     let mut surfaces = MeshSurfaces::default();
     let mut entity_skins = EntitySkins::new(!play);
+    let mut animation_machines = false;
+    let mut behavior_machines = false;
+    let mut behavior_visual_pointer = false;
     let mut character = None;
+    let mut physics_2d = None;
+    let mut standalone_physics_3d = None;
+    let mut spatial_motors = None;
     let mut navigation = None;
     let mut board_view = None;
     let mut duel = None;
@@ -427,6 +650,14 @@ pub(super) fn build<'a>(
             )?;
             if play {
                 entity_runtime::attach_runtime_components(&mut runtime, project, scene, &ids)?;
+                behavior_machines = BehaviorMachines::install(&mut runtime, scene, &ids)?;
+                behavior_visual_pointer = scene.behavior_uses_visual_pointer();
+                let mut machines = entity_skins.take_machines();
+                machines.append(surfaces.take_sprite_machines());
+                animation_machines = machines.install(&mut runtime, scene);
+                if scene.has_physics_2d() {
+                    physics_2d = Some(Box::new(PhysicsScene2d::new(scene, &ids)?));
+                }
             }
             particles = ParticleScene::new(
                 scene,
@@ -450,6 +681,23 @@ pub(super) fn build<'a>(
                     controller.configure_script_cameras(&definition.cameras, &ids, &mut runtime);
                 }
                 character = Some(controller);
+            }
+            if play {
+                if character.is_none() {
+                    standalone_physics_3d =
+                        StandalonePhysics3d::new(scene, &ids, project.collision_layers())?
+                            .map(Box::new);
+                }
+                let world = character
+                    .as_deref()
+                    .map(|character| (character.collision_world(), &character.trigger_areas))
+                    .or_else(|| {
+                        standalone_physics_3d
+                            .as_ref()
+                            .map(|physics| (&physics.world, &physics.trigger_areas))
+                    });
+                spatial_motors =
+                    SpatialMotors::new(scene, &ids, &mut runtime, world)?.map(Box::new);
             }
             if let Some(config) = &scene.navigation {
                 board_view = Some(Box::new(navigation::BoardView::new(config, &ids)));
@@ -595,11 +843,17 @@ pub(super) fn build<'a>(
         authored: authored_geometry,
         hidden,
         character,
+        physics_2d,
+        standalone_physics_3d,
+        spatial_motors,
         navigation,
         board_view,
         duel,
         surfaces,
         entity_skins,
+        animation_machines,
+        behavior_machines,
+        behavior_visual_pointer,
         particles,
     })
 }

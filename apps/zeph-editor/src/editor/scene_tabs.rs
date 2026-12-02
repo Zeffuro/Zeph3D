@@ -30,6 +30,7 @@ impl SceneTabs {
 #[derive(Default)]
 struct NewScene {
     name: String,
+    xy: bool,
     focus: bool,
     error: Option<String>,
 }
@@ -45,7 +46,11 @@ enum TabAction {
 impl Editor {
     pub(super) fn open_new_scene_dialog(&mut self) -> Result<()> {
         self.ensure_scene_navigation()?;
+        let xy = self
+            .camera_scene()
+            .is_some_and(zeph_render::Scene::supports_physics_2d);
         self.scene_tabs.new_scene.get_or_insert_with(|| NewScene {
+            xy,
             focus: true,
             ..Default::default()
         });
@@ -69,6 +74,11 @@ impl Editor {
             if std::mem::take(&mut draft.focus) {
                 name.request_focus();
             }
+            ui.horizontal(|ui| {
+                ui.label("Scene type");
+                ui.selectable_value(&mut draft.xy, false, "3D");
+                ui.selectable_value(&mut draft.xy, true, "2D (XY)");
+            });
             if let Some(error) = &draft.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
@@ -94,7 +104,12 @@ impl Editor {
             let id = available_id(&title, "scene", |id| {
                 project.scenes.iter().any(|scene| scene.id == id)
             });
-            match self.invoke_action(CREATE_SCENE, Some(EditCommand::CreateScene { id, title })) {
+            let command = if draft.xy {
+                EditCommand::CreateScene2d { id, title }
+            } else {
+                EditCommand::CreateScene { id, title }
+            };
+            match self.invoke_action(CREATE_SCENE, Some(command)) {
                 Ok(()) => return Some(true),
                 Err(error) => draft.error = Some(format!("{error:#}")),
             }
@@ -527,6 +542,51 @@ mod tests {
         editor.apply_edit(EditCommand::Undo {})?;
         assert_eq!(editor.selected, "first");
         assert_eq!(editor.open_scene_tabs(), ["first"]);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_2d_and_3d_scene_creation_preserves_projection_through_history_and_reopen() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let mut editor = editor(root.path())?;
+        editor.apply_edit(EditCommand::CreateScene {
+            id: "world".into(),
+            title: "World".into(),
+        })?;
+        editor.apply_edit(EditCommand::SetEntityHdr {
+            scene: "world".into(),
+            hdr: Some(Box::new(zeph_render::HdrSettings::default())),
+        })?;
+        let command = serde_json::from_value(serde_json::json!({
+            "command":"create_scene_2d","id":"map","title":"Map"
+        }))?;
+        editor.apply_edit(command)?;
+        assert_eq!(editor.selected, "map");
+        assert!(editor.camera_scene().unwrap().supports_physics_2d());
+        assert!(editor.camera_scene().unwrap().hdr().is_none());
+
+        editor.apply_edit(EditCommand::Undo {})?;
+        assert_eq!(editor.selected, "first");
+        assert!(editor.session.project().scene_index(Some("map")).is_err());
+        editor.apply_edit(EditCommand::Redo {})?;
+        editor.activate_scene_tab("map".into())?;
+        assert!(editor.camera_scene().unwrap().supports_physics_2d());
+
+        let saved = editor.session.manifest_json()?;
+        let opened = EditSession::read_manifest(saved.as_slice())?;
+        let view = opened.inspect_scene("map")?;
+        assert_eq!(
+            view.camera_projection(),
+            Some(zeph_render::editing::CameraProjection::Orthographic)
+        );
+        assert!(view.scene.entities().unwrap().entities.is_empty());
+        let world = opened.inspect_scene("world")?;
+        assert_eq!(
+            world.camera_projection(),
+            Some(zeph_render::editing::CameraProjection::Perspective)
+        );
+        assert!(world.scene.hdr().is_some());
         Ok(())
     }
 }

@@ -4,7 +4,9 @@ use glam::{DMat4, DVec2, DVec3, Mat4, Vec3, Vec4};
 use zeph_rhi::{Extent, LightingVertex, Vertex};
 use zeph_scene::EntityId;
 
-use crate::{materials::View, presenter::authored_indexed::AuthoredIndexed};
+use crate::{
+    materials::View, presenter::authored_indexed::AuthoredIndexed, scene_lighting::PreparedLighting,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewportProjection {
@@ -105,13 +107,15 @@ impl AuthoredGeometry {
         extent: Extent,
         batch: &'a AuthoredIndexed,
         flat: &'a [LightingVertex],
+        sprites: &'a [Vertex],
     ) -> Option<AuthoredPickFrame<'a>> {
         let view = self.view.filter(|view| view.extent == extent)?;
         Some(AuthoredPickFrame {
             geometry: self,
             source: PickSource::Hdr {
                 flat,
-                material: &[],
+                material: sprites,
+                world_material_vertices: 0,
                 camera: self.hdr_view?,
                 indexed: Some(batch),
             },
@@ -165,15 +169,16 @@ impl AuthoredGeometry {
         &'a self,
         extent: Extent,
         vertices: &'a [Vertex],
-        lighting: Option<(&'a [LightingVertex], &'a [Vertex])>,
+        lighting: Option<&'a PreparedLighting>,
     ) -> Option<AuthoredPickFrame<'a>> {
         let view = self.view.filter(|view| view.extent == extent)?;
         Some(AuthoredPickFrame {
             geometry: self,
             source: match lighting {
-                Some((flat, material)) => PickSource::Hdr {
-                    flat,
-                    material,
+                Some(lighting) => PickSource::Hdr {
+                    flat: &lighting.vertices,
+                    material: &lighting.material_mesh.vertices,
+                    world_material_vertices: lighting.material_mesh.details.len(),
                     camera: self.hdr_view?,
                     indexed: None,
                 },
@@ -195,6 +200,7 @@ enum PickSource<'a> {
     Hdr {
         flat: &'a [LightingVertex],
         material: &'a [Vertex],
+        world_material_vertices: usize,
         camera: View,
         indexed: Option<&'a AuthoredIndexed>,
     },
@@ -222,8 +228,16 @@ impl<'a> AuthoredPickFrame<'a> {
     }
 
     fn pick_depth(&self, cursor: [f64; 2]) -> Option<(EntityId, f32)> {
+        self.closest_covered(cursor, |_| None)
+    }
+
+    pub(super) fn closest_covered<'mask>(
+        &self,
+        cursor: [f64; 2],
+        mask: impl Fn(EntityId) -> Option<&'mask crate::hybrid::SpriteTexture>,
+    ) -> Option<(EntityId, f32)> {
         let mut selected = None;
-        self.visit_hits(cursor, |entity, depth| {
+        self.visit_hits(cursor, mask, |entity, depth| {
             if selected.is_none_or(|(_, best)| depth > best) {
                 selected = Some((entity, depth));
             }
@@ -233,10 +247,14 @@ impl<'a> AuthoredPickFrame<'a> {
 
     pub fn overlapping(&self, cursor: [f64; 2]) -> Vec<&'a str> {
         let mut nearest = HashMap::<EntityId, f32>::new();
-        let _ = self.visit_hits(cursor, |entity, depth| {
-            let best = nearest.entry(entity).or_default();
-            *best = best.max(depth);
-        });
+        let _ = self.visit_hits(
+            cursor,
+            |_| None,
+            |entity, depth| {
+                let best = nearest.entry(entity).or_default();
+                *best = best.max(depth);
+            },
+        );
         let mut hits: Vec<_> = nearest
             .into_iter()
             .filter_map(|(entity, depth)| Some((self.geometry.name(entity)?, depth)))
@@ -247,40 +265,71 @@ impl<'a> AuthoredPickFrame<'a> {
         hits.into_iter().map(|(id, _)| id).collect()
     }
 
-    fn visit_hits(&self, cursor: [f64; 2], mut hit: impl FnMut(EntityId, f32)) -> Option<()> {
+    fn visit_hits<'mask>(
+        &self,
+        cursor: [f64; 2],
+        mask: impl Fn(EntityId) -> Option<&'mask crate::hybrid::SpriteTexture>,
+        mut hit: impl FnMut(EntityId, f32),
+    ) -> Option<()> {
         let point = cursor_ndc(self.view.extent, cursor)?;
         for draw in &self.geometry.draws {
             let mut best = 0.0;
-            let mut record = |clip| {
-                if let Some(depth) = depth_at(clip, point)
+            let mask = mask(draw.entity);
+            let mut record = |clip, vertices: Option<&[Vertex; 3]>| {
+                if let Some((depth, weights)) = triangle_hit(clip, point)
                     && depth > best
                 {
+                    if let Some((mask, vertices)) = mask.zip(vertices) {
+                        let uv = std::array::from_fn(|i| {
+                            weights.dot(DVec3::from_array(vertices.map(|v| f64::from(v.uv[i]))))
+                        });
+                        if !mask.covers(uv) {
+                            return;
+                        }
+                    }
                     best = depth;
                 }
             };
             match self.source {
                 PickSource::Clip(vertices) => {
                     for triangle in vertices[draw.flat.clone()].as_chunks::<3>().0 {
-                        record(triangle.map(|vertex| Vec4::from_array(vertex.clip_position)));
+                        record(
+                            triangle.map(|vertex| Vec4::from_array(vertex.clip_position)),
+                            Some(triangle),
+                        );
                     }
                 }
                 PickSource::Hdr {
                     flat,
                     material,
+                    world_material_vertices,
                     camera,
                     ..
                 } => {
                     for triangle in flat[draw.flat.clone()].as_chunks::<3>().0 {
-                        record(triangle.map(|vertex| {
-                            camera.clip * Vec3::from_array(vertex.position).extend(1.0)
-                        }));
+                        record(
+                            triangle.map(|vertex| {
+                                camera.clip * Vec3::from_array(vertex.position).extend(1.0)
+                            }),
+                            None,
+                        );
                     }
                     for triangle in material[draw.material.clone()].as_chunks::<3>().0 {
+                        if draw.material.start >= world_material_vertices {
+                            record(
+                                triangle.map(|vertex| Vec4::from_array(vertex.clip_position)),
+                                Some(triangle),
+                            );
+                            continue;
+                        }
                         let points = triangle.map(|vertex| Vec3::from_slice(&vertex.clip_position));
                         if triangle[0].view_metallic[0] == 1.0 && !camera.front_face(points) {
                             continue;
                         }
-                        record(points.map(|point| camera.clip * point.extend(1.0)));
+                        record(
+                            points.map(|point| camera.clip * point.extend(1.0)),
+                            Some(triangle),
+                        );
                     }
                 }
             }

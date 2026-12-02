@@ -151,7 +151,7 @@ fn line_prompt(
     (byte.filter(|_| go || enter), ui.button("Cancel").clicked())
 }
 
-fn line_start(text: &str, one_based_line: usize) -> Option<usize> {
+pub(super) fn line_start(text: &str, one_based_line: usize) -> Option<usize> {
     Source::new(text)
         .line(one_based_line.checked_sub(1)?)
         .map(|(byte, _)| byte)

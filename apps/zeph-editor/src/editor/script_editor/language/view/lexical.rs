@@ -82,11 +82,10 @@ pub(super) fn tokens(source: &str) -> impl Iterator<Item = Token> + '_ {
 
 fn word_kind(word: &str, rest: &str) -> Option<TokenKind> {
     Some(match word {
-        "and" | "break" | "continue" | "do" | "else" | "elseif" | "end" | "export" | "for"
-        | "function" | "if" | "in" | "local" | "not" | "or" | "repeat" | "return" | "then"
-        | "until" | "while" => TokenKind::Keyword,
-        "type" if !rest.trim_start().starts_with('(') => TokenKind::Keyword,
         "nil" | "false" | "true" => TokenKind::Literal,
+        "continue" | "export" => TokenKind::Keyword,
+        _ if reserved_word(word) => TokenKind::Keyword,
+        "type" if !rest.trim_start().starts_with('(') => TokenKind::Keyword,
         "any"
         | "boolean"
         | "buffer"
@@ -109,6 +108,33 @@ fn word_kind(word: &str, rest: &str) -> Option<TokenKind> {
         | "ZephGameplayUpdate" => TokenKind::Type,
         _ => return None,
     })
+}
+
+pub(super) fn reserved_word(word: &str) -> bool {
+    matches!(
+        word,
+        "and"
+            | "break"
+            | "do"
+            | "else"
+            | "elseif"
+            | "end"
+            | "false"
+            | "for"
+            | "function"
+            | "if"
+            | "in"
+            | "local"
+            | "nil"
+            | "not"
+            | "or"
+            | "repeat"
+            | "return"
+            | "then"
+            | "true"
+            | "until"
+            | "while"
+    )
 }
 
 fn long_end(bytes: &[u8]) -> Option<usize> {

@@ -5,7 +5,7 @@ use zeph_ui::{Intent, MAX_BUTTON_ACTIONS, WidgetId};
 
 use crate::editor::workbench_inspector::property_row;
 
-use super::{ActionChoice, WidgetInputs, host_action_label, supported_actions};
+use super::{WidgetInputs, host_action_label, picker};
 
 pub(in crate::editor::ui_authoring) struct Draft {
     rows: Vec<Row>,
@@ -103,22 +103,23 @@ impl Draft {
         for (index, row) in self.rows.iter_mut().enumerate() {
             ui.push_id(("button-action-list", widget, row.id), |ui| {
                 let new_signal = property_row(ui, &format!("Action {}", index + 1), |ui, label| {
-                    let current = row.action.completed_id();
+                    let current = row.action.completed_id().map(|id| Intent::HostAction { id });
                     let signal = matches!(row.action, Action::Signal(_));
-                    let choice = egui::ComboBox::from_id_salt("action-list-choice")
-                        .selected_text(current.as_ref().map_or_else(
-                            || if signal { "Emit UI signal" } else { "Choose action" }.to_owned(),
-                            host_action_label,
-                        ))
-                        .truncate()
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .show_ui(ui, |ui| supported_actions(ui, scene, current.as_ref(), signal));
-                    choice.response.labelled_by(label);
-                    match choice.inner.flatten() {
-                        Some(ActionChoice::Host(id)) => {
+                    let title = match &current {
+                        Some(Intent::HostAction { id }) => host_action_label(id),
+                        _ if signal => "Emit UI signal".into(),
+                        _ => "Choose action".into(),
+                    };
+                    let selected = if signal {
+                        picker::Selection::Signal
+                    } else {
+                        current.as_ref().map_or(picker::Selection::None, picker::Selection::Intent)
+                    };
+                    match picker::show(ui, label, &title, selected, scene, picker::Scope::Ordered) {
+                        Some(picker::Choice::Intent(Intent::HostAction { id })) => {
                             row.action = Action::from_id(&id, None);
                         }
-                        Some(ActionChoice::Signal) if !signal => {
+                        Some(picker::Choice::Signal) if !signal => {
                             row.action = Action::Signal(String::new());
                             return true;
                         }

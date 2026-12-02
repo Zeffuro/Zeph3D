@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    AlphaMode, Draw, DrawTexture, Frame, MAX_LIGHTING_VERTICES, MAX_VERTICES, TextureHandle,
-    TextureSampler, UI_TEXT_EFFECT, Vertex, include_triangles,
+    AlphaMode, Draw, DrawTexture, Frame, HdrWorldSpriteMode, MAX_LIGHTING_VERTICES, MAX_VERTICES,
+    TextureHandle, TextureSampler, UI_TEXT_EFFECT, Vertex, include_triangles,
 };
 
 pub type LightingMaterialBindings = ([TextureHandle; 5], [TextureSampler; 5]);
@@ -70,7 +70,8 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
         let overlay = draw.is_hdr_overlay();
         let particle = draw.is_particle();
         let guide = draw.is_hdr_world_guide();
-        let sprite = draw.hdr_world_sprite().is_some();
+        let sprite_mode = draw.hdr_world_sprite_mode();
+        let sprite = sprite_mode.is_some();
         let material = draw.lighting_material_bindings().is_some();
         let draw_phase = if overlay {
             3
@@ -110,7 +111,10 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
         }
         if !material {
             ensure!(
-                !sprite || matches!(draw.alpha, AlphaMode::Opaque | AlphaMode::Blend),
+                !sprite
+                    || draw.alpha == AlphaMode::Opaque
+                    || (draw.alpha == AlphaMode::Blend
+                        && sprite_mode == Some(HdrWorldSpriteMode::Blend)),
                 "invalid HDR world sprite alpha mode"
             );
             ensure!(
@@ -241,6 +245,8 @@ mod tests {
                     material_uvs: &[],
                     draws: &[draw],
                     lighting: None,
+                    project_surfaces: &[],
+                    terrain: None,
                     radiance_2d: None,
                     visibility: None,
                 },
@@ -279,6 +285,8 @@ mod tests {
             material_uvs: &[],
             draws: &[sprite],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };
@@ -310,6 +318,69 @@ mod tests {
     }
 
     #[test]
+    fn hdr_world_sprite_cutout_requires_opaque_depth_and_keeps_sampler_selection() {
+        let mut textures = TextureSlots::default();
+        let texture = textures.insert(());
+        for variant in [
+            DrawTexture::WorldCutoutSprite(texture),
+            DrawTexture::WorldAtlasSprite(texture),
+        ] {
+            let draw = Draw {
+                first_vertex: 0,
+                vertex_count: 3,
+                texture: Some(variant),
+                alpha: AlphaMode::Opaque,
+            };
+            assert_eq!(
+                draw.hdr_world_sprite_mode(),
+                Some(HdrWorldSpriteMode::Cutout)
+            );
+            assert!(draw.writes_hdr_composition_depth());
+            assert!(draw.textures().eq([texture]));
+            let standard_variant = if variant == DrawTexture::WorldAtlasSprite(texture) {
+                DrawTexture::AtlasSprite(texture)
+            } else {
+                DrawTexture::Sprite(texture)
+            };
+            let standard_draw = Draw {
+                texture: Some(standard_variant),
+                ..draw
+            };
+            assert_eq!(draw.sprite_sampler(), standard_draw.sprite_sampler());
+            let frame = Frame {
+                clear: [0.0, 0.0, 0.0, 1.0],
+                vertices: &[Vertex {
+                    clip_position: [0.0, 0.0, 0.5, 1.0],
+                    color: [1.0; 4],
+                    ..Default::default()
+                }; 3],
+                material_details: &[],
+                material_uvs: &[],
+                draws: &[draw],
+                lighting: None,
+                project_surfaces: &[],
+                terrain: None,
+                radiance_2d: None,
+                visibility: None,
+            };
+            assert!(frame.validate().is_err());
+            assert!(validate(&frame, 0).is_ok());
+            for alpha in [AlphaMode::Blend, AlphaMode::Mask, AlphaMode::Coverage] {
+                assert!(
+                    validate(
+                        &Frame {
+                            draws: &[Draw { alpha, ..draw }],
+                            ..frame
+                        },
+                        0
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn projected_draws_use_a_separate_vertex_suffix_and_overlay_is_last() {
         let valid = Vertex {
             clip_position: [0.0, 0.0, 0.5, 1.0],
@@ -336,6 +407,8 @@ mod tests {
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

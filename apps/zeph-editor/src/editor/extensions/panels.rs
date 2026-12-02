@@ -2,9 +2,10 @@ use anyhow::Context;
 use eframe::egui;
 use zeph_editor::extensions::{
     Contribution, ContributionRole, DrawPanel, PanelAction, PanelContext, PanelId,
+    package::EditorTool,
 };
 
-use super::Editor;
+use super::{Editor, Panel};
 
 pub(super) fn marker_tools(ui: &mut egui::Ui, context: PanelContext<'_>) -> Option<&'static str> {
     let marker = "showcase-tools/insert-marker";
@@ -71,27 +72,35 @@ impl Editor {
     pub(in crate::editor) fn extension_dock(&mut self, ui: &mut egui::Ui, id: PanelId) {
         if let Some(package) = self.extensions.packages.dock(id) {
             let command = package.editor.command;
-            let clicked = egui::ScrollArea::vertical()
+            let tool = package.editor.tool;
+            let reason = self.package_action_unavailable(tool);
+            let (clicked, reveal) = egui::ScrollArea::vertical()
                 .show(ui, |ui| {
-                    draw_scene_summary(
-                        ui,
-                        self.session.project(),
-                        &self.selected,
-                        self.entities.selected(),
-                    );
-                    let reason = self.create_cube_unavailable();
+                    if tool == EditorTool::SceneTools {
+                        draw_scene_summary(
+                            ui,
+                            self.session.project(),
+                            &self.selected,
+                            self.entities.selected(),
+                        );
+                    }
                     let response = ui.add_enabled(
                         reason.is_none(),
                         egui::Button::new(package.editor.command_label.as_str()),
                     );
-                    if let Some(reason) = reason {
-                        response.on_disabled_hover_text(reason);
-                        false
+                    let clicked = if let Some(reason) = reason {
+                        response.on_disabled_hover_text(reason).clicked()
                     } else {
                         response.clicked()
-                    }
+                    };
+                    let reveal = tool == EditorTool::AssetReview
+                        && self.assets.draw_asset_review_sources(ui);
+                    (clicked, reveal)
                 })
                 .inner;
+            if reveal {
+                self.extensions.panel_focus = Some((id, Panel::Assets));
+            }
             if clicked && let Err(error) = self.invoke_action(command.as_str(), None) {
                 self.error = Some(format!("{error:#}"));
             }

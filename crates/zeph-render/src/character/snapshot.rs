@@ -2,7 +2,10 @@ use serde::Serialize;
 
 use crate::EditorCamera;
 
-use super::{CharacterScene, CharacterTriggerEvent, RootMotionSnapshot, TrialSnapshot};
+use super::{
+    CharacterScene, CharacterTriggerEvent, FootPlacementSnapshot, Locomotion, LocomotionSnapshot,
+    RootMotionSnapshot, TrialSnapshot,
+};
 
 #[derive(Debug, Serialize)]
 pub struct CharacterSnapshot<'a> {
@@ -29,6 +32,10 @@ pub struct CharacterSnapshot<'a> {
     pub trial: Option<TrialSnapshot<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_motion: Option<RootMotionSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locomotion: Option<LocomotionSnapshot<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foot_placement: Option<&'a FootPlacementSnapshot>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub trigger_events: &'a [CharacterTriggerEvent],
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -50,6 +57,7 @@ impl CharacterScene {
                     .find(|item| item.body == body)
                     .map(|item| item.name.as_str())
                     .or_else(|| (self.heightfield == Some(body)).then_some("terrain"))
+                    .or_else(|| self.rigid_bodies.as_ref()?.entity_for_handle(body))
             }),
             ground_normal: state.ground_normal.to_array(),
             hit_ceiling: state.hit_ceiling,
@@ -71,7 +79,7 @@ impl CharacterScene {
                 .map(|shot| shot.view.as_str()),
             respawns: self.respawns,
             trigger_events: self.triggers.events(),
-            overlapping_triggers: self.triggers.overlapping(),
+            overlapping_triggers: self.triggers.overlapping(&self.trigger_areas),
             trial: self
                 .trial
                 .as_ref()
@@ -82,6 +90,8 @@ impl CharacterScene {
                     root.extract_yaw.then(|| self.heading_angle().to_degrees());
                 snapshot
             }),
+            locomotion: self.locomotion.as_ref().map(Locomotion::snapshot),
+            foot_placement: self.foot_placement.as_ref().map(|feet| &feet.snapshot),
         }
     }
 }

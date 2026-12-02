@@ -708,6 +708,8 @@ mod tests {
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };
@@ -777,6 +779,8 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         })?;
@@ -840,6 +844,7 @@ mod tests {
             local_shadows: Default::default(),
             sky_matrix: Default::default(),
             environment_irradiance: Default::default(),
+            grade_ranges: Default::default(),
         };
         uniforms.light_matrix[2][0] = 1.0;
         let frame = Frame {
@@ -849,6 +854,8 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

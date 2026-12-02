@@ -21,6 +21,13 @@ impl Runtime {
         })
     }
 
+    pub fn fixed_visual_transform(&self, id: EntityId) -> Option<Mat4> {
+        let (transform, _) = self.fixed_world_transform(id)?;
+        let extraction = self.resources.get::<Extraction>()?;
+        let node = &extraction.nodes[*extraction.indices.get(&id)?];
+        node.visual.map(|_| node.visual_transform(transform))
+    }
+
     pub fn track_fixed_poses<T: Component>(
         &mut self,
         name: &'static str,

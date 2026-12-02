@@ -19,6 +19,7 @@ mod radiance_2d;
 pub mod render_bench;
 mod screen_overlay;
 mod target;
+mod terrain;
 mod texture;
 mod visibility;
 mod wsi;

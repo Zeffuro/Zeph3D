@@ -42,6 +42,8 @@ fn queued_offscreen_texture_upload_owns_one_candidate_until_polled_or_dropped() 
                 alpha: AlphaMode::Opaque,
             }],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         })

@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use eframe::egui;
 use zeph_render::{
-    CameraDisplay, CameraMotion, CheckpointShotSettings, EditorProjection, Scene, SceneCamera,
-    SceneCameras, editing::EditCommand,
+    CameraDisplay, CameraMotion, CheckpointShotSettings, Scene, SceneCamera, SceneCameras,
+    editing::EditCommand,
 };
 use zeph_rhi::ascii::Source;
 
@@ -119,7 +119,7 @@ impl Editor {
                 .cameras
                 .find(&id)
                 .with_context(|| format!("Unknown scene camera {id:?}"))?
-                .authored_camera(scene)?;
+                .authored_camera_with_layers(scene, self.session.project().collision_layers())?;
             self.navigation
                 .scene_cameras
                 .insert(self.selected.clone(), id);
@@ -263,7 +263,7 @@ impl Editor {
             });
             if let Some(scene) = self
                 .camera_scene()
-                .filter(|scene| scene.supports_authored_cameras() || scene.character().is_some())
+                .filter(|scene| scene.supports_authored_cameras())
             {
                 let can_set_shot = scene
                     .character()
@@ -294,10 +294,17 @@ impl Editor {
                 }
                 if scene.supports_scripted_shots() {
                     let mut scripted = scene.cameras.scripted_shots();
-                    if ui.add_enabled(
-                        scripted || scene.cameras.shot_views().next().is_some(),
+                    let allowed = scene.cameras.play.is_none();
+                    let checkbox = ui.add_enabled(
+                        allowed && (scripted || scene.cameras.shot_views().next().is_some()),
                         egui::Checkbox::new(&mut scripted, "Allow Luau camera shots"),
-                    ).on_hover_text("Let scripts play saved perspective views or paths and return to the follow camera.").changed() {
+                    );
+                    let checkbox = if allowed {
+                        checkbox.on_hover_text("Let scripts play saved perspective views or paths and return to the follow camera.")
+                    } else {
+                        checkbox.on_disabled_hover_text("Use the automatic Play camera to enable Story Shots.")
+                    };
+                    if checkbox.changed() {
                         change = Some(Change::SetScriptedShots(scripted));
                     }
                 }
@@ -374,11 +381,15 @@ impl Editor {
                                 } else if can_set_shot
                                     && ui
                                         .add_enabled(
-                                            view.display == CameraDisplay::Scene
-                                                && view.pose.projection
-                                                    == EditorProjection::Perspective,
+                                            scene.cameras.play.is_none()
+                                                && scene.cameras.shot_views().any(|shot| shot.id == view.id),
                                             egui::Button::new("Use for checkpoint shot"),
                                         )
+                                        .on_disabled_hover_text(if scene.cameras.play.is_some() {
+                                            "Use the automatic Play camera to enable Story Shots."
+                                        } else {
+                                            "Choose a saved perspective camera with Scene display and fixed or path motion."
+                                        })
                                         .clicked()
                                 {
                                     let mut settings =
@@ -413,7 +424,14 @@ impl Editor {
                                     capture.filter(|_| self.preview_scene_camera() != Some(view));
                                 let response = ui
                                     .push_id((&self.selected, &view.id, "motion"), |ui| {
-                                        motion::settings(ui, scene, view, capture, seconds)
+                                        motion::settings(
+                                            ui,
+                                            scene,
+                                            view,
+                                            capture,
+                                            seconds,
+                                            self.session.project().collision_layers(),
+                                        )
                                     })
                                     .inner;
                                 if response.change.is_some() {
@@ -530,7 +548,9 @@ impl Editor {
                     .iter_mut()
                     .find(|view| view.id == id)
                     .context("Camera was removed")?;
-                view.pose = view.authored_camera(scene)?.pose();
+                view.pose = view
+                    .authored_camera_with_layers(scene, self.session.project().collision_layers())?
+                    .pose();
                 view.name = placed::name(scene, view).to_owned();
                 view.attached_to = None;
             }
@@ -587,19 +607,25 @@ fn camera_actions(
             .on_hover_text("Match the viewport position and aim, keeping the camera's lens")
             .clicked();
     let active = scene.cameras.play.as_deref() == Some(view.id.as_str());
-    let play = scene.supports_authored_cameras()
-        && ui
-            .button(if active {
-                "Use automatic Play camera"
-            } else {
-                "Use for Play"
-            })
-            .clicked();
+    let blocker = scene.cameras.play_camera_blocker(scene, &view.id);
+    let play = ui.add_enabled(
+        active || blocker.is_none(),
+        egui::Button::new(if active {
+            "Use automatic Play camera"
+        } else {
+            "Use for Play"
+        }),
+    );
+    let play = if let Some(reason) = blocker {
+        play.on_disabled_hover_text(reason)
+    } else {
+        play.on_hover_text("Choose the view used when the game runs")
+    };
     if look.clicked() {
         Some(Change::LookThrough((!looking).then(|| view.id.clone())))
     } else if align {
         Some(Change::Update(view.id.clone()))
-    } else if play {
+    } else if play.clicked() {
         Some(Change::SetPlay((!active).then(|| view.id.clone())))
     } else {
         None

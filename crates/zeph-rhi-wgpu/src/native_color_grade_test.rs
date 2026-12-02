@@ -69,6 +69,7 @@ fn check_grade(target: &mut WgpuOffscreen) -> Result<()> {
         local_shadows: Default::default(),
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
+        grade_ranges: Default::default(),
     };
     let frame = |uniforms| Frame {
         clear: COLOR,
@@ -82,11 +83,27 @@ fn check_grade(target: &mut WgpuOffscreen) -> Result<()> {
             vertices: &vertices,
             uniforms,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };
     let graded = target.draw_rgba8(frame(uniforms))?;
     assert_reference(&graded, GRADE);
+    uniforms.grade_ranges = [
+        [-0.8, 0.0, -0.3, 0.03],
+        [0.0, -0.5, 0.0, 0.08],
+        [-0.4, -0.15, 0.0, 1.0],
+    ];
+    uniforms.grade.contrast_saturation[2..].copy_from_slice(&[0.4, -0.2]);
+    let toned = target.draw_rgba8(frame(uniforms))?;
+    assert_ne!(toned, graded);
+    assert_balanced_reference(&toned, uniforms.grade, uniforms.grade_ranges);
+    uniforms.settings[2] = 8.0;
+    let bypass = target.draw_rgba8(frame(uniforms))?;
+    uniforms.grade_ranges = Default::default();
+    assert_eq!(bypass, target.draw_rgba8(frame(uniforms))?);
+    uniforms.settings[2] = 0.0;
     let clipped_grade = GradeUniform {
         gain: [0.8, 0.65, 1.5, 1.0],
         contrast_saturation: [1.45, 1.5, 0.0, 0.0],
@@ -136,6 +153,10 @@ fn check_grade(target: &mut WgpuOffscreen) -> Result<()> {
 }
 
 fn assert_reference(image: &[u8], grade: GradeUniform) {
+    assert_balanced_reference(image, grade, [[0.0; 4]; 3]);
+}
+
+fn assert_balanced_reference(image: &[u8], grade: GradeUniform, ranges: [[f32; 4]; 3]) {
     let mapped = std::array::from_fn(|channel| {
         let exposed = COLOR[channel] * 0.5;
         (exposed * (2.51 * exposed + 0.03) / (exposed * (2.43 * exposed + 0.59) + 0.14))
@@ -148,7 +169,22 @@ fn assert_reference(image: &[u8], grade: GradeUniform) {
         let linear = if grade.gain[3] == 1.0 {
             let [contrast, saturation, ..] = grade.contrast_saturation;
             let saturated = y + (value - y) * saturation;
-            ((0.18 + (saturated - 0.18) * contrast) * grade.gain[channel]).clamp(0.0, 1.0)
+            let mut value = (0.18 + (saturated - 0.18) * contrast) * grade.gain[channel];
+            if ranges[2][3] > 0.0 {
+                let smooth = |t: f32| {
+                    let t = t.clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let shadow = 1.0 - smooth(y.sqrt() * 2.0);
+                let high = smooth(y.sqrt() * 2.0 - 1.0);
+                let weights = [shadow, 1.0 - shadow - high, high];
+                let warm = [0.25, 0.0, -0.25][channel] * grade.contrast_saturation[2];
+                let tint = [0.125, -0.125, 0.125][channel] * grade.contrast_saturation[3];
+                value *= 1.0 + warm + tint;
+                value *= 1.0 + (0..3).map(|i| ranges[i][channel] * weights[i]).sum::<f32>();
+                value = (value - ranges[0][3]) / (1.0 - ranges[0][3] - ranges[1][3]);
+            }
+            value.clamp(0.0, 1.0)
         } else {
             value
         };

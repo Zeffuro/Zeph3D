@@ -49,7 +49,7 @@ impl Choice {
             .unwrap_or_default();
         if triggers.is_empty() {
             self.entity = None;
-            ui.weak("Add a Character trigger or unlock an existing one in the Hierarchy.");
+            ui.weak("Select an entity in the Hierarchy and add Box Trigger 3D, or unlock an existing trigger.");
             return Availability::SceneSettings;
         }
         if !triggers

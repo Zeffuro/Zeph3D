@@ -21,7 +21,7 @@
       "layout": { "anchor": ["stretch", "start"], "size": [0, 18] } },
     { "id": 5, "parent": 1, "kind": { "type": "button", "intent": "pause" }, "text": "PAUSE",
       "layout": { "anchor": ["end", "start"], "size": [82, 36] } },
-    { "id": 6, "parent": 2, "kind": { "type": "label" }, "style": "hint", "text": "WASD MOVE / SPACE JUMP",
+    { "id": 6, "parent": 2, "kind": { "type": "label" }, "style": "hint", "text": "WASD MOVE",
       "visible_if": "control_hints", "layout": { "anchor": ["stretch", "start"], "size": [0, 15] } },
     { "id": 7, "parent": 2, "kind": { "type": "label" }, "style": "hint", "text": "E INTERACT / R RESPAWN",
       "visible_if": "control_hints", "layout": { "anchor": ["stretch", "start"], "size": [0, 15] } },
@@ -65,7 +65,7 @@
       "layout": { "anchor": ["stretch", "start"], "size": [0, 23] } },
     { "id": 35, "parent": 31, "kind": { "type": "label" }, "text": "R returns to the checkpoint.",
       "layout": { "anchor": ["stretch", "start"], "size": [0, 23] } },
-    { "id": 37, "parent": 31, "kind": { "type": "label" }, "style": "hint", "text": "WASD to move / Space to jump",
+    { "id": 37, "parent": 31, "kind": { "type": "label" }, "style": "hint", "text": "WASD to move",
       "layout": { "anchor": ["stretch", "start"], "size": [0, 21] } },
     { "id": 36, "parent": 31, "kind": { "type": "button", "intent": "back" }, "text": "BACK TO PAUSE",
       "layout": { "anchor": ["start", "start"], "size": [192, 38] } }

@@ -17,6 +17,23 @@ pub use motor::{CharacterMotor3d, MotorConfig3d, MotorIntent3d, MotorState3d};
 pub use query::sphere_cast_box;
 pub use world::PhysicsWorld as PhysicsWorld3d;
 
+impl PhysicsWorld3d {
+    pub fn set_gravity_scale(&mut self, body: BodyHandle, scale: f32) -> Result<(), PhysicsError> {
+        if !scale.is_finite() {
+            return Err(PhysicsError::InvalidGravity);
+        }
+        let handle = self.resolve_body(body)?;
+        self.backend.bodies[handle].set_gravity_scale(scale, true);
+        Ok(())
+    }
+
+    pub fn enable_ccd(&mut self, body: BodyHandle) -> Result<(), PhysicsError> {
+        let handle = self.resolve_body(body)?;
+        self.backend.bodies[handle].enable_ccd(true);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BodyDesc3d {
     pub kind: BodyKind,

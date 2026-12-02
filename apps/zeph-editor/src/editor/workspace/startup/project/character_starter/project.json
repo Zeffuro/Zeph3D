@@ -36,6 +36,27 @@
         "gameplay_values": { "score": 0, "found_pickup": false, "course_tip": "CROSS BOTH PADS" },
         "entities": [
           { "id": "player", "name": "Player", "transform": { "translation": [0, 0.02, 2.65] } },
+          {
+            "id": "course-objective",
+            "name": "Course Objective",
+            "components": [{ "type": "zeph/behavior-state-machine", "version": 1, "fields": {
+              "initial": "CROSS BOTH PADS",
+              "state_variable": "course_tip",
+              "states": [
+                { "name": "CROSS BOTH PADS", "on_enter": [{ "variable": "found_pickup", "value": false }] },
+                { "name": "FIND THE OTHER PICKUP", "on_enter": [{ "variable": "found_pickup", "value": true }] },
+                { "name": "ACTIVATE THE BEACON", "on_enter": [{ "variable": "found_pickup", "value": true }] }
+              ],
+              "transitions": [
+                { "from": "CROSS BOTH PADS", "to": "ACTIVATE THE BEACON",
+                  "when": { "type": "equals", "variable": "score", "value": 2 } },
+                { "from": "CROSS BOTH PADS", "to": "FIND THE OTHER PICKUP",
+                  "when": { "type": "equals", "variable": "score", "value": 1 } },
+                { "from": "FIND THE OTHER PICKUP", "to": "ACTIVATE THE BEACON",
+                  "when": { "type": "equals", "variable": "score", "value": 2 } }
+              ]
+            } }]
+          },
           { "id": "body", "name": "Player body", "parent": "player", "transform": { "translation": [0, 0.67, 0], "scale": [0.24, 0.37, 0.20] }, "visual": { "type": "cube" } },
           { "id": "foot-left", "name": "Player left boot", "parent": "player", "transform": { "translation": [-0.13, 0.16, -0.035], "scale": [0.095, 0.16, 0.19] }, "visual": { "type": "cube" } },
           { "id": "foot-right", "name": "Player right boot", "parent": "player", "transform": { "translation": [0.13, 0.16, -0.035], "scale": [0.095, 0.16, 0.19] }, "visual": { "type": "cube" } },
@@ -81,8 +102,8 @@
         "character": {
           "actor": "player",
           "movement_basis": "camera_yaw",
-          "motor": { "height": 1.55, "radius": 0.28, "step_height": 0.32, "speed": 3.6 },
-          "camera": { "distance": 5.2, "target_height": 1.05, "pitch": 0.49 },
+          "motor": { "height": 1.55, "radius": 0.28, "step_height": 0.32, "speed": 3.6, "jump_enabled": false },
+          "camera": { "distance": 5.2, "target_height": 1.05, "pitch": 0.49, "obstruction": "raise_camera" },
           "collision": { "motor": ["world/floor"], "camera": ["world/floor"], "triggers": ["world/trigger"] },
           "interaction": { "range": 1.65 },
           "respawn": { "kill_plane": -5.0 },

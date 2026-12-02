@@ -30,6 +30,7 @@ mod render;
 pub mod render_bench;
 mod screen_overlay;
 mod temporal_target;
+mod terrain;
 mod texture;
 mod texture_upload;
 mod timing;

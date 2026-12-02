@@ -5,6 +5,7 @@ const GRADE: GradeSettings = GradeSettings {
     gain: [2.0, 1.0, 0.0],
     contrast: 1.25,
     saturation: 0.75,
+    balance: crate::ColorBalance::NEUTRAL,
 };
 
 fn set_grade(grade: Option<GradeSettings>) -> EditCommand {
@@ -28,6 +29,8 @@ fn grade_manifest_defaults_and_validates_geometry() -> Result<()> {
         json!({"gain": [1.0, 1.0, 2.01]}),
         json!({"contrast": -0.01}),
         json!({"saturation": 2.01, "enabled": false}),
+        json!({"balance":{"black_point":0.75,"white_point":0.74}}),
+        json!({"balance":{"midtones":[1.01,0.3,0.6]}}),
         json!({"extra": true}),
     ] {
         draft["scenes"][0]["geometry"]["grade"] = grade;

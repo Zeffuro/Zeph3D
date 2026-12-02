@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use eframe::egui;
 use serde_json::{Value, json};
@@ -7,11 +9,29 @@ use zeph_render::{
     EntityVisual, MAX_ANIMATION_MARKERS, Scene, editing::EditCommand,
 };
 
-use super::{Editor, actions::PLAY_START, assets::AssetSceneAction, particles};
+use super::{
+    Editor, actions::PLAY_START, assets::AssetSceneAction, dock_drag, particles,
+    workbench_inspector::property_row,
+};
 
 pub(super) const CREATE_SKINNED_SCENE: &str = "create_skinned_scene";
 pub(super) const SET_ANIMATION_PLAYBACK: &str = "set_animation_playback";
 pub(super) const SET_ANIMATION_MARKERS: &str = "set_animation_markers";
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone)]
+pub(super) struct DraggedAnimationGraph {
+    pub id: AssetId,
+    pub scope: Arc<()>,
+}
+
+#[derive(Clone)]
+pub(super) struct DraggedBehaviorGraph {
+    pub id: AssetId,
+    pub scope: Arc<()>,
+}
 
 impl Editor {
     fn animation_scene(&self) -> Option<&Scene> {
@@ -75,13 +95,21 @@ impl Editor {
         Ok((id, format!("Animation {number}"), asset))
     }
 
-    pub(super) fn assets_panel(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn assets_panel(&mut self, ui: &mut egui::Ui) -> bool {
         let editable = self.scene_navigation_enabled();
+        self.animation_graph_assets(ui, editable);
+        let assign = self.behavior_graph_assets(ui, editable);
         let can_place = self.can_place_asset();
-        match self
-            .assets
-            .show_with_scene_creation(ui, editable, can_place)
-        {
+        let sprite_placement_disabled = self.sprite_placement_disabled();
+        let show_thumbnails = !self.extensions.current().hide_asset_thumbnails;
+        self.project_shader_assets(ui);
+        match self.assets.show_with_scene_creation(
+            ui,
+            editable,
+            can_place,
+            sprite_placement_disabled,
+            show_thumbnails,
+        ) {
             Some(AssetSceneAction::Place(asset)) => {
                 if let Err(error) = self.place_asset_at_view(&asset) {
                     self.error = Some(format!("Add asset to scene: {error:#}"));
@@ -98,6 +126,89 @@ impl Editor {
             },
             None => {}
         }
+        assign.is_some_and(|id| self.begin_behavior_graph_binding(id))
+    }
+
+    fn animation_graph_assets(&self, ui: &mut egui::Ui, editable: bool) {
+        let graphs = self.session.project().animation_graphs();
+        if graphs.is_empty() {
+            return;
+        }
+        let scope = self.entities.drag_scope();
+        ui.collapsing("Animation Graphs", |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for id in graphs.keys() {
+                            let label = id
+                                .as_str()
+                                .strip_prefix("animation-graph/")
+                                .unwrap_or(id.as_str());
+                            let payload = || DraggedAnimationGraph {
+                                id: id.clone(),
+                                scope: Arc::clone(&scope),
+                            };
+                            let response = ui
+                                .dnd_drag_source(ui.id().with(id), payload(), |ui| ui.label(label))
+                                .response
+                                .on_hover_text(id.as_str());
+                            dock_drag::register(&response, || {
+                                dock_drag::Payload::AnimationGraph(payload())
+                            });
+                        }
+                    });
+            });
+        });
+    }
+
+    fn behavior_graph_assets(&self, ui: &mut egui::Ui, editable: bool) -> Option<AssetId> {
+        let graphs = self.session.project().behavior_graphs();
+        if graphs.is_empty() {
+            return None;
+        }
+        let scope = self.entities.drag_scope();
+        let can_assign = editable && self.can_begin_behavior_graph_binding();
+        let mut assign = None;
+        ui.collapsing("Gameplay Graphs", |ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        for id in graphs.keys() {
+                            ui.horizontal_wrapped(|ui| {
+                                let label = id
+                                    .as_str()
+                                    .strip_prefix("behavior-graph/")
+                                    .unwrap_or(id.as_str());
+                                let payload = || DraggedBehaviorGraph {
+                                    id: id.clone(),
+                                    scope: Arc::clone(&scope),
+                                };
+                                let response = ui
+                                    .dnd_drag_source(ui.id().with(id), payload(), |ui| {
+                                        ui.label(label)
+                                    })
+                                    .response
+                                    .on_hover_text(id.as_str());
+                                dock_drag::register(&response, || {
+                                    dock_drag::Payload::BehaviorGraph(payload())
+                                });
+                                if ui
+                                    .add_enabled(
+                                        can_assign,
+                                        egui::Button::new("Assign to selected"),
+                                    )
+                                    .clicked()
+                                {
+                                    assign = Some(id.clone());
+                                }
+                            });
+                        }
+                    });
+            });
+        });
+        assign
     }
 
     pub(super) fn animation_settings(&mut self, ui: &mut egui::Ui) {
@@ -121,18 +232,10 @@ impl Editor {
             .default_open(true)
             .show(ui, |ui| {
                 ui.add_enabled_ui(editable, |ui| {
-                    edit_playback(ui, asset, draft);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(*draft != current, egui::Button::new("Apply playback"))
-                            .clicked()
-                        {
-                            apply = Some(*draft);
-                        }
-                        play = ui
-                            .add_enabled(*draft == current, egui::Button::new("Preview in Play"))
-                            .clicked();
-                    });
+                    apply = edit_playback(ui, asset, current, draft, false);
+                    play = ui
+                        .add_enabled(*draft == current, egui::Button::new("Preview in Play"))
+                        .clicked();
                 });
             });
         if let Some(playback) = apply {
@@ -176,14 +279,13 @@ impl Editor {
     }
 
     pub(super) fn animation_event_log(&self, ui: &mut egui::Ui) {
-        if let Some(events) = self
-            .play
-            .session
-            .as_ref()
-            .and_then(|session| session.renderer.entity_animation_events())
-        {
-            let project = self.session.project();
-            let scene = self.animation_scene().and_then(Scene::entities);
+        let Some(play) = self.play.session.as_ref() else {
+            return;
+        };
+        let project = self.session.project();
+        let definition = &project.scenes[play.scene];
+        if let Some(events) = play.renderer.entity_animation_events() {
+            let scene = definition.entities();
             egui::CollapsingHeader::new("Animation events")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -213,10 +315,9 @@ impl Editor {
         let Some(events) = self.animation_events() else {
             return;
         };
-        let Some(asset) = self
-            .animation_scene()
-            .and_then(Scene::skin_id)
-            .and_then(|id| self.session.project().animation_asset(id))
+        let Some(asset) = definition
+            .skin_id()
+            .and_then(|id| project.animation_asset(id))
         else {
             return;
         };
@@ -426,52 +527,105 @@ fn next_marker(
     None
 }
 
-pub(super) fn edit_playback(ui: &mut egui::Ui, asset: &SkinAsset, draft: &mut AnimationPlayback) {
+pub(super) fn edit_playback(
+    ui: &mut egui::Ui,
+    asset: &SkinAsset,
+    current: AnimationPlayback,
+    draft: &mut AnimationPlayback,
+    mixed: bool,
+) -> Option<AnimationPlayback> {
+    let active = ui.input(|input| input.focused);
+    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let pointer_held = ui.input(|input| input.pointer.primary_down());
+    let cancel_id = ui.make_persistent_id("cancel-playback-drag");
+    let cancelled = escape || ui.data(|data| data.get_temp::<bool>(cancel_id).unwrap_or_default());
+    ui.data_mut(|data| data.insert_temp(cancel_id, cancelled && pointer_held));
     let indexes = 0..asset.clips().len() as u16;
-    egui::ComboBox::from_label("Clip")
+    let selected_clip = egui::ComboBox::from_label("Clip")
         .truncate()
         .selected_text(clip_label(asset, usize::from(draft.clip)))
         .show_ui(ui, |ui| {
+            let mut selected = false;
             for index in indexes.clone() {
-                ui.selectable_value(
-                    &mut draft.clip,
-                    index,
-                    clip_label(asset, usize::from(index)),
-                );
+                selected |= ui
+                    .selectable_value(
+                        &mut draft.clip,
+                        index,
+                        clip_label(asset, usize::from(index)),
+                    )
+                    .clicked();
             }
-        });
+            selected
+        })
+        .inner
+        .unwrap_or_default();
     if let Some(clip) = asset.clips().get(usize::from(draft.clip)) {
         ui.weak(format!("{:.2} s", clip.duration));
     }
-    egui::ComboBox::from_label("Blend to")
+    let selected_blend = egui::ComboBox::from_label("Blend to")
         .truncate()
         .selected_text(draft.blend_to.map_or_else(
             || "None".to_owned(),
             |index| clip_label(asset, usize::from(index)),
         ))
         .show_ui(ui, |ui| {
-            if ui
+            let mut selected = ui
                 .selectable_value(&mut draft.blend_to, None, "None")
-                .clicked()
-            {
+                .clicked();
+            if selected {
                 draft.blend_weight = 0.0;
             }
             for index in indexes {
-                ui.selectable_value(
-                    &mut draft.blend_to,
-                    Some(index),
-                    clip_label(asset, usize::from(index)),
-                );
+                selected |= ui
+                    .selectable_value(
+                        &mut draft.blend_to,
+                        Some(index),
+                        clip_label(asset, usize::from(index)),
+                    )
+                    .clicked();
             }
-        });
-    ui.add_enabled(
-        draft.blend_to.is_some(),
-        egui::Slider::new(&mut draft.blend_weight, 0.0..=1.0).text("Blend weight"),
-    );
-    ui.add(
-        egui::Slider::new(&mut draft.speed, 0.0..=8.0)
-            .text("Speed")
-            .suffix("×"),
-    );
+            selected
+        })
+        .inner
+        .unwrap_or_default();
+    let blend = ui
+        .add_enabled_ui(draft.blend_to.is_some(), |ui| {
+            playback_number(ui, "Blend weight", &mut draft.blend_weight, 1.0, "")
+        })
+        .inner;
+    let speed = playback_number(ui, "Speed", &mut draft.speed, 8.0, "×");
     ui.checkbox(&mut draft.looping, "Loop clips");
+    if cancelled || !active {
+        *draft = current;
+        return None;
+    }
+    let pending = [blend, speed]
+        .into_iter()
+        .any(|response| response.enabled() && (response.dragged() || response.has_focus()));
+    (ui.is_enabled()
+        && !pending
+        && (*draft != current || mixed && (selected_clip || selected_blend)))
+        .then_some(*draft)
+}
+
+fn playback_number(
+    ui: &mut egui::Ui,
+    title: &str,
+    value: &mut f32,
+    maximum: f32,
+    suffix: &str,
+) -> egui::Response {
+    property_row(ui, title, |ui, label| {
+        let drag = egui::DragValue::new(value)
+            .range(0.0..=maximum)
+            .speed(0.01)
+            .suffix(suffix);
+        let id = ui.next_auto_id();
+        let drag = if ui.memory(|memory| memory.has_focus(id)) {
+            drag.custom_formatter(|value, _| (value as f32).to_string())
+        } else {
+            drag
+        };
+        ui.add(drag).labelled_by(label)
+    })
 }

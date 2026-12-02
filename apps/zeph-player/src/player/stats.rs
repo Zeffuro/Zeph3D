@@ -10,7 +10,7 @@ use crate::args::Backend;
 
 const REFRESH: Duration = Duration::from_millis(250);
 const MAX_SAMPLES: usize = 1024;
-const FONT: &[u8] = include_bytes!("../../../../projects/showcase/source/canvas-font.png");
+const FONT: &[u8] = include_bytes!("../../../../crates/zeph-text/fonts/canvas-font.png");
 const INK: [f32; 4] = [0.86, 0.94, 1.0, 1.0];
 const OUTLINE: [f32; 4] = [0.005, 0.007, 0.012, 1.0];
 

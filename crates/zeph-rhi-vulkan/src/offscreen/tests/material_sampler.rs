@@ -79,6 +79,8 @@ fn native_material_anisotropy_preserves_oblique_detail_and_reuses_clamped_bindin
                 }),
             }],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         })
@@ -227,6 +229,8 @@ fn native_material_sampler_keeps_min_filter_without_sampling_tail_mips() -> Resu
         material_uvs: &[],
         draws: &initial_draws,
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

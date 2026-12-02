@@ -142,6 +142,10 @@ impl EntityScene {
             if let Some(emitter) = source.particle_emitters.get(original).copied() {
                 self.particle_emitters.insert(copy.clone(), emitter);
             }
+            if let Some(connections) = source.sensor_connections.get(original) {
+                self.sensor_connections
+                    .insert(copy.clone(), connections.clone());
+            }
             if let Some(state) = source.editor_states.get(original).copied() {
                 self.editor_states.insert(copy, state);
             }

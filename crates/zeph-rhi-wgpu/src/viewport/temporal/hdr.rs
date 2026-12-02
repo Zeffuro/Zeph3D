@@ -52,7 +52,7 @@ impl HdrResolve {
             let reprojection = pipeline(
                 device,
                 &shader,
-                "HDR temporal reprojection",
+                ("HDR temporal reprojection", None),
                 ("vs_fullscreen", "fs_reproject"),
                 &[],
                 &[target(LINEAR_FORMAT)],
@@ -61,7 +61,7 @@ impl HdrResolve {
             let present = pipeline(
                 device,
                 &shader,
-                "HDR temporal composition input",
+                ("HDR temporal composition input", None),
                 ("vs_fullscreen", "fs_present"),
                 &[],
                 &[target(HDR_FORMAT)],

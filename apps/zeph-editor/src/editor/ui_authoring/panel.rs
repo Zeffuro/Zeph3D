@@ -353,6 +353,17 @@ impl Authoring {
                                     },
                                 );
                             }
+                            if matches!(node.kind, Widget::Button { .. }) {
+                                binding_action = super::button_appearance::section(
+                                    ui,
+                                    sections,
+                                    document,
+                                    node,
+                                    &mut self.button_sound_pickers,
+                                    assets,
+                                )
+                                .map(PanelAction::Edit);
+                            }
                             if node.supports_text_style() {
                                 let searching = sections.searching();
                                 binding_action = sections
@@ -384,7 +395,8 @@ impl Authoring {
                                         },
                                     )
                                     .flatten()
-                                    .map(PanelAction::Edit);
+                                    .map(PanelAction::Edit)
+                                    .or(binding_action.take());
                             } else if node.kind == Widget::TextEntry {
                                 sections.show(
                                     ui,
@@ -507,7 +519,11 @@ fn component_actions(
             .then_some(RuntimeUiEdit::RemoveComponentSource { widget });
     }
     let field = ui.make_persistent_id(("widget-component-name", document.as_str(), widget));
-    ui.menu_button("Create linked component…", |ui| {
+    let menu = egui::containers::menu::SubMenuButton::new("Create linked component…").config(
+        egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+    );
+    let (_, submenu) = menu.ui(ui, |ui| {
         let mut name = ui
             .data(|data| data.get_temp::<String>(field))
             .unwrap_or_default();
@@ -530,9 +546,8 @@ fn component_actions(
             ui.data_mut(|data| data.insert_temp(field, name));
             None
         }
-    })
-    .inner
-    .flatten()
+    });
+    submenu.and_then(|shown| shown.inner)
 }
 
 pub(super) struct WidgetCreation<'a> {

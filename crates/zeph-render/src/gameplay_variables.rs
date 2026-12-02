@@ -57,11 +57,30 @@ pub(crate) fn validate_triggers(
     scene: Option<&EntityScene>,
     values: &BTreeMap<String, GameplayValue>,
 ) -> Result<()> {
-    if let Some(character) = scene.and_then(|scene| scene.character.as_ref()) {
+    let Some(scene) = scene else { return Ok(()) };
+    if let Some(character) = &scene.character {
         for collider in &character.colliders {
             validate_trigger_connections(&collider.connections, values)
                 .with_context(|| format!("connections for trigger {:?}", collider.entity))?;
         }
+    }
+    for (id, connections) in &scene.sensor_connections {
+        validate_trigger_connections(connections, values)
+            .with_context(|| format!("connections for 2D sensor {id:?}"))?;
+    }
+    for (id, trigger) in scene.box_triggers_3d() {
+        validate_trigger_connections(&trigger.connections, values)
+            .with_context(|| format!("connections for Box Trigger 3D {id:?}"))?;
+    }
+    for (id, machine) in scene.animation_machines() {
+        machine
+            .validate_values(values)
+            .with_context(|| format!("animation state machine on {id:?}"))?;
+    }
+    for (id, machine) in scene.behavior_machines() {
+        machine
+            .validate_values(values)
+            .with_context(|| format!("gameplay state machine on {id:?}"))?;
     }
     Ok(())
 }

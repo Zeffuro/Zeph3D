@@ -55,6 +55,8 @@ fn live_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
             alpha: AlphaMode::Opaque,
         }],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };
@@ -190,6 +192,8 @@ fn native_ascii_keeps_full_resolution_screen_overlays() -> Result<()> {
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

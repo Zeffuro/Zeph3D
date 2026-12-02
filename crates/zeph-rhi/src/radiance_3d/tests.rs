@@ -26,6 +26,8 @@ fn frame(vertices: &[LightingVertex]) -> Frame<'_> {
             environment: None,
         }),
         visibility: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
     }
 }

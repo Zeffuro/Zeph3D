@@ -31,7 +31,10 @@ impl Language {
                 ui.ctx().request_repaint_after(delay);
             }
         }
-        self.problem_status(ui, open, file_error);
+        if response.changed() {
+            open.save_error = None;
+        }
+        self.problem_status(ui, open, open.save_error.as_deref().or(file_error));
         response
     }
 
@@ -105,6 +108,14 @@ impl Language {
                                 [file_error, syntax, limit, lsp_error].into_iter().flatten()
                             {
                                 ui.colored_label(ui.visuals().error_fg_color, message);
+                                if crate::editor::script_editor::files::Kind::of(&open.id)
+                                    == crate::editor::script_editor::files::Kind::Wgsl
+                                    && let Some(line) = shader_error_line(message)
+                                    && ui.small_button(format!("Go to line {line}")).clicked()
+                                {
+                                    jump = super::navigation::line_start(&open.text, line);
+                                    ui.close();
+                                }
                             }
                             if let Some(message) = lsp_warning {
                                 ui.colored_label(ui.visuals().warn_fg_color, message);
@@ -140,4 +151,12 @@ impl Language {
             ui.ctx().request_repaint();
         }
     }
+}
+
+fn shader_error_line(message: &str) -> Option<usize> {
+    message.lines().find_map(|line| {
+        let (_, location) = line.rsplit_once(".wgsl:")?;
+        let (line, _) = location.split_once(':')?;
+        line.parse().ok().filter(|line| *line > 0)
+    })
 }

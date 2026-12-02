@@ -32,6 +32,7 @@ impl Profiler {
             LogLevel::Status,
             prefix,
             overflow_hash,
+            None,
             LogLink::for_message(prefix, targets),
         );
     }
@@ -59,7 +60,8 @@ impl Editor {
             self.profiler
                 .note_console_command(&format!("> {command}"), []);
             if let Err(error) = self.run_console_command(ui.ctx(), &command) {
-                self.profiler.note_command_error(&format!("{error:#}"));
+                self.profiler
+                    .note_command_error(&format!("{error:#}"), Some(&self.selected));
             }
         }
         self.profiler.show_console(

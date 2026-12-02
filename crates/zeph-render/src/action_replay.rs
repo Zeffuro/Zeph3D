@@ -1,12 +1,15 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeph_input::InputFrame;
-use zeph_scene::FIXED_HZ;
+use zeph_scene::{EntityId, FIXED_HZ};
 use zeph_ui::menu::{RecordedInput, Settings};
 
 use crate::{NavigationCommand, NavigationPointer, Project, SceneRenderer};
+
+#[cfg(test)]
+mod tests;
 
 const TRACE_VERSION: u32 = 1;
 const LIVE_VERSION: u32 = 2;
@@ -75,6 +78,9 @@ pub enum RuntimeInput {
         point: [f32; 2],
         intent: NavigationPointer,
     },
+    VisualPointerTarget {
+        target: Option<String>,
+    },
     Orbit {
         yaw: f32,
         pitch: f32,
@@ -95,6 +101,7 @@ pub struct MenuViewport {
 pub struct Recorder {
     data: Recording,
     carried: InputFrame,
+    visual_pointer_target: Option<EntityId>,
 }
 
 impl Recorder {
@@ -120,6 +127,7 @@ impl Recorder {
                 initial_ui: None,
             },
             carried: InputFrame::default(),
+            visual_pointer_target: None,
         })
     }
 
@@ -145,10 +153,33 @@ impl Recorder {
     }
 
     pub fn live_step(&mut self, frame: InputFrame) -> Result<()> {
+        self.push_live_step(frame, None)
+    }
+
+    pub fn live_scene_step(&mut self, frame: InputFrame, scene: &SceneRenderer) -> Result<()> {
+        self.push_live_step(frame, Some(scene))
+    }
+
+    fn push_live_step(&mut self, frame: InputFrame, scene: Option<&SceneRenderer>) -> Result<()> {
         ensure!(
             self.data.ticks < MAX_TICKS,
             "action recording reached the {MAX_TICKS}-tick limit"
         );
+        if let Some(scene) = scene {
+            let current = scene.gameplay_visual_pointer();
+            if self.visual_pointer_target != current {
+                let target = current
+                    .map(|entity| {
+                        scene
+                            .gameplay_visual_pointer_name(entity)
+                            .context("gameplay visual pointer target has no authored ID")
+                            .map(str::to_owned)
+                    })
+                    .transpose()?;
+                self.live_event(RuntimeInput::VisualPointerTarget { target })?;
+                self.visual_pointer_target = current;
+            }
+        }
         self.push_frame(self.data.ticks, frame);
         self.data.ticks += 1;
         Ok(())
@@ -255,6 +286,11 @@ impl Recording {
             ensure!(
                 event.tick <= data.ticks && event.tick >= previous,
                 "runtime event ticks must be ordered and inside the replay"
+            );
+            ensure!(
+                !matches!(event.input, RuntimeInput::VisualPointerTarget { .. })
+                    || event.tick < data.ticks,
+                "recorded visual pointer target must precede a fixed tick"
             );
             previous = event.tick;
         }
@@ -400,6 +436,7 @@ impl RuntimeInput {
             Self::Navigation { command } => scene.navigation_command(command),
             Self::RestoreDuel { snapshot } => scene.restore_duel(*snapshot),
             Self::NavigationPoint { point, intent } => scene.navigation_world_input(point, intent),
+            Self::VisualPointerTarget { target } => scene.replay_visual_pointer(target.as_deref()),
             Self::Orbit { yaw, pitch } => {
                 ensure!(
                     yaw.is_finite() && pitch.is_finite(),
@@ -422,11 +459,33 @@ impl RuntimeInput {
 }
 
 pub fn apply_replay_frame(frame: &InputFrame, scene: &mut SceneRenderer) -> Result<bool> {
-    if let Some(menu) = scene.menu_mut()
-        && menu.route_frame(frame)?
-    {
+    let was_paused = scene.menu().is_some_and(zeph_ui::menu::Menu::is_paused);
+    let handled = match scene.menu_mut() {
+        Some(menu) => menu.route_frame(frame)?,
+        None => false,
+    };
+    if handled {
         scene.clear_script_action_input();
         scene.dispatch_gameplay_ui_actions()?;
+    }
+    if scene.has_fixed_state_machines() || scene.requires_synchronized_actor_ticks() {
+        let paused = was_paused || scene.menu().is_some_and(zeph_ui::menu::Menu::is_paused);
+        let captured = scene
+            .menu()
+            .is_some_and(zeph_ui::menu::Menu::captures_gameplay);
+        if paused {
+            scene.clear_script_action_input();
+        } else if !handled && !captured {
+            scene.apply_action_input(frame)?;
+        } else {
+            scene.apply_action_input(&InputFrame {
+                context: zeph_input::Context::Menu,
+                ..InputFrame::default()
+            })?;
+        }
+        return Ok(!paused);
+    }
+    if handled {
         return Ok(false);
     }
     let gameplay = frame.context == zeph_input::Context::Gameplay;
@@ -459,10 +518,76 @@ fn scenario_hash(project: &Project, scene: &SceneRenderer, index: usize) -> Resu
         scene.menu().map(|menu| menu.snapshot()),
     );
     let catalog = project.gameplay_catalog();
-    if (definition.has_luau_scripts() || scene.uses_wasm_catalog()) && !catalog.is_empty() {
-        fingerprint(&(scenario, catalog))
-    } else {
-        fingerprint(&scenario)
+    let script_catalog = ((definition.has_luau_scripts() || scene.uses_wasm_catalog())
+        && !catalog.is_empty())
+    .then_some(catalog);
+    let mut linked_machines = BTreeMap::new();
+    let mut linked_pointer_rules = BTreeMap::new();
+    if let Some(world) = definition.entities() {
+        for entity in &world.entities {
+            if let Some(binding) = entity.components.animation_graph_binding() {
+                linked_machines.insert(
+                    entity.id.as_str(),
+                    project.resolve_animation_graph(binding)?,
+                );
+            }
+            if entity.components.behavior_graph_binding().is_some()
+                && let Some(machine) = entity.components.effective_behavior_state_machine()
+                && machine.uses_visual_pointer()
+            {
+                linked_pointer_rules.insert(entity.id.as_str(), machine);
+            }
+        }
+    }
+    let mut machine_defaults: BTreeMap<_, _> = definition
+        .entities()
+        .into_iter()
+        .flat_map(crate::EntityScene::animation_machines)
+        .flat_map(|(_, machine)| machine.value_references())
+        .chain(
+            linked_machines
+                .values()
+                .flat_map(|machine| machine.value_references()),
+        )
+        .filter_map(|(variable, _)| {
+            let key = variable.strip_prefix(zeph_gameplay::GAME_VARIABLE_PREFIX)?;
+            Some((key, project.game_variables().get(key)?))
+        })
+        .collect();
+    if let Some(world) = definition.entities() {
+        let behaviors = world
+            .entities
+            .iter()
+            .filter_map(|entity| entity.components.effective_behavior_state_machine())
+            .collect::<Vec<_>>();
+        if !behaviors.is_empty() {
+            for (key, value) in project.game_variables() {
+                let name = format!("{}{key}", zeph_gameplay::GAME_VARIABLE_PREFIX);
+                if behaviors
+                    .iter()
+                    .any(|machine| machine.reads_or_writes(&name))
+                {
+                    machine_defaults.insert(key.as_str(), value);
+                }
+            }
+        }
+    }
+    if !linked_pointer_rules.is_empty() {
+        return fingerprint(&(
+            scenario,
+            script_catalog,
+            machine_defaults,
+            &linked_machines,
+            linked_pointer_rules,
+        ));
+    }
+    if !linked_machines.is_empty() {
+        return fingerprint(&(scenario, script_catalog, machine_defaults, &linked_machines));
+    }
+    match (script_catalog, machine_defaults.is_empty()) {
+        (Some(catalog), true) => fingerprint(&(scenario, catalog)),
+        (None, true) => fingerprint(&scenario),
+        (catalog, false) => fingerprint(&(scenario, catalog, machine_defaults)),
     }
 }
 

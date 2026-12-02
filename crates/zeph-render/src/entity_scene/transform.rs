@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use glam::{DMat3, DQuat, DVec3, Mat3, Mat4, Vec3};
+use glam::{DMat3, DQuat, DVec3, Mat3, Mat4, Quat, Vec3};
 
 use super::{EntityScene, EntityTransform, world_matrix};
 
@@ -72,8 +72,44 @@ fn authored_rotation(transform: EntityTransform) -> DMat3 {
 }
 
 impl EntityScene {
+    pub(crate) fn authored_world_poses(
+        &self,
+        order: &[usize],
+        parents: &[Option<usize>],
+    ) -> Vec<(Mat4, Quat)> {
+        let mut world = vec![(Mat4::IDENTITY, Quat::IDENTITY); self.entities.len()];
+        for &index in order {
+            let local = self.entities[index].transform.local();
+            let local_matrix = Mat4::from_scale_rotation_translation(
+                local.scale,
+                local.rotation,
+                local.translation,
+            );
+            world[index] = if let Some(parent) = parents[index] {
+                let (matrix, rotation) = world[parent];
+                (
+                    matrix * local_matrix,
+                    (rotation * local.rotation).normalize(),
+                )
+            } else {
+                (local_matrix, local.rotation)
+            };
+        }
+        world
+    }
+
     pub(crate) fn validate_transformed_entity(&self, index: usize) -> Result<()> {
-        if self.character.is_some() || self.navigation.is_some() || self.duel.is_some() {
+        if self.character.is_some()
+            || self.navigation.is_some()
+            || self.duel.is_some()
+            || self.entities[index].components.collider_2d().is_some()
+            || self.entities[index]
+                .components
+                .character_motor_3d()
+                .is_some()
+            || self.entities[index].components.has_box_collider_3d()
+            || self.entities[index].components.box_trigger_3d().is_some()
+        {
             return self.validate_structure();
         }
         let entity = &self.entities[index];

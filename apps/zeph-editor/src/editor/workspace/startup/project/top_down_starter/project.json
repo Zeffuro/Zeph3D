@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "default_scene": "main",
+  "scenes": [{
+    "id": "main",
+    "title": "Relay Room",
+    "background": [0.033, 0.052, 0.083],
+    "projection": "orthographic",
+    "cameras": {
+      "views": [{
+        "id": "room-camera",
+        "name": "Room Camera",
+        "attached_to": "room-camera",
+        "pose": {
+          "target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 10,
+          "projection": "orthographic", "orthographic_depth": 0, "orthographic_height": 6.4
+        }
+      }],
+      "play": "room-camera"
+    },
+    "runtime_ui": {
+      "document": "ui/relay-room",
+      "font": "texture/shaped-ui-font",
+      "shaped_font": true,
+      "gameplay_labels": [{ "widget": 2, "variable": "finish_status", "prefix": "" }]
+    },
+    "geometry": {
+      "type": "entities",
+      "gameplay_values": { "finish_status": "Reach the amber relay" },
+      "sensor_connections": {
+        "relay": [{
+          "event": "entered",
+          "variable": "finish_status",
+          "action": { "type": "set", "value": "Relay reached! Pause to restart" },
+          "once": true
+        }]
+      },
+      "entities": [
+        {
+          "id": "player",
+          "name": "Robot",
+          "transform": { "translation": [-2.3, -0.5, 0.06] },
+          "components": [
+            { "type": "zeph/character-body-2d", "version": 1, "required": true },
+            { "type": "zeph/circle-collider-2d", "version": 1, "fields": { "radius": 0.3 }, "required": true },
+            { "type": "zeph/top-down-movement", "version": 1, "fields": { "speed": 3.4 }, "required": true }
+          ]
+        },
+        {
+          "id": "robot-sprite", "name": "Robot Sprite", "parent": "player",
+          "visual": { "type": "sprite", "texture": "texture/relay-robot", "size": [0.7, 0.7] }
+        },
+        {
+          "id": "relay", "name": "Amber Relay",
+          "transform": { "translation": [2.3, -0.5, 0] },
+          "visual": { "type": "sprite", "texture": "texture/relay-beacon", "size": [1.12, 1.12] },
+          "components": [
+            { "type": "zeph/circle-collider-2d", "version": 1, "fields": { "radius": 0.5, "sensor": true }, "required": true }
+          ]
+        },
+        {
+          "id": "divider", "name": "Divider",
+          "visual": { "type": "sprite", "texture": "texture/relay-divider", "size": [0.64, 2.2] },
+          "components": [
+            { "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 0.64, "height": 2.2 }, "required": true }
+          ]
+        },
+        {
+          "id": "floor", "name": "Room Floor",
+          "transform": { "translation": [0, 0, -0.12] },
+          "visual": { "type": "sprite", "texture": "texture/relay-floor", "size": [7.36, 4.4] }
+        },
+        {
+          "id": "north-edge", "name": "North Edge", "parent": "floor",
+          "transform": { "translation": [0, 2.08, 0] },
+          "components": [
+            { "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 7.36, "height": 0.24 }, "required": true }
+          ]
+        },
+        {
+          "id": "south-edge", "name": "South Edge", "parent": "floor",
+          "transform": { "translation": [0, -2.08, 0] },
+          "components": [
+            { "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 7.36, "height": 0.24 }, "required": true }
+          ]
+        },
+        {
+          "id": "west-edge", "name": "West Edge", "parent": "floor",
+          "transform": { "translation": [-3.56, 0, 0] },
+          "components": [
+            { "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 0.24, "height": 4.4 }, "required": true }
+          ]
+        },
+        {
+          "id": "east-edge", "name": "East Edge", "parent": "floor",
+          "transform": { "translation": [3.56, 0, 0] },
+          "components": [
+            { "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 0.24, "height": 4.4 }, "required": true }
+          ]
+        },
+        {
+          "id": "room-camera", "name": "Room Camera",
+          "transform": { "translation": [0, 0, 10] }
+        }
+      ]
+    }
+  }]
+}

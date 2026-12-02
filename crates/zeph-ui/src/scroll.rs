@@ -365,10 +365,13 @@ mod tests {
         ui.layout([300.0, 120.0], 1.0, [0.0; 4])?;
         assert_eq!(ui.focus(), Some(4));
         assert_eq!(ui.hit_test([20.0, 33.0]), Some(4));
+        assert_eq!(ui.hit_test([20.0, 10.0]), None);
+        assert!(ui.has_pointer_target([20.0, 10.0]));
         assert!(ui.scroll_at([20.0, 33.0], 3.0));
         assert_eq!(ui.scroll_panel(3).unwrap().offset, 48.0);
         assert_eq!(ui.scroll_panel(1).unwrap().offset, 36.0);
         let thumb = ui.scroll_panel(1).unwrap().thumb(1.0).unwrap().center();
+        assert!(ui.has_pointer_target(thumb));
         ui.pointer_down(1, thumb);
         assert!(ui.captures(1));
         ui.pointer_up(1, [thumb[0], thumb[1] + 120.0]);

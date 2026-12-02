@@ -119,6 +119,11 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
     };
     if let Some(board) = scene.navigation_snapshot() {
         println!("Navigation {}", serde_json::to_string(&board)?);
+    } else if let Some(physics) = scene
+        .physics_2d_snapshot()
+        .filter(|_| scene.has_movement_2d())
+    {
+        println!("Physics2D {}", serde_json::to_string(&physics)?);
     } else if let Some(duel) = scene.duel_report()? {
         println!("Duel {}", serde_json::to_string(&duel)?);
     } else if let Some([x, z]) = scene.input_position() {
@@ -138,6 +143,12 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
     if let Some(character) = scene.character_snapshot() {
         println!("Character {}", serde_json::to_string(&character)?);
     }
+    if let Some(bodies) = scene.rigid_bodies_3d_report() {
+        println!("Rigid Bodies 3D {}", serde_json::to_string(&bodies)?);
+    }
+    if let Some(motors) = scene.spatial_motor_snapshots() {
+        println!("Character Motors 3D {}", serde_json::to_string(&motors)?);
+    }
     if let Some(values) = scene.gameplay_integer_snapshot() {
         println!("Gameplay {}", serde_json::to_string(&values)?);
     }
@@ -146,6 +157,9 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
     }
     if let Some(menu) = scene.menu() {
         println!("Runtime UI {}", serde_json::to_string(&menu.snapshot())?);
+    }
+    if let Some(machines) = scene.animation_machine_report()? {
+        println!("Animation State Machines {machines}");
     }
     Ok(Playback {
         scene,

@@ -21,7 +21,7 @@ fn changed() -> Values {
     Values {
         viewport_anti_aliasing: "msaa4x".to_owned(),
         viewport_resolution: ResolutionMode::Adaptive,
-        construction_grid: true,
+        construction_grid: false,
         enabled_extensions: BTreeMap::from([("example.extension".to_owned(), false)]),
         ..Values::default()
     }
@@ -37,7 +37,7 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     assert!(error.is_none(), "{error:?}");
     assert_eq!(prefs.current().viewport_anti_aliasing, "off");
     assert_eq!(prefs.current().viewport_resolution, ResolutionMode::Fixed);
-    assert!(!prefs.current().construction_grid);
+    assert!(prefs.current().construction_grid);
     assert!(!prefs.current().rust_incremental);
     assert_eq!(
         prefs.current().script_diagnostic_delay_ms,
@@ -53,7 +53,7 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     let mut values = prefs.current().clone();
     values.viewport_anti_aliasing = "msaa4x".to_owned();
     values.viewport_resolution = ResolutionMode::Adaptive;
-    values.construction_grid = true;
+    values.construction_grid = false;
     values.console_timestamps = ConsoleTimestamps::Elapsed;
     values.script_diagnostic_delay_ms = 750;
     values.rust_incremental = true;
@@ -63,6 +63,7 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     prefs.apply(values.clone()).unwrap();
     let exported: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(exported["version"], 1);
+    assert_eq!(exported["construction_grid"], false);
     assert_eq!(exported["console_timestamps"], "elapsed");
     assert_eq!(exported["script_diagnostic_delay_ms"], 750);
     assert_eq!(exported["rust_incremental"], true);

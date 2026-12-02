@@ -106,12 +106,8 @@ impl AnimationPlayback {
         Ok(())
     }
 
-    pub(crate) fn validate_asset(self, id: &AssetId, skin: &SkinAsset) -> Result<()> {
+    pub(crate) fn validate_clips(self, id: &AssetId, skin: &SkinAsset) -> Result<()> {
         self.validate()?;
-        ensure!(
-            skin.indices().len() <= MAX_VERTICES,
-            "animation {id} exceeds the vertex submission limit of {MAX_VERTICES}"
-        );
         let valid_clip = |index: u16| usize::from(index) < skin.clips().len();
         ensure!(
             valid_clip(self.clip) && self.blend_to.is_none_or(valid_clip),
@@ -174,7 +170,13 @@ impl SkinnedScene {
     }
 
     pub fn validate_playback(&self, playback: AnimationPlayback, skin: &SkinAsset) -> Result<()> {
-        playback.validate_asset(&self.asset, skin)
+        playback.validate_clips(&self.asset, skin)?;
+        ensure!(
+            skin.indices().len() <= MAX_VERTICES,
+            "animation {} exceeds the vertex submission limit of {MAX_VERTICES}",
+            self.asset
+        );
+        Ok(())
     }
 }
 
@@ -209,7 +211,7 @@ impl Project {
         self.shared_animation_asset(id).map(Arc::as_ref)
     }
 
-    pub(crate) fn shared_animation_asset(&self, id: &AssetId) -> Option<&Arc<SkinAsset>> {
+    pub fn shared_animation_asset(&self, id: &AssetId) -> Option<&Arc<SkinAsset>> {
         self.entity_skins
             .get(id)
             .or_else(|| self.root_motion_sources.get(id))
@@ -312,12 +314,67 @@ pub(super) struct SkinnedGeometry {
 #[derive(Clone, Copy)]
 pub(super) enum SkinSample {
     Playback(AnimationPlayback, f64),
+    Locomotion(
+        crate::character::LocomotionPose,
+        Option<crate::character::FootPlacementPose>,
+    ),
+    Machine(
+        crate::animation_machine::AnimationMachinePose,
+        Option<crate::character::FootPlacementPose>,
+    ),
     InPlace {
         clip: u16,
         joint: u16,
         seconds: f32,
         fixed_root_rotation: bool,
     },
+}
+
+impl SkinSample {
+    pub(super) fn sample_pose(self, asset: &SkinAsset, pose: &mut SkinPose) -> Result<()> {
+        let correction = match self {
+            Self::Playback(playback, seconds) => {
+                return playback.sample_pose(asset, seconds, pose);
+            }
+            Self::Locomotion(sample, correction) => {
+                sample_locomotion(asset, sample, pose)?;
+                correction
+            }
+            Self::Machine(sample, correction) => {
+                let current = (sample.current.clip, sample.current.seconds);
+                if let Some(previous) = sample.previous {
+                    asset.sample_blended_pose(
+                        (previous.clip, previous.seconds),
+                        current,
+                        sample.weight,
+                        false,
+                        pose,
+                    )?;
+                } else {
+                    asset.sample_pose(current.0, current.1, sample.current.looping, pose)?;
+                }
+                correction
+            }
+            Self::InPlace {
+                clip,
+                joint,
+                seconds,
+                fixed_root_rotation,
+            } => {
+                let clip = usize::from(clip);
+                let joint = usize::from(joint);
+                if fixed_root_rotation {
+                    return asset
+                        .sample_in_place_pose_with_fixed_root_rotation(clip, seconds, joint, pose);
+                }
+                return asset.sample_in_place_pose(clip, seconds, joint, pose);
+            }
+        };
+        if let Some(correction) = correction {
+            correction.apply(asset, pose)?;
+        }
+        Ok(())
+    }
 }
 
 impl SkinnedGeometry {
@@ -327,30 +384,7 @@ impl SkinnedGeometry {
         sample: SkinSample,
         with_tangents: bool,
     ) -> Result<(&[MeshVertex], &[SkinTangentFrame])> {
-        match sample {
-            SkinSample::Playback(playback, seconds) => {
-                playback.sample_pose(asset, seconds, &mut self.pose)?;
-            }
-            SkinSample::InPlace {
-                clip,
-                joint,
-                seconds,
-                fixed_root_rotation,
-            } => {
-                let clip = usize::from(clip);
-                let joint = usize::from(joint);
-                if fixed_root_rotation {
-                    asset.sample_in_place_pose_with_fixed_root_rotation(
-                        clip,
-                        seconds,
-                        joint,
-                        &mut self.pose,
-                    )?;
-                } else {
-                    asset.sample_in_place_pose(clip, seconds, joint, &mut self.pose)?;
-                }
-            }
-        }
+        sample.sample_pose(asset, &mut self.pose)?;
         if with_tangents {
             asset.skin_vertices_with_tangent_frames(
                 &self.pose,
@@ -363,6 +397,41 @@ impl SkinnedGeometry {
         }
         Ok((&self.deformed, &self.tangent_frames))
     }
+}
+
+fn sample_locomotion(
+    asset: &SkinAsset,
+    locomotion: crate::character::LocomotionPose,
+    pose: &mut SkinPose,
+) -> Result<()> {
+    let idle = (locomotion.idle, locomotion.idle_seconds);
+    let walk = (locomotion.walk, locomotion.walk_seconds);
+    let jump = locomotion.jump.filter(|sample| sample.weight > 0.0);
+    let fall = locomotion.fall.filter(|sample| sample.weight > 0.0);
+    let (overlay, blend, weight) = match (jump, fall) {
+        (None, None) => {
+            return asset.sample_blended_pose(idle, walk, locomotion.walk_weight, true, pose);
+        }
+        (Some(jump), None) => ([(jump.clip, jump.seconds, false); 2], 0.0, jump.weight),
+        (None, Some(fall)) => ([(fall.clip, fall.seconds, true); 2], 0.0, fall.weight),
+        (Some(jump), Some(fall)) => {
+            let sum = jump.weight + fall.weight;
+            (
+                [
+                    (jump.clip, jump.seconds, false),
+                    (fall.clip, fall.seconds, true),
+                ],
+                fall.weight / sum,
+                sum,
+            )
+        }
+    };
+    asset.sample_layered_pose(
+        ([idle, walk], locomotion.walk_weight),
+        (overlay, blend),
+        weight.min(1.0),
+        pose,
+    )
 }
 
 #[cfg(test)]

@@ -112,3 +112,42 @@ fn play_audio_worker_recovers_on_a_new_session_after_stream_open_failure() -> Re
     assert_eq!(opened.clip.unwrap().session, 2);
     Ok(())
 }
+
+#[test]
+fn button_sound_uses_native_callbacks_without_resuming_a_paused_stream() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let cue = directory.path().join("cue.wav");
+    let frames = 4800_u32;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend((36 + 2 * frames).to_le_bytes());
+    bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data");
+    bytes.extend((2 * frames).to_le_bytes());
+    bytes.extend(4000_i16.to_le_bytes().repeat(frames as usize));
+    std::fs::write(&cue, bytes)?;
+
+    let worker = Worker::spawn(Mode::NullDevice)?;
+    let mut stream = intent(1);
+    stream.running = false;
+    worker.submit(Some(stream));
+    let paused = wait(&worker, |report| report.phase == Phase::Paused);
+    assert_eq!(paused.device_frames, 0);
+    worker.cue(cue, true);
+    let mixed = wait(&worker, |report| {
+        report.button_cues == 1 && report.device_frames >= 480
+    });
+    assert_eq!(mixed.phase.name(), "paused");
+    assert_eq!(mixed.allocations, 0);
+    assert!(mixed.cue_error.is_none());
+    worker.retire_stream();
+    let finished = wait(&worker, |report| {
+        report.phase == Phase::Idle
+            && !report.button_active
+            && report.device_frames >= u64::from(frames)
+    });
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(worker.report().0.device_frames, finished.device_frames);
+    worker.submit(None);
+    let cleared = wait(&worker, |report| report.button_cues == 0);
+    assert_eq!(cleared.device_frames, 0);
+    Ok(())
+}

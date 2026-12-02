@@ -1,41 +1,56 @@
 use anyhow::{Result, ensure};
 use eframe::egui;
-use serde::Serialize;
+use serde_json::{Value, json};
 use zeph_render::{TerrainBrush, TerrainSettings, editing::EditCommand};
 
-use super::{Editor, lighting::Draft, scene_entities};
+use super::{
+    Editor,
+    assets::{AssetBrowser, AssetPicker},
+    lighting::Draft,
+    navigation::CameraCommand,
+    scene_entities,
+};
 
 mod adjust;
 mod brush;
+mod paint;
 
 pub(super) const SET_TERRAIN: &str = "set_terrain";
 pub(super) const SCULPT_TERRAIN: &str = "sculpt_terrain";
 
-#[derive(Serialize)]
 pub(super) struct Tools {
     pub(super) enabled: bool,
+    pub(super) mode: BrushMode,
     radius: f32,
     amount: f32,
-    #[serde(skip)]
+    paint_layer: usize,
+    opacity: f32,
     draft: Draft<TerrainSettings>,
-    #[serde(skip)]
+    texture_picker: AssetPicker,
     sample: [u16; 2],
-    #[serde(skip)]
     stroke: Option<brush::Stroke>,
-    #[serde(skip)]
     adjustment: Option<adjust::Adjustment>,
     #[cfg(windows)]
-    #[serde(skip)]
     cursor_clip: Option<super::navigation::cursor::VisibleClip>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BrushMode {
+    Sculpt,
+    Paint,
 }
 
 impl Default for Tools {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: BrushMode::Sculpt,
             radius: 1.25,
             amount: 0.5,
+            paint_layer: 0,
+            opacity: 0.7,
             draft: Draft::default(),
+            texture_picker: AssetPicker::default(),
             sample: [0; 2],
             stroke: None,
             adjustment: None,
@@ -46,9 +61,26 @@ impl Default for Tools {
 }
 
 impl Tools {
+    pub(super) fn snapshot(&self) -> Value {
+        let mut state = json!({
+            "enabled": self.enabled,
+            "radius": self.radius,
+            "amount": self.amount,
+        });
+        if self.enabled && self.mode == BrushMode::Paint {
+            state["mode"] = json!("paint");
+            state["paint_layer"] = json!(self.paint_layer);
+            state["opacity"] = json!(self.opacity);
+        }
+        state
+    }
+
     pub(super) fn leave_scene(&mut self) {
         self.enabled = false;
+        self.mode = BrushMode::Sculpt;
+        self.paint_layer = 0;
         self.reset_draft();
+        self.texture_picker = AssetPicker::default();
         self.sample = [0; 2];
     }
 
@@ -64,6 +96,20 @@ impl Tools {
         self.sculpting() || self.adjustment.is_some()
     }
 
+    fn strength(&self) -> f32 {
+        match self.mode {
+            BrushMode::Sculpt => self.amount,
+            BrushMode::Paint => self.opacity,
+        }
+    }
+
+    fn set_strength(&mut self, amount: f32) {
+        match self.mode {
+            BrushMode::Sculpt => self.amount = amount,
+            BrushMode::Paint => self.opacity = amount,
+        }
+    }
+
     fn brush_values(&mut self, ui: &mut egui::Ui) {
         ui.label("Radius");
         ui.add(
@@ -72,6 +118,21 @@ impl Tools {
                 .speed(0.05)
                 .suffix(" m"),
         );
+        if self.mode == BrushMode::Paint {
+            ui.label("Opacity");
+            let mut percent = self.opacity.abs() * 100.0;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut percent)
+                        .range(0.0..=100.0)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                self.opacity = (percent / 100.0).copysign(self.opacity);
+            }
+            return;
+        }
         ui.label("Strength");
         let mut strength = self.amount.abs();
         if ui
@@ -135,23 +196,32 @@ impl Editor {
             "Brush amount must be -8 to 8"
         );
         self.terrain_tools.enabled = enabled;
+        self.terrain_tools.mode = BrushMode::Sculpt;
         self.terrain_tools.radius = radius;
         self.terrain_tools.amount = amount;
         self.error = None;
         Ok(())
     }
 
-    pub(super) fn add_terrain_for_sculpting(&mut self) -> Result<()> {
+    pub(super) fn add_terrain(&mut self, sculpt: bool) -> Result<()> {
         self.apply_edit(EditCommand::SetTerrain {
             scene: self.selected.clone(),
             terrain: Some(TerrainSettings::default()),
         })?;
-        self.set_terrain_brush(true, None, None)?;
-        self.status = "Terrain added. Click or drag on it to sculpt.".into();
+        self.navigate(CameraCommand::FrameTerrain)?;
+        if sculpt {
+            self.set_terrain_brush(true, None, None)?;
+        }
         Ok(())
     }
 
     pub(super) fn brush_controls(&mut self, ui: &mut egui::Ui) {
+        if self.terrain_tools.mode == BrushMode::Paint {
+            if self.paint_controls(ui) {
+                self.brush_shortcuts(ui, "Shift+drag erases paint");
+            }
+            return;
+        }
         let lowering = self.terrain_tools.amount.is_sign_negative();
         for (lower, label) in [(false, "Raise"), (true, "Lower")] {
             if ui.selectable_label(lower == lowering, label).clicked() {
@@ -161,20 +231,53 @@ impl Editor {
             }
         }
         self.terrain_tools.brush_values(ui);
+        self.brush_shortcuts(ui, "Shift+drag lowers terrain");
+    }
+
+    fn brush_shortcuts(&self, ui: &mut egui::Ui, shifted: &str) {
+        let strength = match self.terrain_tools.mode {
+            BrushMode::Sculpt => "Shift+B + drag to adjust strength",
+            BrushMode::Paint => "Shift+B + drag to adjust opacity",
+        };
+        let shortcuts = [
+            (egui::Modifiers::NONE, "B + drag to adjust radius"),
+            (egui::Modifiers::SHIFT, strength),
+        ];
+        ui.menu_button("Brush shortcuts", |ui| {
+            ui.label(shifted);
+            for (modifiers, hint) in shortcuts {
+                if !self.keymap.uses_shortcut(egui::Key::B, modifiers) {
+                    ui.label(hint);
+                }
+            }
+            ui.label("Escape exits the brush");
+        });
     }
 
     pub(super) fn terrain_settings(&mut self, ui: &mut egui::Ui) {
         let Some(scene) = scene_entities(&self.session, &self.selected) else {
             return;
         };
+        let xy = self
+            .camera_scene()
+            .is_some_and(zeph_render::Scene::supports_physics_2d);
         let editable = !self.play.active() && !self.session.has_active_transaction();
         let mut edit = None;
+        let mut add = false;
+        let mut frame = false;
         egui::CollapsingHeader::new("Terrain").show(ui, |ui| {
             ui.add_enabled_ui(editable, |ui| {
                 let Some(current) = scene.terrain.as_ref() else {
-                    if ui.button("Add terrain").clicked() {
-                        edit = Some(Some(TerrainSettings::default()));
+                    if xy {
+                        ui.weak("3D terrain uses the XZ plane and cannot share a scene with 2D physics.");
                     }
+                    add = ui
+                        .add_enabled(!xy || !scene.has_physics_2d(), egui::Button::new(if xy {
+                            "Add 3D terrain"
+                        } else {
+                            "Add terrain"
+                        }))
+                        .clicked();
                     return;
                 };
                 let tools = &mut self.terrain_tools;
@@ -182,7 +285,15 @@ impl Editor {
                     .draft
                     .value(&self.selected, self.session.revision(), || current.clone());
                 edit_settings(ui, draft, &mut tools.sample);
+                paint::layer_settings(
+                    ui,
+                    draft,
+                    &self.assets,
+                    &mut tools.texture_picker,
+                    !self.extensions.current().hide_asset_thumbnails,
+                );
                 ui.horizontal_wrapped(|ui| {
+                    frame = ui.button("Frame terrain").clicked();
                     let changed = draft != current;
                     if ui
                         .add_enabled(changed, egui::Button::new("Apply terrain"))
@@ -201,11 +312,19 @@ impl Editor {
                     }
                 });
                 ui.separator();
-                ui.weak("Select Sculpt terrain in the viewport to raise or lower the surface.");
+                ui.weak("Use the viewport to sculpt heights or paint a surface layer.");
                 ui.horizontal_wrapped(|ui| tools.brush_values(ui));
             });
         });
-        if let Some(terrain) = edit {
+        if add {
+            if let Err(error) = self.add_terrain(false) {
+                self.error = Some(format!("Add terrain: {error:#}"));
+            }
+        } else if frame {
+            if let Err(error) = self.navigate(CameraCommand::FrameTerrain) {
+                self.error = Some(format!("Frame terrain: {error:#}"));
+            }
+        } else if let Some(terrain) = edit {
             self.execute(EditCommand::SetTerrain {
                 scene: self.selected.clone(),
                 terrain,
@@ -238,15 +357,17 @@ fn edit_settings(ui: &mut egui::Ui, draft: &mut TerrainSettings, sample: &mut [u
         let (mut width, mut depth) = (draft.width, draft.depth);
         super::theme::axis_drag(ui, "X", egui::DragValue::new(&mut width).range(2..=25));
         super::theme::axis_drag(ui, "Z", egui::DragValue::new(&mut depth).range(2..=25));
-        if (width, depth) != (draft.width, draft.depth) {
-            resize_samples(draft, width, depth);
+        if (width, depth) != (draft.width, draft.depth)
+            && let Err(error) = draft.resize_samples(width, depth)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
         }
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Low color");
-        ui.color_edit_button_rgb(&mut draft.low_color);
+        color_setting(ui, &mut draft.low_color);
         ui.label("High color");
-        ui.color_edit_button_rgb(&mut draft.high_color);
+        color_setting(ui, &mut draft.high_color);
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Sample");
@@ -278,16 +399,9 @@ fn edit_settings(ui: &mut egui::Ui, draft: &mut TerrainSettings, sample: &mut [u
     ));
 }
 
-fn resize_samples(draft: &mut TerrainSettings, width: u16, depth: u16) {
-    let mut heights = vec![0.0; usize::from(width) * usize::from(depth)];
-    let columns = usize::from(width.min(draft.width));
-    for (row, old) in heights
-        .chunks_exact_mut(usize::from(width))
-        .zip(draft.heights.chunks_exact(usize::from(draft.width)))
-    {
-        row[..columns].copy_from_slice(&old[..columns]);
+fn color_setting(ui: &mut egui::Ui, color: &mut [f32; 3]) {
+    let mut edited = *color;
+    if ui.color_edit_button_rgb(&mut edited).changed() {
+        *color = edited;
     }
-    draft.width = width;
-    draft.depth = depth;
-    draft.heights = heights;
 }

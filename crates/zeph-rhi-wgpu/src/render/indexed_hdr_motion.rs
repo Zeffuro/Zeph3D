@@ -64,6 +64,9 @@ impl RenderDevice {
                 has_solid: frame.draws.iter().copied().any(Draw::is_solid_hdr_material),
                 has_flat: !scene.vertices.is_empty(),
                 explicit_flat,
+                terrain: frame
+                    .terrain
+                    .map(|_| &self.terrain.as_ref().unwrap().layout),
             },
         )
     }

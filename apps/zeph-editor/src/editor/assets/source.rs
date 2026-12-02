@@ -50,6 +50,10 @@ pub(super) fn intake_gltf(
 ) -> Result<(BrowserKind, Vec<(GltfInput, PathBuf)>)> {
     let gltf = parse_gltf(document)?;
     let root = gltf.as_json();
+    ensure!(
+        !root.meshes.is_empty() || root.animations.is_empty(),
+        "This file contains animation clips without a mesh. Select the character's skinned visual in the Hierarchy and open External animation clips."
+    );
     let kind = if root
         .nodes
         .iter()
@@ -106,6 +110,10 @@ pub(super) fn extension(path: &Path) -> String {
 
 pub(super) fn suggest_asset_id(path: &Path, kind: BrowserKind) -> Result<AssetId> {
     let (_, namespace) = kind.import_namespace().context("unsupported import type")?;
+    AssetId::parse(format!("{namespace}/{}", suggest_import_name(path)?))
+}
+
+pub(super) fn suggest_import_name(path: &Path) -> Result<String> {
     let stem = path
         .file_stem()
         .and_then(|part| part.to_str())
@@ -120,9 +128,9 @@ pub(super) fn suggest_asset_id(path: &Path, kind: BrowserKind) -> Result<AssetId
     let name = name.trim_matches(['-', '_']);
     if name.is_empty() || AssetId::parse(name).is_err() {
         let hash = blake3::hash(stem.as_bytes()).to_hex();
-        AssetId::parse(format!("{namespace}/import-{}", &hash.as_str()[..12]))
+        Ok(format!("import-{}", &hash.as_str()[..12]))
     } else {
-        AssetId::parse(format!("{namespace}/{name}"))
+        Ok(name.to_owned())
     }
 }
 

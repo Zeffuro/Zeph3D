@@ -1,6 +1,6 @@
 use eframe::egui::{Pos2, Rect};
 
-use super::Tools;
+use super::{BrushMode, Tools};
 
 pub(super) const RADIUS: std::ops::RangeInclusive<f32> = 0.125..=16.0;
 pub(super) const STRENGTH: std::ops::RangeInclusive<f32> = 0.0..=8.0;
@@ -27,7 +27,7 @@ impl Adjustment {
             rect,
             original: match kind {
                 Kind::Radius => tools.radius,
-                Kind::Strength => tools.amount,
+                Kind::Strength => tools.strength(),
             },
         }
     }
@@ -39,9 +39,12 @@ impl Adjustment {
                 tools.radius = (self.original + delta).clamp(*RADIUS.start(), *RADIUS.end())
             }
             Kind::Strength => {
-                tools.amount = (self.original.abs() + delta)
-                    .clamp(*STRENGTH.start(), *STRENGTH.end())
-                    .copysign(self.original);
+                let (delta, limit) = match tools.mode {
+                    BrushMode::Sculpt => (delta, *STRENGTH.end()),
+                    BrushMode::Paint => (delta * 0.25, 1.0),
+                };
+                let strength = (self.original.abs() + delta).clamp(0.0, limit);
+                tools.set_strength(strength.copysign(self.original));
             }
         }
     }
@@ -49,13 +52,16 @@ impl Adjustment {
     pub(super) fn restore(self, tools: &mut Tools) {
         match self.kind {
             Kind::Radius => tools.radius = self.original,
-            Kind::Strength => tools.amount = self.original,
+            Kind::Strength => tools.set_strength(self.original),
         }
     }
 
     pub(super) fn label(self, tools: &Tools) -> String {
         match self.kind {
             Kind::Radius => format!("Radius {:.2} m", tools.radius),
+            Kind::Strength if tools.mode == BrushMode::Paint => {
+                format!("Opacity {:.0}%", tools.opacity.abs() * 100.0)
+            }
             Kind::Strength => format!("Strength {:.2} m", tools.amount.abs()),
         }
     }

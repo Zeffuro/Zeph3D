@@ -12,7 +12,7 @@ use super::{
     Camera, CameraFollow, CameraPath, EditorCamera, EditorProjection, FollowSample, MAX_DISTANCE,
     MIN_DISTANCE,
 };
-use crate::{Projection, Scene};
+use crate::{CollisionLayer, Projection, Scene};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,14 +123,23 @@ impl SceneCameras {
         }
     }
 
+    pub(crate) fn validate_collision_layers(&self, layers: &[CollisionLayer]) -> Result<()> {
+        for (id, motion) in &self.motion {
+            if let CameraMotion::Follow(follow) = motion {
+                follow
+                    .resolve_obstruction_mask(layers)
+                    .with_context(|| format!("camera {id:?}"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_entity_targets(
         &self,
         entities: &crate::EntityScene,
         projection: Projection,
     ) -> Result<()> {
-        let controller = entities.character.is_some()
-            || entities.navigation.is_some()
-            || entities.duel.is_some();
+        let controller = entities.navigation.is_some() || entities.duel.is_some();
         ensure!(
             !controller
                 || (self.play.is_none()
@@ -138,16 +147,12 @@ impl SceneCameras {
             "Clear the Play camera and placed cameras before adding a gameplay camera controller"
         );
         ensure!(
-            !controller
-                || self.motion.is_empty()
-                || (entities.character.is_some()
-                    && projection == Projection::Perspective
-                    && self
-                        .motion
-                        .keys()
-                        .all(|id| { self.find(id).is_some_and(|view| self.is_shot_view(view)) })),
-            "Clear camera motion before adding a gameplay camera controller, or use perspective shot paths in a perspective character scene"
+            !controller || self.motion.is_empty(),
+            "Clear camera motion before adding a gameplay camera controller"
         );
+        if entities.character.is_some() {
+            self.validate_character_camera_modes(projection)?;
+        }
         for view in &self.views {
             if let Some(id) = &view.attached_to {
                 ensure!(
@@ -199,9 +204,7 @@ impl SceneCameras {
     }
 
     fn is_shot_view(&self, view: &SceneCamera) -> bool {
-        view.display == CameraDisplay::Scene
-            && view.pose.projection == EditorProjection::Perspective
-            && view.attached_to.is_none()
+        view.is_shot_pose()
             && match self.motion(&view.id) {
                 None => true,
                 Some(CameraMotion::Path(path)) => path
@@ -210,6 +213,53 @@ impl SceneCameras {
                     .all(|key| key.pose.projection == EditorProjection::Perspective),
                 Some(CameraMotion::Follow(_)) => false,
             }
+    }
+
+    pub fn allows_path(&self, scene: &Scene, view: &SceneCamera) -> bool {
+        scene.supports_authored_cameras()
+            && (scene.character().is_none()
+                || (scene.supports_shot_paths()
+                    && view.is_shot_pose()
+                    && self.play.as_deref() != Some(view.id.as_str())))
+    }
+
+    pub fn play_camera_blocker(&self, scene: &Scene, id: &str) -> Option<&'static str> {
+        scene.character()?;
+        self.character_play_camera_blocker(id)
+    }
+
+    fn character_play_camera_blocker(&self, id: &str) -> Option<&'static str> {
+        if self.checkpoint_shot.is_some() || self.scripted_shots {
+            Some("Clear the Story Shot settings to choose a separate Play camera")
+        } else if matches!(self.motion(id), Some(CameraMotion::Path(_))) {
+            Some("Choose a fixed or Follow camera for Character Play")
+        } else {
+            None
+        }
+    }
+
+    fn validate_character_camera_modes(&self, projection: Projection) -> Result<()> {
+        if let Some(id) = &self.play
+            && let Some(blocker) = self.character_play_camera_blocker(id)
+        {
+            anyhow::bail!(blocker);
+        }
+        ensure!(
+            self.motion.iter().all(|(id, motion)| {
+                !matches!(motion, CameraMotion::Path(_))
+                    || (projection == Projection::Perspective
+                        && self.find(id).is_some_and(|view| self.is_shot_view(view)))
+            }),
+            "Character shot paths require an unattached perspective camera with Scene display and perspective keys"
+        );
+        ensure!(
+            self.checkpoint_shot.as_ref().is_none_or(|shot| {
+                self.find(&shot.camera)
+                    .is_some_and(|view| self.is_shot_view(view))
+            }),
+            "A checkpoint shot requires a saved perspective camera with Scene display"
+        );
+        Ok(())
     }
 
     pub(crate) fn shot_camera(&self, view: &SceneCamera) -> ShotCamera {
@@ -228,7 +278,7 @@ impl SceneCameras {
             return Ok(());
         }
         ensure!(
-            scene.supports_authored_cameras() || scene.character().is_some(),
+            scene.supports_authored_cameras(),
             "Scene cameras require a static 3D scene or a character scene"
         );
         ensure!(
@@ -259,38 +309,22 @@ impl SceneCameras {
                 view.validate_attachment(scene, entity)?;
             }
         }
-        let authored = scene.supports_authored_cameras();
         for (id, motion) in &self.motion {
             let view = self
                 .find(id)
                 .with_context(|| format!("Motion references missing camera {id:?}"))?;
             match motion {
-                CameraMotion::Follow(follow) => {
-                    ensure!(
-                        authored,
-                        "Follow requires a scene without a gameplay camera controller"
-                    );
-                    follow.validate(scene, view)?;
-                }
-                CameraMotion::Path(path) => {
-                    ensure!(
-                        authored || scene.supports_shot_paths(),
-                        "Camera paths require a static 3D scene or a perspective character scene"
-                    );
-                    path.validate()?;
-                    ensure!(
-                        authored || self.is_shot_view(view),
-                        "Character shot paths require an unattached perspective camera with Scene display and perspective keys"
-                    );
-                }
+                CameraMotion::Follow(follow) => follow.validate(scene, view)?,
+                CameraMotion::Path(path) => path.validate()?,
             }
         }
         ensure!(
-            self.play
-                .as_deref()
-                .is_none_or(|id| scene.supports_authored_cameras() && ids.contains(id)),
-            "A default Play camera requires a static 3D scene and a camera in that scene"
+            self.play.as_deref().is_none_or(|id| ids.contains(id)),
+            "Choose a Play camera from this scene"
         );
+        if scene.character().is_some() {
+            self.validate_character_camera_modes(scene.projection)?;
+        }
         if self.scripted_shots {
             ensure!(
                 scene.supports_scripted_shots(),
@@ -322,10 +356,6 @@ impl SceneCameras {
                 shot.return_ticks == 0 || scene.projection == crate::Projection::Perspective,
                 "A checkpoint shot with an eased return requires a perspective follow camera"
             );
-            ensure!(
-                self.shot_views().any(|view| view.id == shot.camera),
-                "A checkpoint shot requires a saved perspective camera with Scene display"
-            );
         }
         Ok(())
     }
@@ -336,10 +366,16 @@ fn zero_rotation(value: &f32) -> bool {
 }
 
 impl SceneCamera {
+    fn is_shot_pose(&self) -> bool {
+        self.display == CameraDisplay::Scene
+            && self.pose.projection == EditorProjection::Perspective
+            && self.attached_to.is_none()
+    }
+
     fn validate_attachment(&self, scene: &Scene, entity: &str) -> Result<()> {
         ensure!(
             scene.supports_placed_cameras(),
-            "Placed cameras require an authored 3D scene without a gameplay camera controller"
+            "Placed cameras require a static 3D entity scene or a Character scene"
         );
         ensure!(
             scene.entities().is_some_and(|entities| entities
@@ -357,6 +393,23 @@ impl SceneCamera {
     }
 
     pub fn preview_camera(&self, scene: &Scene, seconds: f64) -> Result<EditorCamera> {
+        self.preview_camera_with_layers(scene, seconds, &[])
+    }
+
+    pub fn authored_camera_with_layers(
+        &self,
+        scene: &Scene,
+        layers: &[CollisionLayer],
+    ) -> Result<EditorCamera> {
+        self.preview_camera_with_layers(scene, 0.0, layers)
+    }
+
+    pub fn preview_camera_with_layers(
+        &self,
+        scene: &Scene,
+        seconds: f64,
+        layers: &[CollisionLayer],
+    ) -> Result<EditorCamera> {
         match scene.cameras.motion(&self.id) {
             Some(CameraMotion::Path(path)) => path.sample(seconds),
             Some(CameraMotion::Follow(follow)) => {
@@ -364,22 +417,33 @@ impl SceneCamera {
                 let entity = |id: &str| scene.entities()?.world_rigid_transform(id).ok().flatten();
                 let target = follow.follow.as_deref().and_then(entity);
                 let aim = follow.look_at.as_deref().and_then(entity);
-                let obstacles = if follow.collision.is_some() {
+                let (boxes, terrain) = if let Some(collision) = follow.collision {
                     let entities = scene
                         .entities()
                         .context("Camera collision requires an entity scene")?;
-                    let obstacles = super::SceneObstacles::new(entities)?;
-                    let boxes = obstacles.authored_boxes();
-                    obstacles
-                        .blockers(follow.follow.as_deref(), self.attached_to.as_deref())
-                        .into_iter()
-                        .map(|index| boxes[index])
-                        .collect()
+                    let obstacles = super::SceneObstacles::new(
+                        entities,
+                        layers,
+                        std::iter::once(collision.source),
+                    )?;
+                    let blockers =
+                        obstacles.blockers(follow, self.attached_to.as_deref(), layers)?;
+                    let terrain = blockers
+                        .terrain
+                        .then(|| obstacles.terrain_probe(scene))
+                        .transpose()?;
+                    (obstacles.authored_boxes(&blockers.boxes), terrain)
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
                 FollowSample::new(base, follow, target, aim, |origin, delta, radius| {
-                    super::sweep_boxes(obstacles.into_iter(), origin, delta, radius)
+                    super::sweep_obstacles(
+                        boxes.iter().copied(),
+                        terrain.as_deref(),
+                        origin,
+                        delta,
+                        radius,
+                    )
                 })
                 .camera(base)
             }
@@ -482,10 +546,7 @@ impl Scene {
     }
 
     pub fn supports_authored_cameras(&self) -> bool {
-        EditorCamera::supports_scene(self)
-            && self.character().is_none()
-            && self.navigation().is_none()
-            && self.duel().is_none()
+        EditorCamera::supports_scene(self) && self.navigation().is_none() && self.duel().is_none()
     }
 
     pub fn supports_placed_cameras(&self) -> bool {
@@ -494,10 +555,6 @@ impl Scene {
 
     pub(crate) fn play_camera_view(&self) -> Option<&SceneCamera> {
         self.cameras.find(self.cameras.play.as_deref()?)
-    }
-
-    pub(crate) fn play_camera(&self) -> Option<EditorCamera> {
-        self.play_camera_view()?.authored_camera(self).ok()
     }
 
     pub(crate) fn checkpoint_camera(&self) -> Option<(ShotCamera, &CheckpointShotSettings)> {

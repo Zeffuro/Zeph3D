@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "title": "Paper Grove",
+  "default_scene": "grove",
+  "materials": {
+    "meadow": { "version": 1, "base_color": [0.53, 0.72, 0.42], "roughness": 0.95 },
+    "trail": { "version": 1, "base_color": [0.78, 0.62, 0.43], "roughness": 0.94 },
+    "stone": { "version": 1, "base_color": [0.48, 0.55, 0.58], "roughness": 0.91 }
+  },
+  "scenes": [{
+    "id": "grove", "title": "Pine Trail", "projection": "perspective", "background": [0.55, 0.75, 0.84],
+    "cameras": {
+      "play": "trailhead",
+      "views": [
+        { "id": "trailhead", "name": "Trailhead", "pose": { "target": [0, 1.05, 0], "yaw": 0.32, "pitch": -0.30, "distance": 13.8, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 44 } },
+        { "id": "hillside", "name": "Hillside", "pose": { "target": [0, 1.05, 0], "yaw": 1.65, "pitch": -0.63, "distance": 12, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 44 } }
+      ]
+    },
+    "geometry": { "type": "entities", "entities": [
+      { "id": "west-meadow", "name": "West meadow", "transform": { "translation": [-2.5, -0.20, 0], "scale": [1.48, 0.16, 2.56] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "meadow" } },
+      { "id": "east-meadow", "name": "East meadow", "transform": { "translation": [2.5, -0.20, 0], "scale": [1.48, 0.16, 2.56] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "meadow" } },
+      { "id": "trail", "name": "Trail", "transform": { "translation": [0, -0.20, 0], "scale": [0.52, 0.16, 2.56] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "trail" } },
+      { "id": "pines", "name": "Pines" },
+      { "id": "trailhead-pine", "name": "Trailhead pine", "parent": "pines", "transform": { "translation": [-2.15, 1.6, 1.35] },
+        "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [1.18, 3.2], "facing": "face_camera_upright" } },
+      { "id": "ridge-pine", "name": "Ridge pine", "parent": "pines", "transform": { "translation": [-2.85, 1.98, -1.65] },
+        "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [1.46, 3.96], "facing": "face_camera_upright" } },
+      { "id": "tall-pine", "name": "Tall pine", "parent": "pines", "transform": { "translation": [2.28, 1.94, -1.75] },
+        "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [1.43, 3.88], "facing": "face_camera_upright" } },
+      { "id": "young-pine", "name": "Young pine", "parent": "pines", "transform": { "translation": [3.02, 1.14, 0.32] },
+        "visual": { "type": "sprite", "texture": "texture/tree-pine-default-a", "size": [0.84, 2.28], "facing": "face_camera_upright" } },
+      { "id": "trail-stone", "name": "Trail stone", "transform": { "translation": [1.54, 0.27, 1.42], "rotation_degrees": [0, 21, 0], "scale": [0.65, 0.75, 0.65] },
+        "visual": { "type": "mesh", "asset": "mesh/grove-rock", "material": "stone" } },
+      { "id": "small-stone", "name": "Small trail stone", "transform": { "translation": [1.02, 0.14, 1.85], "rotation_degrees": [0, -38, 0], "scale": [0.30, 0.37, 0.34] },
+        "visual": { "type": "mesh", "asset": "mesh/grove-rock", "material": "stone" } }
+    ] }
+  }]
+}

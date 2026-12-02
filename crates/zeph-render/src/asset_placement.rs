@@ -1,20 +1,57 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use zeph_asset::{AssetId, Bounds, CookedAssetDir, Mesh, SkinAsset};
 
 use crate::{
-    AnimationPlayback, EntityVisual, Project,
+    AnimationPlayback, Entity, EntityVisual, Project,
     materials::mesh_normalization,
     skinned::{SkinSample, SkinnedGeometry},
 };
+
+mod character_fit;
 
 const MAX_TRIANGLES: usize = 384;
 
 pub enum AssetPlacementShape {
     Triangles(Vec<[[f32; 3]; 3]>),
     Bounds(Bounds),
+}
+
+impl AssetPlacementShape {
+    pub fn base_y(&self) -> f32 {
+        match self {
+            Self::Bounds(bounds) => bounds.min[1],
+            Self::Triangles(triangles) => triangles
+                .iter()
+                .flatten()
+                .map(|vertex| vertex[1])
+                .reduce(f32::min)
+                .unwrap_or(0.0),
+        }
+    }
+
+    fn vertical_range(&self, rotation: Quat) -> (f32, f32) {
+        let mut range = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut include = |point| {
+            let y = (rotation * Vec3::from_array(point)).y;
+            range = (range.0.min(y), range.1.max(y));
+        };
+        match self {
+            Self::Triangles(triangles) => triangles.iter().flatten().copied().for_each(include),
+            Self::Bounds(bounds) => {
+                for x in [bounds.min[0], bounds.max[0]] {
+                    for y in [bounds.min[1], bounds.max[1]] {
+                        for z in [bounds.min[2], bounds.max[2]] {
+                            include([x, y, z]);
+                        }
+                    }
+                }
+            }
+        }
+        range
+    }
 }
 
 pub struct LoadAssetPlacement {
@@ -29,6 +66,23 @@ enum Kind {
 }
 
 impl Project {
+    pub fn character_visual_fit(&self, scene: &str, actor: &Entity) -> Result<(f32, f32)> {
+        let visual = actor
+            .visual
+            .as_ref()
+            .context("The actor has no assigned visual")?;
+        let shape = self.asset_placement(scene, visual)?.load()?;
+        let rotation = actor.transform.local().rotation;
+        let (bottom, top) = shape.vertical_range(rotation);
+        let offset = (rotation * Vec3::from_array(actor.components.visual_offset())).y;
+        let height = top - bottom;
+        anyhow::ensure!(
+            height.is_finite() && height >= 0.1,
+            "The visual must have at least 0.1 units of vertical extent"
+        );
+        Ok((bottom + offset, height))
+    }
+
     pub fn asset_placement(
         &self,
         scene: &str,
@@ -43,15 +97,7 @@ impl Project {
             EntityVisual::Mesh { asset, .. } => (
                 asset,
                 Kind::Mesh {
-                    source_coordinates: definition.source_mesh_coordinates
-                        && definition.entities().is_some_and(|entities| {
-                            self.supports_authored_indexed(
-                                entities,
-                                definition.hdr(),
-                                &crate::project_meshes::PendingEntityAssets::default(),
-                                None,
-                            )
-                        }),
+                    source_coordinates: definition.source_mesh_coordinates,
                 },
             ),
             EntityVisual::Skinned {
@@ -81,19 +127,15 @@ impl LoadAssetPlacement {
             }
             Kind::Skinned { playback } => {
                 let asset = assets.load_skin(&self.asset)?;
-                playback.validate_asset(&self.asset, &asset)?;
+                playback.validate_clips(&self.asset, &asset)?;
                 skin_shape(&asset, playback)?
             }
         })
     }
 }
 
-fn mesh_shape(mesh: &Mesh, source_coordinates: bool) -> AssetPlacementShape {
-    let (center, scale) = if source_coordinates {
-        (Vec3::ZERO, 1.0)
-    } else {
-        mesh_normalization(mesh)
-    };
+pub(crate) fn mesh_shape(mesh: &Mesh, source_coordinates: bool) -> AssetPlacementShape {
+    let (center, scale) = mesh_coordinates(mesh, source_coordinates);
     let normalize = |point: [f32; 3]| ((Vec3::from_array(point) - center) * scale).to_array();
     let primitives = mesh.primitives();
     let count = primitives
@@ -117,6 +159,14 @@ fn mesh_shape(mesh: &Mesh, source_coordinates: bool) -> AssetPlacementShape {
             })
             .collect(),
     )
+}
+
+fn mesh_coordinates(mesh: &Mesh, source_coordinates: bool) -> (Vec3, f32) {
+    if source_coordinates {
+        (Vec3::ZERO, 1.0)
+    } else {
+        mesh_normalization(mesh)
+    }
 }
 
 fn skin_shape(asset: &SkinAsset, playback: AnimationPlayback) -> Result<AssetPlacementShape> {

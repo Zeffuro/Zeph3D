@@ -113,6 +113,7 @@ impl SceneRenderer {
                             motion.as_deref_mut().map(MotionHistory::hdr_corners),
                         )?;
                     }
+                    Visual::Sprite(_) => continue,
                     _ => anyhow::bail!("unsupported visual in entity HDR"),
                 }
                 ensure!(
@@ -158,6 +159,34 @@ impl SceneRenderer {
         lighting.prepare_mesh(camera);
         lighting.refresh_streamed_radiance(project)?;
         let mesh = &mut lighting.material_mesh;
+        if !self.surfaces.sprites.is_empty() {
+            runtime.with_render_world(|world| -> Result<()> {
+                for instance in world.instances() {
+                    if let Visual::Sprite(slot) = instance.visual {
+                        let index = slot as usize;
+                        let sprite = self
+                            .surfaces
+                            .sprites
+                            .get(index)
+                            .context("missing entity sprite appearance")?;
+                        let range = sprite.append_quad(
+                            index,
+                            instance,
+                            camera,
+                            runtime,
+                            &mut mesh.vertices,
+                        );
+                        authored.append_hdr(
+                            instance.entity,
+                            0..0,
+                            range.start as usize..range.end as usize,
+                        );
+                        mesh.ranges.push(range);
+                    }
+                }
+                Ok(())
+            })?;
+        }
         if let Some(decals) = &mut self.decals {
             decals.update(runtime, project, self.terrain.as_ref(), &mesh.materials);
             decals.append(
@@ -170,6 +199,7 @@ impl SceneRenderer {
         if let Some(particles) = &mut self.particles {
             particles.append_hdr((runtime, &self.entity_skins.events), time, camera, mesh);
         }
+        let outline_start = mesh.vertices.len();
         gameplay_draw::append_guides(
             character,
             navigation,
@@ -184,18 +214,46 @@ impl SceneRenderer {
         } else {
             mesh.vertices.len()
         };
+        let outline_count = if self.surfaces.has_outlines() {
+            runtime.with_render_world(|world| {
+                self.surfaces.insert_outlines(
+                    project,
+                    (runtime, world.instances()),
+                    (camera, extent),
+                    None,
+                    (&mut mesh.vertices, &mut mesh.ranges, outline_start),
+                    |instance, outline, vertices| {
+                        skinning::outline::append(
+                            &mut self.entity_skins,
+                            instance,
+                            (world.sample_seconds(), elapsed.as_secs_f64(), character),
+                            (camera, extent),
+                            outline,
+                            vertices,
+                        )
+                    },
+                )
+            })?
+        } else {
+            0
+        } as u32;
         ensure!(
             mesh.vertices.len() <= MAX_VERTICES,
             "entity HDR scene exceeds the vertex submission limit"
         );
         let mut frame =
             SceneFrame::from_lighting(scene, lighting, camera, elapsed, &mut self.draws);
+        frame.entity_sprites = &self.surfaces.sprites;
+        frame.terrain = self
+            .terrain
+            .as_ref()
+            .and_then(crate::terrain::TerrainMesh::surface);
         frame.decal_textures = self
             .decals
             .as_deref()
             .map_or(&[], super::DecalScene::textures);
-        frame.guide_end = Some(guide_end);
-        frame.textured_start = textured_start as u32;
+        frame.guide_end = Some(guide_end + outline_count);
+        frame.textured_start = textured_start as u32 + outline_count;
         frame.font_blend = scene.uses_shaped_ui_font();
         frame.font_effects = self
             .runtime_ui

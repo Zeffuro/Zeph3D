@@ -43,8 +43,11 @@ fn native_bloom_filters_hdr_and_skips_inactive_frames_after_reuse() -> Result<()
                 local_shadows: Default::default(),
                 sky_matrix: Default::default(),
                 environment_irradiance: Default::default(),
+                grade_ranges: Default::default(),
             },
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

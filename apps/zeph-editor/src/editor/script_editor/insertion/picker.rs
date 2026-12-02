@@ -18,7 +18,7 @@ const PROPERTY: Entry = Entry {
     keywords: "setting default slider entity field",
 };
 
-const RUST: [Entry; 9] = [
+const RUST: [Entry; 12] = [
     PROPERTY,
     Entry {
         action: Action::RustUpdate,
@@ -49,6 +49,24 @@ const RUST: [Entry; 9] = [
         label: "Input actions",
         detail: "Read a player’s held, pressed and released states by action name.",
         keywords: "keyboard mouse controller gamepad touch binding input::action signal_beacon",
+    },
+    Entry {
+        action: Action::RustOutline,
+        label: "Outline settings",
+        detail: "Read and change the attached entity’s Outline during fixed update.",
+        keywords: "outline::get outline::set color width stroke pixelated hover",
+    },
+    Entry {
+        action: Action::RustEntityProperties,
+        label: "Entity properties",
+        detail: "Use props::get and props::set for declared script fields. Use entity_properties for component fields.",
+        keywords: "runtime settings inspector props::get props::set entity_properties::get entity_properties::set transform rotation scale",
+    },
+    Entry {
+        action: Action::RustEntityReferences,
+        label: "Entity references",
+        detail: "Use entities::get to access entities assigned to Inspector properties.",
+        keywords: "assigned target entity field entities::get move translation rotation scale outline",
     },
     Entry {
         action: Action::RustGameplay,
@@ -328,6 +346,9 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert!(result[0].action == Action::RustInputActions);
         assert!(matching(false, "keyboard").is_empty());
+        let result = matching(true, "outline pixelated");
+        assert_eq!(result.len(), 1);
+        assert!(result[0].action == Action::RustOutline);
         assert_eq!(matching(false, "  fixed  update  ").len(), 2);
         assert_eq!(matching(true, "").len(), RUST.len());
         assert_eq!(matching(false, "").len(), LUAU.len());

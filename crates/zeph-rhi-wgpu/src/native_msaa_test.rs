@@ -55,6 +55,8 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };
@@ -145,6 +147,7 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
                 local_shadows: Default::default(),
                 sky_matrix: Default::default(),
                 environment_irradiance: Default::default(),
+                grade_ranges: Default::default(),
             },
         }),
         ..empty

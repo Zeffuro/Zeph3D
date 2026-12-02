@@ -6,7 +6,7 @@ use crate::editor::ui_authoring::WidgetSelection;
 
 #[derive(Clone, Copy)]
 pub(super) enum Availability {
-    Project,
+    Scenes,
     Designer,
     Choose,
     Open,
@@ -16,14 +16,14 @@ pub(super) enum Availability {
 impl Availability {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Project => "Open Project",
+            Self::Scenes => "Open Scenes",
             Self::Designer => "Open UI Design",
             _ => "Open Gameplay text",
         }
     }
 
     pub(super) fn can_open(self) -> bool {
-        matches!(self, Self::Project | Self::Designer | Self::Open)
+        matches!(self, Self::Scenes | Self::Designer | Self::Open)
     }
 }
 
@@ -50,7 +50,7 @@ impl Choice {
         if scene_entities(&editor.session, &editor.selected).is_none() {
             self.selection = None;
             ui.weak("Open an editable 3D entity scene to bind a HUD label.");
-            return Availability::Project;
+            return Availability::Scenes;
         }
         let Some((document, labels)) = editor.workflow_gameplay_labels() else {
             self.selection = None;

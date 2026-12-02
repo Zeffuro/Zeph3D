@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn shared_gameplay_graph_inspector_commands_dispatch_through_editor_actions() -> Result<()> {
+    let project: &[u8] = br#"{
+        "version":1,"title":"Relays","default_scene":"room",
+        "scenes":[{"id":"room","title":"Room","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[{"id":"relay","name":"Relay",
+                "components":[{"type":"zeph/behavior-state-machine","version":1,
+                    "fields":{"initial":"Ready","states":[{"name":"Ready"}]}}]}]}}]
+    }"#;
+    let session = zeph_render::editing::EditSession::read_manifest(project)?;
+    let mut editor = Editor::from_session(session, Path::new("."), None);
+    let id = zeph_asset::AssetId::parse("behavior-graph/relay")?;
+    editor.execute(EditCommand::ShareBehaviorGraph {
+        scene: "room".into(),
+        entity: "relay".into(),
+        id: id.clone(),
+    });
+    assert_eq!(
+        editor.session.project().behavior_graphs()[&id].initial,
+        "Ready"
+    );
+    editor.execute(EditCommand::SetBehaviorGraph {
+        id: id.clone(),
+        graph: Box::default(),
+    });
+    assert_eq!(
+        editor.session.project().behavior_graphs()[&id].initial,
+        "State 1"
+    );
+    editor.invoke_action(UNDO, None)?;
+    assert_eq!(
+        editor.session.project().behavior_graphs()[&id].initial,
+        "Ready"
+    );
+    Ok(())
+}
+
+#[test]
 fn indexed_material_history_rebuilds_preview_at_current_tick() -> Result<()> {
     use super::super::PreviewRestart;
     use zeph_render::editing::EditSession;

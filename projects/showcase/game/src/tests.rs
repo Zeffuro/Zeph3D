@@ -9,6 +9,9 @@ use zeph_render::{
 
 use super::*;
 
+#[cfg(any(feature = "luau", feature = "wasm"))]
+mod patrol_scripts;
+
 const SAMPLE: &[u8] = include_bytes!("../../patrol.project.json");
 
 #[test]
@@ -169,9 +172,14 @@ fn inspect(renderer: &SceneRenderer, id: &str) -> Result<Value> {
 fn game_owned_component_rejects_forced_static_indexing() -> Result<()> {
     register()?;
     let mut sample: Value = serde_json::from_slice(SAMPLE)?;
-    sample["scenes"][0]["hdr"] = json!({});
     sample["scenes"][0]["source_mesh_coordinates"] = json!(true);
-    let error = Project::read_manifest(serde_json::to_vec(&sample)?.as_slice()).unwrap_err();
-    assert!(format!("{error:#}").contains("indexed HDR entity scene"));
+    for hdr in [Value::Null, json!({})] {
+        sample["scenes"][0]["hdr"] = hdr;
+        let error = Project::read_manifest(serde_json::to_vec(&sample)?.as_slice()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("indexed entity scene"),
+            "{error:#}"
+        );
+    }
     Ok(())
 }

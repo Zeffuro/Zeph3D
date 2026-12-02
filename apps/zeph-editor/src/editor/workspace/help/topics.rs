@@ -1,7 +1,7 @@
-use super::{DOCUMENTATION_URL, Destination, Panel, matches_words};
+use super::{DOCUMENTATION_URL, Destination, Panel, StateMachine, matches_words};
 use crate::editor::{
     actions::{FRAME_SELECTION, PLAY_START, RUN_CURRENT_SCENE, TEST_UI},
-    character::SET_CHARACTER,
+    character::{MAKE_FINISH_MARKER, SET_CHARACTER},
     lighting::SET_ENTITY_HDR,
     particles::SET_PARTICLE_EMITTER,
     terrain::SET_TERRAIN,
@@ -107,6 +107,11 @@ pub(super) const TOPICS: &[Topic] = &[
     )
     .actions(&["create_entity"]),
     Topic::new(
+        "Make a 3D prop fall",
+        "falling float floats floating gravity crate physics rigid body collider drop",
+        Some(Destination::AddRigidBody3d),
+    ),
+    Topic::new(
         "Navigate and edit the viewport",
         "orbit camera fly pan zoom move rotate scale gizmo",
         Some(Destination::Panel(Panel::Viewport)),
@@ -119,7 +124,7 @@ pub(super) const TOPICS: &[Topic] = &[
     ),
     Topic::new(
         "Keep a Follow camera clear of walls",
-        "camera collision obstacle shoulder spring arm probe occlusion",
+        "camera collision collider layers obstacle shoulder spring arm probe occlusion",
         Some(Destination::Panel(Panel::Inspector)),
     ),
     Topic::new(
@@ -153,6 +158,12 @@ pub(super) const TOPICS: &[Topic] = &[
     )
     .actions(&[SET_ENTITY_HDR, SET_TERRAIN]),
     Topic::new(
+        "Paint a terrain path",
+        "brush layer ground color surface dirt erase opacity",
+        Some(Destination::Panel(Panel::Viewport)),
+    )
+    .manual_section("editor.html#paint-a-terrain-path"),
+    Topic::new(
         "Build a title screen, menu, or HUD",
         "ui interface fullscreen full screen pause settings buttons pages overlay",
         Some(Destination::RuntimeUi),
@@ -179,6 +190,42 @@ pub(super) const TOPICS: &[Topic] = &[
         Some(Destination::Panel(Panel::SceneSettings)),
     )
     .actions(&[SET_CHARACTER, PLAY_START]),
+    Topic::new(
+        "Make a finish marker",
+        "goal objective sensor finish status restart 2d 3d",
+        Some(Destination::Panel(Panel::Inspector)),
+    )
+    .actions(&[MAKE_FINISH_MARKER])
+    .manual_section("gameplay.html#make-a-finish-marker"),
+    Topic::new(
+        "Jump",
+        "optional jumping disable enable no jump space character controller grounded",
+        Some(Destination::Panel(Panel::Inspector)),
+    )
+    .manual_section("editor.html#compose-a-controllable-character"),
+    Topic::new(
+        "Author a Gameplay State Machine",
+        "behavior states transition actions sensors timers variables prefab",
+        Some(Destination::AddStateMachine(StateMachine::Gameplay)),
+    )
+    .manual_section("gameplay.html#author-gameplay-states-in-the-inspector"),
+    Topic::new(
+        "Move a 3D actor from gameplay states",
+        "character motor 3d patrol direction box collider capsule xz sensor prefab",
+        Some(Destination::Panel(Panel::Inspector)),
+    )
+    .manual_section("gameplay.html#move-a-3d-actor-from-gameplay-states"),
+    Topic::new(
+        "Use player input in gameplay states",
+        "movement controls hold lock stop resume character motor 2d 3d",
+        Some(Destination::Panel(Panel::Inspector)),
+    ),
+    Topic::new(
+        "Author an Animation State Machine",
+        "animator visual states transitions clips sprite skinned prefab shared graph clip bindings",
+        Some(Destination::AddStateMachine(StateMachine::Animation)),
+    )
+    .manual_section("editor.html#author-animation-states"),
     Topic::new(
         "Make a button change a gameplay variable",
         "runtime ui menu action signal event press add integer toggle text",
@@ -234,6 +281,11 @@ pub(super) const TOPICS: &[Topic] = &[
         "release publish package build exe ship",
         Some(Destination::Panel(Panel::Export)),
     ),
+    Topic::new(
+        "Play and edit Paper Grove Trail",
+        "example starter 2.5d 2d 3d mixed sprites billboard paper mario trees face camera upright",
+        Some(Destination::PaperGroveProject),
+    ),
 ];
 
 #[cfg(test)]
@@ -249,4 +301,49 @@ fn workflow_metadata_uses_existing_editor_actions_and_unique_manual_sections() {
             assert!(action_label(id).is_some(), "{}: {id}", topic.title);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn character_jump_and_state_machine_workflows_are_searchable() {
+    use super::Entry;
+
+    let matches = |query| {
+        let mut results = TOPICS
+            .iter()
+            .filter(|topic| topic.matches(query))
+            .collect::<Vec<_>>();
+        results.sort_by_key(|topic| !Entry::Workflow(topic).is_exact(query));
+        results
+    };
+    assert_eq!(matches("jump")[0].title, "Jump");
+    let inspector = Destination::Panel(Panel::Inspector);
+    for (query, expected, destination) in [
+        ("disable jumping", "Jump", inspector),
+        (
+            "gameplay state machine",
+            "Author a Gameplay State Machine",
+            Destination::AddStateMachine(StateMachine::Gameplay),
+        ),
+        (
+            "3d motor",
+            "Move a 3D actor from gameplay states",
+            inspector,
+        ),
+        (
+            "player input",
+            "Use player input in gameplay states",
+            inspector,
+        ),
+        (
+            "animation state machine",
+            "Author an Animation State Machine",
+            Destination::AddStateMachine(StateMachine::Animation),
+        ),
+    ] {
+        let results = matches(query);
+        assert_eq!(results[0].title, expected);
+        assert_eq!(results[0].destination, Some(destination));
+    }
+    assert_eq!(matches("state machine").len(), 4);
 }

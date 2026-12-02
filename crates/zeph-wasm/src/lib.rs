@@ -5,15 +5,20 @@ use wasmtime::{
     Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
 };
 use zeph_asset::MAX_WASM_PLUGIN_BYTES;
+use zeph_gameplay::script_properties::Instance as DeclaredProperties;
 use zeph_gameplay::{
-    GameplayCatalog, GameplayValue, UiActivation, UiWidgetPatches, UiWidgetStates,
+    GameplayCatalog, GameplayValue, OutlineStyle, UiActivation, UiWidgetPatches, UiWidgetStates,
+    properties::{EntityProperties, ReferenceFrame},
 };
 use zeph_input::InputFrame;
 
 mod catalog;
+mod entity_properties;
+mod entity_references;
 mod gameplay;
 mod imports;
 mod input;
+mod outline;
 mod properties;
 mod ui_widgets;
 
@@ -85,6 +90,28 @@ impl PluginEngine {
         if uses_input {
             input::link(&mut linker)?;
         }
+        let uses_outline = module
+            .imports()
+            .any(|import| import.module() == outline::NAMESPACE);
+        if uses_outline {
+            outline::link(&mut linker)?;
+        }
+        let uses_entity_properties = module
+            .imports()
+            .any(|import| import.module() == entity_properties::NAMESPACE);
+        if uses_entity_properties {
+            entity_properties::link(&mut linker)?;
+        }
+        let mut reference_imports = module
+            .imports()
+            .filter(|import| import.module() == entity_references::NAMESPACE)
+            .peekable();
+        let uses_entity_references = reference_imports.peek().is_some();
+        let uses_native_component_fields =
+            reference_imports.any(|import| entity_references::is_native_import(import.name()));
+        if uses_entity_references {
+            entity_references::link(&mut linker, uses_native_component_fields)?;
+        }
         let uses_ui = module
             .imports()
             .any(|import| import.module() == ui_widgets::NAMESPACE);
@@ -103,6 +130,10 @@ impl PluginEngine {
             uses_gameplay,
             uses_catalog,
             uses_input,
+            uses_outline,
+            uses_entity_properties,
+            uses_entity_references,
+            uses_native_component_fields,
             uses_ui,
             uses_ui_events,
         })
@@ -114,6 +145,10 @@ pub struct PluginModule {
     uses_gameplay: bool,
     uses_catalog: bool,
     uses_input: bool,
+    uses_outline: bool,
+    uses_entity_properties: bool,
+    uses_entity_references: bool,
+    uses_native_component_fields: bool,
     uses_ui: bool,
     uses_ui_events: bool,
 }
@@ -136,9 +171,29 @@ impl PluginModule {
         capabilities: Capabilities,
         properties: Option<BTreeMap<String, PropertyValue>>,
     ) -> Result<Plugin> {
+        self.instantiate_inner(capabilities, properties, None)
+    }
+
+    pub fn instantiate_with_declared_properties(
+        &self,
+        capabilities: Capabilities,
+        declared: Option<DeclaredProperties>,
+    ) -> Result<Plugin> {
+        self.instantiate_inner(capabilities, None, declared)
+    }
+
+    fn instantiate_inner(
+        &self,
+        capabilities: Capabilities,
+        properties: Option<BTreeMap<String, PropertyValue>>,
+        declared: Option<DeclaredProperties>,
+    ) -> Result<Plugin> {
         if let Some(properties) = &properties {
             properties::validate(properties)?;
         }
+        let entity_references = self
+            .uses_entity_references
+            .then(|| ReferenceFrame::from_instance(declared.as_ref()));
         let mut store = Store::new(
             self.instance.module().engine(),
             Host {
@@ -152,12 +207,19 @@ impl PluginModule {
                     .build(),
                 capabilities,
                 properties,
+                declared,
                 actors: Vec::new(),
                 commands: Vec::new(),
                 scene_values: None,
                 catalog: None,
                 gameplay_writes: BTreeMap::new(),
                 input: None,
+                outline: None,
+                entity_properties: None,
+                entity_property_writes: entity_properties::Writes::default(),
+                entity_references,
+                native_reference_fields: Vec::new(),
+                legacy_outline_written: false,
                 ui_widgets: None,
                 ui_events: Vec::new(),
                 ui_writes: UiWidgetPatches::new(),
@@ -189,6 +251,9 @@ impl PluginModule {
             uses_gameplay: self.uses_gameplay,
             uses_catalog: self.uses_catalog,
             uses_input: self.uses_input,
+            uses_outline: self.uses_outline,
+            uses_entity_properties: self.uses_entity_properties,
+            uses_native_component_fields: self.uses_native_component_fields,
             uses_ui: self.uses_ui,
             uses_ui_events: self.uses_ui_events,
             faulted: false,
@@ -202,9 +267,22 @@ pub struct Plugin {
     uses_gameplay: bool,
     uses_catalog: bool,
     uses_input: bool,
+    uses_outline: bool,
+    uses_entity_properties: bool,
+    uses_native_component_fields: bool,
     uses_ui: bool,
     uses_ui_events: bool,
     faulted: bool,
+}
+
+#[derive(Default)]
+pub struct SceneStep<'a> {
+    pub values: Option<&'a mut BTreeMap<String, GameplayValue>>,
+    pub ui: Option<&'a mut UiWidgetStates>,
+    pub events: &'a [UiActivation],
+    pub input: Option<&'a mut InputFrame>,
+    pub outline: Option<&'a mut OutlineStyle>,
+    pub entity_properties: Option<&'a mut EntityProperties>,
 }
 
 impl Plugin {
@@ -223,9 +301,44 @@ impl Plugin {
         engine.compile(bytes)?.instantiate(capabilities)
     }
 
+    pub fn uses_outline(&self) -> bool {
+        self.uses_outline
+    }
+
+    pub fn uses_entity_properties(&self) -> bool {
+        self.uses_entity_properties
+    }
+
+    pub fn uses_entity_references(&self) -> bool {
+        self.store.data().entity_references.is_some()
+    }
+
+    pub fn uses_native_component_fields(&self) -> bool {
+        self.uses_native_component_fields
+    }
+
+    pub fn with_entity_references<R>(&mut self, f: impl FnOnce(&mut ReferenceFrame) -> R) -> R {
+        match &mut self.store.data_mut().entity_references {
+            Some(frame) => f(frame),
+            None => f(&mut ReferenceFrame::default()),
+        }
+    }
+
+    pub fn finish_declared_properties(&mut self, commit: bool) {
+        let host = self.store.data_mut();
+        if self.uses_entity_properties
+            && let Some(properties) = &mut host.declared
+        {
+            properties.finish(commit);
+        }
+        if !commit && let Some(references) = &mut host.entity_references {
+            references.discard();
+        }
+    }
+
     pub fn step(&mut self, tick: u64, actors: &[Actor]) -> Result<&[Command]> {
         Ok(&self
-            .step_inner(tick, actors, None, None, &[], None)?
+            .step_inner(tick, actors, SceneStep::default())?
             .commands)
     }
 
@@ -235,7 +348,11 @@ impl Plugin {
         actors: &[Actor],
         values: &mut BTreeMap<String, GameplayValue>,
     ) -> Result<(&[Command], BTreeMap<String, GameplayValue>)> {
-        let host = self.step_inner(tick, actors, Some(values), None, &[], None)?;
+        let scene = SceneStep {
+            values: Some(values),
+            ..Default::default()
+        };
+        let host = self.step_inner(tick, actors, scene)?;
         Ok((&host.commands, std::mem::take(&mut host.gameplay_writes)))
     }
 
@@ -269,7 +386,27 @@ impl Plugin {
         events: &[UiActivation],
         input: Option<&mut InputFrame>,
     ) -> Result<(&[Command], BTreeMap<String, GameplayValue>, UiWidgetPatches)> {
-        let host = self.step_inner(tick, actors, Some(values), Some(ui), events, input)?;
+        self.step_with_scene(
+            tick,
+            actors,
+            SceneStep {
+                values: Some(values),
+                ui: Some(ui),
+                events,
+                input,
+                outline: None,
+                entity_properties: None,
+            },
+        )
+    }
+
+    pub fn step_with_scene(
+        &mut self,
+        tick: u64,
+        actors: &[Actor],
+        scene: SceneStep<'_>,
+    ) -> Result<(&[Command], BTreeMap<String, GameplayValue>, UiWidgetPatches)> {
+        let host = self.step_inner(tick, actors, scene)?;
         Ok((
             &host.commands,
             std::mem::take(&mut host.gameplay_writes),
@@ -281,13 +418,21 @@ impl Plugin {
         &mut self,
         tick: u64,
         actors: &[Actor],
-        mut values: Option<&mut BTreeMap<String, GameplayValue>>,
-        mut ui: Option<&mut UiWidgetStates>,
-        events: &[UiActivation],
-        mut input: Option<&mut InputFrame>,
+        SceneStep {
+            mut values,
+            mut ui,
+            events,
+            mut input,
+            outline,
+            entity_properties,
+        }: SceneStep<'_>,
     ) -> Result<&mut Host> {
         ensure!(!self.faulted, "Wasm plugin instance faulted");
         ensure!(actors.len() <= MAX_ACTORS, "too many Wasm plugin actors");
+        ensure!(
+            !self.uses_entity_properties || entity_properties.is_none() || actors.len() == 1,
+            "Wasm entity properties need exactly one attached actor"
+        );
         let tick = i64::try_from(tick).context("Wasm plugin tick exceeds ABI range")?;
         for (index, actor) in actors.iter().enumerate() {
             ensure!(
@@ -311,6 +456,17 @@ impl Plugin {
         if self.uses_input {
             host.input = input.as_deref_mut().map(std::mem::take);
         }
+        if self.uses_outline {
+            host.outline = outline.as_deref().copied();
+            host.legacy_outline_written = false;
+        }
+        if self.uses_entity_properties {
+            host.entity_properties = entity_properties.as_deref().copied();
+            host.entity_property_writes = entity_properties::Writes::default();
+            if let Some(properties) = &mut host.declared {
+                properties.finish(false);
+            }
+        }
         if self.uses_ui {
             host.ui_widgets = ui.as_deref_mut().map(std::mem::take);
         }
@@ -321,6 +477,8 @@ impl Plugin {
         let result = self.update.call(&mut self.store, tick);
         let host = self.store.data_mut();
         host.updating = false;
+        let staged_outline = host.outline.take();
+        let staged_entity_properties = host.entity_properties.take();
         host.actors.clear();
         host.ui_events.clear();
         if let Some(scene_values) = host.scene_values.take() {
@@ -333,12 +491,26 @@ impl Plugin {
             *ui.expect("UI widget storage was moved into the host") = widgets;
         }
         if let Err(error) = result {
+            if let Some(references) = &mut host.entity_references {
+                references.discard();
+            }
+            if self.uses_entity_properties
+                && let Some(properties) = &mut host.declared
+            {
+                properties.finish(false);
+            }
             host.commands.clear();
             host.gameplay_writes.clear();
             host.ui_writes.clear();
             // A trapped guest may have changed its own memory or globals.
             self.faulted = true;
             return Err(guest_error("update Wasm plugin", error));
+        }
+        if let Some(style) = staged_outline {
+            *outline.expect("outline was copied into the host") = style;
+        }
+        if let Some(properties) = staged_entity_properties {
+            *entity_properties.expect("entity properties were copied into the host") = properties;
         }
         Ok(host)
     }
@@ -348,12 +520,19 @@ struct Host {
     limits: StoreLimits,
     capabilities: Capabilities,
     properties: Option<BTreeMap<String, PropertyValue>>,
+    declared: Option<DeclaredProperties>,
     actors: Vec<Actor>,
     commands: Vec<Command>,
     scene_values: Option<BTreeMap<String, GameplayValue>>,
     catalog: Option<GameplayCatalog>,
     gameplay_writes: BTreeMap<String, GameplayValue>,
     input: Option<InputFrame>,
+    outline: Option<OutlineStyle>,
+    entity_properties: Option<EntityProperties>,
+    entity_property_writes: entity_properties::Writes,
+    entity_references: Option<ReferenceFrame>,
+    native_reference_fields: Vec<(usize, usize)>,
+    legacy_outline_written: bool,
     ui_widgets: Option<UiWidgetStates>,
     ui_events: Vec<UiActivation>,
     ui_writes: UiWidgetPatches,

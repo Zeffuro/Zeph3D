@@ -81,6 +81,8 @@ fn native_anisotropy_preserves_detail_across_a_narrow_footprint() -> Result<()> 
                 }),
             }],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         })

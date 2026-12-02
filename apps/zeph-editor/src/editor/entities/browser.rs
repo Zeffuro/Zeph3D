@@ -6,7 +6,7 @@ use zeph_render::editing::{EditCommand, ReparentMode};
 use zeph_render::{EntityEditorState, EntityScene};
 
 use super::EntityEditor;
-use super::creation::{Availability, Preset};
+use super::creation::{Availability, CatalogChoice, Preset};
 
 mod pointer;
 pub(in crate::editor) use pointer::DraggedEntity;
@@ -27,7 +27,7 @@ enum RowAction {
     Toggle(usize),
     AddChild {
         parent: String,
-        preset: Preset,
+        choice: CatalogChoice,
     },
     BeginRename(String),
     Duplicate(String),
@@ -70,6 +70,7 @@ pub(in crate::editor) enum HierarchyAction {
     SavePrefab(String),
     PasteAtRoot,
     SceneSettings,
+    OpenAssets,
     SelectionChanged,
     CreateUiDocument,
     AttachScript { entity: String, asset: AssetId },
@@ -85,6 +86,13 @@ pub(in crate::editor) struct HierarchyOptions<'a> {
 impl HierarchyAction {
     fn edit(command: EditCommand) -> Self {
         Self::Edit(Box::new(command))
+    }
+
+    fn from_catalog(choice: CatalogChoice, parent: Option<String>) -> Self {
+        match choice {
+            CatalogChoice::Create(preset) => Self::Create(preset, parent),
+            CatalogChoice::OpenAssets => Self::OpenAssets,
+        }
     }
 }
 
@@ -189,13 +197,13 @@ impl EntityEditor {
         ui: &mut egui::Ui,
         scene_id: &str,
         scene: &EntityScene,
-        availability: Availability,
+        availability: Availability<'_>,
     ) -> Option<HierarchyAction> {
         self.browser_with_widgets(
             ui,
             scene_id,
             scene,
-            availability,
+            Some(availability),
             None,
             HierarchyOptions::default(),
         )
@@ -206,7 +214,7 @@ impl EntityEditor {
         ui: &mut egui::Ui,
         scene_id: &str,
         scene: &EntityScene,
-        availability: Availability,
+        availability: Option<Availability<'_>>,
         mut widgets: Option<crate::editor::ui_authoring::HierarchyWidgets<'_>>,
         options: HierarchyOptions<'_>,
     ) -> Option<HierarchyAction> {
@@ -216,9 +224,11 @@ impl EntityEditor {
         }
         self.hierarchy_focus = None;
         self.ensure_scene(scene_id, scene);
-        let mut pointer = PointerFrame::read(ui, self.hierarchy_drag.take(), &self.tree.drag_scope);
+        let drag = self.hierarchy_drag.take();
+        let mut pointer =
+            availability.and_then(|_| PointerFrame::read(ui, drag, &self.tree.drag_scope));
         let mut paste_at_root = false;
-        let (create, scene_settings, ui_action, reveal_widget) = ui
+        let controls = availability.map(|availability| ui
             .horizontal_wrapped(|ui| {
                 let root = ui
                     .push_id(("hierarchy-root", scene_id), |ui| ui.button("Add root"))
@@ -269,12 +279,13 @@ impl EntityEditor {
                 });
                 (root_choice.or(child_choice), settings, ui_action, reveal && widget_selected)
             })
-            .inner;
+            .inner);
+        let (create, scene_settings, ui_action, reveal_widget) = controls.unwrap_or_default();
         if paste_at_root {
             return Some(HierarchyAction::PasteAtRoot);
         }
-        if let Some((preset, parent)) = create {
-            return Some(HierarchyAction::Create(preset, parent));
+        if let Some((choice, parent)) = create {
+            return Some(HierarchyAction::from_catalog(choice, parent));
         }
         if ui_action.is_some() {
             return ui_action;
@@ -375,7 +386,7 @@ impl EntityEditor {
         self.hierarchy_focus = ui.is_enabled().then_some(focus.id);
         let navigation = focus
             .has_focus()
-            .then(|| self.navigate(ui, &focus, scene, widgets.as_ref()))
+            .then(|| self.navigate(ui, &focus, scene, availability.and(widgets.as_ref())))
             .flatten();
         let selection_changed = matches!(navigation, Some(Navigation::Entity));
         let widget_navigation = match navigation {
@@ -393,7 +404,10 @@ impl EntityEditor {
             .map(|index| entity_rows + index)
             .or_else(|| self.reveal.take().and_then(|id| self.tree.row_index(&id)));
         let row_height = hierarchy_row_height(ui);
-        let mut rename = self.rename.take().filter(|_| ui.is_enabled());
+        let mut rename = self
+            .rename
+            .take()
+            .filter(|_| availability.is_some() && ui.is_enabled());
         // Keep the scrollbar hit area clear of the row controls.
         ui.spacing_mut().scroll.floating = false;
         let mut scroll = egui::ScrollArea::vertical()
@@ -429,7 +443,11 @@ impl EntityEditor {
                         action = Some(event);
                     }
                 } else if let Some(widgets) = &widgets {
-                    widget_action = widgets.show_row(ui, index - entity_rows).or(widget_action);
+                    if availability.is_some() {
+                        widget_action = widgets.show_row(ui, index - entity_rows).or(widget_action);
+                    } else {
+                        ui.add_enabled_ui(false, |ui| widgets.show_row(ui, index - entity_rows));
+                    }
                 }
             }
             #[cfg(test)]
@@ -480,8 +498,8 @@ impl EntityEditor {
             match action {
                 RowAction::Select(_) | RowAction::BeginRename(_) | RowAction::EndRename => {}
                 RowAction::Toggle(node) => self.tree.toggle(node),
-                RowAction::AddChild { parent, preset } => {
-                    return Some(HierarchyAction::Create(preset, Some(parent)));
+                RowAction::AddChild { parent, choice } => {
+                    return Some(HierarchyAction::from_catalog(choice, Some(parent)));
                 }
                 RowAction::Rename { entity, name } => {
                     return Some(HierarchyAction::edit(EditCommand::RenameEntity {
@@ -547,9 +565,10 @@ impl EntityEditor {
         ui: &egui::Ui,
         bounds: egui::Rect,
         scene: &str,
-        availability: Availability,
+        availability: Option<Availability<'_>>,
         widgets: Option<&crate::editor::ui_authoring::HierarchyWidgets<'_>>,
     ) -> Option<HierarchyAction> {
+        let availability = availability?;
         let bounds = bounds.intersect(ui.clip_rect());
         if !bounds.is_positive() {
             return None;
@@ -563,7 +582,7 @@ impl EntityEditor {
             return self
                 .creation_catalog
                 .context_menu(&surface, availability)
-                .map(|preset| HierarchyAction::Create(preset, None));
+                .map(|choice| HierarchyAction::from_catalog(choice, None));
         };
         let opening = surface.secondary_clicked();
         let mode = surface.id.with("create-widget");
@@ -584,7 +603,7 @@ impl EntityEditor {
                 } else {
                     self.creation_catalog
                         .search(ui, opening || prior, availability)
-                        .map(|preset| HierarchyAction::Create(preset, None))
+                        .map(|choice| HierarchyAction::from_catalog(choice, None))
                 }
             })
             .and_then(|popup| popup.inner)

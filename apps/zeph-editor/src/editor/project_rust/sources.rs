@@ -11,7 +11,7 @@ use zeph_asset::AssetId;
 use super::source_path;
 
 mod creation;
-pub(in crate::editor) use creation::{create_module, lock_entry, module_name};
+pub(in crate::editor) use creation::{create_module_with_source, lock_entry, module_name};
 
 const MAX_NESTED_DIRECTORIES: usize = 12;
 const MAX_SOURCES: usize = 256;

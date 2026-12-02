@@ -75,7 +75,7 @@ impl Radiance2d {
             let attributes = mesh_attributes();
             let input = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&bindings[..1])
-                .vertex_attribute_descriptions(&attributes[..3]);
+                .vertex_attribute_descriptions(&attributes[..5]);
             let pipeline = Pipeline::new(
                 gpu.clone(),
                 &[texture_layout, self.layouts[1].handle],

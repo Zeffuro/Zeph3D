@@ -10,7 +10,10 @@ const SIDES: usize = 24;
 
 impl Editor {
     pub(in crate::editor) fn entity_guide_requested(&self) -> bool {
-        self.camera_guide_requested() || self.light_guide_selection().is_some()
+        self.camera_guide_requested()
+            || self.light_guide_selection().is_some()
+            || self.character_guide_selection().is_some()
+            || self.selected_collider_2d().is_some()
     }
 
     fn light_guide_selection(&self) -> Option<&str> {

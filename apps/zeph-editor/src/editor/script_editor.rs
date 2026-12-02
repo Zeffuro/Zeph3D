@@ -18,12 +18,16 @@ mod insertion;
 pub(super) use insertion::rust_property_reader;
 mod definition;
 mod files;
+pub(super) use files::Kind as SourceKind;
 mod language;
 #[cfg(feature = "wasm")]
 mod module_creation;
 mod reference;
+mod snippets;
+mod source_import;
 mod toolbar;
 mod workspace;
+use zeph_render::editing::EditSession;
 
 #[cfg(test)]
 mod tests;
@@ -38,14 +42,19 @@ pub(super) struct ScriptEditor {
     hide_sidebar: bool,
     show_outline: bool,
     reference: Option<reference::Reference>,
+    snippets: snippets::PersonalSnippets,
     pending: Option<(usize, FileAction)>,
     files: files::Catalog,
     language: language::Language,
     rust_language: language::Language,
+    shader_language: language::Language,
+    shader_changed: bool,
     rust_overlays_changed: bool,
     error: Option<String>,
     #[cfg(feature = "wasm")]
     new_module: Option<module_creation::Dialog>,
+    #[cfg(feature = "wasm")]
+    rust_imports: std::collections::VecDeque<source_import::Dialog>,
     #[cfg(any(feature = "luau", feature = "wasm"))]
     insertion: Option<insertion::Dialog>,
 }
@@ -78,6 +87,7 @@ struct ScriptDocument {
     path: PathBuf,
     text: String,
     saved: String,
+    save_error: Option<String>,
     revision: u64,
     #[cfg(feature = "luau")]
     syntax_error: Option<String>,
@@ -107,6 +117,7 @@ impl ScriptDocument {
             #[cfg(feature = "luau")]
             syntax_edited_at: None,
             saved: text.clone(),
+            save_error: None,
             text,
             revision: NEXT_BUFFER.fetch_add(1, Ordering::Relaxed),
         })
@@ -148,7 +159,7 @@ impl ScriptDocument {
     }
 
     fn rust_crate_dir(&self) -> Option<&Path> {
-        (!self.is_luau())
+        (files::Kind::of(&self.id) == files::Kind::Rust)
             .then(|| {
                 self.module
                     .as_deref()
@@ -164,9 +175,12 @@ impl ScriptDocument {
         )
     }
 
-    fn save(&mut self, assets: &mut AssetBrowser) -> Result<()> {
+    fn save(&mut self, assets: &mut AssetBrowser, session: &mut EditSession) -> Result<()> {
         if self.is_dirty() {
             match self.module.as_deref() {
+                None if files::Kind::of(&self.id) == files::Kind::Wgsl => {
+                    assets.save_shader(session, &self.id, &self.path, &self.saved, &self.text)?;
+                }
                 #[cfg(feature = "wasm")]
                 Some(module) => {
                     assets.save_rust_module(
@@ -193,6 +207,12 @@ impl ScriptEditor {
         Ok(())
     }
 
+    pub(super) fn reveal_created_file(&mut self) {
+        self.hide_sidebar = false;
+        self.show_outline = false;
+        self.filter.clear();
+    }
+
     pub(super) fn open_search_hit(
         &mut self,
         assets: &AssetBrowser,
@@ -207,6 +227,8 @@ impl ScriptEditor {
             ensure!(
                 if open.is_luau() {
                     self.language.jump_to_line(open, line)
+                } else if files::Kind::of(&open.id) == files::Kind::Wgsl {
+                    self.shader_language.jump_to_line(open, line)
                 } else {
                     self.rust_language.jump_to_line(open, line)
                 },
@@ -279,6 +301,7 @@ impl ScriptEditor {
     fn activate(&mut self, index: Option<usize>) {
         if self.active != index {
             self.active = index;
+            self.error = None;
             self.focus_source = index.is_some();
             self.language.invalidate(true);
             self.rust_language.invalidate(true);
@@ -294,29 +317,46 @@ impl ScriptEditor {
         self.documents.iter().any(ScriptDocument::is_dirty)
     }
 
-    fn save(&mut self, assets: &mut AssetBrowser, index: usize) -> Result<()> {
-        self.documents[index].save(assets)?;
+    fn save(
+        &mut self,
+        assets: &mut AssetBrowser,
+        session: &mut EditSession,
+        index: usize,
+    ) -> Result<()> {
+        let doc = &mut self.documents[index];
+        let shader_changed = doc.is_dirty() && files::Kind::of(&doc.id) == files::Kind::Wgsl;
+        if let Err(error) = doc.save(assets, session) {
+            doc.save_error = Some(format!("{error:#}"));
+            return Err(error);
+        }
+        doc.save_error = None;
+        self.shader_changed |= shader_changed;
         self.rust_overlays_changed = true;
         self.error = None;
         Ok(())
     }
 
     #[cfg(feature = "wasm")]
-    pub(super) fn save_crate(&mut self, assets: &mut AssetBrowser, id: &AssetId) -> Result<()> {
+    pub(super) fn save_crate(
+        &mut self,
+        assets: &mut AssetBrowser,
+        session: &mut EditSession,
+        id: &AssetId,
+    ) -> Result<()> {
         for index in 0..self.documents.len() {
             if self.documents[index].id == *id {
-                self.save(assets, index)?;
+                self.save(assets, session, index)?;
             }
         }
         Ok(())
     }
 
-    fn save_all(&mut self, assets: &mut AssetBrowser) -> Result<()> {
+    fn save_all(&mut self, assets: &mut AssetBrowser, session: &mut EditSession) -> Result<()> {
         let mut errors = Vec::new();
         self.rust_overlays_changed = true;
-        for document in &mut self.documents {
-            if let Err(error) = document.save(assets) {
-                errors.push(format!("{}: {error:#}", document.title()));
+        for index in 0..self.documents.len() {
+            if let Err(error) = self.save(assets, session, index) {
+                errors.push(format!("{}: {error:#}", self.documents[index].title()));
             }
         }
         if !errors.is_empty() {
@@ -329,6 +369,7 @@ impl ScriptEditor {
     fn apply_file_action(
         &mut self,
         assets: &AssetBrowser,
+        session: &mut EditSession,
         index: usize,
         action: FileAction,
     ) -> Result<()> {
@@ -340,8 +381,15 @@ impl ScriptEditor {
         match action {
             FileAction::Reload => {
                 let document = &self.documents[index];
-                self.documents[index] =
+                let mut fresh =
                     ScriptDocument::load(assets, document.id.clone(), document.module.clone())?;
+                if files::Kind::of(&document.id) == files::Kind::Wgsl {
+                    match session.load_project_shader(assets.source_project_root(), &document.id) {
+                        Ok(()) => self.shader_changed = true,
+                        Err(error) => fresh.save_error = Some(format!("{error:#}")),
+                    }
+                }
+                self.documents[index] = fresh;
                 if self.active == Some(index) {
                     self.focus_source = true;
                     self.language.invalidate(true);
@@ -374,10 +422,16 @@ impl ScriptEditor {
         Ok(())
     }
 
-    fn request_file_action(&mut self, assets: &AssetBrowser, index: usize, action: FileAction) {
+    fn request_file_action(
+        &mut self,
+        assets: &AssetBrowser,
+        session: &mut EditSession,
+        index: usize,
+        action: FileAction,
+    ) {
         if self.documents[index].is_dirty() {
             self.pending = Some((index, action));
-        } else if let Err(error) = self.apply_file_action(assets, index, action) {
+        } else if let Err(error) = self.apply_file_action(assets, session, index, action) {
             self.error = Some(format!("Script file: {error:#}"));
         }
     }
@@ -385,10 +439,12 @@ impl ScriptEditor {
 
 impl Editor {
     pub(super) fn script_editor_panel(&mut self, ui: &mut egui::Ui) {
+        self.script_file_drop(ui);
         let preferences = self.extensions.current();
         for language in [
             &mut self.script_editor.language,
             &mut self.script_editor.rust_language,
+            &mut self.script_editor.shader_language,
         ] {
             language.set_diagnostic_idle(Duration::from_millis(
                 preferences.script_diagnostic_delay_ms.into(),
@@ -410,12 +466,13 @@ impl Editor {
             ),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
-            self.script_editor.show(ui, &mut self.assets, root);
+            self.script_editor
+                .show(ui, &mut self.assets, root, &mut self.session);
         });
         if let Some(index) = self.script_editor.active {
             let document = &self.script_editor.documents[index];
             let path = files::project_path(&document.path, root);
-            if cfg!(feature = "wasm") && !document.is_luau() {
+            if cfg!(feature = "wasm") && files::Kind::of(&document.id) == files::Kind::Rust {
                 #[cfg(feature = "wasm")]
                 self.rust_build_status(ui, &document.id.clone(), &path);
             } else {
@@ -425,9 +482,16 @@ impl Editor {
         }
         #[cfg(feature = "wasm")]
         self.show_new_rust_module(ui.ctx());
+        #[cfg(feature = "wasm")]
+        self.show_rust_file_import(ui.ctx());
+        self.preview_pending |= std::mem::take(&mut self.script_editor.shader_changed);
     }
 
     pub(super) fn save_script_edits(&mut self) -> Result<()> {
-        self.script_editor.save_all(&mut self.assets)
+        let result = self
+            .script_editor
+            .save_all(&mut self.assets, &mut self.session);
+        self.preview_pending |= std::mem::take(&mut self.script_editor.shader_changed);
+        result
     }
 }

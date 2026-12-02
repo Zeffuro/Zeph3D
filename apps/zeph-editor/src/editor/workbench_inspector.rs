@@ -1,6 +1,7 @@
 use std::{fmt::Debug, hash::Hash};
 
 use eframe::egui::{self, RichText};
+use zeph_asset::AssetId;
 
 use super::{
     Editor,
@@ -142,29 +143,64 @@ pub(super) fn property_row<T>(
 }
 
 impl Editor {
+    pub(super) fn can_begin_behavior_graph_binding(&self) -> bool {
+        self.scene_navigation_enabled()
+            && !self.ui_inspector_active()
+            && scene_entities(&self.session, &self.selected)
+                .and_then(|scene| self.entities.behavior_graph_target(scene))
+                .is_some()
+    }
+
+    pub(super) fn begin_behavior_graph_binding(&mut self, graph: AssetId) -> bool {
+        if !self.can_begin_behavior_graph_binding()
+            || !self
+                .session
+                .project()
+                .behavior_graphs()
+                .contains_key(&graph)
+        {
+            return false;
+        }
+        let Some(entity) = self.entities.selected() else {
+            return false;
+        };
+        let entity = entity.to_owned();
+        self.entities
+            .assign_behavior_graph(&self.selected, &entity, graph);
+        true
+    }
+
     pub(super) fn inspector_header(&mut self, ui: &mut egui::Ui) {
+        if self.play.active() {
+            self.play_inspector_header(ui);
+            return;
+        }
         let mode = self.inspector_mode();
-        if let Some(scene) = scene_entities(&self.session, &self.selected) {
+        let project = self.session.project();
+        let Ok(index) = project.scene_index(Some(&self.selected)) else {
+            return;
+        };
+        let scene = &project.scenes[index];
+        if let Some(entities) = scene.entities() {
             let (selected, add) = self.entities.inspector_header(
                 ui,
                 &self.selected,
-                scene,
+                entities,
                 mode,
-                !self.play.active(),
+                true,
+                Some(project),
             );
             if let Some(add) = add {
                 self.execute(add);
             }
             if selected {
+                self.character_collider_inspector_action(ui);
+                self.finish_marker_inspector_action(ui);
                 ui.separator();
                 return;
             }
         }
-        let project = self.session.project();
-        let Ok(index) = project.scene_index(Some(&self.selected)) else {
-            return;
-        };
-        let title = &project.scenes[index].title;
+        let title = &self.session.project().scenes[index].title;
         ui.add(egui::Label::new(RichText::new(title).heading()).truncate())
             .on_hover_text(title);
         ui.weak("Scene properties");
@@ -172,49 +208,75 @@ impl Editor {
     }
 
     pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
+        self.prepare_play_hierarchy();
         ui.visuals_mut().indent_has_left_vline = false;
-        if let Some(scene) = scene_entities(&self.session, &self.selected) {
-            let mode = self.inspector_mode();
-            let script_details = self.document.as_ref().map(|_| {
-                let play = self
-                    .play
-                    .session
-                    .as_ref()
-                    .zip(self.entities.selected())
-                    .filter(|_| self.entities.selection_count() == 1);
-                ScriptDetails {
-                    assets: &self.assets,
-                    luau_fault: play
-                        .and_then(|(play, entity)| play.renderer.entity_script_fault(entity)),
-                    wasm_fault: play
-                        .and_then(|(play, entity)| play.renderer.entity_wasm_fault(entity)),
-                }
+        let mode = self.inspector_mode();
+        let project = self.session.project();
+        let (definition, hierarchy, renderer) = match self.play.session.as_mut() {
+            Some(play) => (
+                &project.scenes[play.scene],
+                play.visiting_hierarchy
+                    .as_deref_mut()
+                    .unwrap_or(&mut self.entities),
+                Some(&play.renderer),
+            ),
+            None => {
+                let Ok(index) = project.scene_index(Some(&self.selected)) else {
+                    return;
+                };
+                (&project.scenes[index], &mut self.entities, None)
+            }
+        };
+        let visiting = definition.id != self.selected;
+        if let Some(scene) = definition.entities() {
+            let current = renderer
+                .zip(hierarchy.selected())
+                .filter(|_| hierarchy.selection_count() == 1);
+            let script_details = self.document.as_ref().map(|_| ScriptDetails {
+                assets: &self.assets,
+                luau_fault: current
+                    .and_then(|(renderer, entity)| renderer.entity_script_fault(entity)),
+                wasm_fault: current
+                    .and_then(|(renderer, entity)| renderer.entity_wasm_fault(entity)),
             });
-            let edit = self.entities.inspector(
+            let edit = hierarchy.inspector(
                 ui,
-                &self.selected,
+                &definition.id,
                 scene,
                 InspectorAssets {
-                    project: Some(self.session.project()),
+                    project: Some(project),
                     project_root: self.document.as_ref().map(super::Document::root),
                     meshes: self.assets.meshes(),
+                    textures: definition
+                        .supports_entity_sprites()
+                        .then_some(self.assets.textures()),
+                    previews: (!self.extensions.current().hide_asset_thumbnails)
+                        .then_some(&self.assets),
                     scripts: self.document.as_ref().map(|_| self.assets.scripts()),
                     plugins: self.document.as_ref().map(|_| self.assets.plugins()),
                     script_details,
-                    materials: self.session.project().materials(),
+                    materials: project.materials(),
                     extensions: Some(self.extensions.registry()),
                     animation: Some(AnimationAssets {
                         catalog: self.assets.animations(),
-                        project: self.session.project(),
+                        project,
                         revision: self.session.revision(),
+                        playing: renderer.is_some(),
                     }),
                 },
                 mode,
             );
+            if visiting {
+                return;
+            }
             self.update_inspector(edit);
             if self.entities.selected().is_some() {
+                if self.inspecting_player() {
+                    self.character_controller_inspector(ui);
+                }
                 self.placed_camera_inspector(ui);
                 self.attached_light_inspector(ui);
+                self.project_shader_inspector(ui);
                 if self.selected_particle_emitter().is_some() {
                     self.particle_settings(ui);
                 } else if self.entities.selection_count() != 1
@@ -223,13 +285,14 @@ impl Editor {
                     self.particle_draft = Default::default();
                 }
                 self.extension_inspector(ui);
-                self.runtime_components_inspector(ui);
                 return;
             }
         } else {
             self.cancel_inspector_gesture();
         }
-        self.scene_properties(ui);
+        if !visiting {
+            self.scene_properties(ui);
+        }
     }
 
     pub(super) fn scene_settings_panel(&mut self, ui: &mut egui::Ui) {

@@ -6,9 +6,11 @@ Import assets in the editor or cook them with `zeph-cook`. Scene references use 
 
 ## Import in the editor
 
-Drop one glTF or GLB from your file manager directly onto the editable **Viewport** to import it and place it where you release. Keep the model's buffers and textures in their original relative folders so the importer can copy them. The editor selects the new entity after cooking. If the active scene changes or receives another edit during import, the model stays available in **Assets** for placement. Undo removes the placed entity and keeps the asset.
+Drop one glTF or GLB from your file manager directly onto the editable **Viewport** to import it and place it where you release. Extract ZIP downloads to a folder and keep the model's buffers and textures in their original relative folders. The editor selects the new entity after placement. If the active scene changes or receives another edit during import, the model stays available in **Assets**. Drop the unchanged file again to place another instance using the cooked asset. Undo removes the placed entity and keeps the asset.
 
-Drop files from your file manager onto the **Assets** dock. On Windows, **Import files…** also opens a picker for one or more files. Zeph3D copies supported sources and their dependencies into the project, cooks them in the background, and selects the last imported asset. Choose any asset in the import result menu to reveal it.
+Drop files from your file manager onto the **Assets** dock. On Windows, **Import files…** also opens a picker for one or more files. Zeph3D copies supported sources and their dependencies into the project and cooks them in the background. Different files with the same name get separate IDs such as `mesh/model` and `mesh/model-2`. An unchanged re-drop selects the matching cooked asset. Choose any asset in the import result menu to reveal it.
+
+Use **Grid** to browse texture thumbnails and shaded previews of cooked meshes and skinned models. The entity Inspector shows the assigned visual above its **Asset** field. Drag a compatible asset onto the preview or the field to assign it. **Edit → Editor Preferences → Appearance → Asset thumbnails** controls both views. You can still drag onto the Asset field with thumbnails off.
 
 On Linux, drag files into the main editor window on Wayland or X11. To import a file already in the project's `source/` directory, use **Assets → Sources → Import source…**.
 
@@ -20,7 +22,11 @@ Enable **Generated** in Assets to see the shared textures created for imported g
 
 The dock opens on **Assets**, which lists project assets by type. **Sources** lists original files and dependencies. Select a cooked asset and click **Show source** to find its original file. In **Sources**, select a supported file and click **Import source…** to prefill the import options. **Files** browses the project folders.
 
+Create and edit WGSL in Assets and assign it to a mesh or Sprite in the Inspector. [Project surface shaders](project-shaders.md)
+
 Drag a cooked mesh or animation into the viewport to place it at the preview marker. Select it in **Assets** and choose **Add to scene** to place a new entity at the editor camera target. The editor selects the new entity for further editing. Undo removes the placement and keeps the cooked asset available.
+
+Drag a cooked texture into the viewport to place a Sprite. In an XY scene it lands on the scene plane. In a compatible 3D scene you can drop it directly onto a surface. Select the texture and choose **Add Sprite** to place it at the camera target.
 
 Use **Import options** for a managed source when you need a custom ID, asset type, LODs, or a specific cooker executable. It accepts static glTF or GLB meshes, PNG, JPEG and KTX2 textures, skeletal animation from JSON, glTF or GLB, and 2:1 equirectangular HDR, PNG or JPEG environments.
 
@@ -47,6 +53,8 @@ Open **HDR Textured Materials** to see that panel under warm and cool lights wit
 Use **Assets → Import options** with an unused `mesh/` ID when cooking files already staged under the project's `source` directory. Select the result under **Inspector → Visual** and choose **Cooked material** to use the imported surfaces. Checked export includes the mesh with its textures. The Assets dock reports when a tracked external image changes.
 
 Select a cooked mesh and open **Details → Preview & materials** to inspect its shape and material slots before placing it. The geometry preview uses neutral lighting. Choose a material to see which maps it uses, its opacity mode, and its metallic and roughness values. Click a shared map to reveal the cooked texture in Assets. **Overview** shows the source files and dependency warnings.
+
+If an edited model fails to parse, open **Assets → Sources → Review changes…**. Under **Source files to fix**, find the file and its error. The last successfully cooked model stays in the scene while you fix the source. Review changes again to reimport it.
 
 Static mesh imports share identical cooked textures under `assets/texture/gltf`. To use the same layout from the CLI, pass `--shared-textures <project>/assets`. The source files stay in place, and the CLI still supports a self-contained mesh when the option is omitted.
 
@@ -83,7 +91,15 @@ The standalone player can opt into `--texture-mip-budget-mib` with AA off. It wo
 
 Open **Imported glTF Signal Arm** in the showcase to try its two named clips. In **Inspector → Animation playback**, choose a clip, optional blend target and weight, speed and looping. Apply the settings and choose **Preview in Play**. Save the project to include those settings in the standalone player.
 
-To use your own rig, put the glTF or GLB and any external buffer files in the project's `source` directory. Open **Assets → Import options**, choose **Animation**, and enter an `anim/` ID. Select the cooked asset and choose **Create skinned scene**. Direct editor control exposes `create_skinned_scene`, `set_animation_playback`, and the selected scene's `animation` details in `inspect`.
+To use your own rig, drag its GLB onto the viewport or import it through **Assets → Import options → Animation** with an `anim/` ID. For glTF files, keep the external buffers and textures alongside the source. Place the cooked asset on a Hierarchy entity and choose its clips under **Inspector → Visual → Animation playback**. **Create skinned scene** opens a standalone animation exercise. Direct editor control exposes `create_skinned_scene`, `set_animation_playback`, and the selected scene's `animation` details in `inspect`.
+
+For a free biped with matching animations, download the Standard edition of Quaternius’s Universal Animation Library and import `Unreal-Godot/UAL1_Standard.glb`. Place it under your character root. In **Character Controller → Locomotion**, select that visual, assign `Idle_Loop` and `Walk_Loop`, and choose **Enable Locomotion**. This works in a Standard scene. [Quaternius download](https://quaternius.com/packs/universalanimationlibrary.html)
+
+To add clips to a placed character, select its skinned visual in the Hierarchy and open **Visual → External animation clips**. Choose an animation from **From Assets**, drag a cooked animation onto **Clip source**, or enter the path to a glTF or GLB clip library. Windows also has a file picker. Choose **Add clips**, then select a new clip in Animation playback, Locomotion or an Animation State Machine. The editor assigns a new cooked copy to the selected visual and preserves its current playback and state bindings. Undo restores its previous asset.
+
+The donor can contain a mesh or just the named rig and animation tracks. Joint names, parents and local rest transforms must match. Existing clip names and indices stay in place. If two different clips have the same name, rename the donor clip before importing. For a different rig, retarget the animation onto the character's skeleton in your animation tool first.
+
+For Kenney Mini Characters Male C and the Quaternius Standard library, the offline preset prepares the character and a separate dance GLB from the two CC0 downloads. Add the prepared dance to the skinned visual with **External animation clips**. [Preparation guide](../tools/animation/README.md)
 
 The importer supports one skinned triangle mesh with four influences per vertex and linear translation, rotation, and scale channels. **Textured Signal Arm** demonstrates independent material UVs, normal maps that follow the pose, a cutout grille, and overlapping translucent panes. **HDR Signal Arm** uses the same rig with lights, shadows, and bloom. Enable it on a skinned scene with **Inspector → Scene → HDR lighting**. Playback deforms the skin at fixed ticks. Animation-driven gameplay motion and events require separate authoring.
 

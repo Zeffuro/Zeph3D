@@ -5,23 +5,28 @@ use std::{
 };
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use zeph_asset::{AssetId, RuntimeAssetDir};
 
 use super::{AssetBrowser, Editor, FileAction, ScriptEditor, ScriptFile};
 use crate::editor::{entities::hierarchy_row_height, theme};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::editor) enum Kind {
     Luau,
     Rust,
+    Wgsl,
 }
 
 impl Kind {
-    pub(super) const ALL: [Self; 2] = [Self::Luau, Self::Rust];
+    pub(super) const ALL: [Self; 3] = [Self::Luau, Self::Rust, Self::Wgsl];
 
     pub(super) fn of(id: &AssetId) -> Self {
         if id.as_str().starts_with("script/") {
             Self::Luau
+        } else if id.as_str().starts_with("shader/") {
+            Self::Wgsl
         } else {
             Self::Rust
         }
@@ -31,6 +36,15 @@ impl Kind {
         match self {
             Self::Luau => "Luau",
             Self::Rust => "Rust",
+            Self::Wgsl => "WGSL",
+        }
+    }
+
+    fn sidebar_label(self) -> &'static str {
+        if self == Self::Wgsl {
+            "Surface Shaders (WGSL)"
+        } else {
+            self.name()
         }
     }
 
@@ -42,6 +56,7 @@ impl Kind {
             Self::Rust => {
                 "Rust scripts are project crates under source/rust/<name>/. Open the crate entry point or any .rs file under src/."
             }
+            Self::Wgsl => "Project surface shaders live under assets/shader/.",
         }
     }
 
@@ -49,6 +64,7 @@ impl Kind {
         match self {
             Self::Luau => theme::accent(ui),
             Self::Rust => theme::unsaved(ui),
+            Self::Wgsl => ui.visuals().hyperlink_color,
         }
     }
 }
@@ -104,6 +120,14 @@ impl Catalog {
                 })
             })
             .collect();
+        self.sources
+            .extend(assets.shaders().iter().filter_map(|id| {
+                let path = assets_dir.as_ref()?.relative_path(id).ok()?;
+                Some(Source {
+                    file: id.clone().into(),
+                    path: format!("assets/{path}"),
+                })
+            }));
         #[cfg(feature = "wasm")]
         if let Some(root) = root {
             for id in crate::editor::project_rust::sources::crate_candidates(root).flatten() {
@@ -205,7 +229,7 @@ impl ScriptEditor {
         for file in files {
             let kind = Kind::of(file.id);
             if !query.is_empty() {
-                let language = kind.name().to_ascii_lowercase();
+                let language = kind.sidebar_label().to_ascii_lowercase();
                 let path = file.path.to_ascii_lowercase();
                 if !query.split_whitespace().all(|word| {
                     file.id.as_str().contains(word)
@@ -255,6 +279,7 @@ impl ScriptEditor {
         ui: &mut egui::Ui,
         assets: &AssetBrowser,
         root: Option<&Path>,
+        session: &mut zeph_render::editing::EditSession,
     ) {
         let changed = ui
             .horizontal(|ui| {
@@ -306,7 +331,7 @@ impl ScriptEditor {
                         ui.painter().text(
                             egui::pos2(rect.left() + 6.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
-                            kind.name(),
+                            kind.sidebar_label(),
                             egui::TextStyle::Button.resolve(ui.style()),
                             ui.visuals().weak_text_color(),
                         );
@@ -344,7 +369,7 @@ impl ScriptEditor {
         });
         match action {
             Some(Action::Close(index)) => {
-                self.request_file_action(assets, index, FileAction::Close)
+                self.request_file_action(assets, session, index, FileAction::Close)
             }
             Some(Action::Activate(index)) => self.activate(Some(index)),
             Some(Action::Open(file)) => {
@@ -373,7 +398,7 @@ fn file_row(
     let label = file.module.map_or(Cow::Borrowed(name), |module| {
         Cow::Owned(project_path(module, None))
     });
-    let sense = if file.module.is_none() {
+    let sense = if file.module.is_none() && Kind::of(id) != Kind::Wgsl {
         egui::Sense::click_and_drag()
     } else {
         egui::Sense::click()
@@ -476,5 +501,53 @@ fn paint_file_icon(painter: &egui::Painter, center: egui::Pos2, kind: Kind, colo
             painter.line_segment([point(-2.0, 0.0), point(2.0, 0.0)], stroke);
             painter.line_segment([point(-2.0, 2.7), point(2.0, 2.7)], stroke);
         }
+        Kind::Wgsl => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(0.0, -0.5),
+                    point(2.2, 1.7),
+                    point(0.0, 3.9),
+                    point(-2.2, 1.7),
+                ],
+                stroke,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    #[test]
+    fn wgsl_sources_are_visible_in_the_script_sidebar() -> anyhow::Result<()> {
+        let project = tempfile::tempdir()?;
+        let shader_dir = project.path().join("assets/shader");
+        fs::create_dir_all(&shader_dir)?;
+        fs::write(
+            shader_dir.join("ink.wgsl"),
+            zeph_render::project_shaders::STARTER,
+        )?;
+        let mut assets = AssetBrowser::new(project.path());
+        let start = Instant::now();
+        while assets.is_busy() && start.elapsed() < Duration::from_secs(5) {
+            assets.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut editor = ScriptEditor::default();
+        editor.files.refresh(&assets, Some(project.path()));
+        editor.filter = "wgsl ink".to_owned();
+        let rows = editor.file_rows(Some(project.path()));
+        let [Row::Language(Kind::Wgsl), Row::File(file)] = rows.as_slice() else {
+            panic!("expected a WGSL section with the project's shader");
+        };
+        assert_eq!(file.id.as_str(), "shader/ink");
+        assert_eq!(file.path, "assets/shader/ink.wgsl");
+        Ok(())
     }
 }

@@ -1,4 +1,5 @@
 mod browse;
+mod clip_binding;
 mod files;
 mod grid;
 mod import;
@@ -20,6 +21,8 @@ mod script;
 #[cfg(feature = "wasm")]
 pub(super) use rust::PluginDestination;
 mod source;
+pub(super) mod source_import;
+mod source_review_tool;
 mod thumbnail;
 mod view;
 mod watch;
@@ -30,6 +33,7 @@ mod tests;
 mod watch_tests;
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, mpsc::TryRecvError},
@@ -39,6 +43,7 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use zeph_asset::{AssetId, AssetKind, ContentHash};
+use zeph_render::editing::EditSession;
 
 pub(super) use import::ImportRequest;
 pub(super) use intake::{
@@ -80,12 +85,13 @@ pub(super) enum BrowserKind {
     Script,
     Plugin,
     RuntimeUi,
+    Shader,
     Source,
     Cooked,
 }
 
 impl BrowserKind {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Mesh,
         Self::Texture,
         Self::Animation,
@@ -95,6 +101,7 @@ impl BrowserKind {
         Self::Script,
         Self::Plugin,
         Self::RuntimeUi,
+        Self::Shader,
         Self::Source,
         Self::Cooked,
     ];
@@ -117,6 +124,7 @@ impl BrowserKind {
             Self::Script => "Script",
             Self::Plugin => "Plugin",
             Self::RuntimeUi => "Runtime UI",
+            Self::Shader => "Surface Shader",
             Self::Source => "Other source",
             Self::Cooked => "Unrecognized cooked asset",
         }
@@ -183,6 +191,7 @@ pub(super) struct AssetBrowser {
     index: Arc<Index>,
     job: Option<Job>,
     file_drops: VecDeque<queued_file_drops::QueuedFileDrop>,
+    clip_binding: Option<Result<clip_binding::BoundClips, String>>,
     imported_placement: Option<Result<(ImportPlacement, DraggedAsset), String>>,
     signal: Option<Arc<watch::Signal>>,
     watcher: Option<watch::Subscriptions>,
@@ -202,15 +211,17 @@ pub(super) struct AssetBrowser {
     layout: view::Layout,
     details_open: bool,
     reimport_review: Option<view::ReimportReview>,
+    source_review_tool: source_review_tool::Review,
     reimport_notice: reimport_browser::Notice,
     files: files::Browser,
     selected: Option<PathBuf>,
     select_after_scan: Option<PathBuf>,
     reveal_after_scan: bool,
     scroll_to_selection: bool,
-    thumbnails: VecDeque<ThumbnailEntry>,
+    thumbnails: RefCell<VecDeque<ThumbnailEntry>>,
+    atlas_thumbnail: RefCell<Option<ThumbnailEntry>>,
     attempted_thumbnail: Option<(PathBuf, ContentHash)>,
-    grid_thumbnails: grid::Thumbnails,
+    grid_thumbnails: RefCell<grid::Thumbnails>,
     mesh_preview: material_preview::Preview,
     form: view::ImportForm,
     move_form: Option<(AssetId, String)>,
@@ -234,6 +245,13 @@ enum Outcome {
 pub(super) use row_actions::AssetSceneAction;
 
 impl AssetBrowser {
+    pub(super) fn take_finished_source_intake(&mut self) -> source_import::Completed {
+        match &mut self.outcome {
+            Outcome::Intake(report) => std::mem::take(&mut report.source_files),
+            _ => source_import::Completed::default(),
+        }
+    }
+
     #[cfg(test)]
     pub fn new(root: &Path) -> Self {
         Self::open(root, None)
@@ -246,7 +264,9 @@ impl AssetBrowser {
     fn open(root: &Path, signal: Option<Arc<watch::Signal>>) -> Self {
         let mut browser = Self::with_index(root, Index::default());
         browser.signal = signal;
-        if let Err(error) = browser.refresh() {
+        if let Err(error) = browser.refresh()
+            && !(browser.signal.is_some() && error.is::<jobs::WorkersBusy>())
+        {
             browser.failure(error);
         }
         browser
@@ -259,6 +279,7 @@ impl AssetBrowser {
             job: None,
             file_drops: VecDeque::new(),
             imported_placement: None,
+            clip_binding: None,
             signal: None,
             watcher: None,
             watch_warning: None,
@@ -277,15 +298,17 @@ impl AssetBrowser {
             layout: view::Layout::List,
             details_open: false,
             reimport_review: None,
+            source_review_tool: source_review_tool::Review::default(),
             reimport_notice: reimport_browser::Notice::default(),
             files: files::Browser::default(),
             selected: None,
             select_after_scan: None,
             reveal_after_scan: false,
             scroll_to_selection: false,
-            thumbnails: VecDeque::new(),
+            thumbnails: RefCell::default(),
+            atlas_thumbnail: RefCell::default(),
             attempted_thumbnail: None,
-            grid_thumbnails: grid::Thumbnails::default(),
+            grid_thumbnails: RefCell::default(),
             mesh_preview: material_preview::Preview::default(),
             form: view::ImportForm::default(),
             move_form: None,
@@ -319,7 +342,16 @@ impl AssetBrowser {
         self.selected.as_deref()
     }
 
+    #[cfg(test)]
     pub fn poll(&mut self) -> bool {
+        self.poll_inner(None)
+    }
+
+    pub(super) fn poll_with_session(&mut self, session: &mut EditSession) -> bool {
+        self.poll_inner(Some(session))
+    }
+
+    fn poll_inner(&mut self, session: Option<&mut EditSession>) -> bool {
         let files_changed = self.files.poll();
         let thumbnail_changed = self.poll_grid_thumbnail() | self.mesh_preview.poll();
         let Some(job) = &self.job else {
@@ -389,7 +421,7 @@ impl AssetBrowser {
                     self.reveal_selected_row(number);
                 }
                 self.attempted_thumbnail = None;
-                self.grid_thumbnails.clear_failures();
+                self.grid_thumbnails.get_mut().clear_failures();
                 self.queue_selected_thumbnail();
             }
             Ok(JobResult::Imported(import)) => match import.install() {
@@ -404,17 +436,17 @@ impl AssetBrowser {
                 }
                 Err(error) => self.failure(error),
             },
+            Ok(JobResult::BoundClips(binding)) => self.clip_binding = Some(Ok(binding)),
             Ok(JobResult::Intake { intake, placement }) => {
                 let report = intake.install();
                 if let Some(target) = placement {
                     self.imported_placement = Some(report.placement(target, &self.root));
                 }
-                if let Some(id) = report.imported.last() {
-                    self.select_after_scan = Some(Path::new("assets").join(id.relative_path()));
+                if let Some(path) = report.selection_path() {
+                    self.select_after_scan = Some(path);
                     self.reveal_after_scan = true;
                     if let Err(error) = self.refresh() {
-                        self.watch_warning =
-                            Some(format!("Assets imported. Refresh assets: {error:#}"));
+                        self.watch_warning = Some(format!("Refresh assets: {error:#}"));
                     }
                 }
                 self.outcome = Outcome::Intake(report);
@@ -422,7 +454,7 @@ impl AssetBrowser {
             Ok(JobResult::ReimportReviewed(plan)) => {
                 self.reimport_review = Some(view::ReimportReview::new(plan));
             }
-            Ok(JobResult::Reimported(batch)) => self.publish_reimport(batch),
+            Ok(JobResult::Reimported(batch)) => self.publish_reimport(batch, session),
             Ok(JobResult::Moved(moved)) => match moved.install() {
                 Ok((id, destination, warning)) => {
                     self.mesh_preview.invalidate();
@@ -448,6 +480,9 @@ impl AssetBrowser {
             | Err(error) => {
                 if matches!(job.kind, JobKind::PlaceModel | JobKind::PlaceImage) {
                     self.imported_placement = Some(Err(format!("{error:#}")));
+                }
+                if job.kind == JobKind::BindClips {
+                    self.clip_binding = Some(Err(format!("{error:#}")));
                 }
                 self.failure(error);
             }
@@ -484,12 +519,14 @@ impl AssetBrowser {
     }
 
     pub fn refresh(&mut self) -> Result<()> {
+        self.refresh_with_changes(watch::Changes::default())
+    }
+
+    fn refresh_with_changes(&mut self, mut changes: watch::Changes) -> Result<()> {
         ensure!(self.job.is_none(), "An asset job is already running");
-        let changes = self
-            .signal
-            .as_ref()
-            .and_then(|signal| signal.take(false))
-            .unwrap_or_default();
+        if let Some(pending) = self.signal.as_ref().and_then(|signal| signal.take(false)) {
+            changes.combine(pending);
+        }
         self.start_scan(changes, true)?;
         self.outcome = Outcome::Ready;
         Ok(())
@@ -499,7 +536,9 @@ impl AssetBrowser {
         let Some(changes) = self.signal.as_ref().and_then(|signal| signal.take(true)) else {
             return false;
         };
-        if let Err(error) = self.start_scan(changes, false) {
+        if let Err(error) = self.start_scan(changes, false)
+            && !error.is::<jobs::WorkersBusy>()
+        {
             self.failure(error);
         }
         true
@@ -519,6 +558,7 @@ impl AssetBrowser {
                 changes.rearm || (explicit && (!watcher_active || self.watch_warning.is_some()))
             })
             .cloned();
+        let rearm_on_retry = watch.is_some();
         let changes = Arc::new(changes);
         let worker_changes = changes.clone();
         let job = Job::start(JobKind::Scan, move |progress| {
@@ -530,7 +570,9 @@ impl AssetBrowser {
             Ok(job) => job,
             Err(error) => {
                 if let Some(signal) = &self.signal {
-                    signal.queue(Arc::unwrap_or_clone(changes));
+                    let mut changes = Arc::unwrap_or_clone(changes);
+                    changes.rearm |= rearm_on_retry;
+                    signal.queue(changes);
                 }
                 return Err(error);
             }
@@ -663,14 +705,12 @@ impl AssetBrowser {
                 error: file.error.as_deref().or(self.index.identity_error(number)),
                 dependencies: self.index.detail(number).take(MAX_DETAIL).collect(),
                 dependency_count: file.dependencies.len(),
-                thumbnail: self
-                    .thumbnail_key()
-                    .and_then(|(path, hash)| {
-                        self.thumbnails.iter().find(|entry| {
-                            entry.thumbnail.path == path && entry.thumbnail.hash == hash
-                        })
+                thumbnail: self.thumbnail_key().and_then(|(path, hash)| {
+                    self.thumbnails.borrow().iter().find_map(|entry| {
+                        (entry.thumbnail.path == path && entry.thumbnail.hash == hash)
+                            .then_some(entry.thumbnail.image.size)
                     })
-                    .map(|entry| entry.thumbnail.image.size),
+                }),
             }
         });
         Snapshot {

@@ -59,6 +59,8 @@ fn native_radiance_2d_lights_sprites_and_preserves_alpha_and_overlays() -> Resul
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };
@@ -80,6 +82,7 @@ fn native_radiance_2d_lights_sprites_and_preserves_alpha_and_overlays() -> Resul
         blocks: &rest,
     };
     let lit = Frame {
+        terrain: None,
         radiance_2d: Some(lighting),
         ..frame
     };
@@ -87,6 +90,7 @@ fn native_radiance_2d_lights_sprites_and_preserves_alpha_and_overlays() -> Resul
     let nanos = target.timed_frame(lit)?;
     assert!(nanos.is_finite() && nanos > 0.0);
     let after = target.draw_rgba8(Frame {
+        terrain: None,
         radiance_2d: Some(Lighting {
             blocks: &moved,
             ..lighting
@@ -94,6 +98,7 @@ fn native_radiance_2d_lights_sprites_and_preserves_alpha_and_overlays() -> Resul
         ..frame
     })?;
     let remapped = target.draw_rgba8(Frame {
+        terrain: None,
         radiance_2d: Some(Lighting {
             canvas_view: Extent {
                 width: 64,
@@ -104,6 +109,7 @@ fn native_radiance_2d_lights_sprites_and_preserves_alpha_and_overlays() -> Resul
         ..frame
     })?;
     let ambient = target.draw_rgba8(Frame {
+        terrain: None,
         radiance_2d: Some(Lighting {
             blocks: &[],
             probe_extent: Extent {

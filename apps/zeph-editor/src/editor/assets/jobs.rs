@@ -18,7 +18,7 @@ use super::{
     index::Index,
     intake::{ImportPlacement, StagedIntake},
     material_preview::MeshPreview,
-    reimport::{ChangedPlan, StagedReimport},
+    reimport::{SourceReview, StagedReimport},
     relocation::StagedMove,
     thumbnail::Thumbnail,
     watch::Subscriptions,
@@ -27,12 +27,30 @@ use super::{
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_WORKERS: usize = 8;
 
+#[derive(Debug)]
+pub(super) struct WorkersBusy;
+
+impl std::fmt::Display for WorkersBusy {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Previous asset jobs are still finishing. Try again shortly.")
+    }
+}
+
+impl std::error::Error for WorkersBusy {}
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_NEXT_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum JobKind {
     Scan,
     Import,
+    BindClips,
     Intake,
+    SourceIntake,
     PlaceModel,
     PlaceImage,
     ReviewReimport,
@@ -47,8 +65,10 @@ impl JobKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Scan => "Indexing assets",
+            Self::BindClips => "Adding compatible animation clips",
             Self::Import => "Cooking asset",
             Self::Intake => "Copying and cooking dropped assets",
+            Self::SourceIntake => "Importing source files",
             Self::PlaceModel => "Importing model for viewport placement",
             Self::PlaceImage => "Importing texture for UI canvas placement",
             Self::ReviewReimport => "Finding changed source dependents",
@@ -67,11 +87,12 @@ pub(super) enum JobResult {
         watcher: Option<Result<Subscriptions>>,
     },
     Imported(StagedImport),
+    BoundClips(super::clip_binding::BoundClips),
     Intake {
-        intake: StagedIntake,
+        intake: Box<StagedIntake>,
         placement: Option<ImportPlacement>,
     },
-    ReimportReviewed(ChangedPlan),
+    ReimportReviewed(SourceReview),
     Reimported(StagedReimport),
     Moved(StagedMove),
     Thumbnail(Thumbnail),
@@ -159,13 +180,15 @@ impl Job {
         kind: JobKind,
         run: impl FnOnce(&JobProgress) -> Result<JobResult> + Send + 'static,
     ) -> Result<Self> {
+        #[cfg(test)]
+        if REFUSE_NEXT_START.replace(false) {
+            return Err(WorkersBusy.into());
+        }
         WORKERS
             .try_update(Relaxed, Relaxed, |count| {
                 (count < MAX_WORKERS).then_some(count + 1)
             })
-            .map_err(|_| {
-                anyhow::anyhow!("Previous asset jobs are still finishing. Try again shortly.")
-            })?;
+            .map_err(|_| WorkersBusy)?;
         let slot = WorkerSlot;
         let progress = Arc::new(JobProgress::default());
         let worker_progress = progress.clone();
@@ -186,6 +209,11 @@ impl Job {
 
     pub fn cancel(&self) -> bool {
         self.progress.cancel()
+    }
+
+    #[cfg(test)]
+    pub fn refuse_next_start() {
+        REFUSE_NEXT_START.set(true);
     }
 }
 

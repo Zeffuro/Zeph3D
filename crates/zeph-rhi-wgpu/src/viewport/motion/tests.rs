@@ -145,6 +145,8 @@ fn viewport_motion_vectors_reproject_and_reject_depth() -> Result<()> {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     })?;

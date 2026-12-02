@@ -92,6 +92,8 @@ fn native_detail_maps_apply_each_role_and_reject_stale_handles() -> Result<()> {
                 material_uvs: &[],
                 draws: &draws,
                 lighting: None,
+                project_surfaces: &[],
+                terrain: None,
                 radiance_2d: None,
                 visibility: None,
             })?;
@@ -242,6 +244,8 @@ fn native_material_samplers_share_image_and_keep_distinct_filters() -> Result<()
                 texture: Some(texture),
             }],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         })?;

@@ -2,15 +2,17 @@ use std::{collections::HashMap, ops::Range};
 
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec3};
-use zeph_asset::{MeshPrimitive, MeshSidedness, MeshUvSets};
+use zeph_asset::{AssetId, MeshPrimitive, MeshSidedness, MeshUvSets};
 use zeph_rhi::{AlphaMode, MaterialDetailVertex, MaterialUvVertex, Vertex};
 use zeph_scene::{DrawInstance, Visual};
 
 use crate::{
     AuthoredMaterial, Project, ViewStyle,
+    animation_machine_runtime::AnimationMachines,
     material_detail::{self, DrawTangents},
     material_library::SurfaceMaterial,
     materials::{self, RetainedFace, SidedMeshView},
+    sprite_facing::SpritePlacement,
 };
 
 use super::{
@@ -19,14 +21,27 @@ use super::{
 };
 
 mod hdr;
+mod outline;
+mod sprites;
 pub(super) use hdr::HdrMeshes;
+use sprites::SpriteFrames;
 
 #[derive(Default)]
 pub(crate) struct MeshSurfaces {
     pub(crate) materials: Vec<SurfaceMaterial>,
+    pub(super) sprites: Vec<EntitySprite>,
+    sprite_machines: AnimationMachines,
     imported: HashMap<u32, Vec<Option<PrimitiveSurface>>>,
     pub(super) frame: SurfaceFrame,
     retained: Vec<RetainedFace>,
+    outlines: outline::Outlines,
+    pub(crate) project_shaders: super::project_shader::Assignments,
+}
+
+pub(super) struct EntitySprite {
+    pub(super) texture: AssetId,
+    placement: SpritePlacement,
+    frames: Option<SpriteFrames>,
 }
 
 struct PrimitiveSurface {
@@ -41,6 +56,7 @@ pub(super) struct SurfaceFrame {
     pub(super) blend_order: Vec<(usize, f32)>,
     pub(super) details: Vec<MaterialDetailVertex>,
     pub(super) uvs: Vec<MaterialUvVertex>,
+    pub(super) project_shaders: Vec<super::project_shader::Span>,
 }
 
 impl MeshSurfaces {
@@ -214,6 +230,7 @@ impl SurfaceFrame {
         self.blend_order.clear();
         self.details.clear();
         self.uvs.clear();
+        self.project_shaders.clear();
     }
 
     pub(super) fn append(

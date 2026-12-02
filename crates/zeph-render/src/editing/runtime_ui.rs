@@ -2,22 +2,24 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use zeph_asset::{AssetId, CookedAssetDir};
+use zeph_asset::{AssetId, CookedAssetDir, RuntimeAssetDir};
 use zeph_ui::{
-    Document, Intent, Layer, LayerConfig, LayerPolicy, Layout, Navigation, Node, SCHEMA_VERSION,
-    TextStyle, Widget, WidgetBranch, WidgetId,
+    ButtonAppearance, ButtonFills, ButtonSounds, Document, Intent, Layer, LayerConfig, LayerPolicy,
+    Layout, Navigation, Node, SCHEMA_VERSION, TextStyle, Widget, WidgetBranch, WidgetId,
 };
 
 use super::changes::Change;
 use crate::Project;
 
 mod create;
+mod finish;
 mod linked;
 
 pub use create::RuntimeUiStarter;
 pub(super) use create::{
     AttachmentChange, create, link, set_default, set_mode, set_script_widget, set_startup_page,
 };
+pub(super) use finish::make_finish_marker;
 pub(super) use linked::LinkedChange;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -47,6 +49,18 @@ pub enum RuntimeUiEdit {
     },
     DeleteTextStyle {
         name: String,
+    },
+    CreateButtonAppearance {
+        name: String,
+        widget: WidgetId,
+    },
+    SetButtonFills {
+        name: String,
+        fills: Box<ButtonFills>,
+    },
+    SetButtonSounds {
+        name: String,
+        sounds: Box<ButtonSounds>,
     },
     SetLayout {
         widget: WidgetId,
@@ -210,6 +224,45 @@ pub(super) fn apply(
                 }
             }
         }
+        RuntimeUiEdit::CreateButtonAppearance { name, widget } => {
+            ButtonAppearance::validate_name(&name)?;
+            ensure!(
+                !document.button_appearances.contains_key(&name),
+                "Button appearance {name:?} already exists"
+            );
+            let node = widget_mut(&mut document, widget)?;
+            ensure!(
+                matches!(node.kind, Widget::Button { .. }) && node.button_appearance.is_none(),
+                "Choose a button using the default or local appearance"
+            );
+            let fills = node
+                .button_fills
+                .take()
+                .map(|fills| *fills)
+                .unwrap_or_default();
+            node.button_appearance = Some(name.clone().into_boxed_str());
+            document.button_appearances.insert(
+                name,
+                ButtonAppearance {
+                    fills,
+                    ..Default::default()
+                },
+            );
+        }
+        RuntimeUiEdit::SetButtonFills { name, fills } => {
+            document
+                .button_appearances
+                .get_mut(&name)
+                .with_context(|| format!("Unknown UI button appearance {name:?}"))?
+                .fills = *fills;
+        }
+        RuntimeUiEdit::SetButtonSounds { name, sounds } => {
+            document
+                .button_appearances
+                .get_mut(&name)
+                .with_context(|| format!("Unknown UI button appearance {name:?}"))?
+                .sounds = *sounds;
+        }
         RuntimeUiEdit::SetLayout { widget, layout } => {
             widget_mut(&mut document, widget)?.layout = layout;
         }
@@ -327,12 +380,14 @@ pub(super) fn apply(
 struct UiDependencies {
     textures: HashMap<AssetId, zeph_asset::Texture>,
     typefaces: HashMap<AssetId, std::sync::Arc<crate::runtime_ui::typefaces::LoadedTypeface>>,
+    button_sounds: HashMap<AssetId, std::path::PathBuf>,
 }
 
 impl UiDependencies {
     fn publish(self, project: &mut Project) {
         project.textures.extend(self.textures);
         project.ui_typefaces.extend(self.typefaces);
+        project.button_sound_paths.extend(self.button_sounds);
     }
 }
 
@@ -384,9 +439,30 @@ fn validate_dependencies(
             Default::default()
         }
     };
+    let button_sounds = {
+        let current: HashSet<_> = project
+            .runtime_ui(id)
+            .into_iter()
+            .flat_map(Document::button_sound_ids)
+            .collect();
+        let mut added = document
+            .button_sound_ids()
+            .filter(|id| !current.contains(id))
+            .peekable();
+        if added.peek().is_some() {
+            let root = project
+                .cooked_asset_root
+                .as_deref()
+                .context("project has no runtime assets directory")?;
+            crate::runtime_ui::load_button_sound_paths(&RuntimeAssetDir::open(root)?, added)?
+        } else {
+            Default::default()
+        }
+    };
     Ok(UiDependencies {
         textures,
         typefaces,
+        button_sounds,
     })
 }
 

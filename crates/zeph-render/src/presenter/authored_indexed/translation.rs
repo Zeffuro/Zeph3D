@@ -129,11 +129,11 @@ impl SceneRenderer {
             .context("indexed translation requires a resident scene")?;
         let changed = batch.update_translation(scene, self.runtime.as_mut().unwrap())?;
         let session = batch.translation.as_ref().unwrap();
-        if changed && session.static_bounds.is_some() {
-            self.lighting
-                .as_mut()
-                .unwrap()
-                .set_indexed_caster_bounds(batch.caster_bounds());
+        if changed
+            && session.static_bounds.is_some()
+            && let Some(lighting) = &mut self.lighting
+        {
+            lighting.set_indexed_caster_bounds(batch.caster_bounds());
         }
         Ok(changed && session.moves_light)
     }

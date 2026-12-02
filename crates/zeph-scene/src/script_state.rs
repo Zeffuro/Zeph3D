@@ -8,10 +8,20 @@ use zeph_gameplay::{
 
 use crate::Runtime;
 
+mod fixed_gameplay;
+mod outlines;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(super) use outlines::ScriptOutlines;
 mod ui_events;
+pub use fixed_gameplay::FixedGameplayEffects;
 
 #[derive(Default)]
 pub(super) struct ScriptState {
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) hierarchy: crate::script_properties::TransformHierarchy,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) reference_updates: crate::entity_references::ReferenceUpdates,
+    pub(super) outlines: outlines::ScriptOutlines,
     pub(super) values: BTreeMap<String, GameplayValue>,
     pub(super) widgets: ScriptWidgets,
     pub(super) ui_events: ui_events::UiEvents,
@@ -195,6 +205,10 @@ impl Runtime {
     }
 
     pub fn continue_gameplay_from(&mut self, previous: &Self) {
+        self.continue_gameplay_from_where(previous, |_| true);
+    }
+
+    pub fn continue_gameplay_from_where(&mut self, previous: &Self, copy: impl Fn(&str) -> bool) {
         let Some(previous) = previous.resources.get::<ScriptState>() else {
             return;
         };
@@ -203,6 +217,7 @@ impl Runtime {
         };
         for (name, value) in &mut current.values {
             if name.starts_with(GAME_VARIABLE_PREFIX)
+                && copy(name)
                 && let Some(previous) = previous.values.get(name)
                 && std::mem::discriminant(value) == std::mem::discriminant(previous)
             {

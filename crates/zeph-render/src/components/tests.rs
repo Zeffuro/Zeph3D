@@ -4,6 +4,157 @@ use super::*;
 use crate::EntityVisual;
 
 #[test]
+fn physics_2d_components_validate_and_round_trip() -> Result<()> {
+    let mut components = ComponentSet::default();
+    components.set_present(CHARACTER_BODY_2D_ID, true)?;
+    components.set_present(TOP_DOWN_MOVEMENT_ID, true)?;
+    components.set_present(BOX_COLLIDER_2D_ID, true)?;
+    assert!(components.character_body_2d().unwrap().enabled);
+    assert_eq!(
+        components.top_down_movement(),
+        Some(TopDownMovement { speed: 4.0 })
+    );
+    assert_eq!(
+        components.collider_2d(),
+        Some(Collider2d {
+            shape: ColliderShape2d::Box {
+                width: 1.0,
+                height: 1.0
+            },
+            offset: glam::Vec2::ZERO,
+            sensor: false,
+        })
+    );
+    let original = components.clone();
+    let bad_edit = [
+        ("width".to_owned(), Some(ComponentValue::Number(2.0))),
+        ("height".to_owned(), Some(ComponentValue::Number(0.0))),
+    ]
+    .into();
+    assert!(
+        components
+            .set_fields(BOX_COLLIDER_2D_ID, &bad_edit)
+            .is_err()
+    );
+    assert!(components.set_present(CIRCLE_COLLIDER_2D_ID, true).is_err());
+    assert_eq!(components, original);
+    assert!(
+        serde_json::from_value::<ComponentSet>(json!([
+            { "type": BOX_COLLIDER_2D_ID, "version": 1 },
+            { "type": CIRCLE_COLLIDER_2D_ID, "version": 1 }
+        ]))
+        .is_err()
+    );
+
+    components.set_present(BOX_COLLIDER_2D_ID, false)?;
+    components.set_present(CIRCLE_COLLIDER_2D_ID, true)?;
+    components.set_fields(
+        CIRCLE_COLLIDER_2D_ID,
+        &[
+            ("radius".to_owned(), Some(ComponentValue::Number(1.25))),
+            ("offset_y".to_owned(), Some(ComponentValue::Number(-0.5))),
+            ("sensor".to_owned(), Some(ComponentValue::Bool(true))),
+        ]
+        .into(),
+    )?;
+    components.set_field(
+        CHARACTER_BODY_2D_ID,
+        "enabled",
+        Some(ComponentValue::Bool(false)),
+    )?;
+    let loaded: ComponentSet = serde_json::from_value(serde_json::to_value(&components)?)?;
+    assert_eq!(loaded, components);
+    assert!(!loaded.character_body_2d().unwrap().enabled);
+    assert_eq!(
+        loaded.collider_2d(),
+        Some(Collider2d {
+            shape: ColliderShape2d::Circle { radius: 1.25 },
+            offset: glam::vec2(0.0, -0.5),
+            sensor: true,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn rigid_body_2d_excludes_movement_components_in_either_authoring_order() -> Result<()> {
+    for other in [CHARACTER_BODY_2D_ID, TOP_DOWN_MOVEMENT_ID] {
+        for (first, second) in [(other, RIGID_BODY_2D_ID), (RIGID_BODY_2D_ID, other)] {
+            let mut components = ComponentSet::default();
+            components.set_present(first, true)?;
+            let before = components.clone();
+            assert!(components.set_present(second, true).is_err());
+            assert_eq!(components, before);
+            assert!(
+                serde_json::from_value::<ComponentSet>(json!([
+                    {"type":first,"version":1}, {"type":second,"version":1}
+                ]))
+                .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rigid_body_3d_component_defaults_round_trips_and_excludes_other_physics_owners() -> Result<()> {
+    let mut components = ComponentSet::default();
+    components.set_present(RIGID_BODY_3D_ID, true)?;
+    assert_eq!(
+        components.rigid_body_3d(),
+        Some(RigidBody3d { gravity_scale: 1.0 })
+    );
+    components.set_present(BOX_COLLIDER_3D_ID, true)?;
+    for gravity_scale in [0.0, -0.5, 0.25] {
+        components.set_field(
+            RIGID_BODY_3D_ID,
+            "gravity_scale",
+            Some(ComponentValue::Number(gravity_scale)),
+        )?;
+        let reopened: ComponentSet = serde_json::from_value(serde_json::to_value(&components)?)?;
+        assert_eq!(
+            reopened.rigid_body_3d(),
+            Some(RigidBody3d { gravity_scale })
+        );
+        assert!(reopened.has_box_collider_3d());
+    }
+    let before = components.clone();
+    assert!(
+        components
+            .set_field(
+                RIGID_BODY_3D_ID,
+                "gravity_scale",
+                Some(ComponentValue::Number(101.0))
+            )
+            .is_err()
+    );
+    assert_eq!(components, before);
+    for other in [
+        CHARACTER_MOTOR_3D_ID,
+        CHARACTER_BODY_2D_ID,
+        RIGID_BODY_2D_ID,
+        BOX_COLLIDER_2D_ID,
+        CIRCLE_COLLIDER_2D_ID,
+        TOP_DOWN_MOVEMENT_ID,
+    ] {
+        for (first, second) in [(other, RIGID_BODY_3D_ID), (RIGID_BODY_3D_ID, other)] {
+            let mut components = ComponentSet::default();
+            components.set_present(first, true)?;
+            let before = components.clone();
+            assert!(components.set_present(second, true).is_err());
+            assert_eq!(components, before);
+            assert!(
+                serde_json::from_value::<ComponentSet>(json!([
+                    {"type":first,"version":1}, {"type":second,"version":1}
+                ]))
+                .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn grouped_reference_edits_reject_alias_collisions_for_both_schemas() -> Result<()> {
     for version in [1, 2] {
         let mut components: ComponentSet =

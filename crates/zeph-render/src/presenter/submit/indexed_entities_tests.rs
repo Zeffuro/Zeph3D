@@ -1,5 +1,5 @@
 use serde_json::json;
-use zeph_rhi::{Extent, TextureSlots};
+use zeph_rhi::{Extent, TextureSlots, VisibilityView};
 
 use crate::{
     AuthoredBatching, SceneRenderer,
@@ -8,6 +8,124 @@ use crate::{
 };
 
 use super::*;
+
+#[test]
+fn standard_indexed_rigid_2d_uses_runtime_body_translation() -> Result<()> {
+    let mut entities = vec![
+        json!({"id":"body","name":"Body","components":[
+            {"type":"zeph/character-body-2d","version":1},
+            {"type":"zeph/circle-collider-2d","version":1},
+            {"type":"zeph/top-down-movement","version":1}
+        ]}),
+        json!({"id":"visual","name":"Visual","parent":"body","visual":{"type":"cube"}}),
+    ];
+    entities.extend(
+        (0..(zeph_rhi::MAX_VERTICES / crate::geometry::CUBE_VERTICES + 1)).map(|index| {
+            json!({"id":format!("cube-{index}"),"name":"Cube","visual":{"type":"cube"},
+            "transform":{"translation":[20.0 + index as f32,0.0,0.0]}})
+        }),
+    );
+    let manifest = json!({"version":1,"title":"Indexed XY","default_scene":"main","scenes":[
+        {"id":"main","title":"Main","background":[0,0,0],"projection":"orthographic",
+         "geometry":{"type":"entities","entities":entities}}
+    ]});
+    let project = Project::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
+    let mut renderer = SceneRenderer::new(&project, 0)?;
+    let sample = |renderer: &mut SceneRenderer, time| -> Result<f32> {
+        let frame = renderer.frame_at_current_pose(
+            &project,
+            Extent {
+                width: 640,
+                height: 480,
+            },
+            time,
+        )?;
+        Ok(frame
+            .visibility
+            .expect("indexed frame")
+            .instances()
+            .iter()
+            .map(|instance| instance.center_half_size[0])
+            .min_by(f32::total_cmp)
+            .unwrap())
+    };
+    let x = sample(&mut renderer, Duration::ZERO)?;
+    let mut router = zeph_input::Router::new(project.input_map())?;
+    router.keyboard_button(zeph_input::Key::D, true, Default::default())?;
+    for tick in 0..10 {
+        renderer.apply_action_input(&router.next_tick())?;
+        crate::action_replay::advance_replay_tick(&mut renderer, tick)?;
+    }
+    let position = renderer.physics_2d_snapshot().unwrap().bodies[0].position[0];
+    let moved = sample(&mut renderer, Duration::from_millis(167))? - x;
+    assert!(position > 0.6 && (moved - position).abs() < 1e-5);
+    Ok(())
+}
+
+#[test]
+fn indexed_rigid_player_body_moves_with_the_character() -> Result<()> {
+    let mut scene = json!({
+        "id":"main","title":"Main","background":[0,0,0],"hdr":{},
+        "geometry":{"type":"entities",
+            "character":{"actor":"actor","colliders":[]},
+            "terrain":crate::TerrainSettings::default(),
+            "entities":[
+                {"id":"actor","name":"Actor","transform":{"translation":[0,1,0]}},
+                {"id":"body","name":"Body","parent":"actor",
+                 "transform":{"translation":[0,0.5,0],"scale":[0.3,0.5,0.3]},
+                 "visual":{"type":"cube"}}
+            ]
+        }
+    });
+    let count = zeph_rhi::MAX_VERTICES / crate::geometry::CUBE_VERTICES + 1;
+    let entities = scene["geometry"]["entities"].as_array_mut().unwrap();
+    entities.extend((0..count).map(|index| {
+        json!({
+            "id":format!("prop-{index}"),"name":format!("Prop {index}"),
+            "transform":{"translation":[10.0+index as f32,1,0]},"visual":{"type":"cube"}
+        })
+    }));
+    let manifest = serde_json::to_vec(&json!({
+        "version":1,"title":"Indexed player","default_scene":"main","scenes":[scene],
+    }))?;
+    let project = Project::read_manifest(&manifest[..])?;
+    let extent = Extent {
+        width: 640,
+        height: 400,
+    };
+    let mut renderer = SceneRenderer::new(&project, 0)?;
+    assert!(renderer.uses_indexed_entities());
+    let sample = |renderer: &mut SceneRenderer, elapsed| -> Result<Vec<[f32; 4]>> {
+        let frame = renderer.frame_at_current_pose(&project, extent, elapsed)?;
+        let visibility = frame.visibility.expect("indexed frame");
+        Ok(visibility
+            .instances()
+            .iter()
+            .map(|instance| instance.center_half_size)
+            .collect())
+    };
+    let first = sample(&mut renderer, Duration::ZERO)?;
+    for _ in 0..30 {
+        renderer.apply_input(&zeph_input::PlayerActions::default())?;
+    }
+    let next = sample(&mut renderer, Duration::from_millis(500))?;
+    let changed: Vec<_> = first
+        .iter()
+        .zip(&next)
+        .filter(|(old, new)| old != new)
+        .collect();
+    assert_eq!(changed.len(), 1);
+    let (before, after) = changed[0];
+    assert!((before[1] - after[1]) > 0.8);
+    let character = renderer.character_snapshot().unwrap();
+    assert!(character.grounded);
+    let body_offset = Vec3::from_array([0.0, 0.5, 0.0]);
+    assert!(
+        Vec3::new(after[0], after[1], after[2])
+            .abs_diff_eq(Vec3::from_array(character.feet) + body_offset, 1e-5)
+    );
+    Ok(())
+}
 
 #[test]
 fn authored_batching_reports_the_renderer_decision() -> Result<()> {
@@ -45,7 +163,10 @@ fn authored_batching_reports_the_renderer_decision() -> Result<()> {
 
     let hdr = project.scenes[0].hdr.take();
     let ldr = original.rebuild_authored(&project, 0)?;
-    assert_eq!(ldr.authored_batching(), Some(AuthoredBatching::HdrDisabled));
+    assert_eq!(
+        ldr.authored_batching(),
+        Some(AuthoredBatching::BelowThreshold)
+    );
     project.scenes[0].hdr = hdr;
     project.scenes[0].source_mesh_coordinates = true;
     let indexed = ldr.rebuild_authored(&project, 0)?;
@@ -262,6 +383,54 @@ fn sculpting_terrain_keeps_indexed_geometry_and_updates_picking() -> Result<()> 
     let extent_without_area = Extent::default();
     edited.frame_at_current_pose(session.project(), extent_without_area, Duration::ZERO)?;
     assert!(edited.terrain_hit(extent, [400.0, 300.0]).is_none());
+    Ok(())
+}
+
+#[test]
+fn standard_indexed_terrain_and_bitmap_hud_cover_the_stream_in_order() -> Result<()> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+    let mut project = Project::load(&root)?;
+    let hud = project.scene_index(Some("runtime-ui"))?;
+    let index = project.scene_index(Some("title-screen"))?;
+    project.scenes[index].runtime_ui = project.scenes[hud].runtime_ui.clone();
+    let scene = &mut project.scenes[index];
+    scene.hdr = None;
+    scene.source_mesh_coordinates = true;
+    let crate::Geometry::Entities(entities) = &mut scene.geometry else {
+        unreachable!("title screen is an entity scene");
+    };
+    let terrain = crate::TerrainSettings::default();
+    let terrain_count = terrain.vertex_budget();
+    entities.terrain = Some(terrain);
+
+    let extent = Extent {
+        width: 960,
+        height: 600,
+    };
+    let mut renderer = SceneRenderer::authored(&project, index)?;
+    let mut textures = SceneTextureCache::default();
+    let mut slots = TextureSlots::default();
+    renderer.prepare_textures(&project, &mut textures, |_| Ok(slots.insert(())))?;
+    renderer
+        .frame_at_current_pose(&project, extent, Duration::ZERO)?
+        .with_textures(&textures, project.scenes[index].texture_id(), |frame| {
+            frame.validate()?;
+            assert!(frame.visibility.is_some());
+            assert!(frame.lighting.is_none());
+            let (terrain, overlays) = frame.stream_draws().split_first().unwrap();
+            assert_eq!(terrain.vertex_count as usize, terrain_count);
+            assert!(terrain.texture.is_none());
+            assert!(overlays.iter().all(|draw| draw.is_screen_overlay()));
+            assert!(overlays.iter().any(|draw| draw.raster_texture().is_some()));
+            Ok(())
+        })?;
+    let pick = renderer.authored_pick_frame(extent).unwrap();
+    let point = [0.35, 0.0, -0.23];
+    let cursor = pick.view().project(point).unwrap();
+    assert!(
+        Vec3::from_array(renderer.terrain_hit(extent, cursor).unwrap())
+            .abs_diff_eq(Vec3::from_array(point), 1e-4)
+    );
     Ok(())
 }
 
@@ -599,7 +768,7 @@ fn authored_foliage_reuses_paused_slots_and_keeps_caster_envelope() -> Result<()
 }
 
 #[test]
-fn oversized_authored_world_stays_pickable_and_keeps_hdr_on_rejected_edit() -> Result<()> {
+fn oversized_authored_world_stays_pickable_in_both_render_modes() -> Result<()> {
     let extent = Extent {
         width: 1920,
         height: 1080,
@@ -670,14 +839,36 @@ fn oversized_authored_world_stays_pickable_and_keeps_hdr_on_rejected_edit() -> R
         session
             .execute(EditCommand::SetEntityHdr {
                 scene: "world".into(),
-                hdr: None
+                hdr: Some(Box::new(crate::HdrSettings {
+                    sun_direction: Some([0.0; 3]),
+                    ..Default::default()
+                })),
             })
             .is_err()
     );
     assert_eq!(session.revision(), before);
-    manifest["scenes"][0].as_object_mut().unwrap().remove("hdr");
-    let bytes = serde_json::to_vec(&manifest)?;
-    assert!(Project::read_manifest(bytes.as_slice()).is_err());
+    assert!(session.project().scenes[0].hdr().is_some());
+    session.execute(EditCommand::SetEntityHdr {
+        scene: "world".into(),
+        hdr: None,
+    })?;
+    let project = session.project();
+    let mut renderer = SceneRenderer::authored(project, 0)?;
+    renderer
+        .frame(project, extent, Duration::ZERO)?
+        .with_textures(&textures, None, |frame| {
+            frame.validate()?;
+            assert!(frame.lighting.is_none());
+            assert_eq!(frame.visibility.unwrap().instance_count(), 120);
+            Ok(())
+        })?;
+    assert_eq!(
+        renderer
+            .authored_pick_frame(extent)
+            .unwrap()
+            .pick([960.0, 540.0]),
+        Some("cube-0")
+    );
     manifest["scenes"][0]["hdr"] = json!({"sun_direction": [0.0, 0.0, 0.0]});
     let bytes = serde_json::to_vec(&manifest)?;
     assert!(Project::read_manifest(bytes.as_slice()).is_err());

@@ -125,6 +125,10 @@ impl SpriteTexture {
     }
 
     pub fn new(texture: &Texture) -> Result<Self> {
+        Self::with_alpha_cutoff(texture, 1)
+    }
+
+    pub(super) fn with_alpha_cutoff(texture: &Texture, cutoff: u8) -> Result<Self> {
         let pixels = texture.transcode(false)?;
         let opaque = pixels
             .mips
@@ -132,7 +136,11 @@ impl SpriteTexture {
             .all(|mip| mip.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
         let base = pixels.mips[0].as_chunks::<4>().0;
         let mut transparent = Vec::new();
-        for (index, _) in base.iter().enumerate().filter(|(_, pixel)| pixel[3] == 0) {
+        for (index, _) in base
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[3] < cutoff)
+        {
             if transparent.is_empty() {
                 transparent.resize(base.len().div_ceil(64), 0);
             }
@@ -145,7 +153,7 @@ impl SpriteTexture {
         })
     }
 
-    fn covers(&self, uv: [f64; 2]) -> bool {
+    pub(super) fn covers(&self, uv: [f64; 2]) -> bool {
         if self.transparent.is_empty() {
             return true;
         }

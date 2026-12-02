@@ -27,6 +27,7 @@ pub(crate) const MATERIAL_VERTEX_BUFFERS: [wgpu::VertexBufferLayout<'static>; 3]
 
 pub(crate) struct Pipelines {
     pub(super) colored: wgpu::RenderPipeline,
+    pub(super) terrain: Option<wgpu::RenderPipeline>,
     pub(super) particle: Option<wgpu::RenderPipeline>,
     pub(crate) textured: wgpu::RenderPipeline,
     pub(super) blended_sprite: Option<wgpu::RenderPipeline>,
@@ -79,6 +80,7 @@ impl Pipelines {
                 &[vertex_layout(&color_attributes)],
                 (samples, false, None),
             ),
+            terrain: None,
             particle: None,
             textured: create_pipeline(
                 device,
@@ -86,7 +88,7 @@ impl Pipelines {
                 TEXTURE_SHADER,
                 ("vs_main", "fs_main"),
                 Some(&sprite_layout),
-                &[vertex_layout(&VERTEX_ATTRIBUTES[..3])],
+                &[vertex_layout(&VERTEX_ATTRIBUTES)],
                 (samples, false, None),
             ),
             blended_sprite: None,

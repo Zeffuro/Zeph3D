@@ -7,9 +7,12 @@ use zeph_rhi::{MaterialDetailVertex, MaterialUvVertex};
 use crate::{AuthoredMaterial, Project, materials::RetainedFace};
 
 #[derive(Debug, Default)]
-pub(super) struct Tangents {
+pub(super) struct MeshGeometryCache {
     primary: OnceLock<Vec<[f32; 4]>>,
     imported: OnceLock<Vec<[f32; 4]>>,
+    pub(super) vertices_without_normal_maps: OnceLock<usize>,
+    pub(super) vertices_with_primary_normal_map: OnceLock<usize>,
+    pub(super) vertices_with_imported_normal_maps: OnceLock<usize>,
 }
 
 pub(super) struct DrawTangents<'a> {
@@ -19,7 +22,7 @@ pub(super) struct DrawTangents<'a> {
 
 impl Project {
     pub(super) fn tangents(&self, mesh: usize) -> &[[f32; 4]] {
-        self.mesh_tangents[mesh]
+        self.mesh_geometry[mesh]
             .primary
             .get_or_init(|| build_tangents(&self.meshes[mesh], false))
     }
@@ -27,7 +30,7 @@ impl Project {
     pub(super) fn imported_tangents(&self, mesh: usize) -> &[[f32; 4]] {
         let geometry = &self.meshes[mesh];
         if geometry.has_separate_uvs() {
-            self.mesh_tangents[mesh]
+            self.mesh_geometry[mesh]
                 .imported
                 .get_or_init(|| build_tangents(geometry, true))
         } else {
@@ -98,7 +101,7 @@ pub(super) fn append(
     }
 }
 
-fn build_tangents(mesh: &Mesh, imported: bool) -> Vec<[f32; 4]> {
+pub(super) fn build_tangents(mesh: &Mesh, imported: bool) -> Vec<[f32; 4]> {
     let count = mesh
         .primitives()
         .iter()

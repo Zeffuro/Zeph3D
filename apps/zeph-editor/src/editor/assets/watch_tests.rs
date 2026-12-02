@@ -9,6 +9,7 @@ use anyhow::Result;
 
 use super::{
     AssetBrowser, Outcome,
+    jobs::{Job, WorkersBusy},
     tests::asset_fixture,
     watch::{Changes, Signal},
 };
@@ -26,6 +27,21 @@ fn until(browser: &mut AssetBrowser, ready: impl Fn(&AssetBrowser) -> bool) {
             serde_json::to_value(browser.inspect(0, 20)).unwrap()
         );
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn refresh_when_worker_available(mut refresh: impl FnMut() -> Result<()>) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut retried = false;
+    loop {
+        match refresh() {
+            Ok(()) => return Ok(retried),
+            Err(error) if error.is::<WorkersBusy>() && Instant::now() < deadline => {
+                retried = true;
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -95,12 +111,17 @@ fn source_notifications_survive_the_cooked_directory_exchange() -> Result<()> {
     fs::write(assets.join("old.txt"), b"original")?;
     fs::write(stage.join("new.txt"), b"replacement")?;
 
+    Job::refuse_next_start();
     let mut browser = AssetBrowser::watched(&root, None);
+    assert!(!browser.is_busy());
+    assert!(browser.signal.as_ref().unwrap().pending());
     until(&mut browser, |browser| browser.scan_generation == 1);
+    assert!(browser.watcher.is_some() && browser.watch_warning.is_none());
+    assert!(matches!(browser.outcome, Outcome::Ready));
     let signal = Signal::new(None);
     browser.signal = Some(signal.clone());
     browser.watcher.as_mut().unwrap().pause_cooked();
-    browser.refresh()?;
+    refresh_when_worker_available(|| browser.refresh())?;
     until(&mut browser, |browser| browser.scan_generation == 2);
     assert!(browser.watcher.as_ref().unwrap().active());
 
@@ -135,7 +156,7 @@ fn source_notifications_survive_the_cooked_directory_exchange() -> Result<()> {
     assert!(!observed.invalidates(Path::new("source/unrelated.bin")));
 
     signal.queue(observed);
-    browser.refresh_reimport_index()?;
+    refresh_when_worker_available(|| browser.refresh_reimport_index())?;
     until(&mut browser, |browser| browser.scan_generation == 3);
     for path in [before, after] {
         let file = &browser.index.files[browser.index.find(path).unwrap()];
@@ -148,7 +169,8 @@ fn source_notifications_survive_the_cooked_directory_exchange() -> Result<()> {
 #[test]
 fn reimport_rearm_acknowledges_pending_events_only_after_a_successful_scan() -> Result<()> {
     let (_fixture, root) = asset_fixture()?;
-    let mut browser = AssetBrowser::new(root.path());
+    let mut browser = AssetBrowser::with_index(root.path(), Default::default());
+    refresh_when_worker_available(|| browser.refresh())?;
     until(&mut browser, |browser| browser.scan_generation == 1);
     let signal = Signal::new(None);
     browser.signal = Some(signal.clone());
@@ -156,7 +178,7 @@ fn reimport_rearm_acknowledges_pending_events_only_after_a_successful_scan() -> 
     let during = Path::new("source/during.bin");
 
     signal.queue(Changes::source(before));
-    browser.refresh_reimport_index()?;
+    let retried = refresh_when_worker_available(|| browser.refresh_reimport_index())?;
     assert!(!signal.pending());
     signal.queue(Changes::source(during));
     assert!(browser.cancel());
@@ -164,11 +186,14 @@ fn reimport_rearm_acknowledges_pending_events_only_after_a_successful_scan() -> 
     assert!(matches!(browser.outcome, Outcome::Cancelled));
     let events = signal.take(false).expect("cancelled invalidations");
     assert!(events.invalidates(before) && events.invalidates(during));
-    assert!(!events.invalidates(Path::new("assets/untouched.zasset")));
+    assert!(!events.invalidates(Path::new("source/untouched.bin")));
+    if !retried {
+        assert!(!events.invalidates(Path::new("assets/untouched.zasset")));
+    }
 
     browser.root = root.path().join("missing");
     signal.queue(Changes::source(before));
-    browser.refresh_reimport_index()?;
+    refresh_when_worker_available(|| browser.refresh_reimport_index())?;
     until(&mut browser, |browser| !browser.is_busy());
     assert!(matches!(browser.outcome, Outcome::Failed(_)));
     assert!(
@@ -180,7 +205,7 @@ fn reimport_rearm_acknowledges_pending_events_only_after_a_successful_scan() -> 
 
     browser.root = root.path().to_owned();
     signal.queue(Changes::source(before));
-    browser.refresh_reimport_index()?;
+    refresh_when_worker_available(|| browser.refresh_reimport_index())?;
     assert!(!signal.pending());
     signal.queue(Changes::source(during));
     until(&mut browser, |browser| !browser.is_busy());
@@ -191,7 +216,7 @@ fn reimport_rearm_acknowledges_pending_events_only_after_a_successful_scan() -> 
     assert!(!events.invalidates(before) && events.invalidates(during));
 
     signal.queue(Changes::rearm_assets());
-    browser.refresh_reimport_index()?;
+    refresh_when_worker_available(|| browser.refresh_reimport_index())?;
     browser.finish_reimport_scan(true, true);
     assert!(signal.take(false).expect("missed watcher rearm").rearm);
     until(&mut browser, |browser| !browser.is_busy());

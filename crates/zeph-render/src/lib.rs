@@ -1,6 +1,19 @@
 pub mod action_replay;
+mod animation_graph;
+mod animation_machine;
+mod animation_machine_runtime;
+pub use animation_graph::AnimationGraphBinding;
+pub use animation_machine::{
+    AnimationCondition, AnimationControllerSpeed, AnimationSpeedComparison, AnimationState,
+    AnimationStateMachine, AnimationTransition,
+};
 pub mod ascii;
 mod asset_placement;
+mod behavior_graph;
+pub use behavior_graph::{BehaviorGraphBinding, BehaviorGraphSlots};
+mod behavior_graph_project;
+mod behavior_machine;
+mod behavior_machine_runtime;
 mod branding;
 mod camera;
 mod character;
@@ -22,10 +35,13 @@ mod material_library;
 mod materials;
 mod navigation;
 mod particles;
+mod physics_2d;
+mod physics_3d;
 mod picking;
 mod prefab;
 mod presenter;
 mod project_meshes;
+pub mod project_shaders;
 mod recipe;
 mod recipe_package;
 mod runtime_ui;
@@ -55,6 +71,10 @@ mod script_asset_references;
 pub mod script_properties;
 pub mod settings;
 mod skinned;
+mod spatial_motors;
+mod sprite_animation;
+mod sprite_facing;
+pub use sprite_animation::{SpriteAnimation, SpriteAnimationClip, SpriteAnimationFrame};
 mod terrain;
 mod trial_view;
 
@@ -72,26 +92,35 @@ use zeph_asset::{
 };
 
 pub use asset_placement::{AssetPlacementShape, LoadAssetPlacement};
+pub use behavior_machine::{
+    BehaviorCondition, BehaviorMotion, BehaviorMotorAction, BehaviorState, BehaviorStateMachine,
+    BehaviorTransition, BehaviorWrite, MAX_BEHAVIOR_CONDITIONS, MAX_BEHAVIOR_ENTRY_WRITES,
+    MAX_BEHAVIOR_MOTION_OFFSET, MAX_BEHAVIOR_MOTION_SPEED, MAX_BEHAVIOR_STATES,
+    MAX_BEHAVIOR_TRANSITIONS,
+};
 pub use branding::{BrandingIcon, ProjectBranding, default_branding_icon};
 pub use camera::{
-    CameraDisplay, CameraFollow, CameraFollowCollision, CameraInterpolation, CameraKey,
-    CameraMotion, CameraOffsetSpace, CameraPath, CameraPose, CheckpointShotSettings,
+    CameraCollisionSource, CameraDisplay, CameraFollow, CameraFollowCollision, CameraInterpolation,
+    CameraKey, CameraMotion, CameraOffsetSpace, CameraPath, CameraPose, CheckpointShotSettings,
     EditorAxisView, EditorCamera, EditorProjection, SceneCamera, SceneCameras,
 };
 pub use character::{
-    CharacterCollider, CharacterCollisionSettings, CharacterSettings, CharacterSnapshot,
-    CharacterTriggerEvent, CharacterTriggerPhase, CheckpointTarget, MAX_TRIGGER_CONNECTIONS,
-    MovementBasis, PlatformMotion, ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot,
-    TrialContactSettings, TrialDelivery, TrialSettings, TrialSnapshot, TrialSummary,
-    TrialTargetSettings, TrialTargetSnapshot, TriggerConnection, validate_trigger_connections,
+    AirborneClipSnapshot, CharacterCollider, CharacterCollisionSettings, CharacterFacing,
+    CharacterJumpSource, CharacterSettings, CharacterSnapshot, CharacterTriggerEvent,
+    CharacterTriggerPhase, CheckpointTarget, FootContactSnapshot, FootPlacementBinding,
+    FootPlacementJoint, FootPlacementSettings, FootPlacementSnapshot, LocomotionSettings,
+    LocomotionSnapshot, MAX_TRIGGER_CONNECTIONS, MovementBasis, PlatformMotion, ProjectileSnapshot,
+    RootMotionSettings, RootMotionSnapshot, TrialContactSettings, TrialDelivery, TrialSettings,
+    TrialSnapshot, TrialSummary, TrialTargetSettings, TrialTargetSnapshot, TriggerConnection,
+    validate_trigger_connections,
 };
+pub use components::BEHAVIOR_STATE_MACHINE_ID;
 pub use duel::{DuelBox, DuelInputFrame, DuelRules, DuelSettings, DuelSnapshot, DuelStrike};
 pub use editing::PreparedCookedRefresh;
-#[cfg(feature = "wasm")]
 pub use entity_runtime::{pack_rust_script_properties, rust_script_properties};
 pub use entity_scene::{
     Entity, EntityEditorState, EntityScene, EntityTransform, EntityVisual, EntityWorldTransforms,
-    MAX_SCENE_ENTITIES,
+    MAX_SCENE_ENTITIES, SpriteFacing,
 };
 pub use hybrid::{PickTarget, SpriteAlphaMode, WorldSprite};
 pub use material_library::{
@@ -106,6 +135,8 @@ pub use navigation::{
 };
 pub use particles::ParticleEmitterSettings;
 pub use particles::{AnimationBurstSnapshot, AnimationParticleBurst};
+pub use physics_2d::{BodySnapshot2d, PhysicsSnapshot2d, SensorEvent2d, SensorPhase2d};
+pub use physics_3d::RigidBodySnapshot3d;
 pub use picking::{AuthoredPickFrame, ViewportProjection};
 pub use prefab::{
     EntityClipboard, EntityOverride, MAX_ENTITY_CLIPBOARD_BYTES, PREFAB_VERSION, PrefabDefinition,
@@ -134,7 +165,7 @@ use scene_2d::Scene2d;
 pub use scene_audio::SceneAudio;
 pub use scene_documents::{PreparedManifest, SceneDocuments};
 pub use scene_lighting::{
-    AmbientOcclusionSettings, BloomSettings, FogSettings, GradeSettings, HdrSettings,
+    AmbientOcclusionSettings, BloomSettings, ColorBalance, FogSettings, GradeSettings, HdrSettings,
     HeightFogSettings, LightingEnvironment, LightingOverrides, LightingView, LocalLight,
     RadianceCascades, SceneEffects, ShadowCascadeSettings, SpotCone,
 };
@@ -148,11 +179,13 @@ pub use skinned::{
     AnimationEvent, AnimationEventSnapshot, AnimationMarker, AnimationPlayback,
     EntityAnimationEventSnapshot, EntityAnimationTrackSnapshot, MAX_ANIMATION_MARKERS,
 };
-pub use terrain::{TerrainBrush, TerrainSettings};
+pub use spatial_motors::SpatialMotorSnapshot;
+pub use terrain::{MAX_TERRAIN_LAYERS, TerrainBrush, TerrainLayer, TerrainSettings};
 pub use zeph_fs::{
     PROJECT_EXTENSION, PROJECT_MANIFEST, is_project_descriptor, project_manifest_path,
 };
 pub use zeph_gameplay::ability::{AbilityConfig, Targeting};
+pub use zeph_gameplay::character::{CameraObstruction, CameraRigConfig};
 pub use zeph_gameplay::{
     ability::{AbilityConfig as LaneAbilityConfig, Targeting as LaneTargeting},
     lane::{LanePhase, LaneSettings, LaneSnapshot, LaneSummary, LaneUnitSettings},
@@ -201,6 +234,18 @@ pub struct Project {
     #[serde(
         default,
         deserialize_with = "recipe::deserialize_unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) animation_graphs: BTreeMap<AssetId, AnimationStateMachine>,
+    #[serde(
+        default,
+        deserialize_with = "recipe::deserialize_unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) behavior_graphs: BTreeMap<AssetId, BehaviorStateMachine>,
+    #[serde(
+        default,
+        deserialize_with = "recipe::deserialize_unique_map",
         skip_serializing_if = "RecipeLibrary::is_empty"
     )]
     recipes: RecipeLibrary,
@@ -225,7 +270,7 @@ pub struct Project {
     #[serde(skip)]
     meshes: Vec<Mesh>,
     #[serde(skip)]
-    mesh_tangents: Vec<material_detail::Tangents>,
+    mesh_geometry: Vec<material_detail::MeshGeometryCache>,
     #[serde(skip)]
     mesh_lods: Vec<presenter::MeshLods>,
     #[serde(skip)]
@@ -234,6 +279,8 @@ pub struct Project {
     motion_source: std::sync::OnceLock<u64>,
     #[serde(skip)]
     cooked_asset_root: Option<PathBuf>,
+    #[serde(skip)]
+    project_shaders: BTreeMap<AssetId, project_shaders::LoadedShader>,
     #[serde(skip)]
     root_motion_sources: HashMap<AssetId, std::sync::Arc<zeph_asset::SkinAsset>>,
     #[serde(skip)]
@@ -254,6 +301,8 @@ pub struct Project {
     ui_documents: HashMap<AssetId, zeph_ui::Document>,
     #[serde(skip)]
     audio_paths: HashMap<AssetId, PathBuf>,
+    #[serde(skip)]
+    button_sound_paths: HashMap<AssetId, PathBuf>,
     #[cfg(feature = "luau")]
     #[serde(skip)]
     scripts: HashMap<AssetId, String>,
@@ -271,6 +320,8 @@ pub struct Scene {
     pub editor_folder: Option<String>,
     #[serde(default, skip_serializing_if = "SceneCameras::is_empty")]
     pub cameras: SceneCameras,
+    #[serde(skip)]
+    camera_terrain_probe: camera::TerrainProbeCache,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     source_mesh_coordinates: bool,
     background: [f32; 3],
@@ -310,6 +361,7 @@ enum Projection {
     #[default]
     Perspective,
     Isometric,
+    Orthographic,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -400,9 +452,20 @@ impl Project {
         let assets = CookedAssetDir::open(&directory)?;
         let runtime_assets = RuntimeAssetDir::open(&directory)?;
         project.load_cooked_textures(&assets)?;
+        let terrain_textures = project.read_terrain_textures(
+            project.terrain_texture_ids(),
+            |_| false,
+            |id| assets.load_texture(id),
+        )?;
+        project.textures.extend(terrain_textures);
         let decals = project.read_decal_textures(&assets, project.decal_texture_ids())?;
         project.textures.extend(decals);
+        let sprites = project.read_sprite_textures(&assets, project.sprite_texture_ids())?;
+        project.textures.extend(sprites);
         project.load_runtime_ui_sources(&runtime_assets)?;
+        project.button_sound_paths =
+            runtime_ui::load_button_sound_paths(&runtime_assets, project.button_sound_asset_ids())?;
+        project.load_project_shaders(&runtime_assets)?;
         let images = project.read_ui_image_textures(&assets, project.ui_image_textures())?;
         project.validate_ui_image_layouts(&images)?;
         project.textures.extend(images);
@@ -451,6 +514,7 @@ impl Project {
         project.load_scene_skins(&assets)?;
         project.load_scene_meshes(&assets)?;
         project.cooked_asset_root = Some(assets.directory().to_owned());
+        project.validate_prefab_sprite_animations(&project.prefabs, &Default::default())?;
         project.load_entity_skins(&assets)?;
         project.load_root_motion_sources()?;
         project.validate_entity_scene_assets()?;
@@ -520,6 +584,8 @@ impl Project {
             map.validate().context("validate project input bindings")?;
         }
         validate_recipe_library(&project.recipes)?;
+        project.validate_animation_graphs()?;
+        project.validate_behavior_graphs(project.input_map())?;
         zeph_scene::validate_gameplay_values(&project.game_variables).context("game variables")?;
         if let Some(settings) = project.gameplay_saves() {
             ensure!(
@@ -538,6 +604,16 @@ impl Project {
             &project.recipes,
         )?;
         let library = prefab::ResolvedPrefabLibrary::new(&project.prefabs)?;
+        project.validate_prefab_animation_machines(
+            &project.prefabs,
+            project.input_map(),
+            project.game_variables(),
+        )?;
+        project.validate_prefab_behavior_machines(
+            &project.prefabs,
+            project.input_map(),
+            project.game_variables(),
+        )?;
         let mut scene_ids = HashSet::new();
         for scene in &mut project.scenes {
             validate_scene_id(&scene.id)?;
@@ -549,6 +625,7 @@ impl Project {
             if let Geometry::Entities(definition) = &mut scene.geometry {
                 definition
                     .resolve_prefabs_with(&library)
+                    .and_then(|()| definition.resolve_behavior_graphs(&project.behavior_graphs))
                     .with_context(|| format!("scene {:?}", scene.id))?;
             }
             scene
@@ -629,9 +706,11 @@ impl Project {
     pub fn asset_ids(&self) -> impl Iterator<Item = &AssetId> {
         self.cooked_asset_ids()
             .chain(self.audio_asset_ids())
+            .chain(self.button_sound_asset_ids())
             .chain(self.script_asset_ids())
             .chain(self.plugin_asset_ids())
             .chain(self.runtime_ui_asset_ids())
+            .chain(self.project_shader_ids())
     }
 
     pub fn cooked_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
@@ -651,6 +730,8 @@ impl Project {
             .chain(self.ui_image_textures())
             .chain(self.ui_typeface_ids())
             .chain(self.decal_texture_ids())
+            .chain(self.terrain_texture_ids())
+            .chain(self.sprite_texture_ids())
             .chain(self.script_property_assets(false))
             .chain(
                 self.materials
@@ -673,6 +754,27 @@ impl Project {
             .flat_map(|scene| &scene.entities)
             .chain(self.prefabs.values().flat_map(|prefab| &prefab.entities))
             .filter_map(Entity::decal_texture)
+    }
+
+    fn sprite_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.scenes
+            .iter()
+            .filter_map(Scene::entities)
+            .flat_map(EntityScene::sprite_texture_ids)
+            .chain(
+                self.prefabs
+                    .values()
+                    .flat_map(|prefab| &prefab.entities)
+                    .flat_map(Entity::sprite_texture_ids),
+            )
+    }
+
+    fn terrain_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.scenes
+            .iter()
+            .filter_map(Scene::entities)
+            .filter_map(|scene| scene.terrain.as_ref())
+            .flat_map(TerrainSettings::texture_ids)
     }
 
     fn entity_skin_ids(&self) -> impl Iterator<Item = &AssetId> {
@@ -1042,7 +1144,10 @@ impl Scene {
                 "scene rotation must be finite"
             ),
             Geometry::MaterialSpheres { spheres } => materials::validate_spheres(spheres)?,
-            Geometry::Entities(definition) => definition.validate()?,
+            Geometry::Entities(definition) => {
+                definition.validate()?;
+                self.validate_physics_2d(definition)?;
+            }
             Geometry::Triangle {}
             | Geometry::TexturedQuad { .. }
             | Geometry::GameplayReload {}
@@ -1106,6 +1211,16 @@ impl Scene {
             || self.character().is_some()
             || self.navigation().is_some()
             || self.duel().is_some()
+            || self.entities().is_some_and(EntityScene::has_movement_2d)
+            || self.entities().is_some_and(|scene| {
+                scene.behavior_machines().next().is_some()
+                    || scene.entities.iter().any(|entity| {
+                        entity.components.has_animation_state_machine()
+                            || entity.components.sprite_animation().is_some()
+                            || entity.components.character_motor_3d().is_some()
+                            || physics_3d::has_dynamic_body(entity)
+                    })
+            })
             || self.has_runtime_ui()
     }
 

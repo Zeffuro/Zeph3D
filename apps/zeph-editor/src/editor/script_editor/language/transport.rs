@@ -18,9 +18,12 @@ use url::Url;
 use super::protocol::TOKEN_TYPES;
 
 mod rust;
+#[cfg(test)]
+mod tests;
 pub(super) use rust::rust_available;
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(8);
+const HOVER_TIMEOUT: Duration = Duration::from_secs(2);
 const RUST_WORKSPACE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -76,6 +79,7 @@ pub(super) struct Server {
     pub(super) legend: Vec<String>,
     pub(super) diagnostic_provider: bool,
     pub(super) definition_provider: bool,
+    pub(super) hover_provider: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -141,7 +145,11 @@ impl Server {
         #[cfg(feature = "luau")]
         {
             let path = resources.path().join("zeph-entity.d.luau");
-            std::fs::write(&path, zeph_luau::authoring::entity_definitions())?;
+            let fields = zeph_render::components::documented_script_fields();
+            std::fs::write(
+                &path,
+                zeph_luau::authoring::entity_definitions_with_fields(fields),
+            )?;
             let mut assignment = std::ffi::OsString::from("@zeph3d=");
             assignment.push(path);
             command.arg("--definitions").arg(assignment);
@@ -195,6 +203,7 @@ impl Server {
             legend: Vec::new(),
             diagnostic_provider: false,
             definition_provider: false,
+            hover_provider: false,
         };
         server.reader = Some(
             thread::Builder::new()
@@ -226,6 +235,7 @@ impl Server {
                     "textDocument": {
                         "completion": {"completionItem": {"snippetSupport": false}},
                         "definition": {"linkSupport": true},
+                        "hover": {"contentFormat": ["markdown", "plaintext"]},
                         "diagnostic": {"relatedDocumentSupport": false},
                         "semanticTokens": {
                             "requests": {"full": true}, "formats": ["relative"],
@@ -254,6 +264,8 @@ impl Server {
         server.diagnostic_provider = capabilities["diagnosticProvider"].is_object();
         let definition = &capabilities["definitionProvider"];
         server.definition_provider = definition == true || definition.is_object();
+        let hover = &capabilities["hoverProvider"];
+        server.hover_provider = hover == true || hover.is_object();
         server.notify("initialized", json!({}))?;
         if matches!(language, LanguageId::Rust) {
             server.wait_for_rust_workspace()?;
@@ -274,13 +286,33 @@ impl Server {
     }
 
     pub(super) fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        self.request_until(method, params, RESPONSE_TIMEOUT, None)
+    }
+
+    pub(super) fn request_hover(&mut self, params: Value, cancelled: &AtomicBool) -> Result<Value> {
+        self.request_until("textDocument/hover", params, HOVER_TIMEOUT, Some(cancelled))
+    }
+
+    fn request_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + timeout;
         for _ in 0..3 {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Ok(Value::Null);
+            }
             self.request_id += 1;
             let id = self.request_id;
             self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
             loop {
-                let message = self.receive(method, deadline)?;
+                let Some(message) = self.receive(method, deadline, cancelled)? else {
+                    self.notify("$/cancelRequest", json!({"id": id}))?;
+                    return Ok(Value::Null);
+                };
                 if message["id"].as_u64() != Some(id) {
                     continue;
                 }
@@ -293,6 +325,9 @@ impl Server {
                 if error.is_null() {
                     return Ok(message.get("result").cloned().unwrap_or(Value::Null));
                 }
+                if cancelled.is_some() {
+                    return Ok(Value::Null);
+                }
                 bail!(
                     "{} language server {method}: {}",
                     self.language.name(),
@@ -303,17 +338,23 @@ impl Server {
         Ok(Value::Null)
     }
 
-    fn receive(&mut self, method: &str, deadline: Instant) -> Result<Value> {
+    fn receive(
+        &mut self,
+        method: &str,
+        deadline: Instant,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<Value>> {
         let name = self.language.name();
         loop {
             ensure!(
                 !self.cancelled.load(Ordering::Relaxed),
                 "{name} language server stopped"
             );
-            ensure!(
-                Instant::now() < deadline,
-                "{name} language server timed out during {method}"
-            );
+            let expired = Instant::now() >= deadline;
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed) || expired) {
+                return Ok(None);
+            }
+            ensure!(!expired, "{name} language server timed out during {method}");
             let message = match self.messages.recv_timeout(Duration::from_millis(50)) {
                 Ok(message) => message?,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -325,14 +366,16 @@ impl Server {
                 self.answer(method, &message)?;
                 continue;
             }
-            return Ok(message);
+            return Ok(Some(message));
         }
     }
 
     fn wait_for_rust_workspace(&mut self) -> Result<()> {
         let deadline = Instant::now() + RUST_WORKSPACE_TIMEOUT;
         loop {
-            let message = self.receive("indexing", deadline)?;
+            let message = self
+                .receive("indexing", deadline, None)?
+                .context("Rust indexing cancelled")?;
             if message["method"] == "experimental/serverStatus"
                 && message["params"]["quiescent"] == true
             {

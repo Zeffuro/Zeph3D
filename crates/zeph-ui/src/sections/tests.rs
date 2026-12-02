@@ -44,6 +44,7 @@ fn scrolling_sections() -> Document {
         startup_layer: Layer::Hud,
         layers: Vec::new(),
         text_styles: Default::default(),
+        button_appearances: Default::default(),
         nodes: vec![
             panel,
             section(2, 1, false),

@@ -1,16 +1,66 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use zeph_asset::AssetId;
+use zeph_asset::{AssetId, Texture};
 
 use crate::{
     Geometry, Project, Scene,
     editing::{Change, EditSession, HistoryEntry, changes::reverse},
-    project_meshes::validate_decal_color_space,
+    project_meshes::{validate_decal_color_space, validate_terrain_texture},
     runtime_ui::{images, validate_font},
 };
 
 use super::PreparedCookedRefresh;
+
+impl EditSession {
+    pub fn validate_staged_terrain_textures(
+        &mut self,
+        textures: &BTreeMap<AssetId, Texture>,
+    ) -> Result<()> {
+        let invalid: BTreeSet<_> = textures
+            .iter()
+            .filter_map(|(id, texture)| {
+                validate_terrain_texture(id, texture).is_err().then_some(id)
+            })
+            .collect();
+        if invalid.is_empty() {
+            return Ok(());
+        }
+        let validate = |project: &Project| {
+            for id in project
+                .terrain_texture_ids()
+                .filter(|id| invalid.contains(id))
+            {
+                validate_terrain_texture(id, &textures[id])?;
+            }
+            Ok(())
+        };
+        let project = &mut self.project;
+        validate(project)?;
+        let mut edits = self
+            .transaction
+            .as_mut()
+            .map(|preview| &mut preview.changes);
+        let mut result = Ok(());
+        if let Some(changes) = edits.as_mut() {
+            reverse(project, changes);
+            result = validate(project).context("before active edit");
+        }
+        let affects = |change: &Change| {
+            matches!(
+                change,
+                Change::Entities(..) | Change::AppendedScene(..) | Change::ConvertedScene(..)
+            )
+        };
+        let result = result
+            .and_then(|()| validate_history(project, &mut self.undo, "undo", affects, validate))
+            .and_then(|()| validate_history(project, &mut self.redo, "redo", affects, validate));
+        if let Some(changes) = edits {
+            reverse(project, changes);
+        }
+        result
+    }
+}
 
 pub(super) struct Constraints<'a> {
     prepared: &'a PreparedCookedRefresh,
@@ -45,49 +95,22 @@ impl<'a> Constraints<'a> {
             }
         }
         self.validate_state(&session.project, retired)?;
-        self.validate_history(&mut session.project, &mut session.undo, "undo", retired)?;
-        self.validate_history(&mut session.project, &mut session.redo, "redo", retired)
-    }
-
-    fn validate_history(
-        &self,
-        project: &mut Project,
-        history: &mut [HistoryEntry],
-        direction: &str,
-        retired: &mut BTreeSet<AssetId>,
-    ) -> Result<()> {
-        let start = history.iter().position(|entry| {
-            entry
-                .changes
-                .iter()
-                .any(|change| self.affects_constraints(change))
-        });
-        let Some(start) = start else {
-            return Ok(());
-        };
-        let mut restored_from = history.len();
-        let mut result = Ok(());
-        // Inspect both history branches against the staged caches and restore all swaps.
-        for (index, entry) in history.iter_mut().enumerate().skip(start).rev() {
-            reverse(project, &mut entry.changes);
-            restored_from = index;
-            if entry
-                .changes
-                .iter()
-                .any(|change| self.affects_constraints(change))
-            {
-                result = self
-                    .validate_state(project, retired)
-                    .with_context(|| format!("{direction} entry {:?}", entry.label));
-                if result.is_err() {
-                    break;
-                }
-            }
-        }
-        for entry in &mut history[restored_from..] {
-            reverse(project, &mut entry.changes);
-        }
-        result
+        let affects = |change: &Change| self.affects_constraints(change);
+        let mut validate = |project: &Project| self.validate_state(project, retired);
+        validate_history(
+            &mut session.project,
+            &mut session.undo,
+            "undo",
+            affects,
+            &mut validate,
+        )?;
+        validate_history(
+            &mut session.project,
+            &mut session.redo,
+            "redo",
+            affects,
+            validate,
+        )
     }
 
     fn validate_state(&self, project: &Project, retired: &mut BTreeSet<AssetId>) -> Result<()> {
@@ -105,6 +128,7 @@ impl<'a> Constraints<'a> {
             project.validate_prefab_skins(&project.prefabs, &Default::default())?;
         }
         if !self.prepared.textures.is_empty() {
+            project.validate_prefab_sprite_animations(&project.prefabs, &Default::default())?;
             self.validate_texture_bindings(project)?;
         }
         Ok(())
@@ -129,6 +153,9 @@ impl<'a> Constraints<'a> {
         if let Some(entities) = scene.entities()
             && (mesh_changed
                 || root_changed.is_some()
+                || entities
+                    .sprite_texture_ids()
+                    .any(|id| textures.contains_key(id))
                 || scene.entity_skin_ids().any(|id| animated.contains_key(id)))
         {
             project.validate_entity_assets(index, entities)?;
@@ -158,6 +185,11 @@ impl<'a> Constraints<'a> {
 
     fn validate_texture_bindings(&self, project: &Project) -> Result<()> {
         let textures = &self.prepared.textures;
+        for id in project.terrain_texture_ids() {
+            if let Some((texture, _)) = textures.get(id) {
+                validate_terrain_texture(id, texture)?;
+            }
+        }
         for id in project.decal_texture_ids() {
             if let Some((texture, _)) = textures.get(id) {
                 validate_decal_color_space(id, texture)?;
@@ -198,12 +230,15 @@ impl<'a> Constraints<'a> {
                 | Change::HudGameplayLabels(..)
                 | Change::GameplayVisibility(..)
                 | Change::RuntimeUiAttachment(..)
+                | Change::FinishMarker(..)
                 | Change::DefaultRuntimeUi(..)
                 | Change::VisibilityMaterials(..)
                 | Change::VisibilityTransparency(..)
                 | Change::HybridSprite(..)
                 | Change::AnimationPlayback(..)
                 | Change::AnimationMarkers(..)
+                | Change::AnimationGraph { .. }
+                | Change::BehaviorGraph { .. }
                 | Change::LightingSettings(..)
                 | Change::Entities(..)
                 | Change::AppendedScene(..)
@@ -213,4 +248,35 @@ impl<'a> Constraints<'a> {
                 | Change::RecipePackages(..)
         ) || !self.meshes.is_empty() && matches!(change, Change::Transform(..))
     }
+}
+
+fn validate_history(
+    project: &mut Project,
+    history: &mut [HistoryEntry],
+    direction: &str,
+    affects: impl Fn(&Change) -> bool,
+    mut validate: impl FnMut(&Project) -> Result<()>,
+) -> Result<()> {
+    let affects_entry = |entry: &HistoryEntry| entry.changes.iter().any(&affects);
+    let Some(start) = history.iter().position(affects_entry) else {
+        return Ok(());
+    };
+    let mut restored_from = history.len();
+    let mut result = Ok(());
+    // History inspection uses in-memory swaps and restores them even on failure.
+    for (index, entry) in history.iter_mut().enumerate().skip(start).rev() {
+        reverse(project, &mut entry.changes);
+        restored_from = index;
+        if affects_entry(entry) {
+            result =
+                validate(project).with_context(|| format!("{direction} entry {:?}", entry.label));
+            if result.is_err() {
+                break;
+            }
+        }
+    }
+    for entry in &mut history[restored_from..] {
+        reverse(project, &mut entry.changes);
+    }
+    result
 }

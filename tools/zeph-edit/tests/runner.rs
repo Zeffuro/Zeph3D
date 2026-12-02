@@ -4,6 +4,11 @@ use anyhow::Result;
 use serde_json::Value;
 use zeph_render::Project;
 
+#[path = "runner/ordinary_properties.rs"]
+mod ordinary_properties;
+#[path = "runner/properties.rs"]
+mod properties;
+
 const PROJECT: &str = r#"{
   "version": 1,
   "title": "Original",
@@ -19,6 +24,38 @@ fn editor(directory: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_zeph-edit"));
     command.current_dir(directory);
     command
+}
+
+#[test]
+fn cli_save_keeps_a_split_project_and_rejects_partial_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("project.json"), PROJECT)?;
+    let split = "game.zephproject";
+    let result = editor(root)
+        .args(["split-scenes", ".", "--output", split])
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    let commands = root.join("commands.json");
+    let first = serde_json::json!({"command":"set_scene_title","scene":"cube","title":"Edited"});
+    let bad = serde_json::json!({"command":"set_scene_title","scene":"missing","title":"Rejected"});
+    fs::write(&commands, serde_json::to_vec(&[&first, &bad])?)?;
+    let run = || {
+        editor(root)
+            .args(["apply", split, "commands.json", "--save"])
+            .output()
+    };
+    assert!(!run()?.status.success());
+    let manifest = root.join(split);
+    assert_eq!(Project::load_manifest(&manifest)?.scenes[0].title, "Cube");
+    fs::write(commands, serde_json::to_vec(&[first])?)?;
+    let result = run()?;
+    assert!(result.status.success(), "{result:?}");
+    let edited = Project::load_manifest(&manifest)?;
+    assert_eq!(edited.scenes[0].title, "Edited");
+    assert!(edited.scene_documents().is_split());
+    assert_eq!(fs::read(root.join("project.json"))?, PROJECT.as_bytes());
+    Ok(())
 }
 
 #[test]

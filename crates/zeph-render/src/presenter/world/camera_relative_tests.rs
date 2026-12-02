@@ -1,0 +1,221 @@
+use glam::Vec3;
+use serde_json::{Value, json};
+use zeph_input::{Key, Router};
+use zeph_rhi::Extent;
+
+use super::*;
+use crate::action_replay::advance_replay_tick;
+
+const SIZE: Extent = Extent {
+    width: 640,
+    height: 360,
+};
+
+fn source() -> Value {
+    json!({
+        "version":1,"title":"Character camera heading","default_scene":"yard",
+        "scenes":[{
+            "id":"yard","title":"Yard","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[
+                {"id":"actor","name":"Actor","transform":{"translation":[0,1.0,0]}},
+                {"id":"floor","name":"Floor","visual":{"type":"cube"},
+                 "transform":{"translation":[0,-0.2,0],"scale":[20,0.2,20]}},
+                {"id":"rig","name":"Rig","transform":{"rotation_degrees":[0,90,0]}},
+                {"id":"camera","name":"Mount","parent":"rig","transform":{"translation":[0,2,5]}},
+                {"id":"aim","name":"Aim","transform":{"translation":[0,1,-1]}}
+            ],"character":{"actor":"actor","movement_basis":"camera_yaw","colliders":[{"entity":"floor"}]}},
+            "cameras":{"play":"play","views":[
+                {"id":"play","name":"Play","attached_to":"camera","pose":{
+                    "target":[0,0,0],"yaw":0,"pitch":0,"distance":4,
+                    "projection":"perspective","orthographic_depth":0,"fov_y_degrees":60
+                }},
+                {"id":"preview","name":"Preview","pose":{
+                    "target":[0,0,0],"yaw":3.0,"pitch":0,"distance":5,
+                    "projection":"perspective","orthographic_depth":0,"fov_y_degrees":60
+                }}
+            ]}
+        }]
+    })
+}
+
+fn load(value: &Value) -> Result<Project> {
+    Project::read_manifest(serde_json::to_vec(value)?.as_slice())
+}
+
+fn feet(scene: &SceneRenderer) -> Vec3 {
+    Vec3::from_array(scene.character_snapshot().unwrap().feet)
+}
+
+fn travel(project: &Project, key: Key) -> Result<Vec3> {
+    let mut scene = SceneRenderer::new(project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    router.keyboard_button(key, true, Default::default())?;
+    let origin = feet(&scene);
+    for tick in 0..12 {
+        scene.apply_action_input(&router.next_tick())?;
+        advance_replay_tick(&mut scene, tick)?;
+    }
+    Ok((feet(&scene) - origin).with_y(0.0))
+}
+
+#[test]
+fn placed_camera_yaw_uses_fixed_mount_and_keeps_other_bases() -> Result<()> {
+    let mut manifest = source();
+    let mut active = load(&manifest)?;
+    assert!(SceneRenderer::new(&active, 0)?.requires_input_tick_simulation());
+    let movement = travel(&active, Key::W)?;
+    assert!(movement.x < -0.4 && movement.z.abs() < 1e-5, "{movement}");
+    let strafe = travel(&active, Key::D)?;
+    assert!(strafe.z < -0.4 && strafe.x.abs() < 1e-5, "{strafe}");
+
+    // At a vertical view the mount's right axis still defines the floor heading.
+    manifest["scenes"][0]["geometry"]["entities"][3]["transform"]["rotation_degrees"] =
+        json!([-90, 0, 0]);
+    active = load(&manifest)?;
+    let vertical = travel(&active, Key::W)?;
+    assert!((vertical - movement).length() < 1e-5, "{vertical}");
+
+    let mut unmounted = source();
+    unmounted["scenes"][0]["cameras"]["views"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("attached_to");
+    unmounted["scenes"][0]["cameras"]["views"][0]["pose"]["yaw"] =
+        json!(std::f32::consts::FRAC_PI_2);
+    let static_pose = travel(&load(&unmounted)?, Key::W)?;
+    assert!((static_pose - movement).length() < 1e-5, "{static_pose}");
+
+    for basis in ["world", "actor_heading"] {
+        manifest["scenes"][0]["geometry"]["character"]["movement_basis"] = json!(basis);
+        active = load(&manifest)?;
+        assert!(!SceneRenderer::new(&active, 0)?.requires_input_tick_simulation());
+        let legacy = travel(&active, Key::W)?;
+        assert!(legacy.z < -0.4 && legacy.x.abs() < 1e-5, "{legacy}");
+    }
+    Ok(())
+}
+
+#[test]
+fn player_state_3d_hands_held_input_back_to_the_camera_relative_controller() -> Result<()> {
+    let mut manifest = source();
+    manifest["input_bindings"]["named_actions"] = json!(["lock"]);
+    manifest["input_bindings"]["bindings"] = json!([
+        {"action":{"named":"lock"},"context":"gameplay","control":{"keyboard":"t"}},
+        {"action":"move_forward","context":"gameplay","control":{"keyboard":"w"}},
+        {"action":"jump","context":"gameplay","control":{"keyboard":"space"}}
+    ]);
+    let geometry = &mut manifest["scenes"][0]["geometry"];
+    geometry["character"]["motor"] = json!({"jump_enabled":false});
+    geometry["entities"][0]["components"] = json!([
+        {"type":"zeph/behavior-state-machine","version":1,"fields":{
+            "initial":"Free move",
+            "states":[{"name":"Free move","motion":{"type":"player_input"}},
+                      {"name":"Locked"},
+                      {"name":"Redirect","motion":{"type":"motor3d","direction":[0,1]}}],
+            "transitions":[
+                {"from":"Free move","to":"Locked","when":{"type":"pressed","action":{"named":"lock"}}},
+                {"from":"Locked","to":"Redirect","when":{"type":"after_ticks","ticks":10}},
+                {"from":"Redirect","to":"Free move","when":{"type":"after_ticks","ticks":6}}
+            ]
+        }}
+    ]);
+    geometry["entities"].as_array_mut().unwrap().push(json!({
+        "id":"wall","name":"Wall","transform":{"translation":[-2.5,0.5,0],"scale":[0.1,1,3]},
+        "components":[{"type":"zeph/box-collider-3d","version":1}]
+    }));
+    let project = load(&manifest)?;
+    let mut play = SceneRenderer::new(&project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    let advance = |play: &mut SceneRenderer,
+                   router: &mut Router,
+                   ticks: std::ops::Range<u32>|
+     -> Result<()> {
+        for tick in ticks {
+            play.apply_action_input(&router.next_tick())?;
+            advance_replay_tick(play, tick)?;
+        }
+        Ok(())
+    };
+    advance(&mut play, &mut router, 0..45)?;
+    assert!(play.character_snapshot().unwrap().grounded);
+    router.keyboard_button(Key::W, true, Default::default())?;
+    advance(&mut play, &mut router, 45..51)?;
+    assert!(feet(&play).x < -0.45 && feet(&play).z.abs() < 0.001);
+    router.keyboard_button(Key::T, true, Default::default())?;
+    advance(&mut play, &mut router, 51..52)?;
+    let locked = feet(&play);
+    assert_eq!(
+        play.behavior_machine_status("actor"),
+        Some(("Locked".into(), 0))
+    );
+    router.keyboard_button(Key::Space, true, Default::default())?;
+    advance(&mut play, &mut router, 52..62)?;
+    assert!(feet(&play).abs_diff_eq(locked, 0.001));
+    assert!(play.character_snapshot().unwrap().grounded);
+    advance(&mut play, &mut router, 62..68)?;
+    let redirected = feet(&play);
+    assert!((redirected.x - locked.x).abs() < 0.001 && redirected.z > locked.z + 0.45);
+    assert_eq!(
+        play.behavior_machine_status("actor"),
+        Some(("Free move".into(), 0))
+    );
+    advance(&mut play, &mut router, 68..122)?;
+    let blocked = feet(&play);
+    assert!((-2.08..-1.98).contains(&blocked.x), "{blocked}");
+    assert!((blocked.z - redirected.z).abs() < 0.001);
+    let restart = SceneRenderer::new(&project, 0)?;
+    assert_eq!(
+        restart.behavior_machine_status("actor"),
+        Some(("Free move".into(), 0))
+    );
+    assert!(feet(&restart).x.abs() < 0.001);
+    Ok(())
+}
+
+#[test]
+fn placed_camera_yaw_reads_last_fixed_follow_pose_even_after_other_views_draw() -> Result<()> {
+    let mut manifest = source();
+    manifest["scenes"][0]["geometry"]["character"]["motor"]["gravity"] = json!(0);
+    manifest["scenes"][0]["cameras"]["motion"] = json!({
+        "play":{"type":"follow","follow":"actor","look_at":"aim","offset":[5,2,1],
+            "position_damping":0.1,"aim_damping":0.03}
+    });
+    let project = load(&manifest)?;
+    let scene = &project.scenes[0];
+    let play_camera = scene.play_camera_view().unwrap();
+    let preview_camera = scene
+        .cameras
+        .find("preview")
+        .unwrap()
+        .authored_camera(scene)?;
+    let mut plain = SceneRenderer::new(&project, 0)?;
+    let mut rendered = SceneRenderer::new(&project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    router.keyboard_button(Key::D, true, Default::default())?;
+    let mut first_heading = None;
+    for tick in 0..48 {
+        let now = plain.simulation_elapsed();
+        let heading = (plain.sampled_camera(scene, play_camera)?.rotation() * Vec3::NEG_Z)
+            .with_y(0.0)
+            .normalize();
+        first_heading.get_or_insert(heading);
+        let before = feet(&plain);
+        let input = router.next_tick();
+        rendered.frame_at_current_pose_with_camera(&project, SIZE, now, &preview_camera)?;
+        for renderer in [&mut plain, &mut rendered] {
+            renderer.apply_action_input(&input)?;
+            advance_replay_tick(renderer, tick)?;
+        }
+        let traveled = (feet(&plain) - before).with_y(0.0).normalize();
+        assert!(
+            traveled.dot(heading.cross(Vec3::Y)) > 0.99999,
+            "{tick}: {traveled} / {heading}"
+        );
+        assert_eq!(feet(&plain), feet(&rendered));
+    }
+    let final_heading = (plain.sampled_camera(scene, play_camera)?.rotation() * Vec3::NEG_Z)
+        .with_y(0.0)
+        .normalize();
+    assert!(final_heading.dot(first_heading.unwrap()) < 0.99);
+    Ok(())
+}

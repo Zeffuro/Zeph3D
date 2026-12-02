@@ -11,6 +11,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let shared_wgsl = [
         ("lighting", zeph_rhi::LIGHTING_SHADER),
+        ("standard_terrain", zeph_rhi::STANDARD_TERRAIN_SHADER),
+        ("hdr_terrain", zeph_rhi::HDR_TERRAIN_SHADER),
         ("tonemap", zeph_rhi::TONEMAP_SHADER),
         ("fxaa", zeph_rhi::FXAA_SHADER),
         ("ascii", zeph_rhi::ascii::SHADER),
@@ -39,6 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "geometry/coverage.wgsl",
         "lighting/lighting.wgsl",
         "lighting/local_shadow.wgsl",
+        "terrain/sampling.wgsl",
+        "terrain/standard.wgsl",
+        "terrain/hdr.wgsl",
         "lighting/radiance_cascades_2d.wgsl",
         "lighting/radiance_sprite_2d.wgsl",
         "lighting/radiance_3d/cache.wgsl",
@@ -55,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "composition/glyph_outline.wgsl",
         "composition/hdr_world_guide.wgsl",
         "composition/hdr_world_sprite.wgsl",
+        "composition/sprite_outline.wgsl",
     ] {
         println!("cargo::rerun-if-changed=../zeph-rhi/shaders/{path}");
     }

@@ -205,6 +205,7 @@ fn capture(scene: &EntityScene, targets: &[String]) -> Result<PrefabDefinition> 
         .filter(|entity| included.contains(entity.id.as_str()))
         .map(|entity| {
             let mut entity = entity.clone();
+            entity.components.clear_resolved_behavior_graph();
             if entity
                 .parent
                 .as_deref()
@@ -240,7 +241,9 @@ fn replace_library(
     pending.prepare_meshes(project, entities().flat_map(Entity::mesh_ids))?;
     pending.prepare_skins(project, entities().filter_map(Entity::skin_id))?;
     pending.prepare_decals(project, entities().filter_map(Entity::decal_texture))?;
+    pending.prepare_sprites(project, entities().flat_map(Entity::sprite_texture_ids))?;
     project.validate_prefab_skins(&library, &pending)?;
+    project.validate_prefab_sprite_animations(&library, &pending)?;
     let mut scenes = Vec::new();
     for (index, scene) in project.scenes.iter().enumerate() {
         let Some(source) = scene
@@ -256,6 +259,8 @@ fn replace_library(
         };
         draft
             .resolve_prefabs_with(&resolved)
+            .and_then(|()| draft.resolve_behavior_graphs(project.behavior_graphs()))
+            .and_then(|()| draft.validate())
             .with_context(|| format!("scene {:?}", scene.id))?;
         project.validate_entity_assets_with_pending(index, &draft, &pending, None)?;
         if &draft != source {

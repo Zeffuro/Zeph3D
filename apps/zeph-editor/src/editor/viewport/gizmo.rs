@@ -59,6 +59,11 @@ impl View {
             .map(|hit| hit.to_array())
     }
 
+    pub(super) fn xy_plane_hit(self, pointer: Pos2) -> Option<[f32; 3]> {
+        let hit = self.ray(pointer)?.intersect_plane(Vec3::ZERO, Vec3::Z)?;
+        Some([hit.x, hit.y, 0.0])
+    }
+
     pub(super) fn focus_plane_hit(self, pointer: Pos2, focus: [f32; 3]) -> Option<[f32; 3]> {
         let normal = self.ray(self.rect.center())?.direction;
         self.ray(pointer)?

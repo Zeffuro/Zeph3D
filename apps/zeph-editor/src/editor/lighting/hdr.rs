@@ -29,6 +29,9 @@ impl Editor {
         let mut enabled = current.is_some();
         if ui
             .add_enabled(editable, egui::Checkbox::new(&mut enabled, "HDR lighting"))
+            .on_hover_text(
+                "Use the HDR renderer with exposure and tone mapping. Compatible scenes can also submit larger static meshes with this renderer.",
+            )
             .changed()
         {
             self.execute(EditCommand::SetEntityHdr {

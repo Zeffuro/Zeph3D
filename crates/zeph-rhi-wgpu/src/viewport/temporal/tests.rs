@@ -9,6 +9,7 @@ mod hdr;
 mod indexed;
 mod materials;
 mod standalone;
+mod terrain;
 
 const EXTENT: Extent = Extent {
     width: 64,
@@ -285,6 +286,8 @@ impl Geometry {
             material_uvs: &[],
             draws,
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         }

@@ -14,7 +14,7 @@ use zeph_asset::{
 use crate::{
     Geometry, Project, Scene,
     hybrid::SpriteTexture,
-    material_detail::Tangents,
+    material_detail::MeshGeometryCache,
     presenter::MeshLods,
     runtime_ui::typefaces::{LoadedTypeface, read_typeface},
     skinned::skin_materials,
@@ -110,8 +110,20 @@ impl PreparedCookedRefresh {
         Ok(())
     }
 
-    fn retain_resident(&mut self, session: &EditSession) {
+    fn retain_resident(&mut self, session: &EditSession) -> Result<()> {
         let project = &session.project;
+        for id in self
+            .meshes
+            .keys()
+            .chain(self.animations.keys())
+            .chain(self.environments.keys())
+            .chain(self.fonts.keys())
+        {
+            ensure!(
+                !project.textures.contains_key(id),
+                "asset {id} is not a texture"
+            );
+        }
         self.meshes.retain(|id, slot| {
             project
                 .mesh_ids
@@ -143,6 +155,7 @@ impl PreparedCookedRefresh {
                 .get(id)
                 .is_some_and(|loaded| loaded.hash != font.hash)
         });
+        Ok(())
     }
 
     fn changes(&self, project: &Project) -> Result<CacheChanges> {
@@ -231,7 +244,7 @@ impl EditSession {
                         .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right)),
             "cooked refresh belongs to a different project"
         );
-        prepared.retain_resident(self);
+        prepared.retain_resident(self)?;
         if prepared.meshes.is_empty()
             && prepared.animations.is_empty()
             && prepared.textures.is_empty()
@@ -445,8 +458,8 @@ fn swap_map<T>(cache: &mut HashMap<AssetId, T>, updates: &mut BTreeMap<AssetId, 
 
 #[derive(Debug)]
 struct MeshSlot {
-    base: (Mesh, Tangents),
-    levels: Vec<(Mesh, Tangents)>,
+    base: (Mesh, MeshGeometryCache),
+    levels: Vec<(Mesh, MeshGeometryCache)>,
 }
 
 impl MeshSlot {
@@ -455,12 +468,12 @@ impl MeshSlot {
             .map(|index| {
                 (
                     mesh.lod_variant(index).expect("validated mesh LOD"),
-                    Tangents::default(),
+                    MeshGeometryCache::default(),
                 )
             })
             .collect();
         Self {
-            base: (mesh, Tangents::default()),
+            base: (mesh, MeshGeometryCache::default()),
             levels,
         }
     }
@@ -475,9 +488,9 @@ fn swap_mesh_slots(project: &mut Project, updates: &mut BTreeMap<AssetId, MeshSl
     order.sort_unstable_by_key(|(_, index)| **index);
     let mut old = mem::take(&mut project.meshes)
         .into_iter()
-        .zip(mem::take(&mut project.mesh_tangents));
+        .zip(mem::take(&mut project.mesh_geometry));
     project.meshes.reserve(old.len());
-    project.mesh_tangents.reserve(old.len());
+    project.mesh_geometry.reserve(old.len());
     project.mesh_lods.clear();
     for (id, index) in order {
         let base = old.next().expect("registered mesh slot");
@@ -492,7 +505,7 @@ fn swap_mesh_slots(project: &mut Project, updates: &mut BTreeMap<AssetId, MeshSl
             let new = mem::replace(replacement, original);
             push_mesh(
                 &mut project.meshes,
-                &mut project.mesh_tangents,
+                &mut project.mesh_geometry,
                 &mut project.mesh_lods,
                 new.base,
                 new.levels,
@@ -500,7 +513,7 @@ fn swap_mesh_slots(project: &mut Project, updates: &mut BTreeMap<AssetId, MeshSl
         } else {
             push_mesh(
                 &mut project.meshes,
-                &mut project.mesh_tangents,
+                &mut project.mesh_geometry,
                 &mut project.mesh_lods,
                 base,
                 levels,
@@ -512,17 +525,17 @@ fn swap_mesh_slots(project: &mut Project, updates: &mut BTreeMap<AssetId, MeshSl
 
 fn push_mesh(
     meshes: &mut Vec<Mesh>,
-    tangents: &mut Vec<Tangents>,
+    mesh_geometry: &mut Vec<MeshGeometryCache>,
     lods: &mut Vec<MeshLods>,
-    (mesh, tangent): (Mesh, Tangents),
-    levels: impl IntoIterator<Item = (Mesh, Tangents)>,
+    (mesh, geometry): (Mesh, MeshGeometryCache),
+    levels: impl IntoIterator<Item = (Mesh, MeshGeometryCache)>,
 ) {
     lods.push(MeshLods::new(&mesh, meshes.len() as u32));
     meshes.push(mesh);
-    tangents.push(tangent);
-    for (level, tangent) in levels {
+    mesh_geometry.push(geometry);
+    for (level, geometry) in levels {
         meshes.push(level);
-        tangents.push(tangent);
+        mesh_geometry.push(geometry);
         lods.push(MeshLods::default());
     }
 }

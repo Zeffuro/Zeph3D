@@ -1,16 +1,84 @@
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_render::{
-    AbilityConfig, CharacterCollider, CharacterSettings, CheckpointTarget, EntityScene,
-    MovementBasis, PlatformMotion, Project, RootMotionSettings, Targeting, TrialContactSettings,
-    TrialDelivery, TrialSettings, TrialTargetSettings, editing::EditCommand,
+    AbilityConfig, CameraObstruction, CameraRigConfig, CharacterCollider, CharacterSettings,
+    CheckpointTarget, Entity, EntityScene, EntityVisual, MovementBasis, PlatformMotion, Project,
+    RootMotionSettings, Targeting, TrialContactSettings, TrialDelivery, TrialSettings,
+    TrialTargetSettings, editing::EditCommand,
 };
 
 use super::{Editor, physics_colliders::edit_layer_selection, scene_entities};
 
+pub(super) mod capsule_fit;
+mod controller;
+mod foot_placement;
+mod locomotion;
+
 pub(super) const SET_CHARACTER: &str = "set_character";
+pub(super) const MAKE_FINISH_MARKER: &str = "make_finish_marker";
 
 pub(super) type Draft = super::lighting::Draft<CharacterSettings>;
+
+pub(super) fn character_controller_unavailable(
+    entity: &Entity,
+    selection_count: usize,
+) -> Option<&'static str> {
+    if selection_count != 1 {
+        return Some("Select one root entity.");
+    }
+    if entity.parent.is_some() {
+        return Some(
+            "Select a root entity. A Group placed at the feet can hold the character's visuals.",
+        );
+    }
+    if entity.components.character_motor_3d().is_some() {
+        return Some("Remove Character Motor 3D before assigning this root to player input.");
+    }
+    if entity.components.rigid_body_3d().is_some() {
+        return Some("Use a separate root from Rigid Body 3D for the player.");
+    }
+    if entity.components.has_box_collider_3d() {
+        return Some("Use a separate root from Box Collider 3D for the player.");
+    }
+    if entity.transform.scale != [1.0; 3] {
+        return Some("Set the root's scale to 1 on all axes. Scale the visuals on a child entity.");
+    }
+    None
+}
+
+pub(super) fn character_controller_edit(
+    scene: &str,
+    authored: &EntityScene,
+    entity: &Entity,
+    selection_count: usize,
+    project: Option<&Project>,
+) -> Result<EditCommand, &'static str> {
+    if let Some(reason) = character_controller_unavailable(entity, selection_count) {
+        return Err(reason);
+    }
+    let mut character = default_character(entity.id.clone());
+    if let Some(project) = project
+        && let Ok(visuals) = authored.character_fit_visuals(&entity.id)
+        && let [visual] = visuals.as_slice()
+        && let Ok(fit) = capsule_fit::dimensions(
+            project,
+            scene,
+            &entity.id,
+            &visual.id,
+            std::time::Duration::ZERO,
+            character.motor.radius,
+            character.motor.skin,
+        )
+    {
+        character.feet_offset = fit.feet;
+        character.motor.height = fit.height;
+        character.motor.radius = fit.radius;
+    }
+    Ok(EditCommand::SetCharacter {
+        scene: scene.to_owned(),
+        character: Some(Box::new(character)),
+    })
+}
 
 impl Editor {
     pub(super) fn editable_character_settings(&self) -> Option<CharacterSettings> {
@@ -24,19 +92,127 @@ impl Editor {
             .iter()
             .filter(|entity| entity.parent.is_none() && entity.transform.scale == [1.0; 3])
             .min_by_key(|entity| active != Some(entity.id.as_str()))?;
-        Some(CharacterSettings {
-            actor: actor.id.clone(),
-            motor: Default::default(),
-            collision: Default::default(),
-            camera: Default::default(),
-            movement_basis: None,
-            interaction: Default::default(),
-            respawn: Default::default(),
-            colliders: Vec::new(),
-            checkpoints: Vec::new(),
-            trial: None,
-            root_motion: None,
-        })
+        Some(default_character(actor.id.clone()))
+    }
+
+    pub(super) fn inspecting_player(&self) -> bool {
+        self.entities.selection_count() == 1
+            && scene_entities(&self.session, &self.selected)
+                .and_then(|scene| scene.character.as_ref())
+                .is_some_and(|character| self.entities.selected() == Some(character.actor.as_str()))
+    }
+
+    pub(super) fn finish_marker_unavailable(&self) -> Option<&'static str> {
+        if self.document.is_none() {
+            return Some("Open a project manifest first");
+        }
+        if self.entities.selection_count() != 1 {
+            return Some("Select one entity for the finish marker");
+        }
+        let Ok(scene) = self.session.inspect_scene(&self.selected) else {
+            return Some("Open an authored scene");
+        };
+        scene
+            .scene
+            .finish_marker_unavailable(self.entities.selected().unwrap_or_default())
+    }
+
+    pub(super) fn finish_marker_inspector_action(&mut self, ui: &mut egui::Ui) {
+        if self.play.active()
+            || self.inspector_mode() != super::entities::InspectorMode::Idle
+            || self.finish_marker_unavailable().is_some()
+        {
+            return;
+        }
+        if ui.button("Make Finish Marker")
+            .on_hover_text("Reaching the marker finishes the objective. Adds HUD feedback and a Restart button.")
+            .clicked()
+        {
+            match self.invoke_action(MAKE_FINISH_MARKER, None) {
+                Ok(()) => self.status = "Finish marker added. Press Play and move to it.".into(),
+                Err(error) => self.error = Some(format!("Make Finish Marker: {error:#}")),
+            }
+        }
+    }
+
+    pub(super) fn character_collider_inspector_action(&mut self, ui: &mut egui::Ui) {
+        if self.entities.selection_count() != 1 {
+            return;
+        }
+        let Some((scene, id)) =
+            scene_entities(&self.session, &self.selected).zip(self.entities.selected())
+        else {
+            return;
+        };
+        let Some(character) = &scene.character else {
+            return;
+        };
+        if let Some(collider) = character
+            .colliders
+            .iter()
+            .find(|collider| collider.entity == id)
+        {
+            ui.weak(if collider.trigger {
+                "Character trigger"
+            } else {
+                "Character collider"
+            })
+            .on_hover_text("Edit this volume under Scene Settings → Character → World colliders.");
+            return;
+        }
+        if self.play.active()
+            || self.inspector_mode() != super::entities::InspectorMode::Idle
+            || character.actor == id
+            || character
+                .checkpoints
+                .iter()
+                .any(|point| point.entity == id || point.spawn == id)
+            || !scene.entities.iter().any(|entity| {
+                entity.id == id
+                    && entity.parent.is_none()
+                    && !entity.components.has_box_collider_3d()
+                    && matches!(entity.visual, Some(EntityVisual::Cube))
+            })
+        {
+            return;
+        }
+        let layer = character
+            .collision
+            .motor
+            .as_ref()
+            .and_then(|layers| layers.first());
+        let admits_collider = if character.collision.motor.is_none() {
+            character.motor.collision_mask & 1 != 0
+        } else {
+            layer.is_some()
+        };
+        let response = ui.add_enabled(admits_collider, egui::Button::new("Add Character Collider"));
+        let response = if admits_collider {
+            response.on_hover_text(
+                "Add a solid box for the Character Controller. The cube's scale sets its size.",
+            )
+        } else {
+            response.on_disabled_hover_text(
+                "Include a collision layer in Scene Settings → Character → Motor mask first.",
+            )
+        };
+        if response.clicked() {
+            let mut draft = character.clone();
+            draft.colliders.push(CharacterCollider {
+                entity: id.into(),
+                membership: layer.map(|layer| vec![layer.clone()]),
+                motion: None,
+                trigger: false,
+                connections: Vec::new(),
+            });
+            match self.apply_edit(EditCommand::SetCharacter {
+                scene: self.selected.clone(),
+                character: Some(Box::new(draft)),
+            }) {
+                Ok(()) => self.status = "Character collider added. Press Play to test it.".into(),
+                Err(error) => self.error = Some(format!("Add Character Collider: {error:#}")),
+            }
+        }
     }
 
     pub(super) fn character_settings(&mut self, ui: &mut egui::Ui) {
@@ -117,6 +293,32 @@ impl Editor {
     }
 }
 
+fn default_character(actor: String) -> CharacterSettings {
+    let mut character = CharacterSettings {
+        actor,
+        feet_offset: 0.0,
+        motor: Default::default(),
+        jump_source: Default::default(),
+        collision: Default::default(),
+        camera: CameraRigConfig {
+            obstruction: CameraObstruction::RaiseCamera,
+            ..Default::default()
+        },
+        movement_basis: None,
+        facing: None,
+        interaction: Default::default(),
+        respawn: Default::default(),
+        colliders: Vec::new(),
+        checkpoints: Vec::new(),
+        trial: None,
+        root_motion: None,
+        locomotion: None,
+        foot_placement: None,
+    };
+    character.motor.jump_enabled = false;
+    character
+}
+
 fn edit_settings(
     ui: &mut egui::Ui,
     scene: &EntityScene,
@@ -124,42 +326,26 @@ fn edit_settings(
     selected_animation: Option<&AssetId>,
     draft: &mut CharacterSettings,
 ) {
-    if entity_choice(ui, "Actor root", scene, &mut draft.actor)
+    let actor = ui.add_enabled_ui(
+        draft.locomotion.is_none() && draft.foot_placement.is_none(),
+        |ui| entity_choice(ui, "Actor root", scene, &mut draft.actor),
+    );
+    actor.response.on_disabled_hover_text(
+        "Clear Locomotion and Foot Placement in the Character Controller Inspector before changing the actor.",
+    );
+    if actor.inner
         && let Some(motion) = &mut draft.root_motion
     {
         motion.avatar = None;
     }
-    let selected = match draft.movement_basis {
-        Some(basis) => egui::WidgetText::from(movement_basis_name(basis)),
-        None => egui::WidgetText::from(format!(
-            "Scene default ({})",
-            movement_basis_name(draft.resolved_movement_basis())
-        )),
-    };
-    ui.label("Movement basis");
-    egui::ComboBox::from_id_salt("character-movement-basis")
-        .selected_text(selected)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut draft.movement_basis, None, "Scene default");
-            for basis in [
-                MovementBasis::World,
-                MovementBasis::ActorHeading,
-                MovementBasis::CameraYaw,
-            ] {
-                ui.selectable_value(
-                    &mut draft.movement_basis,
-                    Some(basis),
-                    movement_basis_name(basis),
-                );
-            }
-        });
+    controller::movement_basis(ui, draft);
+    controller::facing(ui, draft);
     ui.collapsing("Motor", |ui| {
         let motor = &mut draft.motor;
         for (label, field) in [
             ("Capsule radius", &mut motor.radius),
             ("Capsule height", &mut motor.height),
             ("Move speed", &mut motor.speed),
-            ("Jump speed", &mut motor.jump_speed),
             ("Gravity", &mut motor.gravity),
             ("Max slope (rad)", &mut motor.max_slope_angle),
             ("Step height", &mut motor.step_height),
@@ -169,6 +355,12 @@ fn edit_settings(
         ] {
             number(ui, label, field);
         }
+        controller::jump_fields(
+            ui,
+            &mut motor.jump_enabled,
+            &mut draft.jump_source,
+            &mut motor.jump_speed,
+        );
         let named = draft.collision.motor.is_some();
         if !named && motor.collision_mask != u32::MAX {
             ui.horizontal_wrapped(|ui| {
@@ -191,17 +383,37 @@ fn edit_settings(
         }
     });
     ui.collapsing("Root motion", |ui| {
-        root_motion_settings(
-            ui,
-            scene,
-            &draft.actor,
-            project,
-            selected_animation,
-            &mut draft.root_motion,
-        );
+        if draft.locomotion.is_some() {
+            ui.weak("Disable Locomotion in the Character Controller Inspector to use root motion.");
+        } else {
+            root_motion_settings(
+                ui,
+                scene,
+                &draft.actor,
+                project,
+                selected_animation,
+                &mut draft.root_motion,
+            );
+        }
     });
     ui.collapsing("Camera rig", |ui| {
         let camera = &mut draft.camera;
+        let response_name = |mode| match mode {
+            CameraObstruction::PullIn => "Pull in",
+            CameraObstruction::RaiseCamera => "Raise when close",
+        };
+        super::workbench_inspector::property_row(ui, "Obstruction response", |ui, label| {
+            egui::ComboBox::from_id_salt("camera-obstruction-response")
+                .selected_text(response_name(camera.obstruction))
+                .show_ui(ui, |ui| {
+                    for mode in [CameraObstruction::PullIn, CameraObstruction::RaiseCamera] {
+                        ui.selectable_value(&mut camera.obstruction, mode, response_name(mode));
+                    }
+                })
+                .response
+                .labelled_by(label)
+                .on_hover_text("Try a higher angle if an obstacle would pull the camera in close.");
+        });
         for (label, field) in [
             ("Distance", &mut camera.distance),
             ("Target height", &mut camera.target_height),
@@ -215,7 +427,7 @@ fn edit_settings(
         edit_layer_selection(
             ui,
             "Obstruction mask",
-            "Layer memberships that can push the camera closer to the actor.",
+            "Layer memberships the camera checks for obstruction.",
             project.collision_layers(),
             &mut draft.collision.camera,
         );
@@ -565,4 +777,145 @@ fn entity_choice(ui: &mut egui::Ui, label: &str, scene: &EntityScene, value: &mu
         })
         .inner
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use zeph_render::editing::EditSession;
+
+    use super::*;
+    use crate::editor::entities::Preset;
+
+    #[test]
+    fn character_controller_preserves_the_authored_hierarchy_and_play_camera() -> anyhow::Result<()>
+    {
+        let manifest = br#"{
+            "version":1,"title":"Controller","default_scene":"main",
+            "scenes":[{"id":"main","title":"Main","background":[0,0,0],
+                "geometry":{"type":"entities","entities":[
+                    {"id":"actor","name":"Actor","transform":{"translation":[2,1,-1],"rotation_degrees":[0,35,0]}},
+                    {"id":"body","name":"Body","parent":"actor","visual":{"type":"cube"},
+                        "transform":{"translation":[0,1,0]}},
+                    {"id":"scaled","name":"Scaled","transform":{"scale":[1,2,1]}},
+                    {"id":"empty","name":"Empty"},
+                    {"id":"props","name":"Props"},
+                    {"id":"hat","name":"Hat","parent":"props","visual":{"type":"cube"}},
+                    {"id":"body2","name":"Body 2","parent":"props","visual":{"type":"cube"}}
+                ]}}]
+        }"#;
+        let session = EditSession::read_manifest(manifest.as_slice())?;
+        let mut editor = Editor::from_session(session, Path::new("."), None);
+        editor.create_entity_preset(Preset::Camera, None)?;
+        let mut cameras = editor.camera_scene().unwrap().cameras.clone();
+        cameras.play = Some(editor.selected_placed_camera().unwrap().id.clone());
+        editor.apply_edit(EditCommand::SetSceneCameras {
+            scene: "main".into(),
+            cameras: cameras.clone(),
+        })?;
+        let before = editor.session.manifest_json()?;
+        let authored = editor.camera_scene().unwrap().entities().unwrap().clone();
+        let edit_for_selection = |editor: &Editor| {
+            let id = editor.entities.selected().unwrap();
+            let entity = authored
+                .entities
+                .iter()
+                .find(|entity| entity.id == id)
+                .unwrap();
+            character_controller_edit(
+                "main",
+                &authored,
+                entity,
+                editor.entities.selection_count(),
+                Some(editor.session.project()),
+            )
+        };
+        for id in ["body", "scaled"] {
+            assert!(
+                editor
+                    .entities
+                    .select_entity("main", &authored, Some(id), false)
+            );
+            assert!(edit_for_selection(&editor).is_err());
+        }
+        for id in ["empty", "props"] {
+            assert!(
+                editor
+                    .entities
+                    .select_entity("main", &authored, Some(id), false)
+            );
+            let EditCommand::SetCharacter { character, .. } =
+                edit_for_selection(&editor).map_err(anyhow::Error::msg)?
+            else {
+                panic!("expected controller creation");
+            };
+            assert_eq!(character.as_deref(), Some(&default_character(id.into())));
+        }
+        assert!(
+            editor
+                .entities
+                .select_entity("main", &authored, Some("actor"), false)
+        );
+        let edit = edit_for_selection(&editor).map_err(anyhow::Error::msg)?;
+        let (feet, height) = editor
+            .session
+            .project()
+            .character_visual_fit_in_branch("main", "actor", "body")?;
+        editor.invoke_action(SET_CHARACTER, Some(edit))?;
+
+        let scene = editor.camera_scene().unwrap();
+        let character = scene.entities().unwrap().character.as_ref().unwrap();
+        assert!(!character.motor.jump_enabled);
+        assert!(character.motor.jump_speed > 0.0);
+        assert_eq!(character.camera.obstruction, CameraObstruction::RaiseCamera);
+        assert_eq!(character.feet_offset, feet);
+        assert_eq!(character.motor.height, height);
+        let mut expected = authored;
+        let mut fitted = default_character("actor".into());
+        assert_ne!(fitted.motor.height, height);
+        fitted.feet_offset = feet;
+        fitted.motor.height = height;
+        fitted.motor.radius = fitted.motor.radius.min(height * 0.5);
+        expected.character = Some(fitted);
+        assert_eq!(scene.entities(), Some(&expected));
+        assert_eq!(scene.cameras, cameras);
+        assert_eq!(editor.entities.selected(), Some("actor"));
+        let after = editor.session.manifest_json()?;
+        assert_eq!(
+            EditSession::read_manifest(after.as_slice())?.manifest_json()?,
+            after
+        );
+        editor.apply_edit(EditCommand::Undo {})?;
+        assert_eq!(editor.session.manifest_json()?, before);
+        editor.apply_edit(EditCommand::Redo {})?;
+        assert_eq!(editor.session.manifest_json()?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_character_controller_jump_defaults_remain_compatible() -> anyhow::Result<()> {
+        for (character, enabled) in [
+            (r#"{"actor":"actor","colliders":[]}"#, true),
+            (
+                r#"{"actor":"actor","colliders":[],"motor":{"jump_speed":4}}"#,
+                true,
+            ),
+            (
+                r#"{"actor":"actor","colliders":[],"motor":{"jump_enabled":true}}"#,
+                true,
+            ),
+            (
+                r#"{"actor":"actor","colliders":[],"motor":{"jump_enabled":false}}"#,
+                false,
+            ),
+        ] {
+            let saved: CharacterSettings = serde_json::from_str(character)?;
+            assert_eq!(saved.motor.jump_enabled, enabled, "{character}");
+            let reopened: CharacterSettings =
+                serde_json::from_value(serde_json::to_value(&saved)?)?;
+            assert_eq!(reopened, saved);
+        }
+        Ok(())
+    }
 }

@@ -13,6 +13,7 @@ use crate::editor::script_editor::ScriptDocument;
 mod brackets;
 mod completion;
 mod definition;
+mod hover;
 mod lexical;
 mod minimap;
 mod navigation;
@@ -20,11 +21,15 @@ mod outline;
 mod outline_symbols;
 mod problems;
 mod property_declarations;
+mod property_help;
+mod property_ids;
 mod rust_completion;
 mod rust_lexical;
+mod wgsl;
 
 pub(super) use navigation::Navigation;
 pub(super) use outline::Outline;
+pub(super) use property_help::Catalog as PropertyCatalog;
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +59,7 @@ impl Language {
             {
                 self.rust_enabled = Some(false);
                 self.worker = None;
+                self.reset_hover_worker();
                 self.invalidate(true);
                 return true;
             }
@@ -93,6 +99,7 @@ impl Language {
             };
             if ui.button("Luau Tools On").on_hover_text(help).clicked() {
                 self.worker = None;
+                self.reset_hover_worker();
                 self.invalidate(true);
                 return true;
             }
@@ -127,6 +134,17 @@ impl Language {
             state.store(ui.ctx(), id);
             ui.memory_mut(|memory| memory.request_focus(id));
         }
+        if super::super::files::Kind::of(&open.id) == super::super::files::Kind::Wgsl {
+            let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _| {
+                let job = shader_layout(ui, text.as_str(), self.bracket_colors.unwrap_or(true));
+                ui.fonts_mut(|fonts| fonts.layout_job(job))
+            };
+            let output = source_field(ui, id, &mut open.text, &mut layouter, jump);
+            if output.response.changed() {
+                self.invalidate(false);
+            }
+            return output.response;
+        }
         let focused = ui.memory(|memory| memory.has_focus(id));
         let define = focused
             && self.can_define(&open.text)
@@ -136,7 +154,7 @@ impl Language {
             self.use_rust_crate(root, ui.ctx());
         }
         let enabled = !is_luau || self.worker.is_some();
-        let completing = enabled && self.completion_active();
+        let completing = self.completion_active();
         let mut accept = None;
         let mut manual = false;
         let mut moved = false;
@@ -145,7 +163,7 @@ impl Language {
                 egui::Event::Text(text) if text.ends_with(|ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':'))
             ))
         });
-        if focused && enabled {
+        if focused {
             manual = ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Space));
             if completing && !manual {
                 let inline = self.inline_completion(&open.text);
@@ -234,34 +252,13 @@ impl Language {
         }
         self.caret = caret;
         self.definition_input(ui, open, &output, define);
-        if self.completion_reply(&open.text).is_none()
-            && let Some(diagnostics) = &self.diagnostics
-            && let Some(hover) = output.response.hover_pos()
-            && output.text_clip_rect.contains(hover)
-            && let Some(byte) = char_to_byte(
-                &open.text,
-                output
-                    .galley
-                    .cursor_from_pos(hover - output.galley_pos)
-                    .index
-                    .into(),
-            )
-            && let Some(item) = diagnostics
-                .items
-                .iter()
-                .find(|item| item.bytes.contains(&byte))
-        {
-            egui::Tooltip::for_widget(&output.response)
-                .at_pointer()
-                .show(|ui| {
-                    ui.label(&item.message);
-                });
-        }
-        if enabled
-            && output.response.has_focus()
+        if output.response.has_focus()
             && let Some(caret) = caret
         {
-            if is_luau {
+            let property = (manual || changed) && self.complete_property_id(open, caret);
+            if property {
+                ui.ctx().request_repaint();
+            } else if enabled && is_luau {
                 if manual {
                     if completion::in_code(&open.text, caret) {
                         self.complete_at(caret);
@@ -272,7 +269,7 @@ impl Language {
                 {
                     self.complete_after_typing(caret, immediate);
                 }
-            } else {
+            } else if !is_luau {
                 if manual {
                     self.complete_at(caret);
                 } else if changed
@@ -286,8 +283,8 @@ impl Language {
                 }
             }
         }
-        if enabled
-            && !changed
+        self.source_hover(ui, open, &output);
+        if !changed
             && (focused || output.response.has_focus())
             && let Some(reply) = self.completion_reply(&open.text)
             && let Some(cursor) = range
@@ -343,7 +340,7 @@ impl Language {
             self.update(&open.path, &open.text, ui.ctx());
         }
         // Egui routes Escape to focus handling before widgets process input.
-        if enabled && self.completion_active() && output.response.has_focus() {
+        if self.completion_active() && output.response.has_focus() {
             ui.memory_mut(|memory| {
                 memory.set_focus_lock_filter(
                     id,
@@ -360,12 +357,20 @@ impl Language {
     }
 
     fn completion_active(&self) -> bool {
-        self.pending_completion.is_some() || self.requested_cursor.is_some()
+        self.property_reply.is_some()
+            || self.pending_completion.is_some()
+            || self.requested_cursor.is_some()
     }
 
     fn completion_reply(&self, source: &str) -> Option<&Analysis> {
-        let reply = self.reply.as_ref()?;
         let caret = self.caret?;
+        if let Some(reply) = &self.property_reply {
+            return (reply.revision == self.revision
+                && reply.cursor == Some(caret)
+                && source == reply.source.as_ref())
+            .then_some(reply);
+        }
+        let reply = self.reply.as_ref()?;
         (reply.revision == self.revision
             && reply.cursor == Some(caret)
             && self.requested_cursor == Some((self.revision, caret))
@@ -390,7 +395,7 @@ impl Language {
         selected: usize,
         moved: bool,
     ) -> Option<usize> {
-        let reply = self.reply.as_ref()?;
+        let reply = self.property_reply.as_ref().or(self.reply.as_ref())?;
         let bounds = ui.ctx().content_rect();
         let width = 270.0_f32.min(bounds.width());
         let anchor = egui::pos2(
@@ -504,13 +509,25 @@ impl Language {
         offset: usize,
         text: &str,
     ) {
+        self.replace_source(ctx, open, offset..offset, text);
+    }
+}
+
+impl Language {
+    pub(in crate::editor::script_editor) fn replace_source(
+        &mut self,
+        ctx: &egui::Context,
+        open: &mut ScriptDocument,
+        range: Range<usize>,
+        text: &str,
+    ) {
         let id = source_id(open, open.revision);
         let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
         let before = state.cursor.char_range().unwrap_or_default();
         let mut undoer = state.undoer();
         undoer.add_undo(&(before, open.text.clone()));
-        open.text.insert_str(offset, text);
-        let end = offset + text.len();
+        let end = range.start + text.len();
+        open.text.replace_range(range, text);
         let caret = egui::text::CCursorRange::one(egui::text::CCursor::new(
             open.text[..end].chars().count(),
         ));
@@ -687,6 +704,20 @@ fn layout_source(
     )
 }
 
+fn shader_layout(ui: &egui::Ui, source: &str, brackets: bool) -> egui::text::LayoutJob {
+    let mut job = layout_tokens(
+        ui,
+        source,
+        &[],
+        &[],
+        wgsl::tokens(source),
+        brackets,
+        usize::MAX,
+    );
+    job.wrap.max_width = f32::INFINITY;
+    job
+}
+
 fn layout_tokens(
     ui: &egui::Ui,
     source: &str,
@@ -795,7 +826,7 @@ fn diagnostic_color(ui: &egui::Ui, severity: Severity) -> Color32 {
     }
 }
 
-fn char_to_byte(text: &str, chars: usize) -> Option<usize> {
+pub(in crate::editor::script_editor) fn char_to_byte(text: &str, chars: usize) -> Option<usize> {
     text.char_indices()
         .map(|(byte, _)| byte)
         .chain(std::iter::once(text.len()))

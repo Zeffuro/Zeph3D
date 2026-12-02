@@ -341,7 +341,7 @@ fn property(
     let (value, reset) = property_row(
         ui,
         &field.label,
-        &field.name,
+        field.description.as_deref().unwrap_or(&field.name),
         matches!(current, ComponentValue::Bool(_)),
         authored.is_some(),
         format!("Reset {} to its script default", field.label),

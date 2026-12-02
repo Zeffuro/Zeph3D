@@ -21,6 +21,7 @@ mod assets;
 mod board;
 mod character;
 mod clipboard;
+mod color;
 mod component_migration;
 mod control;
 mod demo_conversion;
@@ -54,6 +55,7 @@ mod profiler;
 #[cfg(feature = "wasm")]
 mod project_rust;
 mod project_settings;
+mod project_shader;
 mod recipes;
 #[cfg(test)]
 mod scale;
@@ -115,6 +117,7 @@ pub(super) struct Editor {
     assets: assets::AssetBrowser,
     asset_refresh: asset_refresh::Refresh,
     script_editor: script_editor::ScriptEditor,
+    project_shader: project_shader::EditorState,
     #[cfg(feature = "wasm")]
     project_rust: project_rust::Projects,
     prefab_browser: prefabs::Browser,
@@ -259,6 +262,7 @@ impl Editor {
             assets,
             asset_refresh: asset_refresh::Refresh::default(),
             script_editor: script_editor::ScriptEditor::default(),
+            project_shader: Default::default(),
             #[cfg(feature = "wasm")]
             project_rust: project_rust::Projects::default(),
             prefab_browser: prefabs::Browser::default(),
@@ -386,14 +390,31 @@ impl Editor {
         {
             return Ok(());
         }
-        if let EditCommand::CreateRuntimeUi {
-            scene,
-            document,
-            font,
-            starter,
-        } = &command
-        {
-            self.prepare_runtime_ui_creation(scene, document, font, starter)?;
+        match &command {
+            EditCommand::CreateRuntimeUi {
+                scene,
+                document,
+                font,
+                starter,
+            } => {
+                self.prepare_runtime_ui_creation(scene, document, font, starter)?;
+            }
+            EditCommand::MakeFinishMarker {
+                scene,
+                entity,
+                document,
+                font,
+            } => {
+                let target = self.session.inspect_scene(scene)?.scene;
+                if let Some(reason) = target.finish_marker_unavailable(entity) {
+                    anyhow::bail!("{reason}");
+                }
+                self.session
+                    .project()
+                    .validate_runtime_ui_creation(scene, document)?;
+                self.prepare_runtime_ui_font(font)?;
+            }
+            _ => {}
         }
         let projection = self.projection();
         let visibility_materials = self.visibility_materials();
@@ -405,8 +426,15 @@ impl Editor {
             );
         let prior_animation = tracks_animation.then(|| self.animation_playback());
         let camera_edit = matches!(&command, EditCommand::SetSceneCameras { scene, .. } if scene == &self.selected);
-        let prior_camera =
-            (history || camera_edit).then(|| (self.editor_camera(), self.viewport_ascii_source()));
+        let layer_edit = matches!(&command, EditCommand::SetCollisionLayers { .. });
+        let prior_camera_tracking = history.then(|| {
+            (
+                self.camera_scene().map(|scene| scene.cameras.clone()),
+                self.session.project().collision_layers().to_vec(),
+            )
+        });
+        let prior_camera = (history || camera_edit || layer_edit)
+            .then(|| (self.editor_camera(), self.viewport_ascii_source()));
         let updates_scene_only = matches!(
             command,
             EditCommand::SetParticleEmitter { .. }
@@ -432,7 +460,10 @@ impl Editor {
             None
         };
         let selection = match &command {
-            EditCommand::CreateEntity { scene, entity } if scene == &self.selected => {
+            EditCommand::CreateEntity { scene, entity }
+            | EditCommand::PlaceMeshOnGround { scene, entity }
+                if scene == &self.selected =>
+            {
                 Some(Some(entity.id.clone()))
             }
             EditCommand::InstantiatePrefab {
@@ -461,9 +492,9 @@ impl Editor {
             _ => None,
         };
         let created_scene = match &command {
-            EditCommand::CreateScene { id, .. } | EditCommand::CreateSkinnedScene { id, .. } => {
-                Some(id.clone())
-            }
+            EditCommand::CreateScene { id, .. }
+            | EditCommand::CreateScene2d { id, .. }
+            | EditCommand::CreateSkinnedScene { id, .. } => Some(id.clone()),
             _ => None,
         };
         let ui_command = matches!(command, EditCommand::EditRuntimeUi { .. });
@@ -483,6 +514,7 @@ impl Editor {
         if history {
             self.reconcile_scene_tabs();
             self.reload_inspector();
+            self.entities.discard_state_machine_drafts();
         }
         let refresh_hierarchy = (effects.entities && !updates_scene_only) || selection.is_some();
         if refresh_hierarchy {
@@ -520,7 +552,14 @@ impl Editor {
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
         }
-        if effects.physics {
+        if effects.physics
+            || camera_edit
+            || layer_edit
+            || prior_camera_tracking.is_some_and(|(cameras, layers)| {
+                self.camera_scene().map(|scene| &scene.cameras) != cameras.as_ref()
+                    || self.session.project().collision_layers() != layers
+            })
+        {
             self.restart_preview
                 .get_or_insert(PreviewRestart::PreserveTick);
         }
@@ -576,17 +615,25 @@ impl Editor {
         }
         let mode = self.preview_motion_mode();
         let ascii = self.viewport_ascii_source();
-        let camera = self
-            .preview_scene_camera()
-            .zip(self.camera_scene())
-            .and_then(|(view, scene)| self.scrubbed_scene_camera(scene, view).ok())
-            .or_else(|| self.navigation.camera(&self.selected))
-            .or_else(|| self.terrain_stroke_camera())
-            .or_else(|| {
-                self.camera_scene()
-                    .filter(|scene| scene.cameras.play.is_some())
-                    .map(zeph_render::EditorCamera::for_scene)
-            });
+        let camera = if self.play.active() {
+            None
+        } else {
+            self.preview_scene_camera()
+                .zip(self.camera_scene())
+                .and_then(|(view, scene)| self.scrubbed_scene_camera(scene, view).ok())
+                .or_else(|| self.navigation.camera(&self.selected))
+                .or_else(|| self.terrain_stroke_camera())
+                .or_else(|| {
+                    self.camera_scene()
+                        .filter(|scene| scene.cameras.play.is_some())
+                        .map(|scene| {
+                            zeph_render::EditorCamera::for_scene_with_layers(
+                                scene,
+                                self.session.project().collision_layers(),
+                            )
+                        })
+                })
+        };
         if changed {
             self.temporal_refinement = if mode == Some(MotionMode::Temporal) {
                 TEMPORAL_SAMPLES
@@ -825,16 +872,28 @@ impl Editor {
         })
     }
 
-    fn hierarchy(&mut self, ui: &mut egui::Ui) -> bool {
-        if let Some(scene) = scene_entities(&self.session, &self.selected) {
-            if self.document.is_some()
-                && let Ok(scene) = self.session.inspect_scene(&self.selected)
-            {
-                let summary = ui_authoring::attachment::summary(scene.scene);
+    fn hierarchy(&mut self, ui: &mut egui::Ui) -> Option<layout::Panel> {
+        if self.play.active() {
+            self.play_hierarchy(ui);
+            return None;
+        }
+        self.scene_browser.sync(&self.session);
+        let entities = scene_entities(&self.session, &self.selected);
+        if let Some(index) = self.scene_browser.index(&self.selected) {
+            let scene = &self.session.project().scenes[index];
+            ui.add(egui::Label::new(RichText::new(&scene.title).strong()).truncate())
+                .on_hover_ui(|ui| {
+                    ui.strong(&scene.title);
+                    ui.weak(&scene.id);
+                });
+            if self.document.is_some() && entities.is_some() {
+                let summary = ui_authoring::attachment::summary(scene);
                 ui.add(egui::Label::new(egui::RichText::new(&summary).weak()).truncate())
                     .on_hover_text(summary);
             }
-            let availability = PresetAvailability::for_editor(self);
+        }
+        if let Some(scene) = entities {
+            let availability = PresetAvailability::for_editor(self, self.assets.textures());
             let widgets = ui_authoring::hierarchy_widgets(
                 &self.session,
                 &self.selected,
@@ -855,7 +914,7 @@ impl Editor {
                 ui,
                 &self.selected,
                 scene,
-                availability,
+                Some(availability),
                 widgets,
                 HierarchyOptions {
                     create_ui_document,
@@ -874,7 +933,7 @@ impl Editor {
             ) && !self.finish_ui_widget_input(ui.ctx())
             {
                 self.entities.clear_selection();
-                return false;
+                return None;
             }
             let result = match action {
                 Some(HierarchyAction::Edit(command)) => {
@@ -902,7 +961,11 @@ impl Editor {
                 }
                 Some(HierarchyAction::SavePrefab(entity)) => self.open_prefab_capture(vec![entity]),
                 Some(HierarchyAction::PasteAtRoot) => self.start_action(actions::PASTE, ui.ctx()),
-                Some(HierarchyAction::SceneSettings) => return true,
+                Some(HierarchyAction::SceneSettings) => return Some(layout::Panel::SceneSettings),
+                Some(HierarchyAction::OpenAssets) => {
+                    self.assets.show_texture_import();
+                    return Some(layout::Panel::Assets);
+                }
                 Some(HierarchyAction::SelectionChanged) => {
                     Self::request_ui_inspector(ui.ctx());
                     self.select_ui_widget(None)
@@ -929,7 +992,7 @@ impl Editor {
             }
         } else {
             if ui.button("Scene Settings").clicked() {
-                return true;
+                return Some(layout::Panel::SceneSettings);
             }
             if self.can_convert_selected_demo() {
                 ui.weak("This scene generates its objects. Convert it to edit them individually.");
@@ -938,7 +1001,7 @@ impl Editor {
                 ui.weak("This scene generates its objects during preview. Move, Rotate, and Scale act on authored entities.");
             }
         }
-        false
+        None
     }
 
     fn diagnostics(&mut self, ui: &mut egui::Ui) -> Option<profiler::LogTarget> {
@@ -979,8 +1042,15 @@ impl Editor {
             !scene.editor_state(&location.entity).locked,
             "Selection is locked for this entity"
         );
-        if self.selected != location.scene {
-            self.ensure_editing()?;
+        if let Some(play) = self.play.session.as_mut() {
+            anyhow::ensure!(
+                self.session.project().scenes[play.scene].id == location.scene,
+                "Stop Play to select an entity in another scene"
+            );
+            self.select_play_entity(Some(&location.entity), false)?;
+            self.status = format!("Selected {}", location.entity);
+            return Ok(());
+        } else if self.selected != location.scene {
             self.select(location.scene);
         }
         anyhow::ensure!(

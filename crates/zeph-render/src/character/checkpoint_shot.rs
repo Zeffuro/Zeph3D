@@ -539,7 +539,7 @@ mod tests {
                 &mut runtime,
                 scene.checkpoint_camera(),
             )?;
-            character.step(&interact, &mut runtime)?;
+            character.step(&interact, &mut runtime, None)?;
             runtime.advance_current_pose(Duration::ZERO)?;
             let (feet, rotation) = runtime.extracted_rigid_transform(actor).unwrap();
             let expected = (Vec3::new(0.55, 1.0, -1.0) - feet).with_y(0.0).normalize();
@@ -555,6 +555,7 @@ mod tests {
                         &blocked
                     },
                     &mut runtime,
+                    None,
                 )?;
                 let actual = character.shot_camera(1.0).unwrap();
                 assert!((character.position() - feet).with_y(0.0).length() < 1e-5);
@@ -572,7 +573,7 @@ mod tests {
                     .distance(Vec3::from_array(saved_view.eye()).lerp(character.camera.eye(), 0.5))
                     < 1e-4
             );
-            character.step(&blocked, &mut runtime)?;
+            character.step(&blocked, &mut runtime, None)?;
             assert!(!character.locks_camera_input());
             assert_ne!(character.camera.yaw(), yaw);
             assert_eq!(
@@ -580,13 +581,13 @@ mod tests {
                 character.camera.eye().to_array()
             );
             for _ in 0..3 {
-                character.step(&blocked, &mut runtime)?;
+                character.step(&blocked, &mut runtime, None)?;
             }
             assert!((character.position() - feet).with_y(0.0).length() > 1e-4);
 
-            character.step(&interact, &mut runtime)?;
+            character.step(&interact, &mut runtime, None)?;
             assert!(character.locks_camera_input());
-            character.step(&reset, &mut runtime)?;
+            character.step(&reset, &mut runtime, None)?;
             runtime.advance_current_pose(Duration::ZERO)?;
             assert!(character.shot_camera(1.0).is_none());
             let (_, rotation) = runtime.extracted_rigid_transform(actor).unwrap();

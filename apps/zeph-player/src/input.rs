@@ -137,11 +137,35 @@ impl LiveInput {
         scene: &mut SceneRenderer,
         elapsed: Duration,
         consumed: bool,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
+        if scene.requires_synchronized_actor_ticks() {
+            let mut time = scene.simulation_elapsed();
+            if scene.menu().is_some_and(Menu::is_paused) {
+                self.clock.skip_to(elapsed);
+                scene.clear_script_action_input();
+                return Ok(time);
+            }
+            let mut tick = u64::try_from(TickClock::tick(time))?;
+            for _ in 0..self.clock.steps(elapsed) {
+                let frame = if consumed || !self.active {
+                    InputFrame {
+                        context: zeph_input::Context::Menu,
+                        ..InputFrame::default()
+                    }
+                } else {
+                    self.router.next_tick()
+                };
+                scene.apply_action_input(&frame)?;
+                tick += 1;
+                time = fixed_time(tick);
+                scene.advance_simulation(time)?;
+            }
+            return Ok(time);
+        }
         if consumed {
             scene.clear_script_action_input();
             self.clock.skip_to(elapsed);
-            return Ok(());
+            return Ok(elapsed);
         }
         if !self.active {
             scene.clear_script_action_input();
@@ -157,12 +181,12 @@ impl LiveInput {
                     scene.advance_simulation(fixed_time(tick))?;
                 }
             }
-            return Ok(());
+            return Ok(elapsed);
         }
         for _ in 0..steps {
             apply_gameplay(&mut self.router, scene)?;
         }
-        Ok(())
+        Ok(elapsed)
     }
 
     pub fn recording_steps(&mut self, elapsed: Duration, skip: bool) -> u128 {
@@ -560,6 +584,9 @@ pub(super) fn keyboard_key(key: PhysicalKey) -> Option<Key> {
 }
 
 #[cfg(test)]
+mod camera_heading_tests;
+
+#[cfg(test)]
 mod tests {
     use winit::{
         dpi::PhysicalPosition,
@@ -568,6 +595,60 @@ mod tests {
     use zeph_input::{Control, Event};
 
     use super::*;
+
+    #[test]
+    fn a_live_hitch_and_captured_input_keep_character_and_animator_ticks_together() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+        let directory = tempfile::tempdir()?;
+        let asset = "assets/anim/gltf-signal-arm.zasset";
+        std::fs::create_dir_all(directory.path().join("assets/anim"))?;
+        std::fs::copy(root.join(asset), directory.path().join(asset))?;
+        let manifest = directory.path().join("project.json");
+        std::fs::write(&manifest, br#"{
+            "version":1,"title":"Character clock","default_scene":"main","scenes":[{
+                "id":"main","title":"Main","background":[0,0,0],"geometry":{
+                    "type":"entities","character":{"actor":"actor","colliders":[{"entity":"floor"}]},
+                    "entities":[
+                        {"id":"floor","name":"Floor","transform":{"translation":[0,-0.2,0],"scale":[5,0.2,5]}},
+                        {"id":"actor","name":"Actor","visual":{"type":"skinned","asset":"anim/gltf-signal-arm"},
+                         "components":[{"type":"zeph/animation-state-machine","version":1,"fields":{
+                             "initial":"Idle","states":[{"name":"Idle","clip":"Wide Sweep","looping":true},
+                                 {"name":"Air","clip":"Counter Signal","looping":true}],
+                             "transitions":[{"from":"Idle","to":"Air","when":{"type":"controller_grounded","grounded":false}}]
+                         }}]}
+                    ]
+                }
+            }]
+        }"#)?;
+        let project = zeph_render::Project::load_manifest(&manifest)?;
+        let mut scene = SceneRenderer::new(&project, 0)?;
+        let mut input = LiveInput::new(project.input_map(), false)?;
+        input.set_scene_active(&mut scene, true, Duration::ZERO);
+        assert_eq!(
+            input.advance(&mut scene, fixed_time(20), false)?,
+            fixed_time(4)
+        );
+        assert_eq!(scene.character_snapshot().unwrap().tick, 4);
+        let (_, seconds) = scene.animation_machine_state("actor").unwrap();
+        assert!((seconds - 4.0 / FIXED_HZ as f32).abs() < 1e-6);
+        input.key(PhysicalKey::Code(KeyCode::Space), true)?;
+        assert_eq!(
+            input.advance(&mut scene, fixed_time(21), false)?,
+            fixed_time(5)
+        );
+        assert_eq!(scene.character_snapshot().unwrap().tick, 5);
+        assert_eq!(scene.animation_machine_state("actor").unwrap().0, "Air");
+        let y = scene.character_snapshot().unwrap().feet[1];
+        assert_eq!(
+            input.advance(&mut scene, fixed_time(22), true)?,
+            fixed_time(6)
+        );
+        let actor = scene.character_snapshot().unwrap();
+        assert_eq!(actor.tick, 6);
+        assert!(actor.feet[1] > y);
+        assert_eq!(scene.animation_machine_state("actor").unwrap().0, "Air");
+        Ok(())
+    }
 
     #[test]
     fn batched_gameplay_ticks_use_each_moving_entity_birth_pose() -> Result<()> {

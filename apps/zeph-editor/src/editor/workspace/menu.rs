@@ -134,7 +134,7 @@ impl EditorApp {
         {
             match self.layout.activate_panel(Panel::Project) {
                 Ok(()) => self.editor.scene_browser.focus_search(),
-                Err(error) => self.editor.error = Some(format!("Open Project: {error:#}")),
+                Err(error) => self.editor.error = Some(format!("Open Scenes: {error:#}")),
             }
             self.viewport_focused = false;
             ui.close();

@@ -8,6 +8,7 @@ fn document(nodes: Vec<Node>) -> Document {
         nodes,
         layers: Vec::new(),
         text_styles: Default::default(),
+        button_appearances: Default::default(),
     }
 }
 

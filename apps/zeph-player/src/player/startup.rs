@@ -60,6 +60,8 @@ pub(super) fn show(renderer: &mut dyn Renderer, extent: Extent) {
         material_uvs: &[],
         draws: &draws,
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

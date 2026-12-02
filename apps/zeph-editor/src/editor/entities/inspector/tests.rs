@@ -1,8 +1,13 @@
 use std::path::Path;
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
-use zeph_render::components::{PROJECTED_DECAL_ID, VISUAL_OFFSET_ID};
+use zeph_render::components::{
+    CIRCLE_COLLIDER_2D_ID, ColliderShape2d, PROJECTED_DECAL_ID, VISUAL_OFFSET_ID,
+};
 use zeph_render::editing::{EditCommand, EditSession};
+use zeph_render::{
+    BehaviorCondition, BehaviorMotion, BehaviorStateMachine, CharacterTriggerPhase, GameplayValue,
+};
 
 use crate::editor::{Editor, scene_entities};
 
@@ -24,10 +29,14 @@ struct Replay {
 
 impl Replay {
     fn new() -> anyhow::Result<Self> {
+        Self::from_manifest(MANIFEST)
+    }
+
+    fn from_manifest(manifest: &[u8]) -> anyhow::Result<Self> {
         zeph_showcase_game::register()?;
         Ok(Self {
             editor: Editor::from_session(
-                EditSession::read_manifest(MANIFEST)?,
+                EditSession::read_manifest(manifest)?,
                 Path::new("."),
                 None,
             ),
@@ -167,7 +176,19 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     let revision = replay.editor.session.revision();
     assert!(position(&replay.draw(vec![]), "Search components").is_none());
     replay.click("Add Component");
-    assert!(position(&replay.draw(vec![]), "Visual Offset").is_some());
+    let rows = replay.draw(vec![]);
+    assert!(position(&rows, "2D").is_none());
+    let list = position(&rows, "Effects").unwrap();
+    replay.draw(vec![
+        Event::PointerMoved(list),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -180.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    assert!((0..20).any(|_| position(&replay.draw(vec![]), "Visual Offset").is_some()));
     let empty = replay.draw(vec![Event::Text("missing-component".to_owned())]);
     assert!(position(&empty, "No matching components").is_some());
     replay.press(Key::Escape);
@@ -206,6 +227,21 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     replay.editor.apply_edit(EditCommand::Undo {})?;
     assert_eq!(replay.editor.session.manifest_json()?, original);
 
+    replay.click("Add Component");
+    let filtered = replay.draw(vec![Event::Text(
+        "gameplay character controller".to_owned(),
+    )]);
+    assert!(position(&filtered, "Character Controller").is_some());
+    replay.click("Character Controller");
+    let scene = scene_entities(&replay.editor.session, SCENE).unwrap();
+    assert_eq!(scene.character.as_ref().unwrap().actor, "cube");
+    replay.click("Add Component");
+    let filtered = replay.draw(vec![Event::Text("character controller".to_owned())]);
+    assert!(position(&filtered, "No matching components").is_some());
+    replay.press(Key::Escape);
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+
     let scene = scene_entities(&replay.editor.session, SCENE)
         .unwrap()
         .clone();
@@ -238,6 +274,329 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     );
     replay.editor.apply_edit(EditCommand::Undo {})?;
     assert_eq!(replay.editor.session.manifest_json()?, original);
+    Ok(())
+}
+
+#[test]
+fn physics_2d_components_use_the_picker_and_linked_prefab_history() -> anyhow::Result<()> {
+    let mut replay = Replay::from_manifest(
+        br#"{
+            "version":1,"title":"Project","default_scene":"workshop",
+            "prefabs":{"piece":{"version":1,"entities":[
+                {"id":"part","name":"Part","components":[{"type":"zeph/box-collider-2d","version":1}]}
+            ]}},
+            "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+                "projection":"orthographic",
+                "geometry":{"type":"entities","entities":[{"id":"kit","name":"Kit"}],
+                    "prefab_instances":[{"anchor":"kit","prefab":"piece"}]}}]
+        }"#,
+    )?;
+    let scene = scene_entities(&replay.editor.session, SCENE)
+        .unwrap()
+        .clone();
+    let part = &scene.entities[1].id;
+    assert!(
+        replay
+            .editor
+            .entities
+            .select_entity(SCENE, &scene, Some(part), false)
+    );
+    let revision = replay.editor.session.revision();
+    for (query, label) in [
+        ("top-down movement", "Top-Down Movement"),
+        ("character body", "Character Body 2D"),
+    ] {
+        replay.click("Add Component");
+        let result = replay.draw(vec![Event::Text(query.to_owned())]);
+        assert!(position(&result, "2D").is_some());
+        assert!(position(&result, label).is_some());
+        replay.press(Key::Enter);
+    }
+    assert_eq!(replay.editor.session.revision(), revision + 2);
+    replay.click("Sensor");
+    assert_eq!(replay.editor.session.revision(), revision + 3);
+    assert!(
+        position(
+            &replay.draw(vec![]),
+            "Turn off Sensor to make the collider solid."
+        )
+        .is_some()
+    );
+
+    replay.click("Add Component");
+    let choice = replay.draw(vec![Event::Text("circle collider".to_owned())]);
+    assert!(position(&choice, "Circle Collider 2D").is_some());
+    replay.press(Key::Enter);
+    assert_eq!(replay.editor.session.revision(), revision + 3);
+    replay.press(Key::Escape);
+    let edited = replay.editor.session.manifest_json()?;
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    let original_shape = scene_entities(&replay.editor.session, SCENE)
+        .unwrap()
+        .entities[1]
+        .components
+        .collider_2d()
+        .unwrap();
+    assert!(!original_shape.sensor);
+    replay.editor.apply_edit(EditCommand::Redo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, edited);
+
+    let reopened = EditSession::read_manifest(edited.as_slice())?;
+    let records = &scene_entities(&reopened, SCENE).unwrap().entities[1].components;
+    assert!(records.get(CIRCLE_COLLIDER_2D_ID).is_none());
+    let collider = records.collider_2d().unwrap();
+    assert!(matches!(collider.shape, ColliderShape2d::Box { .. }));
+    assert!(collider.sensor);
+    assert!(records.character_body_2d().unwrap().enabled);
+    assert_eq!(records.top_down_movement().unwrap().speed, 4.0);
+    Ok(())
+}
+
+#[test]
+fn movement_prerequisites_add_only_the_body_or_shape_chosen_in_the_inspector() -> anyhow::Result<()>
+{
+    let mut replay = Replay::from_manifest(
+        br#"{
+            "version":1,"title":"Project","default_scene":"workshop",
+            "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+                "projection":"orthographic","geometry":{"type":"entities","entities":[
+                    {"id":"actor","name":"Actor","components":[
+                        {"type":"zeph/top-down-movement","version":1,"fields":{"speed":2.5}}
+                    ]}
+                ]}}]
+        }"#,
+    )?;
+    let before = replay.editor.session.manifest_json()?;
+    let revision = replay.editor.session.revision();
+    replay.click("Add Character Body 2D");
+    let body_only = replay.editor.session.manifest_json()?;
+    let scene = |session: &EditSession| scene_entities(session, SCENE).unwrap().entities[0].clone();
+    let actor = scene(&replay.editor.session);
+    assert!(actor.components.character_body_2d().unwrap().enabled);
+    assert!(actor.components.collider_2d().is_none());
+    assert_eq!(replay.editor.session.revision(), revision + 1);
+
+    replay.click("Add Circle Collider 2D");
+    let actor = scene(&replay.editor.session);
+    assert!(matches!(
+        actor.components.collider_2d().unwrap().shape,
+        ColliderShape2d::Circle { .. }
+    ));
+    assert_eq!(actor.behavior_motor_2d_speed(), Some(2.5));
+    assert_eq!(replay.editor.session.revision(), revision + 2);
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, body_only);
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, before);
+    replay.editor.apply_edit(EditCommand::Redo {})?;
+    replay.click("Add Box Collider 2D");
+    let actor = scene(&replay.editor.session);
+    assert!(matches!(
+        actor.components.collider_2d().unwrap().shape,
+        ColliderShape2d::Box { .. }
+    ));
+    assert_eq!(actor.behavior_motor_2d_speed(), Some(2.5));
+    replay.click("Enabled");
+    assert_eq!(
+        scene(&replay.editor.session).behavior_motor_2d_speed(),
+        None
+    );
+    replay.click("Enable Character Body 2D");
+    replay.click("Sensor");
+    assert_eq!(
+        scene(&replay.editor.session).behavior_motor_2d_speed(),
+        None
+    );
+    replay.click("Sensor");
+    let edited = replay.editor.session.manifest_json()?;
+    let reopened = EditSession::read_manifest(edited.as_slice())?;
+    let restored = scene(&reopened);
+    assert_eq!(restored.behavior_motor_2d_speed(), Some(2.5));
+    assert_eq!(
+        restored.components.collider_2d(),
+        actor.components.collider_2d()
+    );
+    assert_eq!(
+        restored.components.character_body_2d(),
+        actor.components.character_body_2d()
+    );
+    Ok(())
+}
+
+#[test]
+fn rigid_body_3d_picker_and_collider_prerequisite_use_ordinary_history() -> anyhow::Result<()> {
+    let mut replay = Replay::new()?;
+    let before = replay.editor.session.manifest_json()?;
+    let revision = replay.editor.session.revision();
+    replay.click("Add Component");
+    let filtered = replay.draw(vec![Event::Text("physics 3d rigid body".to_owned())]);
+    assert!(position(&filtered, "Physics 3D").is_some());
+    assert!(position(&filtered, "Rigid Body 3D").is_some());
+    replay.press(Key::Enter);
+
+    let records = |session: &EditSession| {
+        scene_entities(session, SCENE).unwrap().entities[0]
+            .components
+            .clone()
+    };
+    let body = records(&replay.editor.session);
+    assert_eq!(body.rigid_body_3d().unwrap().gravity_scale, 1.0);
+    assert!(!body.has_box_collider_3d());
+    assert_eq!(replay.editor.session.revision(), revision + 1);
+    let staged = replay.editor.session.manifest_json()?;
+    assert!(position(&replay.draw(vec![]), "Gravity Scale").is_some());
+
+    replay.click("Add Box Collider 3D");
+    assert!(records(&replay.editor.session).has_box_collider_3d());
+    assert!(position(&replay.draw(vec![]), "Add Box Collider 3D").is_none());
+    assert_eq!(replay.editor.session.revision(), revision + 2);
+    let active = replay.editor.session.manifest_json()?;
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, staged);
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, before);
+    replay.editor.apply_edit(EditCommand::Redo {})?;
+    replay.editor.apply_edit(EditCommand::Redo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, active);
+    let reopened = EditSession::read_manifest(active.as_slice())?;
+    let restored = records(&reopened);
+    assert_eq!(restored.rigid_body_3d(), body.rigid_body_3d());
+    assert!(restored.has_box_collider_3d());
+    Ok(())
+}
+
+#[test]
+fn rigid_body_3d_picker_blocks_checkpoint_activation_but_leaves_the_staged_body()
+-> anyhow::Result<()> {
+    let mut replay = Replay::from_manifest(br#"{
+        "version":1,"title":"Project","default_scene":"workshop",
+        "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[
+                {"id":"marker","name":"Checkpoint","components":[{"type":"zeph/rigid-body-3d","version":1}]},
+                {"id":"actor","name":"Character"},
+                {"id":"spawn","name":"Spawn"}
+            ],"character":{"actor":"actor","colliders":[],"checkpoints":[{"entity":"marker","spawn":"spawn"}]}}}]
+    }"#)?;
+    let before = replay.editor.session.manifest_json()?;
+    let revision = replay.editor.session.revision();
+    replay.click("Add Box Collider 3D");
+    assert_eq!(replay.editor.session.revision(), revision);
+    replay.click("Add Component");
+    let filtered = replay.draw(vec![Event::Text("box collider 3d".to_owned())]);
+    assert!(position(&filtered, "Box Collider 3D").is_some());
+    replay.press(Key::Enter);
+    assert_eq!(replay.editor.session.revision(), revision);
+    assert_eq!(replay.editor.session.manifest_json()?, before);
+    Ok(())
+}
+
+#[test]
+fn gameplay_state_machine_is_authored_and_restored_by_inspector_history() -> anyhow::Result<()> {
+    let mut replay = Replay::from_manifest(
+        br#"{
+        "version":1,"title":"Project","default_scene":"workshop",
+        "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+            "projection":"orthographic","geometry":{"type":"entities",
+            "gameplay_values":{"awake":false,"state_text":"Waiting"},"entities":[
+                {"id":"sentry","name":"Sentry"},
+                {"id":"west-pad","name":"West pad","components":[
+                    {"type":"zeph/box-collider-2d","version":1,"fields":{"sensor":true}}
+                ]},
+                {"id":"east-pad","name":"East pad","components":[
+                    {"type":"zeph/circle-collider-2d","version":1,"fields":{"sensor":true}}
+                ]}
+            ]}}]
+    }"#,
+    )?;
+    replay
+        .context
+        .all_styles_mut(|style| style.animation_time = 0.0);
+    let read = |session: &EditSession| {
+        scene_entities(session, SCENE).unwrap().entities[0]
+            .components
+            .behavior_state_machine()
+            .cloned()
+    };
+    let revision = replay.editor.session.revision();
+    replay.click("Add Component");
+    let filtered = replay.draw(vec![Event::Text("gameplay state machine".into())]);
+    assert!(position(&filtered, "Gameplay").is_some());
+    assert!(position(&filtered, "Gameplay State Machine").is_some());
+    replay.press(Key::Enter);
+    assert_eq!(replay.editor.session.revision(), revision + 1);
+    assert_eq!(
+        read(&replay.editor.session),
+        Some(BehaviorStateMachine::default())
+    );
+
+    replay.click("None");
+    let outputs = replay.draw(vec![]);
+    assert!(position(&outputs, "awake").is_none());
+    replay.click("state_text");
+    replay.click("Add entry write");
+    replay.click("On");
+    replay.click("Hold");
+    replay.click("Ping-pong");
+    replay.click("Add state");
+    replay.click("Add transition");
+    replay.click("Elapsed ticks");
+    replay.click("Sensor event");
+    replay.click("West pad");
+    replay.click("East pad");
+    replay.click("On enter");
+    assert!(position(&replay.draw(vec![]), "On interact").is_none());
+    replay.click("On exit");
+    replay.click("Add AND condition");
+    replay.click("Elapsed ticks");
+    replay.click("Variable equals");
+    assert_eq!(replay.editor.session.revision(), revision + 1);
+    replay.click("Apply behavior machine");
+    let machine = read(&replay.editor.session).expect("authored machine");
+    assert_eq!(replay.editor.session.revision(), revision + 2);
+    assert_eq!(machine.state_variable.as_deref(), Some("state_text"));
+    assert_eq!(machine.states.len(), 2);
+    assert!(matches!(
+        machine.states[0].motion,
+        BehaviorMotion::PingPong { .. }
+    ));
+    assert_eq!(
+        machine.states[0].on_enter[0].value,
+        GameplayValue::Toggle(true)
+    );
+    assert_eq!(
+        machine.transitions[0].when,
+        BehaviorCondition::Trigger {
+            entity: "east-pad".into(),
+            phase: CharacterTriggerPhase::Exited,
+        }
+    );
+    assert_eq!(
+        machine.transitions[0].also,
+        [BehaviorCondition::Equals {
+            variable: "awake".into(),
+            value: GameplayValue::Toggle(false),
+        }]
+    );
+
+    replay.click("Add state");
+    assert!(position(&replay.draw(vec![]), "State 3").is_some());
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(
+        read(&replay.editor.session),
+        Some(BehaviorStateMachine::default())
+    );
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert!(read(&replay.editor.session).is_none());
+    replay.editor.apply_edit(EditCommand::Redo {})?;
+    replay.editor.apply_edit(EditCommand::Redo {})?;
+    assert_eq!(read(&replay.editor.session), Some(machine.clone()));
+    assert!(position(&replay.draw(vec![]), "State 3").is_none());
+
+    let saved = replay.editor.session.manifest_json()?;
+    assert_eq!(
+        read(&EditSession::read_manifest(saved.as_slice())?),
+        Some(machine)
+    );
     Ok(())
 }
 

@@ -82,7 +82,7 @@ Set **Inspector → Scripting → Script name** to expose a widget's visibility 
 ## Wire a button action
 
 1. Give the target widget a **Script name**. A panel can start **Hidden** if it should appear only after the player opens it.
-2. Select a button and open **Inspector → Behavior → Action → Widget operations**. Pick an operation and a target. **Toggle visibility** works for an inventory drawer. **Disable** works for a button the player should no longer be able to activate.
+2. Select a button and open **Inspector → Behavior → Action**. Browse **Widget operations** or type an operation such as `Toggle visibility` to find it. Choose the operation, then search for the target widget by its Script name. **Toggle visibility** works for an inventory drawer. **Disable** works for a button the player should no longer be able to activate.
 3. Use **Test UI** to try the button. Widget operations take effect immediately, including on pause pages.
 
 Choose **Emit UI signal** to connect the button to a gameplay script. Enter a name such as `confirm-deploy`. Mouse, keyboard, and controller activation use the same action. [Handle a UI signal](gameplay.md#handle-a-ui-signal)

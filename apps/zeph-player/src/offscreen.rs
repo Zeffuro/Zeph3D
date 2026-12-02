@@ -268,6 +268,8 @@ pub(super) fn report_anti_aliasing(requested: AntiAliasing, effective: AntiAlias
 
 #[cfg(test)]
 mod ascii_hud_tests;
+#[cfg(test)]
+mod project_shader_tests;
 
 #[cfg(test)]
 mod tests {
@@ -319,6 +321,8 @@ mod tests {
             material_details: &[],
             material_uvs: &[],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };
@@ -415,6 +419,8 @@ mod tests {
             material_details: &[],
             material_uvs: &[],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

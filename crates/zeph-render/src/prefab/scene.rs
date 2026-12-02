@@ -103,6 +103,7 @@ impl EntityScene {
                     overrides
                         .apply_to(&mut resolved)
                         .with_context(|| format!("apply prefab overrides to {:?}", resolved.id))?;
+                    resolved.components.clear_resolved_behavior_graph();
                 }
                 entities.push(resolved.clone());
                 prefab_members.insert(
@@ -124,12 +125,20 @@ impl EntityScene {
             navigation: self.navigation.clone(),
             duel: self.duel.clone(),
             particle_emitters: self.particle_emitters.clone(),
+            sensor_connections: self.sensor_connections.clone(),
             gameplay_values: self.gameplay_values.clone(),
             terrain: self.terrain.clone(),
             editor_states: self.editor_states.clone(),
             prefab_members,
             resolved_prefab_anchors,
         };
+        draft.sensor_connections.retain(|id, _| {
+            !self.prefab_members.contains_key(id)
+                || draft
+                    .prefab_members
+                    .get(id)
+                    .is_some_and(|member| member.resolved.components.collider_2d().is_some())
+        });
         draft.retain_editor_states();
         draft.validate()?;
         *self = draft;

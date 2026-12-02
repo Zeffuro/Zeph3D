@@ -3,7 +3,7 @@ use eframe::egui::{self, Pos2, Rect, RichText};
 use zeph_render::{AuthoredPickFrame, EntityScene};
 use zeph_rhi::AntiAliasing;
 
-use super::{Editor, PreviewRestart, entities::EntityEditor, scene_entities};
+use super::{Editor, PreviewRestart, entities::EntityEditor, scene_entities, terrain::BrushMode};
 use crate::preview::{MotionMode, Preview, SIZE};
 use gesture::Gesture;
 #[cfg(test)]
@@ -11,12 +11,14 @@ use gesture::GesturePreview;
 
 mod asset_drop;
 mod camera_monitor;
+mod collider_2d;
 mod gesture;
 mod gizmo;
 mod grid;
 mod light_guide;
 mod orientation;
 mod overlap;
+mod player_guide;
 mod resolution;
 mod tool_icons;
 mod transform;
@@ -351,6 +353,8 @@ impl Editor {
         if let Some(response) = response.as_ref().filter(|_| !self.preview_pending) {
             self.draw_camera_guide(ui, response.rect);
             self.draw_light_guide(ui, response.rect);
+            self.draw_character_guide(ui, response.rect);
+            self.draw_collider_2d(ui, response.rect);
         }
         let orientation_owns_pointer = response
             .as_ref()
@@ -409,6 +413,16 @@ impl Editor {
                 self.tool_action(ui, super::actions::PLAY_STOP, Some("Stop"));
                 self.play_audio_toolbar(ui);
                 self.viewport_display_control(ui);
+                if !paused
+                    && self
+                        .play
+                        .session
+                        .as_ref()
+                        .is_some_and(|play| play.input.is_some())
+                    && !self.game_input_captured(ui.ctx())
+                {
+                    ui.weak("Click the game view to control it.");
+                }
                 if paused {
                     self.tool_action(
                         ui,
@@ -419,6 +433,7 @@ impl Editor {
                 return;
             }
             ui.heading("Viewport");
+            self.construction_grid_toggle(ui);
             let tick = self.preview.as_ref().map_or(0, Preview::tick);
             ui.label(
                 RichText::new(format!("Tick {tick}"))
@@ -535,7 +550,9 @@ impl Editor {
     fn transform_controls(&mut self, ui: &mut egui::Ui) {
         let current = self.transform_settings();
         let mut settings = current;
-        let sculpt = self.terrain_tools.enabled;
+        let brush = self.terrain_tools.enabled;
+        let sculpt = brush && self.terrain_tools.mode == BrushMode::Sculpt;
+        let paint = brush && self.terrain_tools.mode == BrushMode::Paint;
         let mut clicked_transform = false;
         for tool in [
             TransformTool::Select,
@@ -544,7 +561,7 @@ impl Editor {
             TransformTool::Scale,
         ] {
             let shortcut = self.keymap.shortcut(tool.action());
-            if tool_icons::button(ui, tool, !sculpt && settings.tool == tool, shortcut).clicked() {
+            if tool_icons::button(ui, tool, !brush && settings.tool == tool, shortcut).clicked() {
                 settings.tool = tool;
                 clicked_transform = true;
             }
@@ -556,13 +573,27 @@ impl Editor {
                 }
                 return;
             }
-        } else if ui.button("Add terrain").clicked() {
-            if let Err(error) = self.add_terrain_for_sculpting() {
-                self.error = Some(format!("{error:#}"));
+            if ui
+                .selectable_label(paint, "Paint terrain")
+                .on_hover_text("Paint a terrain layer. Shift+drag erases paint.")
+                .clicked()
+            {
+                if let Err(error) = self.set_terrain_paint(!paint) {
+                    self.error = Some(format!("{error:#}"));
+                }
+                return;
+            }
+        } else if self
+            .camera_scene()
+            .is_some_and(|scene| !scene.supports_physics_2d())
+            && ui.button("Add terrain").clicked()
+        {
+            if let Err(error) = self.add_terrain(true) {
+                self.error = Some(format!("Add terrain: {error:#}"));
             }
             return;
         }
-        if sculpt && !clicked_transform {
+        if brush && !clicked_transform {
             self.brush_controls(ui);
             return;
         }

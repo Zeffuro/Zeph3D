@@ -12,8 +12,8 @@ use std::{ffi::CStr, rc::Rc};
 use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
-    AntiAliasing, Frame, LightingFrame, LightingInputs, LightingPlan, LightingResource,
-    LightingStage, TextureHandle, Transition, Usage,
+    AntiAliasing, Frame, HdrWorldSpriteMode, LightingFrame, LightingInputs, LightingPlan,
+    LightingResource, LightingStage, TextureHandle, Transition, Usage,
 };
 
 use crate::{
@@ -30,7 +30,7 @@ use crate::{
 
 pub(crate) use composition::DrawStreams;
 use effects::{AliasState, BloomTarget};
-use geometry::{GeometryPass, geometry_pipeline};
+use geometry::{GeometryPass, geometry_pipeline, terrain_pipeline};
 use materials::Materials;
 use radiance_3d::Radiance;
 use resources::{Bindings, Environment, EnvironmentUpload, Inputs, VERTEX_OFFSET};
@@ -55,12 +55,13 @@ pub(crate) struct Lighting {
     target: Option<Target>,
     shadows: Shadows,
     shade_pipeline: Pipeline,
+    terrain_pipelines: [[Option<Pipeline>; 2]; 2],
     radiance: Option<Radiance>,
     sky_pipeline: Option<Pipeline>,
     surface_pipelines: Option<SurfacePipelines>,
     world_guide_pipeline: Option<Pipeline>,
     particle_pipeline: Option<Pipeline>,
-    sprite_pipelines: [Option<Pipeline>; 2],
+    sprite_pipelines: [Option<Pipeline>; HdrWorldSpriteMode::ALL.len()],
     materials: Option<Materials>,
     bindings: Bindings,
     inputs: Inputs,
@@ -85,12 +86,13 @@ impl Lighting {
             target: None,
             shadows,
             shade_pipeline,
+            terrain_pipelines: Default::default(),
             radiance: None,
             sky_pipeline: None,
             surface_pipelines: None,
             world_guide_pipeline: None,
             particle_pipeline: None,
-            sprite_pipelines: [None, None],
+            sprite_pipelines: Default::default(),
             materials: None,
             bindings,
             inputs,
@@ -200,6 +202,29 @@ impl Lighting {
             .as_mut()
             .expect("lighting target was prepared")
             .prepare_effects(&self.gpu, &self.bindings, frame, plan)
+    }
+
+    pub fn prepare_terrain(
+        &mut self,
+        layout: vk::DescriptorSetLayout,
+        ao: bool,
+        radiance: bool,
+    ) -> Result<()> {
+        let variant = &mut self.terrain_pipelines[usize::from(ao)][usize::from(radiance)];
+        if variant.is_none() {
+            *variant = Some(
+                terrain_pipeline(
+                    self.gpu.clone(),
+                    &self.bindings,
+                    self.anti_aliasing,
+                    ao,
+                    radiance,
+                    layout,
+                )
+                .context("create Vulkan HDR terrain pipeline")?,
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn upload_inputs(
@@ -578,15 +603,21 @@ impl Lighting {
                     device.cmd_draw(cmd, 3, 1, 0, 0);
                 }
                 if fullscreen || vertices > 0 {
-                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline.handle);
-                    device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.layout,
-                        0,
-                        &sets[..set_count],
-                        &[],
-                    );
+                    let bind = |pipeline: &Pipeline| {
+                        device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.handle,
+                        );
+                        device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.layout,
+                            0,
+                            &sets[..set_count],
+                            &[],
+                        );
+                    };
                     if !fullscreen {
                         let extra = radiance_shade
                             .filter(|_| stage == LightingStage::Shade)
@@ -600,7 +631,35 @@ impl Lighting {
                             &[VERTEX_OFFSET, 0][..count],
                         );
                     }
-                    device.cmd_draw(cmd, if fullscreen { 3 } else { vertices }, 1, 0, 0);
+                    let mut first_vertex = 0;
+                    if stage == LightingStage::Shade
+                        && let Some((paint, terrain)) = frame.terrain.zip(streams.terrain)
+                    {
+                        let pipeline = self.terrain_pipelines[usize::from(surface.is_some())]
+                            [usize::from(radiance_shade.is_some())]
+                        .as_ref()
+                        .expect("terrain pipeline was prepared");
+                        bind(pipeline);
+                        device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.layout,
+                            3,
+                            &[terrain],
+                            &[],
+                        );
+                        device.cmd_draw(cmd, paint.vertices, 1, 0, 0);
+                        first_vertex = paint.vertices;
+                    }
+                    let count = if fullscreen {
+                        3
+                    } else {
+                        vertices - first_vertex
+                    };
+                    if count > 0 {
+                        bind(pipeline);
+                        device.cmd_draw(cmd, count, 1, first_vertex, 0);
+                    }
                 }
                 let pass = match stage {
                     LightingStage::Surface => Some(GeometryPass::Surface),
@@ -622,7 +681,7 @@ impl Lighting {
                     self.record_indexed(cmd, pass, &sets[..set_count], &streams, 0);
                 }
                 if stage == LightingStage::Shade {
-                    self.record_opaque_sprites(cmd, frame.draws, &streams);
+                    self.record_opaque_sprites(cmd, frame.hdr_composition_draws(), &streams);
                     self.record_world_guides(cmd, frame.draws, &streams);
                     if streams.oit.is_none() {
                         self.record_blended(cmd, shade, frame.draws, &sets[..set_count], &streams);

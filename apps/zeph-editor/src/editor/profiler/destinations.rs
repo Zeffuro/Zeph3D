@@ -67,6 +67,7 @@ impl LogTarget {
     }
 }
 
+#[derive(Eq, PartialEq)]
 pub(super) struct LogLink {
     pub target: LogTarget,
     pub inline: Option<Range<usize>>,

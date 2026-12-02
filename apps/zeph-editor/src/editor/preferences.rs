@@ -58,6 +58,8 @@ pub(super) struct Values {
     pub fast_indexed_drag: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_asset_drop_preview: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_asset_thumbnails: bool,
     #[serde(skip_serializing_if = "ConsoleTimestamps::is_default")]
     pub console_timestamps: ConsoleTimestamps,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -84,10 +86,11 @@ impl Default for Values {
         Self {
             viewport_anti_aliasing: "off".to_owned(),
             viewport_resolution: ResolutionMode::default(),
-            construction_grid: false,
+            construction_grid: true,
             lightweight_preview: false,
             fast_indexed_drag: None,
             hide_asset_drop_preview: false,
+            hide_asset_thumbnails: false,
             console_timestamps: ConsoleTimestamps::default(),
             search_double_shift: false,
             script_diagnostic_delay_ms: DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS,

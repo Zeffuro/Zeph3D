@@ -9,6 +9,47 @@ const SIZE: Extent = Extent {
 };
 
 #[test]
+fn frame_terrain_fits_offset_terrain_from_an_edge_on_view() -> Result<()> {
+    let project = Project::read_manifest(
+        br#"{"version":1,"title":"Terrain","default_scene":"main","scenes":[{"id":"main","title":"Main",
+             "background":[0,0,0],"geometry":{"type":"entities","entities":[]}}]}"#
+            .as_slice(),
+    )?;
+    let mut terrain = crate::TerrainSettings {
+        origin: [26.0, 5.0, -17.0],
+        ..Default::default()
+    };
+    terrain.heights[0] = -1.0;
+    terrain.heights[1] = 3.0;
+    let extent = Extent {
+        width: 540,
+        height: 820,
+    };
+    for projection in [
+        EditorProjection::Perspective,
+        EditorProjection::Orthographic,
+    ] {
+        let mut camera = EditorCamera::for_scene(&project.scenes[0]);
+        camera.set_projection(projection)?;
+        camera.frame_terrain(&terrain, extent)?;
+        assert_eq!(camera.projection(), projection);
+        assert_eq!(camera.target(), [30.0, 6.0, -13.0]);
+        assert!(camera.eye()[1] > 6.0);
+        let projected =
+            ViewportProjection::new(extent, camera.view(extent, ViewStyle::Standard).clip);
+        let (min, max) = terrain.bounds();
+        for corner in corners(min.as_dvec3(), max.as_dvec3()) {
+            let [x, y] = projected
+                .project(corner.as_vec3().to_array())
+                .context("terrain corner should be visible")?;
+            assert!(x > 0.0 && x < f64::from(extent.width));
+            assert!(y > 0.0 && y < f64::from(extent.height));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn finite_perspective_far_preserves_the_lens_and_clips_at_the_requested_distance() -> Result<()> {
     let camera = EditorCamera::from_pose(CameraPose {
         target: [0.0; 3],

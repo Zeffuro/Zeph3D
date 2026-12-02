@@ -57,6 +57,8 @@ fn native_ascii_glyphs_match_cell_colors_and_crop_on_resize() -> Result<()> {
                 alpha: AlphaMode::Opaque,
             }],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

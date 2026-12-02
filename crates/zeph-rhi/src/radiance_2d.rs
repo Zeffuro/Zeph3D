@@ -6,6 +6,7 @@ use crate::Extent;
 pub const COMPUTE_SHADER: &str = include_str!("../shaders/lighting/radiance_cascades_2d.wgsl");
 pub const SPRITE_SHADER: &str = concat!(
     include_str!("../shaders/composition/glyph_outline.wgsl"),
+    include_str!("../shaders/composition/sprite_outline.wgsl"),
     include_str!("../shaders/geometry/texture.wgsl"),
     include_str!("../shaders/lighting/radiance_sprite_2d.wgsl")
 );

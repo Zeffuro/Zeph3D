@@ -39,7 +39,7 @@ pub use runtime_location::{
 };
 pub use script::{MAX_SCRIPT_SOURCE_BYTES, MAX_WASM_PLUGIN_BYTES, load_script, load_wasm_plugin};
 pub use texture::{MAX_TEXTURE_DIMENSION, Texture, TexturePixels};
-pub use wave::{load_audio_path, open_wave};
+pub use wave::{load_audio_path, open_cue_wave, open_wave, read_cue_wave};
 
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub type ContentHash = [u8; 32];

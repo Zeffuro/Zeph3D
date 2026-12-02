@@ -6,13 +6,14 @@ use std::{
 };
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, pos2, vec2};
-use zeph_asset::ContentHash;
+use zeph_asset::{AssetId, ContentHash};
 
 use super::{
     AssetBrowser, BrowserKind, THUMBNAILS,
     jobs::{Job, JobKind, JobResult},
     row_actions::SceneCreation,
-    thumbnail, thumbnail_texture,
+    thumbnail::{self, ThumbnailSize},
+    thumbnail_texture,
     view::{asset_name, asset_type_label},
 };
 use crate::editor::theme;
@@ -23,13 +24,14 @@ const CARD_HEIGHT: f32 = 88.0;
 #[derive(Default)]
 pub(super) struct Thumbnails {
     pending: Option<Pending>,
-    failed: VecDeque<(PathBuf, ContentHash)>,
+    failed: VecDeque<(PathBuf, ContentHash, ThumbnailSize)>,
 }
 
 struct Pending {
     job: Job,
     path: PathBuf,
     hash: ContentHash,
+    size: ThumbnailSize,
 }
 
 impl Thumbnails {
@@ -38,9 +40,19 @@ impl Thumbnails {
     }
 
     pub(super) fn failed(&self, path: &Path, hash: ContentHash) -> bool {
+        self.failed_at(path, hash, ThumbnailSize::Standard)
+    }
+
+    fn failed_at(&self, path: &Path, hash: ContentHash, size: ThumbnailSize) -> bool {
         self.failed
             .iter()
-            .any(|(file, expected)| file == path && *expected == hash)
+            .any(|(file, expected, preview)| file == path && *expected == hash && *preview == size)
+    }
+
+    pub(super) fn pending_for(&self, path: &Path, hash: ContentHash) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.path == path && pending.hash == hash)
     }
 }
 
@@ -48,6 +60,7 @@ impl AssetBrowser {
     pub(super) fn show_grid(
         &mut self,
         ui: &mut egui::Ui,
+        show_thumbnails: bool,
         create: &mut SceneCreation,
     ) -> Option<(usize, bool)> {
         let count = self.displayed().len();
@@ -57,7 +70,7 @@ impl AssetBrowser {
         let mut load = None;
         let preview_has_priority =
             self.details_open && self.mesh_preview.tab_open && self.mesh_preview.needs_thumbnail;
-        let mut thumbnail_slots = THUMBNAILS - 1;
+        let mut thumbnail_slots = if show_thumbnails { THUMBNAILS - 2 } else { 0 };
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("asset-grid")
             .auto_shrink([false, true]);
@@ -84,7 +97,6 @@ impl AssetBrowser {
                             thumbnail_slots -= 1;
                             if !preview_has_priority
                                 && load.is_none()
-                                && self.grid_thumbnails.pending.is_none()
                                 && self.grid_thumbnail_missing(number)
                             {
                                 load = Some(number);
@@ -101,44 +113,96 @@ impl AssetBrowser {
         if let Some(number) = load {
             self.start_grid_thumbnail(number);
         }
-        if load.is_some() || self.grid_thumbnails.pending.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
+        self.repaint_thumbnails(ui.ctx(), load.is_some());
         selected
+    }
+
+    pub(super) fn repaint_thumbnails(&self, ctx: &egui::Context, retry: bool) {
+        if retry || self.grid_thumbnails.borrow().pending.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
     }
 
     pub(super) fn grid_thumbnail_missing(&self, number: usize) -> bool {
         let Some((path, hash)) = self.row_thumbnail_key(number) else {
             return false;
         };
-        !self.grid_thumbnails.failed(path, hash)
+        !self.grid_thumbnails.borrow().failed(path, hash)
             && !self
                 .thumbnails
+                .borrow()
                 .iter()
                 .any(|entry| entry.thumbnail.path == path && entry.thumbnail.hash == hash)
     }
 
-    pub(super) fn start_grid_thumbnail(&mut self, number: usize) {
-        if self.grid_thumbnails.pending.is_some() {
+    pub(super) fn start_grid_thumbnail(&self, number: usize) {
+        self.start_thumbnail(number, ThumbnailSize::Standard);
+    }
+
+    pub fn texture_atlas(
+        &self,
+        ui: &egui::Ui,
+        id: &AssetId,
+    ) -> Result<Option<egui::TextureId>, &'static str> {
+        let row = self
+            .index
+            .cooked_row(id)
+            .ok_or("The cooked atlas preview is unavailable.")?;
+        let (path, hash) = self
+            .row_thumbnail_key(row)
+            .ok_or("The cooked atlas preview is unavailable.")?;
+        if let Some(entry) = self
+            .atlas_thumbnail
+            .borrow_mut()
+            .as_mut()
+            .filter(|entry| entry.thumbnail.path == path && entry.thumbnail.hash == hash)
+        {
+            return Ok(Some(entry.display(ui).0));
+        }
+        let size = ThumbnailSize::Atlas;
+        if self.grid_thumbnails.borrow().failed_at(path, hash, size) {
+            return Err("The cooked atlas preview could not be loaded.");
+        }
+        self.start_thumbnail(row, size);
+        self.repaint_thumbnails(ui.ctx(), true);
+        Ok(None)
+    }
+
+    fn start_thumbnail(&self, row: usize, size: ThumbnailSize) {
+        let mut thumbnails = self.grid_thumbnails.borrow_mut();
+        if thumbnails.pending.is_some() {
             return;
         }
-        let Some((path, hash)) = self.row_thumbnail_key(number) else {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.kind == JobKind::Thumbnail)
+        {
+            return;
+        }
+        let Some(request) = self.thumbnail_request(row, size) else {
             return;
         };
-        let path = path.to_owned();
-        let input = path.clone();
+        let path = request.path.clone();
+        let hash = request.preview_hash;
         let root = self.root.clone();
         if let Ok(job) = Job::start(JobKind::Thumbnail, move |progress| {
             Ok(JobResult::Thumbnail(thumbnail::load(
-                &root, input, hash, progress,
+                &root, request, progress,
             )?))
         }) {
-            self.grid_thumbnails.pending = Some(Pending { job, path, hash });
+            thumbnails.pending = Some(Pending {
+                job,
+                path,
+                hash,
+                size,
+            });
         }
     }
 
     pub(super) fn poll_grid_thumbnail(&mut self) -> bool {
-        let Some(pending) = &self.grid_thumbnails.pending else {
+        let thumbnails = self.grid_thumbnails.get_mut();
+        let Some(pending) = &thumbnails.pending else {
             return false;
         };
         let result = match pending.job.result.try_recv() {
@@ -146,21 +210,17 @@ impl AssetBrowser {
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Thumbnail worker stopped")),
         };
-        let pending = self
-            .grid_thumbnails
-            .pending
-            .take()
-            .expect("running thumbnail");
+        let pending = thumbnails.pending.take().expect("running thumbnail");
         match result {
             Ok(JobResult::Thumbnail(thumbnail)) => self.cache_thumbnail(thumbnail),
             Ok(_) => unreachable!("grid owns thumbnail jobs"),
             Err(_) => {
-                if self.grid_thumbnails.failed.len() == THUMBNAILS {
-                    self.grid_thumbnails.failed.pop_front();
+                if thumbnails.failed.len() == THUMBNAILS {
+                    thumbnails.failed.pop_front();
                 }
-                self.grid_thumbnails
+                thumbnails
                     .failed
-                    .push_back((pending.path, pending.hash));
+                    .push_back((pending.path, pending.hash, pending.size));
             }
         }
         true
@@ -206,10 +266,12 @@ impl AssetBrowser {
                 egui::StrokeKind::Inside,
             );
             let center = pos2(rect.center().x, rect.top() + 29.0);
-            let preview = file
-                .hash
-                .filter(|_| preview)
-                .and_then(|hash| thumbnail_texture(ui, &mut self.thumbnails, &file.path, hash));
+            let preview = preview
+                .then(|| self.row_thumbnail_key(number))
+                .flatten()
+                .and_then(|(path, hash)| {
+                    thumbnail_texture(ui, &mut self.thumbnails.borrow_mut(), path, hash)
+                });
             if let Some((texture, size)) = preview {
                 let available = rect.width() - 10.0;
                 let scale = (available / size.x).min(44.0 / size.y);
@@ -286,7 +348,7 @@ fn card_label(
     );
 }
 
-fn type_icon(painter: &egui::Painter, center: Pos2, kind: BrowserKind, stroke: Stroke) {
+pub(super) fn type_icon(painter: &egui::Painter, center: Pos2, kind: BrowserKind, stroke: Stroke) {
     let at = |x, y| center + vec2(x, y);
     let line = |points: &[(f32, f32)]| {
         painter.add(egui::Shape::line(
@@ -358,7 +420,7 @@ fn type_icon(painter: &egui::Painter, center: Pos2, kind: BrowserKind, stroke: S
             line(&[(-9., 7.), (0., -9.), (9., 7.)]);
             line(&[(-5., 1.), (5., 1.)]);
         }
-        BrowserKind::Script | BrowserKind::Plugin => {
+        BrowserKind::Script | BrowserKind::Plugin | BrowserKind::Shader => {
             line(&[(-7., -5.), (-13., 0.), (-7., 5.)]);
             line(&[(7., -5.), (13., 0.), (7., 5.)]);
             line(&[(3., -8.), (-3., 8.)]);

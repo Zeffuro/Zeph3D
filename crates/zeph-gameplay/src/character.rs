@@ -2,6 +2,10 @@ use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+mod camera_obstruction;
+
+pub use camera_obstruction::{CameraClearance, CameraRaise};
+
 const MAX_PITCH: f32 = 89.0_f32.to_radians();
 pub const MAX_CAMERA_SHOT_TICKS: u16 = 600;
 
@@ -27,6 +31,20 @@ impl fmt::Display for CharacterError {
 
 impl std::error::Error for CharacterError {}
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraObstruction {
+    #[default]
+    PullIn,
+    RaiseCamera,
+}
+
+impl CameraObstruction {
+    pub fn is_pull_in(&self) -> bool {
+        *self == Self::PullIn
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CameraRigConfig {
@@ -36,6 +54,8 @@ pub struct CameraRigConfig {
     pub yaw: f32,
     pub collision_radius: f32,
     pub return_damping: f32,
+    #[serde(skip_serializing_if = "CameraObstruction::is_pull_in")]
+    pub obstruction: CameraObstruction,
 }
 
 impl Default for CameraRigConfig {
@@ -47,6 +67,7 @@ impl Default for CameraRigConfig {
             yaw: 0.0,
             collision_radius: 0.25,
             return_damping: 10.0,
+            obstruction: CameraObstruction::default(),
         }
     }
 }
@@ -125,6 +146,8 @@ pub struct CameraRig {
     obstructed: bool,
     yaw: f32,
     pitch: f32,
+    requested_pitch: f32,
+    raise: CameraRaise,
 }
 
 impl CameraRig {
@@ -144,6 +167,8 @@ impl CameraRig {
             obstructed: false,
             yaw,
             pitch: config.pitch,
+            requested_pitch: config.pitch,
+            raise: CameraRaise::default(),
         })
     }
 
@@ -234,9 +259,46 @@ impl CameraRig {
             return Err(CameraStepError::Input(CharacterError::CameraInput));
         }
         let yaw = wrap_yaw(self.yaw + wrap_yaw(orbit.x));
-        let pitch = (self.pitch + orbit.y).clamp(-MAX_PITCH, MAX_PITCH);
+        let pitch = (self.requested_pitch + orbit.y).clamp(-MAX_PITCH, MAX_PITCH);
+        let base = self.cast_clearance(target, yaw, pitch, &mut cast)?;
+        let mut raise = self.raise;
+        let resolved = if self.config.obstruction == CameraObstruction::RaiseCamera {
+            raise.resolve(base, self.config.distance, return_fraction, |pitch| {
+                self.cast_clearance(target, yaw, pitch, &mut cast)
+            })?
+        } else {
+            base
+        };
+        let reachable = resolved.distance;
+        let distance = if reachable <= self.distance || return_fraction == 1.0 {
+            reachable
+        } else {
+            self.distance + (reachable - self.distance) * return_fraction
+        };
+        let eye = target + resolved.direction * distance;
+        if !eye.is_finite() {
+            return Err(CameraStepError::Input(CharacterError::CameraInput));
+        }
+        self.target = target;
+        self.eye = eye;
+        self.distance = distance;
+        self.obstructed = base.distance.min(reachable) < self.config.distance;
+        self.yaw = yaw;
+        self.pitch = resolved.pitch;
+        self.requested_pitch = pitch;
+        self.raise = raise;
+        Ok(())
+    }
+
+    fn cast_clearance<E>(
+        &self,
+        target: Vec3,
+        yaw: f32,
+        pitch: f32,
+        cast: &mut impl FnMut(CameraCast) -> Result<Option<f32>, E>,
+    ) -> Result<CameraClearance, CameraStepError<E>> {
         let direction = camera_direction(yaw, pitch);
-        let reachable = cast(CameraCast {
+        let distance = cast(CameraCast {
             origin: target,
             direction,
             distance: self.config.distance,
@@ -244,25 +306,14 @@ impl CameraRig {
         })
         .map_err(CameraStepError::Cast)?
         .unwrap_or(self.config.distance);
-        if !(0.0..=self.config.distance).contains(&reachable) {
+        if !(0.0..=self.config.distance).contains(&distance) {
             return Err(CameraStepError::ObstructionDistance);
         }
-        let distance = if reachable <= self.distance || return_fraction == 1.0 {
-            reachable
-        } else {
-            self.distance + (reachable - self.distance) * return_fraction
-        };
-        let eye = target + direction * distance;
-        if !eye.is_finite() {
-            return Err(CameraStepError::Input(CharacterError::CameraInput));
-        }
-        self.target = target;
-        self.eye = eye;
-        self.distance = distance;
-        self.obstructed = reachable < self.config.distance;
-        self.yaw = yaw;
-        self.pitch = pitch;
-        Ok(())
+        Ok(CameraClearance {
+            direction,
+            pitch,
+            distance,
+        })
     }
 }
 

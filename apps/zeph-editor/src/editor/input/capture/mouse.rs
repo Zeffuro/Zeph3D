@@ -60,6 +60,23 @@ impl MouseCapture {
     }
 }
 
+pub(super) fn route_wheel_bindings(
+    router: &mut Router,
+    axes: [Option<MouseControl>; 2],
+    modifiers: Modifiers,
+) -> Result<[bool; 2]> {
+    let mut consumed = [false; 2];
+    for (used, control) in consumed.iter_mut().zip(axes) {
+        if let Some(control) = control
+            && router.has_mouse_binding(control, modifiers)
+        {
+            router.mouse_wheel(control, modifiers)?;
+            *used = true;
+        }
+    }
+    Ok(consumed)
+}
+
 pub(in crate::editor::input) fn mouse_button(button: egui::PointerButton) -> MouseControl {
     match button {
         egui::PointerButton::Primary => MouseControl::Left,

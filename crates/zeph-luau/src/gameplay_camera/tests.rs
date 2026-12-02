@@ -51,7 +51,7 @@ fn step(
                 scripted,
                 can_request,
             }),
-            catalog: None,
+            ..Default::default()
         },
     )
 }

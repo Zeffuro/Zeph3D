@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use wasmtime::{Caller, Linker, Memory, Result, bail, ensure, format_err};
 use zeph_asset::AssetId;
+use zeph_gameplay::script_properties::ValueRef;
 
 use super::{
     Host,
@@ -71,7 +72,7 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
         "property_f32",
         |mut caller: Caller<'_, Host>, ptr: u32, len: u32| -> Result<f32> {
             match property(&mut caller, ptr, len)? {
-                PropertyValue::Number(value) => Ok(*value),
+                ValueRef::Number(value) => Ok(value),
                 _ => bail!("expected a number Wasm property"),
             }
         },
@@ -81,7 +82,7 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
         "property_bool",
         |mut caller: Caller<'_, Host>, ptr: u32, len: u32| -> Result<i32> {
             match property(&mut caller, ptr, len)? {
-                PropertyValue::Bool(value) => Ok(i32::from(*value)),
+                ValueRef::Bool(value) => Ok(i32::from(value)),
                 _ => bail!("expected a boolean Wasm property"),
             }
         },
@@ -91,7 +92,7 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
         "property_i32",
         |mut caller: Caller<'_, Host>, ptr: u32, len: u32| -> Result<i32> {
             match property(&mut caller, ptr, len)? {
-                PropertyValue::Integer(value) => Ok(*value),
+                ValueRef::Integer(value) => Ok(value),
                 _ => bail!("expected an integer Wasm property"),
             }
         },
@@ -101,7 +102,7 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
         "property_vec3",
         |mut caller: Caller<'_, Host>, ptr: u32, len: u32, axis: u32| -> Result<f32> {
             match property(&mut caller, ptr, len)? {
-                PropertyValue::Vector3(value) => value
+                ValueRef::Vector3(value) => value
                     .get(axis as usize)
                     .copied()
                     .ok_or_else(|| format_err!("Wasm property vector axis is out of range")),
@@ -120,7 +121,7 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
          -> Result<u32> {
             let memory = memory(&mut caller)?;
             let (bytes, host) = memory.data_and_store_mut(caller);
-            let PropertyValue::String(value) = lookup(bytes, host, ptr, len)? else {
+            let ValueRef::String(value) = lookup(bytes, host, ptr, len)? else {
                 bail!("expected a string Wasm property");
             };
             copy_value(bytes, value, out, capacity, "string")
@@ -138,8 +139,8 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
             let memory = memory(&mut caller)?;
             let (bytes, host) = memory.data_and_store_mut(caller);
             match lookup(bytes, host, ptr, len)? {
-                PropertyValue::Entity(Some(id)) => copy_value(bytes, id, out, capacity, "entity"),
-                PropertyValue::Entity(None) => Ok(0),
+                ValueRef::Entity(Some(id)) => copy_value(bytes, id, out, capacity, "entity"),
+                ValueRef::Entity(None) => Ok(0),
                 _ => bail!("expected an entity Wasm property"),
             }
         },
@@ -156,10 +157,8 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
             let memory = memory(&mut caller)?;
             let (bytes, host) = memory.data_and_store_mut(caller);
             match lookup(bytes, host, ptr, len)? {
-                PropertyValue::Asset(Some(id)) => {
-                    copy_value(bytes, id.as_str(), out, capacity, "asset")
-                }
-                PropertyValue::Asset(None) => Ok(0),
+                ValueRef::Asset(Some(id)) => copy_value(bytes, id, out, capacity, "asset"),
+                ValueRef::Asset(None) => Ok(0),
                 _ => bail!("expected an asset Wasm property"),
             }
         },
@@ -183,19 +182,22 @@ fn copy_value(bytes: &mut [u8], value: &str, out: u32, capacity: u32, kind: &str
 
 fn memory(caller: &mut Caller<'_, Host>) -> Result<Memory> {
     ensure!(
-        active(caller)?.properties.is_some(),
+        {
+            let host = active(caller)?;
+            host.properties.is_some() || host.declared.is_some()
+        },
         "Wasm property reads require an entity with configured properties"
     );
     exported_memory(caller)
         .ok_or_else(|| format_err!("Wasm property reads require exported memory"))
 }
 
-fn property<'a>(caller: &'a mut Caller<'_, Host>, ptr: u32, len: u32) -> Result<&'a PropertyValue> {
+fn property<'a>(caller: &'a mut Caller<'_, Host>, ptr: u32, len: u32) -> Result<ValueRef<'a>> {
     let memory = memory(caller)?;
     lookup(memory.data(&*caller), caller.data(), ptr, len)
 }
 
-fn lookup<'a>(bytes: &[u8], host: &'a Host, ptr: u32, len: u32) -> Result<&'a PropertyValue> {
+fn lookup<'a>(bytes: &[u8], host: &'a Host, ptr: u32, len: u32) -> Result<ValueRef<'a>> {
     ensure!(
         len as usize <= MAX_NAME,
         "Wasm property name exceeds its size limit"
@@ -205,9 +207,23 @@ fn lookup<'a>(bytes: &[u8], host: &'a Host, ptr: u32, len: u32) -> Result<&'a Pr
         .filter(|name| valid_name(name))
         .ok_or_else(|| format_err!("invalid Wasm property name pointer or contents"))?;
     let name = std::str::from_utf8(name).expect("validated ASCII name");
+    if let Some(properties) = &host.declared
+        && let Some(slot) = properties.slot(name)
+    {
+        return Ok(properties.get(slot));
+    }
     host.properties
         .as_ref()
         .and_then(|values| values.get(name))
+        .map(|value| match value {
+            PropertyValue::Number(value) => ValueRef::Number(*value),
+            PropertyValue::Bool(value) => ValueRef::Bool(*value),
+            PropertyValue::Integer(value) => ValueRef::Integer(*value),
+            PropertyValue::String(value) => ValueRef::String(value),
+            PropertyValue::Vector3(value) => ValueRef::Vector3(*value),
+            PropertyValue::Entity(value) => ValueRef::Entity(value.as_deref()),
+            PropertyValue::Asset(value) => ValueRef::Asset(value.as_ref().map(AssetId::as_str)),
+        })
         .ok_or_else(|| format_err!("unknown Wasm property {name:?}"))
 }
 

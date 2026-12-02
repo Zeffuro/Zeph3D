@@ -17,6 +17,8 @@ const EMPTY: Frame<'static> = Frame {
     material_uvs: &[],
     draws: &[],
     lighting: None,
+    project_surfaces: &[],
+    terrain: None,
     radiance_2d: None,
     visibility: None,
 };

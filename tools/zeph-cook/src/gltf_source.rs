@@ -22,6 +22,14 @@ pub struct ExternalSources {
 }
 
 pub fn load(path: &Path, id: &AssetId) -> Result<SourceDocument> {
+    let mut origin = String::from("source/");
+    for byte in content_hash(id.as_str().as_bytes()) {
+        write!(&mut origin, "{byte:02x}")?;
+    }
+    load_with_origin(path, origin)
+}
+
+pub fn load_with_origin(path: &Path, origin: String) -> Result<SourceDocument> {
     let path = path
         .canonicalize()
         .with_context(|| format!("find {}", path.display()))?;
@@ -29,18 +37,14 @@ pub fn load(path: &Path, id: &AssetId) -> Result<SourceDocument> {
     let source = read_file(&path)?;
     let mut model = gltf::Gltf::from_slice_without_validation(&source).context("parse glTF")?;
     crate::preflight::validate(model.as_json())?;
-    let mut source_name = String::from("source/");
-    for byte in content_hash(id.as_str().as_bytes()) {
-        write!(&mut source_name, "{byte:02x}")?;
-    }
     let mut dependencies = vec![Dependency {
         kind: DependencyKind::Source,
-        id: AssetId::parse(format!("{source_name}/document"))?,
+        id: AssetId::parse(format!("{origin}/document"))?,
         hash: content_hash(&source),
     }];
     let external = ExternalSources {
         root: root.to_owned(),
-        prefix: source_name,
+        prefix: origin,
     };
     let buffers = load_buffers(&mut model, &external, &mut dependencies)?;
     Ok(SourceDocument {

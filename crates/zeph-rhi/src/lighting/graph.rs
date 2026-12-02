@@ -469,8 +469,10 @@ fn cached_plan(
     static STREAM_PLANS: [Slot; STREAM_VARIANTS] = [const { OnceLock::new() }; STREAM_VARIANTS];
     static INDEXED_PLANS: [Slot; INDEXED] = [const { OnceLock::new() }; INDEXED];
     static EXTRA_PLANS: [OnceLock<Box<[Slot]>>; INDEXED] = [const { OnceLock::new() }; INDEXED];
-    static RAY_PLANS: OnceLock<Mutex<HashMap<(usize, usize), &'static LightingPlan>>> =
-        OnceLock::new();
+    type SpecialIndexedKey = (usize, usize, bool);
+    static SPECIAL_INDEXED_PLANS: OnceLock<
+        Mutex<HashMap<SpecialIndexedKey, &'static LightingPlan>>,
+    > = OnceLock::new();
     static OPAQUE_AO_DEPTH_PLANS: OnceLock<
         Mutex<HashMap<OpaqueAoDepthKey, &'static LightingPlan>>,
     > = OnceLock::new();
@@ -854,27 +856,28 @@ fn cached_plan(
         * (LightingInputs::INDEXED_VARIANTS * indexed.camera.index() + inputs.indexed_key())
         + base;
     let extra = indexed.shadows.key() * 6 + indexed.blend_key() + EXTRA * inputs.indexed_flat_key();
+    let graph_key = camera_key + INDEXED * usize::from(inputs.has_world_layers());
     if radiance_3d {
         return RADIANCE_PLANS
             .get_or_init(Mutex::default)
             .lock()
             .unwrap()
             .entry((
-                OpaqueAoDepthKey::Indexed(camera_key, extra),
+                OpaqueAoDepthKey::Indexed(graph_key, extra),
                 opaque_ao_depth,
                 indexed.ray_shadows,
             ))
             .or_insert_with(|| Box::leak(build()));
     }
     if opaque_ao_depth {
-        return opaque_ao_depth_plan(OpaqueAoDepthKey::Indexed(camera_key, extra));
+        return opaque_ao_depth_plan(OpaqueAoDepthKey::Indexed(graph_key, extra));
     }
-    if indexed.ray_shadows {
-        return RAY_PLANS
+    if indexed.ray_shadows || inputs.has_world_layers() {
+        return SPECIAL_INDEXED_PLANS
             .get_or_init(Mutex::default)
             .lock()
             .unwrap()
-            .entry((camera_key, extra))
+            .entry((graph_key, extra, indexed.ray_shadows))
             .or_insert_with(|| Box::leak(build()));
     }
     let slot = if extra == 0 {

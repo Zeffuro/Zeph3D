@@ -7,34 +7,50 @@ use gltf::{
 };
 use zeph_asset::{AnimationClip, JointKeyframe, JointTransform};
 
-use super::{MAX_CLIPS, Skeleton, reserve_bytes};
+use super::{MAX_CLIPS, reserve_bytes};
 use crate::preflight::{self, AccessorKind};
 
-pub fn import(
+#[derive(Clone, Copy)]
+pub(super) enum ImportMode<'a> {
+    Embedded,
+    Bound { ignored_nodes: &'a [bool] },
+}
+
+pub(super) fn import(
     document: &gltf::Document,
     buffers: &[Vec<u8>],
-    skeleton: &Skeleton,
+    joints: &[zeph_asset::SkeletonJoint],
+    node_to_joint: &[Option<u16>],
     budget: &mut usize,
+    mode: ImportMode<'_>,
 ) -> Result<(Vec<AnimationClip>, Vec<String>)> {
     let mut clips = Vec::new();
     let mut names = Vec::new();
     for animation in document.animations() {
         let index = animation.index();
-        let mut channels: Vec<_> = (0..skeleton.joints.len())
-            .map(|_| [None, None, None])
-            .collect();
+        let mut channels = vec![[None, None, None]; joints.len()];
         let mut used = false;
         let json = &document.as_json().animations[index];
         for (channel, raw) in animation.channels().zip(&json.channels) {
             let node = raw.target.node.value();
-            let joint = *skeleton
-                .node_to_joint
+            let joint = *node_to_joint
                 .get(node)
                 .context("unknown glTF animation target node")?;
             let Checked::Valid(property) = raw.target.path else {
                 bail!("invalid glTF animation {index} target property");
             };
-            let Some(joint) = joint else { continue };
+            let Some(joint) = joint else {
+                if let ImportMode::Bound { ignored_nodes } = mode
+                    && !ignored_nodes[node]
+                {
+                    let name = document.as_json().nodes[node].name.as_deref();
+                    bail!(
+                        "External clip {:?} targets {name:?} (node {node}) outside the compatible skeleton. Export the clip on the target rig.",
+                        animation.name().unwrap_or("(unnamed)")
+                    );
+                }
+                continue;
+            };
             let slot = match property {
                 Property::Translation => 0,
                 Property::Rotation => 1,
@@ -60,14 +76,17 @@ pub fn import(
             clips.len() < MAX_CLIPS,
             "too many glTF skin animation clips"
         );
-        let name = animation
-            .name()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("Clip {}", index + 1));
+        let name = match (animation.name(), mode) {
+            (Some(name), _) => name.to_owned(),
+            (None, ImportMode::Embedded) => format!("Clip {}", index + 1),
+            (None, ImportMode::Bound { .. }) => {
+                bail!("External animation {} needs a unique clip name.", index + 1)
+            }
+        };
         reserve_bytes(budget, 8 + name.len() + channels.len() * size_of::<u32>())?;
         let mut duration = 0.0_f32;
         let mut tracks = Vec::with_capacity(channels.len());
-        for (index, (channels, joint)) in channels.into_iter().zip(&skeleton.joints).enumerate() {
+        for (index, (channels, joint)) in channels.into_iter().zip(joints).enumerate() {
             let [translation, rotation, scale] = channels;
             let track = read_track(
                 document,
@@ -88,16 +107,22 @@ pub fn import(
         clips.push(AnimationClip { duration, tracks });
         names.push(name);
     }
-    if document.animations().len() == 0 {
+    if matches!(mode, ImportMode::Embedded) && document.animations().len() == 0 {
         clips.push(AnimationClip {
             duration: 1.0,
-            tracks: vec![Vec::new(); skeleton.joints.len()],
+            tracks: vec![Vec::new(); joints.len()],
         });
         names.push("Rest".to_owned());
     }
     ensure!(
         !clips.is_empty(),
-        "glTF animations do not target the selected skin hierarchy"
+        "{}",
+        match mode {
+            ImportMode::Embedded => "glTF animations do not target the selected skin hierarchy",
+            ImportMode::Bound { .. } => {
+                "The donor has no clips that animate the target rig. Choose a file with named clips on that rig."
+            }
+        }
     );
     Ok((clips, names))
 }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use wgpu::{BindingResource, BufferUsages as Usage, ShaderStages as Stage};
-use zeph_rhi::{AlphaMode, Draw, INDEXED_HDR_WGSL, MotionVertex};
+use zeph_rhi::{AlphaMode, Draw, HDR_TERRAIN_SURFACE_SHADER, INDEXED_HDR_WGSL, MotionVertex};
 
 use super::{
     HDR_FORMAT, Lighting, VERTEX_BUFFERS, bind_layout,
@@ -50,6 +50,7 @@ pub(crate) struct IndexedMotionPrepare<'a> {
     pub(crate) has_solid: bool,
     pub(crate) has_flat: bool,
     pub(crate) explicit_flat: bool,
+    pub(crate) terrain: Option<&'a wgpu::BindGroupLayout>,
 }
 
 pub(super) struct IndexedMotion {
@@ -66,6 +67,7 @@ struct Camera {
     shades: [Option<Pipelines>; 2],
     solid_shades: [Option<wgpu::RenderPipeline>; 2],
     flat_shades: [[Option<wgpu::RenderPipeline>; 2]; 2],
+    terrain_shades: [[Option<wgpu::RenderPipeline>; 2]; 2],
 }
 
 struct Inputs {
@@ -213,11 +215,9 @@ impl Lighting {
                 || create(vertices[0], fragment),
             )?);
         }
-        let flat_shade =
-            &mut camera.flat_shades[usize::from(input.explicit_flat)][usize::from(input.ao)];
-        if input.has_flat && flat_shade.is_none() {
+        if input.has_flat {
             let surface = input.ao.then(|| &self.surface.as_ref().unwrap().layout);
-            let (vertex, buffers, fragments) = if input.explicit_flat {
+            let (vertex, buffers, fragments, terrain_fragments) = if input.explicit_flat {
                 let (vertex, buffers) = if radiance {
                     (
                         "vs_hdr_flat_motion_radiance",
@@ -230,6 +230,10 @@ impl Lighting {
                     vertex,
                     buffers,
                     ["fs_hdr_flat_motion", "fs_hdr_flat_motion_ao"],
+                    [
+                        "fs_hdr_flat_terrain_motion",
+                        "fs_hdr_flat_terrain_motion_ao",
+                    ],
                 )
             } else {
                 let (vertex, buffers) = if radiance {
@@ -241,26 +245,43 @@ impl Lighting {
                     vertex,
                     buffers,
                     ["fs_hdr_static_motion", "fs_hdr_static_motion_ao"],
+                    [
+                        "fs_hdr_static_terrain_motion",
+                        "fs_hdr_static_terrain_motion_ao",
+                    ],
                 )
             };
-            *flat_shade = Some(gpu_errors(
-                device,
-                "creating flat HDR motion pipeline",
-                || {
+            let ao = usize::from(input.ao);
+            let explicit = usize::from(input.explicit_flat);
+            let layouts = [
+                Some(&camera.layout),
+                Some(&self.shade_layout),
+                surface,
+                input.terrain,
+            ];
+            let create = |fragment, layouts: &[Option<&wgpu::BindGroupLayout>]| {
+                gpu_errors(device, "creating flat HDR motion pipeline", || {
                     geometry_pipeline_targets(
                         device,
                         &motion.shader,
-                        &[Some(&camera.layout), Some(&self.shade_layout), surface],
+                        layouts,
                         (vertex, buffers),
                         Some((
-                            fragments[usize::from(input.ao)],
+                            fragment,
                             &[Some(HDR_FORMAT.into()), Some(HDR_FORMAT.into())],
                         )),
                         Some(AlphaMode::Opaque),
                         1,
                     )
-                },
-            )?);
+                })
+            };
+            if camera.flat_shades[explicit][ao].is_none() {
+                camera.flat_shades[explicit][ao] = Some(create(fragments[ao], &layouts[..3])?);
+            }
+            if input.terrain.is_some() && camera.terrain_shades[explicit][ao].is_none() {
+                camera.terrain_shades[explicit][ao] =
+                    Some(create(terrain_fragments[ao], &layouts)?);
+            }
         }
         Ok(())
     }
@@ -294,7 +315,7 @@ impl Lighting {
         (camera, radiance): (IndexedCamera<'_>, Option<&wgpu::Buffer>),
         ao: bool,
         previous_slot: usize,
-        vertices: u32,
+        (vertices, terrain): (u32, Option<(u32, &wgpu::BindGroup)>),
         explicit_flat: bool,
     ) {
         let indirect = matches!(camera, IndexedCamera::Indirect { .. });
@@ -308,7 +329,6 @@ impl Lighting {
         let pipeline = camera.flat_shades[usize::from(explicit_flat)][usize::from(ao)]
             .as_ref()
             .unwrap();
-        pass.set_pipeline(pipeline);
         pass.set_bind_group(
             0,
             &camera.inputs.as_ref().unwrap().groups[previous_slot],
@@ -324,7 +344,21 @@ impl Lighting {
                 radiance.slice(..u64::from(vertices) * VERTEX_STRIDE),
             );
         }
-        pass.draw(0..vertices, 0..1);
+        let mut first_vertex = 0;
+        if let Some((count, group)) = terrain {
+            pass.set_pipeline(
+                camera.terrain_shades[usize::from(explicit_flat)][usize::from(ao)]
+                    .as_ref()
+                    .expect("prepared mixed HDR terrain pipeline"),
+            );
+            pass.set_bind_group(3, group, &[]);
+            pass.draw(0..count, 0..1);
+            first_vertex = count;
+        }
+        if first_vertex < vertices {
+            pass.set_pipeline(pipeline);
+            pass.draw(first_vertex..vertices, 0..1);
+        }
     }
 
     pub(crate) fn draw_indexed_motion(
@@ -405,7 +439,9 @@ impl IndexedMotion {
                         include_str!("../../shaders/viewport/temporal/motion.wgsl"),
                         include_str!("../../shaders/visibility/indexed_hdr_motion.wgsl"),
                         include_str!("../../shaders/lighting/static_motion.wgsl"),
+                        include_str!("../../shaders/lighting/terrain_motion.wgsl"),
                     ),
+                    HDR_TERRAIN_SURFACE_SHADER,
                 ]
                 .join("\n")
                 .into(),
@@ -453,6 +489,7 @@ impl Camera {
             shades: [None, None],
             solid_shades: [None, None],
             flat_shades: Default::default(),
+            terrain_shades: Default::default(),
         }
     }
 

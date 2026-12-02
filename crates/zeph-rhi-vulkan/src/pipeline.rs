@@ -316,6 +316,7 @@ pub(crate) use mesh_input::{MATERIAL_UV_BINDING, mesh_attributes, mesh_bindings}
 
 pub(crate) struct BasicPipelines {
     pub color: Pipeline,
+    terrain: OnceCell<Pipeline>,
     particle: OnceCell<Pipeline>,
     visibility: OnceCell<Pipeline>,
     visibility_material: MaterialPipelines,
@@ -359,6 +360,7 @@ impl MaterialPipelines {
 
 enum RasterShader {
     Color,
+    Terrain,
     Particle,
     Sprite {
         blended: bool,
@@ -389,6 +391,7 @@ impl BasicPipelines {
                 anti_aliasing,
                 RasterShader::Color,
             )?,
+            terrain: OnceCell::new(),
             particle: OnceCell::new(),
             visibility: OnceCell::new(),
             visibility_material: MaterialPipelines::default(),
@@ -480,6 +483,25 @@ impl BasicPipelines {
             }
         }
         Ok(())
+    }
+
+    pub fn prepare_terrain(&self, layout: vk::DescriptorSetLayout) -> Result<()> {
+        if self.terrain.get().is_none() {
+            let pipeline = Self::make_pipeline(
+                self.gpu.clone(),
+                self.format,
+                &[layout],
+                self.anti_aliasing,
+                RasterShader::Terrain,
+            )
+            .context("create Vulkan Standard terrain pipeline")?;
+            assert!(self.terrain.set(pipeline).is_ok());
+        }
+        Ok(())
+    }
+
+    pub fn terrain(&self) -> &Pipeline {
+        self.terrain.get().expect("terrain pipeline was prepared")
     }
 
     fn material_variants(&self, detailed: bool, separate_uvs: bool) -> &MaterialPipelines {
@@ -610,6 +632,12 @@ impl BasicPipelines {
                 c"fs_main",
                 &color_attributes,
             ),
+            RasterShader::Terrain => (
+                include_bytes!(concat!(env!("OUT_DIR"), "/standard_terrain.spv")),
+                c"vs_material",
+                c"fs_standard_terrain",
+                &attributes[..5],
+            ),
             RasterShader::Particle => (
                 include_bytes!(concat!(env!("OUT_DIR"), "/particle.spv")),
                 c"vs_main",
@@ -620,7 +648,7 @@ impl BasicPipelines {
                 include_bytes!(concat!(env!("OUT_DIR"), "/texture.spv")),
                 if blended { c"vs_blend" } else { c"vs_main" },
                 if blended { c"fs_blend" } else { c"fs_main" },
-                &attributes[..if blended { 5 } else { 3 }],
+                &attributes[..5],
             ),
             RasterShader::Material {
                 alpha,

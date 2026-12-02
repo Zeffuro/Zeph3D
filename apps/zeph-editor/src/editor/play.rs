@@ -18,6 +18,7 @@ use super::Editor;
 use crate::preview::{PreviewSettings, SIZE, tick_time};
 
 mod audio;
+mod hierarchy;
 mod positions;
 mod recording;
 mod ui_actions;
@@ -60,6 +61,7 @@ pub(super) enum ViewCommand {
 #[derive(Default)]
 pub(super) struct Play {
     pub session: Option<Session>,
+    authored_hierarchy: Option<Box<super::EntityEditor>>,
     pub(super) save_directory: Option<PathBuf>,
     pub(super) audio: audio::Controller,
     last_recording: Option<Recording>,
@@ -69,6 +71,7 @@ pub(super) struct Play {
 pub(super) struct Session {
     pub scene: usize,
     pub renderer: SceneRenderer,
+    pub(super) visiting_hierarchy: Option<Box<super::EntityEditor>>,
     pub tick: u32,
     paused: bool,
     clock: Option<Instant>,
@@ -109,6 +112,14 @@ impl Play {
 }
 
 impl Session {
+    pub(super) fn editing_play_input(&self) -> bool {
+        self.position_dialog.is_some()
+            || self
+                .renderer
+                .menu()
+                .is_some_and(|menu| menu.ui().editing_text())
+    }
+
     fn new(project: &Project, scene: usize, ui_test: Option<PreviewSettings>) -> Result<Self> {
         let mut renderer = SceneRenderer::new(project, scene)?;
         let mut input = renderer
@@ -137,6 +148,7 @@ impl Session {
         Ok(Self {
             scene,
             renderer,
+            visiting_hierarchy: None,
             tick: 0,
             paused: false,
             clock: None,
@@ -309,15 +321,7 @@ impl Editor {
             return Ok(());
         }
         if matches!(command, Command::Stop) {
-            self.release_game_input();
-            let session = self
-                .play
-                .session
-                .take()
-                .context("There is no play session")?;
-            self.return_to_editing();
-            self.finish_recording(session);
-            return Ok(());
+            return self.stop_play(false);
         }
         let session = self
             .play
@@ -577,11 +581,11 @@ impl Editor {
     }
 
     pub(super) fn runtime_components_inspector(&self, ui: &mut egui::Ui) {
-        let Some((session, entity)) = self.play.session.as_ref().zip(self.entities.selected())
-        else {
+        let hierarchy = self.inspected_hierarchy();
+        let Some((session, entity)) = self.play.session.as_ref().zip(hierarchy.selected()) else {
             return;
         };
-        if self.session.project().scenes[session.scene].id != self.selected {
+        if hierarchy.selection_count() != 1 {
             return;
         }
         let Some(components) = session.renderer.runtime_components(entity) else {
@@ -653,6 +657,18 @@ impl Editor {
         });
         if let Some(events) = session.renderer.entity_animation_events() {
             report["entity_animation_events"] = serde_json::to_value(events)?;
+        }
+        if let Some(machines) = session.renderer.animation_machine_report()? {
+            report["animation_state_machines"] = machines;
+        }
+        if let Some(physics) = session.renderer.physics_2d_snapshot() {
+            report["physics_2d"] = serde_json::to_value(physics)?;
+        }
+        if let Some(bodies) = session.renderer.rigid_bodies_3d_report() {
+            report["rigid_bodies_3d"] = serde_json::to_value(bodies)?;
+        }
+        if let Some(motors) = session.renderer.spatial_motor_snapshots() {
+            report["spatial_motors"] = serde_json::to_value(motors)?;
         }
         if let Some(values) = session.renderer.gameplay_integer_snapshot() {
             report["gameplay_integers"] = serde_json::to_value(values)?;
@@ -729,18 +745,46 @@ impl Editor {
 
     pub(super) fn fail_play(&mut self) {
         self.play.session = None;
-        self.return_to_editing();
+        self.return_to_editing(false);
+    }
+
+    fn stop_play(&mut self, finish_cues: bool) -> Result<()> {
+        self.release_game_input();
+        let session = self
+            .play
+            .session
+            .take()
+            .context("There is no play session")?;
+        self.return_to_editing(finish_cues);
+        self.finish_recording(session);
+        Ok(())
     }
 
     fn install_play_session(&mut self, mut session: Session) {
         self.release_game_input();
-        self.play.audio.clear();
         session.renderer.set_collider_debug(self.collider_view);
         let project = self.session.project();
-        if self.render_state.is_some()
-            && session.ui_test.is_none()
-            && let Some(audio) = project.scenes[session.scene].audio()
-        {
+        let scene = &project.scenes[session.scene];
+        let native_audio = self.render_state.is_some() && session.ui_test.is_none();
+        self.play.audio.new_scene(
+            native_audio
+                && session
+                    .renderer
+                    .menu()
+                    .is_some_and(|menu| menu.ui().document().button_sound_ids().next().is_some()),
+        );
+        if scene.id != self.selected {
+            let mut hierarchy = self
+                .play
+                .session
+                .as_mut()
+                .filter(|prior| prior.scene == session.scene)
+                .and_then(|prior| prior.visiting_hierarchy.take())
+                .unwrap_or_default();
+            hierarchy.refresh(&scene.id, scene.entities(), None);
+            session.visiting_hierarchy = Some(hierarchy);
+        }
+        if native_audio && let Some(audio) = project.scenes[session.scene].audio() {
             self.play.audio.begin(project, audio, session.instance);
         }
         self.play.session = Some(session);
@@ -751,8 +795,15 @@ impl Editor {
         self.sync_play_audio();
     }
 
-    fn return_to_editing(&mut self) {
-        self.play.audio.clear();
+    fn return_to_editing(&mut self, finish_cues: bool) {
+        if let Some(authored) = self.play.authored_hierarchy.take() {
+            self.entities = *authored;
+        }
+        if finish_cues {
+            self.play.audio.new_scene(false);
+        } else {
+            self.play.audio.clear();
+        }
         self.invalidate_motion_history();
         self.preview_pending = true;
         self.preview_ready = false;

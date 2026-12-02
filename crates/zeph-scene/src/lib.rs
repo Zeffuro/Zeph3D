@@ -7,6 +7,12 @@ use zeph_schedule::{Access, FrameTiming, Phase, Resources, Schedule, SystemConte
 
 #[cfg(feature = "luau")]
 mod entity_luau;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+mod entity_references;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+mod native_properties;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub use native_properties::NativeScriptFields;
 #[cfg(feature = "wasm")]
 mod entity_wasm;
 mod gameplay;
@@ -15,6 +21,8 @@ mod plugin_motion;
 mod pose_tracking;
 #[cfg(feature = "luau")]
 mod script_camera;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+mod script_properties;
 mod script_state;
 mod scripted_motion;
 mod static_transforms;
@@ -23,7 +31,7 @@ mod static_transforms;
 pub use entity_wasm::{EntityWasmModule, validate_entity_wasm};
 #[cfg(feature = "luau")]
 pub use script_camera::CameraRequest;
-pub use script_state::validate_gameplay_values;
+pub use script_state::{FixedGameplayEffects, validate_gameplay_values};
 pub use static_transforms::StaticTransformEdit;
 pub use zeph_ecs::EntityId;
 #[cfg(feature = "luau")]
@@ -89,6 +97,8 @@ pub struct Pose {
     previous: LocalTransform,
     current: LocalTransform,
     offset: Quat,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    has_spin: bool,
 }
 
 impl Pose {
@@ -186,6 +196,10 @@ impl Extraction {
 }
 
 pub struct Runtime {
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    property_topology: script_properties::TopologyState,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    native_properties: native_properties::NativeProperties,
     world: World,
     resources: Resources,
     schedule: Schedule,
@@ -215,6 +229,10 @@ impl Default for Runtime {
         resources.insert(Extraction::default());
         Self {
             world: World::new(),
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            property_topology: Default::default(),
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            native_properties: Default::default(),
             resources,
             schedule,
             #[cfg(feature = "luau")]
@@ -292,6 +310,8 @@ impl Runtime {
             previous: local,
             current: local,
             offset,
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            has_spin: spin.is_some(),
         };
         let entity = match spin {
             Some(spin) => self.world.spawn((pose, spin)),
@@ -308,6 +328,8 @@ impl Runtime {
             visible: true,
             extracted_visible: false,
         });
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        self.property_topology.node_added();
         Ok(entity)
     }
 
@@ -372,6 +394,8 @@ impl Runtime {
     }
 
     fn advance_sampled(&mut self, elapsed: Duration, current_pose: bool) -> Result<FrameTiming> {
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        self.refresh_property_hierarchy();
         self.clear_frame_contacts();
         self.resources
             .get_mut::<Extraction>()
@@ -402,10 +426,26 @@ impl Runtime {
     }
 
     pub fn extracted_visual_position(&self, entity: EntityId) -> Option<Vec3> {
+        self.extracted_visual_transform(entity)
+            .map(|transform| transform.w_axis.truncate())
+    }
+
+    pub fn extracted_visual_transform(&self, entity: EntityId) -> Option<Mat4> {
         let extraction = self.resources.get::<Extraction>()?;
         let node = &extraction.nodes[*extraction.indices.get(&entity)?];
         (node.extracted_visible && node.visual.is_some())
-            .then(|| node.visual_transform(node.global).w_axis.truncate())
+            .then(|| node.visual_transform(node.global))
+    }
+
+    /// Rotation in the authored local basis at the current extraction sample.
+    pub fn extracted_local_rotation_delta(&self, entity: EntityId) -> Option<Quat> {
+        let alpha = self.resources.get::<Extraction>()?.sampled_alpha?;
+        let pose = self.world.get::<Pose>(entity).ok()?;
+        if pose.previous.rotation == pose.offset && pose.current.rotation == pose.offset {
+            return Some(Quat::IDENTITY);
+        }
+        let sampled = pose.previous.interpolated_rotation(pose.current, alpha);
+        Some(pose.offset.conjugate() * sampled)
     }
 
     /// Sample position with the full parent transform and orientation without inherited scale.

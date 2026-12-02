@@ -1,5 +1,4 @@
 use glam::{Quat, Vec3};
-use rapier::geometry::BroadPhaseBvh;
 use rapier::math::Pose;
 use rapier::parry::{
     query::{ShapeCastOptions, cast_shapes},
@@ -124,30 +123,5 @@ impl PhysicsWorld3d {
             QueryFilter::default().exclude_solids().predicate(&included),
             query,
         )
-    }
-
-    fn with_query_filter<T>(
-        &self,
-        filter: QueryFilter<'_>,
-        query: impl FnOnce(QueryPipeline<'_>) -> T,
-    ) -> T {
-        if !self.query_dirty {
-            return query(self.backend.query_pipeline_with_filter(filter));
-        }
-
-        // Edits can precede the next fixed step, which normally updates Rapier's broad phase.
-        let mut broad_phase = BroadPhaseBvh::new();
-        for (handle, collider) in self.backend.colliders.iter_enabled() {
-            let aabb = collider.compute_aabb();
-            if aabb.mins.is_finite() && aabb.maxs.is_finite() {
-                broad_phase.set_aabb(&self.backend.integration_parameters, handle, aabb);
-            }
-        }
-        query(broad_phase.as_query_pipeline(
-            self.backend.narrow_phase.query_dispatcher(),
-            &self.backend.bodies,
-            &self.backend.colliders,
-            filter,
-        ))
     }
 }

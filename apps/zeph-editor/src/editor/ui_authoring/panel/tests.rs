@@ -8,6 +8,7 @@ use zeph_ui::WidgetId;
 use super::super::{WidgetSelection, document_for_scene};
 use crate::editor::{Document, Editor};
 
+mod button_appearance;
 mod image_drop;
 
 struct WidgetPanel {
@@ -16,6 +17,8 @@ struct WidgetPanel {
     widget: WidgetId,
     hierarchy: bool,
     inspector: bool,
+    inspector_width: Option<f32>,
+    screen_size: egui::Vec2,
     _scratch: tempfile::TempDir,
 }
 
@@ -50,6 +53,8 @@ impl WidgetPanel {
             widget,
             hierarchy: false,
             inspector: false,
+            inspector_width: None,
+            screen_size: egui::vec2(640.0, 900.0),
             _scratch: scratch,
         };
         panel.draw(Vec::new());
@@ -62,7 +67,7 @@ impl WidgetPanel {
                 focused: true,
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(640.0, 900.0),
+                    self.screen_size,
                 )),
                 events,
                 ..Default::default()
@@ -73,6 +78,11 @@ impl WidgetPanel {
                         self.editor.hierarchy(&mut columns[0]);
                         self.editor.ui_authoring_panel(&mut columns[1]);
                     });
+                } else if let Some(width) = self.inspector_width {
+                    egui::Panel::right("test-narrow-inspector")
+                        .resizable(false)
+                        .exact_size(width)
+                        .show(ui, |ui| self.editor.ui_authoring_inspector(ui));
                 } else if self.inspector {
                     self.editor.ui_authoring_inspector(ui);
                 } else {
@@ -89,10 +99,14 @@ impl WidgetPanel {
     }
 
     fn positions(&mut self, label: &str) -> Vec<egui::Pos2> {
-        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        self.clipped_positions(label, false)
+    }
+
+    fn clipped_positions(&mut self, label: &str, visible_only: bool) -> Vec<egui::Pos2> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
             match shape {
                 egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.visual_bounding_rect().center())
+                    Some(text.visual_bounding_rect())
                 }
                 egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
                 _ => None,
@@ -101,7 +115,10 @@ impl WidgetPanel {
         self.draw(Vec::new())
             .shapes
             .iter()
-            .filter_map(|shape| find(&shape.shape, label))
+            .filter_map(|shape| {
+                let bounds = find(&shape.shape, label)?;
+                (!visible_only || shape.clip_rect.contains_rect(bounds)).then(|| bounds.center())
+            })
             .collect()
     }
 
@@ -122,13 +139,17 @@ impl WidgetPanel {
 
     fn replace_text(&mut self, text: &str) {
         self.draw(vec![
-            key(egui::Key::A, egui::Modifiers::COMMAND),
+            key(egui::Key::A, egui::Modifiers::COMMAND, true),
             egui::Event::Text(text.into()),
+            key(egui::Key::A, egui::Modifiers::COMMAND, false),
         ]);
     }
 
-    fn press(&mut self, pressed: egui::Key) {
-        self.draw(vec![key(pressed, egui::Modifiers::NONE)]);
+    fn press(&mut self, button: egui::Key) {
+        self.draw(vec![
+            key(button, egui::Modifiers::NONE, true),
+            key(button, egui::Modifiers::NONE, false),
+        ]);
     }
 
     fn saved(&self) -> &zeph_ui::Node {
@@ -153,6 +174,40 @@ fn primary(pos: egui::Pos2, pressed: bool) -> egui::Event {
         button: egui::PointerButton::Primary,
         modifiers: egui::Modifiers::NONE,
     }
+}
+
+#[test]
+fn linked_component_name_accepts_pointer_focus_and_submits_once() -> Result<()> {
+    let mut panel = WidgetPanel::new(5)?;
+    panel.inspector = true;
+    panel
+        .context
+        .all_styles_mut(|style| style.animation_time = 0.0);
+    for submit_with_enter in [true, false] {
+        panel.click("Actions");
+        let create = panel.position("Create linked component…");
+        panel.draw(vec![egui::Event::PointerMoved(create)]);
+        panel.click("component-name");
+        panel.replace_text("menu-button");
+        assert!(panel.find_position("menu-button").is_some());
+        if submit_with_enter {
+            panel.press(egui::Key::Enter);
+        } else {
+            panel.click("Create component");
+        }
+        assert!(
+            panel
+                .editor
+                .session
+                .project()
+                .ui_component_names()
+                .any(|name| name == "menu-button")
+        );
+        assert!(panel.find_position("Create component").is_none());
+        panel.undo()?;
+        assert!(!panel.editor.session.can_undo());
+    }
+    Ok(())
 }
 
 #[test]
@@ -219,8 +274,8 @@ fn runtime_ui_inspector_validates_edits_and_clears_script_name() -> Result<()> {
 
     panel.click("settings-button");
     panel.draw(vec![
-        key(egui::Key::A, egui::Modifiers::COMMAND),
-        key(egui::Key::Backspace, egui::Modifiers::NONE),
+        key(egui::Key::A, egui::Modifiers::COMMAND, true),
+        key(egui::Key::Backspace, egui::Modifiers::NONE, true),
     ]);
     panel.press(egui::Key::Enter);
     assert!(panel.editor.inspect_ui_authoring()?["script_widget_name"].is_null());
@@ -270,11 +325,11 @@ fn runtime_ui_inspector_binds_and_reverses_gameplay_visibility() -> Result<()> {
     Ok(())
 }
 
-fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+fn key(key: egui::Key, modifiers: egui::Modifiers, pressed: bool) -> egui::Event {
     egui::Event::Key {
         key,
         physical_key: None,
-        pressed: true,
+        pressed,
         repeat: false,
         modifiers,
     }
@@ -485,6 +540,60 @@ fn runtime_ui_widget_action_picker_edits_named_targets_and_signals() -> Result<(
 }
 
 #[test]
+fn runtime_ui_widget_action_picker_fits_a_narrow_inspector_and_searches_targets() -> Result<()> {
+    let mut panel = WidgetPanel::new(5)?;
+    panel.inspector_width = Some(156.0);
+    panel.screen_size = egui::vec2(480.0, 440.0);
+    panel
+        .context
+        .all_styles_mut(|style| style.animation_time = 0.0);
+    let target = "quit-button-with-a-script-name-wider-than-the-inspector-field";
+    panel.editor.apply_edit(EditCommand::SetScriptWidget {
+        scene: "title-screen".into(),
+        widget: 6,
+        name: Some(target.into()),
+    })?;
+    panel.click("Search properties");
+    panel.replace_text("action");
+    panel.click("Open settings");
+    assert!(!panel.clipped_positions("Action list", true).is_empty());
+    panel.click("Widget operations");
+    for operation in zeph_render::WidgetUiOperation::ALL {
+        assert!(
+            !panel.clipped_positions(operation.label(), true).is_empty(),
+            "{} is outside the visible action picker",
+            operation.label()
+        );
+    }
+    panel.click("Back");
+    panel.replace_text("save");
+    assert!(panel.find_position("Restart scene").is_none());
+    panel.replace_text("toggle enabled");
+    panel.press(egui::Key::Enter);
+    assert!(!panel.clipped_positions(target, true).is_empty());
+    panel.replace_text("missing");
+    assert!(panel.find_position(target).is_none());
+    panel.replace_text("quit-button");
+    panel.press(egui::Key::Enter);
+    assert_eq!(
+        panel.saved().kind,
+        zeph_ui::Widget::Button {
+            intent: zeph_ui::Intent::HostAction {
+                id: zeph_render::WidgetUiOperation::ToggleEnabled.action_id(target)?,
+            },
+        }
+    );
+    panel.undo()?;
+    assert_eq!(
+        panel.saved().kind,
+        zeph_ui::Widget::Button {
+            intent: zeph_ui::Intent::OpenSettings,
+        },
+    );
+    Ok(())
+}
+
+#[test]
 fn runtime_ui_inspector_edits_ordered_button_actions_without_committing_incomplete_rows()
 -> Result<()> {
     use zeph_ui::{Intent, Widget};
@@ -606,12 +715,12 @@ fn runtime_ui_widget_keeps_invalid_text_and_multiline_enter() -> Result<()> {
     multiline.press(egui::Key::Enter);
     multiline.draw(vec![egui::Event::Text("Second".into())]);
     multiline.draw(vec![
-        key(egui::Key::Enter, egui::Modifiers::SHIFT),
+        key(egui::Key::Enter, egui::Modifiers::SHIFT, true),
         egui::Event::Text("Third".into()),
     ]);
     assert_eq!(multiline.saved().text, "Signal Workshop");
     assert!(!multiline.editor.session.can_undo());
-    multiline.draw(vec![key(egui::Key::Enter, egui::Modifiers::COMMAND)]);
+    multiline.draw(vec![key(egui::Key::Enter, egui::Modifiers::COMMAND, true)]);
     assert_eq!(multiline.saved().text, "First\nSecond\nThird");
     multiline.undo()?;
     assert_eq!(multiline.saved().text, "Signal Workshop");

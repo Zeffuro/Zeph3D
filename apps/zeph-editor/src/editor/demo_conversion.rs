@@ -72,6 +72,7 @@ impl Editor {
                         None => "Group",
                         Some(EntityVisual::Cube) => "Cube",
                         Some(EntityVisual::Mesh { asset, .. }) => asset.as_str(),
+                        Some(EntityVisual::Sprite { texture, .. }) => texture.as_str(),
                         Some(EntityVisual::Skinned { .. }) => {
                             unreachable!("demo conversion uses static meshes")
                         }

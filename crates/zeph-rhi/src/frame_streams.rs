@@ -133,6 +133,8 @@ mod tests {
             material_uvs: &[MaterialUvVertex::default(); 3],
             draws: &draws,
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

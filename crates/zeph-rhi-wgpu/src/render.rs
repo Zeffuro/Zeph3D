@@ -34,6 +34,7 @@ mod hdr_velocity;
 mod indexed_hdr_motion;
 mod local_shadows;
 mod pipelines;
+mod project_surface;
 mod radiance_2d;
 pub(crate) mod radiance_3d;
 mod raster;
@@ -87,6 +88,7 @@ pub(super) struct RenderDevice<N = NativeUpscalers> {
     pub(super) timing: Option<Timing>,
     device_lost: Option<Arc<OnceLock<String>>>,
     pipelines: Pipelines,
+    project_surfaces: project_surface::Pipelines,
     pub(super) color_format: wgpu::TextureFormat,
     pub(super) requested_aa: AntiAliasing,
     pub(super) anti_aliasing: AntiAliasing,
@@ -96,6 +98,7 @@ pub(super) struct RenderDevice<N = NativeUpscalers> {
     weighted_temporal_ldr_supported: bool,
     weighted: WeightedPasses,
     lighting: [Option<Lighting>; 2],
+    pub(super) terrain: Option<crate::terrain::TerrainBindings>,
     radiance_2d: Option<radiance_2d::Radiance2d>,
     radiance_3d: RefCell<Option<radiance_3d::ShadeCache>>,
     local_depth_copy_supported: bool,
@@ -287,6 +290,7 @@ impl RenderDevice {
             timing: timing?,
             device_lost,
             pipelines,
+            project_surfaces: Default::default(),
             color_format,
             requested_aa,
             anti_aliasing,
@@ -296,6 +300,7 @@ impl RenderDevice {
             weighted_temporal_ldr_supported,
             weighted: WeightedPasses::default(),
             lighting: [None, None],
+            terrain: None,
             radiance_2d: None,
             radiance_3d: RefCell::default(),
             local_depth_copy_supported,
@@ -433,6 +438,19 @@ impl RenderDevice {
             indexed_radiance = cache.indexed_output(plan);
             lighting.prepare_radiance_shade(&self.device, scene.uses_ao(), samples)?;
         }
+        if frame.terrain.is_some() {
+            lighting.prepare_terrain_shade(
+                &self.device,
+                &self
+                    .terrain
+                    .as_ref()
+                    .expect("prepared wgpu terrain bindings")
+                    .layout,
+                samples,
+                scene.uses_ao(),
+                radiance.is_some(),
+            )?;
+        }
         if has_materials || indexed {
             let coverage = samples == 4
                 && frame
@@ -469,11 +487,13 @@ impl RenderDevice {
             }
         }
         let composition_draws = frame.hdr_composition_draws();
-        if scene.shows_overlay() {
+        if scene.shows_overlay() || scene.shows_world_guides() {
             for draw in composition_draws {
-                if let Some(texture) = draw.filtered_overlay_texture() {
-                    self.textures
-                        .prepare(&self.device, texture, draw.sprite_sampler())?;
+                if let Some((texture, sampler)) = draw.custom_sprite_sampling()
+                    && (draw.is_hdr_overlay() && scene.shows_overlay()
+                        || draw.hdr_world_sprite().is_some() && scene.shows_world_guides())
+                {
+                    self.textures.prepare(&self.device, texture, sampler)?;
                 }
             }
         }
@@ -493,12 +513,24 @@ impl RenderDevice {
         mut frame: Frame<'_>,
         visualize_motion: bool,
     ) -> Result<IndexedTransparency> {
+        if let Some(paint) = frame.terrain {
+            self.prepare_terrain(paint)?;
+        }
         if visualize_motion && let Some(scene) = &mut frame.lighting {
             scene.radiance_3d = None;
         }
-        let mode = if frame
-            .visibility
-            .is_some_and(|batch| batch.transparency() == IndexedTransparency::Weighted)
+        let composition_depth = !visualize_motion
+            && frame
+                .lighting
+                .is_some_and(|lighting| lighting.shows_world_guides())
+            && frame
+                .hdr_composition_draws()
+                .iter()
+                .any(|draw| draw.writes_hdr_composition_depth());
+        let mode = if !composition_depth
+            && frame
+                .visibility
+                .is_some_and(|batch| batch.transparency() == IndexedTransparency::Weighted)
             && weighted::supported(&self.adapter, &self.device, HDR_FORMAT, 1)
         {
             IndexedTransparency::Weighted
@@ -514,7 +546,7 @@ impl RenderDevice {
             1,
             mode == IndexedTransparency::Weighted && self.visibility.has_indexed_blends(),
         )?;
-        self.prepare_lighting(extent, frame, mode, 1, !visualize_motion, false)?;
+        self.prepare_lighting(extent, frame, mode, 1, composition_depth, false)?;
         if self.ray_shadows && !visualize_motion {
             self.lighting[0]
                 .as_mut()
@@ -544,6 +576,7 @@ impl RenderDevice {
         temporal: Option<&HdrTemporalPass<'_>>,
         shade_submission: Option<&mut Option<IndexedShadeSubmission>>,
     ) -> Result<Option<&'static CompiledGraph>> {
+        self.write_terrain(frame);
         let multisampled = temporal.is_none() && self.anti_aliasing == AntiAliasing::Msaa4x;
         let lighting = self.lighting[usize::from(multisampled)]
             .as_ref()
@@ -633,6 +666,13 @@ impl RenderDevice {
                 ray_shadows,
                 overlay: (has_vertices && scene.shows_overlay())
                     .then_some((&self.vertices, &self.textures)),
+                indexed_sprites: (has_vertices
+                    && frame.visibility.is_some()
+                    && scene.shows_world_guides())
+                .then_some((&self.vertices, &self.textures)),
+                terrain: frame
+                    .terrain
+                    .map(|paint| (paint.vertices, self.terrain.as_ref().unwrap().group())),
                 shade_submission,
             },
             frame,
@@ -686,11 +726,24 @@ impl RenderDevice {
 
     pub(super) fn unload_texture(&mut self, texture: TextureHandle) -> Result<()> {
         self.textures.unload(texture)?;
+        if let Some(terrain) = &mut self.terrain {
+            terrain.retire_texture(texture);
+        }
         for lighting in self.lighting.iter_mut().flatten() {
             lighting.forget_environment(texture);
             lighting.retire_local_shadow_texture(texture);
         }
         Ok(())
+    }
+
+    pub(super) fn prepare_terrain(&mut self, paint: zeph_rhi::TerrainPaint<'_>) -> Result<()> {
+        if self.terrain.is_none() {
+            self.terrain = Some(crate::terrain::TerrainBindings::new(&self.device)?);
+        }
+        self.terrain
+            .as_mut()
+            .unwrap()
+            .prepare(&self.device, &self.textures, paint.textures)
     }
 
     pub(super) fn validate_frame(&self, frame: Frame<'_>) -> Result<()> {
@@ -722,6 +775,9 @@ impl RenderDevice {
         frame: Frame<'_>,
         destination: FrameOutput,
     ) -> Result<()> {
+        if let Some(paint) = frame.terrain {
+            self.prepare_terrain(paint)?;
+        }
         if self.anti_aliasing == AntiAliasing::Fxaa {
             if self.fxaa.is_none() {
                 self.fxaa = Some(Fxaa::new(&self.device, self.color_format)?);
@@ -754,7 +810,7 @@ impl RenderDevice {
         if weighted && let Some(lighting) = &mut self.lighting[usize::from(samples > 1)] {
             lighting.discard_multisampled_color();
         }
-        if frame.visibility.is_none() {
+        if !frame.stream_draws().is_empty() {
             self.prepare_raster_draws(frame)?;
         }
         if let Some(lighting) = frame.radiance_2d {
@@ -831,6 +887,7 @@ impl RenderDevice {
         frame: Frame<'_>,
         premultiply: Option<&premultiply::Pass<'_>>,
     ) -> &'static CompiledGraph {
+        self.write_terrain(frame);
         let indexed = self.visibility_inputs(frame);
         let aa = RasterAa::new(self.anti_aliasing);
         let (plan, output) = if let Some(pass) = premultiply {
@@ -870,13 +927,9 @@ impl RenderDevice {
                     frame,
                     plan.has_overlay() && target.ascii.is_none(),
                 ),
-                RasterStage::Overlay => self.encode_raster_overlays(
-                    encoder,
-                    output,
-                    target.depth,
-                    frame,
-                    plan.ascii_depth().is_some(),
-                ),
+                RasterStage::Overlay => {
+                    self.encode_raster_overlays(encoder, output, target.depth, frame, plan)
+                }
                 RasterStage::Premultiply => premultiply
                     .expect("prepared viewport input")
                     .encode(encoder),
@@ -893,6 +946,15 @@ impl RenderDevice {
             }
         }
         plan.graph()
+    }
+
+    pub(super) fn write_terrain(&self, frame: Frame<'_>) {
+        if let Some(paint) = frame.terrain {
+            self.terrain
+                .as_ref()
+                .expect("prepared wgpu terrain bindings")
+                .write(&self.queue, paint);
+        }
     }
 
     pub(super) fn write_vertices(&self, frame: Frame<'_>, streams: VertexStreams) {
@@ -995,9 +1057,7 @@ impl RenderDevice {
     fn indexed_transparency(&self, frame: Frame<'_>) -> IndexedTransparency {
         let supported = self.weighted_support[usize::from(frame.lighting.is_some())];
         if supported {
-            frame
-                .visibility
-                .map_or(IndexedTransparency::Sorted, |batch| batch.transparency())
+            frame.indexed_transparency()
         } else {
             IndexedTransparency::Sorted
         }

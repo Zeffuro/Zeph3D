@@ -27,6 +27,28 @@ end
 "#;
 
 impl AssetBrowser {
+    pub(in crate::editor) fn source_project_root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(in crate::editor) fn save_shader(
+        &self,
+        session: &mut zeph_render::editing::EditSession,
+        id: &AssetId,
+        path: &Path,
+        expected: &str,
+        source: &str,
+    ) -> Result<()> {
+        let root = project_root(&self.root)?;
+        let directory = root.join("assets");
+        let _lock = lock_runtime_locations(&directory)?;
+        ensure!(
+            RuntimeAssetDir::open(&directory)?.require(id)? == path,
+            "Shader moved on disk. Reload its current location before saving."
+        );
+        session.save_project_shader(&root, id, expected, source)
+    }
+
     pub(in crate::editor) fn script_revision(&self) -> (u64, u64) {
         (self.scan_generation, self.script_save_generation)
     }
@@ -37,12 +59,26 @@ impl AssetBrowser {
 
     pub(in crate::editor) fn create_script(&mut self, name: &str) -> Result<AssetId> {
         let (id, path) = write_starter(&self.root, name)?;
-        if let Some(signal) = &self.signal {
-            signal.queue(Changes::source(&path));
-        } else if let Err(error) = self.refresh() {
-            self.watch_warning = Some(format!("Script created. Refresh assets: {error:#}"));
-        }
+        self.notify_created_source(Changes::source(&path));
         Ok(id)
+    }
+
+    pub(in crate::editor) fn create_shader(
+        &mut self,
+        session: &mut zeph_render::editing::EditSession,
+        name: &str,
+    ) -> Result<AssetId> {
+        let id = session.create_project_shader(&self.root, name)?;
+        self.notify_created_source(Changes::rearm_assets());
+        Ok(id)
+    }
+
+    fn notify_created_source(&mut self, changes: Changes) {
+        if let Some(signal) = &self.signal {
+            signal.queue(changes);
+        } else if let Err(error) = self.refresh() {
+            self.watch_warning = Some(format!("Source created. Refresh assets: {error:#}"));
+        }
     }
 
     pub(in crate::editor) fn open_script(&self, id: &AssetId) -> Result<()> {
@@ -50,6 +86,10 @@ impl AssetBrowser {
     }
 
     pub(in crate::editor) fn read_script(&self, id: &AssetId) -> Result<(PathBuf, String)> {
+        if id.as_str().starts_with("shader/") {
+            let directory = RuntimeAssetDir::open(&project_root(&self.root)?.join("assets"))?;
+            return Ok((directory.require(id)?, directory.load_project_shader(id)?));
+        }
         #[cfg(feature = "wasm")]
         if id.as_str().starts_with("plugin/") {
             return read_rust_source(self.script_path(id)?);
@@ -73,13 +113,15 @@ impl AssetBrowser {
         id: &AssetId,
         name: &str,
         entry: Option<(&Path, &str, &str)>,
+        source: &str,
     ) -> Result<(PathBuf, String)> {
         let root = project_root(&self.root)?;
-        crate::editor::project_rust::sources::create_module(
+        crate::editor::project_rust::sources::create_module_with_source(
             &root,
             id,
             name,
             entry,
+            source,
             |path, saved, updated| {
                 self.save_source(
                     path,

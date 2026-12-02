@@ -131,6 +131,13 @@ impl Textures {
             .context("wgpu environment texture must use RGBA16Float")
     }
 
+    pub(super) fn sampled_view(&self, handle: TextureHandle) -> Result<&wgpu::TextureView> {
+        self.bindings
+            .get(handle)
+            .map(|texture| &texture.view)
+            .context("invalid wgpu terrain texture handle")
+    }
+
     pub(super) fn get_sampled(
         &self,
         handle: TextureHandle,

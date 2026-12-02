@@ -8,7 +8,12 @@ use eframe::egui;
 use glam::Vec3;
 use zeph_render::{AssetPlacementShape, LoadAssetPlacement, ViewportProjection};
 
-use crate::editor::{assets::DraggedAsset, theme};
+use crate::editor::{
+    assets::{BrowserKind, DraggedAsset},
+    theme,
+};
+
+use super::PlacementPoint;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Probe {
@@ -30,7 +35,7 @@ struct Active {
     scene: String,
     requested: bool,
     shape: Option<AssetPlacementShape>,
-    sample: Option<(Probe, Option<[f32; 3]>)>,
+    sample: Option<(Probe, Option<PlacementPoint>)>,
 }
 
 struct Worker {
@@ -103,7 +108,7 @@ impl Guide {
         }
     }
 
-    pub(super) fn cached(&self, probe: Probe) -> Option<Option<[f32; 3]>> {
+    pub(super) fn cached(&self, probe: Probe) -> Option<Option<PlacementPoint>> {
         self.active
             .as_ref()?
             .sample
@@ -111,7 +116,7 @@ impl Guide {
             .map(|(_, position)| position)
     }
 
-    pub(super) fn remember(&mut self, probe: Probe, position: Option<[f32; 3]>) {
+    pub(super) fn remember(&mut self, probe: Probe, position: Option<PlacementPoint>) {
         if let Some(active) = &mut self.active {
             active.sample = Some((probe, position));
         }
@@ -121,21 +126,19 @@ impl Guide {
         &self,
         ui: &egui::Ui,
         rect: egui::Rect,
-        translation: [f32; 3],
+        placement: PlacementPoint,
         projection: ViewportProjection,
     ) {
-        let Some(shape) = self
-            .active
-            .as_ref()
-            .and_then(|active| active.shape.as_ref())
-        else {
-            return;
-        };
+        let Some(active) = &self.active else { return };
+        let Some(shape) = &active.shape else { return };
         let painter = ui.painter().with_clip_rect(rect);
         let color = theme::accent(ui);
         let extent = projection.extent();
         let scale = rect.size() / egui::vec2(extent.width as f32, extent.height as f32);
-        let translation = Vec3::from_array(translation);
+        let mut translation = Vec3::from_array(placement.position);
+        if placement.on_ground && active.asset.kind == BrowserKind::Mesh {
+            translation.y -= shape.base_y();
+        }
         let project = |local: [f32; 3]| {
             let world = translation + Vec3::from_array(local);
             let [x, y] = projection.project(world.to_array())?;

@@ -13,6 +13,8 @@ use super::{Editor, assets::AssetPicker};
 use crate::preview::SIZE;
 
 pub(super) mod attachment;
+mod button_appearance;
+mod button_appearance_audio;
 mod canvas;
 mod canvas_view;
 mod design_toolbar;
@@ -80,6 +82,7 @@ pub(super) struct Authoring {
     page: pages::Draft,
     image_picker: AssetPicker,
     font_picker: AssetPicker,
+    button_sound_pickers: [AssetPicker; 3],
 }
 
 struct Draft {

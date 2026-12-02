@@ -189,7 +189,13 @@ impl DuelScene {
 
 impl super::SceneRenderer {
     pub fn has_fixed_actor_input(&self) -> bool {
-        self.has_character() || self.has_navigation() || self.has_duel()
+        self.has_character()
+            || self.has_movement_2d()
+            || self.has_rigid_bodies_3d()
+            || self.spatial_motors.is_some()
+            || self.has_navigation()
+            || self.has_duel()
+            || self.animation_machines
     }
 
     pub fn has_duel(&self) -> bool {
@@ -237,8 +243,21 @@ impl super::SceneRenderer {
 
     pub fn apply_player_inputs(&mut self, players: [&PlayerActions; 2]) -> Result<()> {
         if let Some((duel, runtime)) = self.duel.as_mut().zip(self.runtime.as_mut()) {
+            if self.animation_machines {
+                runtime.set_fixed_gameplay_input::<crate::animation_machine_runtime::AnimationMachines>(players[0]);
+            }
+            if self.behavior_machines {
+                runtime
+                    .set_fixed_gameplay_input::<crate::behavior_machine_runtime::BehaviorMachines>(
+                        players[0],
+                    );
+            }
             zeph_profile::scope!("Duel fixed step");
-            duel.step(players, runtime)
+            duel.step(players, runtime)?;
+            if self.standalone_physics_3d.is_some() || self.spatial_motors.is_some() {
+                self.step_actor_motion(players[0])?;
+            }
+            Ok(())
         } else {
             self.apply_input(players[0])
         }

@@ -20,6 +20,7 @@ fn workflow_help_searches_bundled_topics_and_opens_the_matching_tool() {
         ("make prefab", Destination::CapturePrefab),
         ("capture_prefab", Destination::CapturePrefab),
         ("place prefab", Destination::Panel(Panel::Prefabs)),
+        ("paint a terrain path", Destination::Panel(Panel::Viewport)),
         ("instantiate_prefab", Destination::Panel(Panel::Prefabs)),
         ("HUD", Destination::RuntimeUi),
         ("set_hud_gameplay_label", Destination::HudBinding),
@@ -63,30 +64,35 @@ fn workflow_help_accepts_plain_navigation_keys_and_opens_the_manual_from_project
                 _ => None,
             })
     };
-    let key = |key, modifiers| Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers,
+    let press = |key, modifiers| {
+        [true, false]
+            .into_iter()
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .collect()
     };
     frame(&mut help, vec![], true);
     frame(&mut help, vec![Event::Text("trigger".into())], true);
-    let (_, modified) = frame(&mut help, vec![key(Key::ArrowDown, Modifiers::SHIFT)], true);
+    let (_, modified) = frame(&mut help, press(Key::ArrowDown, Modifiers::SHIFT), true);
     assert!(rect(&modified, "Open Trigger events").is_some());
-    let (_, moved) = frame(&mut help, vec![key(Key::ArrowDown, Modifiers::NONE)], true);
+    let (_, moved) = frame(&mut help, press(Key::ArrowDown, Modifiers::NONE), true);
     assert!(rect(&moved, "Open Gameplay text").is_some());
-    frame(&mut help, vec![key(Key::ArrowUp, Modifiers::NONE)], true);
-    let (action, _) = frame(&mut help, vec![key(Key::Enter, Modifiers::CTRL)], true);
+    frame(&mut help, press(Key::ArrowUp, Modifiers::NONE), true);
+    let (action, _) = frame(&mut help, press(Key::Enter, Modifiers::CTRL), true);
     assert_eq!(action, None);
-    let (action, _) = frame(&mut help, vec![key(Key::Enter, Modifiers::NONE)], true);
+    let (action, _) = frame(&mut help, press(Key::Enter, Modifiers::NONE), true);
     assert_eq!(action, Some(Destination::TriggerEvents));
     assert!(!help.is_open());
 
     help.open(&context);
     frame(&mut help, vec![], false);
     frame(&mut help, vec![Event::Text("trigger".into())], false);
-    let (action, output) = frame(&mut help, vec![key(Key::Enter, Modifiers::NONE)], false);
+    let (action, output) = frame(&mut help, press(Key::Enter, Modifiers::NONE), false);
     assert_eq!(action, None);
     assert!(help.is_open());
     let point = rect(&output, "Read manual")
@@ -178,6 +184,137 @@ fn workflow_help_finds_and_reopens_a_hidden_dock() -> anyhow::Result<()> {
     ] {
         check_hidden_dock(query, panel)?;
     }
+    Ok(())
+}
+
+#[test]
+fn workflow_help_opens_the_filtered_state_machine_picker_without_attaching() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let context = egui::Context::default();
+    context.all_styles_mut(|style| style.animation_time = 0.0);
+    let frame = |app: &mut EditorApp, events: Vec<Event>| {
+        context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                if Help::shortcut(ui) {
+                    app.help.open(ui.ctx());
+                }
+                if app.help.is_open() {
+                    app.show_help(ui.ctx());
+                } else {
+                    app.editor.inspector_header(ui);
+                    app.editor.inspector(ui);
+                }
+            },
+        )
+    };
+    let key = |key| {
+        [true, false]
+            .into_iter()
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .collect()
+    };
+    fn contains_label(output: &egui::FullOutput, label: &str) -> bool {
+        fn contains(shape: &egui::Shape, label: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == label,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, label)),
+                _ => false,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .any(|entry| contains(&entry.shape, label))
+    }
+
+    let open = |app: &mut EditorApp, query: &str, action: &str| {
+        frame(app, key(Key::F1));
+        frame(app, vec![]);
+        let results = frame(app, vec![Event::Text(query.into())]);
+        assert!(contains_label(&results, action), "Missing {action}");
+        frame(app, key(Key::Enter));
+        assert!(!app.help.is_open());
+        frame(app, vec![]);
+        frame(app, vec![])
+    };
+    let session = EditSession::read_manifest(
+        &br#"{
+            "version":1,"title":"State machines","default_scene":"main",
+            "scenes":[{"id":"main","title":"Main","background":[0,0,0],
+                "geometry":{"type":"entities","entities":[
+                    {"id":"actor","name":"Actor"},
+                    {"id":"sprite","name":"Sprite","visual":{
+                        "type":"sprite","texture":"texture/checker","size":[1,1]
+                    },"components":[{"type":"zeph/sprite-animation","version":1,"fields":{
+                        "initial":"Idle","clips":[{"name":"Idle","fps":8,"frames":[[0,0,1,1]]}]
+                    }}]}
+                ]}}]
+        }"#[..],
+    )?;
+    let editor = Editor::from_session(session, root.path(), None);
+    let mut app = EditorApp::from_editor(editor, root.path(), None);
+    app.set_panel_visible(Panel::Inspector, false)?;
+    app.set_panel_visible(Panel::Hierarchy, false)?;
+    let original = app.editor.session.manifest_json()?;
+
+    let output = open(&mut app, "animation state machine", "Open Hierarchy");
+    assert!(app.layout.panel_active(Panel::Hierarchy));
+    assert!(!contains_label(&output, "Animation State Machine"));
+
+    let output = open(&mut app, "gameplay state machine", "Open Add Component");
+    assert!(app.layout.panel_active(Panel::Inspector));
+    assert!(contains_label(&output, "Gameplay State Machine"));
+    assert!(!contains_label(&output, "Particle Emitter"));
+    assert_eq!(app.editor.entities.selected(), Some("actor"));
+    assert_eq!(app.editor.session.manifest_json()?, original);
+    assert_eq!(app.editor.session.undo_history().len(), 0);
+
+    frame(&mut app, key(Key::Escape));
+    assert!(!contains_label(
+        &frame(&mut app, vec![]),
+        "Gameplay State Machine"
+    ));
+    assert_eq!(app.editor.session.manifest_json()?, original);
+
+    open(&mut app, "gameplay state machine", "Open Add Component");
+    frame(&mut app, key(Key::Enter));
+    assert_eq!(app.editor.session.undo_history().len(), 1);
+    let attached = app.editor.session.manifest_json()?;
+
+    let output = open(
+        &mut app,
+        "gameplay state machine",
+        "Open Gameplay State Machine",
+    );
+    assert!(contains_label(&output, "Gameplay State Machine"));
+    assert!(contains_label(&output, "Starting state"));
+    assert!(!contains_label(&output, "Transform"));
+    assert_eq!(app.editor.session.manifest_json()?, attached);
+    assert_eq!(app.editor.session.undo_history().len(), 1);
+
+    select_authored_entity(&mut app.editor, Some("sprite"), false)?;
+    let output = open(&mut app, "animation state machine", "Open Add Component");
+    assert!(contains_label(&output, "Animation State Machine"));
+    assert!(!contains_label(&output, "Gameplay State Machine"));
+    frame(&mut app, key(Key::Escape));
+    assert_eq!(app.editor.session.manifest_json()?, attached);
+    assert_eq!(app.editor.session.undo_history().len(), 1);
+
+    select_authored_entity(&mut app.editor, None, false)?;
+    open(&mut app, "gameplay state machine", "Open Hierarchy");
+    assert!(app.layout.panel_active(Panel::Hierarchy));
+    assert_eq!(app.editor.entities.selected(), None);
     Ok(())
 }
 
@@ -357,7 +494,7 @@ fn check_hidden_dock(query: &str, panel: Panel) -> anyhow::Result<()> {
             },
             |ui| {
                 if launcher {
-                    app.help.show_projects(ui.ctx());
+                    app.help.choose_paper_grove_from_projects(ui.ctx());
                 } else {
                     app.show_help(ui.ctx());
                 }

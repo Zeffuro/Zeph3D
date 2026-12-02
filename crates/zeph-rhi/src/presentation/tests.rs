@@ -1,4 +1,128 @@
 use super::*;
+use crate::{
+    AlphaMode, BufferUpdate, Draw, DrawTexture, ResidentVisibilityInstances, TextureSlots, Vertex,
+    VisibilityFrame, VisibilityMesh, VisibilityView,
+};
+
+#[test]
+fn mixed_indexed_raster_validates_bounded_streams_and_resolves_msaa_after_hud() -> anyhow::Result<()>
+{
+    let mesh = VisibilityMesh::new(vec![[0.0; 4]; 3], vec![0, 1, 2])?;
+    let instances = ResidentVisibilityInstances::new(Vec::new())?;
+    let view = VisibilityView::new(std::array::from_fn(|i| {
+        std::array::from_fn(|j| f32::from(i == j))
+    }))?;
+    let indexed = VisibilityFrame::with_mesh(view, &mesh, &instances);
+    let vertices = [Vertex {
+        color: [1.0; 4],
+        ..Vertex::default()
+    }; 6];
+    let terrain = Draw {
+        first_vertex: 3,
+        vertex_count: 3,
+        texture: None,
+        alpha: AlphaMode::Opaque,
+    };
+    let tex = TextureSlots::default().insert(());
+    let hud = Draw {
+        first_vertex: 0,
+        texture: Some(DrawTexture::FilteredScreenOverlay(tex)),
+        alpha: AlphaMode::Blend,
+        ..terrain
+    };
+    let draws = [terrain, hud];
+    let frame = Frame {
+        clear: [0.0, 0.0, 0.0, 1.0],
+        vertices: &vertices,
+        draws: &[],
+        material_details: &[],
+        material_uvs: &[],
+        lighting: None,
+        project_surfaces: &[],
+        terrain: None,
+        radiance_2d: None,
+        visibility: Some(indexed.with_stream_draws(&draws)),
+    };
+    frame.validate()?;
+    assert_eq!(frame.texture_handles().collect::<Vec<_>>(), [tex]);
+    for bad in [
+        Frame {
+            visibility: Some(indexed),
+            ..frame
+        },
+        Frame {
+            vertices: &vertices[..3],
+            ..frame
+        },
+        Frame {
+            vertices: &vec![Vertex::default(); crate::MAX_VERTICES + 1],
+            ..frame
+        },
+        Frame {
+            visibility: Some(indexed.with_stream_draws(&[
+                terrain,
+                Draw {
+                    first_vertex: 3,
+                    ..hud
+                },
+            ])),
+            ..frame
+        },
+        Frame {
+            visibility: Some(indexed.with_stream_draws(&[
+                Draw {
+                    alpha: AlphaMode::Blend,
+                    ..terrain
+                },
+                hud,
+            ])),
+            ..frame
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    let inputs = IndexedFrameInputs {
+        camera: VisibilityInputs::Direct {
+            instances: BufferUpdate::Upload,
+            camera: BufferUpdate::Upload,
+        },
+        ..Default::default()
+    };
+    let plan = raster_plan_with_visibility(frame, FrameOutput::Readback, inputs, RasterAa::Msaa4x);
+    let [upload, world, hud_pass, output] = plan.graph().passes() else {
+        panic!("expected stream upload, world, HUD and readback");
+    };
+    assert_eq!(upload.writes().len(), 3);
+    let samples = plan.multisampled_color().unwrap();
+    assert!(world.writes().contains(&(samples, Usage::ColorAttachment)));
+    assert!(
+        hud_pass
+            .writes()
+            .contains(&(samples, Usage::ColorAttachment))
+    );
+    assert!(
+        hud_pass
+            .writes()
+            .iter()
+            .any(|(_, usage)| *usage == Usage::ResolveDestination)
+    );
+    assert_eq!(output.reads()[0].1, Usage::TransferSource);
+    assert!(plan.resolves_after_overlay());
+    let pure = raster_plan_with_visibility(
+        Frame {
+            visibility: Some(indexed),
+            vertices: &[],
+            ..frame
+        },
+        FrameOutput::Readback,
+        inputs,
+        RasterAa::Msaa4x,
+    );
+    assert!(!pure.has_overlay());
+    assert!(pure.streams().iter().next().is_none());
+    Ok(())
+}
 
 #[test]
 fn ascii_surface_resolves_cells_into_the_presented_image() {
@@ -62,6 +186,8 @@ fn fxaa_delivers_the_filtered_image_to_present_and_readback() {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };
@@ -96,6 +222,8 @@ fn premultiplied_viewport_delivers_display_color_after_raster_and_filtering() {
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

@@ -3,18 +3,26 @@ use std::ops::RangeInclusive;
 use anyhow::{Result, ensure};
 use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use zeph_asset::{MeshMaterial, MeshVertex};
+use zeph_asset::MeshMaterial;
 use zeph_physics::{BodyDesc3d, BodyHandle, BodyKind, CollisionLayers, PhysicsWorld3d};
 use zeph_rhi::{LightingVertex, Vertex};
 
 use crate::{
+    ViewStyle,
     materials::{Surface, View},
     validate_color,
 };
 
+mod layers;
+mod surface;
+
+pub use layers::{MAX_TERRAIN_LAYERS, TerrainLayer};
+pub(super) use surface::TerrainSurface;
+
 pub(crate) const MAX_SAMPLES: u16 = 25;
 pub(crate) const CELL_SIZES: RangeInclusive<f32> = 0.125..=8.0;
 const HEIGHT_LIMIT: f32 = 16.0;
+const BASE_ROUGHNESS: f32 = 0.92;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +34,8 @@ pub struct TerrainSettings {
     pub heights: Vec<f32>,
     pub low_color: [f32; 3],
     pub high_color: [f32; 3],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<TerrainLayer>,
 }
 
 impl Default for TerrainSettings {
@@ -38,6 +48,7 @@ impl Default for TerrainSettings {
             heights: vec![0.0; 17 * 17],
             low_color: [0.105, 0.285, 0.18],
             high_color: [0.53, 0.42, 0.25],
+            layers: Vec::new(),
         }
     }
 }
@@ -50,19 +61,49 @@ pub struct TerrainBrush {
     pub amount: f32,
 }
 
+impl TerrainBrush {
+    fn validate(self, limit: f32, action: &str) -> Result<()> {
+        ensure!(
+            self.center.iter().all(|axis| axis.is_finite())
+                && (0.125..=16.0).contains(&self.radius)
+                && (-limit..=limit).contains(&self.amount),
+            "{action} needs a finite center, radius in 0.125..=16 and amount in -{limit}..={limit}"
+        );
+        Ok(())
+    }
+
+    fn samples(
+        self,
+        origin: [f32; 3],
+        cell_size: f32,
+        width: u16,
+        count: usize,
+    ) -> impl Iterator<Item = (usize, f32)> {
+        let origin = Vec2::new(origin[0], origin[2]);
+        let center = Vec2::from_array(self.center);
+        let width = usize::from(width);
+        (0..count).filter_map(move |index| {
+            let point =
+                origin + Vec2::new((index % width) as f32, (index / width) as f32) * cell_size;
+            let distance = point.distance(center);
+            (distance < self.radius).then(|| {
+                let t = 1.0 - distance / self.radius;
+                (index, t * t * (3.0 - 2.0 * t))
+            })
+        })
+    }
+}
+
 impl TerrainSettings {
     pub fn validate(&self) -> Result<()> {
         self.validate_geometry()?;
         validate_color(self.low_color)?;
         validate_color(self.high_color)?;
-        Ok(())
+        self.validate_layers()
     }
 
     pub(crate) fn validate_geometry(&self) -> Result<()> {
-        ensure!(
-            (2..=MAX_SAMPLES).contains(&self.width) && (2..=MAX_SAMPLES).contains(&self.depth),
-            "terrain width and depth must be in 2..={MAX_SAMPLES} samples"
-        );
+        validate_dimensions(self.width, self.depth)?;
         ensure!(
             self.heights.len() == usize::from(self.width) * usize::from(self.depth),
             "terrain requires one height for each sample"
@@ -120,25 +161,42 @@ impl TerrainSettings {
 
     pub fn sculpt(&mut self, brush: TerrainBrush) -> Result<()> {
         self.validate_geometry()?;
-        ensure!(
-            brush.center.iter().all(|axis| axis.is_finite())
-                && (0.125..=16.0).contains(&brush.radius)
-                && (-8.0..=8.0).contains(&brush.amount),
-            "terrain brush needs a finite center, radius in 0.125..=16 and amount in -8..=8"
-        );
-        let origin = Vec2::new(self.origin[0], self.origin[2]);
-        let center = Vec2::from_array(brush.center);
-        let width = usize::from(self.width);
-        for (index, height) in self.heights.iter_mut().enumerate() {
-            let point =
-                origin + Vec2::new((index % width) as f32, (index / width) as f32) * self.cell_size;
-            let distance = point.distance(center);
-            if distance < brush.radius {
-                let t = 1.0 - distance / brush.radius;
-                let weight = t * t * (3.0 - 2.0 * t);
-                *height = (*height + brush.amount * weight).clamp(-HEIGHT_LIMIT, HEIGHT_LIMIT);
-            }
+        brush.validate(8.0, "terrain brush")?;
+        for (index, weight) in
+            brush.samples(self.origin, self.cell_size, self.width, self.heights.len())
+        {
+            let height = &mut self.heights[index];
+            *height = (*height + brush.amount * weight).clamp(-HEIGHT_LIMIT, HEIGHT_LIMIT);
         }
+        Ok(())
+    }
+
+    pub fn resize_samples(&mut self, width: u16, depth: u16) -> Result<()> {
+        self.validate()?;
+        validate_dimensions(width, depth)?;
+        if (width, depth) == (self.width, self.depth) {
+            return Ok(());
+        }
+
+        let old_width = usize::from(self.width);
+        let new_width = usize::from(width);
+        let shared_width = old_width.min(new_width);
+        let resize = |samples: &[f32]| {
+            let mut resized = vec![0.0; new_width * usize::from(depth)];
+            for (row, old) in resized
+                .chunks_exact_mut(new_width)
+                .zip(samples.chunks_exact(old_width))
+            {
+                row[..shared_width].copy_from_slice(&old[..shared_width]);
+            }
+            resized
+        };
+        self.heights = resize(&self.heights);
+        for layer in &mut self.layers {
+            layer.weights = resize(&layer.weights);
+        }
+        self.width = width;
+        self.depth = depth;
         Ok(())
     }
 
@@ -154,14 +212,25 @@ impl TerrainSettings {
     }
 
     pub(super) fn center_and_radius(&self) -> (Vec3, f32) {
+        let (min, size) = self.origin_and_size();
+        let half = size * 0.5;
+        (min + half, half.length())
+    }
+
+    pub(super) fn bounds(&self) -> (Vec3, Vec3) {
+        let (min, size) = self.origin_and_size();
+        (min, min + size)
+    }
+
+    fn origin_and_size(&self) -> (Vec3, Vec3) {
         let (low, high) = self.height_range();
-        let half = Vec3::new(
+        let min = Vec3::from_array(self.origin) + Vec3::Y * low;
+        let size = Vec3::new(
             f32::from(self.width - 1) * self.cell_size,
             high - low,
             f32::from(self.depth - 1) * self.cell_size,
-        ) * 0.5;
-        let center = Vec3::from_array(self.origin) + Vec3::Y * low + half;
-        (center, half.length())
+        );
+        (min, size)
     }
 
     fn cell_corners(&self, x: u16, z: u16) -> [u32; 4] {
@@ -218,14 +287,34 @@ impl TerrainSettings {
     }
 }
 
+fn validate_dimensions(width: u16, depth: u16) -> Result<()> {
+    ensure!(
+        (2..=MAX_SAMPLES).contains(&width) && (2..=MAX_SAMPLES).contains(&depth),
+        "terrain width and depth must be in 2..={MAX_SAMPLES} samples"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TerrainVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    albedo_roughness: [f32; 4],
+}
+
 pub(super) struct TerrainMesh {
     origin: Mat4,
-    vertices: Vec<MeshVertex>,
+    vertices: Vec<TerrainVertex>,
     triangles: Vec<[u32; 3]>,
     projected: Vec<Vertex>,
+    surface: Option<Box<TerrainSurface>>,
 }
 
 impl TerrainMesh {
+    pub(super) fn surface(&self) -> Option<&TerrainSurface> {
+        self.surface.as_deref()
+    }
+
     pub(super) fn world_triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
         let origin = self.origin.w_axis.truncate();
         self.triangles.iter().map(move |triangle| {
@@ -250,14 +339,15 @@ impl TerrainMesh {
         let vertices: Vec<_> = positions
             .into_iter()
             .zip(normals)
-            .map(|(point, normal)| MeshVertex {
-                position: point.to_array(),
-                normal: normal.normalize().to_array(),
-                color: low_color
-                    .lerp(high_color, (point.y - low) / (high - low).max(0.001))
-                    .extend(1.0)
-                    .to_array(),
-                uv: [0.0; 2],
+            .enumerate()
+            .map(|(index, (point, normal))| {
+                let base_color =
+                    low_color.lerp(high_color, (point.y - low) / (high - low).max(0.001));
+                TerrainVertex {
+                    position: point.to_array(),
+                    normal: normal.normalize().to_array(),
+                    albedo_roughness: terrain.surface_material(index, base_color).to_array(),
+                }
             })
             .collect();
         Ok(Self {
@@ -265,6 +355,7 @@ impl TerrainMesh {
             projected: Vec::with_capacity(vertices.len()),
             vertices,
             triangles,
+            surface: TerrainSurface::new(terrain),
         })
     }
 
@@ -274,17 +365,30 @@ impl TerrainMesh {
             self.origin,
             MeshMaterial {
                 metallic: 0.0,
-                roughness: 0.92,
+                roughness: BASE_ROUGHNESS,
             },
         );
+        let textured = self.surface().is_some_and(TerrainSurface::is_painted);
         self.projected.clear();
         self.projected.extend(self.vertices.iter().map(|vertex| {
-            surface.vertex(
+            let [r, g, b, roughness] = vertex.albedo_roughness;
+            let mut projected = surface.vertex(
                 Vec3::from_array(vertex.position),
                 Vec3::from_array(vertex.normal),
-                vertex.color,
-                vertex.uv,
-            )
+                [r, g, b, 1.0],
+                if textured {
+                    [
+                        vertex.position[0] + self.origin.w_axis.x,
+                        vertex.position[2] + self.origin.w_axis.z,
+                    ]
+                } else {
+                    [0.0; 2]
+                },
+            );
+            if view.style == ViewStyle::Standard {
+                projected.normal_roughness[3] = 1.0 + roughness;
+            }
+            projected
         }));
         vertices.extend(
             self.triangles
@@ -298,12 +402,12 @@ impl TerrainMesh {
         let origin = self.origin.w_axis.truncate();
         vertices.extend(self.triangles.as_flattened().iter().map(|&index| {
             let vertex = self.vertices[index as usize];
-            let [r, g, b, _] = vertex.color;
+            let [r, g, b, roughness] = vertex.albedo_roughness;
             LightingVertex {
                 position: (Vec3::from_array(vertex.position) + origin).to_array(),
                 normal: vertex.normal,
                 albedo_metallic: [r, g, b, 0.0],
-                roughness: 0.92,
+                roughness,
                 emission: 0.0,
             }
         }));
@@ -317,6 +421,7 @@ impl TerrainMesh {
         self.origin == other.origin
             && self.triangles == other.triangles
             && self.vertices == other.vertices
+            && self.surface == other.surface
     }
 }
 

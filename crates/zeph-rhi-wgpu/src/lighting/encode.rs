@@ -54,6 +54,8 @@ pub(crate) struct LightingOutput<'a> {
     pub cull: Option<&'a Visibility>,
     pub ray_shadows: bool,
     pub overlay: Option<(&'a wgpu::Buffer, &'a Textures)>,
+    pub indexed_sprites: Option<(&'a wgpu::Buffer, &'a Textures)>,
+    pub terrain: Option<(u32, &'a wgpu::BindGroup)>,
     pub shade_submission: Option<&'a mut Option<IndexedShadeSubmission>>,
 }
 
@@ -74,6 +76,8 @@ impl Lighting {
             cull,
             ray_shadows,
             overlay,
+            indexed_sprites,
+            terrain,
             mut shade_submission,
         }: LightingOutput<'_>,
         frame: Frame<'_>,
@@ -507,6 +511,7 @@ impl Lighting {
                 })
                 .map(|(_, buffer)| buffer);
             if !composing && vertices != 0 {
+                let terrain = terrain.filter(|_| stage == LightingStage::Shade);
                 if let Some((_, previous_slot)) = indexed_motion {
                     let Some(FrameGeometry::Indexed(indexed)) = &geometry else {
                         unreachable!("mixed HDR motion requires an indexed batch");
@@ -516,7 +521,7 @@ impl Lighting {
                         (indexed.camera, indexed_radiance),
                         surface.is_some(),
                         previous_slot,
-                        vertices,
+                        (vertices, terrain),
                         temporal.is_some_and(|pass| {
                             matches!(pass.inputs, HdrTemporalInputs::Mixed { .. })
                         }),
@@ -531,7 +536,24 @@ impl Lighting {
                             radiance.slice(..u64::from(vertices) * VERTEX_STRIDE),
                         );
                     }
-                    pass.draw(0..vertices, 0..1);
+                    let mut first_vertex = 0;
+                    if let Some((count, group)) = terrain {
+                        pass.set_pipeline(
+                            self.terrain_shade[usize::from(radiance_vertices.is_some())]
+                                [ao.index()]
+                            .as_ref()
+                            .expect("prepared HDR terrain pipeline"),
+                        );
+                        pass.set_bind_group(3, group, &[]);
+                        pass.draw(0..count, 0..1);
+                        first_vertex = count;
+                        if first_vertex < vertices {
+                            pass.set_pipeline(pipeline.expect("HDR shade pipeline"));
+                        }
+                    }
+                    if first_vertex < vertices {
+                        pass.draw(first_vertex..vertices, 0..1);
+                    }
                 }
             }
             if let Some(geometry) = &geometry {
@@ -592,6 +614,16 @@ impl Lighting {
                         submission,
                     );
                 }
+            }
+            if (composing || (stage == LightingStage::Shade && temporal.is_none()))
+                && let Some((vertices, textures)) = indexed_sprites
+            {
+                self.world_sprites.draw_cutouts(
+                    &mut pass,
+                    vertices,
+                    textures,
+                    frame.hdr_composition_draws(),
+                );
             }
             if (composing
                 || (stage == LightingStage::Shade

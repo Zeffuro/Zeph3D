@@ -2,9 +2,14 @@ use eframe::egui;
 
 use super::{EditorApp, Panel};
 use crate::editor::{
-    Editor, control::select_authored_entity, keymap::consume_plain_key, scene_entities,
+    Editor,
+    control::select_authored_entity,
+    entities::{StateMachine, StateMachineTarget},
+    keymap::{consume_plain_enter_press, consume_plain_key},
+    scene_entities,
 };
 
+mod falling_prop;
 mod hud;
 mod topics;
 mod trigger;
@@ -16,6 +21,7 @@ pub(super) const GITHUB_URL: &str = "https://github.com/Zeffuro/Zeph3D";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Destination {
     Panel(Panel),
+    PaperGroveProject,
     SourceChanges,
     CapturePrefab,
     RuntimeUi,
@@ -23,6 +29,10 @@ enum Destination {
     InputMap,
     Shortcuts,
     TriggerEvents,
+    AddStateMachine(StateMachine),
+    InspectStateMachine(StateMachine),
+    AddRigidBody3d,
+    InspectRigidBody3d,
 }
 
 #[derive(Clone, Copy)]
@@ -53,7 +63,7 @@ impl<'a> Entry<'a> {
                 Panel::Assets => {
                     "Browse, import, and place the project's models, textures, and other assets."
                 }
-                Panel::Project => "Find and organize the project's scenes.",
+                Panel::Project => "Find, open, and organize the project's scenes.",
                 Panel::Prefabs => "Browse and place reusable entity branches.",
                 Panel::SceneSettings => {
                     "Edit lighting, terrain, and other settings for the current scene."
@@ -64,7 +74,9 @@ impl<'a> Entry<'a> {
                 Panel::EditHistory => {
                     "Browse edits and return to an earlier or later project state."
                 }
-                Panel::ScriptEditor => "Read and edit the project's Luau and Rust scripts.",
+                Panel::ScriptEditor => {
+                    "Create and edit Luau scripts, Rust scripts and WGSL surface shaders."
+                }
                 Panel::SourceControl => "Review, stage, and commit changes with Git.",
                 Panel::GitHistory => "Browse commits in the current repository.",
                 Panel::GitDiff => "Review changes to the selected file.",
@@ -142,8 +154,9 @@ impl Help {
         ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1))
     }
 
-    pub(super) fn show_projects(&mut self, ctx: &egui::Context) {
-        self.show(ctx, false, false, std::iter::empty(), None);
+    pub(super) fn choose_paper_grove_from_projects(&mut self, ctx: &egui::Context) -> bool {
+        self.show(ctx, false, false, std::iter::empty(), None)
+            == Some(Destination::PaperGroveProject)
     }
 
     fn show<'a>(
@@ -168,7 +181,7 @@ impl Help {
                     (
                         isize::from(consume_plain_key(&mut input.events, Key::ArrowDown))
                             - isize::from(consume_plain_key(&mut input.events, Key::ArrowUp)),
-                        consume_plain_key(&mut input.events, Key::Enter),
+                        consume_plain_enter_press(&mut input.events),
                     )
                 })
             } else {
@@ -248,7 +261,9 @@ impl Help {
                     .show(ui, |ui| ui.label(entry.summary()));
             }
             let mut destination = entry.and_then(Entry::destination);
-            if !project_open && destination.is_some() {
+            let can_open_destination =
+                project_open || destination == Some(Destination::PaperGroveProject);
+            if !can_open_destination && destination.is_some() {
                 ui.weak("Open or create a project to use this panel.");
             }
             let trigger = if destination == Some(Destination::TriggerEvents) {
@@ -261,7 +276,38 @@ impl Help {
             } else {
                 None
             };
+            if matches!(hud, Some(hud::Availability::Scenes)) {
+                destination = Some(Destination::Panel(Panel::Project));
+            }
+            if let (Some(Destination::AddStateMachine(machine)), Some(editor)) =
+                (destination, editor)
+            {
+                match state_machine_target(editor, machine) {
+                    Ok(StateMachineTarget::Add) => {}
+                    Ok(StateMachineTarget::Existing) => {
+                        destination = Some(Destination::InspectStateMachine(machine));
+                    }
+                    Err(reason) => {
+                        ui.weak(reason);
+                        destination = Some(Destination::Panel(Panel::Hierarchy));
+                    }
+                }
+            }
             let blocked = match (destination, editor) {
+                (Some(Destination::AddRigidBody3d), Some(editor)) => {
+                    if editor.play.active() {
+                        Some("Stop Play to edit Rigid Body 3D.")
+                    } else if !editor.scene_navigation_enabled() {
+                        Some("Finish or cancel the current edit to open the rigid body setup.")
+                    } else {
+                        let (next, explanation) = falling_prop::destination(editor);
+                        destination = Some(next);
+                        if let Some(explanation) = explanation {
+                            ui.weak(explanation);
+                        }
+                        None
+                    }
+                }
                 (Some(Destination::SourceChanges), Some(editor)) if editor.assets.is_busy() => {
                     Some("Wait for the current asset job to finish.")
                 }
@@ -284,6 +330,11 @@ impl Help {
                     destination = Some(Destination::Panel(Panel::Hierarchy));
                     None
                 }
+                (Some(Destination::AddStateMachine(_)), Some(editor))
+                    if !editor.scene_navigation_enabled() =>
+                {
+                    Some("Stop Play or finish the active edit to open Add Component.")
+                }
                 _ => None,
             };
             if let Some(explanation) = blocked {
@@ -291,7 +342,7 @@ impl Help {
             }
             ui.horizontal(|ui| {
                 let mut open = None;
-                if project_open && let Some(destination) = destination {
+                if can_open_destination && let Some(destination) = destination {
                     let context_label = trigger
                         .map(trigger::Availability::label)
                         .or_else(|| hud.map(hud::Availability::label));
@@ -331,6 +382,7 @@ impl Destination {
     fn label(self) -> String {
         let view = match self {
             Self::Panel(panel) => panel.label(),
+            Self::PaperGroveProject => return "Set up Paper Grove Trail…".into(),
             Self::SourceChanges => return "Review changes…".into(),
             Self::CapturePrefab => return "Save selection as prefab…".into(),
             Self::RuntimeUi => "UI Design",
@@ -338,9 +390,25 @@ impl Destination {
             Self::InputMap => "Input Map",
             Self::Shortcuts => "Keyboard Shortcuts",
             Self::TriggerEvents => "Trigger events",
+            Self::AddStateMachine(_) => return "Open Add Component".into(),
+            Self::InspectStateMachine(machine) => machine.label(),
+            Self::AddRigidBody3d => return "Open Add Component".into(),
+            Self::InspectRigidBody3d => "Rigid Body 3D",
         };
         format!("Open {view}")
     }
+}
+
+fn state_machine_target(
+    editor: &Editor,
+    machine: StateMachine,
+) -> Result<StateMachineTarget, &'static str> {
+    let scene = scene_entities(&editor.session, &editor.selected)
+        .filter(|_| !editor.ui_inspector_active())
+        .ok_or("Select one entity in the Hierarchy.")?;
+    editor
+        .entities
+        .state_machine_target(machine, &editor.selected, scene, editor.session.project())
 }
 
 impl EditorApp {
@@ -360,16 +428,15 @@ impl EditorApp {
         };
         let result = match destination {
             Destination::Panel(panel) => self.open_tool(panel),
+            Destination::PaperGroveProject => {
+                self.start_paper_grove_dialog();
+                Ok(())
+            }
             Destination::SourceChanges => self
                 .open_tool(Panel::Assets)
                 .and_then(|()| self.editor.assets.review_sources_from_workflow()),
             Destination::CapturePrefab => self.editor.open_selected_prefab_capture(),
             Destination::RuntimeUi => self.open_runtime_ui_tool(None),
-            Destination::HudBinding
-                if scene_entities(&self.editor.session, &self.editor.selected).is_none() =>
-            {
-                self.open_tool(Panel::Project)
-            }
             Destination::HudBinding => {
                 if !self.editor.finish_ui_widget_input(ctx) {
                     return;
@@ -398,6 +465,23 @@ impl EditorApp {
                 }),
                 None => self.open_tool(Panel::SceneSettings),
             },
+            Destination::AddStateMachine(machine) => self.open_tool(Panel::Inspector).map(|()| {
+                self.editor.entities.open_state_machine_picker(machine);
+                ctx.request_repaint();
+            }),
+            Destination::InspectStateMachine(machine) => {
+                self.open_tool(Panel::Inspector).map(|()| {
+                    self.editor.entities.reveal_state_machine(machine);
+                })
+            }
+            Destination::AddRigidBody3d => self.open_tool(Panel::Inspector).map(|()| {
+                self.editor.entities.open_rigid_body_3d_picker();
+                ctx.request_repaint();
+            }),
+            Destination::InspectRigidBody3d => self.open_tool(Panel::Inspector).map(|()| {
+                self.editor.entities.reveal_rigid_body_3d();
+                ctx.request_repaint();
+            }),
         };
         if let Err(error) = result {
             self.editor.error = Some(format!("{}: {error:#}", destination.label()));

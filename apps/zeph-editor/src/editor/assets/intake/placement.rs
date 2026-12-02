@@ -21,6 +21,7 @@ pub(in crate::editor) struct ImportPlacement {
 pub(in crate::editor) enum ImportDestination {
     Model {
         point: [f32; 3],
+        on_ground: bool,
     },
     UiImage {
         document: AssetId,
@@ -87,10 +88,6 @@ impl AssetBrowser {
             paths.len() <= MAX_DROPPED_FILES,
             "Drop at most {MAX_DROPPED_FILES} files at a time"
         );
-        ensure!(
-            cooker.as_ref().is_none_or(|path| path.is_absolute()),
-            "The cooker executable path must be absolute"
-        );
         let kind = match placement.as_ref().map(|target| &target.destination) {
             Some(ImportDestination::Model { .. }) => {
                 ensure!(
@@ -106,12 +103,22 @@ impl AssetBrowser {
                 );
                 JobKind::PlaceImage
             }
+            None if paths
+                .iter()
+                .all(|path| super::source_import::is_source(path)) =>
+            {
+                JobKind::SourceIntake
+            }
             None => JobKind::Intake,
         };
+        ensure!(
+            kind == JobKind::SourceIntake || cooker.as_ref().is_none_or(|path| path.is_absolute()),
+            "The cooker executable path must be absolute"
+        );
         let root = self.root.clone();
         self.job = Some(Job::start(kind, move |progress| {
             Ok(JobResult::Intake {
-                intake: stage(&root, paths, cooker, progress)?,
+                intake: Box::new(stage(&root, paths, cooker, progress)?),
                 placement,
             })
         })?);
@@ -128,12 +135,15 @@ impl IntakeReport {
     ) -> Result<(ImportPlacement, DraggedAsset), String> {
         let is_model = matches!(&target.destination, ImportDestination::Model { .. });
         let asset_type = if is_model { "model" } else { "texture" };
-        let [id] = self.imported.as_slice() else {
-            return Err(self
-                .errors
-                .first()
-                .cloned()
-                .unwrap_or_else(|| format!("No {asset_type} was imported")));
+        let id = match (self.imported.as_slice(), self.reused.as_slice()) {
+            ([id], []) | ([], [id]) => id,
+            _ => {
+                return Err(self
+                    .errors
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| format!("No {asset_type} was imported")));
+            }
         };
         let namespace = id.as_str().split_once('/').map(|(namespace, _)| namespace);
         let kind = match (is_model, namespace) {

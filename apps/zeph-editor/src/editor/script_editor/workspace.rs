@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use eframe::egui;
+use zeph_render::editing::EditSession;
 
 use super::{
     AssetBrowser, FileAction, ScriptEditor, files::Kind, language::source_id, reference::Reference,
@@ -12,6 +13,7 @@ impl ScriptEditor {
         ui: &mut egui::Ui,
         assets: &mut AssetBrowser,
         root: Option<&Path>,
+        session: &mut EditSession,
     ) {
         let available_width = ui.available_width();
         let width = (available_width * 0.26)
@@ -20,10 +22,10 @@ impl ScriptEditor {
         let height = ui.available_height().max(0.0);
         let find_function = self.active.is_some_and(|index| {
             let open = &self.documents[index];
-            let language = if open.is_luau() {
-                &mut self.language
-            } else {
-                &mut self.rust_language
+            let language = match Kind::of(&open.id) {
+                Kind::Luau => &mut self.language,
+                Kind::Rust => &mut self.rust_language,
+                Kind::Wgsl => &mut self.shader_language,
             };
             language.outline_shortcut(ui, open)
         });
@@ -50,27 +52,28 @@ impl ScriptEditor {
                         if self.show_outline {
                             if let Some(index) = self.active {
                                 let open = &self.documents[index];
-                                let language = if open.is_luau() {
-                                    &mut self.language
-                                } else {
-                                    &mut self.rust_language
+                                let language = match Kind::of(&open.id) {
+                                    Kind::Luau => &mut self.language,
+                                    Kind::Rust => &mut self.rust_language,
+                                    Kind::Wgsl => &mut self.shader_language,
                                 };
                                 language.show_outline(ui, open, find_function || select_outline);
                             } else {
                                 ui.weak("Open a script to see its functions.");
                             }
                         } else {
-                            self.show_files(ui, assets, root);
+                            self.show_files(ui, assets, root, session);
                         }
                     },
                 );
                 ui.separator();
             }
-            ui.vertical(|ui| self.show_source(ui, assets, root));
+            ui.vertical(|ui| self.show_source(ui, assets, session, root));
         });
-        self.show_confirmation(ui.ctx(), assets);
+        self.show_confirmation(ui.ctx(), assets, session);
         #[cfg(any(feature = "luau", feature = "wasm"))]
         self.show_insert_dialog(ui.ctx());
+        self.show_personal_snippets(ui.ctx());
         if let Some(reference) = &mut self.reference
             && reference.show(ui.ctx())
         {
@@ -79,15 +82,59 @@ impl ScriptEditor {
         }
     }
 
-    fn show_source(&mut self, ui: &mut egui::Ui, assets: &mut AssetBrowser, root: Option<&Path>) {
+    fn source_tabs(&mut self, ui: &mut egui::Ui) {
+        if self.documents.is_empty() {
+            return;
+        }
+        let mut activate = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("open-source-tabs")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, document) in self.documents.iter().enumerate() {
+                        let name = document
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        let title = if document.is_dirty() {
+                            format!("{name} *")
+                        } else {
+                            name.into_owned()
+                        };
+                        if ui
+                            .selectable_label(self.active == Some(index), title)
+                            .on_hover_text(document.path.display().to_string())
+                            .clicked()
+                        {
+                            activate = Some(index);
+                        }
+                    }
+                });
+            });
+        if let Some(index) = activate {
+            self.activate(Some(index));
+        }
+    }
+
+    fn show_source(
+        &mut self,
+        ui: &mut egui::Ui,
+        assets: &mut AssetBrowser,
+        session: &mut EditSession,
+        root: Option<&Path>,
+    ) {
+        self.source_tabs(ui);
         let Some(index) = self.active else {
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
-            ui.weak("Open a project script or choose Edit Script in the Inspector.");
+            ui.weak("Choose a file or use New Script to create a script or surface shader.");
             return;
         };
-        if !self.documents[index].is_luau() && std::mem::take(&mut self.rust_overlays_changed) {
+        if Kind::of(&self.documents[index].id) == Kind::Rust
+            && std::mem::take(&mut self.rust_overlays_changed)
+        {
             self.rust_language
                 .set_overlays(
                     self.documents
@@ -102,10 +149,10 @@ impl ScriptEditor {
                 );
         }
         let open = &mut self.documents[index];
-        let language = if open.is_luau() {
-            &mut self.language
-        } else {
-            &mut self.rust_language
+        let language = match Kind::of(&open.id) {
+            Kind::Luau => &mut self.language,
+            Kind::Rust => &mut self.rust_language,
+            Kind::Wgsl => &mut self.shader_language,
         };
         let kind = Kind::of(&open.id);
         let source = source_id(open, open.revision);
@@ -124,7 +171,7 @@ impl ScriptEditor {
         edit.context_menu(|ui| {
             if ui
                 .add_enabled(
-                    language.can_define(&open.text),
+                    kind != Kind::Wgsl && language.can_define(&open.text),
                     egui::Button::new("Go to Definition"),
                 )
                 .on_hover_text("Ctrl+click a symbol or press F12")
@@ -159,14 +206,19 @@ impl ScriptEditor {
         if edit.has_focus()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
         {
-            self.save_current(assets, index);
+            self.save_current(assets, session, index);
         }
-        if self.pending.is_none() && self.reference.is_none() {
+        if kind != Kind::Wgsl && self.pending.is_none() && self.reference.is_none() {
             self.follow_definition(ui.ctx(), assets, root);
         }
     }
 
-    fn show_confirmation(&mut self, ctx: &egui::Context, assets: &mut AssetBrowser) {
+    fn show_confirmation(
+        &mut self,
+        ctx: &egui::Context,
+        assets: &mut AssetBrowser,
+        session: &mut EditSession,
+    ) {
         let Some((index, action)) = self.pending else {
             return;
         };
@@ -196,11 +248,13 @@ impl ScriptEditor {
         if let Some(save) = choice {
             self.pending = None;
             let result = if save {
-                self.save(assets, index)
+                self.save(assets, session, index)
             } else {
                 Ok(())
             };
-            if let Err(error) = result.and_then(|_| self.apply_file_action(assets, index, action)) {
+            if let Err(error) =
+                result.and_then(|_| self.apply_file_action(assets, session, index, action))
+            {
                 self.error = Some(format!("Script file: {error:#}"));
             }
         } else if response.should_close() {

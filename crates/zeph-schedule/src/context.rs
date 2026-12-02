@@ -1,4 +1,4 @@
-use std::any::type_name;
+use std::any::{TypeId, type_name};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 
@@ -201,6 +201,31 @@ pub struct ResourceAccess<'a> {
 }
 
 impl ResourceAccess<'_> {
+    pub fn with_read_write<R: Component, W: Component, T>(
+        &mut self,
+        visit: impl FnOnce(&R, &mut W) -> T,
+    ) -> Result<T, SystemError> {
+        self.access
+            .require::<R>(AccessKind::Resource, AccessMode::Read)?;
+        self.access
+            .require::<W>(AccessKind::Resource, AccessMode::Write)?;
+        if TypeId::of::<R>() == TypeId::of::<W>() {
+            return Err(AliasedQuery {
+                component: type_name::<R>(),
+            }
+            .into());
+        }
+        let world = &self.resources.world;
+        let id = self.resources.entity;
+        let read = world
+            .get::<R>(id)
+            .map_err(|_| SystemError::MissingResource(type_name::<R>()))?;
+        let mut write = world
+            .get_mut::<W>(id)
+            .map_err(|_| SystemError::MissingResource(type_name::<W>()))?;
+        Ok(visit(&read, &mut write))
+    }
+
     pub fn get<T: Component>(&mut self) -> Result<impl Deref<Target = T> + '_, SystemError> {
         self.access
             .require::<T>(AccessKind::Resource, AccessMode::Read)?;

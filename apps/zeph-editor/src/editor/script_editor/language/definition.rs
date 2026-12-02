@@ -137,6 +137,7 @@ impl Language {
 
     pub(super) fn define_at(&mut self, cursor: usize, ctx: &egui::Context) {
         self.close_completions();
+        self.hover.clear();
         self.definition.queue(cursor);
         ctx.request_repaint();
     }

@@ -53,8 +53,12 @@ impl LightingInputs {
             flags |= u16::from(WRITE_INDEXED_HISTORY);
         }
         if frame.visibility.is_some() {
-            if lighting.shows_overlay() && !frame.hdr_composition_draws().is_empty() {
-                flags |= u16::from(OVERLAY);
+            for &draw in frame.hdr_composition_draws() {
+                if draw.is_hdr_overlay() && lighting.shows_overlay() {
+                    flags |= u16::from(OVERLAY);
+                } else if world_layer(draw, lighting) {
+                    flags |= u16::from(WORLD_LAYERS);
+                }
             }
             return Self(flags);
         }
@@ -84,6 +88,10 @@ impl LightingInputs {
         self.includes(OVERLAY)
     }
 
+    pub(super) fn has_world_layers(self) -> bool {
+        self.includes(WORLD_LAYERS)
+    }
+
     pub(super) fn streams_velocity(self) -> bool {
         self.includes(STREAM_VELOCITY)
     }
@@ -107,7 +115,10 @@ impl LightingInputs {
 
     pub(super) fn indexed_key(self) -> usize {
         debug_assert_eq!(
-            self.0 & !u16::from(WRITE_INDEXED_HISTORY | OVERLAY | FLAT | STREAM_VELOCITY),
+            self.0
+                & !u16::from(
+                    WRITE_INDEXED_HISTORY | OVERLAY | WORLD_LAYERS | FLAT | STREAM_VELOCITY
+                ),
             UNIFORMS
         );
         usize::from(self.includes(WRITE_INDEXED_HISTORY)) + 2 * usize::from(self.includes(OVERLAY))

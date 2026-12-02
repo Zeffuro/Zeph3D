@@ -12,11 +12,14 @@ pub(super) fn required(frame: Frame<'_>) -> bool {
     if frame.clear[3] != 1.0 {
         return true;
     }
-    if let Some(visibility) = frame.visibility {
-        return visibility.has_nonopaque();
+    if frame
+        .visibility
+        .is_some_and(|visibility| visibility.has_nonopaque())
+    {
+        return true;
     }
     frame
-        .draws
+        .stream_draws()
         .iter()
         .filter(|draw| draw.raster_texture().is_none() && !draw.is_particle())
         .any(|draw| {
@@ -148,6 +151,8 @@ mod tests {
             material_uvs: &[],
             draws: &[draw],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

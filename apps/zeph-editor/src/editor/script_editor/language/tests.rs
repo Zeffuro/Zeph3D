@@ -404,6 +404,9 @@ return update
 #[ignore = "requires a local luau-lsp executable"]
 fn docked_luau_language_completion_and_highlighting_replay() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let mut session = crate::editor::script_editor::tests::project(root.path())?
+        .editor
+        .session;
     let mut assets = AssetBrowser::new(root.path());
     let id = assets.create_script("test")?;
     let mut editor = ScriptEditor::default();
@@ -448,7 +451,7 @@ fn docked_luau_language_completion_and_highlighting_replay() -> Result<()> {
                     ui.memory_mut(|memory| memory.request_focus(id));
                     focus = false;
                 }
-                editor.show(ui, &mut assets, Some(root.path()));
+                editor.show(ui, &mut assets, Some(root.path()), &mut session);
             },
         )
     };
@@ -594,6 +597,9 @@ fn docked_luau_language_completion_and_highlighting_replay() -> Result<()> {
 fn docked_luau_automatic_identifier_completion_renders_an_inline_suffix_and_accepts_tab()
 -> Result<()> {
     let root = tempfile::tempdir()?;
+    let mut session = crate::editor::script_editor::tests::project(root.path())?
+        .editor
+        .session;
     let mut assets = AssetBrowser::new(root.path());
     let id = assets.create_script("test")?;
     let (path, _) = assets.read_script(&id)?;
@@ -631,7 +637,7 @@ fn docked_luau_automatic_identifier_completion_renders_an_inline_suffix_and_acce
                 ..Default::default()
             },
             |ui| {
-                editor.show(ui, &mut assets, Some(root.path()));
+                editor.show(ui, &mut assets, Some(root.path()), &mut session);
             },
         )
     };

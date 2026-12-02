@@ -109,12 +109,16 @@ fn textured_skin_keeps_primitive_ranges_and_every_uv_after_flat_expansion() -> R
     let image_path = directory.path().join("material.png");
     fs::write(&image_path, &image)?;
     let mut fixture = textured_fixture();
+    fixture.document["nodes"][3]["name"] = "Signal Arm".into();
     let gltf = fixture.write_gltf(directory.path())?;
     let id = AssetId::parse("animation/textured-skin")?;
     let bytes = animation::cook(&gltf, &id)?;
     assert_eq!(bytes, animation::cook(&gltf, &id)?);
     let external = Asset::decode(&bytes)?;
-    assert_eq!(external.schema_version, SkinAsset::SURFACES_SCHEMA_VERSION);
+    assert_eq!(
+        external.schema_version,
+        SkinAsset::JOINT_NAMES_SCHEMA_VERSION
+    );
     assert_eq!(external.dependencies.len(), 3);
     let dependency = external
         .dependencies
@@ -143,6 +147,7 @@ fn textured_skin_keeps_primitive_ranges_and_every_uv_after_flat_expansion() -> R
     assert_eq!(external.payload, bundled.payload);
 
     let skin = SkinAsset::decode(&external)?;
+    assert_eq!(skin.joint_name(2), Some("Signal Arm"));
     let surfaces = skin.surfaces().unwrap();
     let [panel, solid] = surfaces.primitives.as_slice() else {
         panic!("expected two skin primitives");

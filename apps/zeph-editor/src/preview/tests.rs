@@ -6,6 +6,7 @@ use zeph_render::settings::{SceneEffect, SettingsLayers, SettingsPatch};
 use zeph_rhi_wgpu::WgpuOffscreen;
 use zeph_ui::{Direction, menu::Command};
 
+mod button_appearance;
 mod indexed_lights;
 #[cfg(feature = "luau")]
 mod indexed_scripts;

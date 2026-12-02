@@ -97,3 +97,49 @@ fn placed_camera_authoring_aligns_to_the_view_and_keeps_its_lens() -> Result<()>
     assert_eq!(editor.session.manifest_json()?, before);
     Ok(())
 }
+
+#[test]
+fn placed_camera_preview_rebuilds_after_camera_and_layer_history() -> Result<()> {
+    use crate::editor::PreviewRestart;
+    use zeph_render::{CameraFollow, CameraMotion, CollisionLayer};
+
+    let mut editor = Editor::from_session(EditSession::read_manifest(SCENE)?, Path::new("."), None);
+    editor.create_entity_preset(Preset::Camera, None)?;
+    let id = editor.selected_placed_camera().unwrap().id.clone();
+    editor.restart_preview = None;
+    editor.apply_camera_settings(
+        Change::Motion(
+            id,
+            Some(CameraMotion::Follow(CameraFollow {
+                follow: Some("rig".into()),
+                ..CameraFollow::default()
+            })),
+        ),
+        "",
+    )?;
+    assert!(matches!(
+        editor.restart_preview,
+        Some(PreviewRestart::PreserveTick)
+    ));
+
+    for edit in [
+        EditCommand::SetCollisionLayers {
+            layers: vec![CollisionLayer {
+                id: zeph_asset::AssetId::parse("world/wall")?,
+                name: "Walls".into(),
+            }],
+        },
+        EditCommand::Undo {},
+        EditCommand::Redo {},
+        EditCommand::Undo {},
+        EditCommand::Undo {},
+    ] {
+        editor.restart_preview = None;
+        editor.apply_edit(edit)?;
+        assert!(matches!(
+            editor.restart_preview,
+            Some(PreviewRestart::PreserveTick)
+        ));
+    }
+    Ok(())
+}

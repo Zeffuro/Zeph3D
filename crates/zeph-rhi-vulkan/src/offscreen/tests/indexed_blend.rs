@@ -128,6 +128,8 @@ fn native_indexed_blend_orders_primitives_and_instances_across_aa_modes() -> Res
                 material_uvs: &[],
                 draws,
                 lighting,
+                project_surfaces: &[],
+                terrain: None,
                 radiance_2d: None,
                 visibility: Some(VisibilityFrame::with_mesh(view, &mesh, active)),
             };
@@ -355,6 +357,8 @@ fn native_weighted_indexed_blend_composites_intersections_per_sample() -> Result
                 material_uvs: &[],
                 draws: &draws,
                 lighting: hdr,
+                project_surfaces: &[],
+                terrain: None,
                 radiance_2d: None,
                 visibility: Some(
                     VisibilityFrame::with_mesh(view, mesh, instances).with_transparency(mode),

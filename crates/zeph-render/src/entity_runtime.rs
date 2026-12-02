@@ -13,16 +13,15 @@ use crate::{
     entity_scene::{EntityScene, EntityVisual},
     material_library::SurfaceMaterial,
     presenter::{EntitySkins, MeshSurfaces},
+    sprite_facing::SpritePlacement,
 };
 
 #[cfg(feature = "luau")]
 mod luau;
 #[cfg(feature = "wasm")]
 mod wasm;
-#[cfg(feature = "wasm")]
 mod wasm_schema;
 
-#[cfg(feature = "wasm")]
 pub use wasm_schema::{pack_rust_script_properties, rust_script_properties};
 
 pub(super) fn attach_runtime_components(
@@ -33,6 +32,26 @@ pub(super) fn attach_runtime_components(
 ) -> Result<()> {
     let mut installed = BTreeSet::new();
     let mut runtime_ids = None;
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    let targets = scene.script_reference_targets();
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    if !targets.is_empty() {
+        let by_name: HashMap<_, _> = ids.iter().map(|(id, name)| (name.as_str(), *id)).collect();
+        for entity in scene
+            .entities
+            .iter()
+            .filter(|e| targets.contains(e.id.as_str()))
+        {
+            for record in entity.components.game_components() {
+                crate::components::bind_game_script_fields(
+                    runtime,
+                    by_name[entity.id.as_str()],
+                    record,
+                )?;
+            }
+        }
+        runtime_ids = Some(by_name);
+    }
     #[cfg(feature = "luau")]
     let mut scripts = HashMap::new();
     #[cfg(feature = "wasm")]
@@ -93,6 +112,15 @@ pub(super) fn attach_runtime_components(
             attach().with_context(|| format!("Rust Script on {:?} ({source})", entity.id))?;
         }
     }
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    if let Some(ids) = runtime_ids
+        && !targets.is_empty()
+    {
+        let locked = scene.locked_reference_transforms()?;
+        runtime.bind_script_entity_references(|name| {
+            Some((*ids.get(name)?, !locked.contains(name)))
+        })?;
+    }
     Ok(())
 }
 
@@ -111,6 +139,25 @@ pub(super) fn spawn(
     let mut material_indices = HashMap::new();
     let mut skin_indices = HashMap::new();
     let mut visual_for = scene.visual_resolver();
+    let playing = !skins.is_authored();
+    let referenced = if playing {
+        scene.script_reference_targets()
+    } else {
+        HashSet::new()
+    };
+    let scripted_outline = |entity: &crate::Entity| {
+        playing
+            && (referenced.contains(entity.id.as_str())
+                || (cfg!(feature = "luau") && entity.components.active_luau().is_some())
+                || (cfg!(feature = "wasm") && entity.components.active_wasm().is_some()))
+    };
+    let hover = (!skins.is_authored() && scene.behavior_uses_visual_pointer())
+        || scene.entities.iter().any(|e| {
+            !hidden.contains(e.id.as_str())
+                && e.components
+                    .outline()
+                    .is_some_and(|o| (o.enabled && o.on_hover) || scripted_outline(e))
+        });
     let avatar = scene
         .character
         .as_ref()
@@ -124,11 +171,35 @@ pub(super) fn spawn(
         let visible = visual_for(entity).filter(|_| !hidden.contains(entity.id.as_str()));
         let visual = match visible {
             Some(EntityVisual::Cube) => Some(Visual::Cube),
+            Some(EntityVisual::Sprite {
+                texture,
+                size,
+                facing,
+            }) => {
+                let placement = SpritePlacement::new(*size, *facing, scene, index, &parents);
+                if let Some(animation) = entity.components.shared_sprite_animation() {
+                    let machine = project.animation_machine(entity)?;
+                    let dimensions = project
+                        .texture_dimensions(texture)
+                        .with_context(|| format!("missing sprite animation texture {texture}"))?;
+                    Some(surfaces.register_animated_sprite(
+                        texture.clone(),
+                        placement,
+                        animation,
+                        machine.as_deref(),
+                        dimensions,
+                        (!skins.is_authored()).then_some(entity.id.as_str()),
+                    )?)
+                } else {
+                    Some(surfaces.register_sprite(texture.clone(), placement))
+                }
+            }
             Some(EntityVisual::Skinned {
                 asset,
                 playback,
                 markers,
             }) => {
+                let machine = project.animation_machine(entity)?;
                 let prepared = match skin_indices.entry(asset) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
@@ -138,7 +209,7 @@ pub(super) fn spawn(
                         *entry.insert(skins.prepare(Arc::clone(asset), style, surfaces))
                     }
                 };
-                Some(skins.bind(prepared, *playback, markers, &entity.id))
+                Some(skins.bind(prepared, *playback, markers, &entity.id, machine.as_deref())?)
             }
             Some(EntityVisual::Mesh { asset, material }) => {
                 let mesh = project
@@ -186,6 +257,30 @@ pub(super) fn spawn(
             None => None,
         };
         let id = runtime.spawn(parent, entity.transform.local(), None, visual)?;
+        if hover && let Some(Visual::Sprite(slot)) = visual {
+            surfaces.register_hover_sprite(project, id, slot)?;
+        }
+        if visual.is_some()
+            && let Some(binding) = entity.components.project_shader()
+        {
+            surfaces.project_shaders.register(id, binding);
+        }
+        let scripted = scripted_outline(entity);
+        if let Some(visual) = visual
+            && let Some(outline) = entity.components.outline()
+            && (outline.enabled || scripted)
+            && entity.components.foliage_wind().is_none()
+            && entity.components.foliage_density().is_none()
+            && match visual {
+                Visual::SkinnedEntity(slot) => skins.prepare_outline(slot),
+                _ => true,
+            }
+        {
+            let supported = surfaces.register_outline(project, id, visual, outline, scripted);
+            if supported && scripted {
+                runtime.bind_script_outline(id, outline)?;
+            }
+        }
         let offset = Vec3::from_array(entity.components.visual_offset());
         if visual.is_some() && offset != Vec3::ZERO {
             runtime.set_visual_offset(id, offset)?;

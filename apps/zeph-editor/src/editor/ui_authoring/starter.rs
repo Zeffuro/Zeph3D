@@ -337,6 +337,10 @@ impl Editor {
             project.scene_index(Some(target))?;
             start_action(target)?;
         }
+        self.prepare_runtime_ui_font(font)
+    }
+
+    pub(in crate::editor) fn prepare_runtime_ui_font(&mut self, font: &AssetId) -> Result<()> {
         let root = self
             .document
             .as_ref()

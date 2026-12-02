@@ -372,6 +372,32 @@ impl crate::Project {
             .filter_map(|id| self.runtime_ui(id))
             .flat_map(Document::image_textures)
     }
+
+    pub fn button_sound_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.runtime_ui_asset_ids()
+            .filter_map(|id| self.runtime_ui(id))
+            .flat_map(Document::button_sound_ids)
+    }
+
+    pub fn button_sound_path(&self, id: &AssetId) -> Option<&Path> {
+        self.button_sound_paths.get(id).map(PathBuf::as_path)
+    }
+}
+
+pub(crate) fn load_button_sound_paths<'a>(
+    assets: &RuntimeAssetDir,
+    ids: impl Iterator<Item = &'a AssetId>,
+) -> Result<std::collections::HashMap<AssetId, PathBuf>> {
+    let mut paths = std::collections::HashMap::new();
+    for id in ids {
+        if !paths.contains_key(id) {
+            let path = assets
+                .load_audio_cue_path(id)
+                .with_context(|| format!("button sound {id}"))?;
+            paths.insert(id.clone(), path);
+        }
+    }
+    Ok(paths)
 }
 
 pub(super) fn validate_menu_actions(

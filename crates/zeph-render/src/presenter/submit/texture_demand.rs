@@ -24,6 +24,9 @@ impl SceneRenderer {
         project: &'a Project,
     ) -> Option<HashSet<&'a AssetId>> {
         let batch = self.authored_indexed.as_ref()?;
+        if batch.has_skins() {
+            return None;
+        }
         let lighting = self.lighting.as_ref()?;
         let scene = &project.scenes[self.scene];
         if scene.hdr()?.radiance_cascades.is_some() {
@@ -33,8 +36,20 @@ impl SceneRenderer {
             .texture_id()
             .into_iter()
             .chain(scene.environment_asset())
+            .chain(
+                self.terrain
+                    .iter()
+                    .filter_map(crate::terrain::TerrainMesh::surface)
+                    .flat_map(crate::terrain::TerrainSurface::texture_ids),
+            )
             .chain(self.runtime_ui.iter().flat_map(|ui| ui.image_textures()))
             .chain(self.decals.iter().flat_map(|decals| decals.textures()))
+            .chain(
+                self.surfaces
+                    .sprites
+                    .iter()
+                    .flat_map(|sprite| sprite.texture_ids()),
+            )
             .chain(
                 lighting
                     .material_mesh

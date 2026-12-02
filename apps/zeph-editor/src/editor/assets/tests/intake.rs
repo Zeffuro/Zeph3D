@@ -1,8 +1,12 @@
-use super::{asset_fixture, inspect, put, settle, wait_for_job_progress};
+use super::{asset_fixture, inspect, put, settle, settle_using, wait_for_job_progress};
 use crate::editor::assets::{
     AssetBrowser, BrowserKind, ImportDestination, ImportPlacement, ReimportRequest, browse::Area,
+    intake, jobs::JobProgress, source,
 };
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use eframe::egui;
@@ -119,6 +123,7 @@ fn failed_viewport_intake_reports_once_without_a_placement() -> Result<()> {
             wayland_generation: None,
             destination: ImportDestination::Model {
                 point: [1.0, 2.0, 3.0],
+                on_ground: false,
             },
         },
     )?;
@@ -347,28 +352,172 @@ fn asset_intake_cooks_external_model_and_reimports_managed_dependencies() -> Res
     let mesh = Mesh::decode(&asset)?;
     assert_eq!(mesh.shared_texture_dependencies().len(), 1);
 
+    let modified = fs::metadata(&output)?.modified()?;
     browser.start_intake(paths, Some(cooker.clone()))?;
     settle(&mut browser);
+    let data = inspect(&browser);
+    assert_eq!(data["outcome"]["message"]["imported"], json!([]));
     assert_eq!(
-        inspect(&browser)["outcome"]["message"]["imported"],
-        json!([])
+        data["outcome"]["message"]["reused"],
+        json!([sign, expected])
     );
+    let errors = data["outcome"]["message"]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{data:#}");
+    assert!(errors[0].as_str().unwrap().contains("corrupt.png"));
     assert_eq!(fs::read(&output)?, raw);
+    assert_eq!(fs::metadata(&output)?.modified()?, modified);
     assert_eq!(fs::read(bundle.join("Painted Panel.gltf"))?, document);
 
     let mut changed_buffer = BUFFER.to_vec();
     changed_buffer.push(0);
     let relative = "source/imported/mesh/painted-panel/buffers/model data.bin";
     put(root.path(), relative, &changed_buffer)?;
+    let manifest = put(
+        root.path(),
+        "project.json",
+        &serde_json::to_vec(&json!({
+            "version": 1, "title": "Reimport", "default_scene": "room",
+            "scenes": [{"id":"room", "title":"Room","background":[0,0,0],
+                "geometry":{"type":"entities","entities":[]}}]
+        }))?,
+    )?;
+    let mut session = zeph_render::editing::EditSession::load_manifest(&manifest)?;
     browser.start_reimport(ReimportRequest {
         source: relative.into(),
         cooker: Some(cooker),
     })?;
-    settle(&mut browser);
+    settle_using(&mut browser, |browser| {
+        browser.poll_with_session(&mut session)
+    });
     let data = inspect(&browser);
     assert_eq!(data["outcome"]["state"], "reimported", "{data:#}");
     assert_eq!(data["selected"]["row"]["id"], json!(expected));
     assert_eq!(data["selected"]["row"]["problems"], 0);
     assert_ne!(fs::read(&output)?, raw);
+    Ok(())
+}
+
+#[test]
+fn asset_intake_distinguishes_same_named_gl_tf_bundles_and_reuses_for_placement() -> Result<()> {
+    let Some(cooker) = std::env::var_os("ZEPH_TEST_COOKER").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let (_fixture, root) = asset_fixture()?;
+    let external = tempdir()?;
+    let buffer_name = format!("buffers/{}.bin", "sidecar".repeat(16));
+    let mut document: Value = serde_json::from_slice(SWATCH)?;
+    document["buffers"][0]["uri"] = json!(buffer_name);
+    let document = serde_json::to_vec(&document)?;
+    let mut paths = Vec::new();
+    let mut buffers = Vec::new();
+    for (index, red) in [0.125_f32, 0.25, 0.5, 0.75].into_iter().enumerate() {
+        let directory = external.path().join(index.to_string());
+        paths.push(put(&directory, "Panel.gltf", &document)?);
+        let mut buffer = BUFFER.to_vec();
+        buffer[3872..3876].copy_from_slice(&red.to_le_bytes());
+        put(&directory, &buffer_name, &buffer)?;
+        buffers.push(buffer);
+    }
+    let ids = ["mesh/panel", "mesh/panel-2", "mesh/panel-3", "mesh/panel-5"]
+        .map(|id| AssetId::parse(id).unwrap());
+    let cooked = |id: &AssetId| root.path().join("assets").join(id.relative_path());
+    let bundle = |id: &AssetId| root.path().join("source/imported").join(id.as_str());
+    let mut browser = AssetBrowser::new(root.path());
+    settle(&mut browser);
+    browser.start_intake(paths[..2].to_vec(), Some(cooker.clone()))?;
+    settle(&mut browser);
+    let data = inspect(&browser);
+    assert_eq!(data["outcome"]["message"]["errors"], json!([]), "{data:#}");
+    assert_eq!(data["outcome"]["message"]["imported"], json!(ids[..2]));
+    assert!(data["outcome"]["message"].get("reused").is_none());
+    let first = fs::read(cooked(&ids[0]))?;
+    let second = fs::read(cooked(&ids[1]))?;
+    let second_modified = fs::metadata(cooked(&ids[1]))?.modified()?;
+
+    let project = root.path().join("project.json");
+    browser.queue_intake(
+        vec![paths[1].clone()],
+        Some(root.path().join("missing-cooker.exe")),
+        Some(ImportPlacement {
+            document: project.clone(),
+            scene: "main".into(),
+            revision: 7,
+            wayland_generation: None,
+            destination: ImportDestination::Model {
+                point: [1.0, 2.0, 3.0],
+                on_ground: true,
+            },
+        }),
+    )?;
+    settle(&mut browser);
+    let data = inspect(&browser);
+    assert_eq!(data["outcome"]["message"]["errors"], json!([]), "{data:#}");
+    assert_eq!(data["outcome"]["message"]["imported"], json!([]));
+    assert_eq!(data["outcome"]["message"]["reused"], json!([ids[1]]));
+    let (target, asset) = browser
+        .take_imported_placement()
+        .expect("placement result")
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(target.document, project);
+    assert_eq!(target.revision, 7);
+    assert_eq!(asset.id, ids[1]);
+    assert_eq!(asset.kind, BrowserKind::Mesh);
+    assert_eq!(asset.project_root, root.path());
+    assert!(browser.take_imported_placement().is_none());
+    assert!(!cooked(&ids[2]).exists());
+
+    let orphan = put(
+        root.path(),
+        "source/imported/mesh/panel-4/keep.txt",
+        b"existing source bundle",
+    )?;
+    browser.start_intake(paths[2..].to_vec(), Some(cooker))?;
+    settle(&mut browser);
+    let data = inspect(&browser);
+    assert_eq!(data["outcome"]["message"]["errors"], json!([]), "{data:#}");
+    assert_eq!(data["outcome"]["message"]["imported"], json!(ids[2..]));
+    assert_eq!(fs::read(orphan)?, b"existing source bundle");
+    assert!(!cooked(&AssetId::parse("mesh/panel-4")?).exists());
+    assert_eq!(fs::read(cooked(&ids[0]))?, first);
+    assert_eq!(fs::read(cooked(&ids[1]))?, second);
+    assert_eq!(fs::metadata(cooked(&ids[1]))?.modified()?, second_modified);
+    for (id, buffer) in ids.iter().zip(buffers) {
+        assert_eq!(fs::read(bundle(id).join("Panel.gltf"))?, document);
+        assert_eq!(fs::read(bundle(id).join(&buffer_name))?, buffer);
+        Mesh::decode(&Asset::decode(&fs::read(cooked(id))?)?)?;
+    }
+    assert!(
+        source::input_path_id(&Path::new("source/imported/mesh/panel-2").join(&buffer_name))
+            .is_err()
+    );
+    fs::rename(cooked(&ids[0]), root.path().join("original.zasset"))?;
+    fs::rename(bundle(&ids[0]), root.path().join("original-sources"))?;
+    fs::rename(bundle(&ids[1]), root.path().join("second-sources"))?;
+    let relocated = root.path().join("assets/relocated/second.zasset");
+    fs::create_dir(relocated.parent().unwrap())?;
+    fs::rename(cooked(&ids[1]), &relocated)?;
+    browser.start_intake(
+        vec![paths[1].clone()],
+        Some(root.path().join("missing-cooker.exe")),
+    )?;
+    settle(&mut browser);
+    let data = inspect(&browser);
+    assert_eq!(data["outcome"]["message"]["errors"], json!([]), "{data:#}");
+    assert_eq!(data["outcome"]["message"]["imported"], json!([]));
+    assert_eq!(data["outcome"]["message"]["reused"], json!([ids[1]]));
+    assert_eq!(data["selected"]["row"]["id"], json!(ids[1]));
+    assert_eq!(fs::read(&relocated)?, second);
+    assert!(!cooked(&ids[0]).exists());
+
+    let staged = intake::stage(
+        root.path(),
+        vec![paths[1].clone()],
+        Some(root.path().join("missing-cooker.exe")),
+        &JobProgress::default(),
+    )?;
+    fs::copy(&relocated, cooked(&ids[1]))?;
+    let rejected = staged.install();
+    assert!(rejected.reused.is_empty());
+    assert!(rejected.errors[0].contains("changed during import"));
     Ok(())
 }

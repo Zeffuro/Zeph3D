@@ -111,8 +111,10 @@ impl Temporal {
                 _ => None,
             });
         let pose = HdrPose::new(frame, clip, prior.map(|(_, pose)| pose));
-        let previous = prior.filter(|(_, old)| {
+        let terrain = self.terrain_appearance(frame);
+        let previous = prior.filter(|(sample, old)| {
             continuous
+                && sample.terrain == terrain
                 && pose.environment == old.environment
                 && (visualize_motion || pose.same_radiance(old))
                 && match reprojection {
@@ -318,6 +320,7 @@ impl Temporal {
             jitter,
             samples,
             visualize_motion,
+            terrain,
             geometry: Geometry::Hdr {
                 pose: Box::new(pose),
                 reprojection,
@@ -520,7 +523,7 @@ pub(super) fn jitter_world_layers<'a>(
     scratch: &'a mut Vec<Vertex>,
 ) -> Frame<'a> {
     let mut draws = frame
-        .draws
+        .hdr_composition_draws()
         .iter()
         .filter(|draw| {
             draw.is_hdr_world_guide() || draw.is_particle() || draw.hdr_world_sprite().is_some()

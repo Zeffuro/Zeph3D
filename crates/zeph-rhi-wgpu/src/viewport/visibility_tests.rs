@@ -28,6 +28,8 @@ fn viewport_samples_indirect_frustum_survivors_with_or_without_timestamps() -> R
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: Some(VisibilityFrame::new(view, instances)),
     };

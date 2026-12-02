@@ -46,6 +46,9 @@ pub(super) fn run(args: &Args, project: &Project, directory: &Path) -> Result<()
     for tick in 0..count {
         let time = fixed_time(u64::from(tick));
         let camera = path.pose(tick);
+        if tick != 0 && scene.has_fixed_actor_input() {
+            scene.apply_input(&Default::default())?;
+        }
         scene.advance_simulation(time)?;
         let pixels = if let Some(history) = &mut temporal {
             let mut draw = |read| {

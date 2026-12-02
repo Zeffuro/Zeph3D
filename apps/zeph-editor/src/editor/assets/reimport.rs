@@ -5,7 +5,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use zeph_asset::{Asset, AssetId, ContentHash, CookedAssetDir, DependencyKind, Mesh, read_file};
+use zeph_asset::{
+    Asset, AssetId, AssetKind, ContentHash, CookedAssetDir, DependencyKind, Mesh, Texture,
+    read_file,
+};
+use zeph_render::editing::EditSession;
 
 use super::{
     BrowserKind, ImportRequest, import,
@@ -18,7 +22,10 @@ use super::{
 mod batch;
 mod tree;
 
-pub(super) use batch::{ChangedPlan, plan_changed, stage_changed};
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod tests;
+
+pub(super) use batch::{ChangedPlan, SourceReview, review_sources, stage_changed};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +97,7 @@ pub(super) struct StagedReimport {
     tree: tree::StagedTree,
     inputs: BTreeMap<PathBuf, ContentHash>,
     original: BTreeMap<PathBuf, ContentHash>,
+    textures: BTreeMap<AssetId, Texture>,
     report: ReimportReport,
 }
 
@@ -104,6 +112,10 @@ pub(super) struct ReimportReport {
 }
 
 impl StagedReimport {
+    pub fn validate_terrain(&self, session: &mut EditSession) -> Result<()> {
+        session.validate_staged_terrain_textures(&self.textures)
+    }
+
     pub fn install(mut self) -> Result<ReimportReport> {
         let progress = JobProgress::default();
         for (path, expected) in &self.inputs {
@@ -142,6 +154,9 @@ pub(super) fn stage(
     let source_row = index
         .find(&request.source)
         .context("Source is missing from the asset index")?;
+    if let Some(error) = &index.files[source_row].error {
+        anyhow::bail!("Cannot reimport {}: {error}", request.source.display());
+    }
     ensure!(
         index.files[source_row].hash == Some(selected_hash),
         "Source changed while finding dependents. Retry."
@@ -266,13 +281,18 @@ fn stage_candidates(
     let staged_root = tree.assets();
     let directory = CookedAssetDir::open(&staged_root)?;
     let mut assets = BTreeMap::new();
+    let mut textures = BTreeMap::new();
     let mut validated_dependencies = BTreeMap::new();
     for (id, relative, cook) in staged {
         progress.check()?;
         let path = staged_root.join(relative);
         cook.stage_replacement(&directory, &path, &mut validated_dependencies)?;
         let bytes = read_file(&path)?;
-        assets.insert(id, Asset::decode(&bytes)?.hash);
+        let asset = Asset::decode(&bytes)?;
+        if asset.kind == AssetKind::Texture {
+            textures.insert(id.clone(), Texture::decode(&asset)?);
+        }
+        assets.insert(id, asset.hash);
     }
     let directory = CookedAssetDir::open(&staged_root)?;
     for file in &index.files {
@@ -331,6 +351,7 @@ fn stage_candidates(
         tree,
         inputs,
         original,
+        textures,
         report: ReimportReport {
             source,
             sources,

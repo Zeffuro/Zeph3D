@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, File, Metadata},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use zeph_asset::{
     Asset, AssetId, AssetKind, ContentHash, CookedAssetDir, DependencyKind, EnvironmentMap,
-    FontAsset, MAX_FILE_BYTES, Mesh, MeshMaterials, RuntimeAssetDir, SkinAsset, Texture, open_wave,
-    read_file, runtime_relative_path,
+    FontAsset, MAX_FILE_BYTES, Mesh, MeshMaterials, RuntimeAssetDir, SkinAsset, Texture,
+    open_cue_wave, open_wave, read_file, runtime_relative_path,
 };
 use zeph_fs::install_directory as install;
 use zeph_render::{Project, project_manifest_path, read_runtime_ui_asset_in};
@@ -216,9 +216,18 @@ pub fn execute_with_nvidia(
     }
     let cooked_assets = CookedAssetDir::open(&project.join(ASSETS))?;
     let runtime_assets = RuntimeAssetDir::open(&project.join(ASSETS))?;
-    export_audio(&runtime_assets, &mut stage, plan.audio_asset_ids())?;
     export_scripts(&runtime_assets, &mut stage, plan.script_asset_ids())?;
     export_plugins(&runtime_assets, &mut stage, plan.plugin_asset_ids())?;
+    for id in plan
+        .project_shader_ids()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        stage.poll()?;
+        let source = zeph_render::project_shaders::read_source(&runtime_assets, id)?;
+        let relative = Path::new(ASSETS).join(runtime_relative_path(id)?);
+        zeph_render::project_shaders::validate_source(&relative, &source)?;
+        stage.copy(&relative, source.as_bytes())?;
+    }
     for id in plan.runtime_ui_source_ids() {
         stage.poll()?;
         let relative = Path::new(ASSETS).join(runtime_relative_path(id)?);
@@ -231,6 +240,13 @@ pub fn execute_with_nvidia(
         let staged_assets = RuntimeAssetDir::open(&stage.root.join(ASSETS))?;
         plan.load_runtime_ui_sources(&staged_assets)?;
     }
+    let streams: BTreeSet<_> = plan.audio_asset_ids().collect();
+    export_audio(&runtime_assets, &mut stage, streams.iter().copied(), false)?;
+    let cues: BTreeSet<_> = plan
+        .button_sound_asset_ids()
+        .filter(|id| !streams.contains(id))
+        .collect();
+    export_audio(&runtime_assets, &mut stage, cues.into_iter(), true)?;
     export_assets(&cooked_assets, &mut stage, plan.cooked_asset_ids())?;
     stage.copy(
         Path::new("Font Notices.txt"),
@@ -527,6 +543,7 @@ fn export_audio<'a>(
     assets: &RuntimeAssetDir,
     stage: &mut Stage<'_>,
     ids: impl Iterator<Item = &'a AssetId>,
+    cue: bool,
 ) -> Result<()> {
     for id in ids {
         stage.poll()?;
@@ -541,8 +558,12 @@ fn export_audio<'a>(
                 error
             }
         })?;
-        let (wave, size) =
-            open_wave(&source).with_context(|| format!("validate audio asset {id}"))?;
+        let (wave, size) = if cue {
+            open_cue_wave(&source)
+        } else {
+            open_wave(&source)
+        }
+        .with_context(|| format!("validate audio asset {id}"))?;
         let copied = stage
             .copy(&relative, wave.take(size))
             .with_context(|| format!("stage audio asset {id}"))?;

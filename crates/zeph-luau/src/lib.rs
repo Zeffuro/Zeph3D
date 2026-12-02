@@ -1,9 +1,16 @@
 pub mod authoring;
 mod batch;
+#[cfg(test)]
+mod declared_property_tests;
+mod entity_properties;
+#[cfg(test)]
+mod entity_reference_tests;
+mod entity_references;
 mod gameplay;
 mod gameplay_camera;
 mod gameplay_catalog;
 mod gameplay_items;
+mod gameplay_outline;
 
 pub use gameplay::{GameplayExtensions, GameplayInput, GameplayWrites, TriggerEvent};
 pub use gameplay_camera::{CameraCommand, CameraInput};
@@ -22,6 +29,7 @@ use mlua::{
     chunk::{ChunkMode, Compiler},
 };
 use zeph_gameplay::GameplayCatalog;
+use zeph_gameplay::properties::ReferenceFrame;
 
 pub const MAX_ACTORS: usize = 256;
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
@@ -58,16 +66,8 @@ pub struct Command {
     pub position: [f32; 3],
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum PropertyValue {
-    Number(f32),
-    Bool(bool),
-    Integer(i32),
-    String(String),
-    Vector3([f32; 3]),
-    Entity(Option<String>),
-    Asset(Option<String>),
-}
+pub use zeph_gameplay::script_properties::Value as PropertyValue;
+use zeph_gameplay::script_properties::{Instance as DeclaredProperties, ValueRef};
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -101,8 +101,10 @@ impl std::error::Error for Error {}
 
 pub struct Script {
     update: Function,
+    uses_property_handles: bool,
     actor_fields: Table,
     properties: Option<Table>,
+    declared_revision: Option<usize>,
     gameplay_item_snapshots: gameplay::ItemSnapshots,
     gameplay_catalog_snapshot: gameplay_catalog::CatalogSnapshot,
     lua: Lua,
@@ -125,6 +127,25 @@ impl Script {
         caps: Capabilities,
         properties: Option<&[(String, PropertyValue)]>,
     ) -> Result<Self, Error> {
+        Self::new_inner(name, source, caps, properties, None)
+    }
+
+    pub fn new_with_declared_properties(
+        name: &str,
+        source: &str,
+        caps: Capabilities,
+        declared: Option<DeclaredProperties>,
+    ) -> Result<Self, Error> {
+        Self::new_inner(name, source, caps, None, declared)
+    }
+
+    fn new_inner(
+        name: &str,
+        source: &str,
+        caps: Capabilities,
+        properties: Option<&[(String, PropertyValue)]>,
+        declared: Option<DeclaredProperties>,
+    ) -> Result<Self, Error> {
         if source.trim().is_empty() || source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
             return Err(Error::InvalidSource);
         }
@@ -132,8 +153,11 @@ impl Script {
             .map_err(|error| vm_error("initialize", error))?;
         lua.set_memory_limit(MEMORY_LIMIT)
             .map_err(|error| vm_error("set memory limit", error))?;
-        let environment =
-            allowed_environment(&lua).map_err(|error| vm_error("set globals", error))?;
+        let has_declarations = declared
+            .as_ref()
+            .is_some_and(|instance| instance.fields().len() != 0);
+        let environment = allowed_environment(&lua, declared.as_ref().filter(|_| has_declarations))
+            .map_err(|error| vm_error("set globals", error))?;
         lua.sandbox(true)
             .map_err(|error| vm_error("sandbox", error))?;
         lua.set_compiler(Compiler::new().set_optimization_level(2));
@@ -142,9 +166,21 @@ impl Script {
 
         let actor_fields =
             actor_fields(&lua).map_err(|error| vm_error("set actor fields", error))?;
-        let properties = properties
-            .map(|values| property_table(&lua, values))
-            .transpose()?;
+        let properties = if let Some(instance) = &declared {
+            Some(property_table(&lua, instance.fields())?)
+        } else {
+            properties
+                .map(|values| {
+                    property_table(
+                        &lua,
+                        values
+                            .iter()
+                            .map(|(name, value)| (name.as_str(), value.as_ref())),
+                    )
+                })
+                .transpose()?
+        };
+        entity_properties::bind_declared(&lua, declared.filter(|_| has_declarations));
         let remaining = Arc::new(AtomicU32::new(INTERRUPT_LIMIT));
         let budget = remaining.clone();
         lua.set_interrupt(move |_| {
@@ -165,10 +201,13 @@ impl Script {
         let update = program
             .call::<Function>(())
             .map_err(|error| vm_error("initialize script", error))?;
+        let (uses_property_handles, declared_revision) = entity_properties::finish_binding(&lua);
         Ok(Self {
             update,
+            uses_property_handles,
             actor_fields,
             properties,
+            declared_revision,
             gameplay_item_snapshots: gameplay::ItemSnapshots::default(),
             gameplay_catalog_snapshot: gameplay_catalog::CatalogSnapshot::default(),
             lua,
@@ -178,6 +217,21 @@ impl Script {
             moved: HashSet::with_capacity(MAX_ACTORS),
             commands: Vec::with_capacity(MAX_ACTORS),
         })
+    }
+
+    pub fn uses_entity_properties(&self) -> bool {
+        self.uses_property_handles
+    }
+
+    pub fn finish_declared_properties(&mut self, commit: bool) {
+        if self.declared_revision.is_some() {
+            entity_properties::complete_declared(&self.lua, commit);
+        }
+    }
+
+    /// Supply reference snapshots before a tick and inspect staged edits after it succeeds.
+    pub fn with_entity_references<R>(&mut self, f: impl FnOnce(&mut ReferenceFrame) -> R) -> R {
+        entity_properties::with_references(&self.lua, f)
     }
 
     pub fn step(&mut self, tick: u64, actors: &[Actor]) -> Result<&[Command], Error> {
@@ -280,7 +334,43 @@ impl Script {
             self.caps.read_positions,
         )
         .map_err(|error| vm_error("build snapshot", error))?;
-        let (output, writes) = if let (Some(speed), Some(context)) = (speed, &gameplay) {
+        if let Some(revision) = &mut self.declared_revision {
+            entity_properties::refresh_declared(
+                &self.lua,
+                self.properties.as_ref().expect("declared property table"),
+                revision,
+            )
+            .map_err(|error| vm_error("refresh properties", error))?;
+        }
+        let uses_runtime_properties =
+            self.uses_property_handles || self.declared_revision.is_some();
+        if uses_runtime_properties {
+            entity_properties::begin(&self.lua, extensions.entity);
+        }
+        let result = self.call_update(
+            tick,
+            input,
+            speed,
+            gameplay.as_ref(),
+            &extensions,
+            uses_runtime_properties,
+        );
+        if result.is_err() && uses_runtime_properties {
+            entity_properties::complete_declared(&self.lua, false);
+        }
+        result.map(|writes| (&self.commands[..], writes))
+    }
+
+    fn call_update(
+        &mut self,
+        tick: u64,
+        input: Table,
+        speed: Option<f32>,
+        gameplay: Option<&GameplayInput<'_>>,
+        extensions: &GameplayExtensions<'_>,
+        uses_runtime_properties: bool,
+    ) -> Result<GameplayWrites, Error> {
+        let (output, mut writes) = if let (Some(speed), Some(context)) = (speed, gameplay) {
             let catalog = self
                 .gameplay_catalog_snapshot
                 .table(&self.lua, extensions.catalog)
@@ -290,7 +380,7 @@ impl Script {
                 context,
                 &mut self.gameplay_item_snapshots,
                 catalog,
-                extensions.camera.as_ref(),
+                extensions,
             )
             .map_err(|error| vm_error("build gameplay snapshot", error))?;
             let (output, writes): (Value, Value) = self
@@ -303,10 +393,7 @@ impl Script {
                     snapshot,
                 ))
                 .map_err(|error| vm_error("update", error))?;
-            (
-                output,
-                gameplay::decode(writes, context, extensions.camera.as_ref())?,
-            )
+            (output, gameplay::decode(writes, context, extensions)?)
         } else {
             let output = match (speed, &self.properties) {
                 (Some(speed), Some(properties)) => {
@@ -328,52 +415,41 @@ impl Script {
             &mut self.moved,
             &mut self.commands,
         )?;
-        Ok((&self.commands, writes))
+        if uses_runtime_properties {
+            writes.entity = entity_properties::finish(
+                &self.lua,
+                !self.commands.is_empty(),
+                writes.outline.is_some(),
+            )?;
+        }
+        Ok(writes)
     }
 }
 
-fn property_table(lua: &Lua, values: &[(String, PropertyValue)]) -> Result<Table, Error> {
+fn property_table<'a>(
+    lua: &Lua,
+    values: impl ExactSizeIterator<Item = (&'a str, ValueRef<'a>)>,
+) -> Result<Table, Error> {
     let table = lua
         .create_table_with_capacity(0, values.len())
         .map_err(|error| vm_error("build properties", error))?;
     for (name, value) in values {
-        let value = match value {
-            PropertyValue::Number(number) if number.is_finite() => Value::Number((*number).into()),
-            PropertyValue::Number(_) => return Err(Error::InvalidPropertyNumber),
-            PropertyValue::Bool(value) => Value::Boolean(*value),
-            PropertyValue::Integer(value) => Value::Integer((*value).into()),
-            PropertyValue::String(value)
-            | PropertyValue::Entity(Some(value))
-            | PropertyValue::Asset(Some(value)) => Value::String(
-                lua.create_string(value)
-                    .map_err(|error| vm_error("set string property", error))?,
-            ),
-            PropertyValue::Entity(None) | PropertyValue::Asset(None) => Value::Nil,
-            PropertyValue::Vector3(value) => {
-                if !value.iter().all(|component| component.is_finite()) {
-                    return Err(Error::InvalidPropertyNumber);
-                }
-                let vector = lua
-                    .create_table_with_capacity(0, 3)
-                    .map_err(|error| vm_error("build vector property", error))?;
-                for (axis, component) in ["x", "y", "z"].into_iter().zip(value) {
-                    vector
-                        .raw_set(axis, *component)
-                        .map_err(|error| vm_error("set vector property", error))?;
-                }
-                vector.set_readonly(true);
-                Value::Table(vector)
-            }
-        };
+        if matches!(value, ValueRef::Number(number) if !number.is_finite())
+            || matches!(value, ValueRef::Vector3(vector) if !vector.into_iter().all(f32::is_finite))
+        {
+            return Err(Error::InvalidPropertyNumber);
+        }
+        let value = entity_properties::script_value(lua, value)
+            .map_err(|error| vm_error("set property", error))?;
         table
-            .raw_set(name.as_str(), value)
+            .raw_set(name, value)
             .map_err(|error| vm_error("set property", error))?;
     }
     table.set_readonly(true);
     Ok(table)
 }
 
-fn allowed_environment(lua: &Lua) -> mlua::Result<Table> {
+fn allowed_environment(lua: &Lua, declared: Option<&DeclaredProperties>) -> mlua::Result<Table> {
     let globals = lua.globals();
     let math: Table = globals.get("math")?;
     let allowed_math = lua.create_table_with_capacity(0, MATH.len())?;
@@ -381,11 +457,13 @@ fn allowed_environment(lua: &Lua) -> mlua::Result<Table> {
         allowed_math.raw_set(name, math.raw_get::<Value>(name)?)?;
     }
     allowed_math.set_readonly(true);
-    let env = lua.create_table_with_capacity(0, GLOBALS.len() + 1)?;
+    let env =
+        lua.create_table_with_capacity(0, GLOBALS.len() + 2 + usize::from(declared.is_some()))?;
     for &name in GLOBALS {
         env.raw_set(name, globals.get::<Value>(name)?)?;
     }
     env.raw_set("math", allowed_math)?;
+    entity_properties::install(lua, &env, declared)?;
     env.set_readonly(true);
     // Builtin fast calls must respect capabilities omitted from this environment.
     env.set_safeenv(false);

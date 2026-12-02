@@ -10,7 +10,7 @@ use crate::editor::{
     theme,
 };
 
-const SIZE: Vec2 = vec2(108.0, 112.0);
+const SIZE: Vec2 = vec2(108.0, 134.0);
 const MARGIN: f32 = 8.0;
 
 impl Editor {
@@ -66,7 +66,7 @@ impl Editor {
 }
 
 fn widget_bounds(scene: Rect) -> Option<Rect> {
-    (scene.width() >= SIZE.x + 2.0 * MARGIN && scene.height() >= SIZE.y + 2.0 * MARGIN)
+    (scene.width() >= SIZE.x + MARGIN && scene.height() >= SIZE.y + MARGIN)
         .then(|| Rect::from_min_size(scene.right_top() + vec2(-SIZE.x - MARGIN, MARGIN), SIZE))
 }
 
@@ -150,7 +150,7 @@ fn show(
             if ui
                 .put(
                     Rect::from_center_size(
-                        rect.center_bottom() - vec2(0.0, 12.0),
+                        rect.center_bottom() - vec2(0.0, 34.0),
                         vec2(100.0, 20.0),
                     ),
                     egui::Button::new(egui::RichText::new(current).small()),
@@ -159,6 +159,21 @@ fn show(
                 .clicked()
             {
                 action = Some(toggle);
+            }
+            if ui
+                .put(
+                    Rect::from_center_size(
+                        rect.center_bottom() - vec2(0.0, 12.0),
+                        vec2(100.0, 20.0),
+                    ),
+                    egui::Button::new(egui::RichText::new("Center on Origin").small()),
+                )
+                .on_hover_text(
+                    "Center the editor camera on (0, 0, 0) at the current angle and zoom.",
+                )
+                .clicked()
+            {
+                action = Some(CameraCommand::CenterOnOrigin);
             }
             (action, orbit)
         })

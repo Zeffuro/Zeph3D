@@ -34,6 +34,7 @@ const ASSET_KINDS: [ScriptAssetKind; 6] = [
 pub(super) struct Property {
     pub(super) name: String,
     pub(super) label: String,
+    description: String,
     pub(super) kind: PropertyKind,
     pub(super) asset_kind: ScriptAssetKind,
     pub(super) number: String,
@@ -49,6 +50,7 @@ impl Default for Property {
         Self {
             name: Default::default(),
             label: Default::default(),
+            description: Default::default(),
             kind: Number,
             asset_kind: ScriptAssetKind::Mesh,
             number: "1".into(),
@@ -71,6 +73,9 @@ impl Property {
         }
         if !self.label.trim().is_empty() {
             fields.insert("label".into(), json!(self.label.trim()));
+        }
+        if !self.description.trim().is_empty() {
+            fields.insert("description".into(), json!(self.description.trim()));
         }
         let default = match self.kind {
             Toggle => json!(self.enabled),
@@ -114,6 +119,13 @@ impl Property {
             .show(ui, |ui| {
                 field(ui, "Name", &mut self.name, "travel_rate", 32);
                 field(ui, "Label", &mut self.label, "Travel rate", 64);
+                field(
+                    ui,
+                    "Description",
+                    &mut self.description,
+                    "Shown on hover",
+                    512,
+                );
                 ui.label("Type");
                 egui::ComboBox::from_id_salt("property-type")
                     .selected_text(self.type_label())

@@ -5,15 +5,22 @@ use glam::Mat4;
 use zeph_asset::SkinAsset;
 use zeph_scene::Visual;
 
-use crate::{AnimationMarker, AnimationPlayback, ViewStyle, skinned::SkinSample};
+use crate::{
+    AnimationMarker, AnimationPlayback, ViewStyle,
+    animation_machine::{AnimationMachinePose, AnimationStateMachine},
+    animation_machine_runtime::{self, AnimationMachines, AnimationTarget},
+    character::CharacterScene,
+    skinned::SkinSample,
+};
 
 use super::{EntityEventTracks, MeshSurfaces, SkinDrawInput, SkinnedDraw};
 
 #[derive(Default)]
 pub(crate) struct EntitySkins {
     assets: Vec<PreparedSkin>,
-    bindings: Vec<(usize, AnimationPlayback)>,
+    bindings: Vec<SkinBinding>,
     authored: bool,
+    machines: AnimationMachines,
     pub(crate) events: EntityEventTracks,
 }
 
@@ -22,12 +29,27 @@ struct PreparedSkin {
     draw: SkinnedDraw,
 }
 
+struct SkinBinding {
+    asset: usize,
+    playback: AnimationPlayback,
+    entity: String,
+    machine: Option<AnimationMachinePose>,
+}
+
 impl EntitySkins {
+    pub(crate) fn indexed_vertex_count(asset: &SkinAsset) -> usize {
+        super::indexed::vertex_count(asset)
+    }
+
     pub(crate) fn new(authored: bool) -> Self {
         Self {
             authored,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn is_authored(&self) -> bool {
+        self.authored
     }
 
     pub(crate) fn prepare(
@@ -48,14 +70,50 @@ impl EntitySkins {
         playback: AnimationPlayback,
         markers: &[AnimationMarker],
         entity: &str,
-    ) -> Visual {
+        machine: Option<&AnimationStateMachine>,
+    ) -> Result<Visual> {
         let slot = self.bindings.len() as u32;
-        self.bindings.push((asset, playback));
+        let animator = machine
+            .map(|machine| animation_machine_runtime::resolve(&self.assets[asset].asset, machine))
+            .transpose()?;
+        self.bindings.push(SkinBinding {
+            asset,
+            playback,
+            entity: entity.to_owned(),
+            machine: animator.as_ref().map(|animator| animator.pose()),
+        });
+        if !self.authored
+            && let Some(animator) = animator
+        {
+            self.machines
+                .add(AnimationTarget::Skin(slot), entity, animator);
+        }
         if !self.authored && !markers.is_empty() {
             self.events
                 .add(slot, entity, &self.assets[asset].asset, playback, markers);
         }
-        Visual::SkinnedEntity(slot)
+        Ok(Visual::SkinnedEntity(slot))
+    }
+
+    pub(crate) fn take_machines(&mut self) -> AnimationMachines {
+        std::mem::take(&mut self.machines)
+    }
+
+    pub(crate) fn prepare_outline(&mut self, slot: u32) -> bool {
+        let binding = &self.bindings[slot as usize];
+        let prepared = &mut self.assets[binding.asset];
+        prepared.draw.prepare_outline(&prepared.asset)
+    }
+
+    pub(in crate::presenter) fn set_machine_pose(&mut self, slot: u32, pose: AnimationMachinePose) {
+        self.bindings[slot as usize].machine = Some(pose);
+    }
+
+    pub(in crate::presenter) fn machine_pose(&self, entity: &str) -> Option<AnimationMachinePose> {
+        self.bindings
+            .iter()
+            .find(|binding| binding.entity == entity)?
+            .machine
     }
 
     pub(in crate::presenter) fn sample(
@@ -64,22 +122,34 @@ impl EntitySkins {
         model: Mat4,
         sampled_seconds: f64,
         cursor_seconds: f64,
+        character: Option<&CharacterScene>,
     ) -> Result<SkinDrawInput<'_>> {
-        let &(asset, playback) = self
+        let binding = self
             .bindings
             .get(slot as usize)
             .context("missing entity animation binding")?;
-        let PreparedSkin { asset, draw } = &mut self.assets[asset];
+        let PreparedSkin { asset, draw } = &mut self.assets[binding.asset];
         // The authoring cursor can seek directly when its renderer is rebuilt.
         let seconds = if self.authored {
             cursor_seconds
         } else {
             sampled_seconds
         };
+        let correction = character.and_then(|character| character.foot_correction(&binding.entity));
+        let sample = match character.and_then(CharacterScene::locomotion_pose) {
+            Some((entity, pose)) if entity == binding.entity => {
+                SkinSample::Locomotion(pose, correction)
+            }
+            _ => binding
+                .machine
+                .map_or(SkinSample::Playback(binding.playback, seconds), |pose| {
+                    SkinSample::Machine(pose, correction)
+                }),
+        };
         Ok(SkinDrawInput {
             asset,
             draw,
-            sample: SkinSample::Playback(playback, seconds),
+            sample,
             model,
         })
     }
@@ -88,23 +158,158 @@ impl EntitySkins {
         let Visual::SkinnedEntity(slot) = visual else {
             return None;
         };
-        let &(asset, _) = self.bindings.get(slot as usize)?;
-        Some(&self.assets[asset].asset)
+        let binding = self.bindings.get(slot as usize)?;
+        Some(&self.assets[binding.asset].asset)
     }
 }
+
+#[cfg(test)]
+mod facing_tests;
 
 #[cfg(test)]
 mod tests {
     use std::{path::Path, time::Duration};
 
+    use glam::{Vec3, Vec4};
+    use zeph_asset::{AssetId, SkinPose};
+    use zeph_input::PlayerActions;
     use zeph_rhi::{Extent, TextureSlots};
 
-    use crate::{EntityVisual, MotionHistory, Project, SceneRenderer, SceneTextureCache};
+    use crate::{
+        EditorCamera, EntityVisual, HdrSettings, MotionHistory, Project, SceneRenderer,
+        SceneTextureCache, geometry::CUBE_VERTICES,
+    };
+
+    use super::*;
 
     const SIZE: Extent = Extent {
         width: 640,
         height: 400,
     };
+
+    #[test]
+    fn character_locomotion_submits_the_blended_skin_in_ldr_and_hdr() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+        let mut project = Project::read_with_assets(
+            &path,
+            br#"{"version":1,"title":"Locomotion","default_scene":"course","scenes":[
+                {"id":"course","title":"Course","background":[0,0,0],
+                 "geometry":{"type":"entities","entities":[
+                    {"id":"actor","name":"Actor","transform":{"translation":[0,0.02,0],
+                        "rotation_degrees":[0,90,0]}},
+                    {"id":"floor","name":"Floor","visual":{"type":"cube"},
+                     "transform":{"translation":[0,-0.25,0],"scale":[8,0.25,8]}},
+                    {"id":"other","name":"Other","transform":{"translation":[2,0,0]},
+                     "visual":{"type":"skinned","asset":"anim/gltf-signal-arm",
+                               "playback":{"clip":1,"speed":0}}},
+                    {"id":"body","name":"Body","parent":"actor",
+                     "visual":{"type":"skinned","asset":"anim/gltf-signal-arm",
+                               "playback":{"clip":1,"speed":0}}}],
+                 "character":{"actor":"actor","colliders":[{"entity":"floor"}],
+                  "locomotion":{"visual":"body","idle":"Wide Sweep","walk":"Counter Signal"}}}}
+            ]}"#
+            .as_slice(),
+        )?;
+        let asset_id = AssetId::parse("anim/gltf-signal-arm")?;
+        let walking: PlayerActions = serde_json::from_str(
+            r#"{"held":["move_forward"],"pressed":[],"released":[],
+                "strengths":[{"action":"move_forward","magnitude":32768}]}"#,
+        )?;
+        let standing = PlayerActions::default();
+        let time = |tick: u64| Duration::from_nanos((tick * 1_000_000_000).div_ceil(60));
+        let walk_tick = 19;
+
+        for hdr in [false, true] {
+            project.scenes[0].hdr = hdr.then(Box::<HdrSettings>::default);
+            let mut renderer = SceneRenderer::new(&project, 0)?;
+            let camera = EditorCamera::for_scene(&project.scenes[0]);
+            let mut history = MotionHistory::default();
+            let (frame, _) = renderer.frame_at_current_pose_with_motion(
+                &project,
+                SIZE,
+                time(0),
+                Some(&camera),
+                &mut history,
+            )?;
+            let start: Vec<_> = frame.projected_positions().collect();
+            history.commit();
+
+            for tick in 1..=walk_tick {
+                renderer.apply_input(if tick <= 15 { &standing } else { &walking })?;
+                renderer.advance_simulation(time(tick))?;
+            }
+            let (_, pose) = renderer
+                .character
+                .as_deref()
+                .unwrap()
+                .locomotion_pose()
+                .unwrap();
+            assert_eq!((pose.idle, pose.walk), (0, 1));
+            assert!(pose.idle_seconds > pose.walk_seconds && pose.walk_seconds > 0.0);
+            assert!(pose.walk_weight > 0.0 && pose.walk_weight < 1.0);
+
+            let (frame, motion) = renderer.frame_at_current_pose_with_motion(
+                &project,
+                SIZE,
+                time(walk_tick),
+                Some(&camera),
+                &mut history,
+            )?;
+            let rendered: Vec<_> = frame.projected_positions().collect();
+            let motion = motion.context("missing skin motion frame")?;
+            assert!(motion.continuous);
+            let vertices = motion.hdr.map_or(motion.vertices, |hdr| hdr.flat);
+
+            let asset = project.animation_asset(&asset_id).unwrap();
+            let body_start = CUBE_VERTICES + asset.indices().len();
+            assert_eq!(rendered.len(), body_start + asset.indices().len());
+            assert_eq!(rendered[..body_start], start[..body_start]);
+            assert_ne!(rendered[body_start..], start[body_start..]);
+            for (vertex, previous) in vertices[body_start..].iter().zip(&start[body_start..]) {
+                assert_eq!(vertex.history_valid, 1);
+                assert_eq!(vertex.previous_clip, *previous);
+            }
+
+            let authored = renderer.authored_geometry.as_ref().unwrap();
+            let actor = authored
+                .entities()
+                .find_map(|(id, name)| (name == "actor").then_some(id))
+                .unwrap();
+            let runtime = renderer.runtime.as_ref().unwrap();
+            let (_, rotation) = runtime.fixed_rigid_transform(actor).unwrap();
+            assert!((rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Z, 1e-5));
+            let model = renderer
+                .runtime
+                .as_ref()
+                .unwrap()
+                .with_render_world(|world| {
+                    world
+                        .instances()
+                        .iter()
+                        .find(|instance| authored.name(instance.entity) == Some("body"))
+                        .unwrap()
+                        .transform
+                });
+            let clip = camera.view(SIZE, project.scenes[0].style).clip;
+            let mut expected = SkinPose::default();
+            asset.sample_blended_pose(
+                (pose.idle, pose.idle_seconds),
+                (pose.walk, pose.walk_seconds),
+                pose.walk_weight,
+                true,
+                &mut expected,
+            )?;
+            let mut deformed = Vec::new();
+            asset.skin_vertices(&expected, &mut deformed)?;
+            for (&index, &actual) in asset.indices().iter().zip(&rendered[body_start..]) {
+                let world =
+                    model.transform_point3(Vec3::from_array(deformed[index as usize].position));
+                let expected = clip * world.extend(1.0);
+                assert!(Vec4::from_array(actual).abs_diff_eq(expected, 2e-5));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn entity_skins_share_preparation_and_preserve_independent_motion_in_ldr_and_hdr()

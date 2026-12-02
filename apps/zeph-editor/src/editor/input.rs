@@ -12,6 +12,7 @@ mod map_editor;
 mod presets;
 mod rebind;
 
+pub(super) use capture::touch::window_focused;
 pub(super) use map_editor::MapEditor;
 pub(super) use presets::InputPreset;
 pub(super) use rebind::Rebind;
@@ -48,6 +49,24 @@ impl RuntimeInput {
                 .keyboard_binding(key, capture::modifiers(modifiers))
                 .is_some()
         })
+    }
+
+    pub fn can_sample_step_prefix(&self, ctx: &egui::Context) -> bool {
+        self.capture.can_sample_step_prefix(ctx)
+    }
+
+    pub fn sample_step_prefix(
+        &mut self,
+        ctx: &egui::Context,
+        end: usize,
+        modifiers: egui::Modifiers,
+    ) -> Result<()> {
+        self.capture
+            .sample_step_prefix(&mut self.router, ctx, end, modifiers)
+    }
+
+    pub fn key_pressed_before_step(&self, pass: u64, key: egui::Key) -> bool {
+        self.capture.key_pressed_before_step(pass, key)
     }
 
     pub fn reset_after_restore(&mut self) {
@@ -120,6 +139,14 @@ impl Editor {
 
     pub(super) fn validate_game_input_capture(&mut self, ctx: &egui::Context, visible: bool) {
         if let Some(session) = self.play.session.as_mut()
+            && session.renderer.uses_visual_pointer()
+            && (!visible || !ctx.input(|input| input.focused))
+        {
+            self.preview_pending |= session
+                .renderer
+                .update_visual_pointer(session.extent(), None);
+        }
+        if let Some(session) = self.play.session.as_mut()
             && let Some(input) = session.input.as_mut()
             && input.capture.validate(&mut input.router, ctx, visible)
             && let Some(menu) = session.renderer.menu_mut()
@@ -131,6 +158,9 @@ impl Editor {
 
     pub(super) fn release_game_input(&mut self) {
         if let Some(session) = self.play.session.as_mut() {
+            self.preview_pending |= session
+                .renderer
+                .update_visual_pointer(session.extent(), None);
             if let Some(input) = session.input.as_mut() {
                 input.capture.release(&mut input.router);
             }

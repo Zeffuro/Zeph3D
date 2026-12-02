@@ -289,6 +289,18 @@ pub(crate) fn browse_asset_source(
 }
 
 #[cfg(windows)]
+pub(crate) fn browse_clip_source(
+    root: &std::path::Path,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use windows_sys::w;
+    browse_file(
+        w!("Choose external animation clips"),
+        w!("Animation sources\0*.gltf;*.glb;*.zasset\0"),
+        Some(root),
+    )
+}
+
+#[cfg(windows)]
 pub(crate) fn browse_branding_icon(root: &std::path::Path) -> anyhow::Result<Option<String>> {
     use anyhow::Context;
     use windows_sys::w;

@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "reference_resolution": [960, 540],
+  "startup_layer": "hud",
+  "layers": [{"layer": "pause", "focus": 6}],
+  "text_styles": {
+    "status": {"font": "proportional", "font_size": 20},
+    "action": {"font": "proportional", "font_size": 18, "text_format": {"alignment": "center"}}
+  },
+  "nodes": [
+    {
+      "id": 1, "layer": "hud", "kind": {"type": "panel"},
+      "layout": {"size": [330, 48], "offset": [20, 20], "padding": [14, 8, 14, 8], "clip": true}
+    },
+    {
+      "id": 2, "parent": 1, "kind": {"type": "label"}, "text_style": "status", "text": "Walk to the red flag with WASD",
+      "layout": {"anchor": ["stretch", "stretch"]}
+    },
+    {
+      "id": 3, "layer": "hud", "kind": {"type": "button", "intent": "pause"},
+      "text": "Pause", "text_style": "action",
+      "layout": {"anchor": ["end", "start"], "size": [112, 42], "offset": [-20, 20]}
+    },
+    {
+      "id": 4, "layer": "pause", "kind": {"type": "panel"},
+      "layout": {"anchor": ["center", "center"], "size": [300, 166], "flow": "column", "padding": [24, 16, 24, 16], "gap": 10}
+    },
+    {
+      "id": 5, "parent": 4, "kind": {"type": "shaped_label"}, "text": "Paused", "text_style": "status",
+      "layout": {"size": [0, 28], "anchor": ["stretch", "start"]}
+    },
+    {
+      "id": 6, "parent": 4, "kind": {"type": "button", "intent": "resume"},
+      "text": "Resume", "text_style": "action", "navigation": {"down": 7},
+      "layout": {"size": [0, 42], "anchor": ["stretch", "start"]}
+    },
+    {
+      "id": 7, "parent": 4, "kind": {"type": "button", "intent": {"host_action": {"id": "scene/start/trail"}}},
+      "text": "Restart", "text_style": "action", "navigation": {"up": 6},
+      "layout": {"size": [0, 42], "anchor": ["stretch", "start"]}
+    }
+  ]
+}

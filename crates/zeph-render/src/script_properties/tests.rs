@@ -4,6 +4,31 @@ use super::*;
 use crate::components::{ComponentSet, LUAU_SCRIPT_ID, WASM_SCRIPT_ID};
 
 #[test]
+fn property_help_uses_adjacent_documentation_and_survives_plugin_packaging() -> Result<()> {
+    let declarations = r#"/// Speed across the floor.
+//@property {"name":"speed","default":1}
+/// Earlier description.
+//@property {"name":"light","default":true,"description":"Turn on the light."}
+/// Detached documentation.
+
+//@property {"name":"count","default":0}"#;
+    let rust = ScriptProperties::parse_rust(declarations)?;
+    let luau = ScriptProperties::parse(&declarations.replace("///", "---").replace("//@", "--@"))?;
+    assert_eq!(rust, luau);
+    assert_eq!(
+        rust.fields()[0].description.as_deref(),
+        Some("Speed across the floor.")
+    );
+    assert_eq!(
+        rust.fields()[1].description.as_deref(),
+        Some("Turn on the light.")
+    );
+    assert_eq!(rust.fields()[2].description, None);
+    assert_eq!(ScriptProperties::decode_rust(&rust.encode_rust()?)?, rust);
+    Ok(())
+}
+
+#[test]
 fn luau_script_property_declarations_are_ordered_and_checked() -> Result<()> {
     let text = concat!(
         "--!strict\r\n",

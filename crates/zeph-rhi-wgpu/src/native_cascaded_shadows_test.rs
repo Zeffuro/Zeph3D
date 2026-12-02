@@ -1,10 +1,133 @@
 use anyhow::Result;
+use glam::{Mat4, Vec3};
 use zeph_rhi::{
     AntiAliasing, Extent, Frame, LightingFrame, LightingUniforms, LightingVertex, Options,
     ShadowCascadeUniform,
 };
 
 use crate::{WgpuOffscreen, WgpuViewport, gpu_errors};
+
+#[test]
+#[ignore = "requires a native wgpu adapter"]
+fn native_single_map_directional_shadows_keep_terrain_clear_and_contact_shadows() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let extent = Extent {
+        width: 127,
+        height: 113,
+    };
+    let mut offscreen = WgpuOffscreen::new_with_options(
+        extent,
+        Options {
+            validation: true,
+            ..Default::default()
+        },
+    )?;
+    let camera = Mat4::orthographic_rh(-5.0, 5.0, -5.0, 5.0, 20.0, 0.1)
+        * Mat4::look_to_rh(10.0 * Vec3::Y, -Vec3::Y, -Vec3::Z);
+    let (sun_x, sun_z) = (-0.78_f32).sin_cos();
+    let sun = Vec3::new(sun_x, 1.0, sun_z).normalize();
+    let pixel = |pixels: &[u8], x: usize, y: usize| {
+        pixels.as_chunks::<4>().0[y * extent.width as usize + x]
+    };
+
+    for slope in [0.0, 0.18] {
+        let terrain_normal = Vec3::new(0.0, 1.0, -slope).normalize();
+        let terrain = |x, z| Vec3::new(x, slope * z, z);
+        let quad = |corners: [Vec3; 4], normal: Vec3| {
+            [0, 1, 2, 0, 2, 3].map(|index| LightingVertex {
+                position: corners[index].to_array(),
+                normal: normal.to_array(),
+                albedo_metallic: [0.65, 0.65, 0.65, 0.0],
+                roughness: 0.65,
+                emission: 0.0,
+            })
+        };
+        let ground = quad(
+            [
+                terrain(-8.0, -8.0),
+                terrain(-8.0, 8.0),
+                terrain(8.0, 8.0),
+                terrain(8.0, -8.0),
+            ],
+            terrain_normal,
+        );
+        // The top-down camera sees the touching wall edge-on, exposing its shadow on the ground.
+        let wall_start = terrain(0.0, -0.75);
+        let wall_end = terrain(0.0, 0.75);
+        let wall = quad(
+            [
+                wall_start,
+                wall_end,
+                wall_end + 1.25 * Vec3::Y,
+                wall_start + 1.25 * Vec3::Y,
+            ],
+            -Vec3::X,
+        );
+        let vertices = [ground, wall].concat();
+        let (min, max) = vertices.iter().fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(min, max), vertex| {
+                let position = Vec3::from_array(vertex.position);
+                (min.min(position), max.max(position))
+            },
+        );
+        let center = (min + max) * 0.5;
+        let half = ((max - min) * 0.5).length() * 1.02;
+        let light = Mat4::orthographic_rh(-half, half, -half, half, 2.0 * half + 2.0, 0.1)
+            * Mat4::look_to_rh(center + sun * (half + 1.0), -sun, Vec3::Y);
+        let frame = |disable_shadows| Frame {
+            clear: [0.0, 0.0, 0.0, 1.0],
+            vertices: &[],
+            material_details: &[],
+            material_uvs: &[],
+            draws: &[],
+            lighting: Some(LightingFrame {
+                vertices: &vertices,
+                uniforms: LightingUniforms {
+                    camera_matrix: camera.to_cols_array_2d(),
+                    light_matrix: light.to_cols_array_2d(),
+                    eye: Vec3::Y.extend(1.0).to_array(),
+                    sun: sun.extend(4.0).to_array(),
+                    local_light_count: [0, u32::from(disable_shadows), 0, 0],
+                    ..bytemuck::Zeroable::zeroed()
+                },
+                environment: None,
+                radiance_3d: None,
+            }),
+            project_surfaces: &[],
+            terrain: None,
+            radiance_2d: None,
+            visibility: None,
+        };
+        let unshadowed = offscreen.draw_rgba8(frame(true))?;
+        let shadowed = offscreen.draw_rgba8(frame(false))?;
+        for y in 51..56 {
+            for x in 68..71 {
+                let lit = pixel(&unshadowed, x, y)[0];
+                let shadow = pixel(&shadowed, x, y)[0];
+                assert!(
+                    lit.saturating_sub(shadow) >= 20,
+                    "terrain slope {slope}, contact ({x}, {y}): lit {lit}, shadowed {shadow}"
+                );
+            }
+        }
+        for y in 22..45 {
+            for x in 20..45 {
+                let lit = pixel(&unshadowed, x, y);
+                let shadow = pixel(&shadowed, x, y);
+                assert!(
+                    lit[0] > 100
+                        && (0..3).all(|channel| lit[channel].abs_diff(shadow[channel]) <= 1),
+                    "terrain slope {slope}, clear ground ({x}, {y}): lit {lit:?}, shadowed {shadow:?}"
+                );
+            }
+        }
+    }
+    println!("{}", offscreen.adapter_name());
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires a native wgpu adapter"]
@@ -53,6 +176,7 @@ fn native_cascaded_shadow_atlas_survives_scene_switch_and_viewport_resize() -> R
         local_shadows: Default::default(),
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
+        grade_ranges: Default::default(),
     };
     let cascaded = LightingUniforms {
         shadow_cascades: ShadowCascadeUniform {
@@ -69,6 +193,8 @@ fn native_cascaded_shadow_atlas_survives_scene_switch_and_viewport_resize() -> R
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

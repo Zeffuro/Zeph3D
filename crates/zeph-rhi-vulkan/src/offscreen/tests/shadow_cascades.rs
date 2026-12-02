@@ -57,8 +57,11 @@ fn native_shadow_cascades_render_both_tiles_across_resize_and_reuse() -> Result<
                 local_shadows: Default::default(),
                 sky_matrix: Default::default(),
                 environment_irradiance: Default::default(),
+                grade_ranges: Default::default(),
             },
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

@@ -17,7 +17,10 @@ impl Layers {
     pub(super) fn for_frame(frame: Frame<'_>) -> Self {
         let lighting = frame.lighting.unwrap();
         if lighting.shows_world_guides()
-            && frame.draws.iter().any(Draw::writes_hdr_composition_depth)
+            && frame
+                .hdr_composition_draws()
+                .iter()
+                .any(Draw::writes_hdr_composition_depth)
         {
             Self::CopyDepth
         } else if frame.draws.iter().any(|draw| {

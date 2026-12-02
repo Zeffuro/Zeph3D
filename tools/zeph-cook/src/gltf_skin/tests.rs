@@ -1,7 +1,9 @@
+mod binding;
 mod materials;
 
 use std::{fs, path::Path};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use zeph_asset::{Asset, MeshMaterial, SkinPose};
 
@@ -152,6 +154,7 @@ fn gltf_and_glb_preserve_joint_slots_bind_matrices_and_independent_key_times() -
     assert_eq!(external.payload, bundled.payload);
     let skin = SkinAsset::decode(&external)?;
     assert_eq!(skin.clip_name(0), Some("Offset TRS"));
+    assert_eq!(skin.joint_name(0), None);
     assert_eq!(
         skin.joints()
             .iter()
@@ -209,6 +212,64 @@ fn gltf_and_glb_preserve_joint_slots_bind_matrices_and_independent_key_times() -
         document_dependency(&external)
     );
     assert!(!changed.dependencies_match(&external.dependencies));
+    Ok(())
+}
+
+#[test]
+fn gltf_and_glb_preserve_names_in_projected_joint_order_after_recook() -> Result<()> {
+    let mut fixture = Fixture::new();
+    fixture.document["nodes"][0]["name"] = "Mesh outside skeleton".into();
+    fixture.document["nodes"][1]["name"] = "Joint – 左".into();
+    fixture.document["nodes"][3]["name"] = "Joint – 左".into();
+    let directory = tempfile::tempdir()?;
+    let gltf = fixture.write_gltf(directory.path())?;
+    let glb = fixture.write_glb(directory.path())?;
+    let id = AssetId::parse("animation/named-joints")?;
+    let external = animation::cook(&gltf, &id)?;
+    let external = Asset::decode(&external)?;
+    let bundled = animation::cook(&glb, &id)?;
+    let bundled = Asset::decode(&bundled)?;
+    assert_eq!(
+        external.schema_version,
+        SkinAsset::JOINT_NAMES_SCHEMA_VERSION
+    );
+    assert_eq!(external.schema_version, bundled.schema_version);
+    assert_eq!(external.payload, bundled.payload);
+    let skin = SkinAsset::decode(&external)?;
+    assert_eq!(skin.joint_name(0), Some("Joint – 左"));
+    assert_eq!(skin.joint_name(1), None);
+    assert_eq!(skin.joint_name(2), Some("Joint – 左"));
+    assert_eq!(skin.joint_name(3), None);
+    assert_eq!(skin.vertices()[0].joints, [2, 0, 2, 2]);
+    assert_eq!(skin.encode_payload(), external.payload);
+
+    let mut embedded = fixture.document.clone();
+    embedded["buffers"][0]["uri"] = format!(
+        "data:application/octet-stream;base64,{}",
+        STANDARD.encode(&fixture.buffer)
+    )
+    .into();
+    let embedded_path = directory.path().join("embedded.gltf");
+    fs::write(&embedded_path, serde_json::to_vec(&embedded)?)?;
+    let embedded = animation::cook(&embedded_path, &id)?;
+    assert_eq!(Asset::decode(&embedded)?.payload, external.payload);
+
+    fixture.document["nodes"][2]["name"] = "Retained ancestor".into();
+    fixture.document["nodes"][3]["name"] = "Ankle".into();
+    fixture.write_gltf(directory.path())?;
+    let changed = animation::cook(&gltf, &id)?;
+    let changed = Asset::decode(&changed)?;
+    assert!(!changed.dependencies_match(&external.dependencies));
+    let skin = SkinAsset::decode(&changed)?;
+    assert_eq!(skin.joint_name(1), Some("Retained ancestor"));
+    assert_eq!(skin.joint_name(2), Some("Ankle"));
+
+    fixture.document["nodes"][2]["name"] = "x".repeat(SkinAsset::MAX_JOINT_NAME_BYTES + 1).into();
+    fixture.write_gltf(directory.path())?;
+    let bytes = animation::cook(&gltf, &id)?;
+    let skin = SkinAsset::decode(&Asset::decode(&bytes)?)?;
+    assert_eq!(skin.joint_name(1), None);
+    assert_eq!(skin.joint_name(2), Some("Ankle"));
     Ok(())
 }
 

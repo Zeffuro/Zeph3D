@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::rapier::dynamics::{SoftBodySet, SoftBodyTearEvent};
+use super::rapier::geometry::BroadPhaseBvh;
+use super::rapier::math::Pose;
 use super::rapier::parry::query::RayIntersection;
-use super::rapier::pipeline::PhysicsWorld as Backend;
+use super::rapier::pipeline::{PhysicsWorld as Backend, QueryPipeline};
 use super::rapier::prelude::{
     ActiveEvents, Collider, ColliderBuilder, ColliderHandle, ColliderSet, CollisionEvent,
     ContactPair, EventHandler, GenericJoint, GenericJointBuilder, Group, ImpulseJointHandle,
@@ -22,7 +24,7 @@ pub struct PhysicsWorld {
     id: u64,
     next_serial: u64,
     pub(super) backend: Backend,
-    pub(super) query_dirty: bool,
+    query_dirty: bool,
     collector: EventCollector,
     contacts: BTreeMap<[ShapeHandle; 2], [BodyHandle; 2]>,
     events: Vec<ContactEvent>,
@@ -251,12 +253,16 @@ impl PhysicsWorld {
     ) -> Result<(), PhysicsError> {
         let handle = self.resolve_body(body)?;
         let pose = super::pose(position, rotation)?;
+        self.set_resolved_body_pose(handle, pose);
+        Ok(())
+    }
+
+    pub(super) fn set_resolved_body_pose(&mut self, handle: RigidBodyHandle, pose: Pose) {
         self.backend.bodies[handle].set_position(pose, true);
         self.backend
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.backend.colliders);
         self.query_dirty = true;
-        Ok(())
     }
 
     /// Set velocity for a dynamic or kinematic body. Static bodies remain stationary.
@@ -401,6 +407,31 @@ impl PhysicsWorld {
         participant(self.id, &self.backend, shape)
     }
 
+    pub(super) fn with_query_filter<T>(
+        &self,
+        filter: QueryFilter<'_>,
+        query: impl FnOnce(QueryPipeline<'_>) -> T,
+    ) -> T {
+        if !self.query_dirty {
+            return query(self.backend.query_pipeline_with_filter(filter));
+        }
+
+        // Edits can precede the next fixed step, which normally updates Rapier's broad phase.
+        let mut broad_phase = BroadPhaseBvh::new();
+        for (handle, collider) in self.backend.colliders.iter_enabled() {
+            let aabb = collider.compute_aabb();
+            if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                broad_phase.set_aabb(&self.backend.integration_parameters, handle, aabb);
+            }
+        }
+        query(broad_phase.as_query_pipeline(
+            self.backend.narrow_phase.query_dispatcher(),
+            &self.backend.bodies,
+            &self.backend.colliders,
+            filter,
+        ))
+    }
+
     pub(super) fn resolve_body(&self, body: BodyHandle) -> Result<RigidBodyHandle, PhysicsError> {
         let BodyHandle(Identity {
             world,
@@ -419,7 +450,7 @@ impl PhysicsWorld {
             .ok_or(PhysicsError::StaleBody(body))
     }
 
-    fn resolve_shape(&self, shape: ShapeHandle) -> Result<ColliderHandle, PhysicsError> {
+    pub(super) fn resolve_shape(&self, shape: ShapeHandle) -> Result<ColliderHandle, PhysicsError> {
         let ShapeHandle(Identity {
             world,
             serial,

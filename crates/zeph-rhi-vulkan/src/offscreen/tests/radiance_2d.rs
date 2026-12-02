@@ -46,6 +46,8 @@ fn native_radiance_cascades_track_scene_changes_and_keep_overlays_unlit() -> Res
         material_details: &[],
         material_uvs: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

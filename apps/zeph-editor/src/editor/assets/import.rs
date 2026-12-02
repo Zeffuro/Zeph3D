@@ -255,8 +255,6 @@ fn cook_from(
         .prefix(".zeph-import-")
         .tempdir_in(root)?;
     let output = scratch.path().join("candidate.zasset");
-    let log_path = scratch.path().join("cook.log");
-    let log = File::create(&log_path)?;
     let cooker = resolve_cooker(request.cooker.as_deref())?;
     let (kind, command) = request
         .kind
@@ -269,10 +267,7 @@ fn cook_from(
         .arg(command)
         .arg(&input)
         .arg(request.id.as_str())
-        .arg(&output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log.try_clone()?);
+        .arg(&output);
     if request.mesh_lods {
         process.arg("--lods");
     }
@@ -286,38 +281,7 @@ fn cook_from(
             process.env(COOK_TEXTURE_CACHE, &batch.cache);
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
-    let status = progress
-        .run_child(&mut process, || {
-            ensure!(
-                log.metadata()?.len() <= 65536,
-                "Cooker output exceeded the diagnostic limit"
-            );
-            Ok(())
-        })
-        .with_context(|| {
-            format!(
-                "run {} (build zeph-cook or specify its path)",
-                cooker.display()
-            )
-        })?;
-    if !status.success() {
-        let mut diagnostic = Vec::new();
-        File::open(log_path)?
-            .take(8192)
-            .read_to_end(&mut diagnostic)?;
-        anyhow::bail!(
-            "Cooker failed ({status}): {}",
-            String::from_utf8_lossy(&diagnostic).trim()
-        );
-    }
-    progress.advance();
-    progress.check()?;
+    run_cooker(&mut process, scratch.path(), progress)?;
     check_regular(&output)?;
     let bytes = read_file(&output)?;
     let asset = Asset::decode(&bytes)?;
@@ -470,7 +434,54 @@ fn cook_from(
     })
 }
 
-fn resolve_cooker(explicit: Option<&Path>) -> Result<PathBuf> {
+pub(super) fn run_cooker(
+    process: &mut Command,
+    scratch: &Path,
+    progress: &JobProgress,
+) -> Result<()> {
+    let cooker = PathBuf::from(process.get_program());
+    let log_path = scratch.join("cook.log");
+    let log = File::create(&log_path)?;
+    process
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log.try_clone()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        process.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = progress
+        .run_child(process, || {
+            ensure!(
+                log.metadata()?.len() <= 65536,
+                "Cooker output exceeded the diagnostic limit"
+            );
+            Ok(())
+        })
+        .with_context(|| {
+            format!(
+                "run {} (build zeph-cook or specify its path)",
+                cooker.display()
+            )
+        })?;
+    if !status.success() {
+        let mut diagnostic = Vec::new();
+        File::open(log_path)?
+            .take(8192)
+            .read_to_end(&mut diagnostic)?;
+        anyhow::bail!(
+            "Cooker failed ({status}): {}",
+            String::from_utf8_lossy(&diagnostic).trim()
+        );
+    }
+    progress.advance();
+    progress.check()?;
+    Ok(())
+}
+
+pub(super) fn resolve_cooker(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         ensure!(
             path.is_file(),

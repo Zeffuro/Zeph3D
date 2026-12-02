@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use eframe::egui;
 
-use super::{AssetBrowser, index::IndexedFile};
+use super::{AssetBrowser, BrowserKind, index::IndexedFile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Area {
@@ -31,6 +31,15 @@ impl Area {
 }
 
 impl AssetBrowser {
+    pub(in crate::editor) fn show_texture_import(&mut self) {
+        self.area = Area::Assets;
+        self.folder.clear();
+        self.query.clear();
+        self.kind = Some(BrowserKind::Texture);
+        self.details_open = false;
+        self.rebuild_visible();
+    }
+
     pub(in crate::editor) fn review_sources_from_workflow(&mut self) -> Result<()> {
         self.start_reimport_review()?;
         if self.area != Area::Sources {

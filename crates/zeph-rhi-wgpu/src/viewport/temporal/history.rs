@@ -7,6 +7,7 @@ use zeph_rhi::{
 };
 
 pub(super) struct Sample {
+    pub(super) terrain: Option<super::terrain::TerrainAppearance>,
     pub(super) phase: usize,
     pub(super) jitter: [f32; 2],
     pub(super) samples: u8,

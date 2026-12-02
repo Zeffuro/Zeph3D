@@ -44,17 +44,35 @@ pub enum Capability {
     ReadScene,
     CreateEntity,
     WasmActor,
+    ReadAssetSources,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorTool {
+    #[default]
+    SceneTools,
+    AssetReview,
+}
+
+impl EditorTool {
+    fn is_scene_tools(&self) -> bool {
+        *self == Self::SceneTools
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditorEntry {
     pub api: u32,
+    #[serde(default, skip_serializing_if = "EditorTool::is_scene_tools")]
+    pub tool: EditorTool,
     pub dock: PanelId,
     pub dock_label: String,
     pub command: PanelId,
     pub command_label: String,
-    pub entity_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -126,11 +144,10 @@ impl Package {
                 self.owner
             );
         }
-        for label in [
-            &self.editor.dock_label,
-            &self.editor.command_label,
-            &self.editor.entity_name,
-        ] {
+        for label in [&self.editor.dock_label, &self.editor.command_label]
+            .into_iter()
+            .chain(&self.editor.entity_name)
+        {
             ensure!(
                 !label.trim().is_empty()
                     && label.len() <= 96
@@ -155,10 +172,26 @@ impl Package {
             );
         }
         let requested: BTreeSet<_> = self.capabilities.iter().copied().collect();
-        let mut granted = BTreeSet::from([Capability::ReadScene, Capability::CreateEntity]);
-        if self.runtime.is_some() {
-            granted.insert(Capability::WasmActor);
-        }
+        let granted = match self.editor.tool {
+            EditorTool::SceneTools => {
+                ensure!(
+                    self.editor.entity_name.is_some(),
+                    "Scene Tools requires an entity name"
+                );
+                let mut granted = BTreeSet::from([Capability::ReadScene, Capability::CreateEntity]);
+                if self.runtime.is_some() {
+                    granted.insert(Capability::WasmActor);
+                }
+                granted
+            }
+            EditorTool::AssetReview => {
+                ensure!(
+                    self.editor.entity_name.is_none() && self.runtime.is_none(),
+                    "Asset Review cannot specify an entity name or runtime entry"
+                );
+                BTreeSet::from([Capability::ReadAssetSources])
+            }
+        };
         ensure!(
             requested == granted && requested.len() == self.capabilities.len(),
             "Capabilities must match the dock, command and runtime entries"
@@ -206,5 +239,64 @@ impl Package {
 
     fn owned_asset_id(&self) -> Result<AssetId> {
         AssetId::parse(format!("plugin/{}/v{}", self.owner, self.version))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ASSET_REVIEW: &str =
+        include_str!("../../../../projects/showcase/source/asset-review.zephextension.json");
+    const SURVEY_TOOLS: &str =
+        include_str!("../../../../projects/showcase/source/survey-tools.zephextension.json");
+
+    #[test]
+    fn package_tools_round_trip_showcase_manifests() {
+        for (sample, tool) in [
+            (SURVEY_TOOLS, EditorTool::SceneTools),
+            (ASSET_REVIEW, EditorTool::AssetReview),
+        ] {
+            let original: serde_json::Value = serde_json::from_str(sample).unwrap();
+            let package: Package = serde_json::from_value(original.clone()).unwrap();
+            assert_eq!(package.editor.tool, tool);
+            assert_eq!(serde_json::to_value(&package).unwrap(), original);
+            if cfg!(feature = "wasm") || package.runtime.is_none() {
+                package.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn package_tools_reject_incompatible_entries() {
+        let review: Package = serde_json::from_str(ASSET_REVIEW).unwrap();
+        let survey: Package = serde_json::from_str(SURVEY_TOOLS).unwrap();
+        let mut package = review.clone();
+        package.editor.entity_name = survey.editor.entity_name.clone();
+        assert!(package.validate().is_err());
+
+        let mut package = review.clone();
+        package.runtime = survey.runtime;
+        assert_eq!(
+            package.validate().unwrap_err().to_string(),
+            "Asset Review cannot specify an entity name or runtime entry"
+        );
+
+        let mut package = review.clone();
+        package.capabilities.push(Capability::ReadScene);
+        assert!(package.validate().is_err());
+
+        let mut package = review;
+        package.capabilities.push(Capability::ReadAssetSources);
+        assert!(package.validate().is_err());
+
+        let mut package: Package = serde_json::from_str(SURVEY_TOOLS).unwrap();
+        package.runtime = None;
+        package
+            .capabilities
+            .retain(|cap| *cap != Capability::WasmActor);
+        package.validate().unwrap();
+        package.editor.entity_name = None;
+        assert!(package.validate().is_err());
     }
 }

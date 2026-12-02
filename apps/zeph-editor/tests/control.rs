@@ -36,10 +36,14 @@ mod large_scene;
 mod navigation;
 #[path = "control/nvidia.rs"]
 mod nvidia;
+#[path = "control/ordinary_properties.rs"]
+mod ordinary_properties;
 #[path = "control/particles.rs"]
 mod particles;
 #[path = "control/physics_hinges.rs"]
 mod physics_hinges;
+#[path = "control/properties.rs"]
+mod properties;
 #[path = "control/recent_projects.rs"]
 mod recent_projects;
 #[path = "control/recipes.rs"]

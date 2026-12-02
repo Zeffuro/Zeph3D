@@ -45,6 +45,8 @@ fn skinned_visual_picker_and_playback_apply_to_the_selection() -> anyhow::Result
                         project: None,
                         project_root: None,
                         meshes: &Default::default(),
+                        textures: None,
+                        previews: None,
                         scripts: None,
                         plugins: None,
                         script_details: None,
@@ -54,6 +56,7 @@ fn skinned_visual_picker_and_playback_apply_to_the_selection() -> anyhow::Result
                             catalog: &catalog,
                             project,
                             revision: session.revision(),
+                            playing: false,
                         }),
                     },
                     mode,
@@ -122,22 +125,16 @@ fn skinned_visual_picker_and_playback_apply_to_the_selection() -> anyhow::Result
 
     let (_, shapes) = draw(&session, vec![], idle);
     assert!(
-        draw(&session, click(position(&shapes, "Loop clips")), idle)
-            .0
-            .is_none()
-    );
-    let (_, shapes) = draw(&session, vec![], idle);
-    assert!(
         draw(
             &session,
-            click(position(&shapes, "Apply playback")),
+            click(position(&shapes, "Loop clips")),
             InspectorMode::ExternalPreview,
         )
         .0
         .is_none()
     );
     let (_, shapes) = draw(&session, vec![], idle);
-    let playback = draw(&session, click(position(&shapes, "Apply playback")), idle).0;
+    let playback = draw(&session, click(position(&shapes, "Loop clips")), idle).0;
     apply(
         &mut session,
         playback,

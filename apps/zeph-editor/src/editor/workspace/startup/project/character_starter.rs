@@ -12,7 +12,7 @@ const FONT: &[u8] = include_bytes!(concat!(
 ));
 const FONT_SOURCE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../projects/showcase/source/canvas-font.png"
+    "/../../crates/zeph-text/fonts/canvas-font.png"
 ));
 const BEACON: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -27,8 +27,10 @@ const BEACON_BIN: &[u8] = include_bytes!(concat!(
     "/../../projects/showcase/source/beacon.bin"
 ));
 
-pub(super) fn write_files(root: &Path) -> Result<Value> {
-    let manifest = serde_json::from_str(SCENE).context("Read the Character Starter manifest")?;
+pub(super) fn write_files(root: &Path, jump_enabled: bool) -> Result<Value> {
+    let mut manifest: Value =
+        serde_json::from_str(SCENE).context("Read the Character Starter manifest")?;
+    manifest["scenes"][0]["geometry"]["character"]["motor"]["jump_enabled"] = jump_enabled.into();
     for folder in [
         "assets/mesh",
         "assets/script",
@@ -87,7 +89,6 @@ mod tests {
     }
 
     fn assert_pickup_score(renderer: &SceneRenderer, count: i32) -> Result<()> {
-        let script_score = if cfg!(feature = "luau") { count } else { 0 };
         assert_eq!(renderer.gameplay_integer("score"), Some(count));
         let nodes = &renderer
             .menu()
@@ -102,21 +103,20 @@ mod tests {
                 .map(|node| node.text.as_str())
         };
         assert_eq!(text(9), Some(format!("Pickups: {count}").as_str()));
-        assert_eq!(
-            text(4),
-            Some(match script_score {
-                0 => "CROSS BOTH PADS",
-                1 => "FIND THE OTHER PICKUP",
-                _ => "ACTIVATE THE BEACON",
-            })
-        );
+        let hint = match count {
+            0 => "CROSS BOTH PADS",
+            1 => "FIND THE OTHER PICKUP",
+            _ => "ACTIVATE THE BEACON",
+        };
+        assert_eq!(text(4), Some(hint));
+        let (state, _) = renderer
+            .behavior_machine_status("course-objective")
+            .context("missing course objective state")?;
+        assert_eq!(state, hint);
         let values = renderer
             .gameplay_values()
             .context("missing starter variables")?;
-        assert_eq!(
-            values["found_pickup"],
-            GameplayValue::Toggle(script_score > 0)
-        );
+        assert_eq!(values["found_pickup"], GameplayValue::Toggle(count > 0));
         Ok(())
     }
 
@@ -124,7 +124,9 @@ mod tests {
     fn third_person_starter_walks_in_the_orbited_camera_direction() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let draft = NewProject {
-            template: Template::Character,
+            template: Template::Character {
+                jump_enabled: false,
+            },
             ..NewProject::test_draft("Orbit and walk", &parent.path().join("course"))
         };
         let (_, session) = draft.create()?;
@@ -153,11 +155,47 @@ mod tests {
     }
 
     #[test]
+    fn third_person_starter_jump_requires_opt_in() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        for (folder, jump_enabled) in [("default", false), ("with-jump", true)] {
+            let draft = NewProject {
+                template: Template::Character { jump_enabled },
+                ..NewProject::test_draft("Space input", &parent.path().join(folder))
+            };
+            let (_, session) = draft.create()?;
+            let project = session.project();
+            let mut renderer = SceneRenderer::new(project, project.scene_index(None)?)?;
+            let mut input = Router::new(project.input_map())?;
+            for tick in 1..=12 {
+                step(project, &mut renderer, &mut input, tick)?;
+            }
+            let settled = renderer.character_snapshot().context("missing player")?;
+            assert!(settled.grounded, "{settled:?}");
+            let ground_y = settled.feet[1];
+
+            input.keyboard_button(Key::Space, true, Default::default())?;
+            for tick in 13..=18 {
+                step(project, &mut renderer, &mut input, tick)?;
+                let character = renderer.character_snapshot().context("missing player")?;
+                assert_eq!(character.grounded, !jump_enabled, "{character:?}");
+                if jump_enabled {
+                    assert!(character.feet[1] > ground_y, "{character:?}");
+                } else {
+                    assert!((character.feet[1] - ground_y).abs() < 1e-4, "{character:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn new_character_starter_opens_and_plays_the_staged_course() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let folder = parent.path().join("My Course");
         let draft = NewProject {
-            template: Template::Character,
+            template: Template::Character {
+                jump_enabled: false,
+            },
             ..NewProject::test_draft("My Course", &folder)
         };
         let error = draft.create_after(|| anyhow::bail!("preparation failed"));

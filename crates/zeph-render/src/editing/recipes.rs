@@ -165,6 +165,8 @@ fn plan_application(project: &Project, request: &RecipeRequest) -> Result<(usize
     ));
     draft.prefab_instances.push(instance);
     draft.resolve_prefabs(&project.prefabs)?;
+    draft.resolve_behavior_graphs(project.behavior_graphs())?;
+    draft.validate()?;
     project.validate_entity_assets(index, &draft)?;
     let rows = preview_rows(&draft, &request.instance);
     if request.mode == RecipeMode::Detached {
@@ -215,6 +217,8 @@ fn plan_refresh(
         .recipe
         .clone();
     draft.resolve_prefabs_with(&resolved)?;
+    draft.resolve_behavior_graphs(project.behavior_graphs())?;
+    draft.validate()?;
     project.validate_entity_assets(index, &draft)?;
     let rows = preview_rows(&draft, &request.instance);
     Ok((

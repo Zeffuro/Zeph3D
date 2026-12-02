@@ -1,3 +1,5 @@
+mod dynamic_props;
+
 use std::f32::consts::FRAC_PI_2;
 
 use glam::{Quat, Vec2, Vec3, Vec3Swizzles};
@@ -170,6 +172,67 @@ fn jump_beside_a_wall_preserves_upward_motion() {
     assert!(motor.state().feet.y > 0.8, "{:?}", motor.state());
 }
 
+#[test]
+fn disabling_jump_keeps_the_tuned_speed_and_uses_normal_ground_and_fall_movement() {
+    let mut world = world();
+    let ledge = fixed_box(
+        &mut world,
+        Vec3::new(-1.0, -0.5, 0.0),
+        Vec3::new(2.0, 0.5, 2.0),
+    );
+    let config = MotorConfig3d {
+        jump_enabled: false,
+        jump_speed: 8.0,
+        ..config()
+    };
+    let mut motor = CharacterMotor3d::new(config, Vec3::ZERO).unwrap();
+    let mut control = CharacterMotor3d::new(config, Vec3::ZERO).unwrap();
+    assert_eq!(
+        motor.respawn(&world, Vec3::ZERO).unwrap().ground,
+        Some(ledge)
+    );
+    control.respawn(&world, Vec3::ZERO).unwrap();
+    let mut fell = false;
+    for frame in 0..35 {
+        world.step();
+        let movement = if frame <= 1 { Vec3::ZERO } else { Vec3::X };
+        let pressed = motor
+            .step(
+                &world,
+                MotorIntent3d {
+                    movement,
+                    jump: true,
+                },
+            )
+            .unwrap();
+        let idle = control
+            .step(
+                &world,
+                MotorIntent3d {
+                    movement,
+                    jump: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(pressed, idle);
+        if frame <= 1 {
+            assert!(pressed.grounded);
+        }
+        fell |= pressed.feet.x > 1.0 && !pressed.grounded && pressed.velocity.y < 0.0;
+    }
+    assert!(fell);
+    let mut enabled = CharacterMotor3d::new(
+        MotorConfig3d {
+            jump_enabled: true,
+            ..config
+        },
+        Vec3::ZERO,
+    )
+    .unwrap();
+    enabled.respawn(&world, Vec3::ZERO).unwrap();
+    assert!(tick(&mut world, &mut enabled, Vec3::ZERO, true).velocity.y > 7.0);
+}
+
 fn ramp(world: &mut PhysicsWorld3d, angle: f32) -> BodyHandle {
     box_body(
         world,
@@ -203,6 +266,7 @@ fn climbs_and_descends_walkable_slopes_and_does_not_ground_on_steep_ones() {
         for _ in 0..55 {
             let state = tick(&mut slope_world, &mut motor, movement, false);
             assert_eq!(state.ground, Some(ramp_body), "{state:?}");
+            assert!(state.locomotion_delta.x * movement.x > 0.01, "{state:?}");
             assert!(
                 state.ground_normal.dot(normal) > 0.9998,
                 "{state:?}, normal {normal:?}"
@@ -245,7 +309,10 @@ fn auto_step_crosses_low_wide_steps_and_stops_at_tall_or_obstructed_steps() {
         }
         let mut motor = CharacterMotor3d::new(config, Vec3::ZERO).unwrap();
         for _ in 0..34 {
-            tick(&mut world, &mut motor, Vec3::X, false);
+            let state = tick(&mut world, &mut motor, Vec3::X, false);
+            if height > config.step_height || !headroom {
+                assert!(!state.auto_stepping, "{state:?}");
+            }
         }
         let state = motor.state();
         if height < config.step_height && headroom {
@@ -259,6 +326,83 @@ fn auto_step_crosses_low_wide_steps_and_stops_at_tall_or_obstructed_steps() {
             assert!(state.feet.x < 1.5 && state.feet.y < 0.06, "{state:?}");
         }
     }
+}
+
+fn begin_low_step() -> (PhysicsWorld3d, BodyHandle, CharacterMotor3d) {
+    let mut world = world();
+    let floor = floor(&mut world);
+    let step = fixed_box(
+        &mut world,
+        Vec3::new(0.0, 0.06, 1.30),
+        Vec3::new(1.25, 0.06, 0.44),
+    );
+    let config = MotorConfig3d {
+        radius: 0.28,
+        height: 1.85,
+        speed: 2.0,
+        step_height: 0.16,
+        ground_snap: 0.12,
+        ..config()
+    };
+    let start = Vec3::new(0.004, config.skin, 0.5975);
+    let mut motor = CharacterMotor3d::new(config, start).unwrap();
+    let grounded = motor.respawn(&world, start).unwrap();
+    assert_eq!(grounded.ground, Some(floor), "{grounded:?}");
+    assert!(!grounded.auto_stepping);
+
+    let rising = tick(&mut world, &mut motor, Vec3::Z, false);
+    assert!(rising.auto_stepping && !rising.grounded, "{rising:?}");
+    assert!(
+        rising.ground.is_none() && rising.velocity.y > 0.0,
+        "{rising:?}"
+    );
+    assert!(motor.vertical_speed() < 0.0);
+    (world, step, motor)
+}
+
+#[test]
+fn auto_step_signal_continues_while_advancing_then_clears_on_support() {
+    let (mut world, step, mut motor) = begin_low_step();
+    let mut continued = false;
+    for _ in 0..8 {
+        let state = tick(&mut world, &mut motor, Vec3::Z, false);
+        if state.grounded {
+            assert!(
+                continued,
+                "the step never continued through unsupported travel"
+            );
+            assert_eq!(state.ground, Some(step), "{state:?}");
+            assert!(!state.auto_stepping);
+            assert_eq!(motor.vertical_speed(), 0.0);
+            return;
+        }
+        assert!(state.auto_stepping, "{state:?}");
+        continued = true;
+    }
+    panic!("the capsule never reached the step: {:?}", motor.state());
+}
+
+#[test]
+fn auto_step_signal_cancels_when_intent_or_tread_changes() {
+    for direction in [Vec3::ZERO, Vec3::NEG_Z, Vec3::X + Vec3::Z] {
+        let (mut world, _, mut motor) = begin_low_step();
+        let state = tick(&mut world, &mut motor, direction, false);
+        assert!(
+            !state.grounded && !state.auto_stepping,
+            "{direction:?}: {state:?}"
+        );
+        let resumed = tick(&mut world, &mut motor, Vec3::Z, false);
+        assert!(!resumed.auto_stepping, "{resumed:?}");
+    }
+
+    let (mut world, step, mut motor) = begin_low_step();
+    world.remove_body(step).unwrap();
+    let state = tick(&mut world, &mut motor, Vec3::Z, false);
+    assert!(!state.grounded && !state.auto_stepping, "{state:?}");
+
+    let (world, _, mut motor) = begin_low_step();
+    let reset = motor.respawn(&world, Vec3::Y * 0.02).unwrap();
+    assert!(reset.grounded && !reset.auto_stepping, "{reset:?}");
 }
 
 #[test]
@@ -291,6 +435,7 @@ fn carries_an_idle_capsule_using_actual_platform_displacement() {
         for _ in 0..30 {
             let state = tick(&mut world, &mut motor, Vec3::ZERO, false);
             assert_eq!(state.ground, Some(platform), "{state:?}");
+            assert!(state.locomotion_delta.length() < 0.0001, "{state:?}");
             let local = state.feet - world.body_state(platform).unwrap().position;
             assert!(
                 local.abs_diff_eq(initial, 0.003),
@@ -320,6 +465,35 @@ fn carries_an_idle_capsule_using_actual_platform_displacement() {
     let lost = tick(&mut world, &mut motor, Vec3::ZERO, true);
     assert!(!lost.grounded);
     assert!(lost.velocity.y < 0.0 && lost.velocity.x.abs() < 0.001);
+}
+
+#[test]
+fn vertical_motor_speed_excludes_platform_carry_on_jump() {
+    let mut world = world();
+    let (platform, _) = box_body(
+        &mut world,
+        BodyDesc3d {
+            kind: BodyKind::Kinematic,
+            position: Vec3::Y,
+            linear_velocity: Vec3::Y * 2.0,
+            ..BodyDesc3d::default()
+        },
+        Vec3::new(1.0, 0.2, 1.0),
+        WORLD,
+    );
+    let config = config();
+    let spawn = Vec3::Y * (1.2 + config.skin);
+    let mut motor = CharacterMotor3d::new(config, spawn).unwrap();
+    assert_eq!(motor.respawn(&world, spawn).unwrap().ground, Some(platform));
+
+    let supported = tick(&mut world, &mut motor, Vec3::ZERO, false);
+    assert!(supported.grounded && supported.velocity.y > 1.9);
+    assert_eq!(motor.vertical_speed(), 0.0);
+
+    let jumped = tick(&mut world, &mut motor, Vec3::ZERO, true);
+    assert!(!jumped.grounded);
+    assert!(jumped.velocity.y > config.jump_speed + 1.9);
+    assert_eq!(motor.vertical_speed(), config.jump_speed);
 }
 
 #[test]
@@ -390,6 +564,27 @@ fn repairs_small_spawn_overlap_and_rejects_bad_requests_atomically() {
         Err(PhysicsError::CharacterOverlap)
     );
     assert_eq!(motor.state(), repaired);
+    let (dynamic, _) = box_body(
+        &mut world,
+        BodyDesc3d {
+            kind: BodyKind::Dynamic,
+            position: Vec3::Y,
+            ..Default::default()
+        },
+        Vec3::splat(1.0),
+        WORLD,
+    );
+    assert_eq!(
+        motor.step(&world, MotorIntent3d::default()),
+        Err(PhysicsError::CharacterOverlap)
+    );
+    assert_eq!(motor.state(), repaired);
+    assert_eq!(
+        motor.respawn_during_simulation(&world, repaired.feet),
+        Err(PhysicsError::CharacterOverlap)
+    );
+    assert_eq!(motor.state(), repaired);
+    world.remove_body(dynamic).unwrap();
     world.remove_body(obstruction).unwrap();
     assert_eq!(
         tick(&mut world, &mut motor, Vec3::Z, false).ground,
@@ -572,8 +767,44 @@ fn root_motion_applies_gravity_on_the_tick_it_leaves_a_ledge() {
         .step_root_motion(&world, Vec2::X * 2.0, false)
         .unwrap();
     assert!(!falling.grounded);
+    assert!(!falling.auto_stepping);
     assert!((falling.feet.x - 2.0).abs() < 0.001);
     assert!((falling.feet.y - (spawn.feet.y - config.gravity * DT * DT)).abs() < 0.001);
+}
+
+#[test]
+fn grounded_motor_preserves_changing_diagonal_intent_on_a_flat_box() {
+    let mut world = world();
+    let floor = fixed_box(
+        &mut world,
+        Vec3::new(0.0, -0.2, 0.0),
+        Vec3::new(20.0, 0.2, 20.0),
+    );
+    let config = config();
+    let mut motor = CharacterMotor3d::new(config, Vec3::Y * 0.03).unwrap();
+    for _ in 0..3 {
+        tick(&mut world, &mut motor, Vec3::ZERO, false);
+    }
+    assert_eq!(motor.state().ground, Some(floor));
+
+    // A tangent sweep at the 20 mm skin can acquire a small lateral contact correction.
+    let planar_tolerance = 0.002;
+    for frame in 0..120 {
+        let heading = 0.41 + 0.047 * frame as f32;
+        let (sin, cos) = heading.sin_cos();
+        let movement = Vec3::new(cos, 0.0, sin);
+        let expected = movement.xz() * (config.speed * DT);
+        let previous = motor.state().feet;
+        let state = tick(&mut world, &mut motor, movement, false);
+        let traveled = (state.feet - previous).xz();
+        assert_eq!(state.ground, Some(floor), "tick {frame}: {state:?}");
+        assert!(!state.hit_ceiling, "tick {frame}: {state:?}");
+        assert!(
+            traveled.distance(expected) < planar_tolerance
+                && state.locomotion_delta.distance(expected) < planar_tolerance,
+            "tick {frame}: traveled {traveled:?}, expected {expected:?}, {state:?}"
+        );
+    }
 }
 
 #[test]

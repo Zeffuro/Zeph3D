@@ -18,6 +18,36 @@ Open Edit > Keyboard shortcuts to jump to Editor Preferences > Shortcuts. Filter
 
 Choose New project and select Third Person. Press F5, cross both pads, then press E at the beacon. Hold right mouse to look. R returns to the activated checkpoint. Open Pause > Course Guide to see a custom full-screen page. In Scene Settings, expand Character and World colliders to inspect the trigger layers.
 
+## Make a finish marker
+
+Once your 2D actor can move, give a separate goal entity a Box Collider 2D or Circle Collider 2D and enable Sensor. In 3D, place a root Cube where the character can reach it. Select the goal in the Hierarchy and choose Make Finish Marker in the Inspector to add status text and a Pause > Restart button. Press F5 to try it.
+
+## Jump
+
+Select the player root in the Hierarchy. In the Inspector, toggle Enabled on the Character Controller's Jump row. Newly added controllers and new Third Person projects start with Jump off. To enable it when creating a Third Person project, select Enable Jump. The default binding is Space.
+
+## Author a Gameplay State Machine
+
+Select an entity in the Hierarchy and choose Add Component > Gameplay State Machine in the Inspector. Name your states and set transitions using timers, sensor events, actions, or variables. Choose Apply behavior machine and test in Play.
+
+## Move a 3D actor from gameplay states
+
+Select an actor and add Character Motor 3D and Gameplay State Machine. In a moving state, select Move with 3D motor and set its world X and Z direction. Use Hold to stop. Use terrain or add Box Collider 3D to floor and wall roots. Choose Apply behavior machine, then test in Play.
+
+## Use player input in gameplay states
+
+Select the scene's Character Controller actor or a 2D actor with Character Body 2D enabled, a solid 2D collider, and Top-Down Movement. Choose Add Component > Gameplay State Machine in the Inspector. Open a state and set Movement to Player input to use the project's Move actions. Give another state Hold to stop planar movement. Add transitions between the states and choose Apply behavior machine. In Play, hold Move through both transitions to test stopping and resuming.
+
+For a shared graph, edit the same Movement field under Shared graph definition and choose Apply shared graph.
+
+## Author an Animation State Machine
+
+Select a skinned model or a Sprite with clips. In the Inspector, choose Add Component > Animation State Machine. Under Visual > Animation State Machine, assign clips to your states, set up transitions, and choose Apply state machine.
+
+If the visual is playing through built-in Locomotion, open Visual > Animation State Machine and choose Switch to Animation State Machine. This gives you editable states and transitions using the visual's configured movement clips. On a character walking over terrain, set up Foot Placement under Character Controller on the actor root.
+
+Use Save as shared graph to create a project asset from your states. On another animated visual, select the graph in Source or drag it from Assets > Animation Graphs. Choose that visual's clips under Clip bindings, then choose Apply bindings.
+
 ## Bind a HUD label to a gameplay variable
 
 Create an Integer, Toggle or Text gameplay variable in Scene Settings. Choose the HUD label and open Gameplay text. Select the variable, then Apply binding. Play to see changes from trigger connections and scripts. Select Static text to restore the label's authored text.
@@ -33,6 +63,14 @@ Open Scene Settings and search for Gameplay button actions. Name an action and c
 ## Create an entity
 
 Use the Add button in Hierarchy and search for the kind of object you want to make. Select an entity and use Add Component in the Inspector to give it more behavior. Select a group first to add a child inside it.
+
+## Make a 3D prop fall
+
+Start in a Blank 3D scene. In the Hierarchy, use Add root to place a Floor. It includes a fixed Box Collider 3D for the prop to land on. Use Add root again to place a Cube, select it, and set Transform > Translation > Y to 2.5 in the Inspector.
+
+On the Cube, choose Add Component > Physics 3D > Rigid Body 3D. Choose Add Box Collider 3D if the Cube needs a shape. A collider by itself stays fixed. Rigid Body 3D makes the prop simulate, and Gravity Scale 1 gives it normal downward gravity.
+
+Press F5 to watch the Cube fall and land. Choose Stop to return to the authored position.
 
 ## Navigate and edit the viewport
 
@@ -52,7 +90,7 @@ Open **Console**, type `help` at the bottom, and press Enter. Find objects with 
 
 ## Keep a Follow camera clear of walls
 
-Select a wall and choose Add Component > Camera Obstacle. Select the placed camera, set Motion to Follow and pick a Follow target. Enable Camera collision and choose Apply follow. In Showcase > Camera Motion Workshop, use Look through on the Follow camera and move the wall sideways to see the distance change.
+In a 3D scene, add a Wall with Add root in the Hierarchy. It comes with Box Collider 3D. Select your placed Camera, set Motion to Follow, and choose the character as the Follow target. Enable Camera collision, leave Collision source on Solid colliders, and click Apply follow. Use Look through to check the view. For camera-only boxes, add a Camera Obstacle component to each blocker and choose Camera obstacles as the source.
 
 ## Reuse an imported model as a prefab
 
@@ -65,6 +103,10 @@ Drag a saved prefab from the Prefabs dock into the viewport to make a linked cop
 ## Change the sky, lighting, or terrain
 
 Open Scene Settings and search for Environment, Lighting, Post-processing, or Terrain. Add terrain before choosing Sculpt terrain in the viewport. In Environment, select an imported panorama to use it as the scene background.
+
+## Paint a terrain path
+
+In the 3D viewport, choose Paint terrain, then Add layer. Drag Dirt or another layer across the terrain. Set radius and opacity in the toolbar. Shift+drag erases the selected layer. Open Brush shortcuts to find the adjustment gestures. Edit layer colors and roughness in Scene Settings > Terrain > Paint layers.
 
 ## Build a title screen, menu, or HUD
 
@@ -80,7 +122,7 @@ Select Checkpoint sparks under Checkpoint beacon in the Third Person template, o
 
 ## Write a Luau script
 
-Select an entity and choose Add Component > Luau Script. Choose Create Script, name it, and select Create & Attach. Use Edit Script to open it in Scripts. Choose Save Script before pressing F5. Stop and restart Play after saving script changes.
+Select an entity and choose Add Component > Luau Script. Choose Create Script, name it, and select Create & Attach. Use Edit Script to open it in Scripts. Choose Save Source before pressing F5. Stop and restart Play after saving script changes.
 
 Scripts > New Script creates an unattached file. Desktop builds with bundled Luau Tools start them automatically when you open a Luau file. Use Ctrl+Space for suggestions and Problems for diagnostics. In a source build, use Enable Luau Tools after putting luau-lsp on PATH.
 
@@ -117,3 +159,7 @@ Open Git History to browse and filter the latest commits on the current branch. 
 Choose Project > Export project, set the output folder, then validate dependencies or export. Use Open package folder or Run package when the export finishes.
 
 Save a named preset to reuse the target, output folder, build profile, and runtime options in this workspace. Check readiness to review the player, destination, and optional NVIDIA setup. Use an editor and player on the selected target platform, then use Checked to run the packaged player's project check before installation.
+
+## Play and edit Paper Grove Trail
+
+Choose New project > Paper Grove Trail, give your copy a name and folder, then choose Create project. Press F5 and use WASD to walk between the upright trees to the red flag. Press Shift+F5 to stop. In Hierarchy > Pines, select Trailhead pine and change its X position in the Inspector. Visual > Facing controls how the flat tree turns toward the camera.

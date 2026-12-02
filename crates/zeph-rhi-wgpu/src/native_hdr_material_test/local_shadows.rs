@@ -102,6 +102,8 @@ fn check_moving_indexed_cutout(target: &mut WgpuOffscreen) -> Result<()> {
             vertices: &[],
             uniforms,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: Some(VisibilityFrame::with_mesh(view, &mesh, batch)),
     };
@@ -343,6 +345,8 @@ fn check_shadows(target: &mut WgpuOffscreen) -> Result<()> {
             vertices: &receiver,
             uniforms,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

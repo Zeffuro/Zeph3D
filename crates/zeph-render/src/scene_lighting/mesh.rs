@@ -300,8 +300,10 @@ impl LightingMesh {
                 SurfaceKind::Material(index) => {
                     self.materials[index].definition.alpha_mode != AlphaMode::Blend
                 }
-                SurfaceKind::Particle | SurfaceKind::Decal(_) => false,
-                SurfaceKind::Sprite(_) => unreachable!("HDR has no world sprites"),
+                SurfaceKind::Particle | SurfaceKind::Decal(_) | SurfaceKind::MeshOutline => false,
+                SurfaceKind::Sprite(_) | SurfaceKind::EntitySprite(_) => {
+                    unreachable!("HDR solid geometry has no sprite surfaces")
+                }
             })
             .flat_map(|range| &self.vertices[range.start as usize..range.end as usize])
             .map(|vertex| Vec3::from_slice(&vertex.clip_position))
@@ -424,6 +426,7 @@ mod tests {
             clip: Mat4::IDENTITY,
             eye: Vec3::Z,
             view_depth: Vec3::Z.extend(0.0),
+            level_back: Vec3::NEG_Z,
             style: ViewStyle::Standard,
             orthographic: true,
         });

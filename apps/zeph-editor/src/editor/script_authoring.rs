@@ -6,13 +6,30 @@ use zeph_render::{
     editing::{EditCommand, EntityPropertyEdit},
 };
 
-use super::{Document, Editor, assets::BrowserKind, scene_entities};
+use super::{Document, Editor, assets::BrowserKind, scene_entities, script_editor::SourceKind};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct NewScript {
-    rust: bool,
+    kind: SourceKind,
     name: String,
     error: Option<String>,
+}
+
+impl Default for NewScript {
+    fn default() -> Self {
+        let kind = if cfg!(feature = "luau") {
+            SourceKind::Luau
+        } else if cfg!(feature = "wasm") {
+            SourceKind::Rust
+        } else {
+            SourceKind::Wgsl
+        };
+        Self {
+            kind,
+            name: String::new(),
+            error: None,
+        }
+    }
 }
 
 #[cfg(all(test, feature = "luau"))]
@@ -20,7 +37,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_script_stays_unattached_until_a_hierarchy_drop() -> Result<()> {
+    fn new_script_creates_shader_and_keeps_gameplay_unattached_until_a_hierarchy_drop() -> Result<()>
+    {
         let project = tempfile::tempdir()?;
         let root = project.path();
         std::fs::write(
@@ -62,6 +80,19 @@ mod tests {
             );
             frame(editor, vec![press(point, false)]);
         };
+        let toolbar = frame(&mut editor, Vec::new());
+        click(&mut editor, text_position(&toolbar, "New Script…")?);
+        let menu = frame(&mut editor, Vec::new());
+        click(&mut editor, text_position(&menu, "Surface Shader (WGSL)")?);
+        let shader = frame(&mut editor, Vec::new());
+        click(&mut editor, text_position(&shader, "Shader name")?);
+        let named = frame(&mut editor, vec![egui::Event::Text("patrol-ink".into())]);
+        click(&mut editor, text_position(&named, "Create Shader")?);
+        assert_eq!(
+            std::fs::read_to_string(root.join("assets/shader/patrol-ink.wgsl"))?,
+            zeph_render::project_shaders::STARTER
+        );
+        assert_eq!(editor.session.manifest_json()?, before);
         let toolbar = frame(&mut editor, Vec::new());
         click(&mut editor, text_position(&toolbar, "New Script…")?);
         let menu = frame(&mut editor, Vec::new());
@@ -120,10 +151,8 @@ mod tests {
 impl Editor {
     pub(super) fn new_script_menu(&mut self, ui: &mut egui::Ui) {
         let project = self.document.as_ref().map(Document::root);
-        let editable = project.is_some()
-            && !self.play.active()
-            && !self.session.has_active_transaction()
-            && cfg!(any(feature = "luau", feature = "wasm"));
+        let editable =
+            project.is_some() && !self.play.active() && !self.session.has_active_transaction();
         let id = ui.make_persistent_id(("new-project-script", project));
         ui.add_enabled_ui(editable, |ui| {
             let response = ui.button("New Script…");
@@ -131,23 +160,25 @@ impl Editor {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             let opening = response.clicked() && !popup.is_open();
             popup.show(|ui| {
-                let mut draft =
-                    ui.data(|data| data.get_temp::<NewScript>(id))
-                        .unwrap_or(NewScript {
-                            rust: !cfg!(feature = "luau"),
-                            ..Default::default()
-                        });
-                ui.horizontal(|ui| {
+                let mut draft = ui
+                    .data(|data| data.get_temp::<NewScript>(id))
+                    .unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
                     if cfg!(feature = "luau") {
-                        ui.selectable_value(&mut draft.rust, false, "Luau");
+                        ui.selectable_value(&mut draft.kind, SourceKind::Luau, "Luau");
                     }
                     if cfg!(feature = "wasm") {
-                        ui.selectable_value(&mut draft.rust, true, "Rust");
+                        ui.selectable_value(&mut draft.kind, SourceKind::Rust, "Rust");
                     }
+                    ui.selectable_value(&mut draft.kind, SourceKind::Wgsl, "Surface Shader (WGSL)");
                 });
                 let input = ui.add(
                     egui::TextEdit::singleline(&mut draft.name)
-                        .hint_text("Script name")
+                        .hint_text(if draft.kind == SourceKind::Wgsl {
+                            "Shader name"
+                        } else {
+                            "Script name"
+                        })
                         .desired_width(200.0)
                         .char_limit(248),
                 );
@@ -159,14 +190,18 @@ impl Editor {
                 }
                 let create = ui.add_enabled(
                     !draft.name.trim().is_empty(),
-                    egui::Button::new("Create Script"),
+                    egui::Button::new(if draft.kind == SourceKind::Wgsl {
+                        "Create Shader"
+                    } else {
+                        "Create Script"
+                    }),
                 );
                 if create.clicked()
                     || create.enabled()
                         && input.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter))
                 {
-                    match self.create_unattached_script(draft.name.trim(), draft.rust) {
+                    match self.create_unattached_script(draft.name.trim(), draft.kind) {
                         Ok(()) => {
                             ui.data_mut(|data| data.remove::<NewScript>(id));
                             ui.close();
@@ -183,29 +218,38 @@ impl Editor {
         });
     }
 
-    fn create_unattached_script(&mut self, name: &str, rust: bool) -> Result<()> {
+    pub(super) fn create_unattached_script(&mut self, name: &str, kind: SourceKind) -> Result<()> {
         self.ensure_editing()?;
         ensure!(self.document.is_some(), "Open a project first");
         ensure!(
             !self.session.has_active_transaction(),
             "Finish or cancel the current edit first"
         );
-        let asset = if rust {
-            #[cfg(feature = "wasm")]
-            {
-                self.open_project_rust_script(name, true)?
+        let asset = match kind {
+            SourceKind::Rust => {
+                #[cfg(feature = "wasm")]
+                {
+                    self.open_project_rust_script(name, true)?
+                }
+                #[cfg(not(feature = "wasm"))]
+                anyhow::bail!("This editor build has no Rust script support");
             }
-            #[cfg(not(feature = "wasm"))]
-            anyhow::bail!("This editor build has no Rust script support");
-        } else {
-            ensure!(
-                cfg!(feature = "luau"),
-                "This editor build has no Luau support"
-            );
-            let asset = self.assets.create_script(name)?;
-            self.script_editor.open(&self.assets, asset.clone())?;
-            asset
+            SourceKind::Luau => {
+                ensure!(
+                    cfg!(feature = "luau"),
+                    "This editor build has no Luau support"
+                );
+                let asset = self.assets.create_script(name)?;
+                self.script_editor.open(&self.assets, asset.clone())?;
+                asset
+            }
+            SourceKind::Wgsl => {
+                let id = self.assets.create_shader(&mut self.session, name)?;
+                self.script_editor.open(&self.assets, id.clone())?;
+                id
+            }
         };
+        self.script_editor.reveal_created_file();
         self.status = format!("Created {asset}");
         self.error = None;
         Ok(())

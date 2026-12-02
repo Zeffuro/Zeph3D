@@ -13,6 +13,8 @@ mod tests;
 #[serde(rename_all = "snake_case")]
 pub(in super::super) enum DependencyState {
     Current,
+    Bundled,
+    Snapshot,
     Missing,
     Changed,
     Invalid,
@@ -23,11 +25,17 @@ impl DependencyState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Current => "Current",
+            Self::Bundled => "Bundled with Zeph3D",
+            Self::Snapshot => "Recorded import snapshot",
             Self::Missing => "Missing",
             Self::Changed => "Changed",
             Self::Invalid => "Invalid",
             Self::Ambiguous => "Ambiguous",
         }
+    }
+
+    pub fn needs_attention(self) -> bool {
+        !matches!(self, Self::Current | Self::Bundled | Self::Snapshot)
     }
 }
 
@@ -76,8 +84,22 @@ impl Index {
         file: &'a IndexedFile,
         primary: Option<(usize, Match)>,
     ) -> impl Iterator<Item = (DependencyDetail<'a>, Option<usize>)> {
+        let bundled_atlas = file.is_bundled_atlas();
         file.dependencies.iter().map(move |dependency| {
-            let (target, expected_path, state) = self.resolve(file, dependency, primary);
+            let (target, expected_path, state) =
+                if dependency.kind == DependencyKind::Source && bundled_atlas {
+                    (None, None, DependencyState::Bundled)
+                } else if file.kind == super::BrowserKind::Animation
+                    && dependency.kind == DependencyKind::Source
+                    && dependency
+                        .id
+                        .as_str()
+                        .starts_with(zeph_asset::SkinAsset::BOUND_CLIP_PROVENANCE_PREFIX)
+                {
+                    (None, None, DependencyState::Snapshot)
+                } else {
+                    self.resolve(file, dependency, primary)
+                };
             let detail = DependencyDetail {
                 id: &dependency.id,
                 source: dependency.kind == DependencyKind::Source,

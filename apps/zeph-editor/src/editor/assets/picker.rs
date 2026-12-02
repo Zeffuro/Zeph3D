@@ -49,6 +49,15 @@ impl AssetPicker {
         project: Option<&Path>,
         accepts: impl FnOnce(&DraggedAsset) -> bool,
     ) -> Option<AssetId> {
+        Self::drop_payload_on(ui, response, project, accepts).map(|payload| payload.id.clone())
+    }
+
+    pub fn drop_payload_on(
+        ui: &egui::Ui,
+        response: &egui::Response,
+        project: Option<&Path>,
+        accepts: impl FnOnce(&DraggedAsset) -> bool,
+    ) -> Option<Arc<DraggedAsset>> {
         Self::matching_payload(response, project, accepts)?;
         ui.painter().rect_stroke(
             response.rect,
@@ -56,9 +65,7 @@ impl AssetPicker {
             egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
             egui::StrokeKind::Inside,
         );
-        response
-            .dnd_release_payload::<DraggedAsset>()
-            .map(|payload| payload.id.clone())
+        response.dnd_release_payload::<DraggedAsset>()
     }
 
     fn matching_payload(

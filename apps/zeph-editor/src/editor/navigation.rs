@@ -25,7 +25,9 @@ pub(super) enum CameraCommand {
     Perspective,
     Orthographic,
     AxisView { view: EditorAxisView },
+    CenterOnOrigin,
     FrameSelection,
+    FrameTerrain,
     Reset,
     SetSpeed { units_per_second: f32 },
     SelectSceneCamera { camera: Option<String> },
@@ -260,9 +262,12 @@ impl Editor {
             return Some(camera);
         }
         EditorCamera::supports_scene(scene).then(|| {
-            self.navigation
-                .camera(&self.selected)
-                .unwrap_or_else(|| EditorCamera::for_scene(scene))
+            self.navigation.camera(&self.selected).unwrap_or_else(|| {
+                EditorCamera::for_scene_with_layers(
+                    scene,
+                    self.session.project().collision_layers(),
+                )
+            })
         })
     }
 
@@ -319,7 +324,9 @@ impl Editor {
                     CameraCommand::Perspective
                         | CameraCommand::Orthographic
                         | CameraCommand::AxisView { .. }
+                        | CameraCommand::CenterOnOrigin
                         | CameraCommand::FrameSelection
+                        | CameraCommand::FrameTerrain
                 );
                 let mut camera = self.editor_camera().expect("navigable scene camera");
                 let before = camera;
@@ -335,9 +342,19 @@ impl Editor {
                         camera.set_projection(EditorProjection::Orthographic)?
                     }
                     CameraCommand::AxisView { view } => camera.set_axis_view(view),
+                    CameraCommand::CenterOnOrigin => camera.center_on_origin(),
                     CameraCommand::FrameSelection => {
                         let ids: Vec<_> = self.entities.selected_ids().map(str::to_owned).collect();
                         camera.frame_selection(project, index, &ids, SIZE)?;
+                    }
+                    CameraCommand::FrameTerrain => {
+                        let terrain = scene.entities().and_then(|scene| scene.terrain.as_ref());
+                        camera.frame_terrain(
+                            terrain.ok_or_else(|| {
+                                anyhow::anyhow!("Add terrain to the active scene first")
+                            })?,
+                            self.preview_extent(),
+                        )?;
                     }
                     CameraCommand::Reset
                     | CameraCommand::SetSpeed { .. }
@@ -371,6 +388,7 @@ impl Editor {
             ui.menu_button("Camera", |ui| {
                 for (label, action) in [
                     ("Frame selection", CameraCommand::FrameSelection),
+                    ("Center on Origin", CameraCommand::CenterOnOrigin),
                     ("Perspective", CameraCommand::Perspective),
                     ("Orthographic", CameraCommand::Orthographic),
                     ("Reset camera", CameraCommand::Reset),
@@ -380,6 +398,10 @@ impl Editor {
                     }
                 }
                 self.axis_view_menu(ui, "Axis views");
+                if self.terrain().is_some() && ui.button("Frame terrain").clicked() {
+                    self.choose_camera(CameraCommand::FrameTerrain);
+                    ui.close();
+                }
                 ui.separator();
                 ui.weak("Alt + drag to orbit. Middle drag to pan.");
                 ui.weak("Right drag to look. Hold right mouse and use WASD, Q/E to fly.");

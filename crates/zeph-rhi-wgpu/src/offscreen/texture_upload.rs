@@ -67,6 +67,8 @@ mod tests {
                     texture: Some(DrawTexture::Sprite(handle)),
                 }],
                 lighting: None,
+                project_surfaces: &[],
+                terrain: None,
                 radiance_2d: None,
                 visibility: None,
             })

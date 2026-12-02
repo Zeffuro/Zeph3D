@@ -458,6 +458,39 @@ impl Editor {
                         ui.checkbox(&mut grade.enabled, "Enabled");
                         number(ui, "Contrast", &mut grade.contrast, 0.0..=2.0, 0.01);
                         number(ui, "Saturation", &mut grade.saturation, 0.0..=2.0, 0.01);
+                        number(ui, "Warmth", &mut grade.balance.warmth, -1.0..=1.0, 0.01);
+                        number(ui, "Tint", &mut grade.balance.tint, -1.0..=1.0, 0.01);
+                        ui.collapsing("Tonal ranges", |ui| {
+                            for (label, color) in [
+                                ("Shadows", &mut grade.balance.shadows),
+                                ("Midtones", &mut grade.balance.midtones),
+                                ("Highlights", &mut grade.balance.highlights),
+                            ] {
+                                ui.push_id(label, |ui| {
+                                    ui.horizontal(|ui| {
+                                        effect_label(ui, label);
+                                        if let Some(value) = super::color::pick(ui, *color) {
+                                            *color = value;
+                                        }
+                                    })
+                                });
+                            }
+                            let gap = zeph_render::ColorBalance::MIN_LEVEL_RANGE;
+                            number(
+                                ui,
+                                "Black point",
+                                &mut grade.balance.black_point,
+                                0.0..=grade.balance.white_point - gap,
+                                0.005,
+                            );
+                            number(
+                                ui,
+                                "White point",
+                                &mut grade.balance.white_point,
+                                grade.balance.black_point + gap..=1.0,
+                                0.005,
+                            );
+                        });
                         for (label, gain) in ["Red gain", "Green gain", "Blue gain"]
                             .into_iter()
                             .zip(&mut grade.gain)
@@ -577,12 +610,9 @@ pub(super) fn scene<'a>(session: &'a EditSession, id: &str) -> Option<&'a Scene>
 fn edit_color(ui: &mut egui::Ui, color: &mut [f32; 3]) {
     ui.horizontal(|ui| {
         let label = effect_label(ui, "Color");
-        // The picker's RGB/HSV round trip can change bits with no input.
-        let mut candidate = *color;
-        if ui
-            .color_edit_button_rgb(&mut candidate)
-            .labelled_by(label.id)
-            .changed()
+        if let Some(candidate) = ui
+            .push_id(label.id, |ui| super::color::pick(ui, *color))
+            .inner
         {
             *color = candidate;
         }
@@ -598,8 +628,13 @@ fn number(
 ) {
     ui.horizontal(|ui| {
         let label = effect_label(ui, label);
-        ui.add(egui::DragValue::new(value).speed(speed).range(bounds))
-            .labelled_by(label.id);
+        ui.add(
+            egui::DragValue::new(value)
+                .speed(speed)
+                .range(bounds)
+                .clamp_existing_to_range(false),
+        )
+        .labelled_by(label.id);
     });
 }
 

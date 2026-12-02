@@ -18,6 +18,46 @@ In the **Scripts** dock, open **API Reference** to search Luau and project Rust 
 
 WebAssembly is the compiled format for project Rust scripts. It lets the same module run in the editor and an exported player while the runtime controls its memory, work budget, and engine calls. Linked Rust is compiled into the host and can work directly with engine systems. Wasm and Luau have different startup, per-instance, and engine-call costs. Arithmetic-heavy work can behave differently from a script that makes a series of small engine calls. Profile release builds with comparable behavior before moving a hot path.
 
+## Make a 3D crate fall
+
+Press **F1** and search for **falling crate** to find this workflow in the editor. With a cube selected, the workflow opens its rigid-body setup.
+
+1. In the **Hierarchy**, choose **Add root → Floor**, then **Add root → Cube**. Select the cube and set its **Transform → Translation Y** to `3` so it starts above the floor.
+2. With the cube selected, choose **Add Component → Physics 3D → Rigid Body 3D**. Click **Add Box Collider 3D** in the Inspector to give it a collision shape. If the cube already has a Box Collider 3D, adding the rigid body is enough.
+3. Press **F5**. The crate drops and comes to rest on the floor. Select it in the Play Hierarchy to see its world position and velocity. **Shift+F5** stops Play and returns the crate to its starting position.
+
+The box uses the entity’s scale as its half extents. To make a crate with an offset mesh, put the body and collider on the parent and position the visual on a child. **Gravity Scale** on the body sets how strongly gravity pulls it. A value of `1` uses normal gravity and `0` removes gravity from that body.
+
+## Make a finish marker
+
+- In a [2D (XY) scene](editor.md#start-a-2d-scene) with a moving actor, place a separate goal entity, add **Box Collider 2D** or **Circle Collider 2D**, and enable **Sensor**.
+- In a [3D scene with a Character Controller](editor.md#compose-a-controllable-character), place a root cube where the character can reach it.
+
+Select the goal and choose **Make Finish Marker** in the Inspector. In Play, move to the marker and watch the HUD update. A 2D goal responds to any moving 2D body entering its sensor. **Pause → Restart** returns the actor to its starting point and rearms the finish.
+
+Edit the connection in **Trigger events**, its value in **Scene Settings → Gameplay variables**, and the HUD in **UI Design**. If the scene already has runtime UI, add the trigger and bind it to the existing HUD using the steps below.
+
+## Make a 2D goal with a sensor
+
+1. In a [2D scene](editor.md#start-a-2d-scene), give the goal entity a **Box Collider 2D** or **Circle Collider 2D** and enable **Sensor**.
+2. Add a Text variable called `finish_status` in **Scene Settings → Gameplay variables**. Set its initial value to an instruction like “Reach the goal.” Bind a [HUD label](runtime-ui.md#bind-a-hud-label-to-gameplay) to that variable.
+3. Select the goal entity. Under its collider's **Trigger events**, choose **Add connection**. Select **On enter**, choose `finish_status`, and enter the new text, such as “Goal reached.” Choose **Apply connections** and try it in Play.
+
+**On exit** runs when the body leaves. **Once per Play** limits a connection to its first matching event. Restarting restores scene variable defaults and rearms the connections.
+
+To handle the overlap in Luau, attach a script to a separate Group and replace `entity-4` with the goal's ID. This example uses an Integer variable named `finished` with an initial value of 0.
+
+```luau
+return function(_, _, _, _, gameplay)
+    for _, event in ipairs(gameplay.triggers) do
+        if event.trigger == "entity-4" and event.phase == "entered" then
+            return {}, {integers = {finished = 1}}
+        end
+    end
+    return {}
+end
+```
+
 ## Add a character trigger
 
 1. Make a root entity for the trigger volume and set its position, rotation, and scale. The character collider uses an oriented box with the absolute scale as its half extents.
@@ -30,6 +70,8 @@ The editor's `inspect_play_frame` and the player's input replay report the chara
 
 ### Connect a trigger to a HUD label
 
+To make a 3D trigger, select an existing Hierarchy entity and choose **Add Component → Box Trigger 3D**. Its transform sets the box placement and half extents. **Trigger events → Membership** lets you choose named layers. A scene Character Controller detects it through its **Trigger mask**. A Character Motor 3D detects Enter and Exit on every selected layer. The scene Character Controller also supports **On interact**.
+
 1. Define a variable under **Scene Settings → Gameplay variables**. Bind a [HUD label](runtime-ui.md#bind-a-hud-label-to-gameplay) to it.
 2. Select the trigger entity in the Hierarchy and in **Inspector → Trigger events** choose **Add connection**.
 3. Pick **On enter**, **On exit**, or **On interact**. Select the variable and choose its new value. For an Integer you can also choose **Add** and enter a positive or negative amount.
@@ -39,7 +81,7 @@ The Third Person course's start and finish pads each add 1 to `score` on entry, 
 
 ### React to triggers in Luau
 
-Create a **Third Person** project and select either gold pickup in the Hierarchy. In the Inspector, its Luau Script uses `script/collect-pickup` and exposes the trigger entity ID. Both pickups use the same source to hide the collected visual and update the route hint. Their [trigger connections](#connect-a-trigger-to-a-hud-label) update the pickup counter.
+Create a **Third Person** project and select either gold pickup in the Hierarchy. In the Inspector, its Luau Script uses `script/collect-pickup` and exposes the trigger entity ID. Both pickups use the same source to hide their visual when collected. Their [trigger connections](#connect-a-trigger-to-a-hud-label) update the pickup counter, and **Course Objective** updates the route hint.
 
 Open **Scene Settings → Gameplay variables**. Enter a stable name such as `score`, choose **Integer**, **Number**, **Toggle**, or **Text**, and set the initial value. To change the starting value, edit it and choose **Apply**. Remove any HUD bindings and trigger connections before deleting a variable they use.
 
@@ -64,6 +106,88 @@ end
 
 Integers are signed 32-bit values. Number accepts finite double-precision values. Toggles use booleans. Text accepts up to 64 printable ASCII characters. Each script sees the writes from earlier attachments on the same tick. The runtime validates both results before applying their writes. The Luau tools provide `ZephGameplayContext` and `ZephGameplayWrites` types. `gameplay.integers` and the `integers` write field access Integer variables.
 
+### Build a sentry from reusable behavior states
+
+Open [Sentry Survey](../projects/showcase/sentry-behavior.project.json) in the editor and press **F5**. Use **WASD** to reach both orange signal pads. Each sentry moves over to investigate its own pad and the HUD shows when it becomes alert. Once both have reported in, reach the green exit. **Pause → Restart** resets the survey and both sentries.
+
+Expand **West Sentry** and **East Sentry** in the Hierarchy. Both are instances of the same prefab and their **Luau Script** fields point to the same [sentry behavior script](../projects/showcase/assets/script/sentry-behavior.luau). Each instance picks its own **Signal pad** and writes its own state text and visited toggle. Change an instance’s **Investigation offset** or **Alert ticks** in the Inspector to give it different behavior.
+
+To reuse the pattern, give each sentry its own Text variable starting at `Patrol` and Toggle starting off in **Scene Settings → Gameplay variables**. On the entity with the script, pick a trigger and enter those two variable names. Bind a HUD label to the Text variable. Keep the trigger and sentry on separate entities. The script controls the sentry’s local translation, and the Character Controller handles the player’s collision with the room.
+
+### Author gameplay states in the Inspector
+
+To try a character animation, select its skinned visual in the Hierarchy and choose a clip under **Visual > Animation playback**. Clip and loop changes take effect immediately. For idle and walk, assign the two clips in **Character Controller > Locomotion**. To customize those transitions, choose **Switch to Animation State Machine** on the visual.
+
+The automatic Play camera orbits the controlled actor. Hold the right mouse button and drag to look behind the character. **Facing > Face movement** turns the actor as it moves. If imported art faces backward during movement, place the visual on a child and rotate that child around Y so its front points along the actor's local −Z.
+
+### React to a pointer
+
+For a visible hover highlight, select the entity that owns the visual, choose **Add Component > Outline** and enable **Only on pointer hover**. Click the color swatch and choose a color. Press **F5** and move the pointer over the character. The outline follows its animated pose. Clear the hover option for a persistent contour. A foreground object covers the highlight, and menus that own pointer input take priority. You can also read and change the component from a [Luau script](script-api.md#gameplayoutline) or a [Rust script](script-api.md#outlineget).
+
+A **Gameplay State Machine** can run on any ordinary Hierarchy entity, including a door with no movement components. Name your own states, such as `Locked` and `Open`, and choose what triggers each transition. Add an **Animation State Machine** to the visual when you want to switch clips. Jump is a separate, optional setting on the 3D Character Controller.
+
+To show a character name under the mouse, add a **Gameplay State Machine** to the entity that displays the character. Make two states, such as `Hidden` and `Showing name`. Set the forward transition to **Pointer over this visual** and the return transition to **Pointer outside this visual**. Use **State output** or **Add entry write** to update a Text variable, then bind a HUD label to it. The same shared graph can be assigned to several actors. Outline and Character Controller are optional.
+
+The pointer tests the current game view. A closer object or terrain can cover a target, Sprite texture holes let the pointer through, and menus and scrollable UI take priority. For a mesh with an alpha-masked material, the hit area follows its triangles, including gaps painted into its texture. A mouse held still can enter or leave when the camera or an object moves.
+
+In a new **Third Person** project, select **Course Objective** in the Hierarchy to see a working example. Its transitions watch the pickup counter, and its **State output** supplies the HUD hint. Rename a state and apply the edit to change that hint in Play.
+
+Open [Sentry Survey - State Machines](../projects/showcase/sentry-state-machines.project.json) and press **F5**. Visit both orange pads, wait for both sentries' reports, then reach the green exit. Select either sentry in the Hierarchy to see its gameplay state and time in that state. **F6** pauses or resumes Play. While paused, **F7** advances one fixed tick. If the game loads another scene, the Hierarchy and Inspector follow it. **Shift+F5** returns to the scene you were editing.
+
+Open [Sentry Switchyard](../projects/showcase/sentry-switchyard.project.json) for two prefab sentries with collision-aware 2D movement and sprite animation. Use **WASD** to walk the green operator onto both recall pads and bring both sentries home. **Pause → Restart** resets the yard. Character sprites are from Kenney's New Platformer Pack (CC0).
+
+1. Select an ordinary entity and choose **Add Component → Gameplay State Machine**. The **Author a Gameplay State Machine** result in **F1** can open the same picker. Name the first state, add any others, and choose the **Starting state**.
+2. Add a transition from one state to another. Choose a **Sensor event**, **Elapsed ticks**, **Variable equals**, or **Action pressed** condition. Add conditions to require them together. The first matching transition from the current state wins. Elapsed ticks run at 60 per second.
+3. Use **State output** to write the state's name to a Text variable when the state starts. **Add entry write** sets other declared gameplay variables at the same time. A HUD label or an Animation State Machine can read those values. A later write to the same variable takes precedence.
+4. Choose **Apply behavior machine** and test in Play. For reuse, save the branch as a prefab before adding scene-specific sensor references, or include the sensor in the prefab. Placed copies maintain independent state and timers. Configure each copy's sensor and output bindings as needed.
+
+Use **Move to offset** or **Ping-pong** for local movement on a visual branch. A machine with only **Hold** states can live directly on a trigger, as the exit rule does in the sample.
+
+### Use player input in gameplay states
+
+1. Select the Character Controller actor in 3D or a 2D actor with **Character Body 2D**, a solid collider and **Top-Down Movement**. Add a **Gameplay State Machine** to the same entity.
+2. Set a state such as `Free move` to **Player input** and choose it as the **Starting state**. Set a state such as `Locked` to **Hold**. Add a transition into `Locked` on an action press or sensor event and a transition back on a timer or action. Choose **Apply behavior machine**.
+3. In Play, hold a Move key and trigger `Locked`. The next movement tick uses **Hold**. Returning to `Free move` resumes the held input through the actor's current movement settings. In 3D, this includes **Camera yaw** when selected and leaves gravity, Jump, Interact and Reset under their existing settings.
+
+When a graph has a movement state, **Hold** requests zero planar movement for that actor. A logic-only graph with no movement states leaves input routing to the controller or body. Choose **Move with 2D body** or **Move with 3D motor** to use an authored world direction while retaining collision.
+
+### Request a motor action from a state
+
+1. Select the 3D actor in the Hierarchy and enable **Jump** on its **Character Controller** or **Character Motor 3D**. For a Character Controller, set **Jump source** to **State Machine** to route takeoff through its graph. **Input Map** uses the direct Jump binding.
+2. Add a **Gameplay State Machine** to the actor. Create a state such as `Vault` and choose **Motor action on entry → Jump**. Add a transition into it from an action press, sensor event, or another gameplay condition. Choose **Apply behavior machine**.
+3. Test in Play. Entering `Vault` requests one jump on the next movement tick. The motor checks that Jump is enabled and the actor is grounded. An airborne request expires on that tick. Add a transition back to the starting state if the game should allow another request.
+
+The jump request is independent of the state's planar movement setting and the visual's animation clips. A shared Gameplay Graph issues actions to the actor it is attached to. Each actor uses its own motor settings.
+
+### Move a 2D body from gameplay states
+
+1. In a [2D (XY) scene](editor.md#start-a-2d-scene), select the actor in the Hierarchy and add **Character Body 2D**, **Top-Down Movement**, and a **Box Collider 2D** or **Circle Collider 2D** on the same entity. Enable the body and leave **Sensor** off. Set the actor's speed in **Top-Down Movement**.
+2. Add a **Gameplay State Machine** to the body entity. Set a moving state's **Movement** to **Move with 2D body** and enter its world **X** and **Y** direction. The combined direction length can be at most 1. For example, X = 1 and Y = 0 moves toward world +X at full speed. X = 0 and Y = -0.5 moves toward world -Y at half speed.
+3. Use **Hold** for stopped states, add transitions, and choose **Apply behavior machine**. A graph with a **Move with 2D body** state supplies movement for that body. Choose **Player input** in any state that should use the project's Move actions. Use a separate visual entity for local offset effects.
+4. Put a solid collider on an obstacle and press **F5** to test. The body obeys collisions, and a sprite's **Animation State Machine** can use **Movement speed** to switch between walking and idle based on the resolved movement. A prefab copy can run its own state transitions and stop at its own obstacles. Use **Pause → Restart** to replay from the authored starting state. Save, reopen, and use a **Checked** export to test the saved scene outside the editor.
+
+### Reuse a gameplay state machine
+
+1. On a working inline **Gameplay State Machine**, open **Save as shared gameplay graph**, enter a name, and choose **Create Shared Gameplay Graph**.
+2. Select another Hierarchy entity. In **Assets → Gameplay Graphs**, find the graph and choose **Assign to selected** to open its binding controls in the Inspector. If the entity already has a Gameplay State Machine, you can also choose or drop the graph on **Source**.
+3. Map each sensor and gameplay variable to the targets for this actor, then choose **Apply bindings**. **Revert bindings** discards your draft.
+4. Use **Shared graph definition** to edit the states and transition rules for every actor using that graph. Each actor keeps its own current state and elapsed time. To make a local variation, choose **Inline** under **Source** and **Make inline copy**.
+
+A graph uses the source machine's sensor and variable references as binding names. Pick sensors that support the graph's trigger phase and variables of the indicated type. To use a state with motor movement, give the actor the corresponding movement components first.
+
+Open **Shared graph definition → Binding slots** to add a sensor or typed variable slot. Use the slot in a transition, state output, or entry write. **Affected bindings** shows where to assign the new targets. **Apply shared graph** records the rules and assignments in one undoable edit. Removing a slot's last use drops its assignments. For prefab definitions, pick a sensor inside the prefab and enter the gameplay variable name used by the scenes that place it.
+
+### Move a 3D actor from gameplay states
+
+Open [Sentry Outpost](../projects/showcase/sentry-outpost.project.json) and press **F5**. Watch one sentry stop at a barrier while the other patrols. Use **WASD** to visit both orange pads, then reach the green exit. **Pause → Restart** resets the outpost.
+
+1. Select the moving actor in the Hierarchy and add **Character Motor 3D** and **Gameplay State Machine** on the same entity. Place its skinned visual on the actor or a child. In **Character Motor 3D**, choose **Fit Capsule to Visual** to set the capsule height and feet offset from the body. Adjust the radius, speed and ground movement there.
+2. Set a state's **Movement** to **Move with 3D motor** and choose a world direction in **X** and **Z**. For example, X = 0 and Z = −1 moves toward world −Z at full speed. A direction up to length 1 scales the motor speed. **Hold** stops horizontal motion and keeps gravity active.
+3. Use terrain or add **Box Collider 3D** to floor and wall roots. The box uses the entity's position, rotation and scale as its center, rotation and half extents. A separate player **Character Controller** can use the same surfaces.
+4. Choose **Apply behavior machine** and test in Play. An **Animation State Machine** on the visual can use **Horizontal speed** to show idle when the motor hits a wall. Save the actor branch as a prefab to place independent copies under fixed parent transforms.
+
+Scene Character triggers respond to the player. The moving capsules resolve against the scene's solid surfaces.
+
 ### Play a scripted camera shot
 
 Open the [Chest Reveal sample](../projects/showcase/chest-reveal.project.json) and start Play. Press **E** to reveal the chest and turn the scout toward it while the camera moves in through three authored keys. Press **E** again to ease back early from the current view. Movement and orbit resume when the camera returns to the live follow view.
@@ -81,7 +205,7 @@ local score = gameplay.values["game/score"]
 return {}, {values = {["game/score"] = score + 1}}
 ```
 
-In a project Rust script, use `gameplay::integer("game/score")` and `gameplay::set_integer("game/score", new_score)`. Game variables keep their current values when a button starts or restarts a scene. Scene variables take their new scene's starting values. Starting Play or opening the standalone game initializes both scopes from their authored defaults.
+In a project Rust script, use `gameplay::integer("game/score")` and `gameplay::set_integer("game/score", new_score)`. Game variables carry across scene starts and restarts. A Gameplay State Machine can update them through its starting state's output or entry writes. Scene variables take their new scene's starting values. Starting Play or opening the standalone game initializes both scopes from their authored defaults before machines run their starting writes.
 
 ### Save and load game variables
 
@@ -89,7 +213,7 @@ Open **Project Settings → Save Slots**, enable save slots, and choose which Ga
 
 In **UI Design**, select a button on Pause or a named page. Under **Behavior → Action**, choose **Save slot** or **Load slot** and select the slot. Save the project to include the configuration and buttons in a Checked export. A new session starts with defaults until the player chooses Load.
 
-Loading restores the selected variables and updates their HUD bindings in the current scene. The current scene, character state, scene variables, and other Game Variables keep their live values. Missing, damaged, or incompatible data leaves the game state intact. Standalone saves use the local player's game-save directory and the project's stable ID, so moving a package keeps its slots. Editor Play uses a separate directory for testing.
+Loading restores the selected variables and updates their HUD bindings in the current scene. The current scene, character state, gameplay state machines, scene variables, and other Game Variables keep their live values. Missing, damaged, or incompatible data leaves the game state intact. Standalone saves use the local player's game-save directory and the project's stable ID, so moving a package keeps its slots. Editor Play uses a separate directory for testing.
 
 ### Read a project input action
 
@@ -231,7 +355,7 @@ Each attached script receives the same batch on the next fixed update. Paused pa
 
 **Rust Tools** uses rust-analyzer to complete names from Rust modules in the same generated crate and report source diagnostics in **Problems**. Press **Ctrl+Space** for suggestions or **Tab** to accept an inline suggestion. Bundled tools start when you open Rust source. To use a local language server, install the `rust-analyzer` component and select **Enable Rust Tools**, or set `ZEPH_RUST_ANALYZER` to the absolute server path. File-local completion is available when Rust Tools is off. Continue to use **Build Output** for compiler errors.
 
-**Ctrl+click** a symbol or place the caret on it and press **F12** to go to its definition in the managed Rust crate. The editor opens the source module in Scripts when the definition is in another file.
+With Rust Tools enabled, hover over a symbol to see its signature and available documentation. **Ctrl+click** a symbol or place the caret on it and press **F12** to go to its definition in the managed Rust crate. The editor opens the source module in Scripts when the definition is in another file.
 
 Rust Tools uses the installed `rust-src` component for `core` completion. Open the crate entry point or another `.rs` file under `src/` from **Files**. Unsaved edits in an open module are available to Rust Tools while you work in other files in its crate. **Build** and **Build & Play** save the crate’s open files before compiling.
 
@@ -279,6 +403,10 @@ Reads return `None` if a variable is absent or has a different type, or if the T
 
 For project-specific gameplay, start with the [Showcase game crate](../projects/showcase/game/src/lib.rs). It implements a Patrol component, declares fields for the Inspector, and installs a system through the scene runtime. Give your component a stable string ID and declare its fields through `GameComponent`. Register the component in the host before loading the project. The [editor](../apps/zeph-editor/src/main.rs) and [player](../apps/zeph-player/src/main.rs) call the same registration function, so both understand the scene data. The [registration API](../crates/zeph-render/src/components.rs) and [scheduler](../crates/zeph-schedule/src/lib.rs) are the reference for extending this path.
 
+Use `GameComponent::field_description` to supply help text for registered fields. The Inspector and `zeph-edit inspect-properties` use that text. A linked native component owns its live ECS data and can expose a diagnostic snapshot with `runtime_fields`.
+
+For a Rust/Wasm project script, declare a field with `//@property` and put a `///` comment above it. This supplies its Inspector control, completion, hover help and runtime access through `props::get("field_name")`. Luau uses `--@property` and `---` for the same workflow, with direct access through `script.field_name`. [Script property examples](script-api.md#looking-up-a-property-while-typing)
+
 Rust games are linked into their editor or player build. The reload demo below uses a separate versioned interface for a trusted native module.
 
 ## Reload Rust gameplay during development
@@ -300,13 +428,15 @@ The current module option is scoped to the `gameplay-reload` demo in the debug s
 
 1. Open **Luau Script Workshop** or select an entity in your own project. Choose **Add Component → Luau Script**.
 2. Pick an existing script or choose **Create Script…**, enter a name, and select **Create & Attach**. The generated script moves the entity along X. **Speed** in the Inspector sets how quickly it moves.
-3. Use **Edit Script** to open it in Scripts. Choose **Save Script**, then press **F5** to run it. Stop and restart Play after saving source changes. Save the project to retain the attachment.
+3. Use **Edit Script** to open it in Scripts. Choose **Save Source**, then press **F5** to run it. Stop and restart Play after saving source changes. Save the project to retain the attachment.
 
 **Open Script** uses the app associated with `.luau`. The asset ID survives a file move through Assets.
 
-The **Scripts** sidebar lists files under **Luau** and **Rust**, with a language icon on each row. Files keep their place as you open and close them. Search by name, language, or path, and hover a row for its project-relative path. Use the sidebar button beside **New Script…** to hide or show the list. Use **Refresh script files** beside the filter after adding sources outside the editor. A colored indicator marks unsaved work. Right-click an open row and choose **Close Script** to close that buffer.
+The **Scripts** sidebar lists **Luau**, **Rust**, and **WGSL** files, with a language icon on each row. Files keep their place as you open and close them. Search by name, language, or path, and hover a row for its project-relative path. Use the sidebar button beside **New Script…** to hide or show the list. Use **Refresh script files** beside the filter after adding sources outside the editor. A colored indicator marks unsaved work. Right-click an open script row and choose **Close Script** to close that buffer. WGSL rows open the project shader editor and its surface API reference. [Project surface shaders](project-shaders.md)
 
 Use **Scripts → New Script…** to create a file before choosing an entity. Drag a Luau file or a built Rust script from the sidebar or Assets onto a Hierarchy entity. This adds the matching script component and assigns the source in one undoable edit. You can also drop onto a compatible **Script** field in Inspector. To start with a component already in place, choose **Luau Scripted Entity** or **Rust Scripted Entity** from the Hierarchy creation catalog.
+
+Use **New Module…** from an open Rust script to create a reusable file such as `movement.rs` with helper functions or structs. The editor adds its `mod` declaration to `lib.rs`. Luau files created with **New Script…** can stay unattached. Reuse across Luau files would require project-local imports in the runtime and exporter.
 
 Click or drag the minimap on the right to scroll through a script. The highlighted region shows what's visible in the editor.
 
@@ -316,7 +446,7 @@ The generated starter includes types for `actor.id`, `actor.x`, `actor.y`, and `
 
 The Scripts tab shows line numbers, syntax colors, and syntax errors in Luau builds. With the source focused, press **Ctrl+G** to go to a line. If your editor includes the bundled language server, opening a script starts Luau Tools. For a source build, put `luau-lsp` on PATH or set `ZEPH_LUAU_LSP` to its absolute path and click **Enable Luau Tools**. Suggestions appear after a brief pause while typing. **Tab** accepts a faint inline suggestion. For the completion list, press **Ctrl+Space**, then accept with **Enter** or **Tab**. **Escape** dismisses suggestions. Hover a diagnostic underline or click an entry in **Problems** to jump to the reported position. In VS Code, set `luau-lsp.platform.type` to `standard`. [Luau Language Server](https://github.com/JohnnyMorganz/luau-lsp)
 
-With Luau Tools on, **Ctrl+click** a name or press **F12** at the caret to go to its definition in project script source.
+With Luau Tools on, hover over a name to see its type and available documentation. **Ctrl+click** the name or press **F12** at the caret to go to its definition in project script source.
 
 While editing, syntax and language-server diagnostics update after a 500 ms typing pause by default. Open **Problems** at the bottom of Scripts for messages and source locations. Change the delay in **Editor Preferences → Scripts**. Manual completion remains available while diagnostics are pending.
 

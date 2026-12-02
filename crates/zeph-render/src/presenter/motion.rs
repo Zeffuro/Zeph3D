@@ -316,6 +316,18 @@ impl MotionHistory {
             && self.previous.hdr.clip.is_some() == self.pending.hdr.clip.is_some()
     }
 
+    pub(super) fn record_unpaired(&mut self, start: usize, vertices: &[Vertex]) {
+        if self.pending.vertices.len() == start {
+            self.pending
+                .vertices
+                .extend(vertices.iter().map(|vertex| MotionVertex {
+                    current_clip: vertex.clip_position,
+                    previous_clip: vertex.clip_position,
+                    history_valid: 0,
+                }));
+        }
+    }
+
     pub(super) fn finish(&mut self, frame: &SceneFrame<'_>) -> Option<MotionFrame<'_>> {
         if self.pending.hdr.clip.is_some() {
             if !self.pending.hdr.covers(frame) {
@@ -335,10 +347,12 @@ impl MotionHistory {
             || self.pending.vertices.len() != frame.vertices.len()
             || frame.textured_start as usize != frame.vertices.len()
             || frame.screen_overlay_start.is_some()
-            || frame
-                .surface_ranges
-                .iter()
-                .any(|range| !matches!(range.kind, SurfaceKind::Material(_)))
+            || frame.surface_ranges.iter().any(|range| {
+                !matches!(
+                    range.kind,
+                    SurfaceKind::Material(_) | SurfaceKind::MeshOutline
+                )
+            })
         {
             self.invalidate();
             return None;
@@ -346,7 +360,10 @@ impl MotionHistory {
         self.ready = true;
         let diagnostic_compatible =
             frame.surface_ranges.iter().all(|range| {
-                let material = &frame.materials[range.kind.material()].definition;
+                let SurfaceKind::Material(index) = range.kind else {
+                    return false;
+                };
+                let material = &frame.materials[index].definition;
                 material.alpha_mode == AlphaMode::Opaque && material.texture_ids().next().is_none()
             }) && frame.vertices.iter().all(|vertex| vertex.color[3] == 1.0);
         Some(MotionFrame {

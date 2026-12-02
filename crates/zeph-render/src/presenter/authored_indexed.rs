@@ -25,8 +25,10 @@ mod deformation;
 mod indices;
 mod pick;
 mod reuse;
+mod rigid;
 mod runtime_motion;
 mod singleton;
+mod skin;
 #[cfg(test)]
 mod tests;
 mod translation;
@@ -34,6 +36,7 @@ mod wind;
 
 pub(super) use deformation::Deformation;
 pub(super) use reuse::GeometryReuse;
+pub(super) use skin::SkinInput;
 use wind::Sway;
 
 type Foliage = (Option<Sway>, Option<f32>);
@@ -66,6 +69,8 @@ pub(crate) struct AuthoredIndexed {
     caster_bounds: [Vec3; 2],
     wind: wind::WindMotion,
     runtime_motion: Option<runtime_motion::RuntimeMotion>,
+    skins: Vec<skin::SkinPlacement>,
+    rigid_bodies: Vec<rigid::RigidPlacement>,
     translation: Option<translation::Translation>,
     bake: Option<reuse::Bake>,
 }
@@ -76,6 +81,8 @@ pub(super) struct IndexedPick {
     pub(super) indices: Range<usize>,
     geometry_center: Vec3,
     sway_extent: Vec3,
+    skin: Option<usize>,
+    rigid_body: Option<usize>,
 }
 
 impl AuthoredIndexed {
@@ -85,7 +92,27 @@ impl AuthoredIndexed {
         instances: &[DrawInstance],
         source_mesh_coordinates: bool,
         reuse: GeometryReuse<'_>,
+        foliage: impl FnMut(EntityId) -> Foliage,
+    ) -> Result<Self> {
+        Self::with_skins(
+            project,
+            authored_materials,
+            (instances, None),
+            source_mesh_coordinates,
+            reuse,
+            foliage,
+            |_| false,
+        )
+    }
+
+    pub(super) fn with_skins(
+        project: &Project,
+        authored_materials: &[SurfaceMaterial],
+        (instances, mut skin_input): (&[DrawInstance], Option<SkinInput<'_>>),
+        source_mesh_coordinates: bool,
+        reuse: GeometryReuse<'_>,
         mut foliage: impl FnMut(EntityId) -> Foliage,
+        mut is_rotating: impl FnMut(EntityId) -> bool,
     ) -> Result<Self> {
         zeph_profile::scope!("Pack authored indexed geometry");
         ensure!(
@@ -100,46 +127,82 @@ impl AuthoredIndexed {
         let mut groups = Vec::<Group>::new();
         let mut by_geometry = HashMap::new();
         let mut picks = Vec::with_capacity(instances.len());
+        let mut skins = Vec::new();
+        let mut rigid_bodies = Vec::new();
         let mut caster_bounds = Bounds::empty();
         for instance in instances {
-            let shape = Shape::try_from(instance.visual)?;
-            let linear = Mat3::from_mat4(instance.transform);
-            let translation = instance.transform.w_axis.truncate();
-            let key = (shape, basis_key(linear));
-            let group = match by_geometry.entry(key) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => {
-                    ensure!(
-                        groups.len() < MAX_AUTHORED_GROUPS,
-                        "too many authored indexed groups"
-                    );
-                    let start = (builder.vertices.len(), builder.ranges.len());
-                    let reused = previous
-                        .map(|previous| builder.append_reused(previous, key, authored_materials))
-                        .transpose()?
-                        .flatten();
-                    let group = match reused {
-                        Some(group) => group,
-                        None => builder.append_group(
-                            project,
-                            authored_materials,
-                            shape,
-                            linear,
-                            source_mesh_coordinates,
-                        )?,
-                    };
-                    if let Some(bake) = &mut bake {
-                        bake.record(key, start, &builder, &group);
+            let mut skin = None;
+            let mut rigid_body = None;
+            let group = if let Visual::SkinnedEntity(binding) = instance.visual {
+                ensure!(
+                    groups.len() < MAX_AUTHORED_GROUPS,
+                    "too many authored indexed groups"
+                );
+                let input = skin_input
+                    .as_mut()
+                    .context("missing indexed skin sampler")?;
+                let (group, placement) =
+                    builder.append_skin(authored_materials, input, binding, instance.transform)?;
+                skin = Some(skins.len());
+                skins.push(placement);
+                let index = groups.len();
+                groups.push(group);
+                index
+            } else {
+                let shape = Shape::try_from(instance.visual)?;
+                let linear = Mat3::from_mat4(instance.transform);
+                let rotates = is_rotating(instance.entity);
+                let key = (shape, basis_key(linear));
+                match by_geometry.entry((key, rotates.then_some(instance.entity))) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        ensure!(
+                            groups.len() < MAX_AUTHORED_GROUPS,
+                            "too many authored indexed groups"
+                        );
+                        let start = (builder.vertices.len(), builder.ranges.len());
+                        let reused = previous
+                            .map(|previous| {
+                                builder.append_reused(previous, key, authored_materials)
+                            })
+                            .transpose()?
+                            .flatten();
+                        let group = match reused {
+                            Some(group) => group,
+                            None => builder.append_group(
+                                project,
+                                authored_materials,
+                                shape,
+                                linear,
+                                source_mesh_coordinates,
+                            )?,
+                        };
+                        if rotates {
+                            rigid_body = Some(rigid_bodies.len());
+                            rigid_bodies.push(rigid::RigidPlacement::new(
+                                start.0..builder.vertices.len(),
+                                linear,
+                                group.center,
+                                group.half_size,
+                            ));
+                        }
+                        if let Some(bake) = &mut bake {
+                            bake.record(key, start, &builder, &group);
+                        }
+                        let index = groups.len();
+                        groups.push(group);
+                        *entry.insert(index)
                     }
-                    let index = groups.len();
-                    groups.push(group);
-                    *entry.insert(index)
                 }
             };
             let geometry = &mut groups[group];
-            let center = translation + geometry.center;
+            let center = instance.transform.w_axis.truncate() + geometry.center;
             let half = Vec3::splat(geometry.half_size);
-            let (sway, distance) = foliage(instance.entity);
+            let (sway, distance) = if skin.is_none() {
+                foliage(instance.entity)
+            } else {
+                (None, None)
+            };
             let sway_extent = sway.map_or(Vec3::ZERO, |sway| sway.amplitude().abs());
             caster_bounds.include_instance(center, half + sway_extent)?;
             let placement = VisibilityInstance {
@@ -162,6 +225,8 @@ impl AuthoredIndexed {
                     indices: geometry.indices.clone(),
                     geometry_center: geometry.center,
                     sway_extent,
+                    skin,
+                    rigid_body,
                 },
             ));
         }
@@ -228,6 +293,8 @@ impl AuthoredIndexed {
             caster_bounds: [caster_bounds.min, caster_bounds.max],
             wind,
             runtime_motion: None,
+            skins,
+            rigid_bodies,
             translation: None,
             bake,
         })
@@ -235,6 +302,14 @@ impl AuthoredIndexed {
 
     pub(super) fn caster_bounds(&self) -> [Vec3; 2] {
         self.caster_bounds
+    }
+
+    pub(super) fn has_skins(&self) -> bool {
+        !self.skins.is_empty()
+    }
+
+    pub(super) fn has_deforming_geometry(&self) -> bool {
+        self.has_skins() || !self.rigid_bodies.is_empty()
     }
 
     pub(super) fn set_camera_distance_filter(&mut self, enabled: bool) -> bool {
@@ -270,7 +345,7 @@ impl TryFrom<Visual> for Shape {
                 index: mesh,
                 authored_material: Some(material),
             }),
-            _ => bail!("unsupported visual in authored indexed HDR"),
+            _ => bail!("unsupported visual in authored indexed geometry"),
         }
     }
 }
@@ -298,6 +373,7 @@ struct Geometry<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MaterialKey {
     Authored(u32),
+    Skin(usize),
     Imported { mesh: u32, slot: u16 },
     Constant { metallic: u32, roughness: u32 },
 }
@@ -331,36 +407,17 @@ impl Geometry<'_> {
                 )?;
             }
         }
+        self.finish_group(vertex_start, index_start, range_start)
+    }
+
+    fn finish_group(
+        &mut self,
+        vertex_start: usize,
+        index_start: usize,
+        range_start: usize,
+    ) -> Result<Group> {
         self.indices.finish_group()?;
-        let mut bounds = Bounds::empty();
-        let group_vertices = self.vertices.tail_mut(vertex_start)?;
-        for vertex in group_vertices.iter() {
-            let point = Vec3::from_array(vertex.position);
-            ensure!(
-                point.is_finite(),
-                "nonfinite authored indexed vertex position"
-            );
-            bounds.include(point);
-        }
-        let center = bounds.min + (bounds.max - bounds.min) * 0.5;
-        ensure!(
-            center.is_finite(),
-            "nonfinite authored indexed geometry bounds"
-        );
-        let half_size = (bounds.max - center)
-            .max(center - bounds.min)
-            .max_element()
-            .max(f32::MIN_POSITIVE);
-        ensure!(
-            half_size.is_finite(),
-            "nonfinite authored indexed geometry size"
-        );
-        for vertex in group_vertices {
-            let point = Vec3::from_array(vertex.position);
-            vertex.position = ((point - center) / half_size)
-                .clamp(Vec3::NEG_ONE, Vec3::ONE)
-                .to_array();
-        }
+        let (center, half_size) = normalize_group(self.vertices.tail_mut(vertex_start)?)?;
         self.draw_groups.push(
             self.ranges[range_start..]
                 .iter()
@@ -553,6 +610,34 @@ impl Geometry<'_> {
     }
 }
 
+fn normalize_group(vertices: &mut [VisibilityMaterialVertex]) -> Result<(Vec3, f32)> {
+    let mut bounds = Bounds::empty();
+    for vertex in vertices.iter() {
+        let point = Vec3::from_array(vertex.position);
+        ensure!(
+            point.is_finite(),
+            "nonfinite authored indexed vertex position"
+        );
+        bounds.include(point);
+    }
+    let center = bounds.min + (bounds.max - bounds.min) * 0.5;
+    let half = (bounds.max - center)
+        .max(center - bounds.min)
+        .max_element()
+        .max(f32::MIN_POSITIVE);
+    ensure!(
+        center.is_finite() && half.is_finite(),
+        "nonfinite authored indexed geometry bounds"
+    );
+    for vertex in vertices {
+        let point = Vec3::from_array(vertex.position);
+        vertex.position = ((point - center) / half)
+            .clamp(Vec3::NEG_ONE, Vec3::ONE)
+            .to_array();
+    }
+    Ok((center, half))
+}
+
 #[derive(Clone, Copy)]
 struct Basis {
     linear: Mat3,
@@ -672,7 +757,7 @@ impl Bounds {
     }
 }
 
-fn float_key(value: f32) -> u32 {
+pub(crate) fn float_key(value: f32) -> u32 {
     if value == 0.0 { 0 } else { value.to_bits() }
 }
 

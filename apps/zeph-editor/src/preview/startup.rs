@@ -52,7 +52,7 @@ impl PreparedPreview {
             .cameras
             .play
             .is_some()
-            .then(|| EditorCamera::for_scene(scene));
+            .then(|| EditorCamera::for_scene_with_layers(scene, project.collision_layers()));
         preview.render_with_camera(project, index, camera.as_ref())?;
         Ok(Self {
             preview: preview.map_target(|target| target.viewport.into_prepared()),

@@ -21,7 +21,7 @@ pub(super) fn pick(ui: &mut egui::Ui, source: &str, name: &mut String) -> Result
                 for field in fields {
                     if ui
                         .selectable_label(field.name == *name, &field.name)
-                        .on_hover_text(&field.label)
+                        .on_hover_text(field.description.as_deref().unwrap_or(&field.label))
                         .clicked()
                     {
                         name.clone_from(&field.name);

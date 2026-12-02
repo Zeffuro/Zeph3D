@@ -35,6 +35,15 @@ unsafe extern "C" {
         out: *mut *mut NativeSound,
     ) -> c_int;
     pub(super) fn zeph_audio_remove(sound: *mut NativeSound);
+    pub(super) fn zeph_audio_cue(
+        engine: *mut NativeEngine,
+        bytes: *const u8,
+        size: usize,
+        gain: f32,
+        out: *mut *mut NativeSound,
+    ) -> c_int;
+    pub(super) fn zeph_audio_cue_finished(sound: *mut NativeSound) -> c_int;
+    pub(super) fn zeph_audio_gain(sound: *mut NativeSound, gain: f32);
     pub(super) fn zeph_audio_play(sound: *mut NativeSound) -> c_int;
     pub(super) fn zeph_audio_pause(sound: *mut NativeSound) -> c_int;
     pub(super) fn zeph_audio_position(sound: *mut NativeSound, position: *const f32, gain: f32);

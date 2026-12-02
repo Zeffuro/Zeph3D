@@ -1,7 +1,10 @@
 use super::*;
 
 mod catalog;
+mod entity_properties;
+mod entity_references;
 mod input;
+mod outline;
 
 const MOVES: Capabilities = Capabilities {
     read_positions: false,

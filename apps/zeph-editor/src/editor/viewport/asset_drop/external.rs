@@ -30,8 +30,8 @@ impl Editor {
             });
             let label = if self.assets.is_busy() && target.wayland_generation.is_none() {
                 "Wait for the current asset job"
-            } else if !self.can_place_asset() {
-                "Open an editable 3D scene to place a model"
+            } else if let Some(reason) = self.model_placement_disabled() {
+                reason
             } else if !model {
                 "Drop one glTF or GLB model"
             } else if self.assets.is_busy() {
@@ -50,10 +50,9 @@ impl Editor {
             is_model_source(&path),
             "Drop one glTF or GLB model in the viewport"
         );
-        ensure!(
-            self.can_place_asset(),
-            "Open an editable 3D scene to place a model"
-        );
+        if let Some(reason) = self.model_placement_disabled() {
+            anyhow::bail!("{reason}");
+        }
         let document = self
             .document
             .as_ref()
@@ -70,7 +69,10 @@ impl Editor {
                 scene: self.selected.clone(),
                 revision: self.session.revision(),
                 wayland_generation: target.wayland_generation,
-                destination: ImportDestination::Model { point },
+                destination: ImportDestination::Model {
+                    point: point.position,
+                    on_ground: point.on_ground,
+                },
             },
         )?;
         self.error = None;
@@ -111,8 +113,10 @@ impl Editor {
     }
 
     pub(in crate::editor) fn poll_assets(&mut self) -> bool {
-        self.assets.poll();
+        self.assets.poll_with_session(&mut self.session);
+        self.finish_script_file_drop();
         self.poll_cooked_refresh();
+        self.finish_clip_binding();
         let mut revealed_image = false;
         match self.assets.take_imported_placement() {
             Some(Ok((placement, asset))) => {
@@ -129,7 +133,12 @@ impl Editor {
                             );
                         }
                     }
-                    Err(error) => self.error = Some(format!("{} imported. {error:#}", asset.id)),
+                    Err(error) => {
+                        self.error = Some(format!(
+                            "{} is in Assets. Placement failed. {error:#}",
+                            asset.id
+                        ));
+                    }
                 }
             }
             Some(Err(error)) => self.error = Some(format!("Import and place: {error}")),
@@ -177,9 +186,9 @@ impl Editor {
             context_changed
         );
         match target.destination {
-            ImportDestination::Model { point } => {
+            ImportDestination::Model { point, on_ground } => {
                 ensure!(self.can_place_asset(), context_changed);
-                self.place_asset(asset, point)?;
+                self.place_asset(asset, point, on_ground)?;
                 Ok(false)
             }
             ImportDestination::UiImage {
@@ -219,7 +228,9 @@ mod tests {
             "version":1,"title":"Model placement","default_scene":"main",
             "scenes":[
                 {"id":"main","title":"Main","background":[0,0,0],
-                 "geometry":{"type":"entities","entities":[]}},
+                 "geometry":{"type":"entities","entities":[],"terrain":{
+                   "origin":[0,0,0],"width":2,"depth":2,"cell_size":2,
+                   "heights":[0,0,0,0],"low_color":[0,0,0],"high_color":[1,1,1]}}},
                 {"id":"other","title":"Other","background":[0,0,0],
                  "geometry":{"type":"entities","entities":[]}}
             ]
@@ -249,7 +260,10 @@ mod tests {
             scene: "main".into(),
             revision,
             wayland_generation: None,
-            destination: ImportDestination::Model { point },
+            destination: ImportDestination::Model {
+                point,
+                on_ground: false,
+            },
         };
         editor.select("other".into());
         assert!(
@@ -259,6 +273,14 @@ mod tests {
         );
         assert!(!editor.session.can_undo());
         editor.select("main".into());
+        editor.terrain_tools.enabled = true;
+        for mode in [
+            crate::editor::terrain::BrushMode::Paint,
+            crate::editor::terrain::BrushMode::Sculpt,
+        ] {
+            editor.terrain_tools.mode = mode;
+            assert!(editor.model_placement_disabled().is_none());
+        }
         assert!(!editor.finish_imported_drop(target(revision), &model)?);
         let [entity] = scene_entities(&editor.session, "main")
             .unwrap()
@@ -268,6 +290,7 @@ mod tests {
             anyhow::bail!("Expected a single placed entity");
         };
         assert_eq!(entity.transform.translation, point);
+        assert!(editor.terrain_tools.enabled);
         assert_eq!(editor.entities.selected(), Some(entity.id.as_str()));
         assert!(
             editor

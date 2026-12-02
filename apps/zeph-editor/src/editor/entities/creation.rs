@@ -1,15 +1,19 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
-use zeph_render::components::{LUAU_SCRIPT_ID, WASM_SCRIPT_ID};
+use zeph_asset::AssetId;
+use zeph_render::components::{BOX_COLLIDER_3D_ID, LUAU_SCRIPT_ID, WASM_SCRIPT_ID};
 use zeph_render::editing::EditCommand;
-use zeph_render::{Entity, EntityVisual, HdrSettings, MAX_LOCAL_LIGHTS};
+use zeph_render::{Entity, EntityVisual, HdrSettings, MAX_LOCAL_LIGHTS, Scene, SpriteFacing};
 
-use crate::editor::{Editor, lighting};
+use crate::editor::{Editor, assets::AssetPicker, lighting};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::editor) enum Preset {
     Empty,
     Cube,
+    Sprite(AssetId),
     Floor,
     Wall,
     PointLight,
@@ -20,9 +24,8 @@ pub(in crate::editor) enum Preset {
     RustScripted,
 }
 
-#[derive(Clone, Copy)]
 struct Entry {
-    preset: Preset,
+    preset: Option<Preset>,
     category: &'static str,
     name: &'static str,
     description: &'static str,
@@ -30,61 +33,67 @@ struct Entry {
 
 const ENTRIES: &[Entry] = &[
     Entry {
-        preset: Preset::Empty,
+        preset: Some(Preset::Empty),
         category: "Organization",
         name: "Group",
         description: "An empty entity with a transform for grouping objects or marking a position.",
     },
     Entry {
-        preset: Preset::Cube,
+        preset: Some(Preset::Cube),
         category: "Geometry",
         name: "Cube",
         description: "A unit cube for blocking out a scene.",
     },
     Entry {
-        preset: Preset::Floor,
+        preset: None,
+        category: "Geometry",
+        name: "Sprite",
+        description: "A textured rectangle in the XY plane.",
+    },
+    Entry {
+        preset: Some(Preset::Floor),
         category: "Geometry",
         name: "Floor",
-        description: "A flat cube for blocking out a floor or platform.",
+        description: "A flat cube for blocking out a floor or platform. A 3D root Floor includes a box collider.",
     },
     Entry {
-        preset: Preset::Wall,
+        preset: Some(Preset::Wall),
         category: "Geometry",
         name: "Wall",
-        description: "A thin cube for blocking out a wall.",
+        description: "A thin cube for blocking out a wall. A 3D root Wall includes a box collider.",
     },
     Entry {
-        preset: Preset::PointLight,
+        preset: Some(Preset::PointLight),
         category: "Lighting",
         name: "Point Light",
         description: "An attached light that shines in every direction.",
     },
     Entry {
-        preset: Preset::SpotLight,
+        preset: Some(Preset::SpotLight),
         category: "Lighting",
         name: "Spot Light",
         description: "An attached light that shines down in a cone.",
     },
     Entry {
-        preset: Preset::Camera,
+        preset: Some(Preset::Camera),
         category: "Cameras",
         name: "Camera",
         description: "An entity camera placed at the current viewport view.",
     },
     Entry {
-        preset: Preset::ParticleEmitter,
+        preset: Some(Preset::ParticleEmitter),
         category: "Effects",
         name: "Particle Emitter",
         description: "An emitter with a default particle effect.",
     },
     Entry {
-        preset: Preset::Scripted,
+        preset: Some(Preset::Scripted),
         category: "Scripting",
         name: "Luau Scripted Entity",
         description: "An entity with a Luau Script component ready for a script asset.",
     },
     Entry {
-        preset: Preset::RustScripted,
+        preset: Some(Preset::RustScripted),
         category: "Scripting",
         name: "Rust Scripted Entity",
         description: "An entity with a Rust Script component ready for a compiled project script.",
@@ -92,10 +101,13 @@ const ENTRIES: &[Entry] = &[
 ];
 
 impl Preset {
-    pub(super) fn configure(self, entity: &mut Entity) -> Result<()> {
+    pub(super) fn configure(&self, entity: &mut Entity) -> Result<()> {
         let entry = ENTRIES
             .iter()
-            .find(|entry| entry.preset == self)
+            .find(|entry| match self {
+                Self::Sprite(_) => entry.preset.is_none(),
+                _ => entry.preset.as_ref() == Some(self),
+            })
             .expect("catalog preset");
         entity.name = format!("{} {}", entry.name, entity.id.trim_start_matches("entity-"));
         let scale = match self {
@@ -109,6 +121,13 @@ impl Preset {
             entity.transform.scale = scale;
         }
         match self {
+            Self::Sprite(texture) => {
+                entity.visual = Some(EntityVisual::Sprite {
+                    texture: texture.clone(),
+                    size: [1.0; 2],
+                    facing: SpriteFacing::Fixed,
+                });
+            }
             Self::Scripted => entity.components.set_present(LUAU_SCRIPT_ID, true)?,
             Self::RustScripted => entity.components.set_present(WASM_SCRIPT_ID, true)?,
             _ => {}
@@ -116,7 +135,7 @@ impl Preset {
         Ok(())
     }
 
-    fn is_light(self) -> bool {
+    fn is_light(&self) -> bool {
         matches!(self, Self::PointLight | Self::SpotLight)
     }
 }
@@ -125,12 +144,21 @@ impl Preset {
 pub(super) struct Catalog {
     query: String,
     parent: Option<String>,
+    choosing_texture: bool,
+    texture_picker: AssetPicker,
+}
+
+pub(super) enum CatalogChoice {
+    Create(Preset),
+    OpenAssets,
 }
 
 #[derive(Clone, Copy, Default)]
-pub(in crate::editor) struct Availability {
+pub(in crate::editor) struct Availability<'a> {
     local_light: LightPlacement,
     pub camera: bool,
+    textures: Option<&'a Arc<[AssetId]>>,
+    textures_pending: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -142,8 +170,8 @@ enum LightPlacement {
     Full,
 }
 
-impl Availability {
-    pub(in crate::editor) fn for_editor(editor: &Editor) -> Self {
+impl<'a> Availability<'a> {
+    pub(in crate::editor) fn for_editor(editor: &Editor, textures: &'a Arc<[AssetId]>) -> Self {
         let local_light = match editor.local_lights() {
             _ if !editor.supports_entity_hdr() => LightPlacement::Unsupported,
             Some(lights) if lights.len() >= MAX_LOCAL_LIGHTS => LightPlacement::Full,
@@ -154,15 +182,25 @@ impl Availability {
         Self {
             local_light,
             camera: editor.can_add_placed_camera(),
+            textures: lighting::scene(&editor.session, &editor.selected)
+                .is_some_and(Scene::supports_entity_sprites)
+                .then_some(textures),
+            textures_pending: editor.assets.is_busy(),
         }
     }
 
-    fn disabled_reason(self, preset: Preset) -> Option<&'static str> {
+    fn disabled_reason(self, preset: Option<&Preset>) -> Option<&'static str> {
         match preset {
-            Preset::Camera if !self.camera => {
+            None if self.textures.is_some() => None,
+            None | Some(Preset::Sprite(_)) => match self.textures {
+                None => Some("Sprites require an entity scene with authored coordinates."),
+                Some(textures) if textures.is_empty() => Some("Import a texture in Assets first."),
+                Some(_) => None,
+            },
+            Some(Preset::Camera) if !self.camera => {
                 Some("Requires a static 3D entity scene with an available camera slot.")
             }
-            preset if preset.is_light() => match self.local_light {
+            Some(preset) if preset.is_light() => match self.local_light {
                 LightPlacement::Unsupported => Some("Requires an authored 3D entity scene."),
                 LightPlacement::Full => {
                     Some("All local light slots are in use. Remove a light in Scene Settings.")
@@ -178,8 +216,8 @@ impl Catalog {
     pub(super) fn context_menu(
         &mut self,
         response: &egui::Response,
-        availability: Availability,
-    ) -> Option<Preset> {
+        availability: Availability<'_>,
+    ) -> Option<CatalogChoice> {
         let opening = response.secondary_clicked();
         egui::Popup::context_menu(response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -192,8 +230,8 @@ impl Catalog {
         ui: &egui::Ui,
         response: &egui::Response,
         parent: Option<&str>,
-        availability: Availability,
-    ) -> Option<(Preset, Option<String>)> {
+        availability: Availability<'_>,
+    ) -> Option<(CatalogChoice, Option<String>)> {
         let popup = egui::Popup::from_toggle_button_response(response)
             .id(response.id.with("create-entity-preset"));
         if !response.enabled()
@@ -213,19 +251,54 @@ impl Catalog {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.search(ui, opening, availability))
             .and_then(|response| response.inner)
-            .map(|preset| (preset, self.parent.take()))
+            .map(|choice| (choice, self.parent.take()))
     }
 
     pub(super) fn search(
         &mut self,
         ui: &mut egui::Ui,
         opening: bool,
-        availability: Availability,
-    ) -> Option<Preset> {
+        availability: Availability<'_>,
+    ) -> Option<CatalogChoice> {
         if opening {
             self.query.clear();
+            self.choosing_texture = false;
         }
         ui.set_width((ui.ctx().content_rect().width() - 16.0).clamp(0.0, 280.0));
+        if self.choosing_texture {
+            if ui.button("Back to presets").clicked() {
+                self.choosing_texture = false;
+            } else {
+                ui.strong("Sprite texture");
+                let Some(textures) = availability.textures else {
+                    ui.weak("Sprites require an entity scene within the streamed geometry limit.");
+                    return None;
+                };
+                if textures.is_empty() {
+                    if availability.textures_pending {
+                        ui.label("Checking for textures…");
+                    } else {
+                        ui.label("Import an image to create a Sprite.");
+                        ui.weak(if cfg!(windows) {
+                            "Use Import files or drop a PNG, JPEG, or KTX2 into Assets."
+                        } else {
+                            "Drop a PNG, JPEG, or KTX2 into Assets."
+                        });
+                    }
+                    if ui.button("Open Assets").clicked() {
+                        self.choosing_texture = false;
+                        ui.close();
+                        return Some(CatalogChoice::OpenAssets);
+                    }
+                    return None;
+                }
+                let texture = self
+                    .texture_picker
+                    .choose(ui, textures, None, "cooked textures")?;
+                self.choosing_texture = false;
+                return Some(CatalogChoice::Create(Preset::Sprite(texture)));
+            }
+        }
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .id_salt("entity-preset-search")
@@ -244,14 +317,17 @@ impl Catalog {
                     .any(|part| part.to_ascii_lowercase().contains(word))
             })
         };
-        let available = |entry: &Entry| availability.disabled_reason(entry.preset).is_none();
+        let available = |entry: &Entry| {
+            availability
+                .disabled_reason(entry.preset.as_ref())
+                .is_none()
+        };
         let mut picked =
             if search.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 ENTRIES
                     .iter()
                     .filter(matches)
                     .find(|entry| available(entry))
-                    .map(|entry| entry.preset)
             } else {
                 None
             };
@@ -273,10 +349,11 @@ impl Catalog {
                     ui.weak(entry.category);
                     category = Some(entry.category);
                 }
-                let enables_hdr = entry.preset.is_light() && availability.local_light == LightPlacement::EnableHdr;
-                let name = match (entry.preset, enables_hdr) {
-                    (Preset::PointLight, true) => "Point Light (enable HDR)",
-                    (Preset::SpotLight, true) => "Spot Light (enable HDR)",
+                let enables_hdr = entry.preset.as_ref().is_some_and(Preset::is_light)
+                    && availability.local_light == LightPlacement::EnableHdr;
+                let name = match (entry.preset.as_ref(), enables_hdr) {
+                    (Some(Preset::PointLight), true) => "Point Light (enable HDR)",
+                    (Some(Preset::SpotLight), true) => "Spot Light (enable HDR)",
                     _ => entry.name,
                 };
                 let button = ui
@@ -289,23 +366,31 @@ impl Catalog {
                     } else {
                         entry.description
                     });
-                let button = if let Some(reason) = availability.disabled_reason(entry.preset) {
+                let button = if let Some(reason) = availability.disabled_reason(entry.preset.as_ref()) {
                     button.on_disabled_hover_text(reason)
                 } else {
                     button
                 };
                 if button.clicked() {
-                    picked = Some(entry.preset);
+                    picked = Some(entry);
                 }
             }
             if category.is_none() {
                 ui.weak("No matching entity presets");
             }
         });
-        if picked.is_some() {
-            ui.close();
+        match picked?.preset.clone() {
+            Some(preset) => {
+                ui.close();
+                Some(CatalogChoice::Create(preset))
+            }
+            None => {
+                self.texture_picker = AssetPicker::default();
+                self.choosing_texture = true;
+                ui.ctx().request_repaint();
+                None
+            }
         }
-        picked
     }
 }
 
@@ -316,7 +401,33 @@ impl Editor {
         parent: Option<String>,
     ) -> Result<()> {
         self.ensure_editing()?;
-        let mut entity = self.entities.new_entity(parent, preset)?;
+        if let Preset::Sprite(texture) = &preset {
+            let availability = Availability::for_editor(self, self.assets.textures());
+            if let Some(reason) = availability.disabled_reason(Some(&preset)) {
+                anyhow::bail!("{reason}");
+            }
+            ensure!(
+                self.assets.textures().binary_search(texture).is_ok(),
+                "Choose a cooked texture from this project"
+            );
+        }
+        let mut entity = self.entities.new_entity(parent, &preset)?;
+        if entity.parent.is_none()
+            && matches!(preset, Preset::Floor | Preset::Wall)
+            && self
+                .camera_scene()
+                .is_some_and(|scene| !scene.supports_physics_2d())
+        {
+            entity.components.set_present(BOX_COLLIDER_3D_ID, true)?;
+        }
+        if entity.parent.is_some()
+            && matches!(preset, Preset::Empty | Preset::Sprite(_))
+            && self
+                .camera_scene()
+                .is_some_and(zeph_render::Scene::supports_physics_2d)
+        {
+            entity.transform.translation = [0.0; 3];
+        }
         let id = entity.id.clone();
         let scene = self.selected.clone();
         if preset.is_light() {
@@ -342,7 +453,9 @@ impl Editor {
     }
 
     fn create_light_entity(&mut self, preset: Preset, entity: Entity) -> Result<()> {
-        if let Some(reason) = Availability::for_editor(self).disabled_reason(preset) {
+        if let Some(reason) =
+            Availability::for_editor(self, self.assets.textures()).disabled_reason(Some(&preset))
+        {
             anyhow::bail!("{reason}");
         }
         let scene = self.selected.clone();
@@ -403,7 +516,10 @@ mod tests {
             None,
         );
         let before = editor.session.manifest_json()?;
-        assert!(Availability::for_editor(&editor).local_light == LightPlacement::Available);
+        assert!(
+            Availability::for_editor(&editor, editor.assets.textures()).local_light
+                == LightPlacement::Available
+        );
         editor.create_entity_preset(Preset::SpotLight, Some("cube".into()))?;
         let lights = editor.local_lights().unwrap();
         assert_eq!(lights[0].attached_to.as_deref(), editor.entities.selected());
@@ -430,7 +546,10 @@ mod tests {
             None,
         );
         let before = editor.session.manifest_json()?;
-        assert!(Availability::for_editor(&editor).local_light == LightPlacement::EnableHdr);
+        assert!(
+            Availability::for_editor(&editor, editor.assets.textures()).local_light
+                == LightPlacement::EnableHdr
+        );
         assert!(
             editor
                 .create_entity_preset(Preset::PointLight, Some("missing".into()))
@@ -449,6 +568,56 @@ mod tests {
         assert_eq!(editor.session.manifest_json()?, before);
         editor.apply_edit(EditCommand::Redo {})?;
         assert_eq!(editor.session.manifest_json()?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn floor_and_wall_presets_add_collision_to_3d_roots_in_one_edit() -> Result<()> {
+        for projection in ["perspective", "orthographic"] {
+            let manifest = serde_json::json!({
+                "version": 1, "title": "Blockout", "default_scene": "main",
+                "scenes": [{
+                    "id": "main", "title": "Main", "background": [0, 0, 0],
+                    "projection": projection, "geometry": {"type": "entities", "entities": []}
+                }]
+            });
+            let mut editor = Editor::from_session(
+                EditSession::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?,
+                Path::new("."),
+                None,
+            );
+            let selected_box = |editor: &Editor| {
+                let id = editor.entities.selected().unwrap();
+                let scene = editor.session.project().scenes[0].entities().unwrap();
+                scene
+                    .entities
+                    .iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+                    .components
+                    .has_box_collider_3d()
+            };
+            editor.create_entity_preset(Preset::Empty, None)?;
+            let group = editor.entities.selected().unwrap().to_owned();
+            editor.create_entity_preset(Preset::Wall, Some(group))?;
+            assert!(!selected_box(&editor));
+            editor.create_entity_preset(Preset::Cube, None)?;
+            assert!(!selected_box(&editor));
+            for preset in [Preset::Floor, Preset::Wall] {
+                let before = editor.session.manifest_json()?;
+                editor.create_entity_preset(preset, None)?;
+                assert_eq!(selected_box(&editor), projection == "perspective");
+                let after = editor.session.manifest_json()?;
+                editor.apply_edit(EditCommand::Undo {})?;
+                assert_eq!(editor.session.manifest_json()?, before);
+                editor.apply_edit(EditCommand::Redo {})?;
+                assert_eq!(editor.session.manifest_json()?, after);
+                assert_eq!(
+                    EditSession::read_manifest(after.as_slice())?.manifest_json()?,
+                    after
+                );
+            }
+        }
         Ok(())
     }
 

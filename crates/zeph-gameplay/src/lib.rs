@@ -8,6 +8,9 @@ mod dynamic;
 pub mod lane;
 mod logic;
 pub mod navigation;
+mod outline;
+pub mod properties;
+pub mod script_properties;
 mod ui_widgets;
 mod values;
 
@@ -20,6 +23,7 @@ pub use catalog::{
     MAX_QUEST_STAGES,
 };
 pub use logic::{INITIAL_POSITION, Logic};
+pub use outline::OutlineStyle;
 mod items;
 pub use items::{GameplayItem, GameplayItems, MAX_GAMEPLAY_ITEMS, MAX_GAMEPLAY_ITEMS_JSON_BYTES};
 pub use ui_widgets::{UiActivation, UiWidgetPatch, UiWidgetPatches, UiWidgetState, UiWidgetStates};

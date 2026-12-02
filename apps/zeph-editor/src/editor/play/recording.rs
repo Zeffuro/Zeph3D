@@ -46,7 +46,8 @@ impl Session {
 
     pub(super) fn record_step(&mut self, frame: zeph_input::InputFrame) {
         if let Some(capture) = &mut self.recording {
-            capture.add(|recorder| recorder.live_step(frame));
+            let scene = &self.renderer;
+            capture.add(|recorder| recorder.live_scene_step(frame, scene));
         }
     }
 

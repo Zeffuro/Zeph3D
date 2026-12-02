@@ -69,20 +69,22 @@ impl CookedAssetDir {
                 return Err(error).with_context(|| format!("inspect {}", expected.display()));
             }
         }
-        // A missing canonical file is the only case that needs directory discovery.
-        if self.relocated.get().is_none() {
-            let _ = self.relocated.set(discover(&self.root)?);
-        }
-        match self
-            .relocated
-            .get()
-            .expect("relocated assets were indexed")
-            .get(id)
-        {
+        match self.relocated_index()?.get(id) {
             Some(Candidate::Unique(path)) => checked_file(path).map(Some),
             Some(Candidate::Ambiguous) => bail!("multiple relocated cooked files declare ID {id}"),
             None => Ok(None),
         }
+    }
+
+    pub fn relocated_ids(&self) -> Result<impl Iterator<Item = &AssetId>> {
+        Ok(self.relocated_index()?.keys())
+    }
+
+    fn relocated_index(&self) -> Result<&HashMap<AssetId, Candidate>> {
+        if self.relocated.get().is_none() {
+            let _ = self.relocated.set(discover(&self.root)?);
+        }
+        Ok(self.relocated.get().expect("relocated assets were indexed"))
     }
 
     pub fn require(&self, id: &AssetId) -> Result<PathBuf> {

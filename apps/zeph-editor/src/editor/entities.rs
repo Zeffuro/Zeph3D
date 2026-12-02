@@ -20,7 +20,10 @@ pub(super) use browser::{HierarchyAction, HierarchyOptions};
 pub(super) use browser::{
     hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, selectable_hierarchy_row,
 };
-pub(super) use inspector::{AnimationAssets, InspectorAssets, ScriptDetails};
+pub(super) use inspector::{
+    AnimationAssets, InspectorAssets, RigidBody3dTarget, ScriptDetails, StateMachine,
+    StateMachineTarget,
+};
 use selection::Selection;
 use tree::Tree;
 
@@ -38,6 +41,8 @@ pub(super) enum InspectorMode {
 pub(super) enum InspectorEdit {
     Apply(EditCommand),
     ApplyVisuals(Vec<EditCommand>),
+    BindClips(String),
+    FitMotorCapsule { actor: String, visual: String },
     CreateScript { name: String },
     CreateRustScript { name: String, create: bool },
     EditScript(zeph_asset::AssetId),
@@ -98,6 +103,20 @@ impl Draft {
 }
 
 impl EntityEditor {
+    pub(super) fn play_view(&self, scene: &EntityScene) -> Self {
+        let mut view = Self {
+            scene_id: self.scene_id.clone(),
+            loaded: self.loaded,
+            tree: self.tree.clone(),
+            ..Self::default()
+        };
+        if let Some((id, selection)) = self.scene_id.as_ref().zip(self.active_selection()) {
+            view.selection.insert(id.clone(), selection.clone());
+        }
+        view.sync_draft(scene);
+        view
+    }
+
     pub fn cancel_inspector_drag(&mut self) {
         self.inspector.cancel_drag();
     }
@@ -127,10 +146,12 @@ impl EntityEditor {
             .flat_map(|character| &character.colliders)
             .filter(|collider| collider.trigger && self.tree.can_select(&collider.entity))
             .filter_map(|collider| self.tree.entity(scene, &collider.entity))
+            .chain(scene.entities.iter().filter(|entity| {
+                entity.components.box_trigger_3d().is_some() && self.tree.can_select(&entity.id)
+            }))
             .collect()
     }
 
-    #[cfg(test)]
     pub fn selected_entity<'a>(&self, scene: &'a EntityScene) -> Option<&'a Entity> {
         self.tree.entity(scene, self.selected()?)
     }
@@ -393,7 +414,7 @@ impl EntityEditor {
     fn new_entity(
         &mut self,
         parent: Option<String>,
-        preset: creation::Preset,
+        preset: &creation::Preset,
     ) -> anyhow::Result<Entity> {
         let mut transform = EntityTransform::default();
         if parent.is_some() {

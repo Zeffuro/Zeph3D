@@ -157,27 +157,43 @@ impl Engine {
         params: SourceParams,
     ) -> Result<SourceId, Error> {
         params.validate()?;
+        let path = native_path(path)?;
+        self.add_source("open audio stream", |engine, native| unsafe {
+            zeph_audio_stream(
+                engine,
+                path.as_ptr(),
+                i32::from(looping),
+                params.position.as_ptr(),
+                params.gain,
+                native,
+            )
+        })
+    }
+
+    fn load_cue(&mut self, bytes: &[u8], gain: f32) -> Result<SourceId, Error> {
+        SourceParams {
+            position: [0.0; 3],
+            gain,
+        }
+        .validate()?;
+        self.add_source("decode button sound", |engine, native| unsafe {
+            zeph_audio_cue(engine, bytes.as_ptr(), bytes.len(), gain, native)
+        })
+    }
+
+    fn add_source(
+        &mut self,
+        operation: &'static str,
+        initialize: impl FnOnce(*mut NativeEngine, *mut *mut NativeSound) -> i32,
+    ) -> Result<SourceId, Error> {
         let slot = self
             .sources
             .iter()
             .position(Option::is_none)
             .ok_or(Error::SourceCapacity)?;
         let generation = self.generation.checked_add(1).ok_or(Error::HandleLimit)?;
-        let path = native_path(path)?;
         let mut native = ptr::null_mut();
-        native_result(
-            unsafe {
-                zeph_audio_stream(
-                    self.native.as_ptr(),
-                    path.as_ptr(),
-                    i32::from(looping),
-                    params.position.as_ptr(),
-                    params.gain,
-                    &mut native,
-                )
-            },
-            "open audio stream",
-        )?;
+        native_result(initialize(self.native.as_ptr(), &mut native), operation)?;
         self.generation = generation;
         self.sources[slot] = Some(Source {
             generation,
@@ -189,6 +205,17 @@ impl Engine {
             generation,
             slot,
         })
+    }
+
+    fn cue_finished(&self, id: SourceId) -> Result<bool, Error> {
+        let sound = self.source(id)?;
+        Ok(unsafe { zeph_audio_cue_finished(sound.as_ptr()) != 0 })
+    }
+
+    fn cue_gain(&self, id: SourceId, gain: f32) -> Result<(), Error> {
+        let sound = self.source(id)?;
+        unsafe { zeph_audio_gain(sound.as_ptr(), gain) };
+        Ok(())
     }
 
     pub fn play(&mut self, id: SourceId) -> Result<(), Error> {

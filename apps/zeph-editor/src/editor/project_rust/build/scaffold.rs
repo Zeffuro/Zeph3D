@@ -75,6 +75,18 @@ impl ModuleName {
 }
 
 pub(in super::super) fn scaffold(root: &Path, name: &ModuleName) -> Result<PathBuf> {
+    scaffold_source(root, name, SOURCE)
+}
+
+pub(in super::super) fn scaffold_source(
+    root: &Path,
+    name: &ModuleName,
+    source: &str,
+) -> Result<PathBuf> {
+    ensure!(
+        source.len() <= zeph_asset::MAX_SCRIPT_SOURCE_BYTES && !source.contains('\0'),
+        "Expected Rust source within 64 KiB without NUL bytes"
+    );
     let root = root
         .canonicalize()
         .context("Locate the project directory")?;
@@ -87,7 +99,7 @@ pub(in super::super) fn scaffold(root: &Path, name: &ModuleName) -> Result<PathB
     fs::create_dir(stage.path().join("src"))?;
     fs::write(stage.path().join("Cargo.toml"), manifest(name))?;
     fs::write(stage.path().join("Cargo.lock"), lock(name))?;
-    fs::write(stage.path().join(ENTRY), SOURCE)?;
+    fs::write(stage.path().join(ENTRY), source)?;
     zeph_fs::install_directory(stage.path(), &crate_dir)
         .with_context(|| format!("Create Rust module {}", crate_dir.display()))?;
     let _ = stage.keep();

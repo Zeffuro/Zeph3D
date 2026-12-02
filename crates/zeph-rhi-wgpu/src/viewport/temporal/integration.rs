@@ -76,14 +76,27 @@ impl<'a> PreparedTemporal<'a> {
             visualize_motion,
             ..
         } = request;
-        if frame.radiance_2d.is_some() {
+        if !frame.project_surfaces.is_empty() {
+            if let Some(temporal) = slot {
+                temporal.invalidate();
+            }
+            return Ok(None);
+        }
+        if frame.radiance_2d.is_some()
+            || frame
+                .visibility
+                .is_some_and(|batch| batch.has_deforming_geometry())
+        {
             return Ok(None);
         }
         let hdr_clip = if let Some(lighting) = frame.lighting {
             if frame.clear[3] != 1.0
                 || !matches!(lighting.uniforms.settings[2], 0.0 | 8.0)
                 || (!visualize_motion
-                    && frame.draws.iter().any(Draw::writes_hdr_composition_depth)
+                    && frame
+                        .hdr_composition_draws()
+                        .iter()
+                        .any(Draw::writes_hdr_composition_depth)
                     && !depth_copy_supported(render))
             {
                 return Ok(None);
@@ -184,6 +197,9 @@ impl<'a> PreparedTemporal<'a> {
         } else if indexed {
             temporal.prepare_indexed(render, frame, visualize_motion)?
         } else {
+            if let Some(paint) = frame.terrain {
+                temporal.prepare_terrain(render, paint)?;
+            }
             if textured {
                 temporal.prepare_materials(render, frame, visualize_motion)?;
             }

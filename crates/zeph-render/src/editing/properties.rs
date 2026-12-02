@@ -1,7 +1,11 @@
-use std::ops::Bound::{self, Excluded, Unbounded};
+use std::{
+    collections::BTreeMap,
+    ops::Bound::{self, Excluded, Unbounded},
+};
 
 use serde::{Deserialize, Serialize};
 
+use super::EntityVisualFields;
 use crate::{
     EntityTransform, EntityVisual,
     components::{ComponentFieldEdits, ComponentValue},
@@ -18,8 +22,40 @@ pub enum EntityPropertyEdit {
         axis: EntityAxis,
         value: f32,
     },
+    TransformFields {
+        #[serde(deserialize_with = "crate::recipe::deserialize_unique_map")]
+        fields: BTreeMap<EntityTransformField, Option<[f32; 3]>>,
+    },
     Visual {
         value: Option<EntityVisual>,
+    },
+    VisualFields {
+        fields: EntityVisualFields,
+    },
+    AnimationStateMachine {
+        value: Option<Box<crate::AnimationStateMachine>>,
+    },
+    ReplaceLocomotionWithAnimationStateMachine {
+        value: Box<crate::AnimationStateMachine>,
+    },
+    AnimationGraphBinding {
+        value: Option<Box<crate::AnimationGraphBinding>>,
+    },
+    BehaviorStateMachine {
+        value: Option<Box<crate::BehaviorStateMachine>>,
+    },
+    BehaviorGraphBinding {
+        value: Option<Box<crate::BehaviorGraphBinding>>,
+    },
+    SpriteAnimation {
+        value: Option<Box<crate::SpriteAnimation>>,
+    },
+    ProjectShader {
+        value: Option<Box<crate::project_shaders::Binding>>,
+    },
+    #[serde(rename = "box_trigger_3d")]
+    BoxTrigger3d {
+        value: Box<crate::components::BoxTrigger3d>,
     },
     ComponentPresence {
         component: String,
@@ -37,7 +73,7 @@ pub enum EntityPropertyEdit {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum EntityTransformField {
     Translation,
@@ -47,6 +83,14 @@ pub enum EntityTransformField {
 
 impl EntityTransformField {
     pub const ALL: [Self; 3] = [Self::Translation, Self::RotationDegrees, Self::Scale];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Translation => "translation",
+            Self::RotationDegrees => "rotation_degrees",
+            Self::Scale => "scale",
+        }
+    }
 
     pub fn metadata(self) -> &'static TransformProperty {
         &ENTITY_TRANSFORM_PROPERTIES[self as usize]

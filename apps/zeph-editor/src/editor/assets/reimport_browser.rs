@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use zeph_asset::AssetId;
+use zeph_render::editing::EditSession;
 
 use super::{
     AssetBrowser, Outcome, ReimportRequest, index,
@@ -48,7 +49,18 @@ impl AssetBrowser {
         self.reimport_notice.status = state;
     }
 
-    pub(super) fn publish_reimport(&mut self, batch: StagedReimport) {
+    pub(super) fn publish_reimport(
+        &mut self,
+        batch: StagedReimport,
+        session: Option<&mut EditSession>,
+    ) {
+        if let Err(error) = session
+            .context("Reimport publication needs an edit session")
+            .and_then(|session| batch.validate_terrain(session))
+        {
+            self.failure(error);
+            return;
+        }
         if let Some(watcher) = &mut self.watcher {
             watcher.pause_cooked();
         }
@@ -113,9 +125,9 @@ impl AssetBrowser {
                 &Changes::source(Path::new("source")),
                 progress,
             )?;
-            let plan = reimport::plan_changed(&fresh);
+            let review = reimport::review_sources(&fresh);
             progress.check()?;
-            Ok(JobResult::ReimportReviewed(plan))
+            Ok(JobResult::ReimportReviewed(review))
         })?);
         Ok(())
     }

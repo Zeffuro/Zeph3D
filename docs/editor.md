@@ -8,9 +8,11 @@ Open **Help → Documentation** for the online manual or **Help → GitHub** for
 
 ## Start with a playable project
 
-1. Choose **New project** from Projects or **File → New Project…** from the editor. Enter a name, choose a new folder, select **Third Person**, and create the project. After a successful creation, the editor uses that project's parent folder for the next suggestion. Edit the suggested path or use **Browse…** to choose somewhere else.
-2. Press **F5**. Hold the right mouse button to look around, move with WASD relative to the camera, and jump with Space. Cross both pads to collect the gold pickups. Watch the HUD counter. Press **E** near the beacon to activate the checkpoint, then **R** to respawn at it. Open **Pause → Course Guide** for the course controls or **Pause → Settings** to try UI scale and control hints.
-3. Use **Scene Settings → Character** to change movement, camera, or [trigger colliders](gameplay.md#add-a-character-trigger). Select either pad's trigger in the Hierarchy to edit its [pickup counter connection](gameplay.md#connect-a-trigger-to-a-hud-label). In **Prefabs**, use the linked course marker to place another beacon. Open **Runtime UI** to [make your own full-screen page](runtime-ui.md#add-a-custom-full-screen-page), or select **Checkpoint sparks** to [preview its particles](#author-particle-emitters).
+On the Projects screen, choose **New project**. Pick **Top-Down 2D** to guide a robot to a relay, **Paper Grove Trail** to walk among flat trees in a 3D world, or **Third Person** for the pickup course below. Each gives you an editable game. Press **F5** to play and **Shift+F5** to return to editing. [Build a 2D scene in any project](#start-a-2d-scene) · [Change a tree or move the finish flag](../projects/showcase/PAPER_GROVE_TRAIL.md)
+
+1. Choose **New project** from Projects or **File → New Project…** from the editor. Edit the prefilled name and check the folder. The suggested folder follows the name and uses the parent of your last created project when available. On Windows, **Browse…** chooses a different parent. Edit **Project folder** directly to use an exact path. Select **Third Person**, then choose **Create project** or press **Enter** from a text field.
+2. Press **F5**. Hold the right mouse button to look around and move with WASD relative to the camera. Cross both pads to collect the gold pickups. Watch the HUD counter. Press **E** near the beacon to activate the checkpoint, then **R** to respawn at it. Open **Pause → Course Guide** for the course controls or **Pause → Settings** to try UI scale and control hints.
+3. Select **Course Objective** in the Hierarchy to edit the [Gameplay State Machine](gameplay.md#author-gameplay-states-in-the-inspector) that updates the HUD hint as you collect pickups. Select either pad's trigger to edit its [pickup counter connection](gameplay.md#connect-a-trigger-to-a-hud-label). Use **Scene Settings → Character** to adjust movement or camera. In **Prefabs**, use the linked course marker to place another beacon. Open **Runtime UI** to [make your own full-screen page](runtime-ui.md#add-a-custom-full-screen-page), or select **Checkpoint sparks** to [preview its particles](#author-particle-emitters).
 4. Stop Play and save your changes. Open **Project → Export project…** to validate and export, then use **Run package** in the Export window to try it.
 
 ## Find scenes, objects, scripts, and text
@@ -21,19 +23,110 @@ Use **Ctrl+Shift+F** (**Cmd+Shift+F** on macOS) to search literal text in Luau f
 
 ## Import a model and reuse it
 
-1. In a Third Person project, drop a glTF or GLB from your file manager onto the **Viewport**. Keep any files referenced by the glTF in their original relative folders. The editor imports the model and its dependencies and places the new entity where you release.
+1. Drop a glTF or GLB from your file manager onto the **Viewport**. Extract ZIP downloads to a folder first and keep referenced files in their original relative folders. The editor imports the model and its dependencies and places the new entity where you release.
 2. The new entity opens in the Inspector with its cooked materials. To raise the visual while leaving its pivot in place, choose **Add Component → Visual Offset**. Click **Y** once, enter a height, and press **Enter**.
 3. Select the entity, press **F1**, search for **make prefab**, and choose **Save selection as prefab…**. Drag the saved prefab out of the **Prefabs** dock twice to place linked copies.
 4. Expand the first copy and change its member’s **Translation Y**. Change **Scale Y** on the second member, then scroll to **Apply to prefab** in the Prefabs dock. Both copies inherit the new scale, and the first keeps its own height.
 5. Save and press **F5** to check the layout in Play. Stop Play before exporting.
 
+### Paint a terrain path
+
+1. In a 3D viewport, choose **Add terrain** if the scene has none. Choose **Paint terrain**, then **Add layer**. The first layer is **Dirt**.
+2. Drag over the terrain. **Radius** shows how far the brush reaches and **Opacity** controls each pass. Use **Erase** or **Shift+drag** to reduce the selected layer's coverage. Undo restores one stroke at a time.
+3. Use **Brush shortcuts** to find the radius and opacity gestures. **Escape** exits the brush. Press **F5** to walk the painted ground, then save before exporting.
+
+Under **Scene Settings → Terrain → Paint layers**, edit the name, color and roughness of a layer, then choose **Apply terrain**. Terrain supports up to four color layers. Paint blends across nearby terrain samples and leaves the sculpted heights and collision surface in place.
+
+### Compose a controllable character
+
+Choose **Add Component → Character Controller** on the root you want to control. You can put the model on the root or add it as a child of a **Group**. Select the root and choose **Fit Capsule to Visual**. A single cube or model fits immediately. If the character also has a hat or weapon, choose the body from the list. The action sets **Capsule height** and **Feet offset** from the body’s position, rotation and scale. The capsule stays centered horizontally on the actor. Adjust **Capsule radius** for the width you want. Fitting preserves the radius when it fits inside the new height.
+
+Add terrain for a sculpted level. In **Select**, dropped models sit on their rendered base. For a flat level, use **Add root → Floor**. In a 3D scene, the Floor has a **Box Collider 3D** in its Inspector and is solid in Play. A plain **Cube** can be made solid by adding the same component. You can group solid surfaces under a fixed parent. Existing scene Character colliders are under **Scene Settings → Character → World colliders**.
+
+For a prop that should fall, give it **Rigid Body 3D** and **Box Collider 3D**. [Make a 3D crate fall](gameplay.md#make-a-3d-crate-fall).
+
+Use **Grid** beside the viewport heading to see the construction grid and the spacing between its lines. The label uses metres in 3D scenes and scene units in 2D. New editor profiles show the grid by default. Change it in the viewport, **View → Construction grid**, or Preferences. Zooming out can widen the visible spacing, and enabled move snapping makes the grid follow the chosen increment.
+
+To use a fixed or Follow camera, place a **Camera** through **Add root** and select **Use for Play** in its Inspector. Its lens and **Follow target** are editable on the Camera entity. With **Camera yaw** movement, WASD follows the chosen camera's horizontal facing. **Use automatic Play camera** restores the built-in orbit rig required for Story Shots.
+
+To give the player a goal, use **Add root → Cube** in the Hierarchy. Move the cube onto the terrain away from the spawn and choose **Make Finish Marker** in the Inspector. The HUD updates when the player reaches the cube. **Pause → Restart** resets the scene. [Finish marker and trigger editing](gameplay.md#make-a-finish-marker)
+
+Press **F5**, click the game view and use **WASD** to move. For a game that uses jumping, enable **Jump** in the Character Controller. You can also opt in with **Enable Jump** when creating a Third Person project. The default binding is **Space**. Right mouse drag orbits the automatic camera. Adjust walkable slope, step height, and ground snap under **Character Controller → Terrain Movement**. The automatic camera checks the same world collision geometry. Under **Scene Settings → Character → Camera rig**, **Obstruction response** offers **Pull in** and **Raise when close**. The raised view tries a higher angle when the camera would otherwise get too close and returns to the requested angle when clear. Save, then run a **Checked** export to test the result outside the editor.
+
+Set **Jump source** to **State Machine** to [choose when the actor requests a jump](gameplay.md#request-a-motor-action-from-a-state).
+
+For skeletal animation, import a GLB containing a skinned mesh with named, in-place clips. Put its visual on the controller root or a child. Use **Add Component → Animation State Machine** on the visual to author your own states. For a walking preset, open **Character Controller → Locomotion**, choose the skinned visual and its **Idle clip** and **Walk clip**, then choose **Enable Locomotion**. Movement blends into walk, and stopping or hitting a wall blends into idle. **Fall clip** is optional and can play when the actor walks off a ledge. **Jump clip** is available when the controller has Jump enabled. Orient child visuals to face local **−Z**.
+
+For a biped on slopes or steps, expand **Character Controller → Foot Placement** on the actor root. Choose the skinned visual that uses Locomotion or an Animation State Machine. Check the suggested pelvis and ankles, then choose **Enable Foot Placement**. You can also select the joints directly. Each ankle needs a knee and hip in its parent chain, and both hips must descend from the pelvis. Older cooked assets show joint numbers. Importing the original GLB with the updated cooker makes its joint names available. During Play, Foot Placement adjusts the sampled pose to nearby walkable surfaces and releases when airborne. Movement, step height, and collision still come from the Character Controller.
+
+### Author animation states
+
+Select a skinned visual or a Sprite with animation clips in the Hierarchy. In the Inspector, choose **Add Component → Animation State Machine**. The **Author an Animation State Machine** result in **F1** can open the same picker. Zeph3D starts the machine with the visual's current clip when it has a unique name. In **Visual → Animation State Machine**, name your states, pick their clips, and choose whether each clip loops. Set **Playback speed** on each state. For example, 0.5× plays half as fast and 2× plays twice as fast. **Clip finished** follows the clip's playback speed. Transition crossfade durations are measured in seconds of Play.
+
+If built-in Locomotion drives the selected visual, **Add Component → Animation State Machine** converts its configured clips into editable states. The same action is available under **Visual → Animation State Machine → Switch to Animation State Machine**. Idle and Walk gain movement-speed transitions. An assigned Fall clip works with Jump off. An assigned Jump clip becomes a Rise state when the controller has Jump enabled. The Character Controller keeps its facing and Foot Placement settings. Converted states start at 1×. Undo restores the previous Locomotion setup.
+
+Open a transition row to edit its source, destination, condition and optional crossfade. **Action pressed** uses a Gameplay action from **Project Settings → Input Map**. **Variable equals** compares a declared scene or game value. **Clip finished** switches from a one-shot clip. The first matching transition from the current state wins. Use **Earlier** and **Later** to change priority.
+
+A skinned visual on or below a Character Controller's actor can also check **Controller grounded**, **Controller airborne**, **Airborne outside autostep**, **Horizontal speed**, and **Vertical speed**. Use **Airborne outside autostep** on a Fall transition to keep the current animation while the capsule crosses a climbable step. Locomotion conversion uses this condition for descent. To update an existing graph, open each transition into Fall and change **Controller airborne** to **Airborne outside autostep**.
+
+**Add AND condition** makes a transition require every listed condition. For example, enter a walking state when the controller is grounded and horizontal speed is above 0.2 m/s. Return to standing at or below that speed. Horizontal speed measures movement after collision, relative to the surface carrying the character. Vertical speed is positive on the way up and negative on the way down.
+
+For a walking character with Jump off, use states such as `Stand` and `Walk`. Use **Facing → Face movement** on the Character Controller to turn the actor and its visual children with the movement input. To author rules such as a sentry's patrol and alert behavior, attach a [Gameplay State Machine](gameplay.md#author-gameplay-states-in-the-inspector) to the actor. It can write gameplay values that the visual's transitions read.
+
+Choose **Apply state machine** above the state fields to commit the graph as one undoable edit. **Revert** discards your draft. During Play, the Inspector header shows the selected entity's current state and clip time. Save the entity as a prefab to place more copies, each with independent playback. Each visual can use the state machine, direct clip playback, or Character Controller locomotion. Clear any direct playback markers before attaching a state machine.
+
+#### Share animation states across visuals
+
+1. On a visual with an inline animation state machine, open **Save as shared graph**. Give the graph a name and choose **Create shared graph**. Its states and transitions become a project asset, and the original visual keeps its clips.
+2. Select another skinned visual or animated Sprite. In **Visual → Animation State Machine**, choose that graph under **Source** or drag it from **Assets → Animation Graphs** onto **Source**.
+3. Use **Clip bindings** to match each graph slot to a clip on the selected visual. Under **Variable bindings**, different actors can map the same rule to their own scene or game variable. Choose **Apply bindings**.
+
+Each visual has its own current state and clip time. **Shared graph definition → Apply shared graph** changes the rules for every visual using that asset. Use **Bindings for future slots** on the visuals before adding a clip slot to a graph they already use. To edit one visual's graph independently, choose **Source → Inline → Make inline copy**.
+
+For a looping prop, use **Visual → Animations → Animation playback**. If a clip supplies the capsule's movement, configure it in **Scene Settings → Character → Root motion**. See [Root Motion Course and Skin Playback Workshop](#play-and-test-a-scene).
+
+Blank 3D starts in Standard. Compatible scenes can use larger static and animated meshes in Standard and HDR. Choose HDR for its lighting, exposure, and environment options under **Scene Settings → Environment and background → HDR lighting**. If a model exceeds the scene budget on placement, the imported asset stays available in **Assets**.
+
 To update the model, edit the managed copy or a dependency under your project's `source/` folder. Press **F1**, search for **Reimport a changed asset**, and choose **Review changes…** to see affected assets and their changed inputs. Confirm **Reimport** to rebuild the reviewed assets together. For one source, select the file in **Asset Sources** and choose **Details → Reimport changed dependents**. The editor refreshes the loaded assets in place and preserves unsaved edits and Undo history. During Play, the refresh takes effect when you stop the session. Scene and prefab references keep their asset IDs.
 
 To inspect a cooked asset, select it and open **Details**. **Dependencies** shows files that need attention first and labels the primary source, external glTF inputs and generated material textures. Click a linked filename to reveal it in **Assets** or **Sources**.
 
+## Start a 2D scene
+
+Choose **Top-Down 2D** in **New project** to start with a playable room. Press **F5**, guide the robot around the divider, and reach the amber relay. **Pause → Restart** resets the room. In Edit, use the Hierarchy to change the robot, divider, goal, or camera.
+
+1. Use the **+** beside the scene tabs and choose **2D (XY)** when creating a scene. The scene opens facing the XY plane in an orthographic view. A **Blank 2D** project starts with this same setup. A project can contain both 2D and 3D scenes, and rendering settings belong to each scene.
+2. Choose **Hierarchy → Add root → Sprite** and pick a texture. If the project has no textures, the chooser's **Open Assets** action takes you to the texture list. Drop a PNG, JPEG, or KTX2 into Assets, or use **Import files…** on Windows. Select the imported texture and choose **Add Sprite**, or drag it to the 2D viewport to place it at the pointer. To put a sprite under a shared transform, add a **Group** and choose **Add child → Sprite** on it.
+3. Select a sprite in the Hierarchy or click its rectangle in the viewport. The Inspector's **Visual** section changes the texture and dimensions. The usual transform, duplicate, and Undo controls work on sprites.
+4. To move a character with the project's Move actions, select its entity and choose **Add Component → Top-Down Movement**. The top of the Inspector offers **Add Character Body 2D** when the body is missing, then lets you choose a **Box Collider 2D** or **Circle Collider 2D**. You can also add each component directly. The sprite can be on the same entity or a visual child. Add a collider on an obstacle to make it solid. The selected collider outline shows its size and offset independently of the sprite.
+5. Press **F5** and use **WASD**. **Project → Project Settings → Input Map** changes the movement bindings. To add a goal, place a separate entity with a 2D collider and check **Sensor**. Choose **Make Finish Marker** in the Inspector to add a HUD and Restart. Use **Trigger events** to [wire a sensor to your own HUD](gameplay.md#make-a-2d-goal-with-a-sensor).
+6. For a separate view, add a **Camera** from the Hierarchy and select **Use for Play** in the Inspector. Keep **Motion → Fixed** for a stationary view, or choose **Follow** and set the character as the **Follow target**. Save and run a **Checked** export to try the scene outside the editor.
+
+### Place a Sprite in a 3D scene
+
+Select a texture in **Assets** and drag it onto a surface in the 3D viewport. The point you drop on anchors the center of the Sprite. For a tree whose trunk ends at the lower edge of the image, raise the Sprite by half its height to put the trunk on the ground. **Add Sprite** places it at the editor camera’s target. To attach it to another entity, select the parent and use **Hierarchy → Add child → Sprite**. Under **Visual → Facing**, choose how its image turns.
+
+- **Fixed** keeps the image in the Sprite’s local XY plane. Use it for a sign attached to a wall.
+- **Face camera upright** turns a tree or standing character toward the viewer around the world’s vertical axis. From straight overhead, you see its edge.
+- **Face camera** also tilts toward a high or low camera. Use it for a glow or marker that should stay visible from above.
+
+Facing changes the picture. The entity, its children and its collider keep their authored placement. A Sprite can share a small 3D scene with meshes in Standard or HDR. In HDR, solid pixels participate in scene depth and exposure, and transparent cutouts show the world behind them. Scenes that require indexed mesh rendering currently lack this Sprite path. [Try Paper Grove](../projects/showcase/paper-grove.project.json)
+
+To try this in a game, choose **New project → Paper Grove Trail**, give your copy a name and folder, then choose **Create project**. Press **F5** and use **WASD** to walk between the upright pines to the red flag. The guide shows how to move a tree and change where the trail ends. [Edit the trail](../projects/showcase/PAPER_GROVE_TRAIL.md)
+
+### Animate a sprite sheet
+
+Select a Sprite in the Hierarchy and assign its sheet under **Visual → Asset**. Open **Sprite Animation** and choose **Add sprite animation**. Name a clip, set its frames per second, and set the cell size, spacing and margin to match your sheet. Click the frames in playback order. For an irregular sheet, add a rectangle and enter its pixel bounds. Select a frame to see its preview. Choose the **Starting clip** and apply the sprite animation.
+
+### Animate separate images
+
+Extract the PNGs and drop them together into **Assets**. Place one as a Sprite, then select that Sprite in the Hierarchy. Under **Sprite Animation → Add sprite animation**, name the clip `Walk` and choose **Separate images**. Use **Add image frame** to pick `character_beige_walk_a` and then `character_beige_walk_b` from the Kenney New Platformer Pack. Select a frame to preview or reorder it. To replace that frame, choose another **Frame texture** or drag a texture from Assets onto the field or thumbnail. The field also works with previews turned off. Choose **Apply sprite animation** and press **F5** to play.
+
+For gameplay-driven animation, select the Sprite and choose **Add Component → Animation State Machine**. Assign a named clip to each state. On a Sprite below **Top-Down Movement**, use **Movement speed** above your threshold to enter a walk state and at or below that threshold to return to idle. Movement speed measures how far the actor moved after collision. Sprite transitions switch clips immediately. The 2D scene can share a project with HDR 3D scenes.
+
 ## Edit the Showcase
 
-Open `projects/showcase` in Zeph3D Editor. Search for a scene in the **Project** panel and open it. Press **F5** to start Play. Edit the title, background, or camera from **Scene → Scene Settings**. **Undo** and **Redo** work on authored changes. **Save copy** writes a new manifest. See [Showcase walkthroughs](showcase.md) for more examples.
+Open `projects/showcase` in Zeph3D Editor. Search for a scene in the **Scenes** panel and open it. Press **F5** to start Play. Edit the title, background, or camera from **Scene → Scene Settings**. **Undo** and **Redo** work on authored changes. **Save copy** writes a new manifest. See [Showcase walkthroughs](showcase.md) for more examples.
 
 The menu bar sits above the project title. **File** handles documents and export, **Edit** holds history and shortcuts, **View** manages panels and camera, and **Scene** holds authoring and Play commands.
 
@@ -69,6 +162,8 @@ In Showcase, open **Editor Preferences → Extensions**. Enter `source/survey-to
 
 Select the beacon and change **Height** under its Rust Script properties. Press **F5** to see the actor move to that height. The extension checkbox controls its editor dock and command. Existing beacons keep their authored properties, and Checked export includes their referenced Wasm behavior.
 
+Install `source/asset-review.zephextension.json` from Showcase to try **Asset Review**. Open it with **F1** and choose **Scan asset sources**. If a managed import's source files have changed, select its cooked asset to see the changed inputs. **Show in Assets** opens that asset's details. Use **Assets → Sources → Review changes…** when you're ready to reimport.
+
 **Window → Plugin Panels** opens the named panels contributed by enabled plugins. You can also find them by name with **F1**. **Scene Summary** is a named panel from the included plugin. Move its tab or dock it alongside any other editor view. Save the layout to restore it next time.
 
 Each settings panel opens in a resizable window and is focused if already open. **Dock in workbench** moves it to the main workspace, and **Undock** in the tab's context menu moves it back. Project Settings shares the editor's undo history and has a **Save project** button. Open **Gameplay Catalog** there to author project-wide items, quests and dialogue. [Gameplay Catalog guide](gameplay.md#author-shared-items-quests-and-dialogue)
@@ -101,17 +196,25 @@ Left-drag the center of the orientation ring to orbit. Click a signed axis to sn
 
 1. Frame the shot with the editor camera, then choose **Add root** or **Add child** in the Hierarchy and search for **Camera**. The placed camera starts at the current view.
 2. Select the camera entity. Move or rotate it and use **Camera preview** in the viewport toolbar to check its 16:9 view. In **Inspector → Camera**, adjust field of view or orthographic height, then choose **Apply lens**.
-3. Use **Align to View** to copy the current viewport position and aim to the selected camera while keeping its lens. Use **Look through** to preview it or **Use for Play** to set it as the scene camera for Play and standalone. Character-controlled scenes keep their gameplay camera.
+3. Use **Align to View** to copy the current viewport position and aim to the selected camera while keeping its lens. Use **Look through** to preview it or **Use for Play** to set it as the scene camera for Play and standalone. Character scenes support fixed and Follow cameras for Play.
 
 The camera follows its parent. **Detach camera** keeps the current shot as a saved view. Detach or remove the camera from the Inspector before deleting its entity.
 
 ### Follow a target or animate a camera path
 
-Open **Inspector → Camera → Motion** for a placed camera, or edit a saved camera from **Scene Settings**. Set **Motion** to **Follow** and choose a **Follow target**, a **Look At target**, or both. Follow can use a world-space or target-relative offset. Position and aim damping are independent and measured in seconds. Use **Apply follow** to save.
+Open **Inspector → Camera → Motion** for a placed camera, or edit a saved camera from **Scene Settings**. Set **Motion** to **Follow** and choose a **Follow target**, a **Look At target**, or both. The first **Follow target** takes effect when selected. Follow can use a world-space or target-relative offset. Position and aim damping are independent and measured in seconds. Use **Apply follow** to save the remaining settings.
 
-With a **Follow target** selected, enable **Camera collision** and apply the follow settings. On each blocking entity, choose **Add Component → Camera Obstacle**. The box is centered on the entity and defaults to a local half extent of 1 scene unit on each axis. The entity's model transform positions, rotates, and scales the box. If the parent hierarchy shears the box, collision uses an enclosing box. The sphere probe starts at the follow target plus **Pivot height** and uses **Probe radius** to keep clearance. The camera pulls in immediately when blocked and returns as the obstruction clears, using **Recovery damping** in seconds.
+In a 3D scene, use **Hierarchy → Add root → Wall** to place a wall with **Box Collider 3D**. Select the camera, assign its **Follow target**, and enable **Camera collision**. With **Collision source** set to **Solid colliders**, click **Apply follow**. The **Obstruction mask** includes all layers by default and can select named layers defined in **Project Settings → Collision Layers**. Use **Look through** to check how the camera responds to the wall.
 
-For a path, set **Motion** to **Path** and create the first key. Navigate with the editor camera, set **Capture time**, and choose **Capture viewport key**. Each key stores a pose and lens. Set how the camera leaves each key with **Hold**, **Linear**, or **Smooth**. Scrub the path in Edit mode, and use **Use for Play** to make it the active shot. Enable **Repeat in Play** for a loop. The **Camera Motion Workshop** in Showcase includes both camera setups.
+**Solid colliders** also sweeps sculpted terrain. In a Character scene, **Terrain membership** under **Scene Settings → World and gameplay → Character → World colliders** controls which layers the terrain belongs to. The placed camera uses its own obstruction mask. In a scene without a Character, terrain belongs to all layers.
+
+For a 3D Follow camera, choose **Raise when close** under **Obstruction response** to try a higher view when an obstruction would bring the camera close. The camera sweeps each candidate and pulls in when the higher view is blocked. **Recovery damping** eases the return to the authored offset. **Look At target** controls the framing from the resulting camera position.
+
+For camera-only boxes, choose **Add Component → Camera Obstacle** on each blocker and set **Collision source** to **Camera obstacles**. Existing cameras set up with these boxes keep using them. The obstacle box is centered on the entity and defaults to a local half extent of 1 scene unit on each axis. The entity's model transform positions, rotates, and scales the box. If the parent hierarchy shears the box, collision uses an enclosing box.
+
+The sphere probe starts at the follow target plus **Pivot height** and uses **Probe radius** to keep clearance. The camera pulls in immediately when blocked and returns as the obstruction clears, using **Recovery damping** in seconds.
+
+For a path, set **Motion** to **Path** and create the first key. Navigate with the editor camera, set **Capture time**, and choose **Capture viewport key**. Each key stores a pose and lens. Set how the camera leaves each key with **Hold**, **Linear**, or **Smooth**. Scrub the path in Edit mode. In a static scene, choose **Use for Play** to make the path active and **Repeat in Play** to loop it. Character scenes can use paths for Story Shots. The **Camera Motion Workshop** in Showcase includes both camera setups.
 
 ### Reveal a character checkpoint
 
@@ -119,7 +222,7 @@ In a character scene with a checkpoint, save a perspective view from the viewpor
 
 To animate a checkpoint or Luau shot, set **Motion** to **Path** on its saved perspective view. Choose **Look through** to preview the path, then click a timeline key to select it and scrub to its pose. The path starts when the shot begins and runs for the configured hold. After the final key, the camera holds that pose unless **Repeat during shot** is enabled. An early return starts from the last displayed pose.
 
-Toggle **View → Construction grid** to show the world axes and move-snap spacing in Edit. The grid uses the Move grid value in the viewport's snap controls and displays coarser multiples as you zoom out. Front and Back use XY, Left and Right use YZ, and Top and Bottom use XZ.
+Use **Grid** in the viewport toolbar or **View → Construction grid** to show the world axes and line spacing in Edit. With snapping off, base spacing is one metre in 3D and one unit in 2D. With snapping on, the Move grid value sets base spacing. The grid displays coarser multiples as you zoom out. Front and Back use XY, Left and Right use YZ, and Top and Bottom use XZ.
 
 New projects store settings and scene references in `project.zephproject`. Each scene is a separate JSON document under `scenes/` with a stable scene ID. **File → Save** checks for external changes, writes changed scene documents, and updates the index. Keep the referenced scene files with the project when copying it.
 
@@ -129,7 +232,7 @@ Open a project folder or a manifest directly with **File → Open Project…**. 
 
 **File → Recent Projects** remembers up to 12 opened manifests, including Save As destinations. An unsaved project prompts before switching. **Remove missing entries** clears stale entries from the list. For automation, use `inspect_recent_projects`, `open_recent_project`, and `remove_missing_recent_projects`. Pass `--state-dir DIRECTORY` before the control flag to persist a separate history for automation. Windowless control uses an in-memory list by default.
 
-Choose **Scene → New scene** to create an editable scene. Open scenes from the Project dock and switch between their tabs above the viewport. Each scene keeps its own selection and editor camera.
+Choose **Scene → New scene** to create an editable scene. Open scenes from the **Scenes** dock and switch between their tabs above the viewport. The **Hierarchy** shows the active scene's name above its objects. Each scene keeps its own selection and editor camera.
 
 ## Prefabs and recipes
 
@@ -160,7 +263,7 @@ Play **Streamed Spatial Audio** to hear the moving chime. **Pause** suspends out
 
 To keep a position from Play, open **Character and Camera Course**, move the character, and pause. Choose **Apply Positions**, check **Character**, and choose **Apply and Stop**. The dialog shows the local positions before and during Play. Each apply is one undoable edit. Ordinary **Stop** discards gameplay changes.
 
-In **Action Input Workshop**, click the game view to steer with WASD or the arrow keys. Press **R** to reset. Touch dragging steers on touch devices. Use the D-pad or left stick of an XInput controller on Windows or an evdev gamepad on Linux. Use **Shift+F1** or click another panel to return keyboard focus to the editor. Open **Project → Input Map** to browse gameplay and menu actions, edit their bindings, or apply an All devices, Keyboard, Gamepad or Touch preset. Stop Play before authoring bindings. Save the project to include its revised bindings in an export.
+In **Action Input Workshop**, click the game view to steer with WASD or the arrow keys. Press **R** to reset. Touch dragging steers on touch devices. Use the D-pad or left stick of an XInput controller on Windows or an evdev gamepad on Linux. **Shift+F5** stops Play, **F6** pauses or resumes, and **F7** steps while paused. If the game uses the same shortcut, press **Shift+F1** or click another panel to return keyboard focus to the editor, then use the shortcut. Open **Project → Input Map** to browse gameplay and menu actions, edit their bindings, or apply an All devices, Keyboard, Gamepad or Touch preset. Stop Play before authoring bindings. Save the project to include its revised bindings in an export.
 
 Choose **Add binding → Keyboard** or click an existing keyboard binding. Press a key or hold the modifiers and press the key to capture the chord. The capture includes Insert, punctuation, and the function keys your platform reports.
 
@@ -224,9 +327,11 @@ Select an entity and choose **Attach particle emitter** to use the same componen
 
 ## Sculpt terrain
 
-Open **Terrain Survey** in the showcase and choose **Sculpt terrain** alongside the transform tools. Click or drag over the surface and release to commit one undoable stroke. Hold **Shift** as you begin a stroke to lower terrain, or select **Raise** or **Lower** in the tool controls. Hold **B** and drag horizontally with the primary mouse button to adjust radius. Hold **Shift+B** and drag to adjust strength. **Escape** cancels a stroke or brush adjustment. In an empty entity scene, use **Add Terrain** in the viewport toolbar. Enter **Play** and use **WASD** to walk the edited surface.
+In a 3D entity scene, choose **Add terrain** in the viewport toolbar to create, frame and start sculpting terrain. In an Orthographic XY scene, use **Scene Settings → World and gameplay → Terrain → Add 3D terrain**, then select **Sculpt terrain** in the viewport. Terrain and 2D physics use separate scenes. Use **Frame terrain** in Scene Settings to bring terrain back into view. Click or drag over the surface and release to commit one undoable stroke. Hold **Shift** as you begin a stroke to lower terrain, or select **Raise** or **Lower** in the tool controls. Hold **B** and drag horizontally with the primary mouse button to adjust radius. Hold **Shift+B** and drag to adjust strength. **Escape** cancels a stroke or brush adjustment. In **Terrain Survey**, enter **Play** and use **WASD** to walk the edited surface.
 
-Use **Add terrain** in the Terrain Inspector to create a height grid in an entity scene. The Inspector edits its origin, cell size, dimensions, colors and individual sample heights. Width and depth count sample points, with up to 25 per axis within the scene's vertex budget. The project saves heights in X order within each row, advancing along Z. Scenes with a Character component build collision from the saved terrain triangles when Play starts or the standalone scene loads.
+For a path or patch of ground cover, switch to **Select** and drop a `.glb` mesh onto the terrain. The model uses its cooked materials. Use the grid to space copies or save a group of props as a prefab to place the group again. The terrain supplies the walkable surface. Add a **Box Collider 3D** to a prop when you want it to block movement.
+
+The Terrain section edits the grid's origin, cell size, dimensions, colors and individual sample heights. Width and depth count sample points, with up to 25 per axis within the scene's vertex budget. The project saves heights in X order within each row, advancing along Z. Scenes with a Character component build collision from the saved terrain triangles when Play starts or the standalone scene loads.
 
 Direct control provides the `set_terrain` and `sculpt_terrain` edit actions, the `set_terrain_brush` tool settings, and `terrain_height` and `terrain_hit` queries.
 

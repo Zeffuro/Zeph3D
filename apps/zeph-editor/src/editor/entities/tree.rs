@@ -5,7 +5,7 @@ use std::{
 
 use zeph_render::{Entity, EntityEditorState, EntityScene};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Tree {
     nodes: Vec<Node>,
     indices: HashMap<String, usize>,
@@ -19,6 +19,7 @@ pub(super) struct Tree {
     row_rebuilds: usize,
 }
 
+#[derive(Clone)]
 struct Node {
     id: String,
     name: String,
@@ -228,6 +229,15 @@ impl Tree {
 
     pub fn has_children(&self, node: usize) -> bool {
         !self.nodes[node].children.is_empty()
+    }
+
+    pub fn descendants(&self, id: &str) -> impl Iterator<Item = usize> {
+        self.index(id)
+            .into_iter()
+            .flat_map(move |node| {
+                self.order[self.nodes[node].start + 1..self.nodes[node].end].iter()
+            })
+            .map(|row| row.node)
     }
 
     pub fn in_subtree(&self, node: usize, root: usize) -> bool {

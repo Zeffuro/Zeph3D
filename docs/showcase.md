@@ -1,6 +1,6 @@
 # Showcase walkthroughs
 
-Open the Showcase project in Zeph3D and search the **Project** panel by scene name. See [Getting started](getting-started.md#try-the-showcase) for opening the project.
+Open the Showcase project in Zeph3D and search the **Scenes** panel by scene name. See [Getting started](getting-started.md#try-the-showcase) for opening the project.
 
 ## Scene walkthroughs
 
@@ -9,6 +9,8 @@ Open **2D Radiance Cascades** to see colored light from three emitters and shado
 To enable this lighting on a `sprite_tiles` scene, add `radiance_cascades` inside `geometry`. Set `resolution` to the light grid size, from 1 to 128 cells per axis, and `ambient` to a linear RGB multiplier. Author up to 64 opaque `blocks` using `[left, top, right, bottom]` bounds in canvas coordinates. Omit `emission` for a dark blocker, or supply a linear RGB emission value. A block can move with `motion`, which takes an `[x, y]` `offset` and a positive `period_seconds`. It reaches the offset halfway through the period and returns to its starting bounds at the end. The result modulates the canvas sprites and tiles, and screen overlays retain their original colors.
 
 The `hybrid` scene starts at an isometric angle with a cooked mesh and camera-facing sprites in the same world. Press **I** to switch projection, and click an object to select it.
+
+Open **Paper Grove** as a project to try upright tree sprites in a 3D scene. Select **Pines → Trailhead pine** and orbit the tree. Switch between **Trailhead** and **Hillside** to see how the canopy looks from above. The transparent pine was rendered from a CC0 model. The rocks use a 3D mesh from the same pack. [Paper Grove project](../projects/showcase/paper-grove.project.json) · [Kenney Nature Kit](https://kenney.nl/assets/nature-kit)
 
 Open **Translucent World Sprites** to see overlapping camera-facing signal rings. **Inspector → Scene → World sprites** edits the position, size, tint and opacity of each ring. The `set_hybrid_sprite` editor action takes a scene ID, a zero-based `index`, and the complete `sprite` object.
 
@@ -52,7 +54,7 @@ Set `radiance_cascades` in `hdr_lighting` scene geometry with `rays_per_receiver
 
 The planner allows up to 128 MiB of radiance buffers per scene. An oversized plan reports its required bytes and the limit. Graphics devices also enforce their own buffer and dispatch limits. The optional `rays_per_receiver` setting accepts 64–256 and defaults to 256. A lower ray count reduces the trace workload and can help a scene fit the budget.
 
-Open **HDR Color Grading** and expand **Inspector → Color grade** to adjust Contrast, Saturation, and RGB gain. **Preview ungraded** switches to the original colors for comparison. The player exposes the same view as `--lighting-view ungraded`.
+Open **HDR Color Grading** and expand **Inspector > Color grade**. Adjust warmth and tint for a cast across the scene, or open **Tonal ranges** to color shadows, midtones and highlights separately. Black point and white point set the input levels. Contrast, saturation and RGB gain are also available. **Preview ungraded** switches to the original colors for comparison. The player exposes the same view as `--lighting-view ungraded`.
 
 Open **Screen-Space Ambient Occlusion** and expand **Inspector → Ambient occlusion** to adjust the world-space radius and intensity. The AO factor and linear depth views are also available in the player with `--lighting-view ao` and `--lighting-view depth`.
 

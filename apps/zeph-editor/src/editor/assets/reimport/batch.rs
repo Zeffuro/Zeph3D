@@ -48,21 +48,43 @@ pub(in crate::editor::assets) struct ChangedAsset {
     ambiguous: bool,
 }
 
-pub(in crate::editor::assets) fn plan_changed(index: &Index) -> ChangedPlan {
+impl ChangedAsset {
+    pub fn has_unique_identity(&self) -> bool {
+        !self.ambiguous
+    }
+}
+
+pub(in crate::editor::assets) struct SourceReview {
+    pub plan: ChangedPlan,
+    pub invalid_sources: Vec<(PathBuf, String)>,
+}
+
+pub(in crate::editor::assets) fn review_sources(index: &Index) -> SourceReview {
     let mut assets = BTreeMap::<AssetId, ChangedAsset>::new();
     let mut changed = BTreeSet::new();
     let mut inputs = BTreeMap::new();
+    let mut invalid = BTreeMap::new();
     for (row, file) in index.files.iter().enumerate() {
         if file.source || !file.kind.is_cooked() {
             continue;
         }
         let Some(id) = &file.id else { continue };
-        let sources = index
-            .detail(row)
-            .filter(|dep| dep.source && dep.state == DependencyState::Changed)
-            .filter_map(|dep| dep.path)
-            .collect::<BTreeSet<_>>();
-        if sources.is_empty() {
+        let mut sources = BTreeSet::new();
+        let mut blocked = false;
+        for dep in index.detail(row).filter(|dep| dep.source) {
+            let Some(path) = dep.path else { continue };
+            if dep.state == DependencyState::Changed {
+                sources.insert(path);
+            } else if dep.state == DependencyState::Invalid
+                && let Some(error) = index
+                    .find(&path)
+                    .and_then(|row| index.files[row].error.as_ref())
+            {
+                blocked = true;
+                invalid.entry(path).or_insert_with(|| error.clone());
+            }
+        }
+        if blocked || sources.is_empty() {
             continue;
         }
         changed.extend(sources.iter().cloned());
@@ -103,10 +125,13 @@ pub(in crate::editor::assets) fn plan_changed(index: &Index) -> ChangedPlan {
             }
         }
     }
-    ChangedPlan {
-        assets: assets.into_values().collect(),
-        source_count: changed.len(),
-        inputs,
+    SourceReview {
+        plan: ChangedPlan {
+            assets: assets.into_values().collect(),
+            source_count: changed.len(),
+            inputs,
+        },
+        invalid_sources: invalid.into_iter().collect(),
     }
 }
 
@@ -122,7 +147,7 @@ pub(in crate::editor::assets) fn stage_changed(
     let root = project_root(root)?;
     // Invalidate both managed directories even if file timestamps were preserved.
     let index = index::scan(&root, cached, &Changes::source(Path::new("")), progress)?;
-    let current = plan_changed(&index);
+    let current = review_sources(&index).plan;
     ensure!(
         current == expected,
         "Changed source dependents have changed since review. Refresh the review and retry."

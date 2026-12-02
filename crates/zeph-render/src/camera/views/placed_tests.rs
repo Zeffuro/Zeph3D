@@ -1,9 +1,12 @@
+use std::time::Duration;
+
 use glam::{EulerRot, Quat, Vec3};
+use zeph_input::PlayerActions;
 use zeph_rhi::Extent;
 
 use super::*;
 use crate::{
-    Project, ViewStyle,
+    MovementBasis, Project, SceneRenderer, ViewStyle,
     editing::{EditCommand, EditSession},
 };
 
@@ -20,6 +23,18 @@ const PROJECT: &str = r#"{
             "target":[0,0,0],"yaw":0,"pitch":0,"distance":4,"projection":"perspective",
             "orthographic_depth":6,"fov_y_degrees":60,"orthographic_height":5
         }}],"play":"main"}
+    }]
+}"#;
+
+const CHARACTER: &[u8] = br#"{
+    "version":1,"title":"Character cameras","default_scene":"room",
+    "scenes":[{"id":"room","title":"Room","background":[0,0,0],
+        "geometry":{"type":"entities","entities":[
+            {"id":"actor","name":"Actor","transform":{"translation":[0,0.02,0]}},
+            {"id":"floor","name":"Floor","transform":{"translation":[0,-0.2,0],"scale":[5,0.2,5]},
+              "visual":{"type":"cube"}},
+            {"id":"mount","name":"Camera mount","transform":{"translation":[0,3,9]}}
+        ],"character":{"actor":"actor","colliders":[{"entity":"floor"}]}}
     }]
 }"#;
 
@@ -114,5 +129,158 @@ fn missing_placed_camera_anchor_and_deleting_live_anchor_are_rejected() -> Resul
     session.execute(EditCommand::Undo {})?;
     session.execute(EditCommand::Undo {})?;
     assert_eq!(session.manifest_json()?, before);
+    Ok(())
+}
+
+#[test]
+fn character_play_renders_from_a_saved_fixed_or_follow_camera() -> Result<()> {
+    let mut edit = EditSession::read_manifest(CHARACTER)?;
+    let automatic = Project::read_manifest(CHARACTER)?;
+    let extent = Extent {
+        width: 640,
+        height: 360,
+    };
+    let mut default_play = SceneRenderer::new(&automatic, 0)?;
+    default_play.capture_viewport_projection(true);
+    default_play.frame_at_current_pose(&automatic, extent, Duration::ZERO)?;
+    let default_view = default_play
+        .captured_viewport_projection()
+        .unwrap()
+        .clip_from_world();
+
+    let mut cameras = SceneCameras::default();
+    let pose = EditorCamera::for_scene(&automatic.scenes[0]).pose();
+    cameras.views.push(SceneCamera {
+        id: "fixed".into(),
+        name: "Fixed angle".into(),
+        attached_to: Some("mount".into()),
+        pose,
+        display: CameraDisplay::Scene,
+    });
+    cameras.views.push(SceneCamera {
+        id: "follow".into(),
+        name: "Follow angle".into(),
+        attached_to: None,
+        pose,
+        display: CameraDisplay::Scene,
+    });
+    cameras.set_motion(
+        "follow".into(),
+        Some(CameraMotion::Follow(CameraFollow {
+            follow: Some("actor".into()),
+            offset: [0.0, 1.0, 6.0],
+            position_damping: 0.0,
+            ..CameraFollow::default()
+        })),
+    );
+
+    let moving: PlayerActions =
+        serde_json::from_str(r#"{"held":["move_right"],"pressed":[],"released":[]}"#)?;
+    for id in ["fixed", "follow"] {
+        cameras.play = Some(id.into());
+        edit.execute(EditCommand::SetSceneCameras {
+            scene: "room".into(),
+            cameras: cameras.clone(),
+        })?;
+        let project = Project::read_manifest(edit.manifest_json()?.as_slice())?;
+        let scene = &project.scenes[0];
+        let view = scene.cameras.find(id).unwrap();
+        let mut play = SceneRenderer::new(&project, 0)?;
+        play.capture_viewport_projection(true);
+        play.frame_at_current_pose(&project, extent, Duration::ZERO)?;
+        assert_ne!(
+            play.captured_viewport_projection()
+                .unwrap()
+                .clip_from_world(),
+            default_view
+        );
+        let start_eye = Vec3::from_array(play.sampled_camera(scene, view)?.eye());
+        let start_feet = Vec3::from_array(play.character_snapshot().unwrap().feet);
+
+        for tick in 1..=10 {
+            play.apply_input(&moving)?;
+            play.frame_at_current_pose(&project, extent, Duration::from_millis(tick * 17))?;
+        }
+        let actual = play
+            .captured_viewport_projection()
+            .unwrap()
+            .clip_from_world();
+        let sampled = play.sampled_camera(scene, view)?;
+        assert_eq!(
+            actual,
+            sampled.view(extent, scene.style).clip.to_cols_array_2d()
+        );
+        let feet = Vec3::from_array(play.character_snapshot().unwrap().feet);
+        assert!(feet.x > start_feet.x + 0.1);
+        let eye = Vec3::from_array(sampled.eye());
+        if id == "fixed" {
+            assert_eq!(eye, Vec3::new(0.0, 3.0, 9.0));
+        } else {
+            assert!(
+                eye.abs_diff_eq(start_eye + feet - start_feet, 1e-5),
+                "{eye:?}"
+            );
+        }
+    }
+    edit.execute(EditCommand::Undo {})?;
+    assert_eq!(
+        edit.project().scenes[0].cameras.play.as_deref(),
+        Some("fixed")
+    );
+    edit.execute(EditCommand::Undo {})?;
+    assert!(edit.project().scenes[0].cameras.is_empty());
+    Ok(())
+}
+
+#[test]
+fn separate_play_camera_and_camera_yaw_can_be_set_in_either_order() -> Result<()> {
+    let edit = EditSession::read_manifest(CHARACTER)?;
+    let scene = &edit.project().scenes[0];
+    let mut character = scene.character().unwrap().clone();
+    character.movement_basis = Some(MovementBasis::CameraYaw);
+    let set_character = EditCommand::SetCharacter {
+        scene: "room".into(),
+        character: Some(Box::new(character)),
+    };
+    let mut cameras = SceneCameras::default();
+    cameras.views.push(SceneCamera {
+        id: "fixed".into(),
+        name: "Fixed angle".into(),
+        attached_to: Some("mount".into()),
+        pose: EditorCamera::for_scene(scene).pose(),
+        display: CameraDisplay::Scene,
+    });
+    cameras.play = Some("fixed".into());
+    let set_camera = EditCommand::SetSceneCameras {
+        scene: "room".into(),
+        cameras,
+    };
+    for (first, second) in [
+        (set_camera.clone(), set_character.clone()),
+        (set_character, set_camera),
+    ] {
+        let mut edit = EditSession::read_manifest(CHARACTER)?;
+        let original = edit.manifest_json()?;
+        edit.execute(first)?;
+        let intermediate = edit.manifest_json()?;
+        edit.execute(second)?;
+        let saved = edit.manifest_json()?;
+        let reopened = EditSession::read_manifest(saved.as_slice())?;
+        let scene = &reopened.project().scenes[0];
+        assert_eq!(scene.cameras.play.as_deref(), Some("fixed"));
+        assert_eq!(
+            scene.character().unwrap().movement_basis,
+            Some(MovementBasis::CameraYaw)
+        );
+        assert_eq!(scene.cameras.play_camera_blocker(scene, "fixed"), None);
+        assert_eq!(reopened.manifest_json()?, saved);
+        edit.execute(EditCommand::Undo {})?;
+        assert_eq!(edit.manifest_json()?, intermediate);
+        edit.execute(EditCommand::Undo {})?;
+        assert_eq!(edit.manifest_json()?, original);
+        edit.execute(EditCommand::Redo {})?;
+        edit.execute(EditCommand::Redo {})?;
+        assert_eq!(edit.manifest_json()?, saved);
+    }
     Ok(())
 }

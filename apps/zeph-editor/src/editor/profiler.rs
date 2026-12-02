@@ -103,6 +103,9 @@ struct Log {
     level: LogLevel,
     message: String,
     truncated: bool,
+    occurrences: u64,
+    #[serde(skip)]
+    scene: Option<String>,
     #[serde(skip)]
     overflow_hash: Option<u64>,
     #[serde(skip)]
@@ -325,20 +328,14 @@ impl Profiler {
         }
     }
 
-    pub fn note_command_error(&mut self, message: &str) {
+    pub fn note_command_error(&mut self, message: &str, scene: Option<&str>) {
         let (prefix, overflow_hash) = bound_message(message, &self.log_hasher);
-        if self.logs.back().is_some_and(|log| {
-            log.level == LogLevel::Error
-                && log.message == prefix
-                && log.overflow_hash == overflow_hash
-        }) {
-            return;
-        }
         push_log(
             &mut self.logs,
             LogLevel::Error,
             prefix,
             overflow_hash,
+            scene,
             Vec::new(),
         );
     }
@@ -355,6 +352,7 @@ impl Profiler {
             LogLevel::Error,
             prefix,
             overflow_hash,
+            None,
             links,
         );
     }
@@ -410,6 +408,14 @@ impl Profiler {
     }
 }
 
+impl super::Editor {
+    pub(super) fn report_action_error(&mut self, error: String) {
+        self.error = Some(error);
+        self.profiler.previous_error = None;
+        self.note_console_status();
+    }
+}
+
 fn note_message(
     logs: &mut VecDeque<Log>,
     previous: &mut Option<PreviousMessage>,
@@ -450,7 +456,7 @@ fn note_message(
             .into_iter()
             .chain(source.map(LogTarget::Script)),
     );
-    push_log(logs, level, prefix, overflow_hash, links);
+    push_log(logs, level, prefix, overflow_hash, scene, links);
 }
 
 fn bound_message<'a>(message: &'a str, hasher: &RandomState) -> (&'a str, Option<u64>) {
@@ -464,8 +470,20 @@ fn push_log(
     level: LogLevel,
     prefix: &str,
     overflow_hash: Option<u64>,
+    scene: Option<&str>,
     links: Vec<LogLink>,
 ) {
+    if level == LogLevel::Error
+        && let Some(log) = logs.back_mut()
+        && log.level == level
+        && log.message == prefix
+        && log.overflow_hash == overflow_hash
+        && log.scene.as_deref() == scene
+        && log.links == links
+    {
+        log.occurrences = log.occurrences.saturating_add(1);
+        return;
+    }
     push_bounded(
         logs,
         LOG_CAPACITY,
@@ -473,6 +491,8 @@ fn push_log(
             level,
             message: prefix.to_owned(),
             truncated: overflow_hash.is_some(),
+            occurrences: 1,
+            scene: scene.map(str::to_owned),
             overflow_hash,
             recorded: Instant::now(),
             wall_time: console::wall_time(),

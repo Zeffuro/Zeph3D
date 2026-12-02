@@ -129,7 +129,7 @@ impl Editor {
             "The selected positions did not change"
         );
         let completed = self.play.session.take();
-        self.return_to_editing();
+        self.return_to_editing(false);
         if let Some(session) = completed {
             self.finish_recording(session);
         }

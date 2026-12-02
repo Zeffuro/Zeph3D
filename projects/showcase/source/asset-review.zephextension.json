@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "owner": "asset-review",
+  "version": 1,
+  "engine": {
+    "min": [0, 1, 0],
+    "before": [0, 2, 0]
+  },
+  "requires": [],
+  "capabilities": ["read_asset_sources"],
+  "editor": {
+    "api": 2,
+    "tool": "asset_review",
+    "dock": "asset-review/sources",
+    "dock_label": "Asset Review",
+    "command": "asset-review/scan-sources",
+    "command_label": "Scan asset sources"
+  }
+}

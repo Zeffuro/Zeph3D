@@ -131,7 +131,7 @@ impl SceneRenderer {
         if !project.uses_authored_indexed(self.scene, scene)? {
             return Ok(false);
         }
-        let Some((runtime, lighting)) = self.runtime.as_mut().zip(self.lighting.as_mut()) else {
+        let Some(runtime) = &mut self.runtime else {
             return Ok(false);
         };
         let previous = self
@@ -178,7 +178,9 @@ impl SceneRenderer {
                 edit.singleton = None;
             }
         }
-        lighting.set_indexed_caster_bounds(batch.caster_bounds());
+        if let Some(lighting) = &mut self.lighting {
+            lighting.set_indexed_caster_bounds(batch.caster_bounds());
+        }
         for root in &mut edit.roots {
             root.transform = scene.entities[root.index].transform;
         }

@@ -8,6 +8,7 @@ use zeph_render::{RuntimeUiMode, editing::EditCommand};
 use super::animation::{CREATE_SKINNED_SCENE, SET_ANIMATION_MARKERS, SET_ANIMATION_PLAYBACK};
 use super::board::{BAKE_NAVIGATION, SET_NAVIGATION};
 use super::character::SET_CHARACTER;
+use super::document::DraftRecovery;
 use super::duel::SET_DUEL;
 use super::lighting::{
     SET_ALPHA_TO_COVERAGE, SET_AO, SET_BLOOM, SET_ENTITY_HDR, SET_FOG, SET_GRADE, SET_HEIGHT_FOG,
@@ -97,6 +98,7 @@ pub(super) const PLAY_MUTE_AUDIO: &str = "toggle_play_audio_mute";
 pub(super) const APPLY_PLAY_POSITIONS: &str = "apply_play_positions";
 pub(super) const TEST_UI: &str = "test_runtime_ui";
 pub(super) const SET_SCRIPT_WIDGET: &str = "set_script_widget";
+const SET_SENSOR_CONNECTIONS_2D: &str = "set_sensor_connections2d";
 
 use Scope::{ActiveEntity, Document, EntityScene, Scene};
 
@@ -243,6 +245,13 @@ const ACTIONS: &[Action] = &[
         "scene, character",
     ),
     action(
+        SET_SENSOR_CONNECTIONS_2D,
+        "Set 2D sensor connections",
+        "Entity",
+        ActiveEntity,
+        "scene, entity, connections",
+    ),
+    action(
         SET_NAVIGATION,
         "Edit navigation board",
         "Scene",
@@ -263,6 +272,13 @@ const ACTIONS: &[Action] = &[
         "Runtime UI",
         Scene,
         "scene, document, font, starter",
+    ),
+    action(
+        super::character::MAKE_FINISH_MARKER,
+        "Make Finish Marker",
+        "Gameplay",
+        ActiveEntity,
+        "",
     ),
     action(
         EDIT_RUNTIME_UI,
@@ -354,6 +370,41 @@ const ACTIONS: &[Action] = &[
         "Tools",
         Document,
         "map",
+    ),
+    action(
+        "set_animation_graph",
+        "Edit animation graph asset",
+        "Assets",
+        Document,
+        "id, graph",
+    ),
+    action(
+        "share_animation_state_machine",
+        "Share animation state machine",
+        "Assets",
+        ActiveEntity,
+        "scene, entity, id",
+    ),
+    action(
+        "set_behavior_graph",
+        "Edit gameplay graph asset",
+        "Assets",
+        Document,
+        "id, graph",
+    ),
+    action(
+        "migrate_behavior_graph",
+        "Edit shared gameplay graph and bindings",
+        "Assets",
+        Document,
+        "id, graph, bindings",
+    ),
+    action(
+        "share_behavior_graph",
+        "Share gameplay state machine",
+        "Assets",
+        ActiveEntity,
+        "scene, entity, id",
     ),
     action(
         "set_gameplay_catalog",
@@ -670,7 +721,13 @@ pub(super) fn action_label(id: &str) -> Option<&'static str> {
 
 fn command_action(command: &EditCommand) -> &'static str {
     match command {
+        EditCommand::SetAnimationGraph { .. } => "set_animation_graph",
+        EditCommand::ShareAnimationStateMachine { .. } => "share_animation_state_machine",
+        EditCommand::SetBehaviorGraph { .. } => "set_behavior_graph",
+        EditCommand::MigrateBehaviorGraph { .. } => "migrate_behavior_graph",
+        EditCommand::ShareBehaviorGraph { .. } => "share_behavior_graph",
         EditCommand::CreateRuntimeUi { .. } => CREATE_RUNTIME_UI,
+        EditCommand::MakeFinishMarker { .. } => super::character::MAKE_FINISH_MARKER,
         EditCommand::LinkRuntimeUi { .. } => LINK_RUNTIME_UI,
         EditCommand::SetDefaultRuntimeUi { .. } => SET_DEFAULT_RUNTIME_UI,
         EditCommand::SetSceneRuntimeUiMode { .. } => SET_SCENE_RUNTIME_UI_MODE,
@@ -687,7 +744,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetInputMap { .. } => "set_input_map",
         EditCommand::Undo {} => UNDO,
         EditCommand::Redo {} => REDO,
-        EditCommand::CreateEntity { .. } => "create_entity",
+        EditCommand::CreateEntity { .. } | EditCommand::PlaceMeshOnGround { .. } => "create_entity",
         EditCommand::DuplicateEntities { .. } => DUPLICATE,
         EditCommand::PasteEntities { .. } => PASTE,
         EditCommand::RenameEntity { .. } => RENAME,
@@ -703,7 +760,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetCollisionLayers { .. } => "set_collision_layers",
         EditCommand::SetNvidiaSettings { .. } => "set_nvidia_settings",
         EditCommand::SetDefaultScene { .. } => "set_default_scene",
-        EditCommand::CreateScene { .. } => CREATE_SCENE,
+        EditCommand::CreateScene { .. } | EditCommand::CreateScene2d { .. } => CREATE_SCENE,
         EditCommand::ConvertDemoGeometry { .. } => CONVERT_DEMO_GEOMETRY,
         EditCommand::CreateSkinnedScene { .. } => CREATE_SKINNED_SCENE,
         EditCommand::SetAnimationPlayback { .. } => SET_ANIMATION_PLAYBACK,
@@ -734,6 +791,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetGrade { .. } => SET_GRADE,
         EditCommand::SetAmbientOcclusion { .. } => SET_AO,
         EditCommand::SetCharacter { .. } => SET_CHARACTER,
+        EditCommand::SetSensorConnections2d { .. } => SET_SENSOR_CONNECTIONS_2D,
         EditCommand::SetNavigation { .. } => SET_NAVIGATION,
         EditCommand::BakeNavigation { .. } => BAKE_NAVIGATION,
         EditCommand::SetDuel { .. } => SET_DUEL,
@@ -836,7 +894,7 @@ impl Editor {
     pub(super) fn execute(&mut self, command: EditCommand) {
         let id = command_action(&command);
         if let Err(error) = self.invoke_action(id, Some(command)) {
-            self.error = Some(format!("{error:#}"));
+            self.report_action_error(format!("{error:#}"));
         }
     }
 
@@ -890,6 +948,7 @@ impl Editor {
                 return Some("Enable runtime UI authoring preview first");
             }
             CREATE_RUNTIME_UI | LINK_RUNTIME_UI => return self.runtime_ui_creation_unavailable(),
+            super::character::MAKE_FINISH_MARKER => return self.finish_marker_unavailable(),
             EDIT_RUNTIME_UI
             | SET_RUNTIME_UI_STARTUP_PAGE
             | SET_HUD_GAMEPLAY_LABEL
@@ -1009,6 +1068,18 @@ impl Editor {
                 let Some(id) = self.entities.selected() else {
                     return Some("Select an entity first");
                 };
+                if action.id == SET_SENSOR_CONNECTIONS_2D
+                    && (self.entities.selection_count() != 1
+                        || !scene.entities.iter().any(|entity| {
+                            entity.id == id
+                                && entity
+                                    .components
+                                    .collider_2d()
+                                    .is_some_and(|shape| shape.sensor)
+                        }))
+                {
+                    return Some("Select an enabled 2D sensor");
+                }
                 if action.id == DELETE_ENTITY {
                     if self.entities.selection_count() != 1 {
                         return Some("Select one entity to delete");
@@ -1062,6 +1133,13 @@ impl Editor {
         match action.id {
             DUPLICATE => args["entities"] = json!(self.entities.selected_ids().collect::<Vec<_>>()),
             SET_CHARACTER => args["character"] = json!(self.editable_character_settings()),
+            SET_SENSOR_CONNECTIONS_2D => {
+                let entity = selected()?;
+                let connections = scene_entities(&self.session, &self.selected)
+                    .and_then(|scene| scene.sensor_connections.get(&entity.id))
+                    .map_or(&[][..], Vec::as_slice);
+                args["connections"] = json!(connections);
+            }
             SET_NAVIGATION => args["navigation"] = json!(self.editable_board_settings()),
             SET_DUEL => args["duel"] = json!(self.editable_duel_settings()),
             SET_ANIMATION_PLAYBACK => args["playback"] = json!(self.animation_playback()),
@@ -1100,6 +1178,11 @@ impl Editor {
                 args["document"] = json!(format!("ui/{}", default_document_name(&self.selected)));
                 args["font"] = json!(super::assets::STARTER_FONT);
                 args["starter"] = json!({"kind": "hud"});
+            }
+            super::character::MAKE_FINISH_MARKER => {
+                let scene = self.selected.get(..237).unwrap_or(&self.selected);
+                args["document"] = json!(format!("ui/{scene}-finish-ui"));
+                args["font"] = json!(super::assets::STARTER_FONT);
             }
             LINK_RUNTIME_UI => {
                 let source = self
@@ -1528,7 +1611,7 @@ impl Editor {
             .action_row(ui, action, label.unwrap_or(action.label))
             .clicked();
         if clicked && let Err(error) = self.start_action(id, ui.ctx()) {
-            self.error = Some(format!("{error:#}"));
+            self.report_action_error(format!("{error:#}"));
         }
         clicked
     }
@@ -1557,7 +1640,7 @@ impl Editor {
         if response.clicked()
             && let Err(error) = self.start_action(id, ui.ctx())
         {
-            self.error = Some(format!("{error:#}"));
+            self.report_action_error(format!("{error:#}"));
         }
     }
 

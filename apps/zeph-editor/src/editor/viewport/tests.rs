@@ -74,6 +74,77 @@ fn maps_only_the_fitted_image_to_render_pixels() {
 }
 
 #[test]
+fn narrow_viewport_grid_toggle_keeps_the_document_clean() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut editor = Editor::from_session(EditSession::read_manifest(MANIFEST)?, root.path(), None);
+    let context = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(180.0, 360.0));
+    let render = |editor: &mut Editor, events| {
+        context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| editor.viewport_toolbar(ui),
+        )
+    };
+    let grid_position = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Grid" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    let grid = grid_position(&render(&mut editor, Vec::new())).context("Missing Grid control")?;
+    assert!(screen.contains(grid) && grid.y < 32.0);
+    assert!(editor.extensions.current().construction_grid);
+    render(
+        &mut editor,
+        vec![egui::Event::PointerMoved(grid), button(grid, true)],
+    );
+    render(&mut editor, vec![button(grid, false)]);
+    assert!(!editor.extensions.current().construction_grid);
+    assert_eq!(editor.session.revision(), 0);
+    assert!(!editor.session.is_dirty());
+    assert!(!editor.session.can_undo());
+
+    editor.reset_workspace_preferences()?;
+    assert!(editor.extensions.current().construction_grid);
+    editor.set_motion_vectors(true);
+    assert!(grid_position(&render(&mut editor, Vec::new())).is_none());
+    Ok(())
+}
+
+#[test]
+fn terrain_creation_toolbar_follows_the_active_scene() -> Result<()> {
+    let mut editor = fixture()?;
+    editor.apply_edit(EditCommand::CreateScene2d {
+        id: "flat".into(),
+        title: "Flat".into(),
+    })?;
+    let context = egui::Context::default();
+    let offers_creation = |editor: &mut Editor| {
+        let output = context.run_ui(egui::RawInput::default(), |ui| {
+            editor.transform_controls(ui);
+        });
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Add terrain")
+        })
+    };
+
+    editor.select("flat".into());
+    assert!(!offers_creation(&mut editor));
+    editor.select("workshop".into());
+    assert!(offers_creation(&mut editor));
+    editor.select("flat".into());
+    assert!(!offers_creation(&mut editor));
+    assert!(editor.terrain().is_none());
+    Ok(())
+}
+
+#[test]
 fn inspector_request_follows_a_valid_viewport_pick_even_when_reselecting() -> Result<()> {
     let mut editor = fixture()?;
     select(&mut editor, &["child"]);

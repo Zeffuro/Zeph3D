@@ -148,7 +148,7 @@ impl Radiance2d {
                 SPRITE_SHADER,
                 ("vs_main", "fs_radiance_2d"),
                 Some(&sprite_pipeline_layout),
-                &[vertex_layout(&VERTEX_ATTRIBUTES[..3])],
+                &[vertex_layout(&VERTEX_ATTRIBUTES)],
                 (Some(samples), false, None),
             ),
             compute_layout,

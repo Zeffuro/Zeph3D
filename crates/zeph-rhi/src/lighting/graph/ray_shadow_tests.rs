@@ -18,6 +18,8 @@ fn indexed_frame() -> Frame<'static> {
             vertices: &[],
             environment: None,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: Some(VisibilityFrame::new(
             VisibilityView::new(identity).unwrap(),

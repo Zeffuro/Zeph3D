@@ -40,6 +40,16 @@ struct Location {
 }
 
 impl RuntimeAssetDir {
+    pub fn load_project_shader(&self, id: &AssetId) -> Result<String> {
+        ensure!(
+            id.as_str().starts_with("shader/"),
+            "expected a shader/ asset ID"
+        );
+        let path = self.require(id)?;
+        String::from_utf8(read_bounded_file(&path, 64 * 1024)?)
+            .with_context(|| format!("shader source {} must be UTF-8", path.display()))
+    }
+
     pub fn open(directory: &Path) -> Result<Self> {
         let directory = if directory.is_absolute() {
             directory.to_owned()
@@ -240,6 +250,7 @@ fn runtime_kind(id: &AssetId) -> Result<(&'static str, &'static str)> {
         Some("script") => Ok(("script asset", "luau")),
         Some("plugin") => Ok(("Wasm plugin asset", "wasm")),
         Some("ui") => Ok(("runtime UI document", "json")),
+        Some("shader") => Ok(("project surface shader", "wgsl")),
         _ => anyhow::bail!("asset ID {id} does not name a runtime asset"),
     }
 }

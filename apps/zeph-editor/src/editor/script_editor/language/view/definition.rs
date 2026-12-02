@@ -40,26 +40,9 @@ impl Language {
         }) else {
             return;
         };
-        if !ui.clip_rect().contains(pointer) || !output.text_clip_rect.contains(pointer) {
-            return;
-        }
-        let local = pointer - output.galley_pos;
-        let galley = &output.galley;
-        let nearest = galley.cursor_from_pos(local);
-        let edge = galley.pos_from_cursor(nearest);
-        let index = if local.x < edge.left() {
-            let Some(previous) = nearest.index.0.checked_sub(1) else {
-                return;
-            };
-            previous
-        } else {
-            nearest.index.0
-        };
-        let end = galley.pos_from_cursor(egui::text::CCursor::new(index + 1));
-        if !edge.y_range().contains(local.y) || local.x >= end.left() {
-            return;
-        }
-        if let Some(byte) = char_to_byte(&open.text, index).filter(|byte| name_at(open, *byte)) {
+        if let Some(byte) =
+            source_byte_at(ui, output, &open.text, pointer).filter(|&byte| name_at(open, byte))
+        {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             if clicked {
                 self.define_at(byte, ui.ctx());
@@ -95,11 +78,38 @@ fn definition_modifiers(modifiers: Modifiers) -> bool {
     modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.mac_cmd
 }
 
-fn name_at(open: &ScriptDocument, byte: usize) -> bool {
+pub(super) fn source_byte_at(
+    ui: &egui::Ui,
+    output: &egui::text_edit::TextEditOutput,
+    source: &str,
+    pointer: egui::Pos2,
+) -> Option<usize> {
+    if !ui.clip_rect().contains(pointer) || !output.text_clip_rect.contains(pointer) {
+        return None;
+    }
+    let local = pointer - output.galley_pos;
+    let galley = &output.galley;
+    let nearest = galley.cursor_from_pos(local);
+    let edge = galley.pos_from_cursor(nearest);
+    let index = if local.x < edge.left() {
+        nearest.index.0.checked_sub(1)?
+    } else {
+        nearest.index.0
+    };
+    let end = galley.pos_from_cursor(egui::text::CCursor::new(index + 1));
+    if !edge.y_range().contains(local.y) || local.x >= end.left() {
+        return None;
+    }
+    char_to_byte(source, index)
+}
+
+pub(super) fn name_character(character: char) -> bool {
+    character == '_' || character.is_alphanumeric()
+}
+
+pub(super) fn name_at(open: &ScriptDocument, byte: usize) -> bool {
     let source = &open.text;
-    if !source[byte..]
-        .starts_with(|character: char| character == '_' || character.is_alphanumeric())
-    {
+    if !source[byte..].starts_with(name_character) {
         return false;
     }
     let is_non_code = |token: super::Token| {

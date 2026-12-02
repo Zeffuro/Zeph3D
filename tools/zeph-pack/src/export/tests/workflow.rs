@@ -295,10 +295,16 @@ fn preflight_checks_standalone_scene_constraints_after_staging_dependencies() ->
     let fixture = Fixture::new()?;
     let id = "mesh/piece";
     fixture.write_asset(id, &mesh_with_triangles(id, &[], 1.0, 677)?)?;
+    let streamed = streamed_entity_project();
     let error = fixture
-        .run(ENTITY_PROJECT.as_bytes(), Mode::Preflight, |_| Ok(()))
+        .run(streamed.as_bytes(), Mode::Preflight, |_| Ok(()))
         .unwrap_err();
-    assert!(format!("{error:#}").contains("entity scene exceeds the vertex submission limit"));
+    assert!(
+        format!("{error:#}").contains("entity scene exceeds the vertex submission limit"),
+        "{error:#}"
+    );
+    let receipt = fixture.run(ENTITY_PROJECT.as_bytes(), Mode::Preflight, |_| Ok(()))?;
+    assert!(receipt.output.is_none());
     fixture.assert_absent()
 }
 

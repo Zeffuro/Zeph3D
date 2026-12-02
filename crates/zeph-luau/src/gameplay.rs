@@ -24,16 +24,20 @@ pub struct GameplayInput<'a> {
 
 #[derive(Default)]
 pub struct GameplayExtensions<'a> {
+    pub entity: Option<zeph_gameplay::properties::EntityProperties>,
     pub catalog: Option<&'a GameplayCatalog>,
     pub camera: Option<CameraInput<'a>>,
+    pub outline: Option<zeph_gameplay::OutlineStyle>,
 }
 
 #[derive(Default)]
 pub struct GameplayWrites {
+    pub entity: Option<zeph_gameplay::properties::EntityProperties>,
     pub values: BTreeMap<String, GameplayValue>,
     pub visible: Option<bool>,
     pub ui: UiWidgetPatches,
     pub camera: Option<CameraCommand>,
+    pub outline: Option<zeph_gameplay::OutlineStyle>,
 }
 
 #[derive(Default)]
@@ -68,7 +72,7 @@ pub(super) fn snapshot(
     input: &GameplayInput<'_>,
     item_snapshots: &mut ItemSnapshots,
     catalog: Option<Table>,
-    camera: Option<&CameraInput<'_>>,
+    extensions: &GameplayExtensions<'_>,
 ) -> mlua::Result<Table> {
     item_snapshots.retain(input.values);
     let triggers = lua.create_table_with_capacity(input.triggers.len(), 0)?;
@@ -127,7 +131,10 @@ pub(super) fn snapshot(
     }
     ui_events.set_readonly(true);
 
-    let fields = 6 + usize::from(catalog.is_some()) + usize::from(camera.is_some());
+    let fields = 6
+        + usize::from(catalog.is_some())
+        + usize::from(extensions.camera.is_some())
+        + usize::from(extensions.outline.is_some());
     let context = lua.create_table_with_capacity(0, fields)?;
     context.raw_set("triggers", triggers)?;
     context.raw_set("integers", integers)?;
@@ -138,7 +145,10 @@ pub(super) fn snapshot(
     if let Some(catalog) = catalog {
         context.raw_set("catalog", catalog)?;
     }
-    if let Some(camera) = camera {
+    if let Some(style) = extensions.outline {
+        context.raw_set("outline", crate::gameplay_outline::snapshot(lua, style)?)?;
+    }
+    if let Some(camera) = &extensions.camera {
         context.raw_set("camera", gameplay_camera::snapshot(lua, camera)?)?;
     }
     context.set_readonly(true);
@@ -171,7 +181,7 @@ fn snapshot_actions(lua: &Lua, frame: Option<&InputFrame>) -> mlua::Result<Table
 pub(super) fn decode(
     output: Value,
     input: &GameplayInput<'_>,
-    camera: Option<&CameraInput<'_>>,
+    extensions: &GameplayExtensions<'_>,
 ) -> Result<GameplayWrites, Error> {
     let mut writes = GameplayWrites::default();
     if output.is_nil() {
@@ -215,7 +225,12 @@ pub(super) fn decode(
                 }
             }
             b"ui" => writes.ui = decode_ui(value, input.ui)?,
-            b"camera" => writes.camera = Some(gameplay_camera::decode(value, camera)?),
+            b"camera" => {
+                writes.camera = Some(gameplay_camera::decode(value, extensions.camera.as_ref())?)
+            }
+            b"outline" => {
+                writes.outline = Some(crate::gameplay_outline::decode(value, extensions.outline)?)
+            }
             _ => return Err(Error::InvalidBatch("unknown gameplay write")),
         }
     }

@@ -1,5 +1,8 @@
+mod binding;
 mod clips;
 mod mesh;
+
+pub use binding::bind_clips;
 
 #[cfg(test)]
 mod tests;
@@ -37,20 +40,40 @@ pub fn cook(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
 }
 
 fn import(source: &mut SourceDocument) -> Result<SkinAsset> {
-    let graph = SceneGraph::read(&source.model)?;
-    let skeleton = graph.project(&source.model, &source.buffers)?;
+    let graph = SceneGraph::read(&source.model, false)?;
+    let (mesh, skin) = graph
+        .instance
+        .as_ref()
+        .context("selected glTF scene has no skinned mesh")?;
+    let skeleton = graph.project(skin, &source.model, &source.buffers)?;
     let mut budget = MAX_FILE_BYTES;
     reserve_bytes(&mut budget, skeleton.joints.len() * 128)?;
+    if skeleton.joint_names.iter().any(Option::is_some) {
+        let name_bytes = skeleton
+            .joint_names
+            .iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>();
+        reserve_bytes(&mut budget, 1 + skeleton.joint_names.len() + name_bytes)?;
+    }
     let mut materials = MaterialCooker::default();
     let geometry = mesh::import(
-        graph.mesh,
+        mesh.clone(),
         &source.model,
         &source.buffers,
         &skeleton.skin_slots,
         &mut materials,
         &mut budget,
     )?;
-    let (clips, names) = clips::import(&source.model, &source.buffers, &skeleton, &mut budget)?;
+    let (clips, names) = clips::import(
+        &source.model,
+        &source.buffers,
+        &skeleton.joints,
+        &skeleton.node_to_joint,
+        &mut budget,
+        clips::ImportMode::Embedded,
+    )?;
     let skin = SkinAsset::new_imported(
         skeleton.joints,
         clips,
@@ -59,7 +82,8 @@ fn import(source: &mut SourceDocument) -> Result<SkinAsset> {
         geometry.material,
         skeleton.inverse_bind,
         names,
-    )?;
+    )?
+    .with_joint_names(skeleton.joint_names)?;
     if let Some(surfaces) = geometry.surfaces {
         skin.with_surfaces(SkinSurfaces {
             primitives: surfaces.primitives,
@@ -73,28 +97,42 @@ fn import(source: &mut SourceDocument) -> Result<SkinAsset> {
 struct SceneGraph<'a> {
     order: Vec<gltf::Node<'a>>,
     parents: Vec<Option<usize>>,
-    mesh: gltf::Mesh<'a>,
-    skin: gltf::Skin<'a>,
+    instance: Option<(gltf::Mesh<'a>, gltf::Skin<'a>)>,
 }
 
 struct Skeleton {
     joints: Vec<SkeletonJoint>,
+    joint_names: Vec<Option<String>>,
     inverse_bind: Vec<[[f32; 4]; 4]>,
     node_to_joint: Vec<Option<u16>>,
     skin_slots: Vec<u16>,
 }
 
 impl<'a> SceneGraph<'a> {
-    fn read(document: &'a gltf::Document) -> Result<Self> {
+    fn read(document: &'a gltf::Document, allow_scene_free: bool) -> Result<Self> {
         let scene = document
             .default_scene()
-            .or_else(|| document.scenes().next())
-            .context("glTF contains no scene")?;
+            .or_else(|| document.scenes().next());
         let node_count = document.as_json().nodes.len();
+        let mut stack: Vec<_> = if let Some(scene) = &scene {
+            scene.nodes().map(|node| (node, None)).collect()
+        } else {
+            ensure!(allow_scene_free, "glTF contains no scene");
+            let mut child_nodes = vec![false; node_count];
+            for node in document.nodes() {
+                for child in node.children() {
+                    child_nodes[child.index()] = true;
+                }
+            }
+            document
+                .nodes()
+                .filter(|node| !child_nodes[node.index()])
+                .map(|node| (node, None))
+                .collect()
+        };
         let mut order = Vec::new();
         let mut parents = vec![None; node_count];
         let mut visited = vec![false; node_count];
-        let mut stack: Vec<_> = scene.nodes().map(|node| (node, None)).collect();
         stack.reverse();
         let mut instance = None;
         while let Some((node, parent)) = stack.pop() {
@@ -120,17 +158,19 @@ impl<'a> SceneGraph<'a> {
             stack[start..].reverse();
             order.push(node);
         }
-        let (mesh, skin) = instance.context("selected glTF scene has no skinned mesh")?;
+        ensure!(
+            scene.is_some() || order.len() == node_count,
+            "glTF contains a node cycle"
+        );
         Ok(Self {
             order,
             parents,
-            mesh,
-            skin,
+            instance,
         })
     }
 
-    fn project(&self, document: &gltf::Document, buffers: &[Vec<u8>]) -> Result<Skeleton> {
-        let count = self.skin.joints().len();
+    fn skin_nodes(&self, skin: &gltf::Skin<'_>) -> Result<(Vec<bool>, usize)> {
+        let count = skin.joints().len();
         ensure!(
             (1..=MAX_JOINTS).contains(&count),
             "invalid glTF skin joint count"
@@ -138,8 +178,8 @@ impl<'a> SceneGraph<'a> {
         let mut included = vec![false; self.parents.len()];
         let mut listed = vec![false; self.parents.len()];
         let mut members = 0;
-        let declared_root = self.skin.skeleton().map(|node| node.index());
-        for joint in self.skin.joints() {
+        let declared_root = skin.skeleton().map(|node| node.index());
+        for joint in skin.joints() {
             let joint = joint.index();
             ensure!(!listed[joint], "duplicate glTF skin joint node {joint}");
             listed[joint] = true;
@@ -164,9 +204,19 @@ impl<'a> SceneGraph<'a> {
                 "glTF skeleton root is outside the ancestry of joint node {joint}"
             );
         }
+        Ok((included, members))
+    }
 
+    fn project(
+        &self,
+        skin: &gltf::Skin<'_>,
+        document: &gltf::Document,
+        buffers: &[Vec<u8>],
+    ) -> Result<Skeleton> {
+        let (included, members) = self.skin_nodes(skin)?;
         let mut node_to_joint = vec![None; self.parents.len()];
         let mut joints = Vec::with_capacity(members);
+        let mut joint_names = Vec::with_capacity(members);
         let mut roots = 0;
         for node in self.order.iter().filter(|node| included[node.index()]) {
             let index = node.index();
@@ -178,6 +228,10 @@ impl<'a> SceneGraph<'a> {
             let rest = rest_transform(node, &document.as_json().nodes[index])
                 .with_context(|| format!("glTF skin node {index}"))?;
             joints.push(SkeletonJoint { parent, rest });
+            let name = node
+                .name()
+                .filter(|name| !name.is_empty() && name.len() <= SkinAsset::MAX_JOINT_NAME_BYTES);
+            joint_names.push(name.map(str::to_owned));
         }
         ensure!(
             joints.len() == members,
@@ -187,14 +241,14 @@ impl<'a> SceneGraph<'a> {
             roots == 1,
             "glTF skin joints must share a common hierarchy root"
         );
-        let skin_slots: Vec<_> = self
-            .skin
+        let skin_slots: Vec<_> = skin
             .joints()
             .map(|node| node_to_joint[node.index()].expect("all listed joints were imported"))
             .collect();
-        let inverse_bind = inverse_bind(&self.skin, document, buffers, joints.len(), &skin_slots)?;
+        let inverse_bind = inverse_bind(skin, document, buffers, joints.len(), &skin_slots)?;
         Ok(Skeleton {
             joints,
+            joint_names,
             inverse_bind,
             node_to_joint,
             skin_slots,

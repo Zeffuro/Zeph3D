@@ -1,6 +1,10 @@
 use eframe::egui;
 
-use super::{assets::DraggedAsset, prefabs::DraggedPrefab};
+use super::{
+    animation::{DraggedAnimationGraph, DraggedBehaviorGraph},
+    assets::DraggedAsset,
+    prefabs::DraggedPrefab,
+};
 
 const STATE: egui::Id = egui::Id::NULL;
 
@@ -8,6 +12,8 @@ const STATE: egui::Id = egui::Id::NULL;
 pub(super) enum Payload {
     Asset(DraggedAsset),
     Prefab(DraggedPrefab),
+    AnimationGraph(DraggedAnimationGraph),
+    BehaviorGraph(DraggedBehaviorGraph),
 }
 
 #[derive(Clone)]
@@ -134,6 +140,8 @@ fn restore_quick_drag(ctx: &egui::Context, state: &mut DockDrag) {
     match release {
         Some(Payload::Asset(asset)) => egui::DragAndDrop::set_payload(ctx, asset),
         Some(Payload::Prefab(prefab)) => egui::DragAndDrop::set_payload(ctx, prefab),
+        Some(Payload::AnimationGraph(graph)) => egui::DragAndDrop::set_payload(ctx, graph),
+        Some(Payload::BehaviorGraph(graph)) => egui::DragAndDrop::set_payload(ctx, graph),
         None => {}
     }
 }

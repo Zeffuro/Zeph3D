@@ -105,6 +105,159 @@ fn camera_keeps_previous_pose_on_failed_query_or_invalid_input() {
     assert_eq!(camera, original);
 }
 
+fn ledge_camera() -> CameraRigConfig {
+    CameraRigConfig {
+        distance: 4.0,
+        target_height: 1.05,
+        yaw: 0.42,
+        obstruction: CameraObstruction::RaiseCamera,
+        ..CameraRigConfig::default()
+    }
+}
+
+fn ledge(cast: CameraCast) -> Result<Option<f32>, Infallible> {
+    let edge = 0.72 / cast.direction.dot(camera_direction(0.42, 0.0));
+    Ok((edge < cast.distance && cast.direction.y * edge < 0.4).then_some(edge))
+}
+
+#[test]
+fn raised_camera_preserves_yaw_and_recovers_the_requested_pitch() {
+    let config = ledge_camera();
+    let mut camera = CameraRig::new(config, Vec3::ZERO).unwrap();
+    let orbit = Vec2::new(0.05, 0.06);
+    camera.step(Vec3::ZERO, orbit, 1.0 / 60.0, ledge).unwrap();
+    let requested = config.pitch + orbit.y;
+    assert!(camera.obstructed());
+    assert_eq!(camera.distance(), config.distance);
+    assert_eq!(camera.yaw(), config.yaw + orbit.x);
+    assert!(camera.pitch() > requested);
+    assert!(
+        camera
+            .facing()
+            .abs_diff_eq(-camera_direction(camera.yaw(), 0.0), 1e-6)
+    );
+    assert!(
+        camera
+            .eye()
+            .abs_diff_eq(camera.target() + camera.direction() * config.distance, 1e-6)
+    );
+
+    let raised_pitch = camera.pitch();
+    let mut single_step = camera;
+    single_step
+        .step(Vec3::ZERO, Vec2::ZERO, 0.1, clear)
+        .unwrap();
+    camera.step(Vec3::ZERO, Vec2::ZERO, 0.05, clear).unwrap();
+    assert!(camera.pitch() < raised_pitch && camera.pitch() > single_step.pitch());
+    camera.step(Vec3::ZERO, Vec2::ZERO, 0.05, clear).unwrap();
+    assert!(camera.eye().abs_diff_eq(single_step.eye(), 1e-6));
+    assert!(!camera.obstructed());
+    for _ in 0..120 {
+        let previous = camera.pitch();
+        camera
+            .step(Vec3::ZERO, Vec2::ZERO, 1.0 / 60.0, clear)
+            .unwrap();
+        assert!(camera.eye().is_finite() && camera.direction().is_normalized());
+        assert!((requested..=previous).contains(&camera.pitch()));
+    }
+    assert!((camera.pitch() - requested).abs() < 1e-6);
+    camera.snap(Vec3::X, clear).unwrap();
+    assert_eq!(camera.pitch(), requested);
+}
+
+#[test]
+fn raised_camera_pulls_in_when_a_wall_or_ceiling_blocks_alternates() {
+    let config = ledge_camera();
+    let mut legacy = CameraRig::new(
+        CameraRigConfig {
+            obstruction: CameraObstruction::PullIn,
+            ..config
+        },
+        Vec3::ZERO,
+    )
+    .unwrap();
+    let mut raised = CameraRig::new(config, Vec3::ZERO).unwrap();
+    let wall = |cast: CameraCast| {
+        let distance = 0.72 / cast.direction.dot(camera_direction(config.yaw, 0.0));
+        Ok::<_, Infallible>((distance < cast.distance).then_some(distance))
+    };
+    let overhang = |cast: CameraCast| {
+        let ceiling_hit = 0.6 / cast.direction.y;
+        Ok::<_, Infallible>(
+            ledge(cast)?
+                .into_iter()
+                .chain([ceiling_hit])
+                .min_by(f32::total_cmp),
+        )
+    };
+    for cast in [&wall as &dyn Fn(CameraCast) -> _, &overhang] {
+        raised.snap(Vec3::ZERO, ledge).unwrap();
+        assert_eq!(raised.distance(), config.distance);
+        let mut legacy_casts = 0;
+        legacy
+            .step(Vec3::ZERO, Vec2::ZERO, 1.0 / 60.0, |query| {
+                legacy_casts += 1;
+                cast(query)
+            })
+            .unwrap();
+        raised
+            .step(Vec3::ZERO, Vec2::ZERO, 1.0 / 60.0, cast)
+            .unwrap();
+        assert_eq!(legacy_casts, 1);
+        assert!(raised.obstructed() && legacy.obstructed());
+        assert_eq!(raised.eye(), legacy.eye());
+        assert_eq!(raised.distance(), legacy.distance());
+        assert_eq!(raised.pitch(), legacy.pitch());
+    }
+}
+
+#[test]
+fn raised_camera_checks_the_actual_recovery_angle() {
+    let config = ledge_camera();
+    let mut camera = CameraRig::new(config, Vec3::ZERO).unwrap();
+    camera.snap(Vec3::ZERO, ledge).unwrap();
+    let raised_pitch = camera.pitch();
+    let mut checked = Vec::new();
+    camera
+        .step(Vec3::ZERO, Vec2::ZERO, 1.0 / 60.0, |cast| {
+            checked.push(cast.direction);
+            Ok::<_, Infallible>((cast.direction.y > config.pitch.sin()).then_some(0.5))
+        })
+        .unwrap();
+    assert_eq!(checked.len(), 2);
+    assert!((config.pitch.sin()..raised_pitch.sin()).contains(&checked[1].y));
+    assert_eq!(camera.direction(), checked[0]);
+    assert_eq!(camera.pitch(), config.pitch);
+    assert_eq!(camera.distance(), config.distance);
+}
+
+#[test]
+fn raised_camera_keeps_previous_state_when_an_alternate_cast_fails() {
+    let config = ledge_camera();
+    let mut camera = CameraRig::new(config, Vec3::ZERO).unwrap();
+    let original = camera;
+    let mut calls = 0;
+    let result = camera.step(Vec3::X, Vec2::splat(0.1), 1.0 / 60.0, |_| {
+        calls += 1;
+        if calls == 1 {
+            Ok(Some(0.75))
+        } else {
+            Err("stale alternate query")
+        }
+    });
+    assert_eq!(result, Err(CameraStepError::Cast("stale alternate query")));
+    assert_eq!(calls, 2);
+    assert_eq!(camera, original);
+
+    camera.snap(Vec3::ZERO, ledge).unwrap();
+    let original = camera;
+    let result = camera.step(Vec3::X, Vec2::ZERO, 1.0 / 60.0, |cast| {
+        Ok::<_, Infallible>((cast.direction.y > config.pitch.sin()).then_some(f32::NAN))
+    });
+    assert_eq!(result, Err(CameraStepError::ObstructionDistance));
+    assert_eq!(camera, original);
+}
+
 #[test]
 fn interaction_filters_range_facing_and_visibility_before_selecting() {
     let interaction = Interaction::new(InteractionConfig {

@@ -5,10 +5,13 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use glam::Vec3;
+use zeph_gameplay::script_properties::Instance as DeclaredProperties;
 use zeph_luau::{
     Actor, CameraInput, Capabilities, GameplayExtensions, GameplayInput, GameplayWrites, Script,
 };
-use zeph_schedule::{Access, SystemContext, SystemError};
+#[cfg(test)]
+use zeph_schedule::Access;
+use zeph_schedule::{SystemContext, SystemError};
 
 use crate::{
     EntityId, Extraction, LuauPropertyValue, MAX_ENTITY_SCRIPTS, Pose, Runtime,
@@ -22,12 +25,14 @@ type Fault = Arc<OnceLock<String>>;
 #[derive(Default)]
 pub(super) struct EntityLuau {
     faults: HashMap<EntityId, Fault>,
+    uses_properties: bool,
 }
 
 pub(super) struct Attachment {
     entity: EntityId,
     speed: f32,
-    script: Script,
+    pub(super) script: Script,
+    pub(super) references: crate::entity_references::ReferenceBindings,
     fault: Fault,
 }
 
@@ -51,6 +56,29 @@ impl Runtime {
         source: &str,
         speed: f32,
         properties: Option<&[(String, LuauPropertyValue)]>,
+    ) -> Result<()> {
+        self.attach_luau_inner(entity, name, source, speed, properties, None)
+    }
+
+    pub fn attach_luau_with_declared_properties(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        source: &str,
+        speed: f32,
+        declared: Option<DeclaredProperties>,
+    ) -> Result<()> {
+        self.attach_luau_inner(entity, name, source, speed, None, declared)
+    }
+
+    fn attach_luau_inner(
+        &mut self,
+        entity: EntityId,
+        name: &str,
+        source: &str,
+        speed: f32,
+        properties: Option<&[(String, LuauPropertyValue)]>,
+        declared: Option<DeclaredProperties>,
     ) -> Result<()> {
         ensure!(
             !self.fixed_started,
@@ -80,20 +108,21 @@ impl Runtime {
             "entity already has a Rust Script attachment"
         );
         ensure!(speed.is_finite(), "Luau speed must be finite");
-        let script = Script::new_with_properties(
-            name,
-            source,
-            Capabilities {
-                read_positions: true,
-                move_actors: true,
-            },
-            properties,
-        )?;
+        let grants = Capabilities {
+            read_positions: true,
+            move_actors: true,
+        };
+        let script = if declared.is_some() {
+            Script::new_with_declared_properties(name, source, grants, declared)?
+        } else {
+            Script::new_with_properties(name, source, grants, properties)?
+        };
         if self.entity_luau.faults.is_empty() {
             self.ensure_script_state();
+            let access = self.native_properties.script_access();
             self.add_fixed_system(
                 "entity Luau",
-                Access::new()
+                access
                     .write::<Pose>()
                     .write_resource::<ScriptState>()
                     .write_resource::<Extraction>(),
@@ -101,6 +130,10 @@ impl Runtime {
             );
         }
         let fault = Fault::default();
+        if script.uses_entity_properties() {
+            self.property_topology.enable();
+        }
+        self.entity_luau.uses_properties |= script.uses_entity_properties();
         self.resources
             .get_mut::<ScriptState>()
             .expect("entity Luau attachments")
@@ -109,6 +142,7 @@ impl Runtime {
                 entity,
                 speed,
                 script,
+                references: Default::default(),
                 fault: fault.clone(),
             });
         self.entity_luau.faults.insert(entity, fault);
@@ -142,12 +176,18 @@ impl Runtime {
     pub fn has_luau_gameplay(&self) -> bool {
         self.has_luau_scripts()
             && self.resources.get::<ScriptState>().is_some_and(|state| {
-                !state.values.is_empty()
+                self.entity_luau.uses_properties
+                    || !state.values.is_empty()
                     || !state.widgets.states.is_empty()
                     || state.ui_events.enabled
                     || state.input.is_some()
                     || state.catalog.is_some()
                     || state.camera.is_some()
+                    || self
+                        .entity_luau
+                        .faults
+                        .keys()
+                        .any(|id| state.outlines.get(*id).is_some())
             })
     }
 }
@@ -165,6 +205,9 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         input,
         catalog,
         camera,
+        hierarchy,
+        reference_updates,
+        outlines,
         luau,
         ..
     } = &mut *state;
@@ -175,9 +218,15 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         || catalog.is_some()
         || camera.is_some();
     let events = ui_events.at_tick(tick);
+    reference_updates.begin(tick, &mut context.components);
     for attachment in luau {
+        let referenced = attachment.references.is_active();
         let mut pose = context.components.get_mut::<Pose>(attachment.entity)?;
-        pose.previous.translation = pose.current.translation;
+        if attachment.script.uses_entity_properties() || referenced {
+            pose.begin_script_property_tick();
+        } else {
+            pose.previous.translation = pose.current.translation;
+        }
         if attachment.fault.get().is_some() {
             continue;
         }
@@ -186,7 +235,18 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
             position: pose.current.translation.to_array(),
             movable: true,
         };
-        let result = if !use_gameplay {
+        let outline = outlines.get(attachment.entity);
+        let entity = (attachment.script.uses_entity_properties() || referenced)
+            .then(|| pose.script_properties(outline));
+        drop(pose);
+        if referenced {
+            attachment.script.with_entity_references(|frame| {
+                attachment
+                    .references
+                    .sample(frame, &mut context.components, outlines)
+            });
+        }
+        let result = if !use_gameplay && outline.is_none() && entity.is_none() {
             attachment
                 .script
                 .step_with_speed(tick, &[actor], attachment.speed)
@@ -209,6 +269,8 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                     actions: input.as_ref(),
                 },
                 GameplayExtensions {
+                    entity,
+                    outline,
                     catalog: catalog.as_ref(),
                     camera: camera.as_ref().map(|camera| CameraInput {
                         views: &camera.views,
@@ -222,11 +284,60 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         };
         match result {
             Ok((commands, writes)) => {
+                let movement = commands.first().map(|command| command.position);
+                if referenced {
+                    let before = entity.expect("reference owner snapshot");
+                    let mut after = writes.entity.unwrap_or(before);
+                    if let Some(position) = movement {
+                        after.translation = position;
+                    }
+                    if let Some(style) = writes.outline {
+                        after.outline = Some(style);
+                    }
+                    let result = attachment.script.with_entity_references(|frame| {
+                        reference_updates.commit(
+                            &attachment.references,
+                            frame,
+                            (attachment.entity, before, after),
+                            hierarchy,
+                            &mut context.components,
+                            outlines,
+                        )
+                    });
+                    if let Err(error) = result {
+                        attachment.script.finish_declared_properties(false);
+                        let _ = attachment.fault.set(error.to_string());
+                        continue;
+                    }
+                } else if let (Some(before), Some(after)) = (entity, writes.entity) {
+                    if let Err(error) = hierarchy.apply(
+                        &mut context.components,
+                        attachment.entity,
+                        &before,
+                        &after,
+                        movement,
+                    ) {
+                        attachment.script.finish_declared_properties(false);
+                        let _ = attachment.fault.set(error.to_string());
+                        continue;
+                    }
+                    if after.outline != before.outline
+                        && let Some(style) = after.outline
+                    {
+                        outlines.update(attachment.entity, style);
+                    }
+                } else if let Some(position) = movement {
+                    context
+                        .components
+                        .get_mut::<Pose>(attachment.entity)?
+                        .current
+                        .translation = Vec3::from_array(position);
+                }
+                if !referenced && let Some(style) = writes.outline {
+                    outlines.update(attachment.entity, style);
+                }
                 if let Some(visible) = writes.visible {
                     visibility.push((attachment.entity, visible));
-                }
-                if let Some(command) = commands.first() {
-                    pose.current.translation = Vec3::from_array(command.position);
                 }
                 for (name, value) in writes.values {
                     *values.get_mut(&name).expect("validated gameplay variable") = value;
@@ -238,8 +349,10 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                         .expect("validated camera grant")
                         .capture(command);
                 }
+                attachment.script.finish_declared_properties(true);
             }
             Err(error) => {
+                attachment.script.finish_declared_properties(false);
                 let _ = attachment.fault.set(error.to_string());
             }
         }

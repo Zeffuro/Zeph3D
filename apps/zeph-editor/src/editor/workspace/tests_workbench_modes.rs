@@ -6,6 +6,89 @@ use eframe::App;
 use zeph_asset::AssetId;
 
 #[test]
+fn first_sprite_without_textures_opens_the_assets_dock_without_an_edit() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let manifest = fixture.path().join("project.json");
+    fs::write(
+        &manifest,
+        br#"{"version":1,"title":"First Sprite","default_scene":"main","scenes":[
+        {"id":"main","title":"Main","background":[0,0,0],"projection":"orthographic",
+        "geometry":{"type":"entities","entities":[]}}]}"#,
+    )?;
+    let (document, session) = Document::load(&manifest)?;
+    let ctx = egui::Context::default();
+    let mut app = EditorApp::new(
+        &ctx,
+        None,
+        document,
+        session,
+        fixture.path(),
+        recents::RecentProjects::load(None),
+    );
+    app.set_panel_visible(Panel::Assets, false)?;
+    let draw = |app: &mut EditorApp, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 750.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut eframe::Frame::_new_kittest()),
+        )
+    };
+    let point = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    let click = |app: &mut EditorApp, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        draw(app, vec![button(false)])
+    };
+    draw(&mut app, vec![]);
+    let output = draw(&mut app, vec![]);
+    click(
+        &mut app,
+        point(&output, "Add root").expect("Hierarchy toolbar"),
+    );
+    let output = draw(&mut app, vec![egui::Event::Text("Sprite".into())]);
+    click(&mut app, point(&output, "Sprite").expect("Sprite command"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let output = loop {
+        let output = draw(&mut app, vec![]);
+        if !app.editor.assets.is_busy() {
+            break output;
+        }
+        assert!(std::time::Instant::now() < deadline, "Initial asset scan");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(point(&output, "Import an image to create a Sprite.").is_some());
+    click(
+        &mut app,
+        point(&output, "Open Assets").expect("Texture import route"),
+    );
+    let output = draw(&mut app, vec![]);
+    assert!(app.layout.panel_active(Panel::Assets));
+    assert!(point(&output, "Texture").is_some());
+    assert!(point(&output, "Drop files here to import assets").is_some());
+    assert!(!app.editor.session.is_dirty());
+    assert!(!app.editor.session.can_undo());
+    Ok(())
+}
+
+#[test]
 fn runtime_ui_design_uses_the_workbench_inspector() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let manifest = fixture.path().join("project.json");

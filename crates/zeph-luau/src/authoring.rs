@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use mlua::{Lua, LuaOptions, StdLib, Table, Value};
+use zeph_gameplay::properties::references::{NativeField, NativeKind};
 
 use super::{ACTOR_FIELDS, GLOBALS, MATH};
 
@@ -32,6 +33,12 @@ pub fn check_syntax(source: &str) -> mlua::Result<()> {
 
 /// Types for an attached entity script, which can read its own local position.
 pub fn entity_definitions() -> String {
+    entity_definitions_with_fields([])
+}
+
+pub fn entity_definitions_with_fields(
+    fields: impl IntoIterator<Item = (NativeField, Option<&'static str>)>,
+) -> String {
     let mut source = String::from("export type ZephActor = { [number]: number");
     for &(name, _) in ACTOR_FIELDS {
         write!(&mut source, ", {name}: number").unwrap();
@@ -55,11 +62,113 @@ pub fn entity_definitions() -> String {
          export type ZephCatalog = {item: (id: string) -> ZephCatalogItem?, quest: (id: string) -> ZephCatalogQuest?, dialogue: (id: string) -> ZephCatalogDialogue?}\n\
          export type ZephCameraState = {active: boolean, scripted: boolean, can_request: boolean}\n\
          export type ZephCameraCommand = {action: \"play\", view: string, hold_ticks: number?, return_ticks: number?, face: string?} | {action: \"return\"}\n\
-         export type ZephGameplayContext = {triggers: {ZephTriggerEvent}, values: {[string]: ZephGameplayValue}, integers: {[string]: number}, ui: {[string]: ZephWidgetState?}, ui_events: {ZephUiActivation}, actions: {{[string]: ZephActionState?}}, catalog: ZephCatalog?, camera: ZephCameraState?}\n\
-         export type ZephGameplayWrites = {values: {[string]: ZephGameplayValue}?, integers: {[string]: number}?, visible: boolean?, ui: {[string]: ZephWidgetPatch}?, camera: ZephCameraCommand?}\n\
+         export type ZephOutlineColor = {r: number, g: number, b: number}\n\
+         export type ZephOutline = {enabled: boolean, width: number, color: ZephOutlineColor, pixelated: boolean, on_hover: boolean}\n\
+         export type ZephOutlinePatch = {enabled: boolean?, width: number?, color: ZephOutlineColor?, pixelated: boolean?, on_hover: boolean?}\n\
+         export type ZephGameplayContext = {triggers: {ZephTriggerEvent}, values: {[string]: ZephGameplayValue}, integers: {[string]: number}, ui: {[string]: ZephWidgetState?}, ui_events: {ZephUiActivation}, actions: {{[string]: ZephActionState?}}, catalog: ZephCatalog?, camera: ZephCameraState?, outline: ZephOutline?}\n\
+         export type ZephGameplayWrites = {values: {[string]: ZephGameplayValue}?, integers: {[string]: number}?, visible: boolean?, ui: {[string]: ZephWidgetPatch}?, camera: ZephCameraCommand?, outline: ZephOutlinePatch?}\n\
          export type ZephGameplayUpdate<T> = (tick: number, actors: {ZephActor}, speed: number, properties: T, gameplay: ZephGameplayContext) -> ({ZephMove}, ZephGameplayWrites?)\n",
     );
+    // The global definitions file cannot see an individual script's declarations.
+    source.push_str(
+        "export type ZephPropertyVector = {x: number, y: number, z: number}\n\
+         export type ZephPropertyValue = boolean | number | string | ZephPropertyVector\n\
+         export type ZephScriptProperties = {[string]: any}\n\
+         declare script: ZephScriptProperties\n\
+         export type ZephEntityTransform = {translation: ZephPropertyVector, rotation_degrees: ZephPropertyVector, scale: ZephPropertyVector}\n\
+         export type ZephReferencedOutline = {enabled: boolean, width: number, red: number, green: number, blue: number, pixelated: boolean, on_hover: boolean}\n\
+         --- Live fields follow the registered schema. Check a field's type before using it in arithmetic. The runtime validates writes.\n\
+         export type ZephNativeComponent = {[string]: (boolean | number | ZephPropertyVector)?}\n\
+         export type ZephReferencedEntity = {\n\
+             transform: ZephEntityTransform, outline: ZephReferencedOutline?,\n\
+             --- Resolve a native component present on this entity during its fixed update.\n\
+             component: ",
+    );
+    write_component_overloads(&mut source, fields);
+    source.push_str(
+        ",\n}\n\
+         export type ZephEntityReferences = {[string]: ZephReferencedEntity?}\n\
+         declare entities: ZephEntityReferences\n\
+         export type ZephTypedPropertyHandle<Read, Write> = {get: (self: ZephTypedPropertyHandle<Read, Write>) -> Read, set: (self: ZephTypedPropertyHandle<Read, Write>, value: Write) -> ()}\n\
+         export type ZephPropertyHandle = ZephTypedPropertyHandle<ZephPropertyValue?, ZephPropertyValue>\n\
+         declare property: ((component: \"zeph/transform\", field: \"translation\" | \"rotation_degrees\" | \"scale\") -> ZephTypedPropertyHandle<ZephPropertyVector, ZephPropertyVector>)\n\
+             & ((component: \"zeph/outline\", field: \"enabled\" | \"pixelated\" | \"on_hover\") -> ZephTypedPropertyHandle<boolean?, boolean>)\n\
+             & ((component: \"zeph/outline\", field: \"width\" | \"red\" | \"green\" | \"blue\") -> ZephTypedPropertyHandle<number?, number>)\n\
+             & ((component: \"zeph/script-properties\", field: string) -> ZephPropertyHandle)\n\
+             & ((component: string, field: string) -> ZephPropertyHandle)\n",
+    );
     source
+}
+
+fn write_component_overloads(
+    source: &mut String,
+    fields: impl IntoIterator<Item = (NativeField, Option<&'static str>)>,
+) {
+    let mut groups = std::collections::BTreeMap::new();
+    for (field, description) in fields {
+        groups
+            .entry(field.component)
+            .or_insert_with(Vec::new)
+            .push((field, description));
+    }
+    let generic = "(self: ZephReferencedEntity, id: string) -> ZephNativeComponent?";
+    if groups.is_empty() {
+        source.push_str(generic);
+        return;
+    }
+    for (component, fields) in groups {
+        writeln!(
+            source,
+            "((self: ZephReferencedEntity, id: {component:?}) -> {{"
+        )
+        .unwrap();
+        for (field, description) in fields {
+            let kind = match field.kind {
+                NativeKind::Bool => "boolean",
+                NativeKind::Number { .. } => "number",
+                NativeKind::Vector3 => "ZephPropertyVector",
+            };
+            if !field.writable {
+                source.push_str("--- Read only.\n");
+            }
+            if let Some(description) = description {
+                for line in description.lines() {
+                    writeln!(source, "--- {line}").unwrap();
+                }
+            }
+            writeln!(source, "[{:?}]: {kind},", field.id).unwrap();
+        }
+        source.push_str("}?) & ");
+    }
+    write!(source, "({generic})").unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn property_definitions_distinguish_fixed_handles_and_include_declared_strings() {
+    let definitions = entity_definitions();
+    assert!(definitions.contains("boolean | number | string | ZephPropertyVector"));
+    assert!(definitions.contains("declare script: ZephScriptProperties"));
+    assert!(definitions.contains("declare entities: ZephEntityReferences"));
+    assert!(
+        definitions.contains("transform: ZephEntityTransform, outline: ZephReferencedOutline?")
+    );
+    assert!(
+        definitions
+            .contains("ZephNativeComponent = {[string]: (boolean | number | ZephPropertyVector)?}")
+    );
+    assert!(
+        definitions.contains(
+            "component: (self: ZephReferencedEntity, id: string) -> ZephNativeComponent?"
+        )
+    );
+    assert!(definitions.contains("field: \"translation\" | \"rotation_degrees\" | \"scale\") -> ZephTypedPropertyHandle<ZephPropertyVector, ZephPropertyVector>"));
+    assert!(definitions.contains("field: \"enabled\" | \"pixelated\" | \"on_hover\") -> ZephTypedPropertyHandle<boolean?, boolean>"));
+    assert!(
+        definitions.contains(
+            "component: \"zeph/script-properties\", field: string) -> ZephPropertyHandle"
+        )
+    );
 }
 
 /// Standard language-server bindings excluded by the Zeph3D runtime environment.

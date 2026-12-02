@@ -13,6 +13,7 @@ fn camera(eye: Vec3, forward: Vec3, orthographic: bool, aspect: f32) -> View {
         clip: projection * view,
         eye,
         view_depth: -view.row(2),
+        level_back: Vec3::Z,
         style: ViewStyle::Standard,
         orthographic,
     }

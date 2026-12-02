@@ -292,7 +292,13 @@ impl Projects {
                 .inner
             })
             .inner;
-        self.help.show_projects(ui.ctx());
+        if self.help.choose_paper_grove_from_projects(ui.ctx()) {
+            self.form = Form::New;
+            self.draft.choose_paper_grove();
+            self.error = None;
+            ui.ctx().request_repaint();
+            return None;
+        }
         let request = request?;
         match request {
             Request::Open(path) => self.start_open(ui.ctx(), path, false, render_state),
@@ -408,14 +414,14 @@ impl Projects {
                     Form::New => {
                         ui.label(egui::RichText::new("Create a project").size(20.0).strong());
                         ui.add_space(10.0);
-                        self.draft.fields(ui);
+                        let submit = self.draft.fields(ui, &mut self.error);
                         ui.add_space(12.0);
-                        ui.add_enabled(
-                            self.draft.ready(),
+                        let ready = self.draft.ready();
+                        let create = ui.add_enabled(
+                            ready,
                             egui::Button::new("Create project").min_size(egui::vec2(116.0, 30.0)),
-                        )
-                        .clicked()
-                        .then_some(Request::Create)
+                        );
+                        (ready && (create.clicked() || submit)).then_some(Request::Create)
                     }
                 };
                 if let Some(error) = &self.error {
@@ -584,6 +590,138 @@ fn search_matches(project: &RecentProject, query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_grove_workflow_preserves_the_projects_form_until_create() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp
+            .path()
+            .join("A chosen folder with several words that exceed the project form width");
+        let mut launcher = Projects::new(RecentProjects::load(Some(temp.path().join("state"))));
+        launcher.draft = NewProject::test_draft("Custom title", &folder);
+        let ctx = egui::Context::default();
+        let frame = |launcher: &mut Projects, events| {
+            let mut opening = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(880.0, 610.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| opening = launcher.show(ui, None),
+            );
+            (opening, output)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut launcher, vec![key(egui::Key::F1)]);
+        frame(&mut launcher, vec![]);
+        frame(&mut launcher, vec![egui::Event::Text("paper grove".into())]);
+        frame(&mut launcher, vec![key(egui::Key::Enter)]);
+        let (opening, output) = frame(&mut launcher, vec![]);
+        assert!(launcher.form == Form::New && !launcher.help.is_open());
+        assert!(opening.is_none() && !folder.exists());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Create project" => {
+                    let center = text.visual_bounding_rect().center();
+                    clipped.clip_rect.contains(center).then_some(center)
+                }
+                _ => None,
+            })
+            .expect("visible Create project button");
+        assert!(ctx.content_rect().contains(pos));
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut launcher,
+            vec![egui::Event::PointerMoved(pos), click(true)],
+        );
+        let opened = frame(&mut launcher, vec![click(false)])
+            .0
+            .expect("created project");
+        assert_eq!(opened.document.root(), folder);
+        assert_eq!(opened.session.project().title, "Custom title");
+        assert_eq!(opened.session.inspect().default_scene, "trail");
+        Ok(())
+    }
+
+    #[test]
+    fn project_creation_submits_once_from_the_focused_name() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut launcher = Projects::new(RecentProjects::load(None));
+        launcher.form = Form::New;
+        launcher.draft = NewProject::in_parent(Some(temp.path().to_owned()));
+        let ctx = egui::Context::default();
+        let frame = |launcher: &mut Projects, events| {
+            let mut action = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 650.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| action = launcher.project_form(ui),
+            );
+            (action, output)
+        };
+        let (_, output) = frame(&mut launcher, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "My Project" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("editable default project name");
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut launcher,
+            vec![egui::Event::PointerMoved(pos), click(true)],
+        );
+        frame(&mut launcher, vec![click(false)]);
+        let enter = |repeat| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(matches!(
+            frame(&mut launcher, vec![enter(false)]).0,
+            Some(Request::Create)
+        ));
+        let (document, session) = launcher.create_project()?;
+        assert_eq!(document.root(), temp.path().join("My Project"));
+        assert_eq!(session.project().title, "My Project");
+        assert!(!document.root().join(".git").exists());
+        assert!(frame(&mut launcher, vec![enter(true)]).0.is_none());
+        Ok(())
+    }
 
     #[test]
     fn launcher_remembers_the_parent_of_successful_project_creation_only() -> anyhow::Result<()> {

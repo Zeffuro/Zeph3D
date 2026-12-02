@@ -14,9 +14,9 @@ const TOUCH: Device = Device {
 mod mouse;
 pub(super) mod touch;
 
-use mouse::MouseCapture;
 pub(in crate::editor) use mouse::MouseUse;
 pub(super) use mouse::mouse_button;
+use mouse::{MouseCapture, route_wheel_bindings};
 use touch::{GameplayTouch, TouchEvent, emulated_pointer, has_touch, window_focused};
 
 #[derive(Default)]
@@ -28,6 +28,7 @@ pub(super) struct Capture {
     mouse: MouseCapture,
     mapped_vertical_wheel: bool,
     gamepads: Gamepads,
+    step_prefix_presses: Option<(u64, Vec<egui::Key>)>,
     #[cfg(test)]
     use_synthetic_input: bool,
 }
@@ -127,8 +128,12 @@ impl Capture {
 
     fn escape_capture(ctx: &egui::Context) -> bool {
         ctx.input(|input| {
-            input.key_pressed(egui::Key::F1)
-                && input.modifiers.matches_exact(egui::Modifiers::SHIFT)
+            input.events.iter().any(|event| {
+                matches!(event,
+                    egui::Event::Key { key: egui::Key::F1, pressed: true, modifiers, .. }
+                        if modifiers.matches_exact(egui::Modifiers::SHIFT)
+                )
+            })
         })
     }
 
@@ -154,6 +159,81 @@ impl Capture {
                             _ => false,
                         })
             })
+    }
+
+    pub fn can_sample_step_prefix(&self, ctx: &egui::Context) -> bool {
+        self.is_current(ctx) && !Self::escape_capture(ctx)
+    }
+
+    pub fn sample_step_prefix(
+        &mut self,
+        router: &mut Router,
+        ctx: &egui::Context,
+        end: usize,
+        mods: egui::Modifiers,
+    ) -> Result<()> {
+        let hovered = self
+            .view
+            .and_then(|(id, _)| ctx.read_response(id))
+            .is_some_and(|response| response.hovered());
+        let pass = ctx.cumulative_pass_nr();
+        // The fallback view camera also reads logical presses from this batch.
+        let (last_pass, presses) = self
+            .step_prefix_presses
+            .get_or_insert_with(Default::default);
+        if *last_pass != pass {
+            *last_pass = pass;
+            presses.clear();
+        }
+        ctx.input_mut(|input| {
+            for event in &mut input.events[..end] {
+                match event {
+                    egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat: false,
+                        ..
+                    } => {
+                        if *pressed {
+                            presses.push(*key);
+                        }
+                        route_keyboard_event(router, event)?;
+                    }
+                    egui::Event::MouseWheel {
+                        delta,
+                        modifiers: mods,
+                        ..
+                    } if hovered => {
+                        let axes = MouseControl::wheel(delta.x.into(), delta.y.into());
+                        let [vertical, horizontal] =
+                            route_wheel_bindings(router, axes, modifiers(*mods))?;
+                        if vertical {
+                            delta.y = 0.0;
+                        }
+                        if horizontal {
+                            delta.x = 0.0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            input
+                .events
+                .extract_if(..end, |event| {
+                    matches!(event, egui::Event::Key { repeat: false, .. })
+                })
+                .for_each(drop);
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let mods = modifiers(mods);
+        router.keyboard_modifiers(mods)?;
+        router.mouse_modifiers(mods)
+    }
+
+    pub fn key_pressed_before_step(&self, pass: u64, key: egui::Key) -> bool {
+        self.step_prefix_presses
+            .as_ref()
+            .is_some_and(|(sampled_pass, keys)| *sampled_pass == pass && keys.contains(&key))
     }
 
     pub fn sample(
@@ -271,17 +351,7 @@ impl Capture {
                     }
                 }
                 match *event {
-                    egui::Event::Key {
-                        key,
-                        physical_key,
-                        pressed,
-                        repeat: false,
-                        modifiers: mods,
-                    } => {
-                        if let Some(key) = game_key(physical_key.unwrap_or(key)) {
-                            router.keyboard_button(key, pressed, modifiers(mods))?;
-                        }
-                    }
+                    egui::Event::Key { .. } => route_keyboard_event(router, event)?,
                     egui::Event::Touch {
                         device_id,
                         id,
@@ -353,17 +423,11 @@ impl Capture {
                         modifiers: mods,
                         ..
                     } if response.hovered() => {
-                        let [vertical, horizontal] =
-                            MouseControl::wheel(delta.x.into(), delta.y.into());
-                        let mods = modifiers(mods);
+                        let axes = MouseControl::wheel(delta.x.into(), delta.y.into());
+                        let [vertical, _] = axes;
                         let mut used = false;
                         if !editing_text {
-                            for control in [vertical, horizontal].into_iter().flatten() {
-                                if router.has_mouse_binding(control, mods) {
-                                    router.mouse_wheel(control, mods)?;
-                                    used |= Some(control) == vertical;
-                                }
-                            }
+                            [used, _] = route_wheel_bindings(router, axes, modifiers(mods))?;
                         }
                         if !used
                             && vertical.is_some()
@@ -475,6 +539,21 @@ impl Capture {
         menu.sync_router(router)?;
         Ok(handled)
     }
+}
+
+fn route_keyboard_event(router: &mut Router, event: &egui::Event) -> Result<()> {
+    if let egui::Event::Key {
+        key,
+        physical_key,
+        pressed,
+        repeat: false,
+        modifiers: mods,
+    } = *event
+        && let Some(key) = game_key(physical_key.unwrap_or(key))
+    {
+        router.keyboard_button(key, pressed, modifiers(mods))?;
+    }
+    Ok(())
 }
 
 fn text_edit(event: &egui::Event, unicode: bool) -> Option<TextEdit> {

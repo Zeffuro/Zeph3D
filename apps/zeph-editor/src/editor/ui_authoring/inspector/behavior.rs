@@ -1,9 +1,7 @@
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_input::{ActionMap, ActionName};
-use zeph_render::{
-    Project, SaveSlotAction, Scene, SceneUiAction, UiButtonAction, WidgetUiOperation,
-};
+use zeph_render::{Project, SaveSlotAction, Scene, SceneUiAction, UiButtonAction};
 use zeph_ui::{Choice, Document, Intent, Layer, ToggleSetting, Widget, WidgetId};
 
 use crate::editor::workbench_inspector::{property_row, property_section};
@@ -11,6 +9,7 @@ use crate::editor::workbench_inspector::{property_row, property_section};
 use super::{WidgetInputs, layer_label};
 
 mod action_list;
+mod picker;
 pub(in crate::editor::ui_authoring) use action_list::Draft as ActionListDraft;
 
 pub(super) fn menu_shortcut(
@@ -107,17 +106,6 @@ fn button_controls(
     intent: &mut Intent,
     inputs: &mut WidgetInputs<'_>,
 ) {
-    let options: &[Intent] = match layer {
-        Layer::Hud => &[Intent::Pause],
-        Layer::Pause => &[Intent::Resume, Intent::OpenSettings],
-        Layer::Settings => &[
-            Intent::AcceptSettings,
-            Intent::CancelSettings,
-            Intent::OpenConfirm,
-        ],
-        Layer::Confirm => &[Intent::Confirm, Intent::CancelConfirm],
-        Layer::Named(_) => &[Intent::Back, Intent::OpenSettings],
-    };
     let previous = intent.clone();
     let list_selected = inputs.action_list.is_some() || matches!(intent, Intent::ActionList { .. });
     let signal_selected = !list_selected
@@ -132,112 +120,47 @@ fn button_controls(
     } else {
         scene_action_label(intent, scene, &project.scenes).unwrap_or_else(|| intent_label(intent))
     };
-    let mut new_signal = false;
-    let mut new_list = false;
-    let mut single_selected = false;
-    property_row(ui, "Action", |ui, row| {
-        egui::ComboBox::from_id_salt("ui-intent")
-            .selected_text(&label)
-            .truncate()
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show_ui(ui, |ui| {
-                for option in options {
-                    single_selected |=
-                        select_action(ui, intent, option.clone(), intent_label(option));
-                }
-                for page in document.named_pages().filter(|page| *page != layer) {
-                    let option = Intent::OpenPage { page };
-                    let label = intent_label(&option);
-                    single_selected |= select_action(ui, intent, option, label);
-                }
-                if scene
-                    .player_controls()
-                    .is_some_and(|controls| controls.page == layer)
-                {
-                    for id in ["controls/capture", "controls/reset"] {
-                        let id = AssetId::parse(id).expect("known controls action");
-                        let label = host_action_label(&id);
-                        single_selected |=
-                            select_action(ui, intent, Intent::HostAction { id }, label);
-                    }
-                }
-                let current = match &*intent {
-                    Intent::HostAction { id } if !list_selected => Some(id),
-                    _ => None,
-                };
-                match supported_actions(ui, scene, current, signal_selected) {
-                    Some(ActionChoice::Host(id)) => {
-                        *intent = Intent::HostAction { id };
-                        single_selected = true;
-                    }
-                    Some(ActionChoice::Signal) => new_signal = !signal_selected,
-                    None => {}
-                }
-                if scene.entities().is_some()
-                    && ui.selectable_label(list_selected, "Action list").clicked()
-                {
-                    new_list = true;
-                    ui.close_kind(egui::UiKind::Menu);
-                }
-                if matches!(layer, Layer::Pause | Layer::Named(_)) {
-                    ui.separator();
-                    if let Some(settings) = project.gameplay_saves() {
-                        for (title, operation) in [("Save slot", "save"), ("Load slot", "load")] {
-                            ui.menu_button(title, |ui| {
-                                for slot in &settings.slots {
-                                    if let Ok(id) =
-                                        AssetId::parse(format!("save_slot/{operation}/{slot}"))
-                                    {
-                                        single_selected |= select_action(
-                                            ui,
-                                            intent,
-                                            Intent::HostAction { id },
-                                            slot,
-                                        );
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    let option = Intent::HostAction {
-                        id: AssetId::parse("scene/quit").expect("known action ID"),
-                    };
-                    single_selected |= select_action(ui, intent, option, "Quit game");
-                    for target in std::iter::once(scene)
-                        .chain(project.scenes.iter().filter(|target| target.id != scene.id))
-                    {
-                        if let Ok(id) = AssetId::parse(format!("scene/start/{}", target.id)) {
-                            let option = Intent::HostAction { id };
-                            single_selected |= select_action(
-                                ui,
-                                intent,
-                                option,
-                                scene_target_label(scene, target),
-                            );
-                        }
-                    }
-                } else if let Some(id) = match layer {
-                    Layer::Settings => Some("settings/apply"),
-                    Layer::Confirm => Some("settings/keep"),
-                    _ => None,
-                } {
-                    let selected = !list_selected
-                        && matches!(intent, Intent::HostAction { id } if is_named_action(id));
-                    if ui.selectable_label(selected, "Named action").clicked() {
-                        single_selected = true;
-                        if !selected {
-                            *intent = Intent::HostAction {
-                                id: AssetId::parse(id).expect("known action ID"),
-                            };
-                        }
-                        ui.close_kind(egui::UiKind::Menu);
-                    }
-                }
-            })
-            .response
-            .labelled_by(row)
-            .on_hover_text(&label);
+    let selected = if list_selected {
+        picker::Selection::List
+    } else if signal_selected {
+        picker::Selection::Signal
+    } else {
+        picker::Selection::Intent(intent)
+    };
+    let choice = property_row(ui, "Action", |ui, row| {
+        ui.push_id(widget, |ui| {
+            picker::show(
+                ui,
+                row,
+                &label,
+                selected,
+                scene,
+                picker::Scope::Button {
+                    document,
+                    project,
+                    layer,
+                },
+            )
+        })
+        .inner
     });
+    let new_signal = matches!(choice, Some(picker::Choice::Signal)) && !signal_selected;
+    let new_list = matches!(choice, Some(picker::Choice::List));
+    let mut single_selected = false;
+    match choice {
+        Some(picker::Choice::Intent(option)) => {
+            *intent = option;
+            single_selected = true;
+        }
+        Some(picker::Choice::Named(id)) => {
+            if list_selected || !matches!(intent, Intent::HostAction { id } if is_named_action(id))
+            {
+                *intent = Intent::HostAction { id };
+            }
+            single_selected = true;
+        }
+        _ => {}
+    }
     if matches!(intent, Intent::OpenSettings)
         && !document
             .nodes
@@ -277,82 +200,6 @@ fn button_controls(
         return;
     };
     edit_action_name(ui, widget, id, inputs, new_signal);
-}
-
-enum ActionChoice {
-    Host(AssetId),
-    Signal,
-}
-
-fn supported_actions(
-    ui: &mut egui::Ui,
-    scene: &Scene,
-    current: Option<&AssetId>,
-    signal: bool,
-) -> Option<ActionChoice> {
-    let mut chosen = None;
-    for (id, _) in scene.gameplay_ui_actions() {
-        if let Ok(id) = AssetId::parse(id.to_owned())
-            && ui
-                .selectable_label(current == Some(&id), host_action_label(&id))
-                .clicked()
-        {
-            chosen = Some(ActionChoice::Host(id));
-        }
-    }
-    if scene.entities().is_some() {
-        ui.separator();
-        if ui.selectable_label(signal, "Emit UI signal").clicked() {
-            chosen = Some(ActionChoice::Signal);
-        }
-        if let Some(id) = widget_actions(ui, scene, current) {
-            chosen = Some(ActionChoice::Host(id));
-        }
-    }
-    if chosen.is_some() {
-        ui.close_kind(egui::UiKind::Menu);
-    }
-    chosen
-}
-
-fn widget_actions(ui: &mut egui::Ui, scene: &Scene, current: Option<&AssetId>) -> Option<AssetId> {
-    let mut chosen = None;
-    egui::CollapsingHeader::new("Widget operations").show(ui, |ui| {
-        if scene.script_widgets().next().is_none() {
-            ui.weak("Set a Script name on a widget to target it.");
-            return;
-        }
-        for operation in WidgetUiOperation::ALL {
-            egui::CollapsingHeader::new(operation.label()).show(ui, |ui| {
-                for (target, _) in scene.script_widgets() {
-                    if let Ok(id) = operation.action_id(target)
-                        && ui
-                            .push_id(target, |ui| {
-                                ui.selectable_label(current == Some(&id), target)
-                            })
-                            .inner
-                            .clicked()
-                    {
-                        chosen = Some(id);
-                    }
-                }
-            });
-        }
-    });
-    chosen
-}
-
-fn select_action<'a>(
-    ui: &mut egui::Ui,
-    current: &mut Intent,
-    option: Intent,
-    label: impl egui::IntoAtoms<'a>,
-) -> bool {
-    let clicked = ui.selectable_value(current, option, label).clicked();
-    if clicked {
-        ui.close_kind(egui::UiKind::Menu);
-    }
-    clicked
 }
 
 fn is_named_action(id: &AssetId) -> bool {

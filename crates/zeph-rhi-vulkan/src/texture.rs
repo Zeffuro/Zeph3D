@@ -211,9 +211,17 @@ impl TextureSet {
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(count),
         ];
+        Self::with_pool_sizes(gpu, layout, &sizes)
+    }
+
+    pub(crate) fn with_pool_sizes(
+        gpu: Rc<Gpu>,
+        layout: vk::DescriptorSetLayout,
+        sizes: &[vk::DescriptorPoolSize],
+    ) -> Result<Self> {
         let info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
-            .pool_sizes(&sizes);
+            .pool_sizes(sizes);
         let mut result = Self {
             pool: unsafe { gpu.device.create_descriptor_pool(&info, None) }
                 .context("create Vulkan texture descriptor pool")?,

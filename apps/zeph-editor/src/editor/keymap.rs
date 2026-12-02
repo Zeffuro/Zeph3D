@@ -19,6 +19,8 @@ use super::{
     },
 };
 
+#[cfg(test)]
+mod play_tests;
 mod settings;
 
 pub(super) fn consume_plain_key(events: &mut Vec<egui::Event>, key: Key) -> bool {
@@ -28,6 +30,24 @@ pub(super) fn consume_plain_key(events: &mut Vec<egui::Event>, key: Key) -> bool
             if *pressed_key == key && modifiers.matches_exact(Modifiers::NONE))
     });
     events.len() != previous
+}
+
+pub(super) fn consume_plain_enter_press(events: &mut Vec<egui::Event>) -> bool {
+    let mut initial_press = false;
+    events.retain(|event| match event {
+        egui::Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } if modifiers.matches_exact(Modifiers::NONE) => {
+            initial_press |= !repeat;
+            false
+        }
+        _ => true,
+    });
+    initial_press
 }
 
 const FILE: &str = ".zeph-editor-keymap.json";
@@ -296,35 +316,53 @@ impl Keymap {
         Ok(())
     }
 
-    fn pressed(&self, ctx: &egui::Context, allowed: impl Fn(&str) -> bool) -> Option<String> {
+    fn pressed(
+        &self,
+        ctx: &egui::Context,
+        allowed: impl Fn(&str, Key, Modifiers, &[egui::Event]) -> bool,
+    ) -> Option<String> {
         ctx.input_mut(|input| {
-            let (index, action) = input.events.iter().enumerate().find_map(|(index, event)| {
-                let egui::Event::Key {
-                    key,
-                    modifiers,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                } = event
-                else {
-                    return None;
-                };
-                let matches = |shortcut: &KeyboardShortcut| {
-                    *key == shortcut.logical_key && modifiers.matches_exact(shortcut.modifiers)
-                };
-                let action = self
-                    .compiled
-                    .iter()
-                    .find(|(_, shortcut)| matches(shortcut))
-                    .map(|(action, _)| action.as_str())
-                    .or_else(|| {
-                        (matches(&REDO_ALTERNATE) && self.redo_alternate().is_some())
-                            .then_some(REDO)
-                    })?;
-                allowed(action).then_some((index, action))
-            })?;
+            let (index, action, _) = self.pressed_at(&input.events, allowed)?;
             input.events.remove(index);
             Some(action.to_owned())
+        })
+    }
+
+    fn pressed_at(
+        &self,
+        events: &[egui::Event],
+        allowed: impl Fn(&str, Key, Modifiers, &[egui::Event]) -> bool,
+    ) -> Option<(usize, &str, Modifiers)> {
+        events.iter().enumerate().find_map(|(index, event)| {
+            let egui::Event::Key {
+                key,
+                physical_key,
+                modifiers,
+                pressed: true,
+                repeat: false,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            let matches = |shortcut: &KeyboardShortcut| {
+                *key == shortcut.logical_key && modifiers.matches_exact(shortcut.modifiers)
+            };
+            let action = self
+                .compiled
+                .iter()
+                .find(|(_, shortcut)| matches(shortcut))
+                .map(|(action, _)| action.as_str())
+                .or_else(|| {
+                    (matches(&REDO_ALTERNATE) && self.redo_alternate().is_some()).then_some(REDO)
+                })?;
+            allowed(
+                action,
+                physical_key.unwrap_or(*key),
+                *modifiers,
+                &events[..index],
+            )
+            .then_some((index, action, *modifiers))
         })
     }
 }
@@ -337,9 +375,9 @@ impl Editor {
             && !self.terrain_tools.capturing()
             && !ctx.any_popup_open()
             && ctx.input(|input| input.focused)
-            && let Some(id) = self
-                .keymap
-                .pressed(ctx, |id| matches!(id, SEARCH_EVERYWHERE | FIND_IN_FILES))
+            && let Some(id) = self.keymap.pressed(ctx, |id, _, _, _| {
+                matches!(id, SEARCH_EVERYWHERE | FIND_IN_FILES)
+            })
         {
             self.invoke_shortcut(&id, ctx);
         }
@@ -352,11 +390,66 @@ impl Editor {
             || ctx.text_edit_focused()
             || self.navigation.capturing()
             || ctx.any_popup_open()
-            || self.game_input_captured(ctx)
+            || !ctx.input(super::input::window_focused)
+    }
+
+    pub(super) fn handle_play_shortcut_before_input(&mut self, ctx: &egui::Context) -> bool {
+        if self.shortcuts_blocked(ctx)
+            || self.input_binding.is_some()
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        {
+            return false;
+        }
+        let mut stepped = false;
+        loop {
+            let paused = self.play.mode() == super::play::Mode::Paused;
+            let Some(session) = self.play.session.as_mut() else {
+                return stepped;
+            };
+            if session.editing_play_input() {
+                return stepped;
+            }
+            let Some(input) = &mut session.input else {
+                return stepped;
+            };
+            let sample_prefix = paused && input.can_sample_step_prefix(ctx);
+            let action = ctx.input_mut(|state| {
+                let (index, id, modifiers) =
+                    self.keymap.pressed_at(&state.events, |id, physical_key, modifiers, earlier| {
+                        (matches!(id, PLAY_STOP | PLAY_PAUSE) || (id == PLAY_STEP && paused))
+                            && !input.claims_key(physical_key, modifiers)
+                            // A pointer can change the input owner before the game samples this key.
+                            && !earlier.iter().any(|event| matches!(event,
+                                egui::Event::PointerButton { .. }
+                                    | egui::Event::Touch { phase: egui::TouchPhase::Start | egui::TouchPhase::End, .. }
+                            ))
+                    })?;
+                let sample_prefix = id == PLAY_STEP && sample_prefix;
+                if stepped && !sample_prefix {
+                    return None;
+                }
+                state.events.remove(index);
+                Some((id.to_owned(), sample_prefix.then_some((index, modifiers))))
+            });
+            let Some((id, prefix)) = action else {
+                return stepped;
+            };
+            if let Some((end, modifiers)) = prefix
+                && let Err(error) = input.sample_step_prefix(ctx, end, modifiers)
+            {
+                self.report_action_error(format!("Game view: {error:#}"));
+                return true;
+            }
+            self.invoke_shortcut(&id, ctx);
+            if prefix.is_none() {
+                return true;
+            }
+            stepped = true;
+        }
     }
 
     pub(super) fn handle_shortcut(&mut self, ctx: &egui::Context) {
-        if self.shortcuts_blocked(ctx) {
+        if self.shortcuts_blocked(ctx) || self.game_input_captured(ctx) {
             return;
         }
         if self.handle_entity_clipboard(ctx) {
@@ -371,7 +464,7 @@ impl Editor {
             && !self.play.active()
             && !self.showing_recipe_preview()
             && self.entities.selected().is_some();
-        if let Some(id) = self.keymap.pressed(ctx, |id| match id {
+        if let Some(id) = self.keymap.pressed(ctx, |id, _, _, _| match id {
             SEARCH_EVERYWHERE | FIND_IN_FILES => false,
             FRAME_SELECTION => viewport_focused,
             TOOL_SELECT | TOOL_MOVE | TOOL_ROTATE | TOOL_SCALE => tools_enabled,
@@ -387,11 +480,11 @@ impl Editor {
     }
 
     pub(super) fn handle_project_settings_shortcut(&mut self, ctx: &egui::Context) {
-        if ctx.input(|input| input.focused)
-            && !self.shortcuts_blocked(ctx)
+        if !self.shortcuts_blocked(ctx)
+            && !self.game_input_captured(ctx)
             && let Some(id) = self
                 .keymap
-                .pressed(ctx, |id| [SAVE, UNDO, REDO].contains(&id))
+                .pressed(ctx, |id, _, _, _| [SAVE, UNDO, REDO].contains(&id))
         {
             self.invoke_shortcut(&id, ctx);
         }
@@ -399,7 +492,7 @@ impl Editor {
 
     fn invoke_shortcut(&mut self, id: &str, ctx: &egui::Context) {
         if let Err(error) = self.start_action(id, ctx) {
-            self.error = Some(format!("{error:#}"));
+            self.report_action_error(format!("{error:#}"));
         } else {
             ctx.request_repaint();
         }
@@ -572,7 +665,7 @@ mod tests {
                         .to_vec(),
                     ..Default::default()
                 },
-                |ui| action = keymap.pressed(ui.ctx(), |_| true),
+                |ui| action = keymap.pressed(ui.ctx(), |_, _, _, _| true),
             );
             action
         };

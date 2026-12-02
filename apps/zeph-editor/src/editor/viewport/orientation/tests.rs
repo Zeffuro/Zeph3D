@@ -95,6 +95,16 @@ fn orientation_overlay_dispatches_all_axes_and_projection_without_a_scene_edit()
         assert_eq!(camera.target(), camera_start.target());
         assert_eq!(camera.distance(), camera_start.distance());
     }
+    editor.navigate(CameraCommand::Pan {
+        delta: [130.0, -57.0],
+    })?;
+    let moved = editor.editor_camera().unwrap();
+    assert_ne!(moved.target(), [0.0; 3]);
+    click(&mut editor, "Center on Origin");
+    let centered = editor.editor_camera().unwrap();
+    assert_eq!(centered.target(), [0.0; 3]);
+    assert_eq!(centered.axis_view(), moved.axis_view());
+    assert_eq!(centered.distance(), moved.distance());
     click(&mut editor, "Orthographic");
     let camera = editor.editor_camera().unwrap();
     assert_eq!(camera.projection(), EditorProjection::Perspective);

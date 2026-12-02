@@ -1,6 +1,7 @@
 [workspace]
 members = ["apps/zeph-editor", "apps/zeph-player", "crates/*", "projects/showcase/game", "tools/*"]
 exclude = [
+    "tools/animation",
     "vendor/egui-wgpu",
     "vendor/smithay-client-toolkit",
     "vendor/smithay-clipboard",

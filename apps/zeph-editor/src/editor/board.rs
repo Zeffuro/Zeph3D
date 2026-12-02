@@ -87,9 +87,16 @@ impl Editor {
         let editable = !self.play.active() && !self.session.has_active_transaction();
         let Some(current) = scene.navigation.as_deref() else {
             if scene.character.is_none() && scene.duel.is_none() && !scene.entities.is_empty() {
+                let has_cameras = self
+                    .camera_scene()
+                    .is_some_and(|scene| !scene.cameras.is_empty());
                 ui.collapsing("Navigation board", |ui| {
+                    ui.weak("Grid-based unit movement and orders for strategy games.");
                     if ui
-                        .add_enabled(editable, egui::Button::new("Add navigation board"))
+                        .add_enabled(
+                            editable && !has_cameras,
+                            egui::Button::new("Add navigation board"),
+                        )
                         .clicked()
                         && let Some(value) = self.editable_board_settings()
                     {
@@ -97,6 +104,9 @@ impl Editor {
                             scene: self.selected.clone(),
                             navigation: Some(Box::new(value)),
                         });
+                    }
+                    if has_cameras {
+                        ui.weak("Use a separate scene for the board to keep this scene's cameras.");
                     }
                 });
             }

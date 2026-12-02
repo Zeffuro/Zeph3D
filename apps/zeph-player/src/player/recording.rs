@@ -60,7 +60,7 @@ impl LiveRecording {
             self.ticks += 1;
             scene.advance_simulation(fixed_time(self.ticks))?;
             if !self.sealed {
-                let result = self.recorder.live_step(frame);
+                let result = self.recorder.live_scene_step(frame, scene);
                 self.seal_at_limit(result);
             }
         }

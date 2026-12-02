@@ -14,7 +14,7 @@ pub(super) struct QueuedFileDrop {
 }
 
 impl AssetBrowser {
-    pub(in crate::editor::assets) fn submit_intake_file_drop(
+    pub(in crate::editor) fn submit_intake_file_drop(
         &mut self,
         paths: Vec<PathBuf>,
         cooker: Option<PathBuf>,

@@ -57,6 +57,7 @@ pub(super) struct Player {
     suspended: bool,
     pacer: pacing::Pacer,
     audio: LiveAudio,
+    quit_after_cue: Option<Instant>,
     temporal: Option<History>,
     timings: Option<Timings>,
     stats: stats::Stats,
@@ -144,6 +145,7 @@ impl Player {
             suspended: false,
             pacer: pacing::Pacer::default(),
             audio,
+            quit_after_cue: None,
             temporal,
             output: None,
             timings,
@@ -345,7 +347,12 @@ impl Player {
                         true
                     }
                 });
+        let cursor = output
+            .cursor
+            .filter(|_| output.focused && !self.controls.capturing());
+        self.scene.update_visual_pointer(extent, cursor);
         self.scene.dispatch_gameplay_ui_actions()?;
+        let played_cue = self.audio.button_sounds(&self.project, &mut self.scene);
         let actions = self
             .scene
             .menu_mut()
@@ -359,7 +366,12 @@ impl Player {
                     return self.switch_scene(index);
                 }
                 SceneUiAction::Quit => {
-                    events.exit();
+                    if played_cue {
+                        self.quit_after_cue = Some(Instant::now() + Duration::from_millis(2200));
+                        self.audio.pause();
+                    } else {
+                        events.exit();
+                    }
                     return Ok(());
                 }
             }
@@ -453,17 +465,26 @@ impl Player {
                 self.clock.started.is_none() || (consumed && !menu_captures),
             )?;
         }
+        let started = (self.timings.is_some() || self.stats.enabled).then(Instant::now);
+        let mut prep = Duration::ZERO;
+        if has_input && !fixed_pose {
+            time = self
+                .input
+                .advance(&mut self.scene, time, consumed || menu_paused)?;
+        } else if camera.is_some()
+            && self.recording.is_none()
+            && self.scene.requires_synchronized_actor_ticks()
+            && self.scene.simulation_elapsed() < time
+        {
+            self.scene.apply_input(&Default::default())?;
+            self.scene.advance_simulation(time)?;
+        }
+        let fixed_pose = fixed_pose || self.scene.requires_synchronized_actor_ticks();
         self.audio.update(
             &self.project.scenes[scene],
             time,
             self.clock.started.is_some(),
         );
-        let started = (self.timings.is_some() || self.stats.enabled).then(Instant::now);
-        let mut prep = Duration::ZERO;
-        if has_input && !fixed_pose {
-            self.input
-                .advance(&mut self.scene, time, consumed || menu_paused)?;
-        }
         let prepare_start = self.timings.as_ref().map(|_| Instant::now());
         let mut scene_prepare = Duration::ZERO;
         let mut before_draw = |frame: zeph_rhi::Frame<'_>| {

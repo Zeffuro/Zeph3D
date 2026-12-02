@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "title": "Sentry Survey",
+  "default_scene": "sentry-behavior",
+  "materials": {
+    "operator": { "version": 1, "base_color": [0.23, 0.71, 1.0], "roughness": 0.45 },
+    "sentry": { "version": 1, "base_color": [1.0, 0.74, 0.25], "roughness": 0.45 },
+    "signal": { "version": 1, "base_color": [0.92, 0.46, 0.14], "emissive": [0.18, 0.05, 0.01] },
+    "exit": { "version": 1, "base_color": [0.20, 0.85, 0.64], "emissive": [0.02, 0.15, 0.08] }
+  },
+  "prefabs": {
+    "sentry": {
+      "version": 1,
+      "entities": [
+        {
+          "id": "mover", "name": "Sentry",
+          "transform": { "translation": [0, 0.38, 0], "scale": [0.39, 0.39, 0.39] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "sentry" },
+          "components": [{ "type": "zeph/luau-script", "version": 1, "required": true,
+            "fields": { "source": "script/sentry-behavior", "speed": 1.3 } }]
+        }
+      ]
+    }
+  },
+  "scenes": [{
+    "id": "sentry-behavior",
+    "title": "Sentry Survey",
+    "background": [0.025, 0.049, 0.081],
+    "projection": "perspective",
+    "runtime_ui": {
+      "document": "ui/sentry-survey", "font": "texture/shaped-ui-font", "shaped_font": true,
+      "gameplay_labels": [
+        { "widget": 2, "variable": "objective", "prefix": "" },
+        { "widget": 4, "variable": "west_state", "prefix": "West: " },
+        { "widget": 5, "variable": "east_state", "prefix": "East: " }
+      ]
+    },
+    "geometry": {
+      "type": "entities",
+      "gameplay_values": {
+        "objective": "Visit both signal pads",
+        "west_state": "Patrol", "east_state": "Patrol",
+        "west_seen": false, "east_seen": false
+      },
+      "entities": [
+        { "id": "player", "name": "Operator", "transform": { "translation": [0, 0.02, 0] } },
+        { "id": "player-visual", "name": "Operator visual", "parent": "player",
+          "transform": { "translation": [0, 0.48, 0], "scale": [0.28, 0.60, 0.28] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "operator" } },
+        { "id": "camera", "name": "Room Camera",
+          "transform": { "translation": [0, 7.8, 7.5], "rotation_degrees": [-44, 0, 0] } },
+        { "id": "deck", "name": "Survey Deck", "transform": { "translation": [0,-0.16,-0.60], "scale": [3.5,0.16,3.2] }, "visual": { "type": "cube" } },
+        { "id": "west-pad", "name": "West Signal Pad", "transform": { "translation": [-2,0.22,0], "scale": [0.48,0.24,0.48] } },
+        { "id": "east-pad", "name": "East Signal Pad", "transform": { "translation": [2,0.22,0], "scale": [0.48,0.24,0.48] } },
+        { "id": "exit-pad", "name": "Exit Pad", "transform": { "translation": [0,0.22,-3], "scale": [0.65,0.24,0.48] } },
+        { "id": "survey", "name": "Survey Rules",
+          "components": [{ "type": "zeph/luau-script", "version": 1, "required": true,
+            "fields": { "source": "script/sentry-survey", "script_property/script/sentry-survey/exit_pad": { "type": "entity", "value": "exit-pad" } } }] },
+        { "id": "west-marker", "name": "West Signal Plate", "transform": { "translation": [-2,0.025,0], "scale": [0.68,0.06,0.68] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "signal" } },
+        { "id": "east-marker", "name": "East Signal Plate", "transform": { "translation": [2,0.025,0], "scale": [0.68,0.06,0.68] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "signal" } },
+        { "id": "exit-marker", "name": "Exit Marker", "transform": { "translation": [0,0.025,-3], "scale": [0.9,0.08,0.65] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "exit" } },
+        { "id": "west", "name": "West Sentry", "transform": { "translation": [-2,0,-1.3] } },
+        { "id": "east", "name": "East Sentry", "transform": { "translation": [2,0,-1.3] } }
+      ],
+      "prefab_instances": [
+        { "anchor": "west", "prefab": "sentry", "overrides": { "mover": { "components": { "zeph/luau-script": {
+          "type": "zeph/luau-script", "version": 1, "required": true,
+          "fields": { "source": "script/sentry-behavior", "speed": 1.3,
+            "script_property/script/sentry-behavior/signal_pad": { "type": "entity", "value": "west-pad" },
+            "script_property/script/sentry-behavior/status_variable": { "type": "string", "value": "west_state" },
+            "script_property/script/sentry-behavior/seen_variable": { "type": "string", "value": "west_seen" } }
+        } } } } },
+        { "anchor": "east", "prefab": "sentry", "overrides": { "mover": { "components": { "zeph/luau-script": {
+          "type": "zeph/luau-script", "version": 1, "required": true,
+          "fields": { "source": "script/sentry-behavior", "speed": 1.3,
+            "script_property/script/sentry-behavior/signal_pad": { "type": "entity", "value": "east-pad" },
+            "script_property/script/sentry-behavior/status_variable": { "type": "string", "value": "east_state" },
+            "script_property/script/sentry-behavior/seen_variable": { "type": "string", "value": "east_seen" } }
+        } } } } }
+      ],
+      "character": {
+        "actor": "player", "movement_basis": "world",
+        "motor": { "height": 1.24, "radius": 0.23, "speed": 2.5, "jump_enabled": false },
+        "respawn": { "kill_plane": -5 },
+        "colliders": [
+          { "entity": "deck" }, { "entity": "west-pad", "trigger": true },
+          { "entity": "east-pad", "trigger": true }, { "entity": "exit-pad", "trigger": true }
+        ]
+      }
+    },
+    "cameras": {
+      "play": "room",
+      "views": [{ "id": "room", "name": "Room", "attached_to": "camera",
+        "pose": { "target": [0,0,-0.58], "yaw": 0, "pitch": -0.78, "distance": 11.2,
+          "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 45 }
+      }]
+    }
+  }],
+  "runtime_ui_overrides": {
+    "ui/sentry-survey": {
+      "schema_version": 3,
+      "reference_resolution": [960,540],
+      "startup_layer": "hud",
+      "layers": [{ "layer": "pause", "focus": 9 }],
+      "text_styles": {
+        "title": { "font": "proportional", "font_size": 21 },
+        "body": { "font": "proportional", "font_size": 16 },
+        "action": { "font": "proportional", "font_size": 18, "text_format": { "alignment": "center" } }
+      },
+      "nodes": [
+        { "id": 1, "layer": "hud", "kind": { "type": "panel" }, "style": "container",
+          "layout": { "offset": [20,20], "size": [408,112] } },
+        { "id": 2, "parent": 1, "kind": { "type": "label" }, "text_style": "title",
+          "layout": { "offset": [14,8], "size": [380,34] } },
+        { "id": 3, "parent": 1, "kind": { "type": "label" }, "text": "WASD to move", "text_style": "body",
+          "layout": { "offset": [14,77], "size": [372,26] } },
+        { "id": 4, "parent": 1, "kind": { "type": "label" }, "text_style": "body",
+          "layout": { "offset": [14,43], "size": [180,26] } },
+        { "id": 5, "parent": 1, "kind": { "type": "label" }, "text_style": "body",
+          "layout": { "offset": [203,43], "size": [180,26] } },
+        { "id": 6, "layer": "hud", "kind": { "type": "button", "intent": "pause" },
+          "text": "Pause", "text_style": "action",
+          "layout": { "anchor": ["end","start"], "offset": [-20,20], "size": [112,42] } },
+        { "id": 7, "layer": "pause", "kind": { "type": "panel" },
+          "layout": { "anchor": ["center","center"], "size": [300,166], "flow": "column", "padding": [24,16,24,16], "gap": 10 } },
+        { "id": 8, "parent": 7, "kind": { "type": "label" }, "text": "Paused", "text_style": "title",
+          "layout": { "size": [0,28], "anchor": ["stretch","start"] } },
+        { "id": 9, "parent": 7, "kind": { "type": "button", "intent": "resume" }, "text": "Resume", "text_style": "action",
+          "navigation": { "down": 10 }, "layout": { "size": [0,42], "anchor": ["stretch","start"] } },
+        { "id": 10, "parent": 7, "kind": { "type": "button", "intent": { "host_action": { "id": "scene/start/sentry-behavior" } } },
+          "text": "Restart", "text_style": "action", "navigation": { "up": 9 },
+          "layout": { "size": [0,42], "anchor": ["stretch","start"] } }
+      ]
+    }
+  }
+}

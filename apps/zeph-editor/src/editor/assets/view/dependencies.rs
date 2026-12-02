@@ -10,10 +10,10 @@ pub(super) fn show(ui: &mut egui::Ui, browser: &AssetBrowser, number: usize) -> 
     if rows.is_empty() {
         return None;
     }
-    rows.sort_by_key(|row| (row.detail.state == DependencyState::Current, row.role));
+    rows.sort_by_key(|row| (!row.detail.state.needs_attention(), row.role));
     let attention = rows
         .iter()
-        .take_while(|row| row.detail.state != DependencyState::Current)
+        .take_while(|row| row.detail.state.needs_attention())
         .count();
     ui.separator();
     ui.horizontal(|ui| {
@@ -34,6 +34,15 @@ pub(super) fn show(ui: &mut egui::Ui, browser: &AssetBrowser, number: usize) -> 
         .show(ui, |ui| {
             let mut selected = None;
             for row in rows.iter().take(MAX_DETAIL) {
+                if row.detail.state == DependencyState::Snapshot {
+                    let role = row.detail.id.as_str().rsplit('/').next().unwrap();
+                    ui.label(format!("{} ({role})", row.detail.state.label()));
+                    continue;
+                }
+                if row.detail.state == DependencyState::Bundled {
+                    ui.label(row.detail.state.label());
+                    continue;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(row.role.label());
                     if row.detail.state != DependencyState::Current {
@@ -78,7 +87,7 @@ fn reveal_file(ui: &mut egui::Ui, path: &Path, available: bool) -> bool {
 
 fn explanation(state: DependencyState, source: bool) -> &'static str {
     match state {
-        DependencyState::Current => "",
+        DependencyState::Current | DependencyState::Bundled | DependencyState::Snapshot => "",
         DependencyState::Missing => "This file could not be found.",
         DependencyState::Changed if source => {
             "This source differs from the version used to cook the asset."

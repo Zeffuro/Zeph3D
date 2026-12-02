@@ -48,6 +48,53 @@ fn params(x: f32) -> SourceParams {
 }
 
 #[test]
+fn button_sound_mixes_resampled_stereo_one_shots_at_fixed_capacity() -> TestResult {
+    let wave = |left: i16, right: i16| {
+        let rate = 44_100_u32;
+        let frames = 441_u32;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + frames * 4).to_le_bytes());
+        bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        bytes.extend(rate.to_le_bytes());
+        bytes.extend((4 * rate).to_le_bytes());
+        bytes.extend(b"\x04\0\x10\0data");
+        bytes.extend((4 * frames).to_le_bytes());
+        for _ in 0..frames {
+            bytes.extend(left.to_le_bytes());
+            bytes.extend(right.to_le_bytes());
+        }
+        bytes
+    };
+    let left = wave(4_000, 0);
+    let right = wave(0, -6_000);
+    let mut playback = Playback::empty(Mode::Offline)?;
+    let mut samples = [0.0; CHANNELS * 720];
+    playback.mix(&mut samples)?;
+    assert_eq!(energy(&samples), [0.0; 2]);
+    assert!(playback.play_cue(b"invalid", 1.0).is_err());
+    playback.play_cue(&left, 1.0)?;
+    playback.play_cue(&right, 1.0)?;
+    playback.update(params(3.0), false)?;
+    playback.mix(&mut samples)?;
+    assert!(samples[200] > 0.1 && samples[201] < -0.15);
+    assert_eq!(&samples[CHANNELS * 500..], &[0.0; CHANNELS * 220]);
+    assert!(!playback.reap_cues()?);
+    for _ in 0..40 {
+        playback.play_cue(&left, 1.0)?;
+    }
+    playback.set_cues_muted(true)?;
+    playback.mix(&mut samples)?;
+    assert!(
+        samples[CHANNELS * 100..]
+            .iter()
+            .all(|sample| *sample == 0.0)
+    );
+    assert!(!playback.reap_cues()?);
+    assert_eq!(playback.stats().realtime_allocation_attempts, 0);
+    Ok(())
+}
+
+#[test]
 fn offline_stream_crosses_pages_and_loops_with_spatial_panning() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("chïme.wav");

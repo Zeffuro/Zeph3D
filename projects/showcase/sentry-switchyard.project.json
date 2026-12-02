@@ -1,0 +1,179 @@
+{
+  "version": 1,
+  "title": "Sentry Switchyard",
+  "default_scene": "switchyard",
+  "prefabs": {
+    "sentry-lane": {
+      "version": 1,
+      "entities": [
+        {
+          "id": "sentry", "name": "Sentry",
+          "components": [
+            { "type": "zeph/character-body-2d", "version": 1 },
+            { "type": "zeph/circle-collider-2d", "version": 1, "fields": { "radius": 0.21 } },
+            { "type": "zeph/top-down-movement", "version": 1, "fields": { "speed": 2.8 } },
+            { "type": "zeph/behavior-state-machine", "version": 1, "fields": {
+              "initial": "Patrol",
+              "states": [
+                { "name": "Patrol", "motion": { "type": "motor2d", "direction": [1, 0] } },
+                { "name": "Waiting" },
+                { "name": "Returning", "motion": { "type": "motor2d", "direction": [-1, 0] } },
+                { "name": "Docked" }
+              ],
+              "transitions": [
+                { "from": "Patrol", "to": "Returning", "when": { "type": "trigger", "entity": "call", "phase": "entered" } },
+                { "from": "Patrol", "to": "Waiting", "when": { "type": "trigger", "entity": "end", "phase": "entered" } },
+                { "from": "Waiting", "to": "Returning", "when": { "type": "trigger", "entity": "call", "phase": "entered" } },
+                { "from": "Returning", "to": "Docked", "when": { "type": "trigger", "entity": "dock", "phase": "entered" } }
+              ]
+            } }
+          ]
+        },
+        {
+          "id": "sprite", "name": "Sentry Sprite", "parent": "sentry",
+          "transform": { "translation": [0, 0.11, 0.1] },
+          "visual": { "type": "sprite", "texture": "texture/sentry-characters", "size": [0.85, 0.85] },
+          "components": [
+            { "type": "zeph/sprite-animation", "version": 1, "fields": {
+              "initial": "Idle",
+              "clips": [
+                { "name": "Idle", "fps": 8, "frames": [[0, 0, 128, 128]] },
+                { "name": "Walk", "fps": 8, "frames": [[128, 0, 128, 128], [0, 128, 128, 128]] }
+              ]
+            } },
+            { "type": "zeph/animation-state-machine", "version": 1, "fields": {
+              "initial": "Rest",
+              "states": [
+                { "name": "Rest", "clip": "Idle", "looping": true },
+                { "name": "Stride", "clip": "Walk", "looping": true }
+              ],
+              "transitions": [
+                { "from": "Rest", "to": "Stride", "when": { "type": "controller_speed", "speed": "horizontal", "comparison": "above", "meters_per_second": 0.2 } },
+                { "from": "Stride", "to": "Rest", "when": { "type": "controller_speed", "speed": "horizontal", "comparison": "at_or_below", "meters_per_second": 0.2 } }
+              ]
+            } }
+          ]
+        },
+        { "id": "call", "name": "Recall Pad", "transform": { "translation": [0.25, -0.9, 0] },
+          "visual": { "type": "sprite", "texture": "texture/signal-ring", "size": [0.62, 0.62] },
+          "components": [{ "type": "zeph/circle-collider-2d", "version": 1, "fields": { "radius": 0.23, "sensor": true } }] },
+        { "id": "end", "name": "Lane End", "transform": { "translation": [2.5, 0, 0] },
+          "components": [{ "type": "zeph/circle-collider-2d", "version": 1, "fields": { "radius": 0.18, "sensor": true } }] },
+        { "id": "dock", "name": "Home Dock", "transform": { "translation": [-0.67, 0, 0] },
+          "visual": { "type": "sprite", "texture": "texture/signal-ring", "size": [0.70, 0.70] },
+          "components": [{ "type": "zeph/circle-collider-2d", "version": 1, "fields": { "radius": 0.18, "sensor": true } }] }
+      ]
+    }
+  },
+  "scenes": [{
+    "id": "switchyard", "title": "Sentry Switchyard", "projection": "orthographic",
+    "background": [0.032, 0.058, 0.084],
+    "cameras": {
+      "play": "yard-view",
+      "views": [{ "id": "yard-view", "name": "Switchyard View", "attached_to": "camera",
+        "pose": { "target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 8,
+          "projection": "orthographic", "orthographic_depth": 0, "orthographic_height": 6.8 } }]
+    },
+    "geometry": {
+      "type": "entities",
+      "gameplay_values": { "objective": "Step onto both recall pads", "upper_docked": false, "lower_docked": false },
+      "sensor_connections": {
+        "pf-a145a73e473eee9c203478dc6c9ea6a3": [{
+          "event": "entered", "variable": "upper_docked", "action": { "type": "set", "value": true }, "once": true
+        }],
+        "pf-36e3544b38540837d477e79aa6eb7245": [{
+          "event": "entered", "variable": "lower_docked", "action": { "type": "set", "value": true }, "once": true
+        }]
+      },
+      "entities": [
+        { "id": "camera", "name": "Camera", "transform": { "translation": [0, 0, 8] } },
+        { "id": "upper", "name": "Upper Lane", "transform": { "translation": [-2, 0.95, 0] } },
+        { "id": "lower", "name": "Lower Lane", "transform": { "translation": [-2, -0.25, 0] } },
+        { "id": "operator", "name": "Operator", "transform": { "translation": [0, -2, 0.12] },
+          "components": [
+            { "type": "zeph/character-body-2d", "version": 1 },
+            { "type": "zeph/circle-collider-2d", "version": 1, "fields": { "radius": 0.19 } },
+            { "type": "zeph/top-down-movement", "version": 1, "fields": { "speed": 3.2 } }
+          ] },
+        { "id": "operator-sprite", "name": "Operator Sprite", "parent": "operator",
+          "transform": { "translation": [0, 0.1, 0] },
+          "visual": { "type": "sprite", "texture": "texture/sentry-characters", "size": [0.85, 0.85] },
+          "components": [{ "type": "zeph/sprite-animation", "version": 1, "fields": {
+            "initial": "Idle", "clips": [{ "name": "Idle", "fps": 8, "frames": [[128, 128, 128, 128]] }]
+          } }] },
+        { "id": "wall", "name": "Upper Lane Barrier", "transform": { "translation": [-0.65, 0.95, 0] },
+          "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 0.28, "height": 0.88 } }] },
+        { "id": "wall-visual", "name": "Barrier Visual", "parent": "wall",
+          "visual": { "type": "cube" }, "transform": { "scale": [0.14, 0.44, 0.05] } },
+        { "id": "rail", "name": "Control Lane Divider", "visual": { "type": "cube" },
+          "transform": { "translation": [0, -1.14, 0], "scale": [4.1, 0.07, 0.05] },
+          "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+        { "id": "north", "name": "North Rail", "visual": { "type": "cube" },
+          "transform": { "translation": [0, 1.94, 0], "scale": [4.1, 0.07, 0.05] },
+          "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+        { "id": "south", "name": "South Rail", "visual": { "type": "cube" },
+          "transform": { "translation": [0, -2.87, 0], "scale": [4.1, 0.07, 0.05] },
+          "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+        { "id": "west", "name": "West Rail", "visual": { "type": "cube" },
+          "transform": { "translation": [-4.06, -0.465, 0], "scale": [0.07, 2.45, 0.05] },
+          "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+        { "id": "east", "name": "East Rail", "visual": { "type": "cube" },
+          "transform": { "translation": [4.06, -0.465, 0], "scale": [0.07, 2.45, 0.05] },
+          "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+        { "id": "result", "name": "Docking Rule",
+          "components": [{ "type": "zeph/behavior-state-machine", "version": 1, "fields": {
+            "initial": "Waiting for both",
+            "states": [
+              { "name": "Waiting for both" },
+              { "name": "Complete", "on_enter": [{ "variable": "objective", "value": "Both sentries docked" }] }
+            ],
+            "transitions": [{
+              "from": "Waiting for both", "to": "Complete",
+              "when": { "type": "equals", "variable": "upper_docked", "value": true },
+              "also": [{ "type": "equals", "variable": "lower_docked", "value": true }]
+            }]
+          } }] }
+      ],
+      "prefab_instances": [
+        { "anchor": "upper", "prefab": "sentry-lane",
+          "overrides": { "call": { "transform": { "translation": [null, -2.95, null] } } } },
+        { "anchor": "lower", "prefab": "sentry-lane",
+          "overrides": { "call": { "transform": { "translation": [3.75, -1.75, null] } } } }
+      ]
+    },
+    "runtime_ui": {
+      "document": "ui/switchyard", "font": "texture/shaped-ui-font", "shaped_font": true,
+      "gameplay_labels": [{ "widget": 2, "variable": "objective", "prefix": "" }]
+    }
+  }],
+  "runtime_ui_overrides": {
+    "ui/switchyard": {
+      "schema_version": 3, "reference_resolution": [960, 540], "startup_layer": "hud",
+      "layers": [{ "layer": "pause", "focus": 7 }],
+      "text_styles": {
+        "title": { "font": "proportional", "font_size": 22 },
+        "body": { "font": "proportional", "font_size": 16 },
+        "action": { "font": "proportional", "font_size": 18, "text_format": { "alignment": "center" } }
+      },
+      "nodes": [
+        { "id": 1, "layer": "hud", "kind": { "type": "panel" }, "style": "container",
+          "layout": { "offset": [20, 20], "size": [370, 77] } },
+        { "id": 2, "parent": 1, "kind": { "type": "label" }, "text_style": "title",
+          "layout": { "offset": [14, 8], "size": [340, 32] } },
+        { "id": 3, "parent": 1, "kind": { "type": "label" }, "text": "WASD to move the green operator", "text_style": "body",
+          "layout": { "offset": [14, 40], "size": [340, 28] } },
+        { "id": 4, "layer": "hud", "kind": { "type": "button", "intent": "pause" }, "text": "Pause", "text_style": "action",
+          "layout": { "anchor": ["end", "start"], "offset": [-20, 20], "size": [112, 42] } },
+        { "id": 5, "layer": "pause", "kind": { "type": "panel" },
+          "layout": { "anchor": ["center", "center"], "size": [300, 166], "flow": "column", "padding": [24, 16, 24, 16], "gap": 10 } },
+        { "id": 6, "parent": 5, "kind": { "type": "label" }, "text": "Paused", "text_style": "title",
+          "layout": { "size": [0, 28], "anchor": ["stretch", "start"] } },
+        { "id": 7, "parent": 5, "kind": { "type": "button", "intent": "resume" }, "text": "Resume", "text_style": "action",
+          "navigation": { "down": 8 }, "layout": { "size": [0, 42], "anchor": ["stretch", "start"] } },
+        { "id": 8, "parent": 5, "kind": { "type": "button", "intent": { "host_action": { "id": "scene/start/switchyard" } } },
+          "text": "Restart", "text_style": "action",
+          "navigation": { "up": 7 }, "layout": { "size": [0, 42], "anchor": ["stretch", "start"] } }
+      ]
+    }
+  }
+}

@@ -1,5 +1,7 @@
-mod geometry;
+pub(super) mod geometry;
+mod source;
 mod view;
+pub(super) use source::MapSources;
 
 use std::{
     collections::BTreeMap,
@@ -7,9 +9,12 @@ use std::{
     sync::mpsc::TryRecvError,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use eframe::egui::{self, ColorImage};
-use zeph_asset::{Asset, AssetId, ContentHash, ImportedMaterial, Mesh, MeshMaterials, read_file};
+use zeph_asset::{
+    Asset, AssetId, AssetKind, ContentHash, ImportedMaterial, Mesh, MeshMaterials, SkinAsset,
+    read_file,
+};
 
 use super::{
     AssetBrowser, BrowserKind,
@@ -34,6 +39,7 @@ pub(super) struct Preview {
 struct Key {
     path: PathBuf,
     hash: ContentHash,
+    preview_hash: ContentHash,
 }
 
 struct Picture {
@@ -87,7 +93,7 @@ impl Preview {
         let result = match job.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Mesh preview worker stopped")),
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Model preview worker stopped")),
         };
         let (key, generation, _) = self.pending.take().expect("running mesh preview");
         self.failure_generation = generation;
@@ -101,7 +107,13 @@ impl Preview {
         true
     }
 
-    fn get(&mut self, root: &Path, key: Key, generation: u64) -> Option<&mut Result<MeshPreview>> {
+    fn get(
+        &mut self,
+        root: &Path,
+        key: Key,
+        generation: u64,
+        map_sources: MapSources,
+    ) -> Option<&mut Result<MeshPreview>> {
         let cached = self.loaded.as_ref().is_some_and(|(current, result)| {
             *current == key && (result.is_ok() || self.failure_generation == generation)
         });
@@ -113,7 +125,7 @@ impl Preview {
             let path = key.path.clone();
             let hash = key.hash;
             if let Ok(job) = Job::start(JobKind::MeshPreview, move |progress| {
-                load(&root, &path, hash, progress).map(JobResult::MeshPreview)
+                load(&root, &path, hash, &map_sources, progress).map(JobResult::MeshPreview)
             }) {
                 self.pending = Some((key, generation, job));
             }
@@ -125,7 +137,7 @@ impl Preview {
 impl AssetBrowser {
     pub(super) fn mesh_preview_available(&self, number: usize) -> bool {
         let file = &self.index.files[number];
-        file.kind == BrowserKind::Mesh
+        matches!(file.kind, BrowserKind::Mesh | BrowserKind::Animation)
             && !file.source
             && file.hash.is_some()
             && file.error.is_none()
@@ -137,25 +149,54 @@ fn load(
     root: &Path,
     path: &Path,
     hash: ContentHash,
+    map_sources: &MapSources,
     progress: &JobProgress,
 ) -> Result<MeshPreview> {
-    let absolute = project_root(root)?.join(path);
+    let root = project_root(root)?;
+    let absolute = root.join(path);
     check_regular(&absolute)?;
     let bytes = read_file(&absolute)?;
     let asset = Asset::decode(&bytes)?;
-    ensure!(asset.hash == hash, "Mesh changed. Refresh the browser.");
+    ensure!(asset.hash == hash, "Model changed. Refresh the browser.");
     progress.check()?;
-    let mesh = Mesh::decode(&asset)?;
-    drop(bytes);
-    let sections = mesh.primitives().len();
-    let (materials, default_sections) = mesh
-        .imported_materials()
-        .map_or_else(|| (Vec::new(), sections), summarize);
-    let geometry = geometry::draw(&mesh, progress)?.map(Picture::new);
+    let external = |id: &AssetId| map_sources.texture(&root, id);
+    match asset.kind {
+        AssetKind::Mesh => {
+            let mesh = Mesh::decode(&asset)?;
+            drop(bytes);
+            preview(
+                geometry::draw(&mesh, progress, external)?,
+                mesh.primitives().len(),
+                mesh.imported_materials(),
+                progress,
+            )
+        }
+        AssetKind::Animation => {
+            let skin = SkinAsset::decode(&asset)?;
+            drop(bytes);
+            let surfaces = skin.surfaces();
+            preview(
+                geometry::draw_skin(&skin, progress, external)?,
+                surfaces.map_or(1, |surfaces| surfaces.primitives.len()),
+                surfaces.and_then(|surfaces| surfaces.materials.as_ref()),
+                progress,
+            )
+        }
+        _ => bail!("Asset has no model preview"),
+    }
+}
+
+fn preview(
+    geometry: Option<ColorImage>,
+    sections: usize,
+    table: Option<&MeshMaterials>,
+    progress: &JobProgress,
+) -> Result<MeshPreview> {
+    let (materials, default_sections) = table.map_or_else(|| (Vec::new(), sections), summarize);
     let mut embedded = BTreeMap::new();
     let mut remaining_pixels = EMBEDDED_PREVIEW_PIXELS;
     let mut previews = 0;
-    if let Some(materials) = mesh.imported_materials() {
+    if let Some(materials) = table {
         for (id, texture) in &materials.textures {
             progress.check()?;
             let [width, height] = texture.dimensions();
@@ -172,7 +213,7 @@ fn load(
     }
     progress.check()?;
     Ok(MeshPreview {
-        geometry,
+        geometry: geometry.map(Picture::new),
         sections,
         materials,
         default_sections,
@@ -200,4 +241,62 @@ fn summarize(table: &MeshMaterials) -> (Vec<Material>, usize) {
         }
     }
     (materials, default_sections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an externally cooked Kenney Male C asset"]
+    fn model_preview_loads_kenney_material_and_embedded_map() -> Result<()> {
+        let path = PathBuf::from(
+            std::env::var_os("ZEPH_MODEL_PREVIEW_TEST_ASSET").expect("cooked Kenney Male C path"),
+        );
+        let bytes = read_file(&path)?;
+        let asset = Asset::decode(&bytes)?;
+        let progress = JobProgress::default();
+        let preview = load(
+            path.parent().unwrap(),
+            Path::new(path.file_name().unwrap()),
+            asset.hash,
+            &MapSources::default(),
+            &progress,
+        )?;
+        assert_eq!(preview.sections, 2);
+        assert_eq!(
+            preview.materials[0].definition.name.as_deref(),
+            Some("colormap")
+        );
+        assert_eq!(preview.materials[0].sections, 2);
+        let id = preview.materials[0]
+            .definition
+            .base_color_texture
+            .as_ref()
+            .unwrap();
+        let map = preview.embedded[id].as_ref().unwrap();
+        let geometry = preview.geometry.unwrap();
+        for (role, image) in [
+            ("geometry", geometry.image),
+            ("embedded map", map.image.clone()),
+        ] {
+            let chromatic = image
+                .pixels
+                .iter()
+                .filter(|pixel| {
+                    let [r, g, b, a] = pixel.to_array();
+                    a == 255 && r.max(g).max(b) - r.min(g).min(b) >= 30
+                })
+                .count();
+            println!(
+                "{role}: {:?} · {chromatic} chromatic opaque pixels",
+                image.size
+            );
+            assert!(
+                chromatic > 800,
+                "expected visible material colors in {role}"
+            );
+        }
+        Ok(())
+    }
 }

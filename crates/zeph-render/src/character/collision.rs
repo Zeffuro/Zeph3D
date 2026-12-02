@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use zeph_asset::AssetId;
 
-use super::{ALL_COLLIDERS, CharacterSettings};
+use super::{ALL_COLLIDERS, CharacterCollider, CharacterSettings};
 use crate::{CollisionLayer, scene_physics::layer_mask};
 
 #[cfg(test)]
@@ -43,22 +43,43 @@ impl CharacterSettings {
         self.resolve_collision_layers(layers).map(drop)
     }
 
+    pub(crate) fn resolve_box_membership(
+        &self,
+        collider: &CharacterCollider,
+        layers: &[CollisionLayer],
+    ) -> Result<u32> {
+        self.resolve_membership(collider.membership.as_deref(), layers)
+            .with_context(|| format!("collider {:?} membership", collider.entity))
+    }
+
+    pub(crate) fn resolve_terrain_membership(&self, layers: &[CollisionLayer]) -> Result<u32> {
+        self.resolve_membership(self.collision.terrain.as_deref(), layers)
+            .context("terrain membership")
+    }
+
+    fn resolve_membership(
+        &self,
+        ids: Option<&[AssetId]>,
+        layers: &[CollisionLayer],
+    ) -> Result<u32> {
+        match ids {
+            Some(ids) => layer_mask(Some(ids), layers),
+            // Previously all unmanaged character geometry belonged to the first bit.
+            None if self.collision.motor.is_none()
+                && self.motor.collision_mask != ALL_COLLIDERS =>
+            {
+                Ok(1)
+            }
+            None => Ok(ALL_COLLIDERS),
+        }
+    }
+
     pub(super) fn resolve_collision_layers(
         &self,
         layers: &[CollisionLayer],
     ) -> Result<ResolvedCollisionLayers> {
         let collision = &self.collision;
         let stored_mask = self.motor.collision_mask;
-        // Previously all unmanaged character geometry belonged to the first bit.
-        let default_membership = if collision.motor.is_none() && stored_mask != ALL_COLLIDERS {
-            1
-        } else {
-            ALL_COLLIDERS
-        };
-        let membership = |ids: Option<&[AssetId]>| match ids {
-            Some(ids) => layer_mask(Some(ids), layers),
-            None => Ok(default_membership),
-        };
         Ok(ResolvedCollisionLayers {
             motor: match &collision.motor {
                 Some(ids) => layer_mask(Some(ids), layers).context("character motor mask")?,
@@ -66,16 +87,13 @@ impl CharacterSettings {
             },
             camera: layer_mask(collision.camera.as_deref(), layers)
                 .context("character camera mask")?,
-            terrain: membership(collision.terrain.as_deref()).context("terrain membership")?,
+            terrain: self.resolve_terrain_membership(layers)?,
             triggers: layer_mask(collision.triggers.as_deref(), layers)
                 .context("character trigger mask")?,
             boxes: self
                 .colliders
                 .iter()
-                .map(|collider| {
-                    membership(collider.membership.as_deref())
-                        .with_context(|| format!("collider {:?} membership", collider.entity))
-                })
+                .map(|collider| self.resolve_box_membership(collider, layers))
                 .collect::<Result<_>>()?,
         })
     }

@@ -98,6 +98,9 @@ pub enum PhysicsError {
     InvalidMotorConfig,
     InvalidMotorIntent,
     CharacterOverlap,
+    NonKinematicBody(BodyHandle),
+    InvalidMotorShape(ShapeHandle),
+    MotionOverlap,
     ForeignBody(BodyHandle),
     ForeignShape(ShapeHandle),
     ForeignJoint(JointHandle),
@@ -134,6 +137,11 @@ impl fmt::Display for PhysicsError {
             Self::CharacterOverlap => {
                 "the character capsule overlaps blocking geometry beyond its recovery limit"
             }
+            Self::NonKinematicBody(_) => "swept movement requires a kinematic body",
+            Self::InvalidMotorShape(_) => {
+                "swept movement requires a solid shape on the moving body"
+            }
+            Self::MotionOverlap => "the moving shape overlaps blocking geometry",
             Self::ForeignBody(_) => "the body belongs to another physics world",
             Self::ForeignShape(_) => "the shape belongs to another physics world",
             Self::ForeignJoint(_) => "the joint belongs to another physics world",

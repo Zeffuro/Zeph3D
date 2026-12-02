@@ -10,6 +10,7 @@ use zeph_ui::{
 use super::{FONT_CELL, FONT_GRID, images, labels::Labels, text_effects};
 use crate::geometry::QUAD_VERTICES;
 
+mod buttons;
 mod captions;
 
 use captions::Caption;
@@ -31,7 +32,10 @@ pub(super) fn validate_budget(
     let mut legacy_quads = 0;
     let mut page_quads = BTreeMap::<Layer, usize>::new();
     document.visit_widgets(|node, layer| {
-        let quads = widget_quads(&document.styled_node(node), &glyph_reserve);
+        let frame = document
+            .button_fills(node)
+            .is_some_and(|fills| fills.frame.width > 0.0);
+        let quads = widget_quads(&document.styled_node(node), &glyph_reserve) + usize::from(frame);
         if matches!(layer, Layer::Named(_)) {
             *page_quads.entry(layer).or_default() += quads;
         } else {
@@ -158,7 +162,13 @@ pub(super) fn append(
                     batch.scrollbar(panel, clip, scale, depth, depth_step)?;
                 }
             }
-            Widget::Button { .. } => batch.quad(item.rect, clip, depth, control, None)?,
+            Widget::Button { .. } => {
+                if let Some(fills) = ui.document().button_fills(node) {
+                    buttons::paint(&mut batch, ui, item, fills, (depth, depth_step))?;
+                } else {
+                    batch.quad(item.rect, clip, depth, control, None)?;
+                }
+            }
             Widget::Section { .. } => {
                 batch.quad(item.rect, clip, depth, control, None)?;
                 let center = f32::midpoint(item.rect.min[1], item.rect.max[1]);

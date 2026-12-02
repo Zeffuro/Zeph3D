@@ -98,6 +98,7 @@ impl EditorApp {
             .map(|path| path.join("play-saves"));
         #[cfg(feature = "wasm")]
         editor.set_rust_state_directory(recent_projects.state_directory().map(Path::to_owned));
+        editor.set_script_snippet_directory(recent_projects.state_directory());
         let (layout, error) = Layout::load(root);
         if let Some(error) = error {
             editor.error = Some(format!("Default layout restored: {error:#}"));
@@ -285,6 +286,12 @@ impl eframe::App for EditorApp {
                 && !self.help.is_open()
                 && !self.confirm_close,
         );
+        let play_shortcut_used = !self.confirm_close
+            && self.document_dialog.is_none()
+            && self.scene_run_dialog.is_none()
+            && !self.help.is_open()
+            && !self.project_search_open()
+            && self.editor.handle_play_shortcut_before_input(ui.ctx());
         if let Err(error) = self.editor.drive_play(ui.ctx()) {
             self.editor.fail_play();
             self.editor.error = Some(format!("Play: {error:#}"));
@@ -346,7 +353,8 @@ impl eframe::App for EditorApp {
             inspector_drawn: false,
             profiler_drawn: false,
             scene_opened: false,
-            scene_settings_opened: false,
+            graph_assignment_started: false,
+            hierarchy_panel: None,
             console_target: None,
             detach: None,
         };
@@ -381,11 +389,13 @@ impl eframe::App for EditorApp {
         let inspector_drawn = tabs.inspector_drawn;
         let profiler_drawn = tabs.profiler_drawn;
         let scene_opened = tabs.scene_opened;
-        let scene_settings_opened = tabs.scene_settings_opened;
+        let hierarchy_panel = tabs.hierarchy_panel;
         let detach = tabs.detach;
         let open_git_panel = tabs.source_control.open_panel.take();
         let console_target = tabs.console_target.take();
         let export_action = tabs.export_action;
+        let graph_assignment_started = tabs.graph_assignment_started;
+        tabs.editor.project_shader_window(ui.ctx());
         if let Some(target) = console_target {
             if let Err(error) = self.open_console_target(target) {
                 self.editor.error = Some(format!("Open Console link: {error:#}"));
@@ -397,7 +407,7 @@ impl eframe::App for EditorApp {
         if let Some(action) = export_action {
             self.dispatch_export_action(action);
         }
-        if Editor::take_ui_inspector_request(ui.ctx()) {
+        if Editor::take_ui_inspector_request(ui.ctx()) || graph_assignment_started {
             if let Err(error) = self.activate_panel(Panel::Inspector) {
                 self.editor.error = Some(format!("Open Inspector: {error:#}"));
             }
@@ -424,7 +434,16 @@ impl eframe::App for EditorApp {
         let variables_requested = Editor::take_gameplay_variables_request(ui.ctx());
         let picked_entity =
             std::mem::take(&mut self.editor.viewport_tools.inspector_requested_by_pick);
-        if scene_settings_opened || lighting_requested || variables_requested {
+        if hierarchy_panel == Some(Panel::Assets) {
+            if let Err(error) = self.activate_panel(Panel::Assets) {
+                self.editor.error = Some(format!("Open Assets: {error:#}"));
+            }
+            ui.ctx().request_repaint();
+        }
+        if hierarchy_panel == Some(Panel::SceneSettings)
+            || lighting_requested
+            || variables_requested
+        {
             if let Err(error) = self.activate_panel(Panel::SceneSettings) {
                 self.editor.error = Some(format!("Open Scene Settings: {error:#}"));
             } else if variables_requested {
@@ -454,6 +473,12 @@ impl eframe::App for EditorApp {
         }
         if self.editor.extensions.take_panel_sync() {
             self.sync_extension_panels();
+        }
+        if let Some(panel) = self.editor.extensions.take_panel_focus() {
+            if let Err(error) = self.activate_panel(panel) {
+                self.editor.error = Some(format!("Open {}: {error:#}", panel.label()));
+            }
+            ui.ctx().request_repaint();
         }
         if !inspector_drawn {
             self.editor.cancel_inspector_gesture();
@@ -530,7 +555,9 @@ impl eframe::App for EditorApp {
         if self.should_open_search(ui.ctx()) {
             self.editor.search_request = Some(SearchMode::Named);
         }
-        self.editor.handle_shortcut(ui.ctx());
+        if !play_shortcut_used {
+            self.editor.handle_shortcut(ui.ctx());
+        }
         self.editor.action_palette(ui);
         self.open_requested_search(ui.ctx());
         self.show_project_search(ui.ctx());
@@ -590,7 +617,8 @@ struct EditorTabs<'a> {
     inspector_drawn: bool,
     profiler_drawn: bool,
     scene_opened: bool,
-    scene_settings_opened: bool,
+    graph_assignment_started: bool,
+    hierarchy_panel: Option<Panel>,
     console_target: Option<super::profiler::LogTarget>,
     detach: Option<Panel>,
 }
@@ -639,17 +667,10 @@ impl TabViewer for EditorTabs<'_> {
             Panel::Hierarchy => {
                 let scope =
                     ui.make_persistent_id(self.editor.document.as_ref().map(Document::path));
-                self.scene_settings_opened = ui
-                    .push_id(scope, |ui| {
-                        ui.add_enabled_ui(!self.editor.play.active(), |ui| {
-                            self.editor.hierarchy(ui)
-                        })
-                        .inner
-                    })
-                    .inner;
+                self.hierarchy_panel = ui.push_id(scope, |ui| self.editor.hierarchy(ui)).inner;
             }
             Panel::Project => self.scene_opened = self.editor.project_browser(ui),
-            Panel::Assets => self.editor.assets_panel(ui),
+            Panel::Assets => self.graph_assignment_started = self.editor.assets_panel(ui),
             Panel::Prefabs => self.editor.prefab_browser(ui),
             Panel::Input => self.editor.input_panel(ui),
             Panel::Export => {
@@ -676,6 +697,7 @@ impl TabViewer for EditorTabs<'_> {
                             ui.add_enabled_ui(!self.editor.play.active(), |ui| {
                                 self.editor.inspector(ui)
                             });
+                            self.editor.runtime_components_inspector(ui);
                             self.editor.animation_event_log(ui);
                         });
                         settle_inspector_scrollbar(ui.ctx(), &scroll);

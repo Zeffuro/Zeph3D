@@ -462,17 +462,22 @@ fn validate_recipe(recipe: &RecipeDefinition) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn deserialize_unique_map<'de, D, V>(
+pub(crate) fn deserialize_unique_map<'de, D, K, V>(
     deserializer: D,
-) -> Result<BTreeMap<String, V>, D::Error>
+) -> Result<BTreeMap<K, V>, D::Error>
 where
     D: Deserializer<'de>,
+    K: Ord + fmt::Debug + Deserialize<'de>,
     V: Deserialize<'de>,
 {
-    struct UniqueMap<V>(PhantomData<V>);
+    struct UniqueMap<K, V>(PhantomData<(K, V)>);
 
-    impl<'de, V: Deserialize<'de>> Visitor<'de> for UniqueMap<V> {
-        type Value = BTreeMap<String, V>;
+    impl<'de, K, V> Visitor<'de> for UniqueMap<K, V>
+    where
+        K: Ord + fmt::Debug + Deserialize<'de>,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("a map with unique keys")

@@ -70,7 +70,7 @@ impl Panel {
         match self {
             Self::Viewport => "Viewport",
             Self::Hierarchy => "Hierarchy",
-            Self::Project => "Project",
+            Self::Project => "Scenes",
             Self::Assets => "Assets",
             Self::Prefabs => "Prefabs",
             Self::Export => "Export",

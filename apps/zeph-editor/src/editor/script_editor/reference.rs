@@ -119,7 +119,7 @@ fn matches_query(topic: &Topic, query: &str) -> bool {
         .all(|word| topic.search.contains(word))
 }
 
-pub(super) struct Reference {
+pub(in crate::editor) struct Reference {
     kind: Kind,
     query: String,
     selected: Option<&'static str>,
@@ -142,7 +142,7 @@ impl Reference {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context) -> bool {
+    pub(in crate::editor) fn show(&mut self, ctx: &egui::Context) -> bool {
         let screen = ctx.content_rect().size();
         let size = egui::vec2(
             (screen.x - 44.0).clamp(200.0, 660.0),

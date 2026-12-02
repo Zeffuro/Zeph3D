@@ -5,6 +5,8 @@ use tempfile::tempdir;
 use zeph_asset::{Asset, AssetId, AssetKind, Dependency, DependencyKind, content_hash, encode};
 
 use super::super::{Index, JobProgress, scan, source};
+use super::DependencyState;
+use crate::editor::assets::runtime_ui_font::ATLAS;
 
 #[test]
 fn dependency_rows_explain_managed_inputs_and_resolved_targets() -> Result<()> {
@@ -163,6 +165,101 @@ fn dependency_rows_keep_legacy_roles_when_primary_is_missing() -> Result<()> {
         assert_eq!(row.detail.path, None);
         assert_eq!(row.target, None);
     }
+    Ok(())
+}
+
+#[test]
+fn bundled_atlas_ignores_legacy_source_guessing_and_preserves_managed_diagnostics() -> Result<()> {
+    let project = tempdir()?;
+    let root = project.path();
+    let atlas = Asset::decode(ATLAS)?;
+    let canonical = "assets/texture/shaped-ui-font.zasset";
+    let moved = "assets/interface/font.zasset";
+    let project_source = "source/shaped-ui-font.png";
+    put(root, canonical, ATLAS)?;
+    let read = || {
+        scan(
+            root,
+            &Index::default(),
+            &Default::default(),
+            &JobProgress::default(),
+        )
+    };
+
+    let verify_bundled = |index: Index, path: &str| {
+        let row = index.find(Path::new(path)).expect("indexed atlas");
+        assert_eq!(index.cooked_row(&atlas.id), Some(row));
+        assert!(index.primary_source(row).is_none());
+        assert_eq!(index.problems[row], 0);
+        let details: Vec<_> = index.dependency_rows(row).collect();
+        assert_eq!(details.len(), 1);
+        assert!(details[0].detail.state == DependencyState::Bundled);
+        assert!(details[0].detail.path.is_none() && details[0].target.is_none());
+    };
+    verify_bundled(read()?, canonical);
+    put(
+        root,
+        project_source,
+        b"unrelated art with the same filename",
+    )?;
+    verify_bundled(read()?, canonical);
+    fs::create_dir_all(root.join("assets/interface"))?;
+    fs::rename(root.join(canonical), root.join(moved))?;
+    verify_bundled(read()?, moved);
+
+    let dependency = source_dep(source::path_id(Path::new(project_source))?, b"original art");
+    let replacement = encode(
+        &atlas.id,
+        atlas.kind,
+        atlas.schema_version,
+        &[dependency],
+        atlas.payload,
+    )?;
+    put(root, moved, &replacement)?;
+    let verify_managed = |index: Index, state| {
+        let row = index.find(Path::new(moved)).expect("indexed replacement");
+        let details: Vec<_> = index.dependency_rows(row).collect();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].role.label(), "Primary import source");
+        assert!(details[0].detail.state == state);
+        assert_eq!(
+            details[0].detail.path.as_deref(),
+            Some(Path::new(project_source))
+        );
+        assert_eq!(index.problems[row], 1);
+    };
+    verify_managed(read()?, DependencyState::Changed);
+    fs::remove_file(root.join(project_source))?;
+    verify_managed(read()?, DependencyState::Missing);
+    Ok(())
+}
+
+#[test]
+fn bind_clips_snapshot_does_not_claim_a_live_reimport_source() -> Result<()> {
+    let project = tempdir()?;
+    let root = project.path();
+    let prefix = zeph_asset::SkinAsset::BOUND_CLIP_PROVENANCE_PREFIX;
+    let dep = source_dep(AssetId::parse(format!("{prefix}rig/document"))?, b"donor");
+    let id = AssetId::parse("anim/character-clips")?;
+    let path = "assets/anim/character-clips.zasset";
+    put(
+        root,
+        path,
+        &encode(&id, AssetKind::Animation, 4, &[dep], b"index fixture")?,
+    )?;
+    put(root, "source/donor.glb", b"donor")?;
+    let index = scan(
+        root,
+        &Index::default(),
+        &Default::default(),
+        &JobProgress::default(),
+    )?;
+    let row = index.find(Path::new(path)).unwrap();
+    let dependency = index.dependency_rows(row).next().unwrap();
+    assert!(dependency.detail.state == DependencyState::Snapshot);
+    assert!(index.primary_source(row).is_none());
+    assert!(dependency.target.is_none() && dependency.detail.path.is_none());
+    assert_eq!(index.problems[row], 0);
     Ok(())
 }
 

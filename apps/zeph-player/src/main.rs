@@ -172,6 +172,7 @@ fn check_project(project: &Project) -> Result<()> {
             let mut renderer = SceneRenderer::new(project, index)?;
             let validates_material_draws = scene.is_lighting()
                 || scene.is_visibility()
+                || renderer.uses_indexed_entities()
                 || scene.animation_playback().is_some();
             if validates_material_draws {
                 renderer.prepare_textures(project, &mut textures, |_| {

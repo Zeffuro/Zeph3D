@@ -283,6 +283,7 @@ fn logs_deduplicate_repeated_status_and_errors_and_bound_error_floods() {
     assert_eq!(log.len(), 4);
     assert_eq!(log[0]["level"], "status");
     assert_eq!(log[1]["level"], "error");
+    assert_eq!(log[1]["occurrences"], 1);
     assert_eq!(log[2]["message"], "Opened");
     assert_eq!(log[3]["message"], "Retry");
 
@@ -315,14 +316,18 @@ fn logs_deduplicate_repeated_status_and_errors_and_bound_error_floods() {
 fn repeated_command_failures_do_not_change_tracked_editor_status() {
     let mut profiler = Profiler::default();
     profiler.note_status("Opened", Some("Device lost"));
-    profiler.note_command_error("No such scene");
-    profiler.note_command_error("No such scene");
+    profiler.note_command_error("No such scene", None);
+    profiler.note_command_error("No such scene", None);
     profiler.note_status("Opened", Some("Device lost"));
-    assert_eq!(inspect(&profiler, usize::MAX)["log_count"], 3);
+    let snapshot = inspect(&profiler, usize::MAX);
+    assert_eq!(snapshot["log_count"], 3);
+    assert_eq!(snapshot["logs"][1]["occurrences"], 1);
+    assert_eq!(snapshot["logs"][2]["occurrences"], 2);
 
     profiler.note_status("Saved", None);
-    profiler.note_command_error("No such scene");
+    profiler.note_command_error("No such scene", None);
     let snapshot = inspect(&profiler, usize::MAX);
     assert_eq!(snapshot["log_count"], 5);
     assert_eq!(snapshot["logs"][4]["message"], "No such scene");
+    assert_eq!(snapshot["logs"][4]["occurrences"], 1);
 }

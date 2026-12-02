@@ -27,9 +27,13 @@ pub(super) fn asset_fixture() -> Result<(MutexGuard<'static, ()>, TempDir)> {
 }
 
 fn settle(browser: &mut AssetBrowser) {
+    settle_using(browser, AssetBrowser::poll);
+}
+
+fn settle_using(browser: &mut AssetBrowser, mut poll: impl FnMut(&mut AssetBrowser) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while browser.is_busy() {
-        browser.poll();
+        poll(browser);
         assert!(Instant::now() < deadline, "asset job failed to complete");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -405,24 +409,56 @@ fn grid_loads_visible_texture_previews_without_selecting_an_asset() -> Result<()
     let (_fixture, root) = asset_fixture()?;
     let texture = include_bytes!("../../../../../projects/showcase/assets/texture/checker.zasset");
     put(root.path(), "assets/texture/checker.zasset", texture)?;
+    let mesh = include_bytes!("../../../../../projects/showcase/assets/mesh/beacon.zasset");
+    put(root.path(), "assets/mesh/beacon.zasset", mesh)?;
+    let animation =
+        include_bytes!("../../../../../projects/showcase/assets/anim/signal-arm.zasset");
+    put(root.path(), "assets/anim/signal-arm.zasset", animation)?;
     let mut browser = AssetBrowser::new(root.path());
     settle(&mut browser);
     browser.layout = super::view::Layout::Grid;
     let context = egui::Context::default();
-    let _ = draw_asset_frame(&mut browser, &context);
-    assert!(browser.job.is_none() && browser.selected.is_none());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while browser.thumbnails.is_empty() {
-        browser.poll();
-        assert!(
-            Instant::now() < deadline,
-            "visible texture preview did not complete"
+    for (kind, bytes, size) in [
+        (BrowserKind::Texture, texture.as_slice(), [96, 96]),
+        (BrowserKind::Mesh, mesh.as_slice(), [144, 144]),
+        (BrowserKind::Animation, animation.as_slice(), [144, 144]),
+    ] {
+        browser.set_filter(String::new(), Some(kind))?;
+        let _ = draw_asset_frame(&mut browser, &context);
+        assert!(browser.job.is_none() && browser.selected.is_none());
+        let hash = Asset::decode(bytes)?.hash;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let thumbnail = loop {
+            browser.poll();
+            if let Some(index) = browser
+                .thumbnails
+                .get_mut()
+                .iter()
+                .position(|entry| entry.thumbnail.hash == hash)
+            {
+                break index;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "visible {kind:?} preview did not complete"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            browser.thumbnails.get_mut()[thumbnail].thumbnail.image.size,
+            size
         );
-        std::thread::sleep(Duration::from_millis(5));
+        let _ = draw_asset_frame(&mut browser, &context);
+        assert!(
+            browser
+                .thumbnails
+                .get_mut()
+                .back()
+                .unwrap()
+                .texture
+                .is_some()
+        );
     }
-    assert_eq!(browser.thumbnails[0].thumbnail.image.size, [96, 96]);
-    let _ = draw_asset_frame(&mut browser, &context);
-    assert!(browser.thumbnails[0].texture.is_some());
     assert!(browser.selected.is_none());
     Ok(())
 }
@@ -729,7 +765,7 @@ fn asset_grid_virtualizes_and_drags_a_filtered_cooked_asset() -> Result<()> {
         "{}",
         browser.drawn_rows
     );
-    assert!(browser.job.is_none() && browser.thumbnails.is_empty());
+    assert!(browser.job.is_none() && browser.thumbnails.get_mut().is_empty());
 
     browser.folder = "assets/mesh".to_owned();
     browser.rebuild_displayed();
@@ -771,7 +807,7 @@ fn asset_grid_virtualizes_and_drags_a_filtered_cooked_asset() -> Result<()> {
     assert_eq!(asset.kind, BrowserKind::Mesh);
     assert_eq!(asset.project_root, browser.root);
     assert!(browser.selected.is_none());
-    assert!(browser.job.is_none() && browser.thumbnails.is_empty());
+    assert!(browser.job.is_none() && browser.thumbnails.get_mut().is_empty());
     Ok(())
 }
 

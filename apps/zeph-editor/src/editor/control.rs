@@ -11,7 +11,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zeph_render::{
     RecipePackage, SceneRenderer,
-    editing::{EditCommand, EditSession, RecipeRefreshRequest, RecipeRequest},
+    editing::{
+        EditCommand, EditSession, PropertyPatch, PropertyTarget, RecipeRefreshRequest,
+        RecipeRequest, property_schema,
+    },
 };
 
 use super::{
@@ -100,6 +103,12 @@ enum Command {
     },
     InspectMaterials,
     InspectComponents,
+    InspectProperties {
+        target: Option<PropertyTarget>,
+    },
+    SetProperties {
+        patch: PropertyPatch,
+    },
     InspectRecipePackages,
     PreviewRecipePackage {
         package: Box<RecipePackage>,
@@ -397,7 +406,9 @@ impl Controller {
             Ok(request) => request,
             Err(error) => {
                 let message = error.to_string();
-                app.editor.profiler.note_command_error(&message);
+                app.editor
+                    .profiler
+                    .note_command_error(&message, Some(&app.editor.selected));
                 return json!({"version": VERSION, "id": null, "error": message});
             }
         };
@@ -414,7 +425,9 @@ impl Controller {
             Ok(value) => json!({"version": VERSION, "id": request.id, "result": value}),
             Err(error) => {
                 let message = format!("{error:#}");
-                app.editor.profiler.note_command_error(&message);
+                app.editor
+                    .profiler
+                    .note_command_error(&message, Some(&app.editor.selected));
                 json!({"version": VERSION, "id": request.id, "error": message})
             }
         }
@@ -444,7 +457,7 @@ impl Controller {
                     "ready": self.live && editor.preview_ready && !editor.preview_pending,
                     "camera": editor.camera_state(),
                     "transform": editor.transform_settings(),
-                    "terrain_brush": editor.terrain_tools,
+                    "terrain_brush": editor.terrain_tools.snapshot(),
                     "anti_aliasing": if editor.temporal_aa { "taa" } else { editor.anti_aliasing.as_str() },
                     "temporal_aa_samples": editor.preview.as_ref().and_then(Preview::temporal_samples),
                     "temporal_refinement_remaining": editor.temporal_refinement,
@@ -482,10 +495,14 @@ impl Controller {
                     "supports_scene_hdr": editor.supports_scene_hdr(),
                     "scene_tabs": editor.open_scene_tabs(),
                     "manifest": editor.document.as_ref().map(Document::path),
-                    "active_entity": editor.entities.selected(),
+                    "active_entity": editor.authored_hierarchy().selected(),
+                    "play_selection": editor.play.session.as_ref().map(|play| json!({
+                        "scene": editor.session.project().scenes[play.scene].id,
+                        "entity": editor.inspected_hierarchy().selected(),
+                    })),
                     "active_ui_widget": editor.selected_ui_widget(),
-                    "selected_entities": editor.entities.selected_ids().collect::<Vec<_>>(),
-                    "selection_count": editor.entities.selection_count(),
+                    "selected_entities": editor.authored_hierarchy().selected_ids().collect::<Vec<_>>(),
+                    "selection_count": editor.authored_hierarchy().selection_count(),
                     "revision": editor.session.revision(),
                     "saved_revision": editor.session.saved_revision(),
                     "dirty": editor.session.is_dirty(),
@@ -570,6 +587,23 @@ impl Controller {
             Command::InspectComponents => {
                 return Ok(json!({ "types": zeph_render::components::descriptors() }));
             }
+            Command::InspectProperties { target } => {
+                return match target {
+                    Some(target) => editor
+                        .session
+                        .inspect_entity_properties(&target.scene, &target.entity),
+                    None => Ok(property_schema()),
+                };
+            }
+            Command::SetProperties { patch } => {
+                editor.ensure_editing()?;
+                let result = editor.session.apply_property_patch(patch)?;
+                if result.changed {
+                    editor.clear_recipe_preview();
+                    refresh_document(editor);
+                }
+                return Ok(json!(result));
+            }
             Command::InspectMaterials => {
                 return Ok(json!({"materials": editor.session.project().materials()}));
             }
@@ -628,7 +662,11 @@ impl Controller {
                 return Ok(json!({"cleared": editor.clear_recipe_preview()}));
             }
             Command::SelectEntity { entity, additive } => {
-                select_authored_entity(editor, entity.as_deref(), additive)?;
+                if editor.play.active() {
+                    editor.select_play_entity(entity.as_deref(), additive)?;
+                } else {
+                    select_authored_entity(editor, entity.as_deref(), additive)?;
+                }
             }
             Command::Pick { cursor, additive } => {
                 editor.ensure_editing()?;
@@ -679,7 +717,7 @@ impl Controller {
                 amount,
             } => {
                 editor.set_terrain_brush(enabled, radius, amount)?;
-                return Ok(json!(editor.terrain_tools));
+                return Ok(editor.terrain_tools.snapshot());
             }
             Command::BeginEdit => {
                 editor.ensure_editing()?;

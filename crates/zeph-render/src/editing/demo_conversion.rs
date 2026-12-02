@@ -111,6 +111,7 @@ fn candidate(project: &Project, index: usize, tick: u32) -> Result<(Scene, &'sta
         title: scene.title.clone(),
         editor_folder: scene.editor_folder.clone(),
         cameras: scene.cameras.clone(),
+        camera_terrain_probe: Default::default(),
         source_mesh_coordinates: false,
         background: scene.background,
         style: scene.style,

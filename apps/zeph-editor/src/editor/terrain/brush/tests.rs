@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use zeph_render::{SceneRenderer, editing::EditSession};
+use zeph_render::{SceneRenderer, TerrainLayer, editing::EditSession};
 
 use super::*;
 use crate::preview::SIZE;
@@ -14,7 +14,7 @@ const EMPTY: &[u8] = br#"{
 fn fixture() -> Result<(Editor, SceneRenderer, egui::Context, Rect)> {
     let mut editor = Editor::from_session(EditSession::read_manifest(EMPTY)?, Path::new("."), None);
     assert!(editor.terrain().is_none());
-    editor.add_terrain_for_sculpting()?;
+    editor.add_terrain(true)?;
     assert!(editor.terrain_tools.enabled);
     editor.session.mark_saved()?;
     let project = editor.session.project();
@@ -139,6 +139,56 @@ fn terrain_brush_previews_a_held_stroke_and_undoes_it_in_one_step() -> Result<()
             .unwrap()
             > 0.3
     );
+    Ok(())
+}
+
+#[test]
+fn terrain_paint_stroke_previews_undoes_and_erases_without_sculpting() -> Result<()> {
+    let (mut editor, renderer, ctx, rect) = fixture()?;
+    let mut terrain = editor.terrain().unwrap().clone();
+    terrain.layers.push(TerrainLayer::new(
+        "Path".into(),
+        [0.4, 0.25, 0.1],
+        0.85,
+        terrain.heights.len(),
+    ));
+    editor.apply_edit(EditCommand::SetTerrain {
+        scene: "main".into(),
+        terrain: Some(terrain.clone()),
+    })?;
+    editor.session.mark_saved()?;
+    editor.set_terrain_paint(true)?;
+    let revision = editor.session.revision();
+    let start = point(&renderer, rect, -2.0, 0.0);
+    let end = point(&renderer, rect, 2.0, 0.0);
+    frame(&mut editor, &renderer, &ctx, vec![button(start, true)])?;
+    assert!(editor.has_gesture() && !editor.session.is_dirty());
+    assert!(
+        editor.terrain().unwrap().layers[0]
+            .weights
+            .iter()
+            .any(|&value| value > 0.5)
+    );
+    frame(&mut editor, &renderer, &ctx, vec![button(end, false)])?;
+    let painted = editor.terrain().unwrap().clone();
+    assert_eq!(painted.heights, terrain.heights);
+    assert!(painted.layers[0].weights[8 * 17 + 8] > 0.5);
+    assert_eq!(editor.session.revision(), revision + 1);
+    editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(editor.terrain(), Some(&terrain));
+    editor.apply_edit(EditCommand::Redo {})?;
+    assert_eq!(editor.terrain(), Some(&painted));
+
+    editor.set_terrain_paint(true)?;
+    let at = point(&renderer, rect, 0.0, 0.0);
+    let press = button_with(at, true, egui::Modifiers::SHIFT);
+    frame(&mut editor, &renderer, &ctx, vec![press.clone()])?;
+    assert!(editor.terrain().unwrap().layers[0].weights[8 * 17 + 8] < 0.4);
+    frame(&mut editor, &renderer, &ctx, vec![Event::PointerGone])?;
+    assert_eq!(editor.terrain(), Some(&painted));
+    frame(&mut editor, &renderer, &ctx, vec![press, button(at, false)])?;
+    assert!(editor.terrain().unwrap().layers[0].weights[8 * 17 + 8] < 0.4);
+    assert_eq!(editor.terrain().unwrap().heights, terrain.heights);
     Ok(())
 }
 

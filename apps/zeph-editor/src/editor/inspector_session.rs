@@ -32,7 +32,17 @@ impl Editor {
                     self.error = Some(format!("Inspector: {error:#}"));
                 }
             }
+            Some(InspectorEdit::BindClips(source)) if !self.inspector_drag => {
+                if let Err(error) = self.start_clip_binding(&source) {
+                    self.error = Some(format!("Add clips: {error:#}"));
+                }
+            }
             Some(InspectorEdit::Apply(command)) if !self.inspector_drag => self.execute(command),
+            Some(InspectorEdit::FitMotorCapsule { actor, visual }) if !self.inspector_drag => {
+                if let Err(error) = self.fit_motor_capsule(actor, &visual) {
+                    self.error = Some(format!("Fit Capsule to Visual: {error:#}"));
+                }
+            }
             Some(InspectorEdit::ApplyVisuals(commands)) if !self.inspector_drag => {
                 if let Err(error) = self.apply_entity_edit_batch(commands, None) {
                     self.error = Some(format!("Inspector: {error:#}"));

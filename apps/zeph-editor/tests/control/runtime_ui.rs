@@ -1,6 +1,111 @@
 use super::*;
 
 #[test]
+fn make_finish_marker_uses_the_selected_cube_without_arguments() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let manifest = root.path().join("project.json");
+    fs::write(
+        &manifest,
+        br#"{"version":1,"title":"Project","default_scene":"course","scenes":[
+        {"id":"course","title":"Course","background":[0,0,0],"hdr":{},"geometry":{
+         "type":"entities","entities":[{"id":"player","name":"Player"},
+         {"id":"marker","name":"Marker","transform":{"translation":[0,1,-4]},"visual":{"type":"cube"}}],
+         "character":{"actor":"player","colliders":[]}}}]}"#,
+    )?;
+    let replies = request_all_with_state(
+        &manifest,
+        Some(&root.path().join("state")),
+        &[
+            json!({"kind":"select_entity","entity":"marker"}),
+            json!({"kind":"invoke","action":"make_finish_marker"}),
+            json!({"kind":"play","command":{"operation":"start"}}),
+            json!({"kind":"inspect_play_frame"}),
+        ],
+    )?;
+    for reply in &replies {
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    assert_eq!(
+        replies[3]["result"]["gameplay_values"]["finish_status"],
+        "Walk to the finish marker"
+    );
+    Ok(())
+}
+
+#[test]
+fn make_finish_marker_uses_the_selected_sensor_and_rearms_after_restart() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let manifest = root.path().join("project.json");
+    fs::write(
+        &manifest,
+        br#"{"version":1,"title":"Project","default_scene":"course","scenes":[{
+            "id":"course","title":"Course","background":[0,0,0],"projection":"orthographic",
+            "geometry":{"type":"entities","entities":[
+                {"id":"player","name":"Player","components":[
+                    {"type":"zeph/character-body-2d","version":1},
+                    {"type":"zeph/circle-collider-2d","version":1},
+                    {"type":"zeph/top-down-movement","version":1}
+                ]},
+                {"id":"marker","name":"Marker","transform":{"translation":[2,0,0]},"components":[
+                    {"type":"zeph/box-collider-2d","version":1,"fields":{"sensor":true}}
+                ]}
+            ]}}]}"#,
+    )?;
+    let play = |operation| json!({"kind":"play","command":{"operation":operation}});
+    let menu = |operation| json!({"kind":"runtime_ui","command":{"operation":operation}});
+    let frame = || json!({"kind":"inspect_play_frame"});
+    let move_right = |pressed| {
+        json!({"kind":"game_input","event":{
+            "type":"button","device":{"kind":"keyboard","id":24},
+            "control":{"keyboard":"d"},"pressed":pressed
+        }})
+    };
+    let walk = || json!({"kind":"play","command":{"operation":"advance","ticks":25}});
+    let replies = request_all_with_state(
+        &manifest,
+        Some(&root.path().join("state")),
+        &[
+            json!({"kind":"select_entity","entity":"marker"}),
+            json!({"kind":"invoke","action":"make_finish_marker"}),
+            play("start"),
+            play("pause"),
+            frame(),
+            move_right(true),
+            walk(),
+            move_right(false),
+            frame(),
+            menu("pause"),
+            json!({"kind":"runtime_ui","command":{"operation":"navigate","direction":"down"}}),
+            menu("activate"),
+            frame(),
+            move_right(true),
+            walk(),
+            move_right(false),
+            frame(),
+        ],
+    )?;
+    for reply in &replies {
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let initial = &replies[4]["result"];
+    let reached = &replies[8]["result"];
+    let restarted = &replies[12]["result"];
+    let reached_again = &replies[16]["result"];
+    assert_eq!(
+        initial["gameplay_values"]["finish_status"],
+        "Walk to the finish marker"
+    );
+    assert_eq!(
+        reached["gameplay_values"]["finish_status"],
+        "Finished! Pause to restart"
+    );
+    assert_eq!(restarted["physics_2d"], initial["physics_2d"]);
+    assert_eq!(restarted["gameplay_values"], initial["gameplay_values"]);
+    assert_eq!(reached_again["gameplay_values"], reached["gameplay_values"]);
+    Ok(())
+}
+
+#[test]
 fn game_variables_follow_ui_scene_travel_and_reset_on_new_play() -> Result<()> {
     let root = tempfile::tempdir()?;
     let manifest = root.path().join("project.json");

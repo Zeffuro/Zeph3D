@@ -632,10 +632,11 @@ fn project_texture_requests(project: &Project) -> (impl Iterator<Item = &AssetId
                 .iter()
                 .filter_map(crate::Scene::environment_asset),
         );
-    let white = project
-        .materials
-        .values()
-        .any(AuthoredMaterial::needs_white)
+    let white = project.terrain_texture_ids().next().is_some()
+        || project
+            .materials
+            .values()
+            .any(AuthoredMaterial::needs_white)
         || project
             .meshes
             .iter()

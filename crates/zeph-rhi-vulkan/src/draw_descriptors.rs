@@ -5,7 +5,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use ash::vk;
-use zeph_rhi::{Draw, DrawTexture, SAMPLER_BINDING, TextureHandle, TextureSampler, TextureSlots};
+use zeph_rhi::{
+    Draw, DrawTexture, Frame, SAMPLER_BINDING, TextureHandle, TextureSampler, TextureSlots,
+};
 
 use crate::{
     context::Gpu,
@@ -60,23 +62,40 @@ impl DrawDescriptors {
         gpu: &Rc<Gpu>,
         bindings: &mut TextureBindings,
         slots: &TextureSlots<Texture>,
-        draws: &[Draw],
+        frame: Frame<'_>,
     ) -> Result<()> {
-        self.prepare_draws(gpu, bindings, slots, draws.iter().copied())
+        let extra = if frame.visibility.is_some() {
+            frame.stream_draws()
+        } else {
+            &[]
+        };
+        self.prepare_draws(
+            gpu,
+            bindings,
+            slots,
+            frame.draws.iter().chain(extra).copied(),
+        )
     }
 
-    pub fn prepare_filtered_overlays(
+    pub fn prepare_hdr_sprites(
         &mut self,
         gpu: &Rc<Gpu>,
         bindings: &mut TextureBindings,
         slots: &TextureSlots<Texture>,
-        draws: &[Draw],
+        frame: Frame<'_>,
     ) -> Result<()> {
-        let overlays = draws
-            .iter()
-            .copied()
-            .filter(|draw| draw.is_hdr_overlay() && draw.filtered_overlay_texture().is_some());
-        self.prepare_draws(gpu, bindings, slots, overlays)
+        let lighting = frame.lighting.expect("selected HDR composition");
+        self.begin_frame();
+        for draw in frame.hdr_composition_draws() {
+            if let Some(key) = draw.custom_sprite_sampling()
+                && (draw.is_hdr_overlay() && lighting.shows_overlay()
+                    || draw.hdr_world_sprite().is_some() && lighting.shows_world_guides())
+            {
+                self.sampled_set(gpu, bindings, slots, key)?;
+            }
+        }
+        self.retire_old_sets();
+        Ok(())
     }
 
     fn prepare_draws(
@@ -86,14 +105,18 @@ impl DrawDescriptors {
         slots: &TextureSlots<Texture>,
         draws: impl Iterator<Item = Draw>,
     ) -> Result<()> {
-        self.frame = self.frame.wrapping_add(1);
-        self.prepared.clear();
+        self.begin_frame();
         let empty = vk::DescriptorSet::null();
         for (draw, texture) in draws.filter_map(|draw| draw.raster_texture().map(|t| (draw, t))) {
             let descriptors = match texture {
-                DrawTexture::WorldGuide | DrawTexture::WorldSprite(_) => continue,
-                DrawTexture::ScreenOverlay(_) | DrawTexture::FilteredScreenOverlay(_) => {
-                    unreachable!("screen overlay raster texture")
+                DrawTexture::WorldGuide
+                | DrawTexture::WorldSprite(_)
+                | DrawTexture::WorldCutoutSprite(_)
+                | DrawTexture::WorldAtlasSprite(_) => continue,
+                DrawTexture::ScreenOverlay(_)
+                | DrawTexture::FilteredScreenOverlay(_)
+                | DrawTexture::AtlasSprite(_) => {
+                    unreachable!("normalized raster texture")
                 }
                 DrawTexture::SolidMaterial { .. } => unreachable!("indexed HDR material"),
                 DrawTexture::Sprite(handle) => [
@@ -143,6 +166,16 @@ impl DrawDescriptors {
             };
             self.prepared.push(descriptors);
         }
+        self.retire_old_sets();
+        Ok(())
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        self.prepared.clear();
+    }
+
+    fn retire_old_sets(&mut self) {
         // The previous submission is retired and every set for this frame must stay live.
         if self.sampled.len() > RETAINED_SETS {
             self.sampled.retain(|_, set| set.frame == self.frame);
@@ -150,7 +183,17 @@ impl DrawDescriptors {
         if self.details.len() > RETAINED_SETS {
             self.details.retain(|_, set| set.frame == self.frame);
         }
-        Ok(())
+    }
+
+    pub fn custom_sprite_set(&self, draw: &Draw) -> Option<vk::DescriptorSet> {
+        let key = draw.custom_sprite_sampling()?;
+        Some(
+            self.sampled
+                .get(&key)
+                .expect("custom sprite descriptor was prepared")
+                .set
+                .handle,
+        )
     }
 
     fn sampled_set(
@@ -216,8 +259,16 @@ impl DrawDescriptors {
         Ok(cached.set.handle)
     }
 
-    pub fn prepared(&self) -> impl Iterator<Item = [vk::DescriptorSet; 3]> {
-        self.prepared_sets().iter().copied()
+    pub fn prepared_stream(
+        &self,
+        frame: Frame<'_>,
+    ) -> impl Iterator<Item = [vk::DescriptorSet; 3]> {
+        let offset = if frame.visibility.is_some() {
+            frame.draws.len()
+        } else {
+            0
+        };
+        self.prepared[offset..].iter().copied()
     }
 
     pub fn prepared_sets(&self) -> &[[vk::DescriptorSet; 3]] {

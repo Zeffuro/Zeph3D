@@ -181,6 +181,7 @@ fn docked_luau_source_fills_panel_and_keeps_gutter_aligned_when_scrolling() {
         path: "layout-test.luau".into(),
         text: "local a = 'π'\r\n\r\nreturn a\r\n".into(),
         saved: String::new(),
+        save_error: None,
         revision: 0,
         #[cfg(feature = "luau")]
         syntax_error: None,
@@ -486,6 +487,7 @@ fn navigation_document(revision: u64, text: String) -> ScriptDocument {
         module: None,
         path: format!("navigation-{revision}.luau").into(),
         saved: text.clone(),
+        save_error: None,
         text,
         revision,
         #[cfg(feature = "luau")]
@@ -493,6 +495,79 @@ fn navigation_document(revision: u64, text: String) -> ScriptDocument {
         #[cfg(feature = "luau")]
         syntax_edited_at: None,
     }
+}
+
+#[test]
+fn property_id_completion_and_hover_use_the_active_script_declarations_without_a_server() {
+    let source = r#"--@property {"name":"warmth","label":"Warmth","type":"number_slider","min":0,"max":3,"default":1,"description":"Controls the glow of this lamp."}
+local warmth = property("zeph/script-properties", "warmth")
+local outline = property("zeph/outline", "width")
+"#;
+    let mut language = Language::default();
+    let mut open = navigation_document(0, source.into());
+    let at = open.text.rfind("warmth").unwrap() + 2;
+    language.caret = Some(at);
+    assert!(language.complete_property_id(&open, at));
+    let options = &language.completion_reply(&open.text).unwrap().completions;
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].label, "warmth");
+    assert_eq!(&open.text[options[0].range.clone()], "warmth");
+    let help = language.property_at(&open, at).unwrap();
+    assert!(help.contains("Controls the glow of this lamp.") && help.contains("Range"));
+    let at = open.text.find("width").unwrap();
+    assert!(
+        language
+            .property_at(&open, at)
+            .unwrap()
+            .contains("source texels")
+    );
+    open.text = open.text.replace("warmth", "intensity");
+    language.invalidate(false);
+    assert!(
+        language
+            .property_at(&open, open.text.rfind("intensity").unwrap())
+            .is_some()
+    );
+}
+
+#[test]
+fn entity_reference_completion_only_offers_declared_entity_fields() {
+    let source = "--- The moving panel.\n--@property {\"name\":\"door\",\"type\":\"entity\",\"default\":null}\n--@property {\"name\":\"delay\",\"default\":1}\nlocal target = entities.d";
+    let mut language = Language::default();
+    let open = navigation_document(0, source.into());
+    language.caret = Some(source.len());
+    assert!(language.complete_property_id(&open, source.len()));
+    let rows = &language.completion_reply(source).unwrap().completions;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "door");
+    assert!(
+        rows[0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .contains("The moving panel.")
+    );
+}
+
+#[test]
+fn script_member_completion_uses_docs_and_inserts_valid_keyword_access() {
+    let source = "--- Time between pulses.\n--@property {\"name\":\"end\",\"default\":1}\nreturn function() return script.en end";
+    let mut language = Language::default();
+    let open = navigation_document(0, source.into());
+    let at = source.find("script.en").unwrap() + "script.en".len();
+    language.caret = Some(at);
+    assert!(language.complete_property_id(&open, at));
+    let options = &language.completion_reply(&open.text).unwrap().completions;
+    assert_eq!(options.len(), 1);
+    assert_eq!(&source[options[0].range.clone()], ".en");
+    assert_eq!(options[0].text, "[\"end\"]");
+    assert!(
+        options[0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .contains("Time between pulses.")
+    );
 }
 
 #[test]

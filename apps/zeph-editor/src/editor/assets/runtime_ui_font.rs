@@ -1,10 +1,11 @@
 use std::{
     io::{ErrorKind, Write},
     path::Path,
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, ensure};
-use zeph_asset::{AssetId, CookedAssetDir};
+use zeph_asset::{Asset, AssetId, ContentHash, CookedAssetDir};
 
 use super::{
     AssetBrowser,
@@ -14,10 +15,16 @@ use super::{
 };
 
 pub(in crate::editor) const STARTER_FONT: &str = "texture/shaped-ui-font";
-const ATLAS: &[u8] = include_bytes!(concat!(
+pub(super) const ATLAS: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../projects/showcase/assets/texture/shaped-ui-font.zasset"
 ));
+
+pub(super) fn is_bundled_atlas(id: Option<&AssetId>, hash: Option<ContentHash>) -> bool {
+    static ATLAS_HASH: LazyLock<ContentHash> =
+        LazyLock::new(|| Asset::decode(ATLAS).expect("bundled HUD atlas").hash);
+    id.is_some_and(|id| id.as_str() == STARTER_FONT) && hash == Some(*ATLAS_HASH)
+}
 
 impl AssetBrowser {
     pub(in crate::editor) fn ensure_starter_font(

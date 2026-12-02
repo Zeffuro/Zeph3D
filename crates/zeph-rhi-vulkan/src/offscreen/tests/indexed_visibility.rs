@@ -46,6 +46,8 @@ fn native_indexed_visibility_reuses_mesh_and_resets_empty_batches() -> Result<()
         material_uvs: &[],
         draws: &[],
         lighting: None,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: Some(visibility),
     };
@@ -226,6 +228,8 @@ fn native_indexed_visibility_material_ranges_preserve_depth_and_cutout() -> Resu
             material_uvs: &[],
             draws: &draws,
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: Some(VisibilityFrame::with_mesh(visible, &mesh, &instances)),
         };

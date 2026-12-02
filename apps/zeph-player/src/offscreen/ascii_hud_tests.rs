@@ -83,6 +83,7 @@ fn panel(target: &mut Offscreen) -> Result<Vec<u8>> {
             local_shadows: Default::default(),
             sky_matrix: [[0.0; 4]; 4],
             environment_irradiance: [[0.0; 4]; 9],
+            grade_ranges: Default::default(),
         },
     });
     target.draw_rgba8(Frame {
@@ -92,6 +93,8 @@ fn panel(target: &mut Offscreen) -> Result<Vec<u8>> {
         material_details: &[],
         material_uvs: &[],
         lighting,
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     })

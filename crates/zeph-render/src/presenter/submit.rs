@@ -5,8 +5,8 @@ use glam::{Mat4, Vec3, Vec4};
 use zeph_asset::AssetId;
 use zeph_rhi::{
     AlphaMode, Draw, DrawTexture, Frame, FrameStatus, LightingFrame, MaterialDetailVertex,
-    MaterialUvVertex, Renderer, TextureHandle, UI_TEXT_EFFECT, Vertex, VisibilityFrame,
-    VisibilityInstance, VisibilityView,
+    MaterialUvVertex, Renderer, TerrainPaint, TextureHandle, UI_TEXT_EFFECT, Vertex,
+    VisibilityFrame, VisibilityInstance,
 };
 
 use crate::{
@@ -16,94 +16,24 @@ use crate::{
     materials::View,
     runtime_ui::{images, is_shaped_glyph},
     scene_lighting::PreparedLighting,
+    terrain::{TerrainMesh, TerrainSurface},
 };
 
 #[cfg(test)]
 mod coverage_tests;
+mod indexed;
 #[cfg(test)]
 mod indexed_entities_tests;
 #[cfg(test)]
+mod outline_tests;
+#[cfg(test)]
 mod sampling_tests;
+#[cfg(test)]
+mod sprite_tests;
 mod texture_demand;
 pub use texture_demand::IndexedTextureDemand;
 
 impl super::SceneRenderer {
-    pub(super) fn frame_authored_indexed(
-        &mut self,
-        project: &Project,
-        extent: zeph_rhi::Extent,
-        camera: View,
-        elapsed: Duration,
-        motion: Option<&mut super::MotionHistory>,
-    ) -> Result<SceneFrame<'_>> {
-        let scene = &project.scenes[self.scene];
-        let terrain_count = self
-            .terrain
-            .as_ref()
-            .map_or(0, crate::terrain::TerrainMesh::lighting_vertex_count);
-        let mixed = self.avatar.is_some();
-        if mixed {
-            self.append_indexed_avatar(project, extent, camera, terrain_count, motion)?;
-        }
-        let batch = self
-            .authored_indexed
-            .as_mut()
-            .expect("prepared indexed entities");
-        let lighting = self.lighting.as_mut().expect("indexed entity lighting");
-        let runtime = self.runtime.as_ref().expect("indexed entity runtime");
-        if batch.sample_indexed_motion(runtime, elapsed)? || mixed {
-            lighting.set_mixed_indexed_caster_bounds(batch.caster_bounds(), terrain_count);
-        }
-        lighting.update_attached_lights(runtime);
-        lighting.refresh_indexed_radiance(
-            project,
-            &batch.mesh,
-            &batch.instances,
-            (&batch.materials, &batch.ranges),
-        )?;
-        let projection = crate::picking::ViewportProjection::new(extent, camera.clip);
-        if self.terrain.is_some() {
-            self.terrain_pick = Some((projection, 0..terrain_count));
-        }
-        if let Some(authored) = &mut self.authored_geometry {
-            authored.view = Some(projection);
-            authored.hdr_view = Some(camera);
-        }
-        let view = VisibilityView::with_eye(
-            camera.clip.to_cols_array_2d(),
-            camera
-                .eye
-                .extend(if camera.orthographic { 0.0 } else { 1.0 })
-                .to_array(),
-        )?;
-        let mut frame =
-            SceneFrame::from_lighting(scene, lighting, camera, elapsed, &mut self.draws);
-        if let Some(ui) = &mut self.runtime_ui {
-            super::gameplay_draw::update_hud(
-                ui,
-                scene,
-                self.character.as_deref(),
-                None,
-                None,
-                Some(runtime),
-            )?;
-            frame.textured_start = ui.append_overlay(extent, &mut self.vertices)? as u32;
-            frame.vertices = &self.vertices;
-            frame.screen_images = ui.image_draws();
-            frame.font_blend = scene.uses_shaped_ui_font();
-            frame.font_effects = ui.has_text_effects();
-            frame.indexed_overlay_draws = Some(&mut self.overlay_draws);
-        }
-        frame.materials = &batch.materials;
-        frame.surface_ranges = &batch.ranges;
-        frame.visibility = Some(VisibilityFrame::with_mesh(
-            view,
-            &batch.mesh,
-            &batch.instances,
-        ));
-        Ok(frame)
-    }
-
     pub fn prepare_textures(
         &self,
         project: &Project,
@@ -148,7 +78,9 @@ impl super::SceneRenderer {
             .iter()
             .map(|surface| &surface.definition)
             .filter(move |_| complete_materials || scene.style == ViewStyle::Standard);
+        let terrain = self.terrain.as_ref().and_then(TerrainMesh::surface);
         let needs_white = scene.hdr().is_some()
+            || terrain.is_some()
             || materials.clone().any(|material| {
                 if complete_materials {
                     material.needs_complete_white()
@@ -161,7 +93,14 @@ impl super::SceneRenderer {
             .into_iter()
             .chain(self.runtime_ui.iter().flat_map(|ui| ui.image_textures()))
             .chain(scene.environment_asset())
+            .chain(terrain.into_iter().flat_map(TerrainSurface::texture_ids))
             .chain(self.decals.iter().flat_map(|decals| decals.textures()))
+            .chain(
+                self.surfaces
+                    .sprites
+                    .iter()
+                    .flat_map(|sprite| sprite.texture_ids()),
+            )
             .chain(materials.flat_map(AuthoredMaterial::texture_ids));
         (assets, needs_white)
     }
@@ -182,6 +121,8 @@ pub(crate) enum SurfaceKind {
     Decal(usize),
     Particle,
     Sprite(AlphaMode),
+    EntitySprite(usize),
+    MeshOutline,
 }
 
 impl SurfaceKind {
@@ -208,17 +149,52 @@ pub struct SceneFrame<'a> {
     pub(super) guide_end: Option<u32>,
     pub(super) materials: &'a [SurfaceMaterial],
     pub(super) decal_textures: &'a [AssetId],
+    pub(super) entity_sprites: &'a [super::mesh::EntitySprite],
     pub(super) surface_ranges: &'a [SurfaceRange],
+    pub(super) project_shaders: &'a [super::project_shader::Span],
     pub(super) blend_order: &'a [(usize, f32)],
     pub(super) draws: &'a mut Vec<Draw>,
-    pub(super) indexed_overlay_draws: Option<&'a mut Vec<Draw>>,
+    pub(super) indexed_stream_draws: Option<&'a mut Vec<Draw>>,
+    pub(super) indexed_sprite_ranges: &'a [SurfaceRange],
     pub(super) lighting: Option<LightingFrame<'a>>,
+    pub(super) terrain: Option<&'a TerrainSurface>,
     pub(super) radiance_2d: Option<zeph_rhi::radiance_2d::Lighting<'a>>,
     pub(super) environment_asset: Option<&'a AssetId>,
     pub(super) visibility: Option<VisibilityFrame<'a>>,
 }
 
 impl<'a> SceneFrame<'a> {
+    fn new(scene: &Scene, elapsed: Duration, draws: &'a mut Vec<Draw>) -> Self {
+        Self {
+            clear: scene.clear(elapsed.as_secs_f32()),
+            alpha_to_coverage: scene.alpha_to_coverage(),
+            material_anisotropy: scene.material_anisotropy(),
+            vertices: &[],
+            material_details: &[],
+            material_uvs: &[],
+            textured_start: 0,
+            screen_overlay_start: None,
+            font_blend: false,
+            font_effects: false,
+            screen_images: None,
+            guide_end: None,
+            materials: &[],
+            decal_textures: &[],
+            entity_sprites: &[],
+            surface_ranges: &[],
+            project_shaders: &[],
+            blend_order: &[],
+            draws,
+            indexed_stream_draws: None,
+            indexed_sprite_ranges: &[],
+            lighting: None,
+            terrain: None,
+            radiance_2d: None,
+            environment_asset: None,
+            visibility: None,
+        }
+    }
+
     pub(super) fn from_lighting(
         scene: &Scene,
         lighting: &'a PreparedLighting,
@@ -228,28 +204,16 @@ impl<'a> SceneFrame<'a> {
     ) -> Self {
         let mesh = &lighting.material_mesh;
         Self {
-            clear: scene.clear(elapsed.as_secs_f32()),
-            alpha_to_coverage: scene.alpha_to_coverage(),
-            material_anisotropy: scene.material_anisotropy(),
             vertices: &mesh.vertices,
             material_details: &mesh.details,
             material_uvs: &mesh.uvs,
             textured_start: mesh.vertices.len() as u32,
-            screen_overlay_start: None,
-            font_blend: false,
-            font_effects: false,
-            screen_images: None,
-            guide_end: None,
             materials: &mesh.materials,
-            decal_textures: &[],
             surface_ranges: &mesh.ranges,
             blend_order: &mesh.blend_order,
-            draws,
-            indexed_overlay_draws: None,
             lighting: Some(lighting.frame(camera, elapsed.as_secs_f32())),
-            radiance_2d: None,
             environment_asset: lighting.environment_asset(),
-            visibility: None,
+            ..Self::new(scene, elapsed, draws)
         }
     }
 
@@ -315,8 +279,18 @@ impl<'a> SceneFrame<'a> {
             self.environment_asset.is_none(),
             "scene environment map was not uploaded"
         );
+        ensure!(
+            self.entity_sprites.is_empty(),
+            "entity sprite textures require the scene texture cache"
+        );
+        ensure!(
+            self.terrain.is_none_or(|terrain| !terrain.is_painted()),
+            "terrain paint requires the scene texture cache"
+        );
         self.with_draws(
             texture,
+            None,
+            None,
             |_, _| bail!("scene material textures were not uploaded"),
             |_| bail!("scene runtime UI image textures were not uploaded"),
             use_frame,
@@ -339,8 +313,16 @@ impl<'a> SceneFrame<'a> {
         }
         let complete_materials = self.lighting.is_some() || self.visibility.is_some();
         let anisotropy = self.material_anisotropy;
+        let white = self.lighting.and_then(|_| cache.resolve(None).ok());
+        let terrain = self
+            .terrain
+            .filter(|terrain| terrain.is_painted())
+            .map(|terrain| terrain.binding(cache))
+            .transpose()?;
         self.with_draws(
             sprite,
+            white,
+            terrain,
             |surface, separate_uvs| {
                 cache.material(surface, separate_uvs, complete_materials, anisotropy)
             },
@@ -352,6 +334,8 @@ impl<'a> SceneFrame<'a> {
     fn with_draws<T>(
         mut self,
         sprite: Option<TextureHandle>,
+        white: Option<TextureHandle>,
+        terrain: Option<TerrainPaint<'a>>,
         material: impl Fn(&SurfaceMaterial, bool) -> Result<DrawTexture>,
         image: impl Fn(&AssetId) -> Result<TextureHandle>,
         use_frame: impl FnOnce(Frame<'_>) -> Result<T>,
@@ -398,19 +382,9 @@ impl<'a> SceneFrame<'a> {
                     append(self.draws, range.start, range.end, texture, alpha);
                 }
             }
-            let (visibility, vertices) = if let Some(draws) = self.indexed_overlay_draws.take() {
-                let font = self.overlay_font(sprite)?;
-                draws.clear();
-                append_ordered_ui(
-                    draws,
-                    self.vertices,
-                    0,
-                    self.textured_start,
-                    font,
-                    self.screen_images,
-                    image,
-                )?;
-                (visibility.with_overlay_draws(draws), self.vertices)
+            let (visibility, vertices) = if let Some(draws) = self.indexed_stream_draws.take() {
+                self.prepare_indexed_stream(draws, sprite, white, image)?;
+                (visibility.with_stream_draws(draws), self.vertices)
             } else {
                 (visibility, &[][..])
             };
@@ -421,6 +395,8 @@ impl<'a> SceneFrame<'a> {
                 material_uvs: &[],
                 draws: self.draws,
                 lighting: self.lighting,
+                project_surfaces: &[],
+                terrain,
                 radiance_2d: None,
                 visibility: Some(visibility),
             });
@@ -447,6 +423,9 @@ impl<'a> SceneFrame<'a> {
             "scene texture was not uploaded"
         );
         self.draws.clear();
+        let entity_sprites = self.entity_sprites;
+        let entity_sprite =
+            |index: usize| entity_sprite_texture(&entity_sprites[index], hdr, &image);
         let mut start = 0;
         for range in self.surface_ranges {
             append(self.draws, start, range.start, None, AlphaMode::Opaque);
@@ -457,17 +436,23 @@ impl<'a> SceneFrame<'a> {
                     if mode == AlphaMode::Blend {
                         None
                     } else {
-                        Some((material(surface, range.separate_uvs)?, alpha(mode)))
+                        Some((Some(material(surface, range.separate_uvs)?), alpha(mode)))
                     }
                 }
                 SurfaceKind::Sprite(AlphaMode::Opaque) => Some((
-                    world_sprite(sprite.expect("sprite was prepared")),
+                    Some(world_sprite(sprite.expect("sprite was prepared"))),
                     AlphaMode::Opaque,
                 )),
+                SurfaceKind::EntitySprite(index) => {
+                    Some((Some(entity_sprite(index)?), AlphaMode::Opaque))
+                }
+                SurfaceKind::MeshOutline => {
+                    Some((mesh_outline_texture(hdr, white)?, AlphaMode::Opaque))
+                }
                 SurfaceKind::Particle | SurfaceKind::Sprite(_) | SurfaceKind::Decal(_) => None,
             };
             if let Some((texture, mode)) = binding {
-                append(self.draws, range.start, range.end, Some(texture), mode);
+                append(self.draws, range.start, range.end, texture, mode);
             }
             start = range.end;
         }
@@ -518,10 +503,12 @@ impl<'a> SceneFrame<'a> {
                     Some(material(&self.materials[index], range.separate_uvs)?)
                 }
                 SurfaceKind::Sprite(_) => sprite.map(world_sprite),
+                SurfaceKind::EntitySprite(index) => Some(entity_sprite(index)?),
                 SurfaceKind::Decal(index) => {
                     Some(world_sprite(image(&self.decal_textures[index])?))
                 }
                 SurfaceKind::Particle => None,
+                SurfaceKind::MeshOutline => unreachable!("mesh outlines are opaque"),
             };
             append(
                 self.draws,
@@ -564,37 +551,29 @@ impl<'a> SceneFrame<'a> {
                 }
             }
         }
-        use_frame(Frame {
+        let frame = Frame {
             clear: self.clear,
             vertices: self.vertices,
             material_details: self.material_details,
             material_uvs: self.material_uvs,
             draws: self.draws,
             lighting: self.lighting,
+            project_surfaces: &[],
+            terrain,
             radiance_2d: self.radiance_2d,
             visibility: self.visibility,
-        })
-    }
-
-    fn overlay_font(
-        &self,
-        font: Option<TextureHandle>,
-    ) -> Result<(Option<TextureHandle>, AlphaMode)> {
-        let image_vertices = self
-            .screen_images
-            .map_or(0, |images| images.len() * QUAD_VERTICES);
-        ensure!(
-            font.is_some() || self.textured_start as usize == self.vertices.len() - image_vertices,
-            "scene texture was not uploaded"
-        );
-        Ok((
-            font,
-            if self.font_blend {
-                AlphaMode::Blend
-            } else {
-                AlphaMode::Opaque
-            },
-        ))
+        };
+        if self.project_shaders.is_empty() || hdr {
+            use_frame(frame)
+        } else {
+            let (draws, surfaces) =
+                super::project_shader::split_draws(self.draws, self.project_shaders);
+            use_frame(Frame {
+                draws: &draws,
+                project_surfaces: &surfaces,
+                ..frame
+            })
+        }
     }
 }
 
@@ -667,6 +646,31 @@ fn append_ordered_ui(
         append(draws, start, start + quad, Some(texture), alpha);
     }
     Ok(())
+}
+
+fn mesh_outline_texture(hdr: bool, white: Option<TextureHandle>) -> Result<Option<DrawTexture>> {
+    if hdr {
+        let white = white
+            .ok_or_else(|| anyhow::anyhow!("mesh outline requires the scene texture cache"))?;
+        Ok(Some(DrawTexture::WorldCutoutSprite(white)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn entity_sprite_texture(
+    sprite: &super::mesh::EntitySprite,
+    hdr: bool,
+    image: impl Fn(&AssetId) -> Result<TextureHandle>,
+) -> Result<DrawTexture> {
+    let (texture, atlas) = sprite.current_texture();
+    let handle = image(texture)?;
+    Ok(match (hdr, atlas) {
+        (true, true) => DrawTexture::WorldAtlasSprite(handle),
+        (true, false) => DrawTexture::WorldCutoutSprite(handle),
+        (false, true) => DrawTexture::AtlasSprite(handle),
+        (false, false) => DrawTexture::Sprite(handle),
+    })
 }
 
 fn append(

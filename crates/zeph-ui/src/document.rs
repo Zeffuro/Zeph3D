@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use zeph_asset::AssetId;
 use zeph_input::ActionName;
 
-use crate::{TextEffects, TextFormat, TextStyle};
+use crate::{ButtonAppearance, ButtonFills, TextEffects, TextFormat, TextStyle};
 
 pub const SCHEMA_VERSION: u32 = 3;
 pub const MAX_PAGES: usize = 32;
@@ -473,6 +473,10 @@ pub struct Node {
     pub style: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_style: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_appearance: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button_fills: Option<Box<ButtonFills>>,
     #[serde(default, skip_serializing_if = "TextFace::is_default")]
     pub font: TextFace,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -631,6 +635,12 @@ pub struct Document {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub text_styles: BTreeMap<String, TextStyle>,
+    #[serde(
+        default,
+        deserialize_with = "crate::button_appearance::deserialize_appearances",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub button_appearances: BTreeMap<String, ButtonAppearance>,
 }
 
 fn is_hud(layer: &Layer) -> bool {
@@ -705,6 +715,7 @@ impl Document {
             && self.reference_resolution == other.reference_resolution
             && self.startup_layer == other.startup_layer
             && self.text_styles == other.text_styles
+            && self.button_appearances == other.button_appearances
             && self.nodes.len() == other.nodes.len()
             && self
                 .nodes
@@ -809,6 +820,7 @@ impl Index {
         );
         let mut ids = BTreeMap::new();
         document.validate_text_styles()?;
+        document.validate_button_appearances()?;
         for (index, node) in document.nodes.iter().enumerate() {
             ensure!(
                 document.schema_version >= 2
@@ -827,6 +839,7 @@ impl Index {
             );
             document
                 .validate_text_style_link(node)
+                .and_then(|()| document.validate_button_appearance(node))
                 .and_then(|()| validate_node(&document.styled_node(node)))
                 .with_context(|| format!("UI widget {}", node.id))?;
         }

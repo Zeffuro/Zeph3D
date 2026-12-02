@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec2, Vec3};
@@ -12,14 +15,24 @@ use zeph_gameplay::character::{
 use zeph_input::{Action, PlayerActions};
 use zeph_physics::{
     BodyDesc3d, BodyHandle, BodyKind, CharacterMotor3d, CollisionLayers, MotorConfig3d,
-    MotorIntent3d, PhysicsError, PhysicsWorld3d, Shape3d,
+    MotorIntent3d, MotorState3d, PhysicsError, PhysicsWorld3d, Shape3d,
 };
 use zeph_scene::{EntityId, FIXED_HZ, Runtime};
 
-use crate::{CheckpointShotSettings, Entity, EntityScene, Project, camera::ShotCamera};
+use crate::{
+    CheckpointShotSettings, Entity, EntityScene, Project,
+    animation_machine::AnimationMachinePose,
+    behavior_machine_runtime::BehaviorMachines,
+    camera::ShotCamera,
+    physics_3d::{GRAVITY_3D, RigidBodies3d},
+    skinned::SkinSample,
+};
 
 mod checkpoint_shot;
 mod collision;
+mod foot_placement;
+mod foot_placement_binding;
+mod locomotion;
 mod root_motion;
 #[cfg(feature = "luau")]
 mod scripted_shot;
@@ -30,6 +43,15 @@ mod triggers;
 
 use checkpoint_shot::CheckpointShot;
 pub use collision::CharacterCollisionSettings;
+pub(crate) use foot_placement::FootPlacementPose;
+pub use foot_placement::{
+    FootContactSnapshot, FootPlacementJoint, FootPlacementSettings, FootPlacementSnapshot,
+};
+use foot_placement::{FootPlacement, FootPlacementPlayback};
+pub use foot_placement_binding::FootPlacementBinding;
+use locomotion::Locomotion;
+pub(crate) use locomotion::LocomotionPose;
+pub use locomotion::{AirborneClipSnapshot, LocomotionSettings, LocomotionSnapshot};
 use root_motion::RootMotion;
 pub use root_motion::{RootMotionSettings, RootMotionSnapshot};
 pub use snapshot::CharacterSnapshot;
@@ -38,10 +60,12 @@ pub use trial::{
     ProjectileSnapshot, TrialContactSettings, TrialDelivery, TrialSettings, TrialSnapshot,
     TrialSummary, TrialTargetSettings, TrialTargetSnapshot,
 };
+pub(crate) use trigger_connections::Connections as TriggerConnections;
 pub use trigger_connections::{
     MAX_TRIGGER_CONNECTIONS, TriggerConnection, validate_trigger_connections,
 };
 pub use triggers::{CharacterTriggerEvent, CharacterTriggerPhase};
+pub(crate) use triggers::{TriggerAreas, Triggers};
 
 const ALL_COLLIDERS: u32 = u32::MAX;
 
@@ -53,12 +77,37 @@ pub enum MovementBasis {
     CameraYaw,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CharacterFacing {
+    Fixed,
+    Movement,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CharacterJumpSource {
+    #[default]
+    Input,
+    StateMachine,
+}
+
+impl CharacterJumpSource {
+    fn is_input(&self) -> bool {
+        *self == Self::Input
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CharacterSettings {
     pub actor: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub feet_offset: f32,
     #[serde(default)]
     pub motor: MotorConfig3d,
+    #[serde(default, skip_serializing_if = "CharacterJumpSource::is_input")]
+    pub jump_source: CharacterJumpSource,
     #[serde(
         default,
         skip_serializing_if = "CharacterCollisionSettings::is_default"
@@ -68,6 +117,8 @@ pub struct CharacterSettings {
     pub camera: CameraRigConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movement_basis: Option<MovementBasis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing: Option<CharacterFacing>,
     #[serde(default)]
     pub interaction: InteractionConfig,
     #[serde(default)]
@@ -79,6 +130,14 @@ pub struct CharacterSettings {
     pub trial: Option<Box<TrialSettings>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_motion: Option<Box<RootMotionSettings>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locomotion: Option<Box<LocomotionSettings>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foot_placement: Option<Box<FootPlacementBinding>>,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -111,6 +170,10 @@ pub struct CheckpointTarget {
 }
 
 impl CharacterSettings {
+    pub fn authored_feet(&self, actor: &Entity) -> Vec3 {
+        feet(actor) + Vec3::Y * self.feet_offset
+    }
+
     pub fn resolved_movement_basis(&self) -> MovementBasis {
         self.movement_basis.unwrap_or_else(|| {
             if self.extracts_root_yaw() {
@@ -118,6 +181,14 @@ impl CharacterSettings {
             } else {
                 MovementBasis::World
             }
+        })
+    }
+
+    pub fn resolved_facing(&self) -> CharacterFacing {
+        self.facing.unwrap_or(if self.locomotion.is_some() {
+            CharacterFacing::Movement
+        } else {
+            CharacterFacing::Fixed
         })
     }
 
@@ -142,6 +213,14 @@ impl CharacterSettings {
                 );
             }
         }
+        if let Some(settings) = &self.locomotion {
+            ensure!(
+                self.root_motion.is_none(),
+                "character locomotion and root motion cannot be enabled together"
+            );
+            settings.asset(scene, &self.actor)?;
+        }
+        self.foot_placement_asset(scene)?;
         let actor = root(scene, &self.actor)?;
         if self.extracts_root_yaw() || self.resolved_movement_basis() == MovementBasis::ActorHeading
         {
@@ -153,7 +232,11 @@ impl CharacterSettings {
                 "root yaw and actor-relative movement require a horizontal actor heading"
             );
         }
-        Respawn::new(self.respawn, feet(actor))?;
+        ensure!(
+            self.feet_offset.is_finite(),
+            "character feet offset must be finite"
+        );
+        Respawn::new(self.respawn, self.authored_feet(actor))?;
         ensure!(
             actor.transform.scale == [1.0; 3],
             "character actor root must have unit scale"
@@ -272,15 +355,19 @@ struct Checkpoint {
 
 pub(super) struct CharacterScene {
     world: PhysicsWorld3d,
+    pub(crate) rigid_bodies: Option<RigidBodies3d>,
     terrain: Vec<Terrain>,
     heightfield: Option<BodyHandle>,
     targets: Vec<Checkpoint>,
     actor: EntityId,
+    feet_offset: f32,
     motor: CharacterMotor3d,
     motor_config: MotorConfig3d,
+    jump_source: CharacterJumpSource,
     camera: CameraRig,
     camera_mask: u32,
     movement_basis: MovementBasis,
+    movement_facing: bool,
     interaction: Interaction,
     respawn: Respawn,
     original_spawn: Vec3,
@@ -297,11 +384,68 @@ pub(super) struct CharacterScene {
     respawns: u64,
     trial: Option<Trial>,
     root_motion: Option<RootMotion>,
-    triggers: triggers::Triggers,
+    locomotion: Option<Locomotion>,
+    foot_placement: Option<FootPlacement>,
+    triggers: Triggers,
+    pub(crate) trigger_areas: TriggerAreas,
     connections: trigger_connections::Connections,
 }
 
 impl CharacterScene {
+    pub(crate) fn collision_world(&self) -> &PhysicsWorld3d {
+        &self.world
+    }
+
+    pub(crate) fn animation_controller_sample(
+        &self,
+    ) -> crate::animation_machine::AnimationControllerSample {
+        let state = self.motor.state();
+        crate::animation_machine::AnimationControllerSample::Spatial {
+            grounded: state.grounded,
+            auto_stepping: state.auto_stepping,
+            horizontal_speed: state.locomotion_delta.length() / self.world.fixed_dt(),
+            vertical_speed: self.motor.vertical_speed(),
+        }
+    }
+
+    pub(crate) fn locomotion_pose(&self) -> Option<(&str, LocomotionPose)> {
+        self.locomotion.as_ref().map(Locomotion::pose)
+    }
+
+    pub(crate) fn foot_correction(&self, visual: &str) -> Option<FootPlacementPose> {
+        self.foot_placement
+            .as_ref()
+            .filter(|feet| feet.entity == visual)
+            .and_then(|feet| feet.correction)
+    }
+
+    pub(super) fn solve_machine_foot_placement(
+        &mut self,
+        runtime: &Runtime,
+        machine_pose: impl FnOnce(&str) -> Option<AnimationMachinePose>,
+    ) -> Result<()> {
+        let Some(feet) = &mut self.foot_placement else {
+            return Ok(());
+        };
+        let FootPlacementPlayback::Machine { pending } = &mut feet.playback else {
+            return Ok(());
+        };
+        if !std::mem::take(pending) {
+            return Ok(());
+        }
+        let Some(pose) = machine_pose(&feet.entity) else {
+            feet.reset();
+            return Ok(());
+        };
+        feet.step(
+            SkinSample::Machine(pose, None),
+            runtime,
+            &self.world,
+            (self.motor.state(), self.motor_config, self.facing),
+            (self.tick, self.world.fixed_dt()),
+        )
+    }
+
     pub(crate) fn avatar_sample(&self) -> Option<(f32, f32)> {
         let root = self.root_motion.as_ref()?;
         let phase = root.snapshot().phase_seconds as f32;
@@ -334,8 +478,8 @@ impl CharacterScene {
         };
         let dt = 1.0 / FIXED_HZ as f32;
         let collision = settings.resolve_collision_layers(project.collision_layers())?;
-        let mut world = PhysicsWorld3d::new(Vec3::ZERO, dt)?;
-        let mut triggers = triggers::Triggers::new(collision.triggers);
+        let mut world = PhysicsWorld3d::new(GRAVITY_3D, dt)?;
+        let mut trigger_areas = TriggerAreas::default();
         let mut terrain = Vec::with_capacity(settings.colliders.len());
         for (spec, membership) in settings.colliders.iter().zip(collision.boxes) {
             let entity = root(scene, &spec.entity)?;
@@ -359,7 +503,7 @@ impl CharacterScene {
                 spec.trigger,
             )?;
             if spec.trigger {
-                triggers.insert(body, &spec.entity);
+                trigger_areas.insert(body, &spec.entity);
             }
             terrain.push(Terrain {
                 name: spec.entity.clone(),
@@ -374,10 +518,29 @@ impl CharacterScene {
             .as_ref()
             .map(|terrain| terrain.insert_collider(&mut world, collision.terrain))
             .transpose()?;
+        trigger_areas.finish_legacy_areas();
+        for (entity, body) in crate::spatial_motors::insert_hierarchy_fixed_boxes(
+            &mut world,
+            scene,
+            project.collision_layers(),
+        )? {
+            if entity.components.box_trigger_3d().is_some() {
+                trigger_areas.insert(body, &entity.id);
+                continue;
+            }
+            terrain.push(Terrain {
+                name: entity.id.clone(),
+                body,
+                entity: handle_for(&entity.id)?,
+                origin: entity.transform.local().translation,
+                motion: None,
+            });
+        }
         world.step();
+        let rigid_bodies = RigidBodies3d::insert(&mut world, scene, entities)?;
         let source = root(scene, &settings.actor)?;
         let authored_rotation = source.transform.local().rotation;
-        let original_spawn = feet(source);
+        let original_spawn = settings.authored_feet(source);
         let motor_config = MotorConfig3d {
             collision_mask: collision.motor,
             ..settings.motor
@@ -386,7 +549,7 @@ impl CharacterScene {
             .context("resolve character spawn")?;
         let state = motor.state();
         let actor = handle_for(&settings.actor)?;
-        runtime.publish_translation(actor, state.feet)?;
+        runtime.publish_translation(actor, state.feet - Vec3::Y * settings.feet_offset)?;
         let mut camera = CameraRig::new(settings.camera, state.feet)?;
         camera.snap(state.feet, |cast| {
             camera_cast(&world, cast, collision.camera)
@@ -407,22 +570,59 @@ impl CharacterScene {
             .as_ref()
             .map(|config| Trial::new(config, scene, handle_for))
             .transpose()?;
+        let locomotion = settings
+            .locomotion
+            .as_ref()
+            .map(|config| Locomotion::load(project, scene, &settings.actor, config))
+            .transpose()?;
+        let foot_placement = settings
+            .resolved_foot_placement()
+            .map(|(visual, feet)| {
+                let playback = if locomotion
+                    .as_ref()
+                    .is_some_and(|locomotion| locomotion.pose().0 == visual)
+                {
+                    FootPlacementPlayback::Locomotion
+                } else if scene.entities.iter().any(|entity| {
+                    entity.id == visual && entity.components.has_animation_state_machine()
+                }) {
+                    FootPlacementPlayback::Machine { pending: false }
+                } else {
+                    return Ok(None);
+                };
+                let visual_id = handle_for(visual)?;
+                let asset = settings
+                    .foot_placement_asset(scene)?
+                    .context("missing foot placement visual")?;
+                let skin = project
+                    .shared_animation_asset(asset)
+                    .context("missing foot placement skin")?;
+                FootPlacement::new((visual, visual_id), playback, Arc::clone(skin), feet).map(Some)
+            })
+            .transpose()?
+            .flatten();
+        let movement_facing = settings.resolved_facing() == CharacterFacing::Movement;
         Ok(Self {
             world,
+            rigid_bodies,
             terrain,
             heightfield,
             targets,
             actor,
+            feet_offset: settings.feet_offset,
             motor,
             motor_config,
+            jump_source: settings.jump_source,
             camera,
             camera_mask: collision.camera,
             movement_basis: settings.resolved_movement_basis(),
+            movement_facing,
             interaction: Interaction::new(settings.interaction)?,
             respawn: Respawn::new(settings.respawn, state.feet)?,
             original_spawn: state.feet,
             authored_rotation,
-            facing: if root_motion.as_ref().is_some_and(|root| root.extract_yaw) {
+            facing: if movement_facing || root_motion.as_ref().is_some_and(|root| root.extract_yaw)
+            {
                 heading_direction(authored_rotation)
             } else {
                 Vec3::NEG_Z
@@ -438,13 +638,30 @@ impl CharacterScene {
             respawns: 0,
             trial,
             root_motion,
-            triggers,
-            connections: trigger_connections::Connections::new(&settings.colliders),
+            locomotion,
+            foot_placement,
+            triggers: Triggers::new(collision.triggers, 0),
+            trigger_areas,
+            connections: TriggerConnections::new(
+                settings
+                    .colliders
+                    .iter()
+                    .map(|collider| (collider.entity.as_str(), collider.connections.as_slice()))
+                    .chain(
+                        scene
+                            .box_triggers_3d()
+                            .map(|(id, trigger)| (id, trigger.connections.as_slice())),
+                    ),
+            ),
         })
     }
 
     pub fn camera(&self) -> &CameraRig {
         &self.camera
+    }
+
+    pub(super) fn uses_camera_yaw(&self) -> bool {
+        self.movement_basis == MovementBasis::CameraYaw
     }
 
     pub fn position(&self) -> Vec3 {
@@ -464,7 +681,24 @@ impl CharacterScene {
         }
     }
 
-    pub fn step(&mut self, actions: &PlayerActions, runtime: &mut Runtime) -> Result<()> {
+    pub(crate) fn trigger_events(&self) -> &[CharacterTriggerEvent] {
+        self.triggers.events()
+    }
+
+    pub(crate) fn dispatch_trigger_connections<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = (&'a str, CharacterTriggerPhase)>,
+        runtime: &mut Runtime,
+    ) -> Result<()> {
+        self.connections.dispatch(events, runtime)
+    }
+
+    pub fn step(
+        &mut self,
+        actions: &PlayerActions,
+        runtime: &mut Runtime,
+        camera_heading: Option<Vec3>,
+    ) -> Result<()> {
         let dt = self.world.fixed_dt();
         let tick = self
             .tick
@@ -484,6 +718,9 @@ impl CharacterScene {
         }
         self.world.step();
         self.world.drain_contact_events().for_each(drop);
+        if let Some(bodies) = &self.rigid_bodies {
+            bodies.publish(&self.world, runtime)?;
+        }
         for item in self.terrain.iter().filter(|item| item.motion.is_some()) {
             let state = self
                 .world
@@ -492,6 +729,7 @@ impl CharacterScene {
             runtime.publish_translation(item.entity, state.position)?;
         }
         let reset = actions.pressed(Action::Reset);
+        let motor_jump = BehaviorMachines::take_motor_jump(runtime, self.actor);
         let restart = reset && self.trial.is_some();
         #[cfg(feature = "luau")]
         let scripted_target = self.apply_script_camera_request(runtime, tick, reset);
@@ -507,20 +745,38 @@ impl CharacterScene {
         }
         let shot_active = self.shot_at(tick).is_some();
         let active = !restart && !shot_active && self.trial.as_ref().is_none_or(Trial::active);
-        let [x, z] = if active { actions.movement() } else { [0.0; 2] };
-        let movement = Vec3::new(x, 0.0, z).clamp_length_max(1.0);
         let extract_yaw = self
             .root_motion
             .as_ref()
             .is_some_and(|root| root.extract_yaw);
-        let heading = self.movement_heading(extract_yaw);
+        let authored_movement = runtime
+            .read_fixed_gameplay::<BehaviorMachines, _>(|machines| {
+                machines.motor_intent_3d(self.actor)
+            })
+            .flatten();
+        let (direction, heading) = authored_movement.map_or_else(
+            || {
+                (
+                    actions.movement(),
+                    self.movement_heading(extract_yaw, camera_heading),
+                )
+            },
+            |direction| (direction.to_array(), None),
+        );
+        let [x, z] = if active { direction } else { [0.0; 2] };
+        let movement = Vec3::new(x, 0.0, z).clamp_length_max(1.0);
         let world_movement = heading.map_or(movement, |forward| {
             Vec3::new(-forward.z, 0.0, forward.x) * movement.x - forward * movement.z
         });
-        if !extract_yaw && let Some(facing) = world_movement.try_normalize() {
+        let steering = world_movement.try_normalize();
+        if !extract_yaw && let Some(facing) = steering {
             self.facing = facing;
         }
-        let jump = active && actions.pressed(Action::Jump);
+        let jump = active
+            && match self.jump_source {
+                CharacterJumpSource::Input => actions.pressed(Action::Jump),
+                CharacterJumpSource::StateMachine => !reset && motor_jump,
+            };
         let root_step = self.root_motion.as_ref().map(|root| {
             let input = if reset {
                 Vec2::ZERO
@@ -553,6 +809,10 @@ impl CharacterScene {
         } else {
             None
         };
+        if !extract_yaw && self.movement_facing && steering.is_some() {
+            let yaw = self.heading_angle() - facing_yaw(heading_direction(self.authored_rotation));
+            rotation = Some(Quat::from_rotation_y(yaw) * self.authored_rotation);
+        }
         let target = self.interact(
             active && actions.pressed(Action::Interact),
             state.feet,
@@ -565,6 +825,9 @@ impl CharacterScene {
         let turned = self.apply_shot_facing(target, &mut rotation);
         let respawn = self.respawn.destination(state.feet, reset);
         if let Some(destination) = respawn {
+            runtime.update_fixed_gameplay::<BehaviorMachines>(|machines| {
+                machines.mark_respawn(self.actor);
+            });
             if let Some(shot) = &mut self.checkpoint_shot {
                 shot.clear();
             }
@@ -576,15 +839,18 @@ impl CharacterScene {
             } else {
                 destination
             };
-            let spawn =
-                |feet| spawn_motor(&self.world, self.motor_config, self.respawn.config(), feet);
+            let spawn = |feet| {
+                spawn_motor_with(self.motor_config, self.respawn.config(), feet, |motor| {
+                    motor.respawn_during_simulation(&self.world, feet)
+                })
+            };
             self.motor = spawn(destination).or_else(|_| spawn(self.original_spawn))?;
             state = self.motor.state();
             self.camera.snap(state.feet, |cast| {
                 camera_cast(&self.world, cast, self.camera_mask)
             })?;
             self.respawns = self.respawns.saturating_add(1);
-            if extract_yaw || turned {
+            if extract_yaw || turned || self.movement_facing {
                 self.facing = heading_direction(self.authored_rotation);
                 rotation = Some(self.authored_rotation);
             }
@@ -619,13 +885,14 @@ impl CharacterScene {
             .step(state.feet, std::mem::take(&mut self.orbit), dt, |cast| {
                 camera_cast(&self.world, cast, self.camera_mask)
             })?;
+        let actor_position = state.feet - Vec3::Y * self.feet_offset;
         if let Some(rotation) = rotation {
-            runtime.publish_rigid_pose(self.actor, state.feet, rotation)?;
+            runtime.publish_rigid_pose(self.actor, actor_position, rotation)?;
         } else {
-            runtime.publish_translation(self.actor, state.feet)?;
+            runtime.publish_translation(self.actor, actor_position)?;
         }
         if restart {
-            if !extract_yaw {
+            if !extract_yaw && !self.movement_facing {
                 self.facing = Vec3::NEG_Z;
             }
             self.respawn.set_checkpoint(self.original_spawn)?;
@@ -653,12 +920,46 @@ impl CharacterScene {
                 root.commit(step);
             }
         }
+        if let Some(locomotion) = &mut self.locomotion {
+            if respawn.is_some() {
+                locomotion.reset();
+            } else {
+                locomotion.step(state, world_movement, self.motor_config.speed, dt);
+            }
+        }
+        if let Some(feet) = &mut self.foot_placement {
+            if respawn.is_some() || !state.grounded {
+                feet.reset();
+            } else {
+                match &mut feet.playback {
+                    FootPlacementPlayback::Locomotion => {
+                        if let Some(locomotion) = &self.locomotion {
+                            feet.step(
+                                SkinSample::Locomotion(locomotion.pose().1, None),
+                                runtime,
+                                &self.world,
+                                (state, self.motor_config, self.facing),
+                                (tick, dt),
+                            )?;
+                        }
+                    }
+                    FootPlacementPlayback::Machine { pending } => *pending = true,
+                }
+            }
+        }
         self.triggers.update(
             &self.world,
             &self.motor,
             active && respawn.is_none() && actions.pressed(Action::Interact),
+            &self.trigger_areas,
         )?;
-        self.connections.dispatch(self.triggers.events(), runtime)?;
+        self.connections.dispatch(
+            self.triggers
+                .events()
+                .iter()
+                .map(|event| (event.trigger.as_ref(), event.phase)),
+            runtime,
+        )?;
         #[cfg(feature = "luau")]
         if !self.triggers.events().is_empty() {
             runtime.publish_script_trigger_events(
@@ -680,13 +981,15 @@ impl CharacterScene {
         Ok(())
     }
 
-    fn movement_heading(&self, extract_yaw: bool) -> Option<Vec3> {
+    fn movement_heading(&self, extract_yaw: bool, camera_heading: Option<Vec3>) -> Option<Vec3> {
         match self.movement_basis {
             MovementBasis::World => None,
             MovementBasis::ActorHeading if extract_yaw => Some(self.facing),
             MovementBasis::ActorHeading => Some(heading_direction(self.authored_rotation)),
             // Use the accepted camera orientation at the start of the fixed tick.
-            MovementBasis::CameraYaw => Some(self.camera.facing()),
+            MovementBasis::CameraYaw => {
+                Some(camera_heading.unwrap_or_else(|| self.camera.facing()))
+            }
         }
     }
 
@@ -780,13 +1083,13 @@ impl CharacterScene {
     }
 }
 
-fn heading_direction(rotation: Quat) -> Vec3 {
+pub(crate) fn heading_direction(rotation: Quat) -> Vec3 {
     (rotation * Vec3::NEG_Z)
         .with_y(0.0)
         .normalize_or(Vec3::NEG_Z)
 }
 
-fn facing_yaw(facing: Vec3) -> f32 {
+pub(crate) fn facing_yaw(facing: Vec3) -> f32 {
     (-facing.x).atan2(-facing.z)
 }
 
@@ -796,8 +1099,17 @@ fn spawn_motor(
     respawn: RespawnConfig,
     feet: Vec3,
 ) -> Result<CharacterMotor3d> {
+    spawn_motor_with(config, respawn, feet, |motor| motor.respawn(world, feet))
+}
+
+fn spawn_motor_with(
+    config: MotorConfig3d,
+    respawn: RespawnConfig,
+    feet: Vec3,
+    resolve: impl FnOnce(&mut CharacterMotor3d) -> Result<MotorState3d, PhysicsError>,
+) -> Result<CharacterMotor3d> {
     let mut motor = CharacterMotor3d::new(config, feet)?;
-    let state = motor.respawn(world, feet)?;
+    let state = resolve(&mut motor)?;
     Respawn::new(respawn, state.feet)?;
     Ok(motor)
 }

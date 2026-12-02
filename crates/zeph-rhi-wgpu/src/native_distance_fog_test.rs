@@ -73,6 +73,7 @@ fn check_fog(target: &mut WgpuOffscreen) -> Result<()> {
         local_shadows: Default::default(),
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
+        grade_ranges: Default::default(),
     };
     let frame = |uniforms| Frame {
         clear: [0.05, 0.1, 0.2, 1.0],
@@ -86,6 +87,8 @@ fn check_fog(target: &mut WgpuOffscreen) -> Result<()> {
             vertices: &vertices,
             uniforms,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

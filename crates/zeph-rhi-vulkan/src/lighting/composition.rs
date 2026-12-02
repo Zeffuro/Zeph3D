@@ -2,11 +2,15 @@ use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
 use ash::vk;
-use zeph_rhi::{AlphaMode, AntiAliasing, Draw, DrawTexture, Frame, LightingPlan, TextureSlots};
+use zeph_rhi::{
+    AlphaMode, AntiAliasing, Draw, DrawTexture, Frame, HdrWorldSpriteMode, LightingPlan,
+    TextureHandle, TextureSlots,
+};
 
 use crate::{
     ascii::AsciiOutput,
     context::Gpu,
+    draw_descriptors::DrawDescriptors,
     multisample::HDR_FORMAT,
     oit::OitTargets,
     pipeline::{Blend, Graphics, Pipeline, mesh_attributes, mesh_bindings},
@@ -20,10 +24,10 @@ use super::{GeometryPass, Lighting, Materials, Radiance};
 #[derive(Default)]
 pub(crate) struct DrawKinds {
     pub materials: bool,
-    pub filtered_overlays: bool,
+    pub custom_sprite_sampling: bool,
     world_guides: bool,
     particles: bool,
-    sprites: [bool; 2],
+    sprites: [bool; HdrWorldSpriteMode::ALL.len()],
     overlays: bool,
 }
 
@@ -32,8 +36,7 @@ impl DrawKinds {
         self.materials
             || self.world_guides
             || self.particles
-            || self.sprites[0]
-            || self.sprites[1]
+            || self.sprites.contains(&true)
             || self.overlays
     }
 }
@@ -43,11 +46,25 @@ pub(crate) struct DrawStreams<'a> {
     pub kinds: DrawKinds,
     pub vertices: vk::Buffer,
     pub material_streams: Option<[vk::Buffer; 3]>,
+    pub terrain: Option<vk::DescriptorSet>,
     pub textures: &'a TextureSlots<Texture>,
-    pub filtered_overlays: &'a [[vk::DescriptorSet; 3]],
+    pub draw_descriptors: &'a DrawDescriptors,
     pub ascii_overlay: Option<&'a AsciiOverlay>,
     pub indexed: Option<&'a IndexedVisibility>,
     pub oit: Option<&'a OitTargets>,
+}
+
+impl DrawStreams<'_> {
+    fn sprite_descriptor(&self, draw: &Draw, handle: TextureHandle) -> vk::DescriptorSet {
+        self.draw_descriptors
+            .custom_sprite_set(draw)
+            .unwrap_or_else(|| {
+                self.textures
+                    .get(handle)
+                    .expect("validated sprite texture")
+                    .descriptor()
+            })
+    }
 }
 
 impl Lighting {
@@ -67,13 +84,15 @@ impl Lighting {
                 kinds.world_guides |= lighting.shows_world_guides();
             } else if draw.is_particle() {
                 kinds.particles |= lighting.shows_particles();
-            } else if draw.hdr_world_sprite().is_some() {
-                kinds.sprites[usize::from(draw.alpha == AlphaMode::Blend)] |=
-                    lighting.shows_world_guides();
+            } else if let Some(mode) = draw.hdr_world_sprite_mode() {
+                if lighting.shows_world_guides() {
+                    kinds.sprites[mode as usize] = true;
+                    kinds.custom_sprite_sampling |= draw.custom_sprite_sampling().is_some();
+                }
             } else if !draw.is_hdr_overlay() {
                 kinds.materials = true;
             } else if lighting.shows_overlay() {
-                kinds.filtered_overlays |= draw.filtered_overlay_texture().is_some();
+                kinds.custom_sprite_sampling |= draw.custom_sprite_sampling().is_some();
                 kinds.overlays = true;
             }
         }
@@ -125,16 +144,18 @@ impl Lighting {
             );
         }
         let layouts = [self.bindings.uniform_layout, textures.layout];
-        for (index, blend) in [Blend::Replace, Blend::SourceOver].into_iter().enumerate() {
+        for mode in HdrWorldSpriteMode::ALL {
+            let index = mode as usize;
             if kinds.sprites[index] && self.sprite_pipelines[index].is_none() {
                 ensure!(
-                    index == 0 || self.gpu.supports_attachment_blend(HDR_FORMAT),
+                    mode != HdrWorldSpriteMode::Blend
+                        || self.gpu.supports_attachment_blend(HDR_FORMAT),
                     "Vulkan HDR attachment format does not support sprite blending"
                 );
                 let [uniform, texture] = layouts;
                 let sprite_layouts = [uniform, uniform, uniform, texture];
                 self.sprite_pipelines[index] = Some(
-                    sprite_pipeline(self.gpu.clone(), &sprite_layouts, blend, self.anti_aliasing)
+                    sprite_pipeline(self.gpu.clone(), &sprite_layouts, mode, self.anti_aliasing)
                         .context("create Vulkan HDR world sprite pipeline")?,
                 );
             }
@@ -196,7 +217,8 @@ impl Lighting {
                 buffers,
             )
         });
-        if !streams.kinds.particles && !streams.kinds.sprites[1] {
+        let blend_sprite = HdrWorldSpriteMode::Blend as usize;
+        if !streams.kinds.particles && !streams.kinds.sprites[blend_sprite] {
             if let Some((materials, buffers)) = materials {
                 materials.record_batch(cmd, pass, sets, (buffers, None), true, 0);
             }
@@ -218,8 +240,8 @@ impl Lighting {
                         .expect("prepared particle pipeline")
                 })
             } else if draw.hdr_world_sprite().is_some() {
-                streams.kinds.sprites[1].then(|| {
-                    self.sprite_pipelines[1]
+                streams.kinds.sprites[blend_sprite].then(|| {
+                    self.sprite_pipelines[blend_sprite]
                         .as_ref()
                         .expect("prepared world sprite pipeline")
                 })
@@ -248,18 +270,19 @@ impl Lighting {
         draws: &[Draw],
         streams: &DrawStreams<'_>,
     ) {
-        if !streams.kinds.sprites[0] {
+        if !streams.kinds.sprites[HdrWorldSpriteMode::Opaque as usize]
+            && !streams.kinds.sprites[HdrWorldSpriteMode::Cutout as usize]
+        {
             return;
         }
-        let pipeline = self.sprite_pipelines[0]
-            .as_ref()
-            .expect("prepared world sprite pipeline");
         let mut active = vk::Pipeline::null();
-        for draw in draws
-            .iter()
-            .filter(|draw| draw.alpha == AlphaMode::Opaque && draw.hdr_world_sprite().is_some())
-        {
-            self.record_billboard(cmd, pipeline, draw, streams, &mut active);
+        for draw in draws.iter().filter(|draw| draw.alpha == AlphaMode::Opaque) {
+            if let Some(mode) = draw.hdr_world_sprite_mode() {
+                let pipeline = self.sprite_pipelines[mode as usize]
+                    .as_ref()
+                    .expect("prepared world sprite pipeline");
+                self.record_billboard(cmd, pipeline, draw, streams, &mut active);
+            }
         }
     }
 
@@ -288,16 +311,12 @@ impl Lighting {
                 *active = pipeline.handle;
             }
             if let Some(handle) = draw.hdr_world_sprite() {
-                let texture = streams
-                    .textures
-                    .get(handle)
-                    .expect("validated world sprite texture");
                 device.cmd_bind_descriptor_sets(
                     cmd,
                     point,
                     pipeline.layout,
                     3,
-                    &[texture.descriptor()],
+                    &[streams.sprite_descriptor(draw, handle)],
                     &[],
                 );
             }
@@ -315,23 +334,15 @@ impl Lighting {
         if !streams.kinds.overlays {
             return;
         }
-        let mut filtered = streams.filtered_overlays.iter();
         let draws = draws
             .iter()
             .copied()
             .filter(Draw::is_hdr_overlay)
             .map(|draw| {
                 let texture = match draw.raster_texture() {
-                    Some(DrawTexture::Sprite(_)) if draw.filtered_overlay_texture().is_some() => {
-                        Some(filtered.next().expect("prepared filtered overlay")[0])
+                    Some(DrawTexture::Sprite(handle)) => {
+                        Some(streams.sprite_descriptor(&draw, handle))
                     }
-                    Some(DrawTexture::Sprite(handle)) => Some(
-                        streams
-                            .textures
-                            .get(handle)
-                            .expect("overlay texture handle was validated")
-                            .descriptor(),
-                    ),
                     _ => None,
                 };
                 (draw, texture)
@@ -403,21 +414,26 @@ fn particle_pipeline(
 fn sprite_pipeline(
     gpu: Rc<Gpu>,
     layouts: &[vk::DescriptorSetLayout],
-    blend: Blend,
+    mode: HdrWorldSpriteMode,
     anti_aliasing: AntiAliasing,
 ) -> Result<Pipeline> {
     let bindings = mesh_bindings();
     let attributes = mesh_attributes();
+    let (fragment, blend) = match mode {
+        HdrWorldSpriteMode::Opaque => (c"fs_main", Blend::Replace),
+        HdrWorldSpriteMode::Blend => (c"fs_main", Blend::SourceOver),
+        HdrWorldSpriteMode::Cutout => (c"fs_cutout", Blend::Replace),
+    };
     Pipeline::new(
         gpu,
         layouts,
         Graphics {
             shader: include_bytes!(concat!(env!("OUT_DIR"), "/hdr_world_sprite.spv")),
             vertex: c"vs_main",
-            fragment: Some(c"fs_main"),
+            fragment: Some(fragment),
             input: vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&bindings[..1])
-                .vertex_attribute_descriptions(&attributes[..3]),
+                .vertex_attribute_descriptions(&attributes[..5]),
             colors: &[HDR_FORMAT],
             depth: true,
             blend,

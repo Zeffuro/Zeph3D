@@ -11,12 +11,29 @@ impl Editor {
     ) -> Result<()> {
         let mut mapped_scroll = None;
         if let Some(session) = self.play.session.as_mut() {
+            let dimensions = session.dimensions();
+            let cursor = (session.renderer.uses_visual_pointer()
+                && session.position_dialog.is_none()
+                && response.hovered()
+                && ui.input(|i| i.focused)
+                && !ui.ctx().any_popup_open())
+            .then(|| response.hover_pos())
+            .flatten()
+            .map(|pos| {
+                let point = (pos - response.rect.min) / response.rect.size();
+                [
+                    f64::from(point.x * dimensions[0]),
+                    f64::from(point.y * dimensions[1]),
+                ]
+            });
             if session.position_dialog.is_some() {
+                self.preview_pending |= session
+                    .renderer
+                    .update_visual_pointer(session.extent(), None);
                 ui.ctx()
                     .memory_mut(|memory| memory.surrender_focus(response.id));
                 return Ok(());
             }
-            let dimensions = session.dimensions();
             if let Some(input) = &mut session.input {
                 let menu_had_input = session
                     .renderer
@@ -40,6 +57,9 @@ impl Editor {
                         Default::default()
                     }
                 };
+                self.preview_pending |= session
+                    .renderer
+                    .update_visual_pointer(session.extent(), cursor);
                 session.collect_menu_input();
                 if navigation
                     && response.hovered()
@@ -113,6 +133,10 @@ impl Editor {
                     return Ok(());
                 }
                 mapped_scroll = mouse_used.camera_scroll;
+            } else {
+                self.preview_pending |= session
+                    .renderer
+                    .update_visual_pointer(session.extent(), cursor);
             }
         }
         if response.clicked() {
@@ -126,12 +150,14 @@ impl Editor {
             .session
             .as_ref()
             .and_then(|session| session.input.as_ref());
+        let pass = ui.ctx().cumulative_pass_nr();
         let (rotation, zoom, projection) = ui.input(|input| {
             if !input.focused {
                 return ([0.0, 0.0], 0.0, false);
             }
             let key_pressed = |key| {
-                input.key_pressed(key)
+                (input.key_pressed(key)
+                    || runtime.is_some_and(|runtime| runtime.key_pressed_before_step(pass, key)))
                     && !runtime.is_some_and(|runtime| runtime.claims_key(key, input.modifiers))
             };
             let axis = |positive, negative| {

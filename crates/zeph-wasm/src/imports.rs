@@ -57,6 +57,10 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
                 !host.commands.iter().any(|command| command.id == id),
                 "duplicate Wasm move for actor {id}"
             );
+            ensure!(
+                !host.entity_property_writes.translation,
+                "Wasm update mixed move_actor and entity translation property writes"
+            );
             caller.data_mut().commands.push(Command { id, position });
             Ok(())
         },

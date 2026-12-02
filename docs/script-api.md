@@ -56,6 +56,38 @@ end
 
 Pick a scene entity in the Inspector. The value is its stable scene ID or `nil` when unset. This example uses a declared Toggle named `arrived` to supply the gameplay context and record entry into the selected trigger.
 
+### entities
+
+Give the script an Inspector property of type Entity and assign a scene object to it. In this example the script lives on a switch. Its `door` field points to a different entity in the Hierarchy.
+
+```luau
+--@property {"name":"door","type":"entity","default":null}
+local door = entities.door
+
+return function(tick)
+    if tick == 1 and door then
+        door.transform.translation = {x = 0, y = 2, z = 0}
+        if door.outline then door.outline.enabled = true end
+    end
+    return {}
+end
+```
+
+An unassigned field gives `nil`. Read and write components during fixed update. Transform supports local translation, XYZ rotation in degrees and scale. Outline supports enabled, width, red, green, blue, pixelated and on_hover on supported visuals. Physics and movement drivers own the transforms they control, including fixed parents. A rejected Luau write faults that attachment and rolls back its changes for the tick. The saved assignment follows prefab instances. Use `script.door` when you need the assigned scene ID for an event comparison.
+
+For a game component, assign the entity that owns it. A switch with an Entity property named `guard` can pause its patrol during an update.
+
+```luau
+local guard = entities.guard
+return function()
+    local patrol = if guard then guard:component("showcase/patrol") else nil
+    if patrol then patrol.enabled = false end
+    return {}
+end
+```
+
+The component lookup returns `nil` if the target lacks the component. Scripts offers field completion for registered component IDs. The Patrol example exposes `enabled`, `speed`, and `range` for editing. Its `distance` reports the current displacement from its start. CLI and MCP expose the same live field descriptions in the component's `referenced_fields` schema.
+
 ### Asset property
 
 ```luau
@@ -83,6 +115,69 @@ end
 `ZephGameplayUpdate<T>` describes the callback when gameplay context is available. The fifth argument can carry gameplay variables, UI state and events, named actions, catalog data, and scripted camera state. `properties` can be `nil` when the script declares no properties.
 
 Return movement first and optional `ZephGameplayWrites` second. A second result of `{visible = false}` hides the attached entity and its children while its script continues running.
+
+### Reading and changing an entity property
+
+Bind a handle by component and field name at the top of an attached Luau script. Call `get` or `set` during an update. For example, this highlights an object when its scale changes, even with the mouse outside the viewport.
+
+```luau
+local size = property("zeph/transform", "scale")
+local highlight = property("zeph/outline", "enabled")
+
+return function(tick)
+    if tick == 1 then
+        size:set({x = 1.25, y = 1.25, z = 1.25})
+        if highlight:get() ~= nil then
+            highlight:set(true)
+        end
+    end
+    return {}
+end
+```
+
+For this example add an Outline and clear **Only on pointer hover**. A handle reads the attached entity, including values set earlier in the same update. A missing Outline reads as `nil`. An invalid write or a failed callback discards that tick's property changes. Stop and Play again to restore the authored values. Use `zeph-edit inspect-properties` to discover field IDs and their runtime access.
+
+Transform exposes local translation, rotation in XYZ degrees and scale. The script movement range is −100 to 100 per axis. Spin owns rotation on spinning entities. Outline exposes enabled, width, the three linear color channels, pixelated edges and hover activation. Other Inspector properties have their own authoring and runtime capabilities.
+
+### Looking up a property while typing
+
+```luau
+--- Controls the glow of this lamp.
+--@property {"name":"warmth","label":"Lamp warmth","type":"number_slider","min":0,"max":3,"default":1}
+return function(tick)
+    if tick == 1 then script.warmth = 2 end
+    return {}
+end
+```
+
+Type `script.` inside a Luau update to list the fields declared on this script. Type part of a name and press Tab to complete it. Ctrl+Space reopens the list. Read a value with `local level = script.warmth`, or assign it with `script.warmth = 2`. Hover over the name for its description, access, type, default and range. The Inspector shows the same description. Use brackets for a field whose name is a language keyword, such as `script["end"]`.
+
+In a Rust project script, choose **Insert → Entity properties** to add the `props` helper. Use `props::get("warmth")` and `props::set("warmth", props::Value::Number(2.0))`. The string argument supports completion and hover. Use `get_text` for text or configured entity and asset IDs, and `set_text` to change a string. Entity and asset references are configured through the Inspector or editing tools.
+
+The qualified handle `property("zeph/script-properties", "warmth")` accesses the same live value. For a field on an engine component, use its component ID, for example `property("zeph/outline", "width")` in Luau or `entity_properties::get("zeph/outline", "width")` in Rust. Both arguments offer completion.
+
+Put a Luau `---` or Rust `///` documentation comment directly above the declaration to supply its description. An explicit `"description"` in the declaration takes precedence.
+
+### gameplay.outline
+
+Attach a Luau Script and an Outline to the same Sprite or supported 3D visual. The fifth callback argument contains the current appearance, including when the Outline starts disabled. Return the fields you want to change. For example, this turns the character's outline amber for one second out of every two.
+
+```luau
+return function(tick, actors, speed, properties, gameplay)
+    if gameplay and gameplay.outline then
+        local lit = tick % 120 < 60
+        if tick == 1 or gameplay.outline.enabled ~= lit then
+            return {}, {outline = {
+                enabled = lit, width = 4, color = {r = 1, g = 0.4, b = 0.03},
+                on_hover = false,
+            }}
+        end
+    end
+    return {}
+end
+```
+
+`width` ranges from 1 to 8. Color uses linear RGB in the range 0 to 1. `pixelated` selects stepped Sprite edges. `on_hover` restricts the visible contour to the pointed-at visual. To react to the cursor independently of a contour, use [gameplay pointer transitions](gameplay.md#react-to-a-pointer).
 
 ### gameplay.camera
 
@@ -287,6 +382,64 @@ set_self_position((x + 0.02).clamp(-100.0, 100.0), y, z);
 
 Insert Move entity to set local translation. Submit one move per update with each coordinate within −100 to 100.
 
+### entity_properties::get and entity_properties::set
+
+Choose **Entity properties** from the Rust script editor's Insert menu. Use the same component and field IDs as an attached Luau script or the property inspector in `zeph-edit`.
+
+```rust
+use entity_properties::Value;
+
+if tick == 1 && entity_properties::get("zeph/outline", "enabled").is_some() {
+    assert!(entity_properties::set("zeph/outline", "on_hover", Value::Bool(false)));
+    assert!(entity_properties::set("zeph/outline", "enabled", Value::Bool(true)));
+}
+```
+
+In this example the attached entity stays highlighted after the pointer leaves. A missing property returns `None`. A rejected write returns `false` and leaves its value alone. A guest trap discards all pending writes for that tick. A normal return commits the accepted changes together after scene validation.
+
+### entities::get
+
+Declare an Entity using **Insert → Inspector property**, assign the target in the Hierarchy object's Inspector, then add **Insert → Entity references**. Use the resulting handle during fixed update.
+
+```rust
+if tick == 1 && let Some(door) = entities::get("door") {
+    let opened = door.set_translation([0.0, 2.0, 0.0]);
+    if opened && door.outline_enabled().is_some() {
+        door.set_outline_enabled(true);
+    }
+}
+```
+
+The name selects the script's declared field. Assign a different door in the Inspector to reuse the same script. You can retain a handle across updates of the same script instance. An unset target returns `None`. A missing component returns `None` on read, and a rejected write returns `false`. Translation, rotation, scale and Outline have typed accessors. Motor and physics owners retain control of their transforms.
+
+Use `field` for registered game components. Resolve the field during an update and retain it across ticks if you use it frequently.
+
+```rust
+if let Some(enabled) = entities::get("guard").and_then(|guard| guard.field("showcase/patrol", "enabled")) {
+    enabled.set_bool(false);
+}
+```
+
+### outline::get
+
+```rust
+if let Some(mut style) = outline::get() {
+    style.enabled = true;
+    style.color = [1.0, 0.55, 0.15];
+    outline::set(style);
+}
+```
+
+In **Scripts → Insert… → Outline settings**, add the helpers and call them from `update`. Read the attached entity’s Outline with `outline::get() -> Option<outline::Style>`. It returns `None` if the entity has no supported Outline. The style contains `enabled`, `width`, `color`, `pixelated` and `on_hover`. The latter two control Sprite edge sampling and pointer activation on supported visuals.
+
+### outline::set
+
+```rust
+pub fn set(style: outline::Style) -> bool
+```
+
+Pass a width from 1 to 8 and three linear RGB channels from 0 to 1. The function returns `false` if the attached entity has no supported Outline or the style is invalid. A successful write is visible to later reads in the same update. Runtime changes take effect after the update succeeds and reset when Play restarts.
+
 ### read_wave_count
 
 ```rust
@@ -459,3 +612,61 @@ for index in 0..ui_widgets::activation_count() {
 ```
 
 Read a signal name by its zero-based index using a caller-provided buffer. A 64-byte buffer fits any signal name. The example also uses the Gameplay variables helpers to write a declared Toggle.
+
+## WGSL
+
+### surface
+
+Define the project shader's entry function. Its output is linear RGB. Sprite cutout and depth are handled by the renderer.
+
+```wgsl
+fn surface(input: Surface, params: Params) -> vec3f {
+    return input.color.rgb;
+}
+```
+
+### Surface.color
+
+Read the linear RGBA base color. The renderer combines the vertex color and sampled base texture before calling the function.
+
+```wgsl
+let base = input.color.rgb;
+```
+
+### Surface.uv
+
+Read the surface texture coordinates. Offsetting or scaling them in a pattern makes marks follow the object.
+
+```wgsl
+let stripes = step(0.3, fract((input.uv.x + input.uv.y * 0.7) * 16.0));
+```
+
+### Surface.normal
+
+Read a world-space unit normal. A Sprite with no world normal uses the positive Z direction.
+
+```wgsl
+let upward = max(0.0, input.normal.y);
+```
+
+### Surface.light
+
+Read the renderer's directional light amount for this surface. Convert it to a hard light band with a threshold.
+
+```wgsl
+let band = step(0.6, input.light);
+let color = mix(vec3f(0.04, 0.06, 0.15), input.color.rgb, band);
+```
+
+### Params
+
+Declare named parameters in comments before the function. Their types are Float, Boolean and linear RGBA Color. Read the values through the generated Params fields. Each entity can follow the asset defaults or override them in the Inspector.
+
+```wgsl
+// @param threshold float 0.6
+// @param hatching bool true
+// @param ink color 0.04 0.06 0.15 1.0
+fn surface(input: Surface, params: Params) -> vec3f {
+    return mix(params.ink.rgb, input.color.rgb, step(params.threshold, input.light));
+}
+```

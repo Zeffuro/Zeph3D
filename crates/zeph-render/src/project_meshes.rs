@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use zeph_asset::{AssetId, CookedAssetDir, Mesh, MeshMaterials, SkinAsset, Texture};
 use zeph_rhi::{MAX_AUTHORED_INDEX_COUNT, MAX_LIGHTING_VERTICES, MAX_VERTICES};
@@ -16,6 +16,12 @@ use crate::{
 };
 
 mod indexed_budget;
+mod sprite_assets;
+mod terrain_assets;
+
+pub(crate) use terrain_assets::validate_terrain_texture;
+
+use indexed_budget::{EntityVertexBudget, indexed_submission_needed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,12 +29,16 @@ pub enum AuthoredBatching {
     Indexed,
     BelowThreshold,
     HdrDisabled,
+    StandardAvatar,
     NoVisibleCompatibleGeometry,
     Navigation,
     Duel,
     GameComponents,
     ParticleEmitters,
+    AnimationBursts,
     SkinnedEntities,
+    SpriteEntities,
+    DynamicBody2d,
     ProjectedDecals,
     CharacterWithoutAvatar,
     CharacterTrial,
@@ -44,12 +54,18 @@ impl AuthoredBatching {
             Self::Indexed => "Authored indexed batching selected",
             Self::BelowThreshold => "Below the authored batching threshold",
             Self::HdrDisabled => "Scene HDR is disabled",
+            Self::StandardAvatar => "Root-motion avatars require streamed geometry in Standard",
             Self::NoVisibleCompatibleGeometry => "No visible compatible geometry",
             Self::Navigation => "Navigation requires streamed geometry",
             Self::Duel => "Duel requires streamed geometry",
             Self::GameComponents => "Game components require streamed geometry",
             Self::ParticleEmitters => "Particle emitters require streamed geometry",
-            Self::SkinnedEntities => "Skinned entities require streamed geometry",
+            Self::AnimationBursts => "Animation particle bursts require streamed geometry",
+            Self::SkinnedEntities => {
+                "Skinned entities with a root-motion avatar require streamed geometry"
+            }
+            Self::SpriteEntities => "Source mesh coordinates do not support Sprite visuals",
+            Self::DynamicBody2d => "Rotating 2D body visuals require streamed geometry",
             Self::ProjectedDecals => "Active projected decals require streamed geometry",
             Self::CharacterWithoutAvatar => "Character lacks a root-motion avatar",
             Self::CharacterTrial => "Character trial requires streamed geometry",
@@ -58,7 +74,7 @@ impl AuthoredBatching {
                 "Character avatar and terrain exceed the mixed vertex budget"
             }
             Self::CharacterRigidVisuals => {
-                "Rigid visuals attached to the character require streamed geometry"
+                "These rigid character visuals require streamed geometry"
             }
             Self::CharacterMeshLods => "Mesh LODs in character scenes require streamed geometry",
         }
@@ -71,9 +87,19 @@ pub(crate) struct PendingEntityAssets {
     shared_mesh_textures: PendingMeshTextures,
     skins: BTreeMap<AssetId, Arc<SkinAsset>>,
     decals: BTreeMap<AssetId, Texture>,
+    sprites: BTreeMap<AssetId, Texture>,
+    terrain_textures: BTreeMap<AssetId, Texture>,
 }
 
 impl PendingEntityAssets {
+    pub(crate) fn mesh<'a>(&'a self, project: &'a Project, asset: &AssetId) -> Option<&'a Mesh> {
+        project
+            .mesh_ids
+            .get(asset)
+            .map(|&index| &project.meshes[index as usize])
+            .or_else(|| self.meshes.get(asset))
+    }
+
     pub(crate) fn prepare_decals<'a>(
         &mut self,
         project: &Project,
@@ -160,13 +186,20 @@ impl PendingEntityAssets {
                     .map(|(id, skin)| (id, crate::skinned::skin_materials(skin))),
             )
             .chain(avatar.map(|(id, skin)| (id, crate::skinned::skin_materials(skin))));
-        let staged = self.decals.iter().chain(self.shared_mesh_textures.iter());
+        let staged = self
+            .decals
+            .iter()
+            .chain(self.sprites.iter())
+            .chain(self.terrain_textures.iter())
+            .chain(self.shared_mesh_textures.iter());
         validate_pending_textures(project, materials, staged)
     }
 
     pub(crate) fn register(self, project: &mut Project) {
         self.shared_mesh_textures.register(project);
         project.textures.extend(self.decals);
+        project.textures.extend(self.sprites);
+        project.textures.extend(self.terrain_textures);
         for (id, mesh) in self.meshes {
             project.register_edit_mesh(id, mesh);
         }
@@ -307,13 +340,13 @@ impl Project {
         self.mesh_lods
             .push(crate::presenter::MeshLods::new(&mesh, base as u32));
         self.meshes.push(mesh);
-        self.mesh_tangents.push(Default::default());
+        self.mesh_geometry.push(Default::default());
         for index in 0..count {
             let level = self.meshes[base]
                 .lod_variant(index)
                 .expect("validated mesh LOD");
             self.meshes.push(level);
-            self.mesh_tangents.push(Default::default());
+            self.mesh_geometry.push(Default::default());
             self.mesh_lods.push(Default::default());
         }
     }
@@ -368,6 +401,8 @@ impl Project {
         prefabs: &PrefabLibrary,
         pending: &PendingEntityAssets,
     ) -> Result<()> {
+        self.validate_prefab_animation_machines(prefabs, self.input_map(), self.game_variables())?;
+        self.validate_prefab_behavior_machines(prefabs, self.input_map(), self.game_variables())?;
         for (id, prefab) in prefabs {
             for entity in &prefab.entities {
                 self.validate_entity_skin(entity, pending)
@@ -384,12 +419,36 @@ impl Project {
         pending: &PendingEntityAssets,
         avatar: Option<&SkinAsset>,
     ) -> Result<()> {
+        self.scenes[index].validate_physics_2d(scene)?;
         self.scenes[index].validate_light_attachments_for(Some(scene))?;
         self.scenes[index]
             .cameras
             .validate_entity_targets(scene, self.scenes[index].projection)?;
         let values = self.gameplay_variables_for(Some(scene));
+        scene.validate_box_trigger_layers(self.collision_layers())?;
         crate::gameplay_variables::validate_triggers(Some(scene), &values)?;
+        self.validate_scene_animation_machines(scene, self.input_map(), &values)?;
+        for (id, machine) in scene.behavior_machines() {
+            machine
+                .validate_actions(self.input_map())
+                .with_context(|| format!("gameplay state machine on {id:?}"))?;
+        }
+        if let Some(character) = &scene.character {
+            if let Some(settings) = &character.locomotion {
+                let id = settings.asset(scene, &character.actor)?;
+                if let Some(skin) = self.pending_skin(id, pending) {
+                    settings.validate_skin(skin)?;
+                }
+            }
+            if let Some((visual, joints)) = character.resolved_foot_placement()
+                && let Some(id) = character.foot_placement_asset(scene)?
+                && let Some(skin) = self.pending_skin(id, pending)
+            {
+                joints
+                    .validate(skin)
+                    .with_context(|| format!("Foot Placement on {visual:?} using {id}"))?;
+            }
+        }
         if self.cooked_asset_root.is_some() {
             for id in scene.entities.iter().filter_map(Entity::decal_texture) {
                 ensure!(
@@ -399,31 +458,55 @@ impl Project {
                     "missing projected decal texture {id}"
                 );
             }
+            for id in scene.entities.iter().filter_map(Entity::sprite_texture) {
+                ensure!(
+                    self.textures.contains_key(id) || pending.sprites.contains_key(id),
+                    "missing sprite texture {id}"
+                );
+            }
         }
-        let vertices = self.entity_vertex_count_with_pending(scene, pending, avatar)?;
+        for entity in &scene.entities {
+            self.validate_sprite_animation_texture(entity, pending)?;
+        }
+        let budget = self.entity_vertex_count_with_pending(scene, pending, avatar)?;
         let definition = &self.scenes[index];
-        self.check_entity_submission(
+        let streamed = self.check_entity_submission(
             definition,
             scene,
-            definition.hdr(),
-            vertices,
+            (definition.hdr(), &definition.cameras),
+            budget,
             pending,
             avatar,
         )?;
-        if let Some(ui) = self.scenes[index].effective_runtime_ui()
+        self.validate_entity_hud_budget(definition, scene, streamed)
+    }
+
+    fn validate_entity_hud_budget(
+        &self,
+        definition: &crate::Scene,
+        scene: &EntityScene,
+        streamed: usize,
+    ) -> Result<()> {
+        if let Some(ui) = definition.effective_runtime_ui()
             && let Some(document) = self.runtime_ui(ui.document())
         {
+            let values = self.gameplay_variables_for(Some(scene));
             let labels = ui.bound_hud(scene);
-            let world = self.ui_world_vertices(definition, scene, vertices, pending, avatar);
-            crate::runtime_ui::validate_world_budget(document, world, labels, Some((ui, &values)))?;
+            crate::runtime_ui::validate_world_budget(
+                document,
+                streamed,
+                labels,
+                Some((ui, &values)),
+            )?;
         }
         Ok(())
     }
 
     pub(crate) fn entity_vertex_count(&self, scene: &EntityScene) -> Result<usize> {
-        let vertices =
-            self.entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)?;
-        check_entity_vertex_count(vertices, MAX_VERTICES)?;
+        let vertices = self
+            .entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)?
+            .total();
+        check_entity_vertex_count(vertices, None)?;
         Ok(vertices)
     }
 
@@ -433,8 +516,15 @@ impl Project {
         scene: &EntityScene,
     ) -> Result<usize> {
         let pending = PendingEntityAssets::default();
-        let vertices = self.entity_vertex_count_with_pending(scene, &pending, None)?;
-        Ok(self.ui_world_vertices(definition, scene, vertices, &pending, None))
+        let budget = self.entity_vertex_count_with_pending(scene, &pending, None)?;
+        self.check_entity_submission(
+            definition,
+            scene,
+            (definition.hdr(), &definition.cameras),
+            budget,
+            &pending,
+            None,
+        )
     }
 
     pub(crate) fn uses_authored_indexed(&self, index: usize, scene: &EntityScene) -> Result<bool> {
@@ -449,19 +539,27 @@ impl Project {
         zeph_profile::scope!("Check authored indexed budget");
         let definition = &self.scenes[index];
         let pending = PendingEntityAssets::default();
-        if let Some(reason) = self.authored_indexed_blocker(scene, definition.hdr(), &pending, None)
-        {
+        if let Some(reason) = self.authored_indexed_blocker(
+            scene,
+            definition.hdr(),
+            &definition.cameras,
+            &pending,
+            None,
+            definition.source_mesh_coordinates,
+        ) {
             return Ok(reason);
         }
-        let vertices = self.entity_vertex_count_with_pending(scene, &pending, None)?;
-        self.check_indexed_budget(scene, &pending, vertices)?;
-        Ok(if indexed_submission_needed(definition, scene, vertices) {
-            AuthoredBatching::Indexed
-        } else if vertices == 0 {
-            AuthoredBatching::NoVisibleCompatibleGeometry
-        } else {
-            AuthoredBatching::BelowThreshold
-        })
+        let budget = self.entity_vertex_count_with_pending(scene, &pending, None)?;
+        Ok(
+            if indexed_submission_needed(definition, scene, budget.total()) {
+                self.check_indexed_submission(scene, definition.hdr(), budget, &pending)?;
+                AuthoredBatching::Indexed
+            } else if budget.total() == 0 {
+                AuthoredBatching::NoVisibleCompatibleGeometry
+            } else {
+                AuthoredBatching::BelowThreshold
+            },
+        )
     }
 
     pub fn supports_attached_local_lights(&self, scene: usize) -> bool {
@@ -475,21 +573,31 @@ impl Project {
         index: usize,
         hdr: Option<&crate::HdrSettings>,
     ) -> Result<()> {
+        self.validate_entity_render_settings(index, hdr, &self.scenes[index].cameras)
+    }
+
+    pub(crate) fn validate_entity_render_settings(
+        &self,
+        index: usize,
+        hdr: Option<&crate::HdrSettings>,
+        cameras: &crate::SceneCameras,
+    ) -> Result<()> {
         let definition = &self.scenes[index];
         if let Some(scene) = definition.entities() {
-            let vertices = self.entity_vertex_count_with_pending(
+            let budget = self.entity_vertex_count_with_pending(
                 scene,
                 &PendingEntityAssets::default(),
                 None,
             )?;
-            self.check_entity_submission(
+            let streamed = self.check_entity_submission(
                 definition,
                 scene,
-                hdr,
-                vertices,
+                (hdr, cameras),
+                budget,
                 &PendingEntityAssets::default(),
                 None,
             )?;
+            self.validate_entity_hud_budget(definition, scene, streamed)?;
         }
         Ok(())
     }
@@ -499,8 +607,8 @@ impl Project {
         scene: &EntityScene,
         pending: &PendingEntityAssets,
         avatar: Option<&SkinAsset>,
-    ) -> Result<usize> {
-        let mut vertices = scene
+    ) -> Result<EntityVertexBudget> {
+        let mut streamed = scene
             .character
             .as_ref()
             .and_then(|character| character.trial.as_ref())
@@ -514,23 +622,23 @@ impl Project {
             .filter(|root| root.avatar.is_some())
         {
             // Manifest-only validation has no decoded index counts.
-            vertices += avatar
+            streamed += avatar
                 .or_else(|| self.animation_asset(&settings.asset))
                 .map_or(3, |skin| skin.indices().len());
         }
         if let Some(board) = &scene.navigation {
-            vertices += crate::presenter::navigation_guide_budget(board.units.len());
+            streamed += crate::presenter::navigation_guide_budget(board.units.len());
             if board.bake.is_some() {
-                vertices += crate::presenter::NAVIGATION_BLOCKER_GUIDE_BUDGET;
+                streamed += crate::presenter::NAVIGATION_BLOCKER_GUIDE_BUDGET;
             }
             if let Some(lane) = &board.lane {
-                vertices += crate::trial_view::vertex_reserve(lane.ability.targeting);
+                streamed += crate::trial_view::vertex_reserve(lane.ability.targeting);
             }
         }
         if scene.duel.as_ref().is_some_and(|duel| duel.show_boxes) {
-            vertices += crate::presenter::DUEL_BOX_VERTICES;
+            streamed += crate::presenter::DUEL_BOX_VERTICES;
         }
-        vertices += scene.particle_vertex_budget();
+        streamed += scene.particle_vertex_budget();
         let decals = scene
             .entities
             .iter()
@@ -543,15 +651,17 @@ impl Project {
             crate::presenter::MAX_PROJECTORS
         );
         if decals != 0 {
-            vertices += crate::presenter::DECAL_VERTEX_RESERVE;
+            streamed += crate::presenter::DECAL_VERTEX_RESERVE;
         }
-        vertices += scene
+        streamed += scene
             .terrain
             .as_ref()
             .map_or(0, crate::TerrainSettings::vertex_budget);
         let mut visual_for = scene.visual_resolver();
         let mut tracks = 0;
         let mut marker_count = 0;
+        let mut indexed = 0;
+        let mut sprites = 0;
         for entity in &scene.entities {
             self.validate_entity_skin(entity, pending)?;
             if let Some(EntityVisual::Mesh {
@@ -565,12 +675,14 @@ impl Project {
                     entity.id
                 );
             }
-            vertices += match visual_for(entity) {
+            indexed += match visual_for(entity) {
                 Some(EntityVisual::Cube) => CUBE_VERTICES,
+                Some(EntityVisual::Sprite { .. }) => {
+                    sprites += QUAD_VERTICES;
+                    0
+                }
                 Some(EntityVisual::Mesh { asset, .. }) => {
-                    if let Some(&index) = self.mesh_ids.get(asset) {
-                        expanded_vertices(&self.meshes[index as usize])
-                    } else if let Some(mesh) = pending.meshes.get(asset) {
+                    if let Some(mesh) = pending.mesh(self, asset) {
                         expanded_vertices(mesh)
                     } else {
                         ensure!(
@@ -587,12 +699,18 @@ impl Project {
                     playback,
                     markers,
                 }) => {
+                    ensure!(
+                        entity.components.foliage_wind().is_none()
+                            && entity.components.foliage_density().is_none(),
+                        "foliage wind and density require rigid geometry for entity {:?}",
+                        entity.id
+                    );
                     tracks += usize::from(!markers.is_empty());
                     marker_count += markers.len();
+                    streamed +=
+                        crate::particles::entity_burst_capacity(*playback, markers) * QUAD_VERTICES;
                     self.pending_skin(asset, pending)
                         .map_or(3, |skin| skin.indices().len())
-                        + crate::particles::entity_burst_capacity(*playback, markers)
-                            * QUAD_VERTICES
                 }
                 None => 0,
             };
@@ -601,7 +719,11 @@ impl Project {
             tracks <= 64 && marker_count <= 256,
             "entity scene supports up to 64 animation tracks and 256 total markers"
         );
-        Ok(vertices)
+        Ok(EntityVertexBudget {
+            indexed,
+            streamed,
+            sprites,
+        })
     }
 
     fn pending_skin<'a>(
@@ -624,8 +746,12 @@ impl Project {
         }) = &entity.visual
         {
             if let Some(skin) = self.pending_skin(asset, pending) {
+                if let Some(machine) = self.animation_machine(entity)? {
+                    crate::animation_machine_runtime::resolve(skin, &machine)
+                        .with_context(|| format!("animation state machine on {:?}", entity.id))?;
+                }
                 playback
-                    .validate_asset(asset, skin)
+                    .validate_clips(asset, skin)
                     .with_context(|| format!("animation of entity {:?}", entity.id))?;
                 crate::skinned::validate_markers(skin, markers)
                     .with_context(|| format!("animation markers of entity {:?}", entity.id))?;
@@ -669,12 +795,18 @@ fn check_streamed_mesh(asset: &AssetId, mesh: &Mesh) -> Result<()> {
     Ok(())
 }
 
-fn check_entity_vertex_count(vertices: usize, limit: usize) -> Result<()> {
-    ensure!(
-        vertices <= limit,
-        "entity scene exceeds the vertex submission limit of {limit}"
-    );
-    Ok(())
+fn check_entity_vertex_count(vertices: usize, blocker: Option<AuthoredBatching>) -> Result<()> {
+    if vertices <= MAX_VERTICES {
+        return Ok(());
+    }
+    let limit = format!("entity scene exceeds the vertex submission limit of {MAX_VERTICES}");
+    match blocker {
+        None => bail!("{limit}"),
+        Some(blocker) => bail!(
+            "{limit}. {}. Use a simpler mesh or reduce visible geometry",
+            blocker.label()
+        ),
+    }
 }
 
 fn has_foliage_wind(scene: &EntityScene) -> bool {
@@ -691,55 +823,26 @@ pub(crate) fn has_foliage_density(scene: &EntityScene) -> bool {
         .any(|entity| entity.components.foliage_density().is_some())
 }
 
-fn indexed_submission_needed(
-    definition: &crate::Scene,
-    scene: &EntityScene,
-    vertices: usize,
-) -> bool {
-    definition.source_mesh_coordinates
-        || vertices > MAX_VERTICES
-        || has_foliage_wind(scene)
-        || has_foliage_density(scene)
-}
-
 impl Project {
-    fn ui_world_vertices(
-        &self,
-        definition: &crate::Scene,
-        scene: &EntityScene,
-        vertices: usize,
-        pending: &PendingEntityAssets,
-        avatar: Option<&SkinAsset>,
-    ) -> usize {
-        if indexed_submission_needed(definition, scene, vertices)
-            && self.supports_authored_indexed(scene, definition.hdr(), pending, avatar)
-        {
-            0
-        } else {
-            vertices
-        }
-    }
-
-    pub(crate) fn supports_authored_indexed(
-        &self,
-        scene: &EntityScene,
-        hdr: Option<&crate::HdrSettings>,
-        pending: &PendingEntityAssets,
-        avatar: Option<&SkinAsset>,
-    ) -> bool {
-        self.authored_indexed_blocker(scene, hdr, pending, avatar)
-            .is_none()
-    }
-
     fn authored_indexed_blocker(
         &self,
         scene: &EntityScene,
         hdr: Option<&crate::HdrSettings>,
+        cameras: &crate::SceneCameras,
         pending: &PendingEntityAssets,
         avatar: Option<&SkinAsset>,
+        source_mesh_coordinates: bool,
     ) -> Option<AuthoredBatching> {
-        if hdr.is_none() {
-            return Some(AuthoredBatching::HdrDisabled);
+        if source_mesh_coordinates && scene.sprite_texture_ids().next().is_some() {
+            return Some(AuthoredBatching::SpriteEntities);
+        }
+        if scene
+            .entities
+            .iter()
+            .any(crate::physics_2d::has_dynamic_body)
+            && !moving_branches_have_no_rigid_visuals(scene, crate::physics_2d::has_dynamic_body)
+        {
+            return Some(AuthoredBatching::DynamicBody2d);
         }
         if scene.navigation.is_some() {
             return Some(AuthoredBatching::Navigation);
@@ -754,9 +857,13 @@ impl Project {
             return Some(AuthoredBatching::ParticleEmitters);
         }
         let mut visual_for = scene.visual_resolver();
+        let mut has_skin = false;
         for entity in &scene.entities {
-            if matches!(visual_for(entity), Some(EntityVisual::Skinned { .. })) {
-                return Some(AuthoredBatching::SkinnedEntities);
+            if let Some(EntityVisual::Skinned { markers, .. }) = visual_for(entity) {
+                has_skin = true;
+                if markers.iter().any(|marker| marker.burst.is_some()) {
+                    return Some(AuthoredBatching::AnimationBursts);
+                }
             }
             if entity.components.projected_decal().is_some_and(|decal| {
                 decal.enabled && decal.opacity != 0.0 && decal.texture.is_some()
@@ -764,18 +871,32 @@ impl Project {
                 return Some(AuthoredBatching::ProjectedDecals);
             }
         }
-        let character = scene.character.as_ref()?;
-        let Some(root) = character
-            .root_motion
-            .as_ref()
-            .filter(|root| root.avatar.is_some())
-        else {
-            return Some(AuthoredBatching::CharacterWithoutAvatar);
+        let turns_with_motor = |entity: &crate::Entity| {
+            entity
+                .components
+                .character_motor_3d()
+                .is_some_and(|settings| settings.face_movement)
         };
-        let asset = avatar.or_else(|| self.animation_asset(&root.asset));
+        if scene.entities.iter().any(turns_with_motor)
+            && !moving_branches_have_no_rigid_visuals(scene, turns_with_motor)
+        {
+            return Some(AuthoredBatching::CharacterRigidVisuals);
+        }
+        let character = scene.character.as_ref()?;
         if character.trial.is_some() {
             return Some(AuthoredBatching::CharacterTrial);
         }
+        let root = character.root_motion.as_ref();
+        let has_avatar = root.is_some_and(|root| root.avatar.is_some());
+        if hdr.is_none() && has_avatar {
+            return Some(AuthoredBatching::StandardAvatar);
+        }
+        if has_avatar && has_skin {
+            return Some(AuthoredBatching::SkinnedEntities);
+        }
+        let asset = root
+            .filter(|root| root.avatar.is_some())
+            .and_then(|root| avatar.or_else(|| self.animation_asset(&root.asset)));
         if let Some(asset) = asset {
             let terrain = scene
                 .terrain
@@ -788,7 +909,14 @@ impl Project {
                 return Some(AuthoredBatching::AvatarVertexBudget);
             }
         }
-        if !character_branch_has_no_rigid_visuals(scene, &character.actor) {
+        let can_turn = root.is_some_and(|root| root.extract_yaw)
+            || cameras
+                .checkpoint_shot_settings()
+                .is_some_and(|shot| shot.face_target)
+            || (cfg!(feature = "luau") && cameras.scripted_shots());
+        if (can_turn || has_avatar)
+            && !moving_branches_have_no_rigid_visuals(scene, |entity| entity.id == character.actor)
+        {
             return Some(AuthoredBatching::CharacterRigidVisuals);
         }
         if !scene
@@ -805,17 +933,18 @@ impl Project {
                 let Some(EntityVisual::Mesh { asset, .. }) = visual_for(entity) else {
                     return false;
                 };
-                self.mesh_ids
-                    .get(asset)
-                    .map(|&index| &self.meshes[index as usize])
-                    .or_else(|| pending.meshes.get(asset))
+                pending
+                    .mesh(self, asset)
                     .is_some_and(|mesh| !mesh.lods().is_empty())
             })
             .then_some(AuthoredBatching::CharacterMeshLods)
     }
 }
 
-fn character_branch_has_no_rigid_visuals(scene: &EntityScene, actor: &str) -> bool {
+fn moving_branches_have_no_rigid_visuals(
+    scene: &EntityScene,
+    root: impl Fn(&crate::Entity) -> bool,
+) -> bool {
     let Ok((order, parents)) = scene.layout() else {
         return false;
     };
@@ -823,9 +952,12 @@ fn character_branch_has_no_rigid_visuals(scene: &EntityScene, actor: &str) -> bo
     let mut visual_for = scene.visual_resolver();
     order.into_iter().all(|index| {
         let entity = &scene.entities[index];
-        let follows =
-            entity.id == actor || parents[index].is_some_and(|parent| follows_actor[parent]);
+        let follows = root(entity) || parents[index].is_some_and(|parent| follows_actor[parent]);
         follows_actor[index] = follows;
-        !follows || visual_for(entity).is_none()
+        !follows
+            || !matches!(
+                visual_for(entity),
+                Some(EntityVisual::Cube | EntityVisual::Mesh { .. })
+            )
     })
 }

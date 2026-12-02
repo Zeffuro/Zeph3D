@@ -26,7 +26,7 @@ impl Dialog {
 }
 
 impl ScriptEditor {
-    fn crate_entry_index(&self, id: &AssetId) -> Option<usize> {
+    pub(super) fn crate_entry_index(&self, id: &AssetId) -> Option<usize> {
         self.documents
             .iter()
             .position(|open| open.id == *id && open.module.is_none())
@@ -34,7 +34,7 @@ impl ScriptEditor {
 }
 
 impl Editor {
-    pub(super) fn can_create_rust_module(&self) -> bool {
+    pub(in crate::editor) fn can_create_rust_module(&self) -> bool {
         self.document.is_some()
             && !self.play.active()
             && !self.session.has_active_transaction()
@@ -132,6 +132,16 @@ impl Editor {
     }
 
     fn create_rust_module(&mut self, id: &AssetId, name: &str, save_entry: bool) -> Result<()> {
+        self.create_rust_source_module(id, name, save_entry, "")
+    }
+
+    pub(super) fn create_rust_source_module(
+        &mut self,
+        id: &AssetId,
+        name: &str,
+        save_entry: bool,
+        source: &str,
+    ) -> Result<()> {
         self.ensure_editing()?;
         ensure!(
             !self.session.has_active_transaction(),
@@ -159,7 +169,7 @@ impl Editor {
         );
         let snapshot =
             entry.map(|open| (open.path.as_path(), open.saved.as_str(), open.text.as_str()));
-        let (module, updated) = self.assets.create_rust_module(id, name, snapshot)?;
+        let (module, updated) = self.assets.create_rust_module(id, name, snapshot, source)?;
         if let Some(index) = index {
             let entry = &mut self.script_editor.documents[index];
             entry.saved.clone_from(&updated);

@@ -8,6 +8,66 @@ use crate::editor::assets::source;
 const PNG: &[u8] =
     include_bytes!("../../../../../../../projects/showcase/source/swatch-base-color.png");
 
+fn plan_changed(index: &Index) -> ChangedPlan {
+    review_sources(index).plan
+}
+
+#[test]
+fn source_reimport_review_identifies_a_broken_model_and_keeps_other_edits_available() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir(root.join("source"))?;
+    let broken = Path::new("source/broken.gltf");
+    fs::write(root.join(broken), "unfinished glTF")?;
+    fs::write(root.join("source/unreferenced.gltf"), "unrelated")?;
+    fs::write(root.join("source/edited.png"), PNG)?;
+    fs::write(root.join("source/vertices.bin"), b"modified mesh buffer")?;
+    let cooked = write_asset(
+        root,
+        "mesh/model",
+        "source/broken.gltf",
+        Some("source/vertices.bin"),
+    )?;
+    write_asset(root, "mesh/copy", "source/broken.gltf", None)?;
+    write_asset(root, "texture/tint", "source/edited.png", None)?;
+    let original = fs::read(&cooked)?;
+    let index = scan(root)?;
+    let review = review_sources(&index);
+    let [(path, reason)] = review.invalid_sources.as_slice() else {
+        anyhow::bail!("expected one broken source shared between the two models");
+    };
+    assert_eq!(path, broken);
+    assert!(!reason.is_empty());
+    assert_eq!(review.plan.assets.len(), 1);
+    assert_eq!(review.plan.source_count, 1);
+    assert_eq!(review.plan.assets[0].id.as_str(), "texture/tint");
+    let error = super::super::stage(
+        root,
+        &index,
+        super::super::ReimportRequest {
+            source: broken.into(),
+            cooker: None,
+        },
+        &JobProgress::default(),
+    )
+    .err()
+    .expect("broken source should be diagnosed");
+    assert!(error.to_string().contains("broken.gltf") && error.to_string().contains(reason));
+    if let Some(cooker) = std::env::var_os("ZEPH_TEST_COOKER") {
+        let staged = stage_changed(
+            root,
+            &index,
+            review.plan,
+            Some(cooker.into()),
+            &JobProgress::default(),
+        )?;
+        assert_eq!(staged.install()?.assets, [AssetId::parse("texture/tint")?]);
+    }
+    assert_eq!(fs::read(cooked)?, original);
+    Ok(())
+}
+
 fn scan(root: &Path) -> Result<Index> {
     index::scan(
         root,

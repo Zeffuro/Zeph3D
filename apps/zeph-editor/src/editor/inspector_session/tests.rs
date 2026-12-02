@@ -11,6 +11,8 @@ use zeph_rhi::Extent;
 use super::*;
 use crate::editor::{play::Command as PlayCommand, scene_entities};
 
+mod capsule_fit;
+
 const SCENE: &str = "workshop";
 const MANIFEST: &[u8] = br#"{
     "version":1,"title":"Project","default_scene":"workshop",
@@ -186,7 +188,6 @@ fn marker_apply_and_mixed_playback_each_commit_one_visual_edit() -> Result<()> {
             .select_entity(scene_id, &scene, Some(ids[1]), true)
     );
     replay.click("Loop clips");
-    replay.click("Apply playback");
     assert_eq!(replay.editor.session.revision(), revision + 2);
     let scene = scene_entities(&replay.editor.session, scene_id).unwrap();
     for (index, id) in ids.into_iter().enumerate() {

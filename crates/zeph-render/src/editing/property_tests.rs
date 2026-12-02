@@ -357,6 +357,8 @@ fn cold_skinned_visual_edits_validate_before_changing_history_or_caches() -> Res
                 "id": format!("cube-{id}"), "name": "Cube", "visual": {"type": "cube"}
             })
         }));
+    crowded["scenes"][0]["geometry"]["particle_emitters"] =
+        serde_json::json!({"cube-0":{"enabled":false}});
     let bytes = serde_json::to_vec(&crowded)?;
     let mut full = EditSession::new(Project::read_with_assets(&path, bytes.as_slice())?);
     let error = full.execute(assign(Default::default())).unwrap_err();

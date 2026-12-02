@@ -137,8 +137,11 @@ fn native_hdr_material_coverage_blending_and_cache_survive_reuse() -> Result<()>
                     local_shadows: Default::default(),
                     sky_matrix: Default::default(),
                     environment_irradiance: Default::default(),
+                    grade_ranges: Default::default(),
                 },
             }),
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

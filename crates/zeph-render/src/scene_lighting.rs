@@ -28,7 +28,7 @@ use boxes::LightingBox;
 pub use cascades::ShadowCascadeSettings;
 use cascades::{CasterBounds, ShadowCascades, sun_up};
 pub use effects::SceneEffects;
-pub use grade::GradeSettings;
+pub use grade::{ColorBalance, GradeSettings};
 pub use height_fog::HeightFogSettings;
 use local_lights::PreparedLocalLights;
 pub(crate) use mesh::{LightingMesh, MaterialPrimitive, append_flat};
@@ -952,6 +952,12 @@ impl PreparedLighting {
                 },
                 sky_matrix: [[0.0; 4]; 4],
                 environment_irradiance,
+                grade_ranges: self
+                    .effects
+                    .grade
+                    .filter(|grade| grade.enabled)
+                    .map(|g| g.balance.ranges())
+                    .unwrap_or_default(),
             },
         }
     }

@@ -403,6 +403,7 @@ impl EditorApp {
         editor.document = Some(document);
         #[cfg(feature = "wasm")]
         editor.set_rust_state_directory(self.recent_projects.state_directory().map(Path::to_owned));
+        editor.set_script_snippet_directory(self.recent_projects.state_directory());
         let (layout, error) = Layout::load(&root);
         if let Some(error) = error {
             editor.error = Some(format!("Default layout restored: {error:#}"));
@@ -513,9 +514,7 @@ impl EditorApp {
                 Operation::SaveAs => "Save project as",
             });
             let dirty = self.has_unsaved_changes();
-            if !dialog.confirm_new {
-                dialog.show_fields(ui);
-            }
+            let submit = !dialog.confirm_new && dialog.show_fields(ui);
             let ask_unsaved = dirty
                 && !matches!(dialog.operation, Operation::SaveAs)
                 && (!matches!(dialog.operation, Operation::New) || dialog.confirm_new);
@@ -529,7 +528,8 @@ impl EditorApp {
                 let ready = dialog.ready();
                 let actions = dialog.operation.actions(ask_unsaved);
                 for (label, unsaved) in actions {
-                    if !ui.add_enabled(ready, egui::Button::new(*label)).clicked() {
+                    let clicked = ui.add_enabled(ready, egui::Button::new(*label)).clicked();
+                    if !(ready && (clicked || submit)) {
                         continue;
                     }
                     let result = if matches!(dialog.operation, Operation::New)
@@ -584,7 +584,17 @@ impl EditorApp {
     }
 
     pub(super) fn start_document_dialog(&mut self, operation: Operation) {
-        self.document_dialog = Some(Dialog {
+        self.document_dialog = Some(self.document_dialog_for(operation));
+    }
+
+    pub(super) fn start_paper_grove_dialog(&mut self) {
+        let mut dialog = self.document_dialog_for(Operation::New);
+        dialog.new_project.choose_paper_grove();
+        self.document_dialog = Some(dialog);
+    }
+
+    fn document_dialog_for(&self, operation: Operation) -> Dialog {
+        Dialog {
             operation,
             path: match operation {
                 Operation::SaveAs => self.editor.save_path.clone(),
@@ -597,7 +607,7 @@ impl EditorApp {
             },
             confirm_new: false,
             error: None,
-        });
+        }
     }
 }
 
@@ -609,19 +619,18 @@ impl Dialog {
         Ok((!dirty).then_some(Unsaved::Reject))
     }
 
-    fn show_fields(&mut self, ui: &mut egui::Ui) {
+    fn show_fields(&mut self, ui: &mut egui::Ui) -> bool {
         let label = match self.operation {
             Operation::New => {
-                self.new_project.fields(ui);
-                return;
+                return self.new_project.fields(ui, &mut self.error);
             }
             Operation::Open => "Project directory or manifest",
-            Operation::Close => return,
+            Operation::Close => return false,
             Operation::SaveAs => "New manifest in the current project directory",
         };
         if let Some(selected) = &self.selected {
             ui.label(selected.path.display().to_string());
-            return;
+            return false;
         }
         let label = ui.label(label);
         ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY))
@@ -634,6 +643,7 @@ impl Dialog {
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
         }
+        false
     }
 
     fn ready(&self) -> bool {
@@ -875,6 +885,7 @@ mod tests {
         app.recent_projects = RecentProjects::load(Some(state.clone()));
         app.start_document_dialog(Operation::New);
         let mut dialog = app.document_dialog.take().unwrap();
+        dialog.new_project = NewProject::test_draft("", &folder);
         assert!(dialog.request_new(true).is_err());
         assert!(!dialog.confirm_new);
         dialog.new_project = NewProject::test_draft("New Game", &folder);

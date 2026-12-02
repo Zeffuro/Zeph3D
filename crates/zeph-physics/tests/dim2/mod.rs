@@ -17,6 +17,7 @@ fn quarter_turn() -> f32 {
 mod cases;
 #[path = "../shared/constraints.rs"]
 mod constraints;
+mod motor;
 
 #[test]
 fn pin_keeps_local_anchors_together_and_retires_handles_with_bodies() {

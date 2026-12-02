@@ -4,12 +4,22 @@ use glam::{DMat3, DMat4, Mat3, Mat4, Quat, Vec3};
 use super::{AnimationClip, JointKeyframe, JointTransform, SkinAsset, SkinVertex};
 use crate::{ContentHash, MeshVertex};
 
+mod leg_ik;
+
 #[derive(Default)]
 pub struct SkinPose {
     skeleton: Option<ContentHash>,
     globals: Vec<DMat4>,
     palette: Vec<Mat4>,
     normals: Vec<Mat3>,
+    corrections: Vec<CorrectedJoint>,
+}
+
+struct CorrectedJoint {
+    index: usize,
+    world: DMat4,
+    skin: Mat4,
+    normals: Mat3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +35,7 @@ impl SkinPose {
             globals: Vec::with_capacity(joints),
             palette: Vec::with_capacity(joints),
             normals: Vec::with_capacity(joints),
+            corrections: Vec::new(),
         }
     }
 
@@ -127,6 +138,47 @@ impl SkinAsset {
             let first = sample_track(&first_clip.tracks[index], first_time, rest);
             let second = sample_track(&second_clip.tracks[index], second_time, rest);
             blend_transforms(first, second, blend)
+        })
+    }
+
+    /// Blends two clip pairs in joint-local space before building the skin matrices.
+    pub fn sample_layered_pose(
+        &self,
+        base: ([(usize, f32); 2], f32),
+        overlay: ([(usize, f32, bool); 2], f32),
+        weight: f32,
+        pose: &mut SkinPose,
+    ) -> Result<()> {
+        pose.skeleton = None;
+        ensure!(
+            [base.1, overlay.1, weight]
+                .into_iter()
+                .all(|value| (0.0..=1.0).contains(&value)),
+            "animation blend must be in 0..=1"
+        );
+        let [first, second] = base.0;
+        let base_clips = [
+            self.playback(first.0, first.1, true)?,
+            self.playback(second.0, second.1, true)?,
+        ];
+        let [first, second] = overlay.0;
+        let overlay_clips = [
+            self.playback(first.0, first.1, first.2)?,
+            self.playback(second.0, second.1, second.2)?,
+        ];
+        self.build_pose(pose, |index, rest| {
+            let blend = |[(a, a_time), (b, b_time)]: [(&AnimationClip, f32); 2], weight| {
+                blend_transforms(
+                    sample_track(&a.tracks[index], a_time, rest),
+                    sample_track(&b.tracks[index], b_time, rest),
+                    weight,
+                )
+            };
+            blend_transforms(
+                blend(base_clips, base.1),
+                blend(overlay_clips, overlay.1),
+                weight,
+            )
         })
     }
 

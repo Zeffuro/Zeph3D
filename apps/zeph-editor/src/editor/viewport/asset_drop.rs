@@ -1,7 +1,7 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use eframe::egui;
 use zeph_render::{
-    Entity, EntityTransform, EntityVisual, ViewportProjection, editing::EditCommand,
+    Entity, EntityTransform, EntityVisual, SpriteFacing, ViewportProjection, editing::EditCommand,
 };
 
 use super::{Editor, gizmo, render_pixel, scene_entities};
@@ -20,25 +20,83 @@ mod tests;
 pub(super) use preview::Guide;
 use preview::Probe;
 
+#[derive(Clone, Copy)]
+struct PlacementPoint {
+    position: [f32; 3],
+    on_ground: bool,
+}
+
 impl Editor {
     pub(in crate::editor) fn can_place_asset(&self) -> bool {
-        self.transform_tools_enabled() && !self.terrain_tools.enabled && !self.has_gesture()
+        self.transform_tools_enabled() && !self.has_gesture()
+    }
+
+    fn model_placement_disabled(&self) -> Option<&'static str> {
+        if self.document.is_none() {
+            return Some("Open a project to place a model.");
+        }
+        if self.play.active() {
+            return Some("Stop Play to place a model.");
+        }
+        if self.has_gesture() || self.session.has_active_transaction() {
+            return Some("Finish the current edit before placing a model.");
+        }
+        (!self.can_place_asset()).then_some("Open an editable entity scene to place a model.")
+    }
+
+    pub(in crate::editor) fn sprite_placement_disabled(&self) -> Option<&'static str> {
+        let Some(scene) = self
+            .camera_scene()
+            .filter(|scene| scene.entities().is_some())
+        else {
+            return Some("Open an authored entity scene to add a Sprite.");
+        };
+        if self.document.is_none() {
+            return Some("Open a project to place an asset.");
+        }
+        if self.play.active() {
+            return Some("Stop Play to add a Sprite.");
+        }
+        if !self.can_place_asset() {
+            return Some(
+                "Finish the current edit or leave the active editor tool to add a Sprite.",
+            );
+        }
+        if !scene.supports_entity_sprites() {
+            return Some(
+                "This scene uses source mesh coordinates, which require indexed geometry.",
+            );
+        }
+        None
     }
 
     pub(in crate::editor) fn place_asset_at_view(&mut self, asset: &DraggedAsset) -> Result<()> {
         let target = self
             .editor_camera()
             .map_or([0.0; 3], |camera| camera.target());
-        self.place_asset(asset, target)
+        self.place_asset(asset, target, false)
     }
 
-    fn can_place_project_asset(&self, asset: &DraggedAsset) -> bool {
-        self.can_place_asset()
+    fn asset_placement_disabled(&self, asset: &DraggedAsset) -> Option<&'static str> {
+        if !self
+            .document
+            .as_ref()
+            .is_some_and(|document| document.root() == asset.project_root)
+        {
+            return Some("Choose an asset from this project.");
+        }
+        match asset.kind {
+            BrowserKind::Texture => self.sprite_placement_disabled(),
+            BrowserKind::Mesh | BrowserKind::Animation => self.model_placement_disabled(),
+            _ => Some("Choose a cooked mesh, animation or texture."),
+        }
+    }
+
+    fn sprite_uses_xy_plane(&self, kind: BrowserKind) -> bool {
+        kind == BrowserKind::Texture
             && self
-                .document
-                .as_ref()
-                .is_some_and(|document| document.root() == asset.project_root)
-            && matches!(asset.kind, BrowserKind::Mesh | BrowserKind::Animation)
+                .camera_scene()
+                .is_some_and(zeph_render::Scene::supports_physics_2d)
     }
 
     pub(super) fn interact_asset_drop(
@@ -52,7 +110,8 @@ impl Editor {
             }
             return Ok(false);
         };
-        if !self.can_place_project_asset(&asset) {
+        if self.asset_placement_disabled(&asset).is_some() {
+            self.viewport_tools.asset_placement.clear();
             return Ok(false);
         }
         let released = response.dnd_release_payload::<DraggedAsset>().is_some();
@@ -63,7 +122,7 @@ impl Editor {
         }
         let guide = &mut self.viewport_tools.asset_placement;
         guide.activate(&asset, &self.selected);
-        if !released {
+        if !released && asset.kind != BrowserKind::Texture {
             let project = self.session.project();
             guide.prepare(ui.ctx(), || {
                 project.asset_placement(&self.selected, &visual(&asset))
@@ -76,12 +135,17 @@ impl Editor {
                 input.pointer.hover_pos()
             }
         });
-        let placement =
-            pointer.and_then(|pointer| self.asset_drop_position(response.rect, pointer));
+        let placement = pointer.and_then(|pointer| {
+            if self.sprite_uses_xy_plane(asset.kind) {
+                self.xy_sprite_drop_position(response.rect, pointer)
+            } else {
+                self.asset_drop_position(response.rect, pointer)
+            }
+        });
         let result = if released {
             placement
                 .context("No placement point under the cursor")
-                .and_then(|(translation, _)| self.place_asset(&asset, translation))
+                .and_then(|(point, _)| self.place_asset(&asset, point.position, point.on_ground))
         } else {
             Ok(())
         };
@@ -145,45 +209,74 @@ impl Editor {
             instance,
             parent: None,
             transform: EntityTransform {
-                translation,
+                translation: translation.position,
                 ..Default::default()
             },
         })?;
         Ok(true)
     }
 
-    fn place_asset(&mut self, asset: &DraggedAsset, translation: [f32; 3]) -> Result<()> {
-        ensure!(
-            self.can_place_project_asset(asset),
-            "Open an editable 3D entity scene in this project"
-        );
+    fn place_asset(
+        &mut self,
+        asset: &DraggedAsset,
+        mut translation: [f32; 3],
+        on_ground: bool,
+    ) -> Result<()> {
+        if let Some(reason) = self.asset_placement_disabled(asset) {
+            anyhow::bail!("{reason}");
+        }
+        if self.sprite_uses_xy_plane(asset.kind) {
+            translation[2] = 0.0;
+        }
         let scene =
-            scene_entities(&self.session, &self.selected).context("No editable 3D entity scene")?;
+            scene_entities(&self.session, &self.selected).context("No editable entity scene")?;
         let label = asset_label(asset);
         let id = available_id(label, "asset", |id| {
             scene.entities.iter().any(|entity| entity.id == id)
         });
-        self.apply_edit(EditCommand::CreateEntity {
-            scene: self.selected.clone(),
-            entity: Entity {
-                id,
-                name: label.replace(['-', '_'], " "),
-                parent: None,
-                transform: EntityTransform {
-                    translation,
-                    ..Default::default()
-                },
-                visual: Some(visual(asset)),
-                components: Default::default(),
+        let scene = self.selected.clone();
+        let entity = Entity {
+            id,
+            name: label.replace(['-', '_'], " "),
+            parent: None,
+            transform: EntityTransform {
+                translation,
+                ..Default::default()
             },
+            visual: Some(visual(asset)),
+            components: Default::default(),
+        };
+        self.apply_edit(if on_ground && asset.kind == BrowserKind::Mesh {
+            EditCommand::PlaceMeshOnGround { scene, entity }
+        } else {
+            EditCommand::CreateEntity { scene, entity }
         })
+    }
+
+    fn xy_sprite_drop_position(
+        &self,
+        rect: egui::Rect,
+        pointer: egui::Pos2,
+    ) -> Option<(PlacementPoint, ViewportProjection)> {
+        render_pixel(rect, pointer)?;
+        let projection = self.preview.as_ref()?.authored_pick_frame()?.view();
+        let position =
+            gizmo::View::new(rect, projection.clip_from_world()).xy_plane_hit(pointer)?;
+        projection.project(position)?;
+        Some((
+            PlacementPoint {
+                position,
+                on_ground: false,
+            },
+            projection,
+        ))
     }
 
     fn asset_drop_position(
         &mut self,
         rect: egui::Rect,
         pointer: egui::Pos2,
-    ) -> Option<([f32; 3], ViewportProjection)> {
+    ) -> Option<(PlacementPoint, ViewportProjection)> {
         let preview = self.preview.as_ref()?;
         let cursor = render_pixel(rect, pointer)?;
         let frame = preview.authored_pick_frame()?;
@@ -200,12 +293,31 @@ impl Editor {
             let view = gizmo::View::new(rect, projection.clip_from_world());
             preview
                 .terrain_hit(cursor)
-                .or_else(|| frame.surface_hit(cursor))
+                .map(|position| PlacementPoint {
+                    position,
+                    on_ground: true,
+                })
+                .or_else(|| {
+                    frame.surface_hit(cursor).map(|position| PlacementPoint {
+                        position,
+                        on_ground: false,
+                    })
+                })
                 .or_else(|| {
                     view.ground_hit(pointer)
                         .filter(|point| projection.project(*point).is_some())
+                        .map(|position| PlacementPoint {
+                            position,
+                            on_ground: true,
+                        })
                 })
-                .or_else(|| view.focus_plane_hit(pointer, self.editor_camera()?.target()))
+                .or_else(|| {
+                    view.focus_plane_hit(pointer, self.editor_camera()?.target())
+                        .map(|position| PlacementPoint {
+                            position,
+                            on_ground: false,
+                        })
+                })
         });
         self.viewport_tools
             .asset_placement
@@ -219,17 +331,22 @@ fn asset_label(asset: &DraggedAsset) -> &str {
 }
 
 fn visual(asset: &DraggedAsset) -> EntityVisual {
-    if asset.kind == BrowserKind::Mesh {
-        EntityVisual::Mesh {
+    match asset.kind {
+        BrowserKind::Mesh => EntityVisual::Mesh {
             asset: asset.id.clone(),
             material: None,
-        }
-    } else {
-        EntityVisual::Skinned {
+        },
+        BrowserKind::Animation => EntityVisual::Skinned {
             asset: asset.id.clone(),
             playback: Default::default(),
             markers: Vec::new(),
-        }
+        },
+        BrowserKind::Texture => EntityVisual::Sprite {
+            texture: asset.id.clone(),
+            size: [1.0; 2],
+            facing: SpriteFacing::Fixed,
+        },
+        _ => unreachable!("asset kind cannot be placed"),
     }
 }
 

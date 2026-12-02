@@ -60,6 +60,7 @@ pub(super) struct TextResults {
 pub(super) struct Corpus {
     project: Option<PathBuf>,
     indexed_scripts: Arc<[AssetId]>,
+    indexed_shaders: Arc<[AssetId]>,
     open_scripts: Vec<OpenScript>,
     widgets: Vec<WidgetSource>,
 }
@@ -90,6 +91,7 @@ impl Corpus {
         };
         if let Some(root) = &corpus.project {
             corpus.indexed_scripts.clone_from(editor.assets.scripts());
+            corpus.indexed_shaders.clone_from(editor.assets.shaders());
             corpus
                 .open_scripts
                 .extend(
@@ -157,7 +159,15 @@ impl Corpus {
         }
 
         if let Some(root) = self.project.filter(|_| !search.stopped()) {
-            search.luau(&root, &self.indexed_scripts, &open);
+            if !self.indexed_scripts.is_empty() || !self.indexed_shaders.is_empty() {
+                search.asset_sources(
+                    &root,
+                    self.indexed_scripts
+                        .iter()
+                        .chain(self.indexed_shaders.iter()),
+                    &open,
+                );
+            }
             #[cfg(feature = "wasm")]
             search.rust(&root, &open);
         }
@@ -271,10 +281,12 @@ impl Search<'_> {
         }
     }
 
-    fn luau(&mut self, root: &Path, ids: &[AssetId], open: &HashSet<&ScriptFile>) {
-        if ids.is_empty() {
-            return;
-        }
+    fn asset_sources<'a>(
+        &mut self,
+        root: &Path,
+        ids: impl Iterator<Item = &'a AssetId>,
+        open: &HashSet<&ScriptFile>,
+    ) {
         let dir = RuntimeAssetDir::open(&root.join("assets"));
         for id in ids {
             if self.stopped() {
@@ -286,7 +298,12 @@ impl Search<'_> {
             }
             let source = dir.as_ref().ok().and_then(|dir| {
                 let path = dir.relative_path(id).ok()?;
-                let text = dir.load_script(id).ok()?;
+                let text = if id.as_str().starts_with("shader/") {
+                    dir.load_project_shader(id)
+                } else {
+                    dir.load_script(id)
+                }
+                .ok()?;
                 Some((path, text))
             });
             if let Some((path, text)) = source {
@@ -402,9 +419,12 @@ mod tests {
         let open = AssetId::parse("script/open")?;
         let moved = AssetId::parse("script/moved")?;
         let missing = AssetId::parse("script/missing")?;
+        let shader = AssetId::parse("shader/outline")?;
         fs::write(assets.join("script/open.luau"), "-- OLD [score]")?;
         let mut registry = RuntimeAssetDir::open(&assets)?;
         registry.set_path(&moved, "moved.luau")?;
+        registry.set_path(&shader, "line.wgsl")?;
+        fs::write(assets.join("line.wgsl"), "// shader [score]")?;
         fs::write(
             assets.join(zeph_asset::RUNTIME_LOCATIONS_FILE),
             registry.encode()?,
@@ -417,6 +437,7 @@ mod tests {
         let corpus = Corpus {
             project: Some(root),
             indexed_scripts: vec![open.clone(), moved.clone(), missing].into(),
+            indexed_shaders: vec![shader.clone()].into(),
             open_scripts: vec![OpenScript {
                 file: open.clone().into(),
                 path: "assets/script/open.luau".into(),
@@ -425,7 +446,7 @@ mod tests {
             ..Corpus::default()
         };
         let result = corpus.search("[SCORE]", &AtomicBool::new(false));
-        assert_eq!(result.hits.len(), 2);
+        assert_eq!(result.hits.len(), 3);
         assert_eq!(
             result.hits[0].target,
             TextTarget::Script {
@@ -442,6 +463,14 @@ mod tests {
             }
         );
         assert_eq!(result.hits[1].location, "assets/moved.luau:2");
+        assert_eq!(
+            result.hits[2].target,
+            TextTarget::Script {
+                file: shader.into(),
+                line: 1
+            }
+        );
+        assert_eq!(result.hits[2].location, "assets/line.wgsl:1");
         assert_eq!(result.skipped, 1);
         Ok(())
     }

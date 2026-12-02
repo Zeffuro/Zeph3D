@@ -602,6 +602,10 @@ impl Menu {
         Ok(handled)
     }
 
+    pub fn drain_button_sounds(&mut self) -> impl Iterator<Item = AssetId> + '_ {
+        self.ui.drain_button_sounds()
+    }
+
     fn apply_command(&mut self, command: Command) -> Result<bool> {
         let intent = match command {
             Command::Pause => Some(Intent::Pause),
@@ -670,9 +674,7 @@ impl Menu {
                 );
                 let captured = self.ui.layer_policy().capture_pointer
                     || self.ui.captures(id)
-                    || matches!(phase, PointerPhase::Down)
-                        && (self.ui.hit_test(position).is_some()
-                            || self.ui.scroll_panel_at(position).is_some());
+                    || matches!(phase, PointerPhase::Down) && self.ui.has_pointer_target(position);
                 if matches!(phase, PointerPhase::Down)
                     && let Some(widget) = self.ui.entry_widget()
                     && self.ui.hit_test(position) != Some(widget)

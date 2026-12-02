@@ -49,6 +49,35 @@ fn deleting_character_collider_requires_explicit_removal() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn deleting_character_root_removes_the_controller_and_undo_restores_both() -> Result<()> {
+    let manifest = br#"{
+        "version":1,"title":"Delete character","default_scene":"lab",
+        "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
+            "type":"entities","entities":[
+                {"id":"desert-warrior","name":"Warrior","visual":{"type":"cube"}},
+                {"id":"scenery","name":"Scenery","visual":{"type":"cube"}}
+            ],
+            "character":{"actor":"desert-warrior","feet_offset":-0.2,"colliders":[]}
+        }}]}"#;
+    let mut session = EditSession::read_manifest(manifest.as_slice())?;
+    let before = session.manifest_json()?;
+    session.execute(EditCommand::DeleteEntity {
+        scene: "lab".into(),
+        entity: "desert-warrior".into(),
+    })?;
+    let scene = session.project().scenes[0].entities().unwrap();
+    assert!(scene.character.is_none());
+    assert_eq!(scene.entities.len(), 1);
+    assert_eq!(scene.entities[0].id, "scenery");
+    let after = session.manifest_json()?;
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, before);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, after);
+    Ok(())
+}
+
 fn transform(entity: &str, transform: EntityTransform) -> EditCommand {
     EditCommand::SetEntityTransform {
         scene: "lab".into(),

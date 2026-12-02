@@ -24,6 +24,9 @@ enum Action {
     RustMove,
     RustReadProperty,
     RustInputActions,
+    RustOutline,
+    RustEntityProperties,
+    RustEntityReferences,
     RustGameplay,
     RustGameplayCatalog,
     RustUiWidgets,
@@ -118,19 +121,26 @@ impl Dialog {
             | Action::RustMove
             | Action::RustReadProperty
             | Action::RustInputActions
+            | Action::RustOutline
+            | Action::RustEntityProperties
+            | Action::RustEntityReferences
             | Action::RustGameplay
             | Action::RustGameplayCatalog
             | Action::RustUiWidgets => {
-                let snippet = self.rust_snippet(source)?;
+                let (offset, snippet) = if self.action == Action::RustEntityReferences {
+                    rust_entity_reference_snippet(source)?
+                } else {
+                    (source.len(), self.rust_snippet(source)?)
+                };
                 let mut insertion = String::new();
-                if !source.is_empty() {
+                if offset == source.len() && !source.is_empty() {
                     if !source.ends_with('\n') {
                         insertion.push_str(newline);
                     }
                     insertion.push_str(newline);
                 }
                 insertion.push_str(&snippet.replace('\n', newline));
-                (source.len(), insertion)
+                (offset, insertion)
             }
         };
         ensure!(
@@ -203,6 +213,37 @@ impl Dialog {
                 );
                 Ok(include_str!("insertion/rust_input_actions.rs").into())
             }
+            Action::RustOutline => {
+                ensure!(
+                    !Language::has_rust_declaration(source, "outline"),
+                    "This script already has a declaration named outline."
+                );
+                Ok(include_str!("insertion/rust_outline.rs").into())
+            }
+            Action::RustEntityProperties => {
+                let entity = include_str!("insertion/rust_entity_properties.rs");
+                let props = include_str!("insertion/rust_script_properties.rs");
+                let has_props = Language::has_rust_declaration(source, "props");
+                if !Language::has_rust_declaration(source, "entity_properties") {
+                    return Ok(if has_props {
+                        entity.into()
+                    } else {
+                        format!("{entity}\n{props}")
+                    });
+                }
+                ensure!(
+                    has_generated_entity_properties_module(source, entity),
+                    "This script already has a declaration named entity_properties."
+                );
+                ensure!(
+                    !has_props,
+                    "This script already has a declaration named props."
+                );
+                Ok(props.into())
+            }
+            Action::RustEntityReferences => {
+                rust_entity_reference_snippet(source).map(|(_, text)| text)
+            }
             Action::RustGameplay => {
                 ensure!(
                     !source.contains("zeph_gameplay_v1"),
@@ -227,6 +268,78 @@ impl Dialog {
             _ => unreachable!("Rust insertion action"),
         }
     }
+}
+
+fn rust_entity_reference_snippet(source: &str) -> Result<(usize, String)> {
+    let helper = include_str!("insertion/rust_entity_references.rs");
+    if !Language::has_rust_declaration(source, "entities") {
+        return Ok((source.len(), helper.into()));
+    }
+
+    const NATIVE_IMPORTS: &str = concat!(
+        "\n    #[link(wasm_import_module = \"zeph_entity_refs_v1\")]\n",
+        "    unsafe extern \"C\" {\n        fn resolve_native("
+    );
+    let start = helper
+        .find(NATIVE_IMPORTS)
+        .expect("component field imports");
+    let end = helper.trim_end().len() - 1;
+    let legacy = format!("{}}}", &helper[..start]);
+    let offset = legacy_entity_reference_end(source, &legacy)
+        .context("This script already has a declaration named entities.")?;
+    Ok((offset, helper[start..end].into()))
+}
+
+#[cfg(feature = "wasm")]
+fn legacy_entity_reference_end(source: &str, legacy: &str) -> Option<usize> {
+    const MARKER: &str = "__zeph_existing_entities";
+    if source.contains(MARKER) {
+        return None;
+    }
+    let crlf = legacy.replace('\n', "\r\n");
+    for (offset, helper) in source
+        .match_indices(legacy)
+        .chain(source.match_indices(&crlf))
+    {
+        let end = offset + helper.len();
+        let mut marked = source.to_owned();
+        marked.replace_range(offset..end, &format!("mod {MARKER} {{}}"));
+        if syn::parse_file(&marked).is_ok_and(|file| {
+            file.items
+                .iter()
+                .any(|item| matches!(item, syn::Item::Mod(module) if module.ident == MARKER))
+        }) {
+            return Some(end - 1);
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "wasm"))]
+fn legacy_entity_reference_end(_: &str, _: &str) -> Option<usize> {
+    None
+}
+
+#[cfg(feature = "wasm")]
+fn has_generated_entity_properties_module(source: &str, generated: &str) -> bool {
+    const MODULE: &str = "__zeph_existing_entity_properties";
+    let source = source.replace("\r\n", "\n");
+    let generated = generated.trim_end();
+    if source.contains(MODULE) || !source.contains(generated) {
+        return false;
+    }
+    // Mark the exact helper before parsing so nested and commented copies cannot qualify.
+    let marked = source.replace(generated, &format!("mod {MODULE} {{}}"));
+    syn::parse_file(&marked).is_ok_and(|file| {
+        file.items
+            .iter()
+            .any(|item| matches!(item, syn::Item::Mod(module) if module.ident == MODULE))
+    })
+}
+
+#[cfg(not(feature = "wasm"))]
+fn has_generated_entity_properties_module(_: &str, _: &str) -> bool {
+    false
 }
 
 fn entity_hook(properties: &ScriptProperties) -> String {

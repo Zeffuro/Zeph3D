@@ -244,7 +244,8 @@ impl Editor {
             .or_else(super::default_state_directory)
             .context("The editor state directory is unavailable")?;
         let destination = self.assets.rust_plugin_destination(asset)?;
-        self.script_editor.save_crate(&mut self.assets, asset)?;
+        self.script_editor
+            .save_crate(&mut self.assets, &mut self.session, asset)?;
         let job = BuildJob::start(
             root,
             &state,

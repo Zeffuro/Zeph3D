@@ -223,6 +223,8 @@ impl Catalog {
                         crate_name
                     },
                 )
+            } else if id.as_str().starts_with("shader/") {
+                ("WGSL", filename)
             } else {
                 ("Luau", filename)
             };

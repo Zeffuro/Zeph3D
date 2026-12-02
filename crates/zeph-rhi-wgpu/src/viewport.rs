@@ -662,6 +662,8 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };
@@ -748,6 +750,8 @@ mod tests {
             material_uvs: &[],
             draws: &[],
             lighting: None,
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: Some(VisibilityFrame::new(
                 VisibilityView::new(std::array::from_fn(|i| {

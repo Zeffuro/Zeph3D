@@ -12,12 +12,14 @@ pub(in crate::editor) enum AssetSceneAction {
 #[derive(Clone, Copy)]
 pub(super) enum SceneAction {
     Place,
+    PlaceSprite,
     CreateSkinnedScene,
 }
 
 pub(super) struct SceneCreation {
     pub editable: bool,
     pub can_place: bool,
+    pub sprite_placement_disabled: Option<&'static str>,
     pub requested: Option<(usize, SceneAction)>,
 }
 
@@ -31,8 +33,15 @@ impl SceneCreation {
                 if row.is_some() {
                     "Open an editable 3D entity scene to place this asset."
                 } else {
-                    "Select a cooked mesh or animation."
+                    "Select a cooked mesh, animation or texture."
                 },
+            ),
+            SceneAction::PlaceSprite => (
+                self.sprite_placement_disabled.is_none(),
+                "Add Sprite",
+                "Place at the editor camera target. Drag into the viewport to choose a position.",
+                self.sprite_placement_disabled
+                    .unwrap_or("Select a cooked texture."),
             ),
             SceneAction::CreateSkinnedScene => (
                 self.editable,
@@ -84,11 +93,13 @@ impl AssetBrowser {
         })
     }
 
-    fn placeable(&self, number: usize) -> bool {
-        matches!(
-            self.index.files[number].kind,
-            BrowserKind::Mesh | BrowserKind::Animation
-        ) && self.index.movable(number)
+    fn placement_action(&self, number: usize) -> Option<SceneAction> {
+        let action = match self.index.files[number].kind {
+            BrowserKind::Mesh | BrowserKind::Animation => SceneAction::Place,
+            BrowserKind::Texture => SceneAction::PlaceSprite,
+            _ => return None,
+        };
+        self.index.movable(number).then_some(action)
     }
 
     pub(super) fn placement_button(
@@ -97,11 +108,13 @@ impl AssetBrowser {
         number: Option<usize>,
         create: &mut SceneCreation,
     ) {
-        create.button(
-            ui,
-            number.filter(|&row| self.placeable(row)),
-            SceneAction::Place,
-        );
+        if let Some(row) = number
+            && let Some(action) = self.placement_action(row)
+        {
+            create.button(ui, Some(row), action);
+        } else {
+            create.button(ui, None, SceneAction::Place);
+        }
     }
 
     pub(super) fn scene_buttons(
@@ -110,8 +123,8 @@ impl AssetBrowser {
         number: usize,
         create: &mut SceneCreation,
     ) {
-        if self.placeable(number) {
-            create.button(ui, Some(number), SceneAction::Place);
+        if let Some(action) = self.placement_action(number) {
+            create.button(ui, Some(number), action);
         }
         if self.animation_at(number).is_some() {
             create.button(ui, Some(number), SceneAction::CreateSkinnedScene);
@@ -124,7 +137,9 @@ impl AssetBrowser {
         action: SceneAction,
     ) -> Option<AssetSceneAction> {
         match action {
-            SceneAction::Place => self.drag_asset(number).map(AssetSceneAction::Place),
+            SceneAction::Place | SceneAction::PlaceSprite => {
+                self.drag_asset(number).map(AssetSceneAction::Place)
+            }
             SceneAction::CreateSkinnedScene => Some(AssetSceneAction::CreateSkinnedScene),
         }
     }
@@ -154,12 +169,13 @@ impl AssetBrowser {
         {
             response.dnd_set_drag_payload(asset);
         }
-        if self.placeable(number) {
+        let placeable = self.placement_action(number).is_some();
+        if placeable {
             dock_drag::register(&response, || {
-                dock_drag::Payload::Asset(self.drag_asset(number).expect("placeable asset"))
+                dock_drag::Payload::Asset(self.drag_asset(number).expect("valid cooked asset"))
             });
         }
-        if self.placeable(number) || self.animation_at(number).is_some() {
+        if placeable || self.animation_at(number).is_some() {
             response.context_menu(|ui| {
                 self.scene_buttons(ui, number, create);
                 if create.requested.is_some() {

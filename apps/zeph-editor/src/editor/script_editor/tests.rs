@@ -43,18 +43,18 @@ fn rust_module_buffers_keep_identity_and_check_external_edits() -> Result<()> {
 
     fs::write(src.join(&sibling), "pub fn external() {}")?;
     assert!(
-        dock.save(assets, module)
+        dock.save(assets, &mut app.editor.session, module)
             .unwrap_err()
             .to_string()
             .contains("changed on disk")
     );
     assert!(dock.documents[module].text.contains("draft"));
-    dock.apply_file_action(assets, module, FileAction::Reload)?;
+    dock.apply_file_action(assets, &mut app.editor.session, module, FileAction::Reload)?;
     assert_eq!(dock.documents[module].text, "pub fn external() {}");
     dock.documents[module]
         .text
         .push_str("\npub fn accepted() {}");
-    dock.save_crate(assets, &asset)?;
+    dock.save_crate(assets, &mut app.editor.session, &asset)?;
     assert!(!dock.is_dirty());
     assert!(fs::read_to_string(src.join("lib.rs"))?.contains("entry"));
     assert!(fs::read_to_string(src.join(sibling))?.contains("accepted"));
@@ -78,7 +78,7 @@ fn luau_syntax_checks_wait_for_a_pause_per_buffer() -> Result<()> {
     let first_path = scripts.join("first.luau");
     fs::write(&first_path, "return function(")?;
     fs::write(scripts.join("second.luau"), "return 1")?;
-    let app = project(root.path())?;
+    let mut app = project(root.path())?;
     let assets = &app.editor.assets;
     let first = AssetId::parse("script/first")?;
     let second = AssetId::parse("script/second")?;
@@ -131,7 +131,7 @@ fn luau_syntax_checks_wait_for_a_pause_per_buffer() -> Result<()> {
     assert_eq!(first_buffer.syntax_edited_at, None);
 
     first_buffer.defer_syntax(start + Duration::from_millis(1000));
-    editor.apply_file_action(assets, 0, FileAction::Reload)?;
+    editor.apply_file_action(assets, &mut app.editor.session, 0, FileAction::Reload)?;
     assert!(editor.documents[0].syntax_error.is_some());
     assert_eq!(editor.documents[0].syntax_edited_at, None);
     Ok(())
@@ -159,7 +159,7 @@ fn script_search_navigation_preserves_the_dirty_buffer() -> Result<()> {
     let source = egui::Id::new(("luau-source", &open.path, open.revision));
     let ctx = egui::Context::default();
     let _ = ctx.run_ui(Default::default(), |ui| {
-        editor.show(ui, assets, Some(root.path()));
+        editor.show(ui, assets, Some(root.path()), &mut app.editor.session);
     });
     let cursor = egui::TextEdit::load_state(&ctx, source)
         .and_then(|state| state.cursor.char_range())
@@ -363,7 +363,7 @@ fn script_save_preserves_external_edits_and_reloads_after_asset_moves() -> Resul
     fs::write(&path, "return 3")?;
     assert!(
         editor
-            .save_all(&mut app.editor.assets)
+            .save_all(&mut app.editor.assets, &mut app.editor.session)
             .unwrap_err()
             .to_string()
             .contains("changed on disk")
@@ -389,17 +389,22 @@ fn script_save_preserves_external_edits_and_reloads_after_asset_moves() -> Resul
     )?;
     assert!(
         editor
-            .save(&mut app.editor.assets, 0)
+            .save(&mut app.editor.assets, &mut app.editor.session, 0)
             .unwrap_err()
             .to_string()
             .contains("moved on disk")
     );
-    editor.apply_file_action(&app.editor.assets, 0, FileAction::Reload)?;
+    editor.apply_file_action(
+        &app.editor.assets,
+        &mut app.editor.session,
+        0,
+        FileAction::Reload,
+    )?;
     let open = &mut editor.documents[0];
     assert_eq!(open.text, "return 3");
     assert_ne!(open.revision, revision);
     open.text = "return 4".into();
-    editor.save(&mut app.editor.assets, 0)?;
+    editor.save(&mut app.editor.assets, &mut app.editor.session, 0)?;
     assert_eq!(fs::read_to_string(target)?, "return 4");
     assert!(!path.exists());
     assert!(!editor.is_dirty());
@@ -418,11 +423,21 @@ fn closing_a_script_checks_dirty_state_and_keeps_other_buffers() -> Result<()> {
     editor.open(&app.editor.assets, second.clone())?;
     editor.documents[1].text = "return 3".into();
 
-    editor.request_file_action(&app.editor.assets, 1, FileAction::Close);
+    editor.request_file_action(
+        &app.editor.assets,
+        &mut app.editor.session,
+        1,
+        FileAction::Close,
+    );
     assert!(matches!(editor.pending, Some((1, FileAction::Close))));
     assert_eq!(editor.documents.len(), 2);
     editor.pending = None;
-    editor.apply_file_action(&app.editor.assets, 1, FileAction::Close)?;
+    editor.apply_file_action(
+        &app.editor.assets,
+        &mut app.editor.session,
+        1,
+        FileAction::Close,
+    )?;
     assert_eq!(editor.active, Some(0));
     assert_eq!(editor.documents[0].id, first);
     assert_eq!(editor.documents[0].text, "return 2");
@@ -639,7 +654,7 @@ fn script_workspace_lists_unbuilt_rust_and_keeps_toolbar_height_when_switching()
     assert!(row(&luau, "Luau").is_some());
     assert!(row(&luau, "Rust").is_some());
     assert!(row(&luau, "runner").is_some());
-    let toolbar = row(&luau, "Save Script").expect("Luau source toolbar");
+    let toolbar = row(&luau, "Save Source").expect("Luau source toolbar");
     assert_eq!(row(&luau, "New Script…"), Some(toolbar));
     app.editor.script_editor.filter = "rust src/lib.rs".into();
     let filtered = frame(&mut app);
@@ -648,8 +663,62 @@ fn script_workspace_lists_unbuilt_rust_and_keeps_toolbar_height_when_switching()
     assert!(app.editor.assets.plugins().is_empty());
     app.editor.script_editor.open(&app.editor.assets, runner)?;
     let rust = frame(&mut app);
-    assert_eq!(row(&rust, "Save Script"), Some(toolbar));
+    assert_eq!(row(&rust, "Save Source"), Some(toolbar));
     assert_eq!(row(&rust, "Build…"), Some(toolbar));
     assert!(row(&rust, "Build Output").is_some());
+    Ok(())
+}
+
+#[test]
+fn shader_source_tabs_share_buffers_validate_saves_and_recover_external_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut app = project(root.path())?;
+    let ed = &mut app.editor;
+    let first = ed.session.create_project_shader(root.path(), "first")?;
+    let second = ed.session.create_project_shader(root.path(), "second")?;
+    let luau = ed.assets.create_script("neighbor")?;
+    let dock = &mut ed.script_editor;
+    dock.open(&ed.assets, first.clone())?;
+    let original = dock.documents[0].saved.clone();
+    let path = dock.documents[0].path.clone();
+    let invalid = original.replace("return mix(", "return undefined_mix(");
+    assert_ne!(original, invalid);
+    dock.documents[0].text.clone_from(&invalid);
+    dock.open(&ed.assets, second.clone())?;
+    dock.documents[1].text.push_str("\n// second shader");
+    dock.open(&ed.assets, luau)?;
+    dock.documents[2].text.push_str("\n-- unsaved neighbor");
+    dock.open(&ed.assets, first.clone())?;
+    assert_eq!(dock.active, Some(0));
+    assert_eq!(dock.documents.len(), 3);
+    assert!(dock.documents[0].rust_crate_dir().is_none());
+    assert!(dock.save(&mut ed.assets, &mut ed.session, 0).is_err());
+    assert!(
+        dock.documents[0]
+            .save_error
+            .as_deref()
+            .unwrap()
+            .contains("undefined_mix")
+    );
+    assert_eq!(fs::read_to_string(&path)?, original);
+    assert_eq!(dock.documents[0].text, invalid);
+    assert!(dock.documents[1].is_dirty() && dock.documents[2].is_dirty());
+    dock.documents[0].text = format!("{original}\n// revised");
+    dock.save(&mut ed.assets, &mut ed.session, 0)?;
+    assert_eq!(fs::read_to_string(&path)?, dock.documents[0].text);
+    assert!(dock.shader_changed && dock.documents[0].save_error.is_none());
+    fs::write(&path, "broken external source")?;
+    dock.documents[0].text.push_str("\n// new draft");
+    assert!(dock.save(&mut ed.assets, &mut ed.session, 0).is_err());
+    assert_eq!(fs::read_to_string(&path)?, "broken external source");
+    dock.apply_file_action(&ed.assets, &mut ed.session, 0, FileAction::Reload)?;
+    assert_eq!(dock.documents[0].text, "broken external source");
+    assert!(dock.documents[0].save_error.is_some());
+    dock.documents[0].text = original;
+    dock.save_all(&mut ed.assets, &mut ed.session)?;
+    assert!(!dock.is_dirty());
+    let mut fresh = ScriptEditor::default();
+    fresh.open(&ed.assets, second)?;
+    assert!(fresh.documents[0].text.ends_with("// second shader"));
     Ok(())
 }

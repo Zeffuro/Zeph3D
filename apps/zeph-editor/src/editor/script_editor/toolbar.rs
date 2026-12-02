@@ -13,10 +13,11 @@ impl Editor {
             ui,
             &[
                 "New Script…",
-                "Save Script",
+                "Save Source",
                 "File",
                 "Save All",
                 "Insert…",
+                "Personal snippets…",
                 "Go to Line…",
                 "API Reference",
                 "Enable Luau Tools",
@@ -31,7 +32,7 @@ impl Editor {
             ],
         ) <= button_space;
         let compact =
-            command_width(ui, &["New Script…", "Save Script", "File", "Build…"]) > button_space;
+            command_width(ui, &["New Script…", "Save Source", "File", "Build…"]) > button_space;
 
         self.prepare_script_tools(ui.ctx());
         ui.horizontal(|ui| {
@@ -39,13 +40,21 @@ impl Editor {
             self.script_editor.sidebar_button(ui);
             self.new_script_menu(ui);
             if !compact {
-                self.script_editor.save_current_button(ui, &mut self.assets);
+                self.script_editor
+                    .save_current_button(ui, &mut self.assets, &mut self.session);
             }
             ui.menu_button("File", |ui| {
-                if compact && self.script_editor.save_current_button(ui, &mut self.assets) {
+                if compact
+                    && self.script_editor.save_current_button(
+                        ui,
+                        &mut self.assets,
+                        &mut self.session,
+                    )
+                {
                     ui.close();
                 }
-                self.script_editor.file_commands(ui, &self.assets);
+                self.script_editor
+                    .file_commands(ui, &self.assets, &mut self.session);
                 if !expanded {
                     self.script_toolbar_actions(ui, true);
                 }
@@ -96,7 +105,7 @@ impl Editor {
     fn active_rust_asset(&self) -> Option<zeph_asset::AssetId> {
         let dock = &self.script_editor;
         let open = &dock.documents[dock.active?];
-        (!open.is_luau()).then(|| open.id.clone())
+        (Kind::of(&open.id) == Kind::Rust).then(|| open.id.clone())
     }
 
     fn script_toolbar_actions(&mut self, ui: &mut egui::Ui, in_menu: bool) {
@@ -105,7 +114,7 @@ impl Editor {
             .add_enabled(dock.is_dirty(), egui::Button::new("Save All"))
             .clicked()
         {
-            if let Err(error) = dock.save_all(&mut self.assets) {
+            if let Err(error) = dock.save_all(&mut self.assets, &mut self.session) {
                 dock.error = Some(format!("Save All: {error:#}"));
             }
             close_menu(ui, in_menu);
@@ -126,15 +135,27 @@ impl Editor {
                 close_menu(ui, in_menu);
             }
             if ui.button("Go to Line…").on_hover_text("Ctrl+G").clicked() {
-                let language = if open.is_luau() {
-                    &mut dock.language
-                } else {
-                    &mut dock.rust_language
+                let language = match Kind::of(&open.id) {
+                    Kind::Luau => &mut dock.language,
+                    Kind::Rust => &mut dock.rust_language,
+                    Kind::Wgsl => &mut dock.shader_language,
                 };
                 language.open_go_to_line(open.revision);
                 close_menu(ui, in_menu);
             }
         }
+        if ui
+            .add_enabled(
+                dock.active.is_some(),
+                egui::Button::new("Personal snippets…"),
+            )
+            .on_hover_text("Save selected code or insert from your personal library.")
+            .clicked()
+        {
+            dock.open_personal_snippets(ui.ctx());
+            close_menu(ui, in_menu);
+        }
+        let open = dock.active.map(|index| &dock.documents[index]);
         if ui
             .button("API Reference")
             .on_hover_text("Look up the symbol under the caret with Ctrl+F1.")
@@ -217,28 +238,41 @@ impl ScriptEditor {
         }
     }
 
-    pub(super) fn save_current(&mut self, assets: &mut AssetBrowser, index: usize) {
-        if let Err(error) = self.save(assets, index) {
-            self.error = Some(format!("Save {}: {error:#}", self.documents[index].title()));
-        }
+    pub(super) fn save_current(
+        &mut self,
+        assets: &mut AssetBrowser,
+        session: &mut super::EditSession,
+        index: usize,
+    ) {
+        let _ = self.save(assets, session, index);
     }
 
-    fn save_current_button(&mut self, ui: &mut egui::Ui, assets: &mut AssetBrowser) -> bool {
+    fn save_current_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        assets: &mut AssetBrowser,
+        session: &mut super::EditSession,
+    ) -> bool {
         let dirty = self
             .active
             .is_some_and(|index| self.documents[index].is_dirty());
         if ui
-            .add_enabled(dirty, egui::Button::new("Save Script"))
+            .add_enabled(dirty, egui::Button::new("Save Source"))
             .clicked()
             && let Some(index) = self.active
         {
-            self.save_current(assets, index);
+            self.save_current(assets, session, index);
             return true;
         }
         false
     }
 
-    fn file_commands(&mut self, ui: &mut egui::Ui, assets: &AssetBrowser) {
+    fn file_commands(
+        &mut self,
+        ui: &mut egui::Ui,
+        assets: &AssetBrowser,
+        session: &mut super::EditSession,
+    ) {
         let active = self.active;
         for (label, action) in [
             ("Reload from Disk", FileAction::Reload),
@@ -249,7 +283,7 @@ impl ScriptEditor {
                 .clicked()
                 && let Some(index) = active
             {
-                self.request_file_action(assets, index, action);
+                self.request_file_action(assets, session, index, action);
                 ui.close();
             }
         }
@@ -262,7 +296,7 @@ impl ScriptDocument {
         if self.is_luau() {
             cfg!(feature = "luau")
         } else {
-            cfg!(feature = "wasm") && self.module.is_none()
+            Kind::of(&self.id) == Kind::Rust && cfg!(feature = "wasm") && self.module.is_none()
         }
     }
 }

@@ -62,6 +62,7 @@ pub struct LightingUniforms {
     pub local_shadows: LocalShadowUniform,
     pub sky_matrix: [[f32; 4]; 4],
     pub environment_irradiance: [[f32; 4]; 9],
+    pub grade_ranges: [[f32; 4]; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -129,7 +130,9 @@ impl GradeUniform {
                 .chain(&self.contrast_saturation[..2])
                 .all(|value| (0.0..=2.0).contains(value))
                 && matches!(self.gain[3], 0.0 | 1.0)
-                && self.contrast_saturation[2..] == [0.0; 2],
+                && self.contrast_saturation[2..]
+                    .iter()
+                    .all(|n| (-1.0..=1.0).contains(n)),
             "invalid HDR color grade uniforms"
         );
         Ok(())
@@ -365,6 +368,14 @@ impl LightingFrame<'_> {
             "invalid HDR bloom uniforms"
         );
         u.grade.validate()?;
+        ensure!(
+            u.grade_ranges
+                .iter()
+                .all(|range| range[..3].iter().all(|n| (-1.0..=0.0).contains(n))
+                    && (0.0..=1.0).contains(&range[3]))
+                && 1.0 - u.grade_ranges[0][3] - u.grade_ranges[1][3] >= 0.00099,
+            "invalid tonal range color filters or levels"
+        );
         u.ao.validate()?;
         u.height_fog.validate()?;
         u.shadow_cascades.validate(&u.light_matrix)?;
@@ -573,7 +584,8 @@ mod tests {
             std::mem::offset_of!(LightingUniforms, environment_irradiance),
             1552
         );
-        assert_eq!(size_of::<LightingUniforms>(), 1696);
+        assert_eq!(std::mem::offset_of!(LightingUniforms, grade_ranges), 1696);
+        assert_eq!(size_of::<LightingUniforms>(), 1744);
 
         let spot = LocalLightUniform {
             position_range: [1.0, 0.0, 0.0, 2.0],
@@ -713,7 +725,7 @@ mod tests {
                 ..grade
             },
             GradeUniform {
-                contrast_saturation: [1.0, 0.0, 0.0, 1.0],
+                contrast_saturation: [1.0, 0.0, 0.0, 1.01],
                 ..grade
             },
         ] {

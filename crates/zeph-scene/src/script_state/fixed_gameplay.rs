@@ -1,0 +1,157 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, ensure};
+use glam::Vec3;
+use zeph_ecs::{Component, EntityId};
+use zeph_gameplay::GameplayValue;
+use zeph_input::PlayerActions;
+use zeph_schedule::{Access, SystemContext, SystemError};
+
+use super::{Runtime, ScriptState};
+use crate::Pose;
+
+struct Observer<T> {
+    state: T,
+    input: PlayerActions,
+    effects: FixedGameplayEffects,
+}
+
+type Sample<T> = fn(&mut T, f32, &PlayerActions, &BTreeMap<String, GameplayValue>);
+type Drive<T> =
+    fn(&mut T, f32, &PlayerActions, &BTreeMap<String, GameplayValue>, &mut FixedGameplayEffects);
+
+#[derive(Default)]
+pub struct FixedGameplayEffects {
+    writes: Vec<(String, GameplayValue)>,
+    translations: Vec<(EntityId, Vec3)>,
+}
+
+impl FixedGameplayEffects {
+    pub fn set_value(&mut self, name: &str, value: GameplayValue) {
+        self.writes.push((name.to_owned(), value));
+    }
+
+    pub fn set_translation(&mut self, entity: EntityId, translation: Vec3) {
+        self.translations.push((entity, translation));
+    }
+
+    fn apply(&mut self, context: &mut SystemContext<'_>) -> Result<()> {
+        if !self.writes.is_empty() {
+            let mut state = context.resources.get_mut::<ScriptState>()?;
+            for (name, value) in &self.writes {
+                let current = state
+                    .values
+                    .get(name)
+                    .with_context(|| format!("undeclared gameplay variable {name:?}"))?;
+                ensure!(
+                    value.is_valid() && value.type_label() == current.type_label(),
+                    "incompatible fixed gameplay value for {name:?}"
+                );
+            }
+            for (name, value) in self.writes.drain(..) {
+                *state
+                    .values
+                    .get_mut(&name)
+                    .expect("validated gameplay variable") = value;
+            }
+        }
+        for (entity, translation) in self.translations.drain(..) {
+            context
+                .components
+                .get_mut::<Pose>(entity)?
+                .set_fixed_translation(translation)?;
+        }
+        Ok(())
+    }
+}
+
+impl Runtime {
+    fn insert_fixed_gameplay<T: Component>(&mut self, state: T) {
+        self.ensure_script_state();
+        self.resources.insert(Observer {
+            state,
+            input: PlayerActions::default(),
+            effects: FixedGameplayEffects::default(),
+        });
+    }
+
+    pub fn track_fixed_gameplay<T: Component>(
+        &mut self,
+        name: &'static str,
+        state: T,
+        sample: Sample<T>,
+    ) {
+        self.insert_fixed_gameplay(state);
+        self.add_fixed_system(
+            name,
+            Access::new()
+                .read_resource::<ScriptState>()
+                .write_resource::<Observer<T>>(),
+            move |context| {
+                let dt = context.time().delta_seconds as f32;
+                context
+                    .resources
+                    .with_read_write::<ScriptState, Observer<T>, _>(|values, observer| {
+                        let input = std::mem::take(&mut observer.input);
+                        sample(&mut observer.state, dt, &input, &values.values);
+                    })
+            },
+        );
+    }
+
+    pub fn drive_fixed_gameplay<T: Component>(
+        &mut self,
+        name: &'static str,
+        state: T,
+        drive: Drive<T>,
+    ) {
+        self.insert_fixed_gameplay(state);
+        self.add_fixed_system(
+            name,
+            Access::new()
+                .write::<Pose>()
+                .write_resource::<ScriptState>()
+                .write_resource::<Observer<T>>(),
+            move |context| {
+                let dt = context.time().delta_seconds as f32;
+                let mut effects = context
+                    .resources
+                    .with_read_write::<ScriptState, Observer<T>, _>(|values, observer| {
+                        let input = std::mem::take(&mut observer.input);
+                        let mut effects = std::mem::take(&mut observer.effects);
+                        drive(
+                            &mut observer.state,
+                            dt,
+                            &input,
+                            &values.values,
+                            &mut effects,
+                        );
+                        effects
+                    })?;
+                effects
+                    .apply(context)
+                    .map_err(|error| SystemError::Execution(error.into_boxed_dyn_error()))?;
+                context.resources.get_mut::<Observer<T>>()?.effects = effects;
+                Ok(())
+            },
+        );
+    }
+
+    pub fn set_fixed_gameplay_input<T: Component>(&mut self, input: &PlayerActions) {
+        if let Some(mut observer) = self.resources.get_mut::<Observer<T>>() {
+            observer.input.clone_from(input);
+        }
+    }
+
+    pub fn read_fixed_gameplay<T: Component, R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        self.resources
+            .get::<Observer<T>>()
+            .map(|observer| read(&observer.state))
+    }
+
+    pub fn update_fixed_gameplay<T: Component>(&mut self, update: impl FnOnce(&mut T)) {
+        if let Some(mut observer) = self.resources.get_mut::<Observer<T>>() {
+            update(&mut observer.state);
+        }
+    }
+}

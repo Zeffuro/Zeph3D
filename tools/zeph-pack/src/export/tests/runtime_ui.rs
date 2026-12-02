@@ -24,6 +24,84 @@ const CHECKER: &[u8] =
 const UI_PATH: &str = "assets/ui/workshop.json";
 
 #[test]
+fn button_sound_edit_and_relocated_package_keep_typed_wav_dependencies() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.project.join(MANIFEST), PROJECT)?;
+    fixture.write_asset("texture/canvas-font", FONT)?;
+    fs::create_dir_all(fixture.project.join("assets/ui"))?;
+    fs::create_dir_all(fixture.project.join("assets/audio"))?;
+    fs::write(
+        fixture.project.join(UI_PATH),
+        br#"{
+          "schema_version": 2, "startup_layer": "pause",
+          "button_appearances": {"menu": {}},
+          "nodes": [{"id":1,"layer":"pause","kind":{"type":"button","intent":"resume"},"button_appearance":"menu"}]
+        }"#,
+    )?;
+    let mut session = EditSession::load(&fixture.project)?;
+    let doc = AssetId::parse("ui/workshop")?;
+    let cue = AssetId::parse("audio/press")?;
+    let mut sounds = session
+        .project()
+        .runtime_ui(&doc)
+        .unwrap()
+        .button_appearances["menu"]
+        .sounds
+        .clone();
+    sounds.hover = Some(cue.clone());
+    sounds.activate = Some(cue.clone());
+    let change = || EditCommand::EditRuntimeUi {
+        document: doc.clone(),
+        operation: RuntimeUiEdit::SetButtonSounds {
+            name: "menu".into(),
+            sounds: Box::new(sounds.clone()),
+        },
+    };
+    assert!(format!("{:#}", session.execute(change()).unwrap_err()).contains("audio/press"));
+    let wav = b"RIFF(\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xac\0\0\x10\xb1\x02\0\x04\0\x10\0data\x04\0\0\0\x10\x02\x01\x12";
+    let source = fixture.project.join("assets/audio/press.wav");
+    fs::write(&source, wav)?;
+    fs::write(fixture.project.join("assets/audio/unreferenced.wav"), wav)?;
+    session.execute(change())?;
+    assert!(session.project().button_sound_path(&cue).is_some());
+    session.execute(EditCommand::Undo {})?;
+    assert!(session.project().button_sound_asset_ids().next().is_none());
+    session.execute(EditCommand::Redo {})?;
+    let manifest = fixture.project.join("edited.json");
+    fs::write(&manifest, session.manifest_json()?)?;
+
+    fs::write(&source, b"wrong format")?;
+    let error = pack(&fixture.player, &manifest, &fixture.output).unwrap_err();
+    assert!(format!("{error:#}").contains("audio/press"), "{error:#}");
+    fixture.assert_absent()?;
+    fs::write(source, wav)?;
+    pack(&fixture.player, &manifest, &fixture.output)?;
+    let relocated = fixture.root.path().join("moved package");
+    fs::rename(&fixture.output, &relocated)?;
+    fs::rename(&fixture.project, fixture.root.path().join("moved source"))?;
+    assert_eq!(names(&relocated.join("assets/audio"))?, ["press.wav"]);
+    assert_eq!(fs::read(relocated.join("assets/audio/press.wav"))?, wav);
+    let project = Project::load(&relocated)?;
+    assert_eq!(
+        project.runtime_ui(&doc).unwrap().button_appearances["menu"]
+            .sounds
+            .activate
+            .as_ref(),
+        Some(&cue)
+    );
+    assert_eq!(
+        project.button_sound_path(&cue),
+        Some(
+            relocated
+                .join("assets/audio/press.wav")
+                .canonicalize()?
+                .as_path()
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn exports_shared_runtime_ui_document_and_font_once() -> Result<()> {
     let fixture = Fixture::new()?;
     fs::write(fixture.project.join(MANIFEST), PROJECT)?;

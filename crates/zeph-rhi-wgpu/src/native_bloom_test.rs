@@ -90,6 +90,8 @@ fn native_perspective_ao_is_invariant_to_clip_scaling() -> Result<()> {
                 ..bytemuck::Zeroable::zeroed()
             },
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };
@@ -154,6 +156,7 @@ fn check_bloom(target: &mut WgpuOffscreen) -> Result<()> {
         local_shadows: Default::default(),
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
+        grade_ranges: Default::default(),
     };
     let frame = |uniforms| Frame {
         clear: [0.0, 0.0, 0.0, 1.0],
@@ -167,6 +170,8 @@ fn check_bloom(target: &mut WgpuOffscreen) -> Result<()> {
             vertices: &vertices,
             uniforms,
         }),
+        project_surfaces: &[],
+        terrain: None,
         radiance_2d: None,
         visibility: None,
     };

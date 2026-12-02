@@ -34,6 +34,7 @@ pub(in crate::editor) struct Controller {
     setup_error: Option<Arc<str>>,
     muted: bool,
     suspended: bool,
+    has_cues: bool,
 }
 
 impl Controller {
@@ -42,19 +43,39 @@ impl Controller {
             self.setup_error = Some(format!("Missing audio asset {}", audio.asset()).into());
             return;
         };
-        if self.worker.is_none() {
-            match Worker::spawn(Mode::DefaultDevice) {
-                Ok(worker) => self.worker = Some(worker),
-                Err(error) => {
-                    self.setup_error = Some(format!("Start audio worker: {error}").into());
-                    return;
-                }
-            }
+        if self.worker().is_none() {
+            return;
         }
         self.clip = Some(Arc::new(Clip {
             session,
             path: path.to_owned(),
         }));
+    }
+
+    fn worker(&mut self) -> Option<&Worker> {
+        if self.worker.is_none() {
+            match Worker::spawn(Mode::DefaultDevice) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => {
+                    self.setup_error = Some(format!("Start audio worker: {error}").into());
+                }
+            }
+        }
+        self.worker.as_ref()
+    }
+
+    pub(super) fn collect_cues(&mut self, project: &Project, menu: &mut zeph_ui::menu::Menu) {
+        let muted = self.muted;
+        let suspended = self.suspended;
+        for id in menu.drain_button_sounds() {
+            if self.has_cues
+                && !suspended
+                && let Some(path) = project.button_sound_path(&id)
+                && let Some(worker) = self.worker()
+            {
+                worker.cue(path.to_owned(), muted);
+            }
+        }
     }
 
     pub(super) fn sync(&mut self, audio: &SceneAudio, tick: u32, playing: bool) {
@@ -79,11 +100,20 @@ impl Controller {
     }
 
     pub(super) fn clear(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.submit(None);
+        }
+        self.clip = None;
+        self.new_scene(false);
+    }
+
+    pub(super) fn new_scene(&mut self, has_cues: bool) {
         if self.clip.take().is_some()
             && let Some(worker) = &self.worker
         {
-            worker.submit(None);
+            worker.retire_stream();
         }
+        self.has_cues = has_cues;
         self.last = None;
         self.setup_error = None;
     }
@@ -97,6 +127,9 @@ impl Controller {
             return Some(Arc::clone(error));
         }
         let (report, _) = self.worker.as_ref()?.report();
+        if self.has_cues && report.cue_error.is_some() {
+            return report.cue_error;
+        }
         Arc::ptr_eq(self.clip.as_ref()?, report.clip.as_ref()?)
             .then_some(report.error)
             .flatten()
@@ -129,6 +162,8 @@ impl Controller {
             "stopping"
         } else if audio.is_some() && !native {
             "headless"
+        } else if self.has_cues {
+            "button_sounds"
         } else if play_active {
             "silent"
         } else {
@@ -140,13 +175,16 @@ impl Controller {
             "pending": pending,
             "muted": self.muted,
             "asset": audio.map(SceneAudio::asset),
-            "backend": report.backend.as_deref().filter(|_| current),
+            "backend": report.backend.as_deref().filter(|_| current || self.has_cues),
             "tick": report.tick.filter(|_| current),
             "position": params.map(|params| params.position),
             "gain": params.map(|params| params.gain),
-            "device_frames": if current { report.device_frames } else { 0 },
-            "mixed_frames": if current { report.mixed_frames } else { 0 },
-            "realtime_allocation_attempts": if current { report.allocations } else { 0 },
+            "device_frames": if current || self.has_cues { report.device_frames } else { 0 },
+            "mixed_frames": if current || self.has_cues { report.mixed_frames } else { 0 },
+            "realtime_allocation_attempts": if current || self.has_cues { report.allocations } else { 0 },
+            "button_cues": report.button_cues,
+            "button_sound_active": report.button_active,
+            "button_sound_error": report.cue_error.as_deref().filter(|_| self.has_cues),
             "error": self.setup_error.as_deref().or_else(|| report.error.as_deref().filter(|_| current)),
         })
     }
@@ -172,6 +210,9 @@ impl Editor {
 
     pub(in crate::editor) fn set_play_audio_muted(&mut self, muted: bool) {
         self.play.audio.muted = muted;
+        if let Some(worker) = &self.play.audio.worker {
+            worker.mute(muted);
+        }
         self.sync_play_audio();
     }
 
@@ -196,7 +237,7 @@ impl Editor {
     }
 
     pub(in crate::editor) fn play_audio_toolbar(&mut self, ui: &mut eframe::egui::Ui) {
-        if self.active_play_audio().is_none() {
+        if self.active_play_audio().is_none() && !self.play.audio.has_cues {
             return;
         }
         let label = if self.play_audio_muted() {

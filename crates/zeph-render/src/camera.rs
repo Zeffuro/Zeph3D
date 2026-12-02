@@ -1,13 +1,15 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use anyhow::{Context, Result, ensure};
-use glam::{DVec3, Mat4, Quat, Vec3, Vec4};
+use glam::{DVec3, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use zeph_rhi::Extent;
 
 use crate::{
-    EntityVisual, Geometry, Project, Projection, Scene, ViewStyle, geometry, materials,
+    CollisionLayer, EntityVisual, Geometry, Project, Projection, Scene, SpriteFacing, ViewStyle,
+    geometry, materials,
     skinned::{SkinSample, SkinnedGeometry},
+    sprite_facing::world_xy_scale,
 };
 
 mod arm;
@@ -16,8 +18,10 @@ mod path;
 #[cfg(test)]
 mod tests;
 mod views;
-pub(crate) use arm::{ObstacleBox, SceneObstacles, sweep_boxes};
-pub use follow::{CameraFollow, CameraFollowCollision, CameraOffsetSpace};
+pub(crate) use arm::{
+    CameraBlockers, ObstacleBox, ObstacleShape, SceneObstacles, TerrainProbeCache, sweep_obstacles,
+};
+pub use follow::{CameraCollisionSource, CameraFollow, CameraFollowCollision, CameraOffsetSpace};
 pub(crate) use follow::{FollowSample, RigidPose};
 pub use path::{CameraInterpolation, CameraKey, CameraPath};
 pub use views::CameraMotion;
@@ -82,7 +86,14 @@ pub struct EditorCamera {
 
 impl EditorCamera {
     pub fn for_scene(scene: &Scene) -> Self {
-        if let Some(camera) = scene.play_camera() {
+        Self::for_scene_with_layers(scene, &[])
+    }
+
+    pub fn for_scene_with_layers(scene: &Scene, layers: &[CollisionLayer]) -> Self {
+        if let Some(camera) = scene
+            .play_camera_view()
+            .and_then(|view| view.authored_camera_with_layers(scene, layers).ok())
+        {
             return camera;
         }
         let camera = Camera::for_scene(scene);
@@ -155,7 +166,7 @@ impl EditorCamera {
     pub fn projection(self) -> EditorProjection {
         match self.camera.projection {
             Projection::Perspective => EditorProjection::Perspective,
-            Projection::Isometric => EditorProjection::Orthographic,
+            Projection::Isometric | Projection::Orthographic => EditorProjection::Orthographic,
         }
     }
 
@@ -248,6 +259,11 @@ impl EditorCamera {
         self.update(next)
     }
 
+    pub fn center_on_origin(&mut self) {
+        self.target = Vec3::ZERO;
+        self.camera.mount = None;
+    }
+
     pub fn set_axis_view(&mut self, view: EditorAxisView) {
         (self.camera.yaw, self.camera.pitch) = view.angles();
         self.camera.mount = None;
@@ -271,8 +287,32 @@ impl EditorCamera {
         ids: &[String],
         extent: Extent,
     ) -> Result<()> {
+        self.frame_bounds(selection_bounds(project, scene, ids)?, extent)
+    }
+
+    pub fn frame_terrain(
+        &mut self,
+        terrain: &crate::TerrainSettings,
+        extent: Extent,
+    ) -> Result<()> {
+        terrain.validate_geometry()?;
+        let (min, max) = terrain.bounds();
+        let mut next = *self;
+        next.camera.pitch = next.camera.pitch.min(-0.65);
+        next.camera.roll = 0.0;
+        next.frame_bounds(
+            Bounds {
+                min: min.as_dvec3(),
+                max: max.as_dvec3(),
+            },
+            extent,
+        )?;
+        *self = next;
+        Ok(())
+    }
+
+    fn frame_bounds(&mut self, bounds: Bounds, extent: Extent) -> Result<()> {
         let (tan_x, tan_y) = self.camera.tangents(extent)?;
-        let bounds = selection_bounds(project, scene, ids)?;
         let mut next = *self;
         next.camera.mount = None;
         next.target = ((bounds.min + bounds.max) * 0.5).as_vec3();
@@ -407,7 +447,7 @@ impl Camera {
     pub(super) fn for_scene(scene: &Scene) -> Self {
         let projection = scene.projection;
         let (yaw, pitch) = match projection {
-            Projection::Perspective => (0.0, 0.0),
+            Projection::Perspective | Projection::Orthographic => (0.0, 0.0),
             Projection::Isometric => (FRAC_PI_4, -(1.0 / 3.0_f32.sqrt()).asin()),
         };
         let mut camera = Self {
@@ -422,6 +462,9 @@ impl Camera {
             orthographic_height: None,
             mount: None,
         };
+        if projection == Projection::Orthographic {
+            return camera;
+        }
         match scene.geometry {
             Geometry::Entities(ref entities) if let Some(duel) = &entities.duel => {
                 camera.distance = duel.stage_half_width() * 1.8;
@@ -616,7 +659,7 @@ impl Camera {
         };
         // Form the lens directly when the half FOV would round too close to pi / 2.
         let narrow = stable_narrow_aspect && aspect < 0.01;
-        let orthographic = self.projection == Projection::Isometric;
+        let orthographic = self.projection != Projection::Perspective;
         let projection = match self.projection {
             Projection::Perspective if narrow => Mat4::from_cols(
                 Vec4::new((tan_half_fov * aspect).recip(), 0.0, 0.0, 0.0),
@@ -625,7 +668,7 @@ impl Camera {
                 Vec4::new(0.0, 0.0, NEAR, 0.0),
             ),
             Projection::Perspective => Mat4::perspective_infinite_reverse_rh(fov, aspect, NEAR),
-            Projection::Isometric => {
+            Projection::Isometric | Projection::Orthographic => {
                 let tangent = if narrow {
                     tan_half_fov
                 } else {
@@ -647,6 +690,13 @@ impl Camera {
             clip: projection * view,
             eye: if orthographic { offset } else { eye },
             view_depth: -view.row(2),
+            level_back: if self.mount.is_some() {
+                horizontal_unit(back)
+                    .unwrap_or_else(|| (orientation * Vec3::X).cross(Vec3::Y).normalize())
+            } else {
+                let (sine, cosine) = self.yaw.sin_cos();
+                Vec3::new(sine, 0.0, cosine)
+            },
             style,
             orthographic,
         }
@@ -670,6 +720,12 @@ impl Camera {
         self.orthographic_height
             .map_or(self.distance * tangent, |height| height * 0.5)
     }
+}
+
+pub(super) fn horizontal_unit(direction: Vec3) -> Option<Vec3> {
+    const POLE_TOLERANCE: f32 = 4.0 * f32::EPSILON;
+    let flat = direction.with_y(0.0);
+    (flat.length_squared() > POLE_TOLERANCE * POLE_TOLERANCE).then(|| flat.normalize())
 }
 
 struct Bounds {
@@ -708,6 +764,22 @@ fn selection_bounds(project: &Project, scene: usize, ids: &[String]) -> Result<B
             EntityVisual::Cube => {
                 for position in geometry::CUBE_CORNERS {
                     bounds.include(world, Vec3::from_array(position))?;
+                }
+            }
+            EntityVisual::Sprite { size, facing, .. } if !facing.is_fixed() => {
+                let center = world.w_axis.truncate();
+                let half_size = Vec2::from_array(*size) * world_xy_scale(world) * 0.5;
+                let half_bounds = if *facing == SpriteFacing::FaceCameraUpright {
+                    Vec3::new(half_size.x, half_size.y, half_size.x)
+                } else {
+                    Vec3::splat(half_size.length())
+                };
+                bounds.include(Mat4::IDENTITY, center - half_bounds)?;
+                bounds.include(Mat4::IDENTITY, center + half_bounds)?;
+            }
+            EntityVisual::Sprite { size, .. } => {
+                for [x, y] in [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]] {
+                    bounds.include(world, Vec3::new(x * size[0] * 0.5, y * size[1] * 0.5, 0.0))?;
                 }
             }
             EntityVisual::Mesh { asset, .. } => {

@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "title": "Harbor Ink",
+  "default_scene": "ink-study",
+  "materials": {
+    "glaze": {
+      "version": 1,
+      "base_color": [0.2, 0.63, 0.76],
+      "roughness": 0.79
+    }
+  },
+  "scenes": [
+    {
+      "id": "ink-study",
+      "title": "Harbor Ink Study",
+      "projection": "orthographic",
+      "background": [0.085, 0.11, 0.16],
+      "cameras": {
+        "play": "study",
+        "views": [
+          {
+            "id": "study",
+            "name": "Ink Study",
+            "pose": {
+              "target": [0, 0, 0],
+              "yaw": 0,
+              "pitch": 0,
+              "distance": 8,
+              "projection": "orthographic",
+              "orthographic_depth": 0,
+              "orthographic_height": 5.2
+            }
+          }
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "glazed-block",
+            "name": "Glazed block · mesh",
+            "transform": {
+              "translation": [-2.0, 0, 0],
+              "rotation_degrees": [22, -27, -8],
+              "scale": [0.88, 0.88, 0.88]
+            },
+            "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "glaze" },
+            "components": [
+              { "type": "zeph/project-shader", "version": 1, "fields": { "shader": "shader/harbor-ink" } }
+            ]
+          },
+          {
+            "id": "harbor-mark",
+            "name": "Harbor mark · Sprite",
+            "transform": { "translation": [2.0, 0, 0] },
+            "visual": { "type": "sprite", "texture": "texture/landing-stencil", "size": [2.75, 2.75] },
+            "components": [
+              { "type": "zeph/project-shader", "version": 1, "fields": { "shader": "shader/harbor-ink", "parameters": { "threshold": 0.40 } } }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "ink-stamp",
+      "title": "Harbor Stamp · 2D",
+      "projection": "orthographic",
+      "background": [0.085, 0.11, 0.16],
+      "cameras": {
+        "play": "stamp",
+        "views": [
+          {
+            "id": "stamp",
+            "name": "Stamp",
+            "pose": {
+              "target": [0, 0, 0],
+              "yaw": 0,
+              "pitch": 0,
+              "distance": 8,
+              "projection": "orthographic",
+              "orthographic_depth": 0,
+              "orthographic_height": 5.2
+            }
+          }
+        ]
+      },
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          {
+            "id": "stamp",
+            "name": "Stencil Sprite",
+            "visual": { "type": "sprite", "texture": "texture/landing-stencil", "size": [3.8, 3.8] },
+            "components": [
+              { "type": "zeph/project-shader", "version": 1, "fields": { "shader": "shader/harbor-ink", "parameters": { "threshold": 0.40 } } }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

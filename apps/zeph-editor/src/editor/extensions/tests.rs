@@ -2,6 +2,57 @@ use super::*;
 use crate::editor::{layout::Panel, workspace::EditorApp};
 
 #[test]
+fn asset_review_action_rescans_without_editing_and_respects_package_activation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let package = root.path().join("asset-review.zephextension.json");
+    std::fs::write(
+        &package,
+        include_bytes!("../../../../../projects/showcase/source/asset-review.zephextension.json"),
+    )?;
+    let session = EditSession::read_manifest(
+        &br#"{
+            "version":1,"title":"Asset review","default_scene":"room",
+            "scenes":[{"id":"room","title":"Room","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[]}}]
+        }"#[..],
+    )?;
+    let mut editor = Editor::from_session(session, root.path(), None);
+    let original = editor.session.manifest_json()?;
+    let command = "asset-review/scan-sources";
+    let panel = PanelId::new("asset-review/sources").unwrap();
+    editor.install_extension_package(&package)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while editor.assets.is_busy() {
+        editor.assets.poll();
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "Asset index scan timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    editor.invoke_action(command, None)?;
+    assert!(editor.assets.is_busy());
+    assert_eq!(
+        editor.extensions.take_panel_focus(),
+        Some(Panel::Plugin(panel))
+    );
+    assert!(editor.invoke_action(command, None).is_err());
+    assert_eq!(editor.session.manifest_json()?, original);
+    assert!(!editor.session.can_undo());
+    assert!(!root.path().join("assets/plugin").exists());
+
+    editor.extensions.panel_focus = Some((panel, Panel::Assets));
+    editor.set_extension_enabled("asset-review", false)?;
+    assert_eq!(editor.extensions.take_panel_focus(), None);
+    assert!(editor.invoke_action(command, None).is_err());
+    assert!(editor.extensions.packages.dock(panel).is_none());
+    editor.set_extension_enabled("asset-review", true)?;
+    assert!(editor.extensions.packages.dock(panel).is_some());
+    assert_eq!(editor.session.manifest_json()?, original);
+    Ok(())
+}
+
+#[test]
 fn plugin_named_tab_and_shared_tools_open_and_disable_independently_of_builtins() -> Result<()> {
     let root = tempfile::tempdir()?;
     let session = EditSession::read_manifest(

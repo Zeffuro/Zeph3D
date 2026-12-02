@@ -152,6 +152,14 @@ impl Profiler {
                                 crate::editor::theme::accent(ui)
                             };
                             ui.colored_label(tint, level_name(log.level));
+                            if log.occurrences > 1 {
+                                ui.label(
+                                    egui::RichText::new(format!("×{}", log.occurrences))
+                                        .color(tint)
+                                        .strong(),
+                                )
+                                .on_hover_text(format!("{} occurrences", log.occurrences));
+                            }
                             let message_ui = MessageUi {
                                 start: console.start,
                                 log,
@@ -310,11 +318,14 @@ fn level_name(level: LogLevel) -> &'static str {
 
 fn entry(start: Instant, log: &Log, timestamps: ConsoleTimestamps) -> String {
     let mut entry = format!(
-        "{}  {}  {}",
+        "{}  {}",
         timestamp(start, log, timestamps),
-        level_name(log.level),
-        log.message
+        level_name(log.level)
     );
+    if log.occurrences > 1 {
+        let _ = write!(entry, " ×{}", log.occurrences);
+    }
+    let _ = write!(entry, "  {}", log.message);
     for link in log.links.iter().filter(|link| link.inline.is_none()) {
         let _ = write!(entry, " [{}]", link.target.context());
     }
@@ -576,7 +587,7 @@ mod tests {
     #[test]
     fn console_time_format_can_change_for_existing_entries() {
         let mut profiler = Profiler::default();
-        profiler.note_command_error("Missing scene");
+        profiler.note_command_error("Missing scene", None);
         let start = profiler.console.start;
         let log = profiler.logs.front_mut().unwrap();
         log.wall_time = "17:32:18.409".into();
@@ -598,6 +609,66 @@ mod tests {
             entry(start, log, ConsoleTimestamps::Elapsed),
             "01:34.592  Error  Missing scene"
         );
+    }
+
+    #[test]
+    fn rejected_editor_actions_show_one_counted_console_row() -> anyhow::Result<()> {
+        use crate::editor::Editor;
+        use std::path::Path;
+        use zeph_render::editing::{EditCommand, EditSession};
+
+        let session = EditSession::read_manifest(
+            &br#"{
+            "version":1,"title":"Console","default_scene":"main",
+            "scenes":[{"id":"main","title":"Main","background":[0,0,0],
+                "geometry":{"type":"entities","entities":[]}}]
+        }"#[..],
+        )?;
+        let mut editor = Editor::from_session(session, Path::new("."), None);
+        for _ in 0..2 {
+            editor.execute(EditCommand::RenameEntity {
+                scene: "main".into(),
+                entity: "missing".into(),
+                name: "Renamed".into(),
+            });
+            for _ in 0..3 {
+                editor.note_console_status();
+            }
+        }
+        let mut errors = editor
+            .profiler
+            .logs
+            .iter()
+            .filter(|log| log.level == LogLevel::Error);
+        let error = errors.next().expect("rejected edit in Console");
+        assert!(errors.next().is_none());
+        assert_eq!(error.occurrences, 2);
+        assert!(
+            entry(editor.profiler.console.start, error, Default::default())
+                .ends_with("  Error ×2  unknown entity \"missing\"")
+        );
+        assert!(!editor.session.can_undo());
+
+        let ctx = egui::Context::default();
+        editor.profiler.console.level = Some(LogLevel::Error);
+        editor.profiler.console.query = "missing".into();
+        let mut frame = || {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(870.0, 250.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    editor.profiler.show_console(ui, None, Default::default());
+                },
+            )
+        };
+        frame();
+        assert!(link_rect(&frame(), "×2").is_some());
+        Ok(())
     }
 
     #[test]

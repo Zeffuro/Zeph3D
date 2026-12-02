@@ -109,6 +109,41 @@ impl VisibilityMesh {
         Ok(Self(Arc::new(data)))
     }
 
+    pub fn with_authored_triangle_updates<'a>(
+        &self,
+        updates: impl IntoIterator<Item = (Range<usize>, &'a [u32])>,
+    ) -> Result<Self> {
+        let Some(source) = &self.0.authored_indices else {
+            anyhow::bail!("triangle updates require an authored mesh");
+        };
+        let count = self.material_vertex_count().unwrap();
+        let mut indices = None;
+        let mut end = 0;
+        for (range, patch) in updates {
+            ensure!(
+                range.start >= end
+                    && range.end <= source.len()
+                    && !range.is_empty()
+                    && range.start.is_multiple_of(3)
+                    && range.len().is_multiple_of(3)
+                    && range.len() == patch.len()
+                    && patch.iter().all(|&index| (index as usize) < count),
+                "invalid authored triangle update"
+            );
+            end = range.end;
+            if source[range.clone()] != *patch {
+                indices.get_or_insert_with(|| source.as_ref().clone())[range]
+                    .copy_from_slice(patch);
+            }
+        }
+        let Some(indices) = indices else {
+            return Ok(self.clone());
+        };
+        let mut data = self.0.as_ref().clone();
+        data.authored_indices = Some(Arc::new(indices));
+        Ok(Self(Arc::new(data)))
+    }
+
     fn from_authored_index_data(
         vertices: AuthoredVertexStream,
         indices: Arc<Vec<u32>>,

@@ -83,6 +83,7 @@ pub(super) struct View {
     pub clip: Mat4,
     pub eye: Vec3,
     pub view_depth: Vec4,
+    pub level_back: Vec3,
     pub style: ViewStyle,
     pub orthographic: bool,
 }
@@ -402,6 +403,7 @@ mod tests {
                 clip: Mat4::IDENTITY,
                 eye,
                 view_depth: (-eye).extend(0.0),
+                level_back: eye,
                 style: ViewStyle::Standard,
                 orthographic: true,
             };
@@ -433,6 +435,7 @@ mod tests {
                 * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y),
             eye,
             view_depth: Vec4::ZERO,
+            level_back: Vec3::Z,
             style: ViewStyle::Standard,
             orthographic: false,
         };
@@ -492,6 +495,7 @@ mod tests {
                 clip: Mat4::IDENTITY,
                 eye: 3.0 * Vec3::Z,
                 view_depth: Vec4::ZERO,
+                level_back: Vec3::Z,
                 style: ViewStyle::WorldNormals,
                 orthographic: false,
             },

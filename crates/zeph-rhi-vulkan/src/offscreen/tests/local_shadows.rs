@@ -73,6 +73,7 @@ fn native_local_shadows_sample_spot_and_point_tiles_after_resize() -> Result<()>
             local_shadows,
             sky_matrix: Default::default(),
             environment_irradiance: Default::default(),
+            grade_ranges: Default::default(),
         }
     };
     let extent = Extent {
@@ -124,6 +125,8 @@ fn native_local_shadows_sample_spot_and_point_tiles_after_resize() -> Result<()>
                 vertices: if textured { &receiver } else { &opaque },
                 uniforms: make_uniforms(spot, casts),
             }),
+            project_surfaces: &[],
+            terrain: None,
             radiance_2d: None,
             visibility: None,
         };

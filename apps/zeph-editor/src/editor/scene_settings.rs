@@ -307,7 +307,11 @@ impl Editor {
             egui::ComboBox::from_id_salt("projection")
                 .selected_text(projection_name(selected))
                 .show_ui(ui, |ui| {
-                    for option in [CameraProjection::Perspective, CameraProjection::Isometric] {
+                    for option in [
+                        CameraProjection::Perspective,
+                        CameraProjection::Isometric,
+                        CameraProjection::Orthographic,
+                    ] {
                         ui.selectable_value(&mut selected, option, projection_name(option));
                     }
                 });
@@ -335,26 +339,19 @@ impl Editor {
     }
 
     fn scene_clear_color(&mut self, ui: &mut egui::Ui, authored: [f32; 3]) {
-        ui.label("Clear color (linear RGB)")
-            .on_hover_text("Shown behind the scene when the view has no environment image.");
-        for ((channel, label), tint) in self
-            .background
-            .iter_mut()
-            .zip(["Red", "Green", "Blue"])
-            .zip(theme::rgb_channels(ui))
-        {
-            ui.add(egui::Slider::new(channel, 0.0..=1.0).text(RichText::new(label).color(tint)));
-        }
-        if ui
-            .add_enabled(
-                self.background != authored,
-                egui::Button::new("Apply color"),
-            )
-            .clicked()
-        {
+        let picked = ui
+            .horizontal(|ui| {
+                ui.label("Clear color").on_hover_text(
+                    "Shown behind the scene when the view has no environment image.",
+                );
+                ui.push_id(&self.selected, |ui| super::color::pick(ui, authored))
+                    .inner
+            })
+            .inner;
+        if let Some(color) = picked {
             self.execute(EditCommand::SetSceneBackground {
                 scene: self.selected.clone(),
-                color: self.background,
+                color,
             });
         }
     }
@@ -364,6 +361,7 @@ fn projection_name(projection: CameraProjection) -> &'static str {
     match projection {
         CameraProjection::Perspective => "Perspective",
         CameraProjection::Isometric => "Isometric",
+        CameraProjection::Orthographic => "Orthographic XY",
     }
 }
 
