@@ -13,10 +13,11 @@ use zeph_asset::AssetId;
 use zeph_input::{Action, Context, Event, InputFrame, PlayerActions, Router};
 
 use crate::{
-    Direction, Document, Intent, Layer, Setting, TextEdit, TextMotion, ToggleSetting, Ui, Widget,
-    WidgetId, text_entry::validate_entry,
+    Direction, Document, Intent, Layer, PreviewScrollState, Setting, TextEdit, TextMotion,
+    ToggleSetting, Ui, Widget, WidgetId, text_entry::validate_entry,
 };
 
+mod preview_scroll;
 #[cfg(test)]
 mod tests;
 mod touch;
@@ -183,6 +184,8 @@ pub struct Menu {
     pixel_scale: f32,
     authoring_preview: Option<(Layer, [f32; 4])>,
     preview_expanded_sections: bool,
+    preview_scroll: Option<PreviewScrollState>,
+    runtime_scroll: Option<PreviewScrollState>,
     test_insets: Option<[f32; 4]>,
     settings_return: Option<Layer>,
     confirm_return: Layer,
@@ -302,6 +305,8 @@ impl Menu {
             pixel_scale: 1.0,
             authoring_preview: None,
             preview_expanded_sections: true,
+            preview_scroll: None,
+            runtime_scroll: None,
             test_insets: None,
             settings_return: None,
             confirm_return: Layer::Settings,
@@ -360,6 +365,17 @@ impl Menu {
         selection: Option<&str>,
     ) {
         self.ui.set_gameplay_items(id, items, selection);
+    }
+
+    pub fn set_gameplay_items_filtered(
+        &mut self,
+        id: WidgetId,
+        items: &zeph_gameplay::GameplayItems,
+        selection: Option<&str>,
+        query: Option<&str>,
+    ) {
+        self.ui
+            .set_gameplay_items_filtered(id, items, selection, query);
     }
 
     pub fn drain_item_selections(&mut self) -> Vec<(WidgetId, String)> {
@@ -440,12 +456,28 @@ impl Menu {
         };
         let scale = (self.effective().ui_scale * base).min(crate::layout::Viewport::MAX_SCALE);
         if let Some((layer, insets)) = self.authoring_preview {
-            self.ui
-                .layout_preview(extent, scale, insets, layer, self.preview_expanded_sections)
+            if self.preview_scroll.is_some() {
+                self.keep_runtime_scroll();
+            }
+            self.ui.layout_preview(
+                extent,
+                scale,
+                insets,
+                layer,
+                self.preview_expanded_sections,
+                self.runtime_scroll.is_none(),
+            )?;
+            if let Some(state) = self.preview_scroll.take() {
+                self.ui.restore_preview_scroll_offsets(&state);
+            }
         } else {
             self.ui
-                .layout(extent, scale, self.test_insets.unwrap_or(insets))
+                .layout(extent, scale, self.test_insets.unwrap_or(insets))?;
+            if let Some(state) = self.runtime_scroll.take() {
+                self.ui.restore_preview_scroll_offsets(&state);
+            }
         }
+        Ok(())
     }
 
     pub fn set_test_insets(&mut self, insets: [f32; 4]) {
@@ -454,6 +486,7 @@ impl Menu {
 
     pub fn set_preview(&mut self, preview: Option<(Layer, [f32; 4])>) {
         if preview.is_none() && self.authoring_preview.is_some() {
+            self.preview_scroll = None;
             self.page_history.clear();
             self.settings_return = None;
             self.ui.set_layer(self.ui.document().startup_layer);

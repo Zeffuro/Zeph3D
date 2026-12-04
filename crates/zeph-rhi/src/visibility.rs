@@ -6,14 +6,18 @@ use bytemuck::{Pod, Zeroable};
 use crate::{Draw, Frame, MAX_VERTICES, Vertex};
 
 mod authored_vertices;
+mod basis;
 mod blend;
 mod groups;
 mod lod;
 mod motion_partition;
+mod poses;
+mod runtime_groups;
 mod shadow_casters;
 mod translation;
 pub use authored_vertices::{AuthoredVertexCopy, AuthoredVertexStream};
 use authored_vertices::{AuthoredVertices, RetainedVertices};
+pub use basis::{VisibilityBasis, VisibilityBasisUpdate};
 pub use blend::*;
 use groups::MeshGroups;
 pub use groups::{
@@ -23,8 +27,8 @@ pub use groups::{
 use lod::MeshLodLayout;
 pub use lod::{VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView};
 pub use motion_partition::VisibilityMotionPartition;
+use poses::InstanceValues;
 pub use shadow_casters::*;
-use translation::InstanceValues;
 pub use translation::VisibilityTranslationSource;
 
 #[repr(C)]
@@ -39,6 +43,7 @@ pub const MAX_RESIDENT_VISIBILITY_INSTANCES: usize = 65_536;
 #[derive(Clone, Debug)]
 pub struct ResidentVisibilityInstances {
     values: Arc<InstanceValues>,
+    bases: Option<Arc<[(usize, VisibilityBasis)]>>,
     has_nonopaque: bool,
     motion_slots: Option<Arc<()>>,
     motion_partition: Option<Arc<VisibilityMotionPartition>>,
@@ -64,6 +69,7 @@ impl ResidentVisibilityInstances {
         let has_nonopaque = instances.iter().any(|instance| instance.color[3] < 1.0);
         Ok(Self {
             values: Arc::new(InstanceValues::Dense(instances.into_boxed_slice())),
+            bases: None,
             has_nonopaque,
             motion_slots: None,
             motion_partition: None,
@@ -100,8 +106,12 @@ impl ResidentVisibilityInstances {
             "moving visibility snapshots must preserve static poses"
         );
         validate_instances(&instances)?;
+        for &(slot, _) in self.bases() {
+            self.validate_basis_bounds(slot, instances[slot].center_half_size)?;
+        }
         Ok(Self {
             values: Arc::new(InstanceValues::Dense(instances.into_boxed_slice())),
+            bases: self.bases.clone(),
             has_nonopaque: self.has_nonopaque,
             motion_slots: self.motion_slots.clone(),
             motion_partition: self.motion_partition.clone(),
@@ -172,15 +182,20 @@ impl ResidentVisibilityInstances {
 
     pub fn translation(&self) -> Option<(&VisibilityTranslationSource, [f32; 3])> {
         match self.values.as_ref() {
-            InstanceValues::Dense(_) => None,
+            InstanceValues::Dense(_) | InstanceValues::Sparse(_) => None,
             InstanceValues::Translated(recipe) => Some((&recipe.source, recipe.displacement)),
         }
     }
 
     pub fn same_allocation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.values, &other.values)
+        self.same_packed_poses(other)
+            && self.same_bases(other)
             && self.same_camera_distances(other)
             && self.same_active_slots(other)
+    }
+
+    pub fn same_packed_poses(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values, &other.values)
     }
 
     fn same_camera_distances(&self, other: &Self) -> bool {
@@ -555,6 +570,7 @@ pub struct VisibilityFrame<'a> {
     lod_view: Option<VisibilityLodView>,
     stream_draws: &'a [Draw],
     deforming_geometry: bool,
+    script_bases: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -572,6 +588,7 @@ impl<'a> VisibilityFrame<'a> {
             lod_view: None,
             stream_draws: &[],
             deforming_geometry: false,
+            script_bases: false,
         }
     }
 
@@ -587,6 +604,7 @@ impl<'a> VisibilityFrame<'a> {
             lod_view: None,
             stream_draws: &[],
             deforming_geometry: false,
+            script_bases: false,
         }
     }
 
@@ -610,6 +628,15 @@ impl<'a> VisibilityFrame<'a> {
         self.deforming_geometry
     }
 
+    pub fn with_script_bases(mut self, enabled: bool) -> Self {
+        self.script_bases = enabled;
+        self
+    }
+
+    pub fn may_use_script_bases(&self) -> bool {
+        self.script_bases
+    }
+
     pub(crate) fn stream_draws(self) -> &'a [Draw] {
         self.stream_draws
     }
@@ -627,6 +654,14 @@ impl<'a> VisibilityFrame<'a> {
         match self.geometry {
             VisibilityGeometry::Cubes(instances) => instances,
             VisibilityGeometry::Mesh(_, instances) => instances.as_slice(),
+        }
+    }
+
+    /// Read a packed slot without requesting a contiguous pose buffer.
+    pub fn instance(&self, slot: usize) -> &'a VisibilityInstance {
+        match self.geometry {
+            VisibilityGeometry::Cubes(instances) => &instances[slot],
+            VisibilityGeometry::Mesh(_, instances) => instances.instance(slot),
         }
     }
 
@@ -654,10 +689,22 @@ impl<'a> VisibilityFrame<'a> {
     pub fn camera_contains(&self, slot: usize) -> bool {
         self.resident_instances().is_none_or(|resident| {
             resident.slot_active(slot) && resident.camera_distance_visible(slot, self.view.eye())
-        }) && self.view.contains(&self.instances()[slot])
+        }) && self.view.contains(self.instance(slot))
     }
 
     pub fn select_camera(&self, visible: &mut Vec<u32>) {
+        if let Some(resident) = self.resident_instances()
+            && matches!(resident.values.as_ref(), InstanceValues::Sparse(_))
+        {
+            visible.clear();
+            visible.extend(resident.iter().enumerate().filter_map(|(slot, pose)| {
+                (resident.slot_active(slot)
+                    && self.view.contains(pose)
+                    && resident.camera_distance_visible(slot, self.view.eye()))
+                .then_some(slot as u32)
+            }));
+            return;
+        }
         let Some(resident) = self.resident_instances().filter(|resident| {
             resident.has_camera_distances() || !resident.inactive_slots().is_empty()
         }) else {
@@ -753,6 +800,10 @@ impl<'a> VisibilityFrame<'a> {
             ensure!(
                 resident.inactive_slots().is_empty() || mesh.wide_indices().is_some(),
                 "inactive visibility slots require authored indexed geometry"
+            );
+            ensure!(
+                resident.bases().is_empty() || mesh.wide_indices().is_some(),
+                "instance bases require authored indexed geometry"
             );
         }
         if let VisibilityGeometry::Cubes(instances) = self.geometry {

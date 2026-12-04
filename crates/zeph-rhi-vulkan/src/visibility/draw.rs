@@ -24,8 +24,12 @@ impl IndexedVisibility {
             IndexedStyle::Plain(pipelines.visibility()?)
         } else {
             let prepare = |alpha| {
-                (geometry.is_some() && draws.iter().any(|draw| draw.alpha == alpha))
-                    .then(|| pipelines.visibility_material(alpha, textures, false))
+                geometry
+                    .as_ref()
+                    .filter(|_| draws.iter().any(|draw| draw.alpha == alpha))
+                    .map(|geometry| {
+                        pipelines.visibility_material(alpha, textures, false, geometry.has_bases())
+                    })
                     .transpose()
             };
             let blend = if let Some((geometry, runs)) = blended {
@@ -34,6 +38,7 @@ impl IndexedVisibility {
                         AlphaMode::Blend,
                         textures,
                         weighted,
+                        geometry.has_bases(),
                     )?,
                     geometry,
                     runs,

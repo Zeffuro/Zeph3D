@@ -2,7 +2,7 @@ mod binding;
 mod clips;
 mod mesh;
 
-pub use binding::bind_clips;
+pub use binding::{bind_clips, retarget_clip};
 
 #[cfg(test)]
 mod tests;
@@ -41,11 +41,11 @@ pub fn cook(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
 
 fn import(source: &mut SourceDocument) -> Result<SkinAsset> {
     let graph = SceneGraph::read(&source.model, false)?;
-    let (mesh, skin) = graph
+    let instance = graph
         .instance
         .as_ref()
         .context("selected glTF scene has no skinned mesh")?;
-    let skeleton = graph.project(skin, &source.model, &source.buffers)?;
+    let skeleton = graph.project(&instance.skin, &source.model, &source.buffers)?;
     let mut budget = MAX_FILE_BYTES;
     reserve_bytes(&mut budget, skeleton.joints.len() * 128)?;
     if skeleton.joint_names.iter().any(Option::is_some) {
@@ -59,7 +59,7 @@ fn import(source: &mut SourceDocument) -> Result<SkinAsset> {
     }
     let mut materials = MaterialCooker::default();
     let geometry = mesh::import(
-        mesh.clone(),
+        instance.meshes.iter().cloned(),
         &source.model,
         &source.buffers,
         &skeleton.skin_slots,
@@ -97,7 +97,12 @@ fn import(source: &mut SourceDocument) -> Result<SkinAsset> {
 struct SceneGraph<'a> {
     order: Vec<gltf::Node<'a>>,
     parents: Vec<Option<usize>>,
-    instance: Option<(gltf::Mesh<'a>, gltf::Skin<'a>)>,
+    instance: Option<SkinnedMeshes<'a>>,
+}
+
+struct SkinnedMeshes<'a> {
+    skin: gltf::Skin<'a>,
+    meshes: Vec<gltf::Mesh<'a>>,
 }
 
 struct Skeleton {
@@ -134,7 +139,7 @@ impl<'a> SceneGraph<'a> {
         let mut parents = vec![None; node_count];
         let mut visited = vec![false; node_count];
         stack.reverse();
-        let mut instance = None;
+        let mut instance: Option<SkinnedMeshes<'_>> = None;
         while let Some((node, parent)) = stack.pop() {
             let index = node.index();
             ensure!(
@@ -144,14 +149,18 @@ impl<'a> SceneGraph<'a> {
             visited[index] = true;
             parents[index] = parent;
             if let Some(skin) = node.skin() {
-                ensure!(
-                    instance.is_none(),
-                    "expected one skinned mesh in the selected glTF scene"
-                );
                 let mesh = node
                     .mesh()
                     .context("glTF skin references a node without a mesh")?;
-                instance = Some((mesh, skin));
+                let skinned = instance.get_or_insert_with(|| SkinnedMeshes {
+                    skin: skin.clone(),
+                    meshes: Vec::new(),
+                });
+                ensure!(
+                    skinned.skin.index() == skin.index(),
+                    "Skinned meshes must share one skin in the selected glTF scene"
+                );
+                skinned.meshes.push(mesh);
             }
             let start = stack.len();
             stack.extend(node.children().map(|child| (child, Some(index))));

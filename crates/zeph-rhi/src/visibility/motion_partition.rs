@@ -7,28 +7,29 @@ use super::{InstanceValues, ResidentVisibilityInstances, VisibilityInstance, val
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisibilityMotionPartition {
     moving: Box<[bool]>,
-    moving_count: usize,
+    moving_slots: Box<[usize]>,
 }
 
 impl VisibilityMotionPartition {
     fn new(count: usize, moving_slots: impl IntoIterator<Item = usize>) -> Result<Self> {
         let mut moving = vec![false; count].into_boxed_slice();
-        let mut moving_count = 0;
+        let mut slots = Vec::new();
         for slot in moving_slots {
             let flag = moving
                 .get_mut(slot)
                 .context("moving visibility slot out of range")?;
             ensure!(!*flag, "duplicate moving visibility slot");
             *flag = true;
-            moving_count += 1;
+            slots.push(slot);
         }
         ensure!(
-            moving_count > 0,
+            !slots.is_empty(),
             "visibility motion partition has no moving slots"
         );
+        slots.sort_unstable();
         Ok(Self {
             moving,
-            moving_count,
+            moving_slots: slots.into_boxed_slice(),
         })
     }
 
@@ -37,7 +38,11 @@ impl VisibilityMotionPartition {
     }
 
     pub fn has_static_casters(&self) -> bool {
-        self.moving_count < self.moving.len()
+        self.moving_slots.len() < self.moving.len()
+    }
+
+    pub fn moving_slots(&self) -> &[usize] {
+        &self.moving_slots
     }
 
     pub(super) fn preserves_static_poses(
@@ -58,6 +63,7 @@ impl ResidentVisibilityInstances {
     /// Replace one authored rest pose while preserving its visibility group and slot flags.
     pub fn with_rest_bounds(&self, slot: usize, bounds: [f32; 4]) -> Result<Self> {
         ensure!(self.translation().is_none(), "expected authored rest poses");
+        self.validate_basis_bounds(slot, bounds)?;
         let current = *self
             .as_slice()
             .get(slot)
@@ -108,6 +114,12 @@ impl ResidentVisibilityInstances {
                 .iter()
                 .all(|&slot| partition.is_moving(slot)),
             "inactive visibility slots must remain moving"
+        );
+        ensure!(
+            self.bases()
+                .iter()
+                .all(|&(slot, _)| partition.is_moving(slot)),
+            "basis overrides must remain moving"
         );
         let mut resident = self.clone();
         resident.motion_slots.get_or_insert_with(|| Arc::new(()));
@@ -172,7 +184,7 @@ impl ResidentVisibilityInstances {
 
     /// Retire the motion partition once every slot is active.
     pub fn into_static(mut self) -> Self {
-        if self.inactive_slots().is_empty() {
+        if self.inactive_slots().is_empty() && self.bases().is_empty() {
             self.motion_slots = None;
             self.motion_partition = None;
         }

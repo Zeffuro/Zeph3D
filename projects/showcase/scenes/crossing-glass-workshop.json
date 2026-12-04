@@ -1,0 +1,16 @@
+{
+  "id": "crossing-glass-workshop",
+  "title": "Crossing Glass Workshop",
+  "background": [0.018, 0.026, 0.045],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": -0.15,
+    "sun_intensity": 1.65,
+    "shadow_cascades": {},
+    "ambient_occlusion": { "radius": 0.48, "intensity": 0.75 }
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/crossing-glass", "side": 6,
+    "orbit_radians_per_second": 0.55, "cooked_materials": true, "transparency": "weighted"
+  }
+}

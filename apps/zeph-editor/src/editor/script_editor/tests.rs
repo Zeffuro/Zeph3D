@@ -159,7 +159,13 @@ fn script_search_navigation_preserves_the_dirty_buffer() -> Result<()> {
     let source = egui::Id::new(("luau-source", &open.path, open.revision));
     let ctx = egui::Context::default();
     let _ = ctx.run_ui(Default::default(), |ui| {
-        editor.show(ui, assets, Some(root.path()), &mut app.editor.session);
+        editor.show(
+            ui,
+            assets,
+            Some(root.path()),
+            &mut app.editor.session,
+            "main",
+        );
     });
     let cursor = egui::TextEdit::load_state(&ctx, source)
         .and_then(|state| state.cursor.char_range())

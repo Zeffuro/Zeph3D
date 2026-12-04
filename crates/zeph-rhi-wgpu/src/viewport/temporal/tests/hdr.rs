@@ -11,6 +11,7 @@ use crate::{WgpuOffscreen, viewport::TemporalSubmission};
 mod ao_depth;
 mod debug;
 mod indexed_motion;
+mod material_decals;
 mod mixed_flat;
 mod velocity;
 
@@ -389,7 +390,7 @@ fn triangles([x0, y0, x1, y1]: [f32; 4]) -> [[f32; 2]; 6] {
     [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]]
 }
 
-fn world(vertices: &[LightingVertex]) -> Frame<'_> {
+pub(super) fn world(vertices: &[LightingVertex]) -> Frame<'_> {
     Frame {
         clear: [0.0, 0.0, 0.0, 1.0],
         vertices: &[],
@@ -399,6 +400,7 @@ fn world(vertices: &[LightingVertex]) -> Frame<'_> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices,
             uniforms: LightingUniforms {
                 camera_matrix: Mat4::IDENTITY.to_cols_array_2d(),

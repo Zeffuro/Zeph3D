@@ -1,0 +1,21 @@
+{
+  "id": "imported-hdr-environment",
+  "title": "Imported HDR Environment",
+  "background": [0.010, 0.017, 0.029],
+  "hdr": {
+    "exposure_ev": -0.75,
+    "sun_intensity": 0,
+    "environment_map": "environment/dawn"
+  },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "polished", "name": "Polished metal", "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "sky-polished" },
+        "transform": { "translation": [-1.40, -0.13, 0], "scale": [0.63, 0.63, 0.63] } },
+      { "id": "brushed", "name": "Brushed metal", "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "sky-brushed" },
+        "transform": { "translation": [0, -0.13, 0], "scale": [0.63, 0.63, 0.63] } },
+      { "id": "ceramic", "name": "Diffuse ceramic", "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "sky-ceramic" },
+        "transform": { "translation": [1.40, -0.13, 0], "scale": [0.63, 0.63, 0.63] } }
+    ]
+  }
+}

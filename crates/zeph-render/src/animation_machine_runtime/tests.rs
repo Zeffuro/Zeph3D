@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use zeph_input::{Action, ActionMap, ActionName, PlayerActions};
 
 use crate::{
-    Project, SceneRenderer,
+    AnimationControllerSample, Project, SceneRenderer,
     editing::{EditCommand, EditSession, EntityPropertyEdit},
 };
 
@@ -51,6 +51,325 @@ fn time(tick: u64) -> Duration {
     Duration::from_nanos((tick * 1_000_000_000).div_ceil(60))
 }
 
+#[cfg(feature = "luau")]
+#[test]
+fn spawned_animators_sample_every_committed_tick_and_retire() -> Result<()> {
+    use std::collections::BTreeMap;
+
+    use super::{AnimationMachines, PrefabAnimator, resolve};
+    use zeph_scene::{
+        LocalTransform, Runtime,
+        prefab_spawn::{PrefabSpawnEvent, PrefabSpawnNode},
+    };
+
+    let project = Project::read_with_assets(&root(), source()?.as_slice())?;
+    let scene = project.scenes[0].entities().unwrap();
+    let machine = project.animation_machine(&scene.entities[0])?.unwrap();
+    let asset = zeph_asset::AssetId::parse("anim/gltf-signal-arm")?;
+    let animator = resolve(project.animation_asset(&asset).unwrap(), &machine)?;
+    let mut runtime = Runtime::default();
+    let spawner = runtime.spawn(None, LocalTransform::default(), None, None)?;
+    runtime.set_prefab_spawn_capacity(2, 0);
+    runtime.register_observed_spawn_prefab(
+        "pickup",
+        vec![PrefabSpawnNode {
+            parent: None,
+            local: LocalTransform::default(),
+            visual: None,
+            visual_transform: Default::default(),
+            visible: true,
+        }],
+        0,
+        0,
+    )?;
+    runtime.enable_prefab_spawn_for(spawner, ["pickup"])?;
+    runtime.attach_luau(
+        spawner,
+        "spawn",
+        r#"
+        local early
+        return function(tick)
+            if tick == 1 then early = assert(world.spawn("pickup", {x=0,y=0,z=0}))
+            elseif tick == 3 then assert(world.spawn("pickup", {x=1,y=0,z=0}))
+            elseif tick == 6 then assert(world.despawn(early)) end
+            return {}
+        end
+    "#,
+        0.,
+    )?;
+
+    let mut machines = AnimationMachines::default();
+    machines.set_spawn_recipes(BTreeMap::from([(
+        0,
+        vec![PrefabAnimator {
+            member: 0,
+            sprite: false,
+            property_target: false,
+            animator,
+        }],
+    )]));
+    assert!(machines.install(
+        &mut runtime,
+        scene,
+        &std::collections::HashMap::new(),
+        false
+    ));
+    assert_eq!(runtime.advance_current_pose(time(5))?.time.tick, 5);
+    let phases = |runtime: &Runtime| {
+        runtime
+            .read_fixed_gameplay::<AnimationMachines, _>(|machines| {
+                machines
+                    .poses()
+                    .map(|(_, pose)| pose.current.seconds)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    let active = phases(&runtime);
+    assert_eq!(active.len(), 2);
+    assert!(
+        (active[0] - 4. / 60.).abs() < 1e-6 && (active[1] - 2. / 60.).abs() < 1e-6,
+        "{active:?}"
+    );
+    let entities: Vec<_> = runtime
+        .take_prefab_spawn_events()
+        .into_iter()
+        .map(|event| match event {
+            PrefabSpawnEvent::Spawned { entities, .. } => entities[0],
+            PrefabSpawnEvent::Retired { .. } => unreachable!(),
+        })
+        .collect();
+    let phase = |runtime: &Runtime, entity| {
+        runtime
+            .read_fixed_animation::<AnimationMachines, _>(|machines, properties| {
+                machines.inspect_spawned_with_inputs(entity, properties, |state, _| state.seconds)
+            })
+            .flatten()
+    };
+    assert_eq!(phase(&runtime, entities[0]), Some(active[0]));
+    assert_eq!(phase(&runtime, entities[1]), Some(active[1]));
+    assert_eq!(runtime.advance_current_pose(time(2))?.time.tick, 7);
+    let remaining = phases(&runtime);
+    assert_eq!(remaining.len(), 1);
+    assert!((remaining[0] - 4. / 60.).abs() < 1e-6, "{remaining:?}");
+    assert_eq!(phase(&runtime, entities[0]), None);
+    assert_eq!(phase(&runtime, entities[1]), Some(remaining[0]));
+    assert_eq!(runtime.luau_fault(spawner), None);
+    Ok(())
+}
+
+#[cfg(feature = "luau")]
+#[test]
+fn spawned_animation_inputs_commit_before_evaluation_and_survive_only_on_their_own_copy()
+-> Result<()> {
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::{AnimationMachines, PrefabAnimator, resolve};
+    use crate::{AnimationCondition, AnimationInputValue};
+    use zeph_gameplay::script_properties::{Field, Instance, Rule, Value};
+    use zeph_scene::{
+        LocalTransform, Runtime, SpawnedLuauRecipe,
+        prefab_spawn::{
+            PrefabSpawnEvent, PrefabSpawnNode, ScriptMember, ScriptRecipe, ScriptRecipes,
+        },
+    };
+
+    let project = Project::read_with_assets(&root(), source()?.as_slice())?;
+    let scene = project.scenes[0].entities().unwrap();
+    let mut machine = project
+        .animation_machine(&scene.entities[0])?
+        .unwrap()
+        .into_owned();
+    let toggle = |value| AnimationCondition::InputEquals {
+        input: "armed".into(),
+        value: AnimationInputValue::Toggle(value),
+    };
+    machine.inputs.extend([
+        ("armed".into(), AnimationInputValue::Toggle(false)),
+        ("power".into(), AnimationInputValue::Number(0.0)),
+    ]);
+    machine.transitions[0].when = toggle(true);
+    machine.transitions[0]
+        .also
+        .push(AnimationCondition::InputEquals {
+            input: "power".into(),
+            value: AnimationInputValue::Number(0.5),
+        });
+    machine.transitions[0].blend_seconds = 0.0;
+    machine.transitions[1].when = toggle(false);
+    let skin = project
+        .animation_asset(&zeph_asset::AssetId::parse("anim/gltf-signal-arm")?)
+        .unwrap();
+    let animator = resolve(skin, &machine)?;
+    let mut runtime = Runtime::default();
+    let spawner = runtime.spawn(None, LocalTransform::default(), None, None)?;
+    runtime.attach_luau(
+        spawner,
+        "spawner",
+        r#"
+        local first
+        return function(tick)
+            if tick == 1 then first = assert(world.spawn("pickup", {x=0,y=0,z=0}))
+            elseif tick == 3 or tick == 7 then assert(world.spawn("pickup", {x=1,y=0,z=0}))
+            elseif tick == 6 then assert(world.despawn(first)) end
+            return {}
+        end
+    "#,
+        0.,
+    )?;
+    let declared = Instance::new(
+        [Field {
+            name: "target".into(),
+            rule: Rule::Entity,
+        }]
+        .into(),
+        vec![Value::Entity(Some("target".into()))],
+    )
+    .map_err(anyhow::Error::msg)?;
+    let recipe = SpawnedLuauRecipe::new(
+        "reader",
+        r#"
+        local age = 0
+        local target = entities.target
+        return function(tick)
+            age += 1
+            local animator = assert(target:component("zeph/animation-state-machine"))
+            if age == 1 then
+                assert(animator.state == "Standby" and not animator.armed and animator.power == 0)
+                animator.armed = true
+                animator.power = 0.5
+                assert(animator.state == "Standby" and animator.armed and animator.power == 0.5)
+            elseif age == 2 then
+                assert(animator.state == "Transmit" and animator.armed and animator.power == 0.5)
+                animator.armed = false
+                if tick == 3 then error("discard staged animation write") end
+            else
+                assert(animator.state == "Standby" and not animator.armed)
+            end
+            return {}
+        end
+    "#
+        .into(),
+        0.,
+        Some(declared),
+    )?;
+    let node = |parent| PrefabSpawnNode {
+        parent,
+        local: LocalTransform::default(),
+        visual: None,
+        visual_transform: Default::default(),
+        visible: true,
+    };
+    runtime.set_prefab_spawn_capacity(4, 0);
+    runtime.register_scripted_spawn_prefab(
+        "pickup",
+        vec![node(None), node(Some(0))],
+        0,
+        Some(0),
+        ScriptRecipes {
+            members: vec![ScriptMember {
+                node: 0,
+                name: "reader".into(),
+                recipe: ScriptRecipe::Luau(recipe),
+                prefabs: Vec::new(),
+            }],
+            references: HashMap::from([("target".into(), (1, true))]),
+            ..ScriptRecipes::default()
+        },
+    )?;
+    runtime.enable_prefab_spawn_for(spawner, ["pickup"])?;
+    let mut machines = AnimationMachines::default();
+    machines.set_spawn_recipes(BTreeMap::from([(
+        0,
+        vec![PrefabAnimator {
+            member: 1,
+            sprite: false,
+            property_target: true,
+            animator,
+        }],
+    )]));
+    assert!(machines.install(&mut runtime, scene, &HashMap::new(), false));
+
+    let states = |runtime: &Runtime| {
+        runtime
+            .read_fixed_gameplay::<AnimationMachines, _>(|machines| {
+                machines
+                    .spawned
+                    .iter()
+                    .map(|entry| entry.animator.snapshot().state.to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    let read_inputs = |runtime: &Runtime| {
+        runtime
+            .read_fixed_animation::<AnimationMachines, _>(|machines, properties| {
+                machines
+                    .spawned
+                    .iter()
+                    .map(|entry| {
+                        machines
+                            .inspect_with_inputs(&entry.entity, properties, |_, inputs| {
+                                inputs
+                                    .unwrap()
+                                    .inputs()
+                                    .map(|(_, value)| value)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    let defaults = [
+        AnimationInputValue::Toggle(false),
+        AnimationInputValue::Number(0.0),
+    ];
+    let armed = [
+        AnimationInputValue::Toggle(true),
+        AnimationInputValue::Number(0.5),
+    ];
+    let disarmed = [
+        AnimationInputValue::Toggle(false),
+        AnimationInputValue::Number(0.5),
+    ];
+    runtime.advance_current_pose(time(1))?;
+    let events = runtime.take_prefab_spawn_events();
+    let [PrefabSpawnEvent::Spawned { entities, .. }] = events.as_slice() else {
+        panic!("initial script and animated target should both spawn");
+    };
+    assert_eq!(states(&runtime), ["Standby"]);
+    assert_eq!(read_inputs(&runtime), [defaults]);
+    runtime.advance_current_pose(time(1))?;
+    assert_eq!(states(&runtime), ["Transmit"]);
+    assert_eq!(read_inputs(&runtime), [armed]);
+    runtime.advance_current_pose(time(1))?;
+    assert_eq!(states(&runtime), ["Transmit", "Standby"]);
+    assert_eq!(read_inputs(&runtime), [armed, defaults]);
+    assert!(
+        runtime
+            .luau_fault(entities[0])
+            .unwrap()
+            .contains("discard staged animation write")
+    );
+    runtime.advance_current_pose(time(1))?;
+    assert_eq!(states(&runtime), ["Transmit", "Transmit"]);
+    runtime.advance_current_pose(time(1))?;
+    assert_eq!(states(&runtime), ["Transmit", "Standby"]);
+    assert_eq!(read_inputs(&runtime), [armed, disarmed]);
+    runtime.advance_current_pose(time(1))?;
+    assert_eq!(states(&runtime), ["Standby"]);
+    assert_eq!(runtime.luau_fault(entities[0]), None);
+    runtime.advance_current_pose(time(1))?;
+    assert_eq!(states(&runtime), ["Standby", "Standby"]);
+    assert_eq!(read_inputs(&runtime), [disarmed, defaults]);
+    runtime.advance_current_pose(time(1))?;
+    assert_eq!(states(&runtime), ["Standby", "Transmit"]);
+    assert_eq!(runtime.luau_fault(spawner), None);
+    Ok(())
+}
+
 #[test]
 fn animator_only_scene_routes_actions_and_keeps_independent_fixed_clocks() -> Result<()> {
     let project = Project::read_with_assets(&root(), source()?.as_slice())?;
@@ -79,6 +398,50 @@ fn animator_only_scene_routes_actions_and_keeps_independent_fixed_clocks() -> Re
     }
     assert_eq!(state(&play, "arm-a").0, "Standby");
     assert_eq!(state(&play, "arm-b").0, "Standby");
+    Ok(())
+}
+
+#[test]
+fn unsubscribed_animation_inputs_still_evaluate_authored_defaults() -> Result<()> {
+    use super::{AnimationMachines, AnimationTarget, resolve};
+    use crate::{AnimationCondition, AnimationInputValue};
+    use std::collections::HashMap;
+    use zeph_scene::{LocalTransform, Runtime};
+
+    let project = Project::read_with_assets(&root(), source()?.as_slice())?;
+    let scene = project.scenes[0].entities().unwrap();
+    let mut machine = project
+        .animation_machine(&scene.entities[0])?
+        .unwrap()
+        .into_owned();
+    machine
+        .inputs
+        .insert("armed".into(), AnimationInputValue::Toggle(true));
+    machine.transitions[0].when = AnimationCondition::InputEquals {
+        input: "armed".into(),
+        value: AnimationInputValue::Toggle(true),
+    };
+    let skin = project
+        .animation_asset(&zeph_asset::AssetId::parse("anim/gltf-signal-arm")?)
+        .unwrap();
+    let mut runtime = Runtime::default();
+    let entity = runtime.spawn(None, LocalTransform::default(), None, None)?;
+    let mut machines = AnimationMachines::default();
+    machines.add(AnimationTarget::Skin(0), "arm-a", resolve(skin, &machine)?);
+    assert!(machines.install(
+        &mut runtime,
+        scene,
+        &HashMap::from([(entity, "arm-a".into())]),
+        false
+    ));
+    runtime.advance_current_pose(time(1))?;
+    assert_eq!(
+        runtime.read_fixed_gameplay::<AnimationMachines, _>(|machines| {
+            assert!(machines.entries[0].property_owner.is_none());
+            machines.state("arm-a").unwrap()
+        }),
+        Some(("Transmit".into(), 0.0))
+    );
     Ok(())
 }
 
@@ -217,12 +580,38 @@ fn animator_samples_resolved_controller_movement_on_the_same_tick() -> Result<()
             scene.advance_simulation(time(tick))
         };
     let state = |scene: &SceneRenderer, entity| scene.animation_machine_state(entity).unwrap().0;
+    let controller = |scene: &SceneRenderer, entity: &str| {
+        scene
+            .inspect_animation_machine(entity, |snapshot| snapshot.controller)
+            .unwrap()
+    };
     step(&mut scene, 1, &[], &[Action::Jump])?;
     assert!(scene.character_snapshot().unwrap().grounded);
     assert_eq!(state(&scene, "arm-a"), "Rest");
-    step(&mut scene, 2, &[Action::MoveRight], &[])?;
+    let idle = controller(&scene, "arm-a");
+    assert_eq!(
+        idle,
+        Some(AnimationControllerSample::Spatial {
+            grounded: true,
+            auto_stepping: false,
+            horizontal_speed: 0.0,
+            vertical_speed: 0.0,
+        })
+    );
+    scene.apply_input(&serde_json::from_value(
+        json!({"held": [Action::MoveRight], "pressed": [], "released": []}),
+    )?)?;
+    scene.advance_simulation(time(1))?;
+    assert_eq!(controller(&scene, "arm-a"), idle);
+    scene.advance_simulation(time(2))?;
     assert_eq!(state(&scene, "arm-a"), "Move");
     assert_eq!(state(&scene, "arm-b"), "Rest");
+    assert!(matches!(
+        controller(&scene, "arm-a"),
+        Some(AnimationControllerSample::Spatial { grounded: true, horizontal_speed, .. })
+            if horizontal_speed > 0.2
+    ));
+    assert_eq!(controller(&scene, "arm-b"), None);
     step(&mut scene, 3, &[], &[])?;
     assert_eq!(state(&scene, "arm-a"), "Rest");
 
@@ -238,6 +627,11 @@ fn animator_samples_resolved_controller_movement_on_the_same_tick() -> Result<()
         let current = state(&scene, "arm-a");
         if current == "Descend" {
             assert!(!actor.grounded);
+            assert!(matches!(
+                controller(&scene, "arm-a"),
+                Some(AnimationControllerSample::Spatial { grounded: false, vertical_speed, .. })
+                    if vertical_speed <= -0.2
+            ));
             descended = true;
         }
         if descended && actor.grounded {

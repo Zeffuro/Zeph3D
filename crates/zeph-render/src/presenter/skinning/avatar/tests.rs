@@ -78,14 +78,8 @@ fn avatar_binding_guards_edits_and_survives_reload() -> Result<()> {
 #[test]
 fn avatar_vertex_budget_rejects_overfull_projects_and_edits() -> Result<()> {
     let path = showcase();
-    let showcase: serde_json::Value =
-        serde_json::from_slice(&fs::read(path.join("project.json"))?)?;
-    let course = showcase["scenes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|scene| scene["id"] == COURSE)
-        .unwrap();
+    let course: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("scenes/root-motion-course.json"))?)?;
     let mut manifest = serde_json::json!({"version": 1, "title": "Avatar budget", "default_scene": COURSE, "scenes": [course]});
     let scene = manifest["scenes"]
         .as_array_mut()

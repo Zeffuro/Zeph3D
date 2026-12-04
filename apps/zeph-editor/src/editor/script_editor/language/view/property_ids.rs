@@ -5,6 +5,7 @@ use zeph_render::script_properties::RUNTIME_COMPONENT_ID;
 use super::{TokenKind, rust_lexical};
 
 mod luau;
+mod referenced;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,8 @@ pub(super) struct Argument<'a> {
     pub dot: Option<usize>,
     pub text_fields: Option<bool>,
     pub entity_refs: bool,
+    pub referenced: bool,
+    pub assigned_field: Option<&'a str>,
 }
 
 fn id_char(ch: char) -> bool {
@@ -25,6 +28,9 @@ fn id_char(ch: char) -> bool {
 pub(super) fn argument(source: &str, caret: usize, luau: bool) -> Option<Argument<'_>> {
     let before = source.get(..caret)?;
     let after = source.get(caret..)?;
+    if let Some(referenced) = referenced::argument(source, before, after, luau) {
+        return Some(referenced);
+    }
     if luau && let Some(member) = script_member(source, before, after) {
         return Some(member);
     }
@@ -118,6 +124,8 @@ pub(super) fn argument(source: &str, caret: usize, luau: bool) -> Option<Argumen
         dot: None,
         text_fields,
         entity_refs,
+        referenced: false,
+        assigned_field: None,
     })
 }
 
@@ -138,6 +146,8 @@ fn script_member(source: &str, before: &str, after: &str) -> Option<Argument<'st
         dot: Some(receiver.len()),
         text_fields: None,
         entity_refs: name == "entities",
+        referenced: false,
+        assigned_field: None,
     })
 }
 

@@ -12,7 +12,9 @@ use zeph_ui::menu::PointerPhase;
 
 use crate::input::is_player_key;
 
-use super::{Animation, Player, RecordedInput, as_extent, controls::Captured, ui};
+use super::{
+    Animation, Player, RecordedInput, as_extent, camera_orbit::CameraOrbit, controls::Captured, ui,
+};
 
 impl ApplicationHandler for Player {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
@@ -83,6 +85,7 @@ impl ApplicationHandler for Player {
         self.suspended = true;
         if let Some(output) = &mut self.output {
             output.cursor = None;
+            output.character_orbit = CameraOrbit::Idle;
         }
         self.scene.update_visual_pointer(Extent::default(), None);
         self.pacer.clear();
@@ -92,6 +95,25 @@ impl ApplicationHandler for Player {
     }
 
     fn device_event(&mut self, _: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && !self.suspended
+            && !self.controls.capturing()
+            && !self
+                .scene
+                .menu()
+                .is_some_and(zeph_ui::menu::Menu::captures_gameplay)
+            && let Some(output) = self
+                .output
+                .as_ref()
+                .filter(|output| output.focused && !output.occluded && output.window.has_focus())
+            && let Some([yaw, pitch]) = output
+                .character_orbit
+                .relative(delta, output.window.scale_factor())
+        {
+            self.scene.orbit(yaw, pitch);
+            output.window.request_redraw();
+            self.record_event(RecordedInput::Orbit { yaw, pitch });
+        }
         if matches!(event, DeviceEvent::Removed) {
             self.input.remove_device(device);
             self.scene.clear_script_action_input();
@@ -101,6 +123,12 @@ impl ApplicationHandler for Player {
                     output.window.request_redraw();
                 }
             }
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(output) = &mut self.output {
+            output.character_orbit = CameraOrbit::Idle;
         }
     }
 
@@ -134,6 +162,22 @@ impl ApplicationHandler for Player {
         else {
             return;
         };
+        if matches!(
+            event,
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Right,
+                ..
+            } | WindowEvent::Focused(false)
+                | WindowEvent::Occluded(true)
+                | WindowEvent::CloseRequested
+                | WindowEvent::Destroyed
+        ) || matches!(&event,
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                if event.physical_key == PhysicalKey::Code(KeyCode::Escape) && event.state.is_pressed()
+        ) {
+            output.character_orbit = CameraOrbit::Idle;
+        }
         let captured = self.controls.sample(
             &event,
             output.cursor,
@@ -193,7 +237,6 @@ impl ApplicationHandler for Player {
                 output.focused = focused;
                 if !focused {
                     output.cursor = None;
-                    output.character_orbit = false;
                     output.shift_pressed = false;
                     output.control_pressed = false;
                     if self.scene.update_visual_pointer(Extent::default(), None) {
@@ -210,6 +253,7 @@ impl ApplicationHandler for Player {
                 self.scene.invalidate_pick_frame();
                 let extent = as_extent(size);
                 if !extent.has_area() || output.window.is_minimized().unwrap_or(false) {
+                    output.character_orbit = CameraOrbit::Idle;
                     self.audio.pause();
                 }
                 output.renderer.resize(extent);
@@ -333,13 +377,15 @@ impl ApplicationHandler for Player {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if camera_active
-                    && output.character_orbit
                     && let Some(previous) = output.cursor
+                    && let Some([yaw, pitch]) = output.character_orbit.absolute(
+                        previous,
+                        [position.x, position.y],
+                        output.window.scale_factor(),
+                    )
                 {
-                    let scale = 0.012 / output.window.scale_factor();
-                    let yaw = (-(position.x - previous[0]) * scale) as f32;
-                    let pitch = (-(position.y - previous[1]) * scale) as f32;
                     self.scene.orbit(yaw, pitch);
+                    output.window.request_redraw();
                     if let Some(recording) = &mut self.recording {
                         recording.event(RecordedInput::Orbit { yaw, pitch });
                     }
@@ -364,7 +410,6 @@ impl ApplicationHandler for Player {
                 if self.scene.uses_visual_pointer() {
                     output.window.request_redraw();
                 }
-                output.character_orbit = false;
                 if let Some(menu) = self.scene.menu_mut() {
                     let _ = menu.command(zeph_ui::menu::Command::Pointer {
                         id: 0,
@@ -414,11 +459,22 @@ impl ApplicationHandler for Player {
                 }
             }
             WindowEvent::MouseInput {
-                state,
+                state: ElementState::Pressed,
                 button: MouseButton::Right,
                 ..
-            } if character => {
-                output.character_orbit = camera_active && state.is_pressed();
+            } if camera_active
+                && !self.suspended
+                && self.args.frames.is_none()
+                && output.focused
+                && !output.occluded
+                && matches!(output.character_orbit, CameraOrbit::Idle)
+                && output.cursor.is_some_and(|[x, y]| {
+                    let size = output.window.inner_size();
+                    (0.0..f64::from(size.width)).contains(&x)
+                        && (0.0..f64::from(size.height)).contains(&y)
+                }) =>
+            {
+                output.character_orbit = CameraOrbit::start(&output.window);
             }
             WindowEvent::MouseWheel { delta, .. }
                 if uses_action_input || runtime_ui || camera_active =>

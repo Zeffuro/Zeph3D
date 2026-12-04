@@ -14,6 +14,7 @@ impl ScriptEditor {
         assets: &mut AssetBrowser,
         root: Option<&Path>,
         session: &mut EditSession,
+        scene: &str,
     ) {
         let available_width = ui.available_width();
         let width = (available_width * 0.26)
@@ -68,9 +69,10 @@ impl ScriptEditor {
                 );
                 ui.separator();
             }
-            ui.vertical(|ui| self.show_source(ui, assets, session, root));
+            ui.vertical(|ui| self.show_source(ui, assets, session, root, scene));
         });
         self.show_confirmation(ui.ctx(), assets, session);
+        self.show_rename(ui.ctx(), assets, root);
         #[cfg(any(feature = "luau", feature = "wasm"))]
         self.show_insert_dialog(ui.ctx());
         self.show_personal_snippets(ui.ctx());
@@ -123,6 +125,7 @@ impl ScriptEditor {
         assets: &mut AssetBrowser,
         session: &mut EditSession,
         root: Option<&Path>,
+        scene: &str,
     ) {
         self.source_tabs(ui);
         let Some(index) = self.active else {
@@ -132,30 +135,26 @@ impl ScriptEditor {
             ui.weak("Choose a file or use New Script to create a script or surface shader.");
             return;
         };
-        if Kind::of(&self.documents[index].id) == Kind::Rust
-            && std::mem::take(&mut self.rust_overlays_changed)
-        {
-            self.rust_language
-                .set_overlays(
-                    self.documents
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(other, document)| {
-                            (other != index
-                                && document.id == self.documents[index].id
-                                && document.is_dirty())
-                            .then_some((document.path.as_path(), document.text.as_str()))
-                        }),
-                );
-        }
+        self.rename_history_shortcut(ui, assets);
+        let kind = Kind::of(&self.documents[index].id);
+        self.sync_source_overlays(index, kind);
+        let can_rename = self.can_start_rename();
+        let undo_rename = self.rename_history_available(false);
+        let redo_rename = self.rename_history_available(true);
         let open = &mut self.documents[index];
         let language = match Kind::of(&open.id) {
             Kind::Luau => &mut self.language,
             Kind::Rust => &mut self.rust_language,
             Kind::Wgsl => &mut self.shader_language,
         };
-        let kind = Kind::of(&open.id);
+        if kind != Kind::Wgsl {
+            language.set_animation_scope(session, scene, &open.id);
+        }
         let source = source_id(open, open.revision);
+        let mut rename = kind != Kind::Wgsl
+            && ui.memory(|memory| memory.has_focus(source))
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2));
+        let mut rename_history = None;
         let mut lookup = ui.memory(|memory| memory.has_focus(source))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F1));
         #[cfg(any(feature = "luau", feature = "wasm"))]
@@ -186,6 +185,25 @@ impl ScriptEditor {
                 lookup = true;
                 ui.close();
             }
+            if kind != Kind::Wgsl
+                && ui
+                    .add_enabled(can_rename, egui::Button::new("Rename Symbol…"))
+                    .on_hover_text("F2")
+                    .on_disabled_hover_text("Start language tools to rename a symbol")
+                    .clicked()
+            {
+                rename = true;
+                ui.close();
+            }
+            for (enabled, forward, title) in [
+                (undo_rename, false, "Undo Rename"),
+                (redo_rename, true, "Redo Rename"),
+            ] {
+                if enabled && ui.button(title).clicked() {
+                    rename_history = Some(forward);
+                    ui.close();
+                }
+            }
         });
         if lookup {
             let caret = egui::TextEdit::load_state(ui.ctx(), source)
@@ -208,8 +226,39 @@ impl ScriptEditor {
         {
             self.save_current(assets, session, index);
         }
+        if rename {
+            self.begin_rename(ui.ctx());
+        }
+        if let Some(forward) = rename_history {
+            self.rename_history_step(assets, forward);
+        }
         if kind != Kind::Wgsl && self.pending.is_none() && self.reference.is_none() {
             self.follow_definition(ui.ctx(), assets, root);
+        }
+    }
+
+    fn sync_source_overlays(&mut self, index: usize, kind: Kind) {
+        let peers = self
+            .documents
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index);
+        match kind {
+            Kind::Luau if std::mem::take(&mut self.luau_overlays_changed) => {
+                self.language.set_overlays(peers.filter_map(|(_, doc)| {
+                    doc.is_luau()
+                        .then_some((doc.path.as_path(), doc.text.as_str()))
+                }));
+            }
+            Kind::Rust if std::mem::take(&mut self.rust_overlays_changed) => {
+                let id = &self.documents[index].id;
+                self.rust_language
+                    .set_overlays(peers.filter_map(|(_, doc)| {
+                        (doc.id == *id && doc.is_dirty())
+                            .then_some((doc.path.as_path(), doc.text.as_str()))
+                    }));
+            }
+            Kind::Luau | Kind::Rust | Kind::Wgsl => {}
         }
     }
 

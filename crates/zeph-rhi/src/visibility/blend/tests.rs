@@ -232,6 +232,7 @@ fn authored_visibility_compacts_wide_groups_for_blending_and_shadows() -> Result
     let mut casters = IndexedShadowCasters::default();
     let lighting = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms {

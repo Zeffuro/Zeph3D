@@ -9,10 +9,14 @@ use zeph_render::{
 
 use super::{InspectorEdit, SelectionView, property_row};
 use crate::editor::{
+    assets::AssetBrowser,
     gameplay_fields::{action_value_field, action_value_label, choose_action, choose_variable},
     physics_colliders::edit_layer_selection,
     workbench_inspector::property_section,
 };
+
+mod bone_joint;
+mod bone_window;
 
 #[derive(Default)]
 pub(super) struct Draft {
@@ -32,6 +36,7 @@ impl Draft {
         ui: &mut egui::Ui,
         selection: &SelectionView<'_>,
         project: Option<&Project>,
+        assets: Option<&AssetBrowser>,
         filter: &str,
         previewing: bool,
     ) -> Option<InspectorEdit> {
@@ -47,7 +52,10 @@ impl Draft {
                 .find(|(_, collider)| collider.trigger && collider.entity == selection.active.id)
         });
         let hierarchy = selection.active.components.box_trigger_3d();
-        let source = if let Some(trigger) = hierarchy {
+        let bone = selection.active.components.bone_trigger_3d();
+        let source = if let Some(trigger) = bone {
+            &trigger.connections
+        } else if let Some(trigger) = hierarchy {
             &trigger.connections
         } else {
             &legacy?.1.connections
@@ -55,10 +63,20 @@ impl Draft {
         self.sync(selection, source);
         let values = gameplay_values(selection, project);
         let reveal = std::mem::take(&mut self.reveal);
-        let mut membership = hierarchy.and_then(|trigger| trigger.membership.clone());
+        let current_membership = bone
+            .map(|trigger| &trigger.membership)
+            .or_else(|| hierarchy.map(|trigger| &trigger.membership));
+        let mut membership = current_membership.cloned().flatten();
+        let mut joint = bone.and_then(|trigger| trigger.joint.clone());
+        let mut window = bone.and_then(|trigger| trigger.window.clone());
+        let skin = bone.and_then(|_| bone_joint::parent_skin(selection, project));
         let controls = |ui: &mut egui::Ui| {
             ui.add_enabled_ui(!previewing, |ui| {
-                if hierarchy.is_some() {
+                if bone.is_some() {
+                    bone_joint::show(ui, skin, &mut joint);
+                    bone_window::show(ui, skin, &mut window);
+                }
+                if current_membership.is_some() {
                     edit_layer_selection(
                         ui,
                         "Membership",
@@ -67,18 +85,14 @@ impl Draft {
                         &mut membership,
                     );
                 }
-                let phases: &[Phase] = if character.is_some()
-                    || source.iter().any(|connection| connection.event == Phase::Interacted)
+                let phases: &[Phase] = if bone.is_none() && (character.is_some()
+                    || source.iter().any(|connection| connection.event == Phase::Interacted))
                 {
                     &[Phase::Entered, Phase::Exited, Phase::Interacted]
                 } else {
                     &[Phase::Entered, Phase::Exited]
                 };
-                self.controls(
-                    ui,
-                    &values,
-                    phases,
-                )
+                self.controls(ui, &values, phases, assets)
             })
             .inner
         };
@@ -94,6 +108,25 @@ impl Draft {
             property_section(ui, "Trigger events", true, !filter.is_empty(), controls)
         };
         let connections = apply.flatten();
+        if let Some(trigger) = bone {
+            if joint == trigger.joint
+                && window == trigger.window
+                && membership == trigger.membership
+                && connections.is_none()
+            {
+                return None;
+            }
+            return Some(InspectorEdit::Apply(selection.edit(
+                EntityPropertyEdit::BoneTrigger3d {
+                    value: Box::new(zeph_render::components::BoneTrigger3d {
+                        joint,
+                        window,
+                        membership,
+                        connections: connections.unwrap_or_else(|| trigger.connections.clone()),
+                    }),
+                },
+            )));
+        }
         if let Some(trigger) = hierarchy {
             if membership == trigger.membership && connections.is_none() {
                 return None;
@@ -136,6 +169,7 @@ impl Draft {
         ui: &mut egui::Ui,
         values: &BTreeMap<String, GameplayValue>,
         phases: &[Phase],
+        assets: Option<&AssetBrowser>,
     ) -> Option<Vec<TriggerConnection>> {
         if values.is_empty() {
             ui.weak("Add a variable in Scene Settings or Project Settings to connect it here.");
@@ -166,7 +200,7 @@ impl Draft {
                     choose_variable(ui, values, &mut connection.variable, &mut connection.action);
                 });
                 if let Some(initial) = values.get(&connection.variable) {
-                    edit_action(ui, &mut connection.action, initial);
+                    edit_action(ui, &mut connection.action, initial, assets);
                 }
                 property_row(ui, "Repeat", |ui, _| {
                     ui.checkbox(&mut connection.once, "Once per Play");
@@ -249,8 +283,13 @@ fn phase_label(phase: Phase) -> &'static str {
     }
 }
 
-fn edit_action(ui: &mut egui::Ui, action: &mut Action, initial: &GameplayValue) {
+fn edit_action(
+    ui: &mut egui::Ui,
+    action: &mut Action,
+    initial: &GameplayValue,
+    assets: Option<&AssetBrowser>,
+) {
     property_row(ui, "Action", |ui, _| choose_action(ui, action, initial));
     let label = action_value_label(action);
-    property_row(ui, label, |ui, _| action_value_field(ui, action));
+    property_row(ui, label, |ui, _| action_value_field(ui, action, assets));
 }

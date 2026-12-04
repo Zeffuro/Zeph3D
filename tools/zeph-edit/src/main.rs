@@ -31,6 +31,7 @@ Commands are a JSON array, for example:
   [{"command":"set_scene_title","scene":"cube","title":"Preview"}, {"command":"undo"}]
 
 By default, edits are previews. --save updates the opened project after validation.
+Entity property inspection reports authored values, resolved animation graphs, and script field access.
 --output creates a new manifest file. Use .zephproject for a split project descriptor."#;
 
 fn main() -> Result<()> {

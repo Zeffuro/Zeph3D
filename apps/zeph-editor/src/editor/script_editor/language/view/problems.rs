@@ -2,6 +2,7 @@ use eframe::egui;
 use zeph_asset::MAX_SCRIPT_SOURCE_BYTES;
 
 use super::{Language, ScriptDocument, Severity, diagnostic_color};
+use crate::editor::script_editor::files::Kind;
 
 impl Language {
     pub(in crate::editor::script_editor) fn edit_docked(
@@ -48,12 +49,34 @@ impl Language {
             .diagnostics
             .as_ref()
             .map_or(&[][..], |diagnostics| diagnostics.items.as_slice());
+        let is_shader = Kind::of(&open.id) == Kind::Wgsl;
+        let shader_problem = self.shader_diagnostics.problem(open.revision, &open.text);
+        let checking_shader =
+            is_shader && self.shader_diagnostics.checking(open.revision, &open.text);
+        let file_error = file_error.filter(|message| {
+            !shader_problem.is_some_and(|problem| {
+                let headline = problem
+                    .message
+                    .split(": ")
+                    .next()
+                    .unwrap_or(&problem.message);
+                message.contains(problem.message.as_str())
+                    || message
+                        .lines()
+                        .any(|line| line.strip_prefix("error: ") == Some(headline))
+            })
+        });
         #[cfg(feature = "luau")]
         let syntax = open.syntax_error.as_deref();
         #[cfg(not(feature = "luau"))]
         let syntax: Option<&str> = None;
-        let limit = (open.text.len() > MAX_SCRIPT_SOURCE_BYTES)
-            .then_some("Script exceeds the 64 KiB source limit");
+        let limit = if is_shader {
+            (open.text.len() > zeph_rhi::project_surface::SOURCE_LIMIT)
+                .then_some("Shader exceeds the 64 KiB source limit")
+        } else {
+            (open.text.len() > MAX_SCRIPT_SOURCE_BYTES)
+                .then_some("Script exceeds the 64 KiB source limit")
+        };
         let lsp_error = self.error.as_deref();
         let lsp_warning = self
             .worker
@@ -67,7 +90,8 @@ impl Language {
             + [file_error, syntax, limit, lsp_error]
                 .into_iter()
                 .flatten()
-                .count();
+                .count()
+            + usize::from(shader_problem.is_some());
         let warnings = items
             .iter()
             .filter(|item| item.severity == Severity::Warning)
@@ -102,18 +126,42 @@ impl Language {
                         .max_height(150.0)
                         .show(ui, |ui| {
                             if errors + warnings + notes == 0 {
-                                ui.weak("No problems");
+                                ui.weak(if checking_shader {
+                                    "Checking shader…"
+                                } else {
+                                    "No problems"
+                                });
+                            }
+                            if let Some(problem) = shader_problem {
+                                if let Some((line, byte)) = problem.location {
+                                    let label = egui::RichText::new(format!(
+                                        "Error on line {line}: {}",
+                                        problem.message
+                                    ))
+                                    .color(ui.visuals().error_fg_color);
+                                    if ui
+                                        .add(egui::Button::new(label).wrap().frame(false))
+                                        .on_hover_text("Jump to source")
+                                        .clicked()
+                                    {
+                                        jump = Some(byte);
+                                        ui.close();
+                                    }
+                                } else {
+                                    ui.colored_label(ui.visuals().error_fg_color, &problem.message);
+                                }
                             }
                             for message in
                                 [file_error, syntax, limit, lsp_error].into_iter().flatten()
                             {
                                 ui.colored_label(ui.visuals().error_fg_color, message);
-                                if crate::editor::script_editor::files::Kind::of(&open.id)
-                                    == crate::editor::script_editor::files::Kind::Wgsl
+                                if is_shader
                                     && let Some(line) = shader_error_line(message)
+                                    && let Some(byte) =
+                                        super::navigation::line_start(&open.text, line)
                                     && ui.small_button(format!("Go to line {line}")).clicked()
                                 {
-                                    jump = super::navigation::line_start(&open.text, line);
+                                    jump = Some(byte);
                                     ui.close();
                                 }
                             }

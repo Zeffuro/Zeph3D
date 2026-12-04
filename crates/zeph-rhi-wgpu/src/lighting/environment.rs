@@ -83,10 +83,10 @@ impl Lighting {
                 device,
                 &self.shade_layout,
                 [directional, local],
-                view,
+                [view, &self.environment_brdf],
                 &self.environment_sampler,
-                &self.environment_brdf,
                 self.ray_mask(),
+                self.disabled_material_decals(),
             )
         })?;
         if let Some(environment) = &mut self.imported_environment

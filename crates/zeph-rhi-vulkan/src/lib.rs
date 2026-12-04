@@ -236,7 +236,7 @@ impl VulkanRenderer {
                 .lighting
                 .as_mut()
                 .expect("lighting resources were initialized")
-                .prepare(extent, format, frame, environment_view)?;
+                .prepare(extent, format, frame, environment_view, &resources.textures)?;
         }
         let acquired = unsafe {
             self.gpu.swapchain().acquire_next_image(
@@ -427,7 +427,7 @@ impl Renderer for VulkanRenderer {
         let resources = &mut *self.resources;
         resources.commands.retire_texture(texture)?;
         if let Some(lighting) = &mut resources.lighting {
-            lighting.retire_texture(texture, array_view);
+            lighting.retire_texture(texture, array_view)?;
         }
         resources.textures.remove(texture);
         Ok(())

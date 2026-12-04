@@ -24,7 +24,7 @@ pub(super) fn tools() -> Vec<Value> {
     edit_group["anyOf"] = json!([{"required":["fields"]},{"required":["present"]}]);
     let descriptions = [
         (
-            "Read scene IDs, asset IDs and the session revision.",
+            "Read scene IDs, asset IDs, prefab IDs and the session revision.",
             json!({}),
         ),
         (
@@ -32,11 +32,11 @@ pub(super) fn tools() -> Vec<Value> {
             json!({"scene":string}),
         ),
         (
-            "List component and field IDs, types, defaults and access information.",
+            "List component and field IDs, types, defaults and script access information.",
             json!({}),
         ),
         (
-            "Read effective field values and current revision for a scene entity.",
+            "Read a scene entity's effective authored values, resolved animation graph and metadata for fields scripts can access through entity references.",
             json!({"scene":string,"entity":string}),
         ),
         (

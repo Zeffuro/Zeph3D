@@ -6,8 +6,7 @@ use zeph_asset::AssetId;
 use zeph_gameplay::{GameplayValue, valid_gameplay_reference};
 
 use crate::{
-    BehaviorCondition, BehaviorStateMachine, CharacterTriggerPhase,
-    behavior_machine::BehaviorTransition, components::validate_entity_reference_path,
+    BehaviorStateMachine, CharacterTriggerPhase, components::validate_entity_reference_path,
 };
 
 #[cfg(test)]
@@ -53,23 +52,11 @@ impl BehaviorGraphSlots {
                 GameplayValue::Text(definition.initial.clone()),
             );
         }
-        for condition in definition
-            .transitions
-            .iter()
-            .flat_map(BehaviorTransition::conditions)
-        {
-            if let BehaviorCondition::Equals { variable, value } = condition {
-                slots
-                    .variables
-                    .entry(variable.clone())
-                    .or_insert_with(|| value.clone());
-            }
-        }
-        for write in definition.states.iter().flat_map(|state| &state.on_enter) {
+        for (variable, value) in definition.operands() {
             slots
                 .variables
-                .entry(write.variable.clone())
-                .or_insert_with(|| write.value.clone());
+                .entry(variable.to_owned())
+                .or_insert_with(|| value.into_owned());
         }
         definition.validate_values(&slots.variables)?;
         Ok(slots)
@@ -128,7 +115,7 @@ impl BehaviorGraphBinding {
         for condition in machine.transitions.iter_mut().flat_map(|transition| {
             std::iter::once(&mut transition.when).chain(&mut transition.also)
         }) {
-            if let BehaviorCondition::Equals { variable, .. } = condition {
+            if let Some(variable) = condition.variable_mut() {
                 *variable = self.variables[variable.as_str()].clone();
             }
         }

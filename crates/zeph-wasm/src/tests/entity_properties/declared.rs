@@ -6,6 +6,7 @@ const INPUT: &str = r#"
     (import "zeph_properties_v1" "property_i32" (func $integer (param i32 i32) (result i32)))
     (import "zeph_properties_v1" "property_string" (func $string (param i32 i32 i32 i32) (result i32)))
     (import "zeph_properties_v1" "property_asset" (func $asset (param i32 i32 i32 i32) (result i32)))
+    (import "zeph_properties_v1" "property_prefab" (func $prefab (param i32 i32 i32 i32) (result i32)))
     (memory (export "memory") 1)
     (data (i32.const 0) "zeph/script-properties")
     (data (i32.const 32) "score")
@@ -14,6 +15,8 @@ const INPUT: &str = r#"
     (data (i32.const 72) "cafe\c3\a9")
     (data (i32.const 80) "draft")
     (data (i32.const 96) "absent")
+    (data (i32.const 170) "pickup")
+    (data (i32.const 184) "optional_pickup")
     (func $assert (param i32) (if (i32.eqz (local.get 0)) (then unreachable)))
     (func $get (param $name i32) (param $len i32) (result i32)
         (call $read (i32.const 0) (i32.const 22) (local.get $name) (local.get $len) (i32.const 112)))
@@ -34,6 +37,12 @@ fn declared() -> Instance {
             Rule::Asset,
             Value::Asset(Some("texture/flag".into())),
         ),
+        (
+            "pickup",
+            Rule::Prefab,
+            Value::Prefab(Some("health-pickup".into())),
+        ),
+        ("optional_pickup", Rule::Prefab, Value::Prefab(None)),
     ];
     let (fields, values): (Vec<_>, Vec<_>) = rows
         .into_iter()
@@ -80,6 +89,13 @@ fn wasm_declared_script_properties_validate_types_and_rollback_after_trap() -> R
         (call $assert (i32.eq (i32.const 169) (i32.load8_u (i32.const 149))))
         (call $assert (i32.eq (i32.const 7) (call $get (i32.const 56) (i32.const 7))))
         (call $assert (i32.eq (i32.const 12) (call $asset (i32.const 56) (i32.const 7) (i32.const 144) (i32.const 12))))
+        (call $assert (i32.eq (i32.const 8) (call $get (i32.const 170) (i32.const 6))))
+        (call $assert (i32.eq (i32.const 13) (i32.load (i32.const 112))))
+        (call $assert (i32.eq (i32.const 13) (call $prefab (i32.const 170) (i32.const 6) (i32.const 144) (i32.const 16))))
+        (call $assert (i32.eq (i32.const 104) (i32.load8_u (i32.const 144))))
+        (call $assert (i32.eq (i32.const 112) (i32.load8_u (i32.const 156))))
+        (call $assert (i32.eqz (call $prefab (i32.const 184) (i32.const 15) (i32.const 144) (i32.const 16))))
+        (call $assert (i32.eqz (call $set (i32.const 170) (i32.const 6) (i32.const 5) (i32.const 72) (i32.const 6))))
         (call $assert (i32.eqz (call $get (i32.const 96) (i32.const 6))))
         (call $assert (i32.eqz (call $read (i32.const 1) (i32.const 21) (i32.const 32) (i32.const 5) (i32.const 112))))
         (call $assert (i32.eqz (call $set (i32.const 96) (i32.const 6) (i32.const 4) (i32.const 1) (i32.const 0))))

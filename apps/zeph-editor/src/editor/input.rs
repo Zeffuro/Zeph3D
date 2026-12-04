@@ -138,6 +138,9 @@ impl Editor {
     }
 
     pub(super) fn validate_game_input_capture(&mut self, ctx: &egui::Context, visible: bool) {
+        if !visible || !ctx.input(super::viewport::viewport_input_available) {
+            self.cancel_game_camera_drag();
+        }
         if let Some(session) = self.play.session.as_mut()
             && session.renderer.uses_visual_pointer()
             && (!visible || !ctx.input(|input| input.focused))
@@ -157,6 +160,7 @@ impl Editor {
     }
 
     pub(super) fn release_game_input(&mut self) {
+        self.cancel_game_camera_drag();
         if let Some(session) = self.play.session.as_mut() {
             self.preview_pending |= session
                 .renderer

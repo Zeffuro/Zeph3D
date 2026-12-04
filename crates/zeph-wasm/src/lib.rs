@@ -19,8 +19,13 @@ mod gameplay;
 mod imports;
 mod input;
 mod outline;
+mod prefab_spawn;
 mod properties;
+mod runtime_entities;
+mod trigger_events;
 mod ui_widgets;
+mod visual_pointer_events;
+mod world_selection;
 
 pub use properties::PropertyValue;
 
@@ -96,9 +101,13 @@ impl PluginEngine {
         if uses_outline {
             outline::link(&mut linker)?;
         }
-        let uses_entity_properties = module
+        let mut entity_property_imports = module
             .imports()
-            .any(|import| import.module() == entity_properties::NAMESPACE);
+            .filter(|import| import.module() == entity_properties::NAMESPACE)
+            .peekable();
+        let uses_entity_properties = entity_property_imports.peek().is_some();
+        let may_write_entity_basis =
+            entity_property_imports.any(|import| import.name() == entity_properties::WRITE_IMPORT);
         if uses_entity_properties {
             entity_properties::link(&mut linker)?;
         }
@@ -111,6 +120,40 @@ impl PluginEngine {
             reference_imports.any(|import| entity_references::is_native_import(import.name()));
         if uses_entity_references {
             entity_references::link(&mut linker, uses_native_component_fields)?;
+        }
+        let mut runtime_imports = module
+            .imports()
+            .filter(|import| import.module() == runtime_entities::NAMESPACE)
+            .peekable();
+        let uses_runtime_entities = runtime_imports.peek().is_some();
+        let uses_runtime_component_fields =
+            runtime_imports.any(|import| runtime_entities::is_component_import(import.name()));
+        if uses_runtime_entities {
+            runtime_entities::link(&mut linker, uses_runtime_component_fields)?;
+        }
+        let uses_trigger_events = module
+            .imports()
+            .any(|import| import.module() == trigger_events::NAMESPACE);
+        if uses_trigger_events {
+            trigger_events::link(&mut linker)?;
+        }
+        let uses_visual_pointer_events = module
+            .imports()
+            .any(|import| import.module() == visual_pointer_events::NAMESPACE);
+        if uses_visual_pointer_events {
+            visual_pointer_events::link(&mut linker)?;
+        }
+        let uses_world_selection = module
+            .imports()
+            .any(|import| import.module() == world_selection::NAMESPACE);
+        if uses_world_selection {
+            world_selection::link(&mut linker)?;
+        }
+        let uses_prefab_spawn = module
+            .imports()
+            .any(|import| import.module() == prefab_spawn::NAMESPACE);
+        if uses_prefab_spawn {
+            prefab_spawn::link(&mut linker)?;
         }
         let uses_ui = module
             .imports()
@@ -132,8 +175,18 @@ impl PluginEngine {
             uses_input,
             uses_outline,
             uses_entity_properties,
+            may_write_entity_basis,
             uses_entity_references,
             uses_native_component_fields,
+            uses_runtime_entities: uses_runtime_entities
+                || uses_trigger_events
+                || uses_visual_pointer_events
+                || uses_world_selection
+                || uses_prefab_spawn,
+            uses_runtime_component_fields,
+            uses_trigger_events,
+            uses_visual_pointer_events,
+            uses_world_selection,
             uses_ui,
             uses_ui_events,
         })
@@ -147,8 +200,14 @@ pub struct PluginModule {
     uses_input: bool,
     uses_outline: bool,
     uses_entity_properties: bool,
+    may_write_entity_basis: bool,
     uses_entity_references: bool,
     uses_native_component_fields: bool,
+    uses_runtime_entities: bool,
+    uses_runtime_component_fields: bool,
+    uses_trigger_events: bool,
+    uses_visual_pointer_events: bool,
+    uses_world_selection: bool,
     uses_ui: bool,
     uses_ui_events: bool,
 }
@@ -160,6 +219,22 @@ impl PluginModule {
 
     pub fn uses_action_input(&self) -> bool {
         self.uses_input
+    }
+
+    pub fn uses_trigger_events(&self) -> bool {
+        self.uses_trigger_events
+    }
+
+    pub fn uses_visual_pointer_events(&self) -> bool {
+        self.uses_visual_pointer_events
+    }
+
+    pub fn uses_world_selection(&self) -> bool {
+        self.uses_world_selection
+    }
+
+    pub fn uses_runtime_component_fields(&self) -> bool {
+        self.uses_runtime_component_fields
     }
 
     pub fn instantiate(&self, capabilities: Capabilities) -> Result<Plugin> {
@@ -253,7 +328,13 @@ impl PluginModule {
             uses_input: self.uses_input,
             uses_outline: self.uses_outline,
             uses_entity_properties: self.uses_entity_properties,
+            may_write_entity_basis: self.may_write_entity_basis,
             uses_native_component_fields: self.uses_native_component_fields,
+            uses_runtime_entities: self.uses_runtime_entities,
+            uses_runtime_component_fields: self.uses_runtime_component_fields,
+            uses_trigger_events: self.uses_trigger_events,
+            uses_visual_pointer_events: self.uses_visual_pointer_events,
+            uses_world_selection: self.uses_world_selection,
             uses_ui: self.uses_ui,
             uses_ui_events: self.uses_ui_events,
             faulted: false,
@@ -269,7 +350,13 @@ pub struct Plugin {
     uses_input: bool,
     uses_outline: bool,
     uses_entity_properties: bool,
+    may_write_entity_basis: bool,
     uses_native_component_fields: bool,
+    uses_runtime_entities: bool,
+    uses_runtime_component_fields: bool,
+    uses_trigger_events: bool,
+    uses_visual_pointer_events: bool,
+    uses_world_selection: bool,
     uses_ui: bool,
     uses_ui_events: bool,
     faulted: bool,
@@ -309,12 +396,36 @@ impl Plugin {
         self.uses_entity_properties
     }
 
+    pub fn may_write_entity_basis(&self) -> bool {
+        self.may_write_entity_basis
+    }
+
     pub fn uses_entity_references(&self) -> bool {
         self.store.data().entity_references.is_some()
     }
 
     pub fn uses_native_component_fields(&self) -> bool {
         self.uses_native_component_fields
+    }
+
+    pub fn uses_runtime_entities(&self) -> bool {
+        self.uses_runtime_entities
+    }
+
+    pub fn uses_runtime_component_fields(&self) -> bool {
+        self.uses_runtime_component_fields
+    }
+
+    pub fn uses_trigger_events(&self) -> bool {
+        self.uses_trigger_events
+    }
+
+    pub fn uses_visual_pointer_events(&self) -> bool {
+        self.uses_visual_pointer_events
+    }
+
+    pub fn uses_world_selection(&self) -> bool {
+        self.uses_world_selection
     }
 
     pub fn with_entity_references<R>(&mut self, f: impl FnOnce(&mut ReferenceFrame) -> R) -> R {

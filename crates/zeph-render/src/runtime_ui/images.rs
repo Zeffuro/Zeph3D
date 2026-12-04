@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use zeph_asset::{AssetId, CookedAssetDir, Texture};
-use zeph_rhi::{AlphaMode, MAX_VERTICES, Vertex};
+use zeph_rhi::{AlphaMode, MAX_UI_VERTICES, Vertex};
 use zeph_ui::{Document, Image, ImageAlpha, ImageFit, Item, Rect};
 
 use crate::{Project, geometry::QUAD_VERTICES};
@@ -64,7 +64,10 @@ impl Project {
     }
 
     pub(crate) fn validate_ui_image_sources(&self, directory: &Path) -> Result<()> {
-        let mut ids = self.ui_image_textures().peekable();
+        let mut ids = self
+            .ui_image_textures()
+            .chain(&self.item_icon_textures)
+            .peekable();
         if ids.peek().is_some() {
             let images = self
                 .read_ui_image_textures(&CookedAssetDir::open(&directory.join("assets"))?, ids)?;
@@ -89,6 +92,8 @@ impl Project {
 
 pub(super) struct Paint {
     dimensions: BTreeMap<AssetId, [u32; 2]>,
+    item_icons: Vec<(AssetId, [u32; 2])>,
+    icon_slots: HashMap<String, usize>,
     vertices: Vec<Vertex>,
     nodes: Vec<QuadTexture>,
     blended: bool,
@@ -98,12 +103,14 @@ pub(super) struct Paint {
 enum QuadTexture {
     Image(usize),
     Typeface(usize),
+    ItemIcon(usize),
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Draws<'a> {
     document: &'a Document,
     nodes: &'a [QuadTexture],
+    item_icons: &'a [(AssetId, [u32; 2])],
     pub blended: bool,
 }
 
@@ -125,6 +132,7 @@ impl<'a> Draws<'a> {
                 .typeface
                 .as_ref()
                 .expect("painted typeface"),
+            QuadTexture::ItemIcon(index) => &self.item_icons[index].0,
         }
     }
 
@@ -134,7 +142,7 @@ impl<'a> Draws<'a> {
 
     pub fn alpha(&self, quad: usize) -> AlphaMode {
         match self.nodes[quad] {
-            QuadTexture::Typeface(_) => AlphaMode::Blend,
+            QuadTexture::Typeface(_) | QuadTexture::ItemIcon(_) => AlphaMode::Blend,
             QuadTexture::Image(index) => match self.document.nodes[index]
                 .image
                 .as_ref()
@@ -177,6 +185,8 @@ impl Paint {
         }
         Ok(Self {
             dimensions,
+            item_icons: Vec::new(),
+            icon_slots: HashMap::new(),
             vertices: Vec::new(),
             nodes: Vec::new(),
             blended: false,
@@ -185,6 +195,15 @@ impl Paint {
 
     pub fn textures(&self) -> impl Iterator<Item = &AssetId> {
         self.dimensions.keys()
+    }
+
+    pub fn register_item_icon(&mut self, id: &AssetId, dimensions: [u32; 2]) {
+        if !self.icon_slots.contains_key(id.as_str()) {
+            self.icon_slots
+                .insert(id.to_string(), self.item_icons.len());
+            self.item_icons.push((id.clone(), dimensions));
+            self.dimensions.insert(id.clone(), dimensions);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -201,8 +220,34 @@ impl Paint {
         (!self.nodes.is_empty()).then_some(Draws {
             document,
             nodes: &self.nodes,
+            item_icons: &self.item_icons,
             blended: self.blended,
         })
+    }
+
+    pub fn push_item_icon(
+        &mut self,
+        id: &str,
+        rect: Rect,
+        clip: Rect,
+        size: [f32; 2],
+        depth: f32,
+    ) -> Result<()> {
+        let Some(&slot) = self.icon_slots.get(id) else {
+            return Ok(());
+        };
+        let dimensions = self.item_icons[slot].1;
+        if let Some(vertices) = fitted_quad(rect, clip, size, depth, dimensions, ImageFit::Contain)
+        {
+            ensure!(
+                self.vertices.len() + QUAD_VERTICES <= MAX_UI_VERTICES,
+                "runtime UI item icons exceed the vertex submission limit"
+            );
+            self.nodes.push(QuadTexture::ItemIcon(slot));
+            self.vertices.extend(vertices);
+            self.blended = true;
+        }
+        Ok(())
     }
 
     pub fn push(&mut self, item: &Item, image: &Image, depth: f32, size: [f32; 2], scale: f32) {
@@ -244,7 +289,7 @@ impl Paint {
         let [min, max] = glyph.texels.map(|[x, y]| [x / atlas[0], y / atlas[1]]);
         if let Some(mut vertices) = quad(glyph.rect, clip, size, layer.depth, Rect { min, max }) {
             ensure!(
-                self.vertices.len() + QUAD_VERTICES <= MAX_VERTICES,
+                self.vertices.len() + QUAD_VERTICES <= MAX_UI_VERTICES,
                 "runtime UI typeface exceeds the vertex submission limit"
             );
             self.nodes.push(QuadTexture::Typeface(item.node_index));

@@ -88,6 +88,7 @@ fn native_hdr_world_sprite_cutout_preserves_depth_and_atlas_mip() -> Result<()> 
                     vertices: &[],
                     uniforms,
                     environment: None,
+                    material_decals: None,
                     radiance_3d: None,
                 }),
                 project_surfaces: &[],
@@ -152,6 +153,7 @@ fn native_hdr_composition_preserves_depth_order_and_overlay_pixels() -> Result<(
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
         grade_ranges: Default::default(),
+        screen_edges: Default::default(),
     };
     let probe = |pixels: &[u8], x, y| {
         let index = ((y * extent.width + x) * 4) as usize;
@@ -225,6 +227,7 @@ fn native_hdr_composition_preserves_depth_order_and_overlay_pixels() -> Result<(
             lighting: Some(LightingFrame {
                 radiance_3d: None,
                 environment: None,
+                material_decals: None,
                 vertices: &[],
                 uniforms,
             }),

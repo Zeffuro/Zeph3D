@@ -1,0 +1,48 @@
+{
+  "id": "camera-motion",
+  "title": "Camera Motion Workshop",
+  "background": [0.018, 0.034, 0.061],
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "route-camera", "name": "Route camera", "transform": { "translation": [0, 1.8, 6] } },
+      { "id": "follow-camera", "name": "Follow camera", "transform": { "translation": [0, 2, 6] } },
+      { "id": "signal", "name": "Follow target", "transform": { "translation": [-1.4, 0.25, 0], "scale": [0.75, 0.75, 0.75] }, "visual": { "type": "mesh", "asset": "mesh/beacon" } },
+      { "id": "marker", "name": "Look At target", "transform": { "translation": [1.35, 0.20, -0.5], "rotation_degrees": [0, 25, 0], "scale": [0.45, 0.8, 0.45] }, "visual": { "type": "cube" } },
+      { "id": "follow-wall", "name": "Follow camera wall", "transform": { "translation": [-1.4, 1.25, 3.1], "scale": [0.8, 1.25, 0.14] },
+        "visual": { "type": "cube" }, "components": [{ "type": "zeph/camera-obstacle", "version": 1 }] },
+      { "id": "stage", "name": "Stage", "transform": { "translation": [0, -0.8, 0], "scale": [3.3, 0.16, 2.4] }, "visual": { "type": "cube" } }
+    ]
+  },
+  "cameras": {
+    "play": "route",
+    "views": [
+      {
+        "id": "route", "name": "Route", "attached_to": "route-camera",
+        "pose": { "target": [0, 0.2, 0], "yaw": 0.0, "pitch": -0.25, "distance": 6.5,
+                  "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54 }
+      },
+      {
+        "id": "tracked", "name": "Tracked", "attached_to": "follow-camera",
+        "pose": { "target": [0, 0.2, 0], "yaw": 0.0, "pitch": -0.25, "distance": 6.5,
+                  "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54 }
+      }
+    ],
+    "motion": {
+      "route": {
+        "type": "path",
+        "keys": [
+          { "time": 0, "interpolation": "hold", "pose": { "target": [-1.4, 0.25, 0], "yaw": -0.5, "pitch": -0.23, "distance": 5.2, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 46 } },
+          { "time": 1, "interpolation": "smooth", "pose": { "target": [0, 0.25, 0], "yaw": -0.35, "pitch": -0.28, "distance": 6.2, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54 } },
+          { "time": 3, "interpolation": "linear", "pose": { "target": [0.7, 0.3, -0.2], "yaw": 0.4, "pitch": -0.30, "distance": 6.4, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 53 } },
+          { "time": 4, "interpolation": "linear", "pose": { "target": [1.35, 0.2, -0.5], "yaw": 0.72, "pitch": -0.22, "distance": 5.4, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 48 } }
+        ]
+      },
+      "tracked": {
+        "type": "follow", "follow": "signal", "look_at": "marker", "offset": [0.2, 2.0, 6.0],
+        "offset_space": "world", "position_damping": 0.18, "aim_damping": 0.12, "teleport_distance": 12,
+        "collision": { "radius": 0.3, "pivot_height": 1.0, "recovery_damping": 0.25 }
+      }
+    }
+  }
+}

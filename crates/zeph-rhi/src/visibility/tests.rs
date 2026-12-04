@@ -175,6 +175,39 @@ fn authored_vertices_share_backing_across_rebuilds_and_read_reordered_ranges() -
 }
 
 #[test]
+fn authored_vertex_restore_keeps_the_current_mesh_as_upload_source() -> Result<()> {
+    let vertex = VisibilityMaterialVertex {
+        color: [1.0; 4],
+        normal_roughness: [0.0, 0.0, 1.0, 1.5],
+        ..Default::default()
+    };
+    let mut moved = vertex;
+    moved.position[0] = 0.5;
+    let rest = VisibilityMesh::new_authored(vec![vertex; 3], vec![0, 1, 2], vec![vec![3]])?;
+    let mut stream = AuthoredVertexStream::default();
+    stream.push(moved)?;
+    stream.append_from_mesh(&rest, 1..3)?;
+    let current = rest.with_authored_vertices(stream)?;
+
+    let mut stream = AuthoredVertexStream::default();
+    stream.retain_upload_source(&current);
+    stream.append_from_mesh(&rest, 0..1)?;
+    stream.append_from_mesh(&current, 1..3)?;
+    let restored = current.with_authored_vertices(stream)?;
+    assert_eq!(
+        restored.authored_vertex_copies(&current),
+        Some(
+            &[AuthoredVertexCopy {
+                source: 1..3,
+                destination: 1
+            }][..]
+        ),
+    );
+    assert!(restored.shares_material_vertex_span(&rest, 0..3));
+    Ok(())
+}
+
+#[test]
 fn authored_index_reuse_checks_new_vertex_bounds_and_draw_coverage() -> Result<()> {
     let vertex = VisibilityMaterialVertex {
         color: [1.0; 4],

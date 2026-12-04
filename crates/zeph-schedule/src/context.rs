@@ -95,6 +95,19 @@ impl Resources {
         self.world.get_mut::<T>(self.entity).ok()
     }
 
+    pub fn with_pair_mut<A: Component, B: Component, R>(
+        &mut self,
+        use_pair: impl FnOnce(&mut A, &mut B) -> R,
+    ) -> Option<R> {
+        if TypeId::of::<A>() == TypeId::of::<B>() {
+            return None;
+        }
+        let world = self.world.shared_access();
+        let mut a = world.get_mut::<A>(self.entity).ok()?;
+        let mut b = world.get_mut::<B>(self.entity).ok()?;
+        Some(use_pair(&mut a, &mut b))
+    }
+
     pub(crate) fn share(&mut self) -> SharedResources<'_> {
         SharedResources {
             world: self.world.shared_access(),
@@ -201,6 +214,31 @@ pub struct ResourceAccess<'a> {
 }
 
 impl ResourceAccess<'_> {
+    pub fn with_write_pair<A: Component, B: Component, R>(
+        &mut self,
+        visit: impl FnOnce(&mut A, &mut B) -> R,
+    ) -> Result<R, SystemError> {
+        self.access
+            .require::<A>(AccessKind::Resource, AccessMode::Write)?;
+        self.access
+            .require::<B>(AccessKind::Resource, AccessMode::Write)?;
+        if TypeId::of::<A>() == TypeId::of::<B>() {
+            return Err(AliasedQuery {
+                component: type_name::<A>(),
+            }
+            .into());
+        }
+        let world = &self.resources.world;
+        let id = self.resources.entity;
+        let mut a = world
+            .get_mut::<A>(id)
+            .map_err(|_| SystemError::MissingResource(type_name::<A>()))?;
+        let mut b = world
+            .get_mut::<B>(id)
+            .map_err(|_| SystemError::MissingResource(type_name::<B>()))?;
+        Ok(visit(&mut a, &mut b))
+    }
+
     pub fn with_read_write<R: Component, W: Component, T>(
         &mut self,
         visit: impl FnOnce(&R, &mut W) -> T,

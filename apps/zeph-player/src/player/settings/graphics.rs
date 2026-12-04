@@ -243,7 +243,7 @@ mod tests {
     use zeph_asset::AssetId;
     use zeph_input::{ActionMap, Control, Device, DeviceKind, Event, GamepadControl, Key, Router};
     use zeph_render::{
-        PlayerSettingsLabels, Project,
+        PlayerSettingsLabels,
         settings::{
             Capabilities, Category, FrameLimit, RenderScale, SettingsLayers, SettingsPatch,
             SettingsUiAction,
@@ -380,13 +380,7 @@ mod tests {
                 env!("CARGO_MANIFEST_DIR"),
                 "/../../projects/showcase/assets/ui/player-settings.json"
             )))?)?;
-            let project = Project::read_manifest(
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../projects/showcase/project.json"
-                ))
-                .as_slice(),
-            )?;
+            let project = crate::test_showcase::project()?;
             let labels = PlayerSettingsLabels {
                 detail: 31,
                 status: 32,

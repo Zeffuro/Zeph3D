@@ -1,6 +1,7 @@
 mod append;
 mod format;
 mod pose;
+mod retarget;
 mod surfaces;
 
 #[cfg(test)]
@@ -13,6 +14,10 @@ use serde::Deserialize;
 use crate::{ContentHash, MeshMaterial, MeshVertex};
 
 pub use pose::{SkinPose, SkinTangentFrame};
+pub use retarget::{
+    RetargetClipRecipe, RetargetFootContact, RetargetGroundContact, RetargetJointMapping,
+    RetargetProfile, RetargetTranslation,
+};
 pub use surfaces::{SkinPrimitive, SkinSurfaces};
 
 const MAX_JOINTS: usize = 1024;

@@ -90,7 +90,7 @@ In **Project Settings → Player**, use **Shadows** to follow the scene or disab
 
 ## Add an engine development fixture
 
-The player loads `projects/showcase/project.json` from disk. Add a scene with a unique ID, a title, a linear RGB background, and a geometry configuration. The existing entries show the version 1 schema. Pair each new visible engine feature with a showcase scene or interaction so it can be exercised from the player.
+Open [project.zephproject](../projects/showcase/project.zephproject) to browse the scene index. Add a JSON file under [scenes](../projects/showcase/scenes) with a unique ID, a title, a linear RGB background, and a geometry configuration. Add its ID and relative path to `scene_files`. Pair each new visible engine feature with a showcase scene or interaction so it can be exercised from the player.
 
 ```sh
 cargo run --locked -p zeph-player -- --list-scenes

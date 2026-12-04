@@ -439,6 +439,9 @@ fn docked_luau_language_completion_and_highlighting_replay() -> Result<()> {
                 ..Default::default()
             },
             |ui| {
+                editor
+                    .language
+                    .prepare_luau_tools(ui.ctx(), Some(root.path()));
                 if focus {
                     let id = egui::Id::new(("luau-source", &path, load_revision));
                     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -451,7 +454,7 @@ fn docked_luau_language_completion_and_highlighting_replay() -> Result<()> {
                     ui.memory_mut(|memory| memory.request_focus(id));
                     focus = false;
                 }
-                editor.show(ui, &mut assets, Some(root.path()), &mut session);
+                editor.show(ui, &mut assets, Some(root.path()), &mut session, "main");
             },
         )
     };
@@ -637,7 +640,10 @@ fn docked_luau_automatic_identifier_completion_renders_an_inline_suffix_and_acce
                 ..Default::default()
             },
             |ui| {
-                editor.show(ui, &mut assets, Some(root.path()), &mut session);
+                editor
+                    .language
+                    .prepare_luau_tools(ui.ctx(), Some(root.path()));
+                editor.show(ui, &mut assets, Some(root.path()), &mut session, "main");
             },
         )
     };

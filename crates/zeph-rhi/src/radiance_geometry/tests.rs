@@ -19,6 +19,7 @@ fn hdr(vertices: &[LightingVertex]) -> Frame<'_> {
         draws: &[],
         lighting: Some(LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             vertices,
             uniforms,
             environment: None,

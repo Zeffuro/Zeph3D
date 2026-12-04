@@ -1,10 +1,10 @@
-use std::{collections::HashMap, fmt::Write, path::Path};
+use std::{collections::HashMap, fmt::Write, fs::File, io::Read, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec4};
 use zeph_asset::{
     Asset, AssetId, AssetKind, Dependency, DependencyKind, JointTransform, MAX_FILE_BYTES,
-    SkeletonJoint, SkinAsset, content_hash, encode, read_file,
+    RetargetClipRecipe, SkeletonJoint, SkinAsset, content_hash, encode, read_file,
 };
 
 use super::{SceneGraph, clips, rest_transform};
@@ -15,6 +15,24 @@ const INCOMPATIBLE: &str =
 const REST_TOLERANCE: f32 = 0.0001;
 
 pub fn bind_clips(path: &Path, id: &AssetId, target_path: &Path) -> Result<Vec<u8>> {
+    bind(path, id, target_path, None)
+}
+
+pub fn retarget_clip(
+    path: &Path,
+    id: &AssetId,
+    target_path: &Path,
+    recipe_path: &Path,
+) -> Result<Vec<u8>> {
+    bind(path, id, target_path, Some(recipe_path))
+}
+
+fn bind(
+    path: &Path,
+    id: &AssetId,
+    target_path: &Path,
+    recipe_path: Option<&Path>,
+) -> Result<Vec<u8>> {
     let target_bytes = read_file(target_path)?;
     let target_asset = Asset::decode(&target_bytes)
         .with_context(|| format!("read target animation {}", target_path.display()))?;
@@ -33,6 +51,11 @@ pub fn bind_clips(path: &Path, id: &AssetId, target_path: &Path) -> Result<Vec<u
         .filter(|dependency| dependency.kind == DependencyKind::Asset)
         .collect();
     dependencies.push(provenance(&origin, "target", &target_bytes)?);
+    let recipe = recipe_path.map(retarget_recipe).transpose()?;
+    if let Some((_, bytes)) = &recipe {
+        dependencies.push(provenance(&origin, "retarget", bytes)?);
+    }
+    let recipe = recipe.as_ref().map(|(recipe, _)| recipe);
 
     let extension = path.extension();
     let skin = if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("zasset")) {
@@ -46,13 +69,21 @@ pub fn bind_clips(path: &Path, id: &AssetId, target_path: &Path) -> Result<Vec<u
         let donor = SkinAsset::decode(&donor_asset)
             .with_context(|| format!("read donor animation {}", path.display()))?;
         dependencies.push(provenance(&origin, "donor", &donor_bytes)?);
-        append_cooked(target, &donor)?
+        if let Some(recipe) = recipe {
+            append_retargeted(target, &donor, recipe)?
+        } else {
+            append_cooked(target, &donor)?
+        }
     } else {
         ensure!(
             extension.is_some_and(
                 |ext| ext.eq_ignore_ascii_case("gltf") || ext.eq_ignore_ascii_case("glb")
             ),
             "Clip donor must end in .gltf, .glb or .zasset"
+        );
+        ensure!(
+            recipe.is_none(),
+            "Import the donor as a cooked animation before retargeting. Use zeph-cook anim or import the donor in Assets."
         );
         let source = gltf_source::load_with_origin(path, origin)
             .with_context(|| format!("load clip donor {}", path.display()))?;
@@ -67,6 +98,30 @@ pub fn bind_clips(path: &Path, id: &AssetId, target_path: &Path) -> Result<Vec<u
         &dependencies,
         &skin.encode_payload(),
     )
+}
+
+fn retarget_recipe(path: &Path) -> Result<(RetargetClipRecipe, Vec<u8>)> {
+    const LIMIT: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    File::open(path)
+        .with_context(|| format!("open retarget mapping {}", path.display()))?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= LIMIT,
+        "Retarget mapping exceeds 1 MiB"
+    );
+    let recipe = serde_json::from_slice(&bytes).context("read retarget mapping")?;
+    Ok((recipe, bytes))
+}
+
+fn append_retargeted(
+    target: SkinAsset,
+    donor: &SkinAsset,
+    recipe: &RetargetClipRecipe,
+) -> Result<SkinAsset> {
+    let clip = target.retarget_clip(donor, recipe)?;
+    target.with_appended_clips([(recipe.name.clone(), clip)])
 }
 
 fn provenance(origin: &str, role: &str, bytes: &[u8]) -> Result<Dependency> {
@@ -171,7 +226,7 @@ impl<'a> Binding<'a> {
         let included = graph
             .instance
             .as_ref()
-            .map(|(_, skin)| graph.skin_nodes(skin))
+            .map(|instance| graph.skin_nodes(&instance.skin))
             .transpose()?;
         let nodes = graph.order.iter().filter(|node| {
             included

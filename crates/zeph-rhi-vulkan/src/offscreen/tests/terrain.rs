@@ -120,6 +120,7 @@ fn native_terrain_paints_only_the_flat_prefix_and_survives_texture_replacement()
                 ..LightingUniforms::zeroed()
             },
             environment: None,
+            material_decals: None,
             radiance_3d: None,
         };
         let rendered = Frame {

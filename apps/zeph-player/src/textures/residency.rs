@@ -215,7 +215,7 @@ impl Residency {
             for entry in self.entries.values_mut() {
                 entry.demand = 0.0;
             }
-            frame.indexed_texture_demand(extent, &self.demand, |id, pixels| {
+            frame.indexed_texture_demand(extent, &mut self.demand, |id, pixels| {
                 if let Some(entry) = self.entries.get_mut(id) {
                     entry.demand = entry.demand.max(pixels);
                 }

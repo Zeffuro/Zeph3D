@@ -147,13 +147,13 @@ impl LiveInput {
             }
             let mut tick = u64::try_from(TickClock::tick(time))?;
             for _ in 0..self.clock.steps(elapsed) {
-                let frame = if consumed || !self.active {
+                let frame = if consumed {
                     InputFrame {
                         context: zeph_input::Context::Menu,
                         ..InputFrame::default()
                     }
                 } else {
-                    self.router.next_tick()
+                    self.next_frame()
                 };
                 scene.apply_action_input(&frame)?;
                 tick += 1;
@@ -199,7 +199,14 @@ impl LiveInput {
     }
 
     pub fn next_frame(&mut self) -> InputFrame {
-        self.router.next_tick()
+        if self.active {
+            self.router.next_tick()
+        } else {
+            InputFrame {
+                context: zeph_input::Context::Menu,
+                ..InputFrame::default()
+            }
+        }
     }
 
     pub fn menu_command(

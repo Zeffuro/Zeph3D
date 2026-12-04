@@ -2,11 +2,12 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 
 use eframe::egui;
 use zeph_asset::AssetId;
-use zeph_render::{Entity, script_properties::ScriptAssetKind};
+use zeph_render::{Entity, PrefabLibrary, script_properties::ScriptAssetKind};
 
 use crate::editor::{
     assets::{AssetBrowser, AssetPicker, BrowserKind},
     entities::DraggedEntity,
+    prefabs::DraggedPrefab,
 };
 
 use super::super::SelectionView;
@@ -14,7 +15,7 @@ use super::super::SelectionView;
 #[derive(Clone, Copy)]
 pub(super) enum ReferenceSource<'a> {
     Mesh(&'a Arc<[AssetId]>),
-    Runtime(&'a Arc<[AssetId]>, BrowserKind),
+    Catalog(&'a Arc<[AssetId]>, BrowserKind),
     UnavailableAsset,
     Entity(&'a SelectionView<'a>),
 }
@@ -27,6 +28,7 @@ pub(super) struct ReferencePicker {
     indexed_meshes: Arc<[AssetId]>,
     mesh_catalog: Arc<[AssetId]>,
     entity_query: String,
+    prefab_query: String,
 }
 
 impl ReferencePicker {
@@ -47,7 +49,7 @@ impl ReferencePicker {
             }
             match source {
                 ReferenceSource::Mesh(meshes) => self.choose_mesh(ui, meshes, active),
-                ReferenceSource::Runtime(ids, kind) => {
+                ReferenceSource::Catalog(ids, kind) => {
                     let active = active.and_then(|id| AssetId::parse(id).ok());
                     self.script_picker
                         .choose(ui, ids, active.as_ref(), kind.label())
@@ -79,7 +81,7 @@ impl ReferencePicker {
                     ReferenceSource::Mesh(ids) => {
                         drop.kind == BrowserKind::Mesh && ids.contains(&drop.id)
                     }
-                    ReferenceSource::Runtime(ids, kind) => {
+                    ReferenceSource::Catalog(ids, kind) => {
                         drop.kind == kind && ids.contains(&drop.id)
                     }
                     _ => false,
@@ -137,6 +139,67 @@ impl ReferencePicker {
             );
             if response.dnd_release_payload::<DraggedEntity>().is_some() {
                 return Some(Some(target.id.clone()));
+            }
+        }
+        field.inner.flatten()
+    }
+
+    pub(super) fn script_prefab(
+        &mut self,
+        ui: &mut egui::Ui,
+        prefabs: &PrefabLibrary,
+        project: Option<&Path>,
+        active: Option<&str>,
+        field_label: egui::Id,
+    ) -> Option<Option<String>> {
+        let label = active.unwrap_or("Unset");
+        let enabled = ui.is_enabled();
+        let field = combo(ui, label, true).show_ui(ui, |ui| {
+            if !enabled {
+                ui.close();
+                return None;
+            }
+            if ui.selectable_label(active.is_none(), "Unset").clicked() {
+                ui.close();
+                return active.is_some().then_some(None);
+            }
+            if prefabs.is_empty() {
+                ui.weak("Capture a prefab from the Hierarchy first.");
+                return None;
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.prefab_query).hint_text("Find prefab"));
+            let query = self.prefab_query.trim().to_ascii_lowercase();
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for id in prefabs.keys().filter(|id| id.contains(query.as_str())) {
+                        if ui
+                            .selectable_label(active == Some(id.as_str()), id)
+                            .clicked()
+                        {
+                            ui.close();
+                            return (active != Some(id.as_str())).then(|| Some(id.clone()));
+                        }
+                    }
+                    None
+                })
+                .inner
+        });
+        let response = field.response.labelled_by(field_label).on_hover_text(label);
+        if response.enabled()
+            && let Some(prefab) = response.dnd_hover_payload::<DraggedPrefab>()
+            && Some(prefab.project_root.as_path()) == project
+            && active != Some(prefab.id.as_str())
+            && prefabs.contains_key(&prefab.id)
+        {
+            ui.painter().rect_stroke(
+                response.rect,
+                ui.visuals().widgets.active.corner_radius,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+            if response.dnd_release_payload::<DraggedPrefab>().is_some() {
+                return Some(Some(prefab.id.clone()));
             }
         }
         field.inner.flatten()

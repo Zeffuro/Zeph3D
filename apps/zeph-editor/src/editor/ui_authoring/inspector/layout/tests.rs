@@ -65,3 +65,49 @@ fn layout_search_only_finds_controls_available_to_the_widget() {
     assert!(scroll.iter().any(|label| label == "Scroll vertically"));
     assert!(!scroll.iter().any(|label| label == "Child layout"));
 }
+
+#[test]
+fn grid_inspector_exposes_axis_spacing_without_overriding_inherited_values() {
+    let mut layout = zeph_ui::Layout {
+        flow: Flow::Grid,
+        gap: 12.0,
+        ..Default::default()
+    };
+    let legacy = layout;
+    let fixed = search(&mut layout, &Widget::Panel, "layout");
+    for label in [
+        "Column sizing",
+        "Fixed",
+        "Columns",
+        "Shared gap",
+        "Column gap",
+        "Row gap",
+    ] {
+        assert!(fixed.iter().any(|text| text == label), "{fixed:?}");
+    }
+    assert!(!fixed.iter().any(|label| label == "Minimum cell width"));
+    assert_eq!(layout, legacy);
+
+    layout.min_cell_width = Some(160.0);
+    layout.column_gap = Some(20.0);
+    let edited = layout;
+    let responsive = search(&mut layout, &Widget::Panel, "responsive");
+    for label in ["Column sizing", "Responsive", "Minimum cell width"] {
+        assert!(
+            responsive.iter().any(|text| text == label),
+            "{responsive:?}"
+        );
+    }
+    assert!(!responsive.iter().any(|label| label == "Columns"));
+    let spacing = search(&mut layout, &Widget::Panel, "grid spacing");
+    assert!(spacing.iter().any(|label| label == "Column gap"));
+    assert!(spacing.iter().any(|label| label == "Row gap"));
+    assert_eq!(
+        spacing
+            .iter()
+            .filter(|label| label.as_str() == "Reset")
+            .count(),
+        1
+    );
+    assert_eq!(layout, edited);
+}

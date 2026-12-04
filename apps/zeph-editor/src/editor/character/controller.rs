@@ -2,10 +2,14 @@ use std::ops::RangeInclusive;
 
 use eframe::egui;
 use zeph_render::{
-    CharacterFacing, CharacterJumpSource, CharacterSettings, MovementBasis, editing::EditCommand,
+    CharacterFacing, CharacterJumpSource, CharacterSettings, MovementBasis,
+    components::MotorShape3d, editing::EditCommand,
 };
 
-use super::{Editor, capsule_fit, foot_placement, locomotion, movement_basis_name, scene_entities};
+use super::{
+    Editor, actor_root_picker, camera_rig_fields, capsule_fit, foot_placement, locomotion,
+    model_facing, movement_basis_name, scene_entities,
+};
 use crate::editor::workbench_inspector::{property_row, property_section};
 
 impl Editor {
@@ -19,10 +23,16 @@ impl Editor {
         if !self.entities.matches_property(&[
             "character controller",
             "motor",
+            "actor root",
+            "input map",
             "movement basis",
             "camera",
+            "auto orbit speed",
+            "obstruction response",
             "forward",
             "facing",
+            "visual yaw",
+            model_facing::LABEL,
             "move speed",
             "jump",
             "jump source",
@@ -30,6 +40,11 @@ impl Editor {
             "jump speed",
             "capsule radius",
             "capsule height",
+            "shape",
+            "box",
+            "width",
+            "height",
+            "depth",
             "feet offset",
             "fit capsule to visual",
             "terrain movement",
@@ -54,18 +69,28 @@ impl Editor {
             && self.inspector_mode() == crate::editor::entities::InspectorMode::Idle;
         let searching = self.entities.searching_properties();
         let mut fit_visual = None;
+        let mut turn_model = None;
         ui.push_id((&self.selected, &current.actor), |ui| {
             property_section(ui, "Character Controller", true, searching, |ui| {
                 ui.add_enabled_ui(editable, |ui| {
                     ui.push_id(self.session.revision(), |ui| {
+                        actor_root_picker(ui, scene, &mut config);
                         movement_basis(ui, &mut config);
                         facing(ui, &mut config);
+                        turn_model = model_facing::show(ui, &self.selected, scene, &config.actor);
                         motor_fields(ui, &mut config);
                     });
-                    fit_visual = capsule_fit::choose_visual(ui, scene, &config.actor);
-                    property_section(ui, "Camera and forward", false, searching, |ui| {
-                        ui.label("The automatic Play camera orbits this actor. For a fixed or following view, add a Camera from Add root in the Hierarchy and turn on Use for Play in its Inspector.");
-                        ui.label("Cameras and characters face local -Z. Rotate an imported visual child to face the root's -Z.");
+                    if config.motor.shape == MotorShape3d::Capsule {
+                        fit_visual = capsule_fit::choose_visual(ui, scene, &config.actor);
+                    }
+                    Self::input_map_link(ui);
+                    property_section(ui, "Orbit Camera", false, searching, |ui| {
+                        camera_rig_fields(
+                            ui,
+                            &mut config.camera,
+                            self.session.project(),
+                            &mut config.collision.camera,
+                        );
                     });
                     property_section(ui, "Terrain Movement", false, searching, |ui| {
                         ui.push_id(self.session.revision(), |ui| {
@@ -78,20 +103,26 @@ impl Editor {
                             .next()
                             .is_some()
                     {
-                        property_section(ui, "Locomotion", false, searching, |ui| {
-                            ui.push_id(
-                                self.document.as_ref().map(|document| document.path()),
-                                |ui| {
-                                    locomotion::show(
-                                        ui,
-                                        scene,
-                                        self.session.project(),
-                                        self.session.revision(),
-                                        &mut config,
-                                    );
-                                },
-                            );
-                        });
+                        property_section(
+                            ui,
+                            "Locomotion",
+                            config.locomotion.is_none(),
+                            searching,
+                            |ui| {
+                                ui.push_id(
+                                    self.document.as_ref().map(|document| document.path()),
+                                    |ui| {
+                                        locomotion::show(
+                                            ui,
+                                            scene,
+                                            self.session.project(),
+                                            self.session.revision(),
+                                            &mut config,
+                                        );
+                                    },
+                                );
+                            },
+                        );
                     }
                     ui.push_id(
                         self.document.as_ref().map(|document| document.path()),
@@ -128,10 +159,23 @@ impl Editor {
             }
         }
         if editable && &config != current {
+            let next_actor = (config.actor != current.actor).then(|| config.actor.clone());
+            let revision = self.session.revision();
             self.execute(EditCommand::SetCharacter {
                 scene: self.selected.clone(),
                 character: Some(Box::new(config)),
             });
+            if let Some(actor) = next_actor
+                && self.session.revision() != revision
+            {
+                let _ = super::super::control::select_authored_entity(self, Some(&actor), false);
+            }
+        }
+        if editable
+            && let Some(commands) = turn_model
+            && let Err(error) = self.apply_entity_edit_batch(commands, None)
+        {
+            self.error = Some(format!("Turn Model: {error:#}"));
         }
     }
 }
@@ -165,9 +209,7 @@ pub(super) fn movement_basis(ui: &mut egui::Ui, config: &mut CharacterSettings) 
             })
             .response
             .labelled_by(label)
-            .on_hover_text(
-                "World forward points along -Z. Actor heading follows the root's local -Z. Camera yaw follows the Play camera's horizontal direction. Change bindings in the Project Input Map.",
-            );
+            .on_hover_text("Choose world axes, the actor's heading, or the Play camera's heading.");
     });
 }
 
@@ -196,16 +238,61 @@ pub(super) fn facing(ui: &mut egui::Ui, config: &mut CharacterSettings) {
             })
             .response
             .labelled_by(label)
-            .on_hover_text(
-                "Face the movement input or keep the actor rotation. For an imported model facing the wrong way, rotate its visual child to face the root's local -Z.",
-            );
+            .on_hover_text("Choose how the actor turns during movement.");
+    });
+}
+
+pub(in crate::editor) fn motor_shape_picker(
+    ui: &mut egui::Ui,
+    current: Option<bool>,
+) -> (Option<bool>, egui::Response) {
+    let response = egui::ComboBox::from_id_salt("motor-shape")
+        .selected_text(match current {
+            Some(false) => "Capsule",
+            Some(true) => "Box",
+            None => "Mixed values",
+        })
+        .show_ui(ui, |ui| {
+            let mut choice = None;
+            for (label, value) in [("Capsule", false), ("Box", true)] {
+                let selected = current == Some(value);
+                if ui.selectable_label(selected, label).clicked() && !selected {
+                    choice = Some(value);
+                }
+            }
+            choice
+        });
+    (response.inner.flatten(), response.response)
+}
+
+pub(super) fn motor_shape(ui: &mut egui::Ui, config: &mut CharacterSettings) {
+    let motor = &mut config.motor;
+    property_row(ui, "Shape", |ui, label| {
+        let (choice, response) = motor_shape_picker(ui, Some(motor.shape != MotorShape3d::Capsule));
+        response.labelled_by(label).on_hover_text(
+            "A box stays upright and aligned to the world axes as the visual turns.",
+        );
+        if let Some(box_shape) = choice {
+            motor.shape = if box_shape {
+                let diameter = 2.0 * motor.radius;
+                MotorShape3d::Box {
+                    width: diameter,
+                    depth: diameter,
+                }
+            } else {
+                motor.radius = motor
+                    .radius
+                    .max(motor.skin.next_up())
+                    .min(motor.height * 0.5);
+                MotorShape3d::Capsule
+            };
+        }
     });
 }
 
 fn motor_fields(ui: &mut egui::Ui, config: &mut CharacterSettings) {
+    motor_shape(ui, config);
     let motor = &mut config.motor;
-    let min_height = 2.0 * motor.radius;
-    let radius_range = motor.skin.next_up()..=(motor.height * 0.5);
     number_property(
         ui,
         "Move speed",
@@ -220,31 +307,48 @@ fn motor_fields(ui: &mut egui::Ui, config: &mut CharacterSettings) {
         &mut config.jump_source,
         &mut motor.jump_speed,
     );
-    for (label, field, range, speed, hint) in [
-        (
-            "Capsule height",
-            &mut motor.height,
-            min_height..=f32::MAX,
-            0.01,
-            "Full capsule height, including its rounded ends.",
-        ),
-        (
-            "Capsule radius",
-            &mut motor.radius,
-            radius_range,
-            0.01,
-            "The radius must exceed the collision skin and fit within half the height.",
-        ),
-        (
-            "Feet offset",
-            &mut config.feet_offset,
-            -f32::MAX..=f32::MAX,
-            0.01,
-            "World Y offset from the entity origin to the bottom of the capsule.",
-        ),
-    ] {
-        number_property(ui, label, field, range, speed, hint);
+    match &mut motor.shape {
+        MotorShape3d::Capsule => {
+            number_property(
+                ui,
+                "Capsule height",
+                &mut motor.height,
+                2.0 * motor.radius..=f32::MAX,
+                0.01,
+                "Full capsule height, including its rounded ends.",
+            );
+            number_property(
+                ui,
+                "Capsule radius",
+                &mut motor.radius,
+                motor.skin.next_up()..=(motor.height * 0.5),
+                0.01,
+                "The radius must exceed the collision skin and fit within half the height.",
+            );
+        }
+        MotorShape3d::Box { width, depth } => {
+            let range = (2.0 * motor.skin).next_up()..=f32::MAX;
+            for (label, field, hint) in [
+                ("Width", width, "Full box width along world X."),
+                (
+                    "Height",
+                    &mut motor.height,
+                    "Full box height along world Y.",
+                ),
+                ("Depth", depth, "Full box depth along world Z."),
+            ] {
+                number_property(ui, label, field, range.clone(), 0.01, hint);
+            }
+        }
     }
+    number_property(
+        ui,
+        "Feet offset",
+        &mut config.feet_offset,
+        -f32::MAX..=f32::MAX,
+        0.01,
+        "World Y offset from the entity origin to the bottom of the collision shape.",
+    );
 }
 
 pub(super) fn jump_fields(
@@ -316,7 +420,7 @@ fn terrain_fields(ui: &mut egui::Ui, config: &mut CharacterSettings) {
         (
             "Ground snap",
             &mut motor.ground_snap,
-            "Maximum distance the capsule follows the ground when descending.",
+            "Maximum distance the collision shape follows the ground when descending.",
         ),
     ] {
         number_property(ui, title, value, 0.0..=f32::MAX, 0.01, hint);

@@ -1,0 +1,28 @@
+{
+  "id": "prefab-workshop",
+  "title": "Prefab Workshop",
+  "background": [0.012, 0.021, 0.033],
+  "projection": "isometric",
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {
+        "id": "left-display", "name": "Left Display",
+        "transform": { "translation": [-1.6, 0, 0.2], "rotation_degrees": [0, 15, 0] }
+      },
+      {
+        "id": "right-display", "name": "Right Display",
+        "transform": { "translation": [1.35, 0, -0.25], "rotation_degrees": [0, -25, 0] }
+      }
+    ],
+    "prefab_instances": [
+      { "anchor": "left-display", "prefab": "signal-display" },
+      {
+        "anchor": "right-display", "prefab": "signal-display",
+        "overrides": {
+          "stand/beacon": { "name": "Raised Beacon", "transform": { "translation": [null, 0.58, null] } }
+        }
+      }
+    ]
+  }
+}

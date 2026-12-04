@@ -1,0 +1,50 @@
+{
+  "id": "traveling-pulse-range",
+  "title": "Traveling Pulse Range",
+  "background": [0.026, 0.018, 0.05],
+  "hdr": { "shadow_cascades": {} },
+  "runtime_ui": { "document": "ui/ability-trials", "font": "texture/canvas-font",
+    "trial_hud": { "heading": 3, "status": 4, "controls": 6 } },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "actor", "name": "Player avatar", "transform": { "translation": [0, 0.02, 2.4] } },
+      { "id": "avatar-trail", "name": "Avatar movement trail", "parent": "actor",
+        "transform": { "translation": [0, 0.23, 0] },
+        "components": [{ "type": "zeph/movement-trail", "version": 1, "fields": {
+          "camera_facing": true, "lifetime_ticks": 36, "max_segments": 20,
+          "min_distance": 0.08, "break_distance": 1.5, "width": 0.18,
+          "red": 1.0, "green": 0.49, "blue": 0.14, "alpha": 0.88
+        } }] },
+      { "id": "deck", "name": "Range deck",
+        "transform": { "translation": [0, -0.25, -2.6], "scale": [4.5, 0.25, 7.1] }, "visual": { "type": "cube" } },
+      { "id": "cover", "name": "Cover block",
+        "transform": { "translation": [-2.1, 0.61, -2.25], "scale": [0.55, 0.61, 0.32] }, "visual": { "type": "cube" } },
+      { "id": "near-target", "name": "Near target", "transform": { "translation": [0, 0.8, -0.7] } },
+      { "id": "far-target", "name": "Far target", "transform": { "translation": [0, 0.8, -4.55] } },
+      { "id": "ally", "name": "Blue-team marker", "transform": { "translation": [0.1, 0.8, 0.65], "scale": [0.23, 0.23, 0.23] }, "visual": { "type": "cube" } }
+    ],
+    "prefab_instances": [
+      { "anchor": "actor", "prefab": "trial-avatar" },
+      { "anchor": "near-target", "prefab": "trial-target" },
+      { "anchor": "far-target", "prefab": "trial-target" }
+    ],
+    "character": {
+      "actor": "actor",
+      "motor": { "height": 1.55, "radius": 0.28, "speed": 3.8 },
+      "camera": { "distance": 6.2, "target_height": 1.0, "pitch": 0.70, "yaw": -0.58 },
+      "respawn": { "kill_plane": -5.0 },
+      "colliders": [{ "entity": "deck" }, { "entity": "cover" }],
+      "trial": {
+        "team": 1, "health": 100,
+        "ability": { "targeting": { "kind": "ray", "range": 12.0 }, "damage": 55, "cooldown_ticks": 24 },
+        "delivery": { "kind": "projectile", "speed": 9.0 },
+        "targets": [
+          { "entity": "near-target", "team": 2, "health": 55, "radius": 0.5 },
+          { "entity": "far-target", "team": 2, "health": 55, "radius": 0.5 },
+          { "entity": "ally", "team": 1, "health": 80, "radius": 0.44 }
+        ]
+      }
+    }
+  }
+}

@@ -481,6 +481,74 @@ fn docked_luau_problems_click_reveals_the_reported_column() {
     assert_eq!(focused_caret(&ctx, id), expected);
 }
 
+#[test]
+fn docked_wgsl_problems_use_unsaved_text_and_jump_to_the_authored_span() {
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let mut language = Language::default();
+    language.set_diagnostic_idle(std::time::Duration::ZERO);
+    let good = "// 🧪 sample\n".repeat(55)
+        + "fn surface(input: Surface, params: Params) -> vec3f { return vec3f(0.5); }\n";
+    let mut open = navigation_document(1, good.clone());
+    open.id = zeph_asset::AssetId::parse("shader/navigation").unwrap();
+    open.path = "navigation.wgsl".into();
+    open.text = good.replace("vec3f(0.5)", "missing_color");
+    navigation_frame(&ctx, &mut language, &mut open, vec![]);
+    language.shader_diagnostics.finish_test_job();
+
+    let initial = navigation_frame(&ctx, &mut language, &mut open, vec![]);
+    let diagnostic = language
+        .shader_diagnostics
+        .problem(open.revision, &open.text)
+        .unwrap();
+    let byte = open.text.find("missing_color").unwrap();
+    assert_eq!(diagnostic.location, Some((56, byte)));
+    let marks = language.shader_diagnostics.marks(open.revision, &open.text);
+    assert_eq!(marks[0].bytes, byte..byte + "missing_color".len());
+    let problem = format!("Error on line 56: {}", diagnostic.message);
+    let (_, header) = text_shape(&initial, "Problems (1 errors, 0 warnings, 0 notes)");
+    click(
+        &ctx,
+        &mut language,
+        &mut open,
+        header.pos + header.galley.rect.center().to_vec2(),
+    );
+    let expanded = navigation_frame(&ctx, &mut language, &mut open, vec![]);
+    let (_, row) = text_shape(&expanded, &problem);
+    click(
+        &ctx,
+        &mut language,
+        &mut open,
+        row.pos + row.galley.rect.center().to_vec2(),
+    );
+    navigation_frame(&ctx, &mut language, &mut open, vec![]);
+    let jumped = navigation_frame(&ctx, &mut language, &mut open, vec![]);
+    let id = source_id(&open, open.revision);
+    let expected = open.text[..byte].chars().count();
+    assert_eq!(focused_caret(&ctx, id), expected);
+    assert_visible_caret(&jumped, &open.text, expected);
+    assert_eq!(open.saved, good);
+    assert!(open.save_error.is_none());
+
+    open.text = good.replace("0.5", "0.7");
+    assert!(
+        language
+            .shader_diagnostics
+            .marks(open.revision, &open.text)
+            .is_empty()
+    );
+    navigation_frame(&ctx, &mut language, &mut open, vec![]);
+    language.shader_diagnostics.finish_test_job();
+    assert!(
+        language
+            .shader_diagnostics
+            .problem(open.revision, &open.text)
+            .is_none()
+    );
+    assert_eq!(open.saved, good);
+    assert!(open.is_dirty());
+}
+
 fn navigation_document(revision: u64, text: String) -> ScriptDocument {
     ScriptDocument {
         id: zeph_asset::AssetId::parse(format!("script/navigation-{revision}")).unwrap(),
@@ -547,6 +615,101 @@ fn entity_reference_completion_only_offers_declared_entity_fields() {
             .unwrap()
             .contains("The moving panel.")
     );
+}
+
+#[test]
+fn animation_property_completion_uses_the_assigned_graph_and_respects_read_only_state()
+-> anyhow::Result<()> {
+    use serde_json::json;
+    use zeph_render::{ANIMATION_COMPONENT_ID, editing::EditSession};
+
+    let animator = |id, inputs| {
+        json!({
+            "id": id, "name": id,
+            "visual":{"type":"sprite", "texture":"texture/checker", "size":[1,1]},
+            "components":[
+                {"type": "zeph/sprite-animation", "version":1, "fields":{
+                    "initial":"Idle", "clips":[{"name":"Idle", "fps":12, "frames":[[0,0,1,1]]}]
+                }},
+                {"type":ANIMATION_COMPONENT_ID, "version":1, "fields":{
+                    "initial":"Idle", "states":[{"name":"Idle","clip":"Idle","looping":true}],
+                    "inputs": inputs,
+                }},
+            ]
+        })
+    };
+    let manifest = json!({
+        "version":1,"title":"Animation properties","default_scene":"main",
+        "prefabs":{
+            "pickup":{
+                "version":1,
+                "entities":[
+                    animator("pickup", json!({"ready": true})),
+                    {"id":"prefab-script","name":"Prefab script","components":[
+                        {"type":"zeph/luau-script","version":1,"fields":{
+                            "source":"script/navigation-0",
+                            "script_property/script/navigation-0/pickup":{"type":"entity","value":"pickup"},
+                            "script_property/script/navigation-0/door":{"type":"entity","value":"pickup"},
+                        }}
+                    ]}
+                ]
+            }
+        },
+        "scenes":[{"id":"main","title":"Main","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[
+                animator("door", json!({"close-rate": 0.5})),
+                animator("guard", json!({"armed": false})),
+                {"id":"logic","name":"Logic","components":[
+                    {"type":"zeph/luau-script","version":1,"fields":{
+                        "source":"script/navigation-0",
+                        "script_property/script/navigation-0/door":{"type":"entity","value":"door"},
+                        "script_property/script/navigation-0/guard":{"type":"entity","value":"guard"},
+                    }}
+                ]}
+            ]}}]
+    });
+    let session = EditSession::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
+    let mut language = Language::default();
+    let root = format!("local animator = entities.door:component(\"{ANIMATION_COMPONENT_ID}\")\n");
+    let source = format!("{root}animator. = true");
+    let mut open = navigation_document(0, source.clone());
+    language.set_animation_scope(&session, "main", &open.id);
+    let at = source.rfind("animator.").unwrap() + "animator.".len();
+    language.caret = Some(at);
+    assert!(language.complete_property_id(&open, at));
+    let options = &language.completion_reply(&open.text).unwrap().completions;
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].label, "close-rate");
+    assert_eq!(options[0].text, "[\"close-rate\"]");
+    assert!(options[0].detail.as_ref().unwrap().contains("number"));
+    open.text = format!("{root}return animator.state");
+    let at = open.text.len();
+    assert!(
+        language
+            .property_at(&open, at)
+            .unwrap()
+            .contains("Script read only")
+    );
+    open.text = format!("{root}return animator['close-rate']");
+    let at = open.text.rfind("close-rate").unwrap() + 2;
+    assert!(
+        language
+            .property_at(&open, at)
+            .unwrap()
+            .contains("Default 0.5")
+    );
+    assert!(language.property_at(&open, open.text.len()).is_none());
+    open.text = format!(
+        "local animator = entities.pickup:component(\"{ANIMATION_COMPONENT_ID}\")\nreturn animator.ready"
+    );
+    let at = open.text.len();
+    assert!(
+        language
+            .property_at(&open, at)
+            .unwrap()
+            .contains("Default true")
+    );
+    Ok(())
 }
 
 #[test]

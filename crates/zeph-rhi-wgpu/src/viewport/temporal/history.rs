@@ -8,6 +8,7 @@ use zeph_rhi::{
 
 pub(super) struct Sample {
     pub(super) terrain: Option<super::terrain::TerrainAppearance>,
+    pub(super) sprites: Option<Arc<[Draw]>>,
     pub(super) phase: usize,
     pub(super) jitter: [f32; 2],
     pub(super) samples: u8,
@@ -20,6 +21,14 @@ impl Sample {
         match &self.geometry {
             Geometry::Indexed(pose) => Some(pose),
             _ => None,
+        }
+    }
+
+    pub(super) fn indexed_basis_count(&self) -> usize {
+        match &self.geometry {
+            Geometry::Indexed(pose) => pose.basis_count(),
+            Geometry::Hdr { pose, .. } => pose.indexed().map_or(0, IndexedPose::basis_count),
+            Geometry::Stream(_) => 0,
         }
     }
 }
@@ -61,6 +70,13 @@ enum IndexedInstances {
 }
 
 impl IndexedPose {
+    fn basis_count(&self) -> usize {
+        match &self.instances {
+            IndexedInstances::Mesh(_, slots) => slots.bases().len(),
+            IndexedInstances::Cubes(_) => 0,
+        }
+    }
+
     pub(super) fn new(batch: VisibilityFrame<'_>, draws: &[Draw], previous: Option<&Self>) -> Self {
         let instances =
             if let Some((mesh, instances)) = batch.mesh().zip(batch.resident_instances()) {
@@ -134,7 +150,8 @@ impl IndexedPose {
                         || mesh.wide_indices().is_some()
                             && slots.has_camera_distances()
                                 == old_slots.has_camera_distances()
-                            && slots.same_motion_layout(old_slots)
+                            && (slots.same_motion_layout(old_slots)
+                                || slots.shares_authored_slot_order(old_slots))
                         || slots.has_camera_distances() && slots.same_allocation(old_slots)) =>
             {
                 Some(old_slots)

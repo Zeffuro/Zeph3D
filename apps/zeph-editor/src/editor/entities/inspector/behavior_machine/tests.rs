@@ -3,7 +3,7 @@ use eframe::egui::{
 };
 use zeph_asset::AssetId;
 use zeph_render::{
-    BehaviorMotorAction, CharacterTriggerPhase,
+    BehaviorMotorAction, CharacterTriggerPhase, IntegerComparison,
     editing::{EditCommand, EditSession},
 };
 
@@ -19,6 +19,7 @@ struct Replay {
     inspector: Inspector,
     context: egui::Context,
     target: &'static str,
+    previewing: bool,
 }
 
 impl Replay {
@@ -28,7 +29,8 @@ impl Replay {
                 "version":1,"title":"Project","default_scene":"workshop",
                 "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
                     "projection":"orthographic","geometry":{"type":"entities",
-                    "gameplay_values":{"awake":false,"west_text":"Waiting","east_text":"Waiting"},
+                    "gameplay_values":{"awake":false,"west_text":"Waiting","east_text":"Waiting",
+                        "default_score":0,"score":-2147483648,"spare_score":2147483647,"number":2.5},
                     "entities":[
                         {"id":"west-actor","name":"West actor"},
                         {"id":"east-actor","name":"East actor"},
@@ -53,6 +55,7 @@ impl Replay {
             inspector: Inspector::default(),
             context,
             target: WEST,
+            previewing: false,
         })
     }
 
@@ -90,7 +93,7 @@ impl Replay {
                 ui.push_id(self.target, |ui| {
                     edit = self
                         .inspector
-                        .show(ui, &selection, Some(project), "", false);
+                        .show(ui, &selection, Some(project), "", self.previewing);
                 });
             },
         );
@@ -117,6 +120,122 @@ impl Replay {
         self.session.execute(edit)?;
         Ok(())
     }
+}
+
+#[test]
+fn integer_threshold_inspector_edits_inline_and_shared_conditions() -> Result<()> {
+    let mut replay = Replay::new()?;
+    let mut graph = BehaviorStateMachine::default();
+    graph.states.push(BehaviorState {
+        name: "Ready".into(),
+        motion: BehaviorMotion::Hold,
+        motor_action_on_enter: None,
+        on_enter: Vec::new(),
+    });
+    let equals = BehaviorCondition::Equals {
+        variable: "score".into(),
+        value: GameplayValue::Integer(i32::MIN),
+    };
+    graph.transitions.push(BehaviorTransition {
+        from: graph.initial.clone(),
+        to: "Ready".into(),
+        when: equals.clone(),
+        also: Vec::new(),
+    });
+    replay.session.execute(EditCommand::SetEntityProperty {
+        scene: SCENE.into(),
+        entities: vec![WEST.into()],
+        property: EntityPropertyEdit::BehaviorStateMachine {
+            value: Some(Box::new(graph)),
+        },
+    })?;
+    replay.previewing = true;
+    assert!(replay.click("Variable equals").is_none());
+    assert!(position(&replay.draw(vec![]).1, "Integer at least").is_none());
+    replay.previewing = false;
+    assert!(replay.click("Variable equals").is_none());
+    assert!(replay.click("Integer at least").is_none());
+    assert!(replay.click("Add AND condition").is_none());
+    assert!(replay.click("Elapsed ticks").is_none());
+    assert!(replay.click("Integer at most").is_none());
+    assert!(replay.click("default_score").is_none());
+    let choices = replay.draw(vec![]).1;
+    assert!(position(&choices, "score (Integer)").is_some());
+    assert!(position(&choices, "number (Number)").is_none());
+    assert!(position(&choices, "awake (Toggle)").is_none());
+    assert!(replay.click("spare_score (Integer)").is_none());
+
+    let revision = replay.session.revision();
+    replay.apply("Apply behavior machine")?;
+    assert_eq!(replay.session.revision(), revision + 1);
+    let primary = BehaviorCondition::CompareInteger {
+        variable: "score".into(),
+        comparison: IntegerComparison::AtLeast,
+        value: i32::MIN,
+    };
+    let additional = BehaviorCondition::CompareInteger {
+        variable: "spare_score".into(),
+        comparison: IntegerComparison::AtMost,
+        value: i32::MAX,
+    };
+    let inline = |replay: &Replay| {
+        components(&replay.session, WEST)
+            .behavior_state_machine()
+            .unwrap()
+            .transitions[0]
+            .clone()
+    };
+    assert_eq!(inline(&replay).when, primary);
+    assert_eq!(
+        inline(&replay).also.as_slice(),
+        std::slice::from_ref(&additional)
+    );
+    assert_eq!(
+        conditions::summary(&inline(&replay)).as_deref(),
+        Some("score ≥ -2147483648\nAND spare_score ≤ 2147483647"),
+    );
+    replay.session.execute(EditCommand::Undo {})?;
+    assert_eq!(inline(&replay).when, equals);
+    assert!(inline(&replay).also.is_empty());
+    replay.session.execute(EditCommand::Redo {})?;
+    assert_eq!(inline(&replay).when, primary);
+
+    assert!(replay.click("Save as shared gameplay graph").is_none());
+    replay.apply("Create Shared Gameplay Graph")?;
+    let id = AssetId::parse("behavior-graph/west-actor")?;
+    assert!(replay.click("Shared graph definition").is_none());
+    assert!(replay.click("Integer at least").is_none());
+    assert!(replay.click("Integer greater than").is_none());
+    assert!(replay.click("Integer at most").is_none());
+    assert!(replay.click("Integer less than").is_none());
+    replay.apply("Apply shared graph")?;
+    let definition = |replay: &Replay| replay.session.project().behavior_graphs()[&id].clone();
+    let binding = components(&replay.session, WEST);
+    let binding = binding.behavior_graph_binding().unwrap();
+    let edge = binding.resolve(&definition(&replay))?.transitions.remove(0);
+    assert!(matches!(
+        edge.when,
+        BehaviorCondition::CompareInteger {
+            comparison: IntegerComparison::GreaterThan,
+            value: i32::MIN,
+            ..
+        }
+    ));
+    assert!(matches!(
+        edge.also.as_slice(),
+        [BehaviorCondition::CompareInteger {
+            comparison: IntegerComparison::LessThan,
+            value: i32::MAX,
+            ..
+        }]
+    ));
+    replay.session.execute(EditCommand::Undo {})?;
+    let edge = binding.resolve(&definition(&replay))?.transitions.remove(0);
+    assert_eq!(edge.when, primary);
+    assert_eq!(edge.also, [additional]);
+    replay.session.execute(EditCommand::Redo {})?;
+    assert_ne!(binding.resolve(&definition(&replay))?.transitions[0], edge);
+    Ok(())
 }
 
 fn position(output: &FullOutput, label: &str) -> Option<Pos2> {
@@ -151,7 +270,7 @@ fn components(session: &EditSession, actor: &str) -> zeph_render::components::Co
 }
 
 #[test]
-fn player_input_picker_supports_the_bound_controller_and_shared_definition() -> Result<()> {
+fn player_input_picker_supports_both_3d_motors_and_shared_definition() -> Result<()> {
     let mut replay = Replay::from_manifest(
         br#"{
             "version":1,"title":"Project","default_scene":"workshop",
@@ -179,8 +298,14 @@ fn player_input_picker_supports_the_bound_controller_and_shared_definition() -> 
     assert!(replay.click("Hold").is_none());
     let output = replay.draw(vec![]).1;
     assert!(position(&output, "Move with 3D motor").is_some());
-    assert!(position(&output, "Player input").is_none());
-    assert!(replay.click("Move with 3D motor").is_none());
+    assert!(replay.click("Player input").is_none());
+    replay.apply("Apply behavior machine")?;
+    assert!(
+        components(&replay.session, EAST)
+            .behavior_state_machine()
+            .unwrap()
+            .uses_player_input()
+    );
 
     replay.target = WEST;
     assert!(replay.click("Hold").is_none());
@@ -194,11 +319,11 @@ fn player_input_picker_supports_the_bound_controller_and_shared_definition() -> 
     replay.target = EAST;
     assert!(replay.click("Inline").is_none());
     assert!(replay.click("west-actor").is_none());
-    assert!(replay.click("Apply bindings").is_none());
+    replay.apply("Apply bindings")?;
     assert!(
         components(&replay.session, EAST)
             .behavior_graph_binding()
-            .is_none()
+            .is_some()
     );
 
     replay.target = WEST;

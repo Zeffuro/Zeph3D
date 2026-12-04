@@ -401,10 +401,10 @@ fn action_groups(scene: &Scene, scope: Scope<'_>, query: &str) -> Vec<Group> {
     if let Scope::Button { project, layer, .. } = scope
         && SceneUiAction::Quit.available_on(layer)
     {
-        let mut entries = vec![Entry::host("Quit game", known_action("scene/quit"))];
-        if let Some(restart) = scene_start(scene, scene) {
-            entries.insert(0, restart);
-        }
+        let mut entries = vec![
+            Entry::host("Restart scene", known_action(SceneUiAction::RESTART_ID)),
+            Entry::host("Quit game", known_action("scene/quit")),
+        ];
         if project.gameplay_saves().is_some() {
             entries.extend(
                 [SlotOperation::Save, SlotOperation::Load]
@@ -427,13 +427,8 @@ fn action_groups(scene: &Scene, scope: Scope<'_>, query: &str) -> Vec<Group> {
             .collect();
         groups.push(("Pages", pages));
         if SceneUiAction::Quit.available_on(layer) {
-            let scenes = project
-                .scenes
-                .iter()
-                .filter(|target| target.id != scene.id)
-                .filter_map(|target| scene_start(scene, target))
-                .collect();
-            groups.push(("Other scenes", scenes));
+            let scenes = project.scenes.iter().filter_map(scene_start).collect();
+            groups.push(("Start a scene", scenes));
         }
     }
     groups
@@ -474,9 +469,9 @@ fn menu_actions(scene: &Scene, layer: Layer) -> Vec<Entry> {
     entries
 }
 
-fn scene_start(scene: &Scene, target: &Scene) -> Option<Entry> {
+fn scene_start(target: &Scene) -> Option<Entry> {
     let id = AssetId::parse(format!("scene/start/{}", target.id)).ok()?;
-    Some(Entry::host(scene_target_label(scene, target), id))
+    Some(Entry::host(scene_target_label(target), id))
 }
 
 fn known_action(id: &str) -> AssetId {

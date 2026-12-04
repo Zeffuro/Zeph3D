@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zeph_gameplay::GameplayValue;
+use zeph_gameplay::{GameplayValue, properties::EntityAnimationProperties};
 use zeph_input::Action;
 
 use super::AnimationCondition;
@@ -18,8 +18,8 @@ pub enum AnimationSpeedComparison {
     AtOrBelow,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum AnimationControllerSample {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnimationControllerSample {
     Spatial {
         grounded: bool,
         auto_stepping: bool,
@@ -49,14 +49,15 @@ impl AnimationControllerSample {
     }
 }
 
-pub(super) struct ConditionFrame<P, V> {
+pub(super) struct ConditionFrame<'a, P, V> {
     pub(super) pressed: P,
     pub(super) value: V,
+    pub(super) animation: Option<&'a EntityAnimationProperties>,
     pub(super) controller: Option<AnimationControllerSample>,
     pub(super) finished: bool,
 }
 
-impl<'v, P, V> ConditionFrame<P, V>
+impl<'v, P, V> ConditionFrame<'_, P, V>
 where
     P: Fn(Action) -> bool,
     V: Fn(&str) -> Option<&'v GameplayValue>,
@@ -65,6 +66,9 @@ where
         conditions.iter().all(|condition| match condition {
             AnimationCondition::Pressed { action } => queued || (self.pressed)(*action),
             AnimationCondition::Equals { variable, value } => (self.value)(variable) == Some(value),
+            AnimationCondition::InputEquals { input, value } => {
+                self.animation.and_then(|instance| instance.input(input)) == Some(*value)
+            }
             AnimationCondition::ControllerGrounded { grounded } => matches!(
                 self.controller, Some(AnimationControllerSample::Spatial { grounded: value, .. }) if value == *grounded
             ),

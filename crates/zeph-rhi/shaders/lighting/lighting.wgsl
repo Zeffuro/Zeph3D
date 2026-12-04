@@ -450,7 +450,17 @@ fn shade(vertex: LitVertex, ambient: f32) -> vec4<f32> {
     return shade_surface(vertex, ambient, 1.0, vec3<f32>(0.0), vertex.normal);
 }
 
-fn shade_surface(
+// Diffuse interreflection fit from Jimenez et al., ATVI-TR-16-01, section 5.
+fn diffuse_ao_multi_bounce(visibility: f32, albedo: vec3f) -> vec3f {
+    let reflectance = clamp(albedo, vec3f(0.0), vec3f(1.0));
+    let a = 2.0404 * reflectance - vec3f(0.3324);
+    let b = vec3f(0.6417) - 4.7951 * reflectance;
+    let c = 2.7552 * reflectance + vec3f(0.6903);
+    let fit = ((a * visibility + b) * visibility + c) * visibility;
+    return clamp(fit, vec3f(visibility), vec3f(1.0));
+}
+
+fn shade_surface_base(
     vertex: LitVertex, ambient: f32, material_occlusion: f32, emission: vec3<f32>,
     geometric: vec3f,
 ) -> vec4<f32> {
@@ -499,21 +509,26 @@ fn shade_surface(
 
     let nv = clamp(dot(n, v), 0.0, 1.0);
     let last_mip = f32(textureNumLevels(environment_map) - 1u);
+    var diffuse: vec3f;
     var ibl: vec3f;
     if lighting.settings.y == 3.0 {
         let response = environment_response(nv, roughness, f0);
         let filtered_mip = max(1.0, last_mip - 4.0);
-        let diffuse = diffuse_irradiance(n) * albedo * (1.0 - metallic) * (1.0 - response);
+        diffuse = diffuse_irradiance(n) * albedo * (1.0 - metallic) * (1.0 - response);
         let specular = sample_environment(reflect(-v, n), roughness * filtered_mip) * response;
         ibl = diffuse + specular;
     } else {
         let fresnel = schlick(f0, max(dot(n, v), 0.0));
-        let diffuse = sample_environment(n, last_mip) * albedo * (1.0 - metallic) * (1.0 - fresnel);
+        diffuse = sample_environment(n, last_mip) * albedo * (1.0 - metallic) * (1.0 - fresnel);
         let specular = sample_environment(reflect(-v, n), roughness * last_mip)
             * fresnel * (1.0 - 0.38 * roughness);
         ibl = diffuse + specular;
     }
     var color = ibl * (ambient * material_occlusion);
+    if lighting.ao.settings.z != 0.0 && ambient > 0.0 && ambient < 1.0 {
+        let visibility = diffuse_ao_multi_bounce(ambient, albedo * (1.0 - metallic));
+        color += diffuse * (visibility - vec3f(ambient)) * material_occlusion;
+    }
     let n_dot_l = max(dot(n, l), 0.0);
     if lighting.sun.w > 0.0 && lighting.settings.z != 4.0 && n_dot_l > 0.0 {
         color += direct_light(v, n, l, albedo, metallic, roughness, f0)
@@ -734,7 +749,13 @@ fn hdr_shade_sample(vertex: HdrMaterialVertex, front: bool, ambient: f32, base: 
     let roughness = (vertex.normal_roughness.w - 1.0) * packed.x;
     let radiance = select(vertex.radiance_front, vertex.radiance_back, direction < 0.0);
     let surface = LitVertex(vertex.clip, vertex.position, normal, albedo, roughness, 0.0, radiance);
-    let color = shade_surface(surface, ambient, mix(1.0, occlusion, vertex.emissive_occlusion.w), emission, geometric * direction);
+    let visibility = mix(1.0, occlusion, vertex.emissive_occlusion.w);
+    var color: vec4f;
+    if mode == 2.0 {
+        color = shade_surface_base(surface, ambient, visibility, emission, geometric * direction);
+    } else {
+        color = shade_projected_surface(surface, ambient, visibility, emission, geometric * direction, geometric);
+    }
     let alpha = select(1.0, base.a, mode == 2.0);
     return vec4<f32>(color.rgb * alpha, alpha);
 }

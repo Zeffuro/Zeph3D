@@ -11,6 +11,8 @@ use zeph_render::{
 
 use crate::editor::{Editor, scene_entities};
 
+mod pointer_area;
+
 const SCENE: &str = "workshop";
 const MANIFEST: &[u8] = br#"{
     "version":1,"title":"Project","default_scene":"workshop",
@@ -100,6 +102,97 @@ fn position(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
         .shapes
         .iter()
         .find_map(|shape| find(&shape.shape, label))
+}
+
+#[test]
+fn projected_decal_picker_assigns_a_standalone_srgb_texture_and_undoes() -> anyhow::Result<()> {
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+    use zeph_asset::{Asset, AssetId, encode};
+
+    const STENCIL: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../projects/showcase/assets/texture/landing-stencil.zasset"
+    ));
+    const LINEAR: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../projects/showcase/assets/texture/swatch-normal.zasset"
+    ));
+    let root = tempfile::tempdir()?;
+    let textures = root.path().join("assets/texture");
+    fs::create_dir_all(textures.join("gltf"))?;
+    fs::write(textures.join("landing-stencil.zasset"), STENCIL)?;
+    fs::write(textures.join("swatch-normal.zasset"), LINEAR)?;
+    let shared = AssetId::parse(format!("texture/gltf/{}", "a".repeat(64)))?;
+    let stencil = Asset::decode(STENCIL)?;
+    fs::write(
+        root.path().join("assets").join(shared.relative_path()),
+        encode(
+            &shared,
+            stencil.kind,
+            stencil.schema_version,
+            &[],
+            stencil.payload,
+        )?,
+    )?;
+    fs::write(
+        root.path().join("project.json"),
+        br#"{
+        "version":1,"title":"Project","default_scene":"workshop",
+        "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[{"id":"projector","name":"Projector",
+                "components":[{"type":"zeph/projected-decal","version":1}]}]}}]
+    }"#,
+    )?;
+
+    let (document, session) = crate::editor::Document::load(root.path())?;
+    let original = session.manifest_json()?;
+    let mut editor = Editor::from_session(session, root.path(), None);
+    editor.document = Some(document);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while editor.assets.textures().is_empty() {
+        if editor.assets.is_busy() {
+            editor.assets.poll();
+        } else {
+            let _ = editor.assets.refresh();
+        }
+        assert!(Instant::now() < deadline, "asset scan did not finish");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let expected = AssetId::parse("texture/landing-stencil")?;
+    assert_eq!(editor.assets.textures().len(), 3);
+    assert_eq!(
+        editor.assets.decal_textures().as_ref(),
+        std::slice::from_ref(&expected)
+    );
+
+    let mut replay = Replay {
+        editor,
+        context: egui::Context::default(),
+        width: 400.0,
+    };
+    replay.click("Search properties");
+    replay.draw(vec![Event::Text("Projected Decal".to_owned())]);
+    replay.click("Unset");
+    let choices = replay.draw(vec![]);
+    assert!(position(&choices, expected.as_str()).is_some());
+    assert!(position(&choices, "texture/swatch-normal").is_none());
+    assert!(position(&choices, shared.as_str()).is_none());
+    replay.click("Search Texture");
+    replay.draw(vec![Event::Text("landing".to_owned())]);
+    replay.click(expected.as_str());
+
+    let scene = scene_entities(&replay.editor.session, SCENE).unwrap();
+    let component = scene.entities[0]
+        .components
+        .get(PROJECTED_DECAL_ID)
+        .unwrap();
+    assert_eq!(component.fields()["texture"], expected.as_str());
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+    Ok(())
 }
 
 #[test]
@@ -198,8 +291,17 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     replay.width = 185.0;
     replay.click("Add Component");
     let categories = replay.draw(vec![]);
-    assert!(position(&categories, "Effects").is_some());
-    assert!(position(&categories, "Rendering").is_some());
+    let list = position(&categories, "Effects").unwrap();
+    replay.draw(vec![
+        Event::PointerMoved(list),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -180.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    assert!((0..20).any(|_| position(&replay.draw(vec![]), "Rendering").is_some()));
     let filtered = replay.draw(vec![Event::Text("effects particle".to_owned())]);
     assert!(position(&filtered, "Particle Emitter").is_some());
     assert!(position(&filtered, "Rendering").is_none());
@@ -215,6 +317,21 @@ fn component_picker_is_explicit_and_preserves_attachment_rules() -> anyhow::Resu
     let scene = scene_entities(&replay.editor.session, SCENE).unwrap();
     assert!(scene.entities[0].components.get(VISUAL_OFFSET_ID).is_some());
     assert_eq!(replay.editor.session.revision(), revision + 1);
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+
+    replay.click("Add Component");
+    let filtered = replay.draw(vec![Event::Text("showcase/countdown".to_owned())]);
+    assert!(position(&filtered, "Countdown").is_some());
+    assert!(position(&filtered, "Patrol").is_none());
+    replay.press(Key::Enter);
+    let scene = scene_entities(&replay.editor.session, SCENE).unwrap();
+    assert!(
+        scene.entities[0]
+            .components
+            .get("showcase/countdown")
+            .is_some()
+    );
     replay.editor.apply_edit(EditCommand::Undo {})?;
     assert_eq!(replay.editor.session.manifest_json()?, original);
 
@@ -462,6 +579,76 @@ fn rigid_body_3d_picker_and_collider_prerequisite_use_ordinary_history() -> anyh
     let restored = records(&reopened);
     assert_eq!(restored.rigid_body_3d(), body.rigid_body_3d());
     assert!(restored.has_box_collider_3d());
+    Ok(())
+}
+
+#[test]
+fn component_removal_menu_includes_scene_attachments_in_a_mixed_selection() -> anyhow::Result<()> {
+    let mut replay = Replay::from_manifest(br#"{
+        "version":1,"title":"Project","default_scene":"workshop",
+        "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+            "hdr":{"local_lights":[{"name":"Key","attached_to":"wall",
+                "position":[0,2,0],"color":[1,1,1],"intensity":4,"range":6}]},
+            "cameras":{"play":"follow","views":[{"id":"follow","name":"Follow","attached_to":"camera",
+                "pose":{"target":[0,0,0],"yaw":0,"pitch":0,"distance":5,"projection":"perspective","orthographic_depth":0,"fov_y_degrees":54}}]},
+            "geometry":{"type":"entities","entities":[
+                {"id":"actor","name":"Player"},
+                {"id":"wall","name":"Wall","transform":{"translation":[-3,0,0]},"visual":{"type":"cube"}},
+                {"id":"pad","name":"Pad","transform":{"translation":[3,0,0]},"visual":{"type":"cube"}},
+                {"id":"camera","name":"Camera","transform":{"translation":[0,3,7]}},
+                {"id":"other","name":"Other","transform":{"translation":[0,-1,0],"scale":[10,1,10]},"visual":{"type":"cube"}}
+            ],"character":{"actor":"actor","colliders":[{"entity":"wall"},{"entity":"pad","trigger":true},{"entity":"other"}]},
+              "particle_emitters":{"pad":{},"other":{}}}}]
+    }"#)?;
+    let scene = scene_entities(&replay.editor.session, SCENE)
+        .unwrap()
+        .clone();
+    for (id, additive) in [("wall", false), ("pad", true), ("camera", true)] {
+        assert!(
+            replay
+                .editor
+                .entities
+                .select_entity(SCENE, &scene, Some(id), additive)
+        );
+    }
+    replay.width = 225.0;
+    let original = replay.editor.session.manifest_json()?;
+    for label in [
+        "Character Collider (Wall)",
+        "Character Trigger (Pad)",
+        "Particle Emitter (Pad)",
+        "Camera · Follow (Camera)",
+        "Light · Key (Wall)",
+    ] {
+        replay.click("Remove Component");
+        let menu = replay.draw(vec![]);
+        assert!(position(&menu, "Character Collider (Other)").is_none());
+        assert!(position(&menu, "Particle Emitter (Other)").is_none());
+        replay.click(label);
+    }
+    let project = replay.editor.session.project();
+    assert!(project.scenes[0].cameras.views.is_empty());
+    assert_eq!(project.scenes[0].cameras.play, None);
+    assert!(project.scenes[0].local_lights().unwrap().is_empty());
+    let scene = project.scenes[0].entities().unwrap();
+    let character = scene.character.as_ref().unwrap();
+    assert_eq!(character.actor, "actor");
+    assert_eq!(character.colliders.len(), 1);
+    assert_eq!(character.colliders[0].entity, "other");
+    assert_eq!(
+        scene.particle_emitters.keys().collect::<Vec<_>>(),
+        ["other"]
+    );
+    let removed = replay.editor.session.manifest_json()?;
+    for _ in 0..5 {
+        replay.editor.apply_edit(EditCommand::Undo {})?;
+    }
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+    for _ in 0..5 {
+        replay.editor.apply_edit(EditCommand::Redo {})?;
+    }
+    assert_eq!(replay.editor.session.manifest_json()?, removed);
+    EditSession::read_manifest(removed.as_slice())?;
     Ok(())
 }
 

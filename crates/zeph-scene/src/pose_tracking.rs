@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
 use glam::{Mat4, Quat, Vec3};
-use zeph_ecs::{Component, EntityId};
-use zeph_schedule::Access;
+use zeph_ecs::{Component, EntityId, World};
+use zeph_schedule::{Access, Resources};
 
 use super::{Extraction, LocalTransform, Pose, Runtime};
 
 type RigidPose = (Vec3, Quat);
 type WorldPose = (Mat4, Quat);
+pub(super) type FixedPositionObserver = Box<dyn Fn(&World, &mut Resources, u64) + Send + Sync>;
+type PositionSample<'a, T> = (EntityId, &'a T, Option<Vec3>);
 
 impl Runtime {
     pub fn fixed_rigid_transform(&self, id: EntityId) -> Option<RigidPose> {
@@ -75,6 +77,45 @@ impl Runtime {
 
     pub fn fixed_pose_state<T: Component>(&self) -> Option<impl std::ops::Deref<Target = T> + '_> {
         self.resources.get::<T>()
+    }
+
+    /// Sample visible component positions at startup and after each fixed structural commit.
+    pub fn track_fixed_component_positions<T: Component, State: Component>(
+        &mut self,
+        state: State,
+        sample: fn(&mut State, u64, &mut dyn Iterator<Item = PositionSample<'_, T>>),
+    ) {
+        self.resources.insert(state);
+        let observe = move |world: &World, resources: &mut Resources, tick| {
+            resources
+                .with_pair_mut(|extraction: &mut Extraction, state: &mut State| {
+                    let mut components = world.query::<T>();
+                    let mut positions = components.iter().map(|(id, component)| {
+                        (id, component, visible_position(world, extraction, id))
+                    });
+                    sample(state, tick, &mut positions);
+                })
+                .expect("installed position observer state");
+        };
+        observe(&self.world, &mut self.resources, 0);
+        self.fixed_position_observers.push(Box::new(observe));
+    }
+}
+
+fn visible_position(world: &World, extraction: &Extraction, id: EntityId) -> Option<Vec3> {
+    let mut node = *extraction.indices.get(&id)?;
+    let mut position = Vec3::ZERO;
+    loop {
+        let ancestor = &extraction.nodes[node];
+        if !ancestor.visible {
+            return None;
+        }
+        let pose = world.get::<Pose>(ancestor.entity).ok()?.current;
+        position = pose.rotation * (pose.scale * position) + pose.translation;
+        match ancestor.parent {
+            Some(parent) => node = parent,
+            None => return Some(position),
+        }
     }
 }
 

@@ -81,6 +81,56 @@ fn serial_and_parallel_preserve_conflict_chain() {
 }
 
 #[test]
+fn fixed_commit_updates_structure_before_the_next_tick_and_extraction() {
+    let mut schedule = Schedule::new();
+    let mut world = World::new();
+    let mut resources = Resources::new();
+    let extracted = Arc::new(Mutex::new(Vec::new()));
+    let samples = Arc::clone(&extracted);
+    schedule.add_system(
+        Phase::FixedUpdate,
+        "step",
+        Access::new().write::<Position>(),
+        |ctx| {
+            ctx.components
+                .for_each_mut::<Position>(|_, position| position.0 += 1)
+        },
+    );
+    schedule.add_system(
+        Phase::Extract,
+        "sample",
+        Access::new().read::<Position>(),
+        move |ctx| {
+            let mut positions = samples.lock().unwrap();
+            positions.extend(
+                ctx.components
+                    .query::<Position>()?
+                    .iter()
+                    .map(|(_, pos)| pos.0),
+            );
+            positions.sort_unstable();
+            Ok(())
+        },
+    );
+    let mut committed = Vec::new();
+    let frame = schedule
+        .advance_with_fixed_commit(
+            Duration::from_millis(50),
+            &mut world,
+            &mut resources,
+            |world, _, time| {
+                committed.push(time.tick);
+                world.spawn((Position((time.tick as i32) * 10),));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(frame.fixed_steps, 3);
+    assert_eq!(committed, [1, 2, 3]);
+    assert_eq!(*extracted.lock().unwrap(), [12, 21, 30]);
+}
+
+#[test]
 fn independent_systems_overlap_while_writing_the_same_archetype() {
     let mut schedule = Schedule::parallel(NonZeroUsize::new(2).unwrap()).unwrap();
     let arrivals = Arc::new((Mutex::new(0), Condvar::new()));

@@ -10,7 +10,7 @@ use crate::{material_detail, materials::IndexedSurface, skinned::SkinSample};
 
 use super::{Primitive, SkinDrawInput, SkinnedDraw, append_rest_tangents, pose_tangent};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(in crate::presenter) enum IndexedSkinKey {
     Playback {
         clip: u16,

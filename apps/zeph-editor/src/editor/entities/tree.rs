@@ -14,6 +14,7 @@ pub(super) struct Tree {
     positions: Vec<Option<usize>>,
     matches: Vec<bool>,
     filter: String,
+    filter_names_only: bool,
     pub(super) drag_scope: Arc<()>,
     #[cfg(test)]
     row_rebuilds: usize,
@@ -57,14 +58,35 @@ impl Tree {
         }
 
         self.drag_scope = Arc::default();
-        self.indices.clear();
-        self.indices.extend(
+        let mut indices = std::mem::take(&mut self.indices);
+        indices.clear();
+        indices.extend(
             scene
                 .entities
                 .iter()
                 .enumerate()
                 .map(|(index, entity)| (entity.id.clone(), index)),
         );
+        self.replace_nodes(
+            false,
+            scene.entities.iter().map(|entity| {
+                let parent = entity
+                    .parent
+                    .as_deref()
+                    .and_then(|id| indices.get(id).copied());
+                (entity.id.as_str(), entity.name.as_str(), parent)
+            }),
+        );
+        self.indices = indices;
+        self.refresh_editor_state(scene);
+    }
+
+    pub fn replace_nodes<'a>(
+        &mut self,
+        names_only: bool,
+        nodes: impl IntoIterator<Item = (&'a str, &'a str, Option<usize>)>,
+    ) {
+        self.filter_names_only = names_only;
         let collapsed: HashSet<_> = self
             .nodes
             .iter_mut()
@@ -72,23 +94,19 @@ impl Tree {
             .map(|node| std::mem::take(&mut node.id))
             .collect();
         self.nodes.clear();
-        self.nodes.extend(scene.entities.iter().map(|entity| {
-            Node {
-                id: entity.id.clone(),
-                name: entity.name.clone(),
-                search_name: entity.name.to_lowercase(),
-                parent: entity
-                    .parent
-                    .as_deref()
-                    .and_then(|id| self.indices.get(id).copied()),
-                collapsed: collapsed.contains(&entity.id),
+        self.nodes
+            .extend(nodes.into_iter().map(|(id, name, parent)| Node {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                search_name: name.to_lowercase(),
+                parent,
+                collapsed: collapsed.contains(id),
                 children: Vec::new(),
                 start: 0,
                 end: 0,
                 editor_state: EntityEditorState::default(),
                 inherited_hidden: false,
-            }
-        }));
+            }));
 
         let mut stack = Vec::new();
         for node in 0..self.nodes.len() {
@@ -118,7 +136,6 @@ impl Tree {
                 self.nodes[parent].end = self.nodes[parent].end.max(self.nodes[row.node].end);
             }
         }
-        self.refresh_editor_state(scene);
         self.rebuild_rows();
     }
 
@@ -149,7 +166,7 @@ impl Tree {
                 let node = &self.nodes[row.node];
                 if self.matches[row.node]
                     || node.search_name.contains(&filter)
-                    || node.id.contains(&filter)
+                    || (!self.filter_names_only && node.id.contains(&filter))
                 {
                     self.matches[row.node] = true;
                     if let Some(parent) = node.parent {
@@ -249,7 +266,11 @@ impl Tree {
     }
 
     pub fn row_index(&self, id: &str) -> Option<usize> {
-        self.positions[self.index(id)?]
+        self.row_position(self.index(id)?)
+    }
+
+    pub fn row_position(&self, node: usize) -> Option<usize> {
+        self.positions[node]
     }
 
     pub fn filtered(&self) -> bool {

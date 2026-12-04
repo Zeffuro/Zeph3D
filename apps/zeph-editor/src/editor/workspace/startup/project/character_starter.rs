@@ -62,8 +62,10 @@ mod tests {
     use zeph_asset::AssetId;
     use zeph_input::{Key, Router};
     use zeph_render::{
-        CharacterTriggerPhase as Phase, EntityVisual, GameplayValue, Project, SceneRenderer,
+        CharacterTriggerPhase as Phase, EntityTransform, EntityVisual, GameplayValue, Project,
+        SceneRenderer,
         components::LUAU_SCRIPT_ID,
+        editing::{EditCommand, EditSession},
         script_properties::{ScriptValue, override_key},
     };
     use zeph_rhi::Extent;
@@ -240,7 +242,7 @@ mod tests {
             assert_eq!(component.fields()["source"].as_str(), Some(source.as_str()));
             assert_eq!(
                 serde_json::from_value::<ScriptValue>(component.fields()[&trigger_key].clone())?,
-                ScriptValue::String(trigger.into())
+                ScriptValue::Entity(Some(trigger.into()))
             );
         }
         let mut renderer = SceneRenderer::new(project, index)?;
@@ -375,6 +377,96 @@ mod tests {
             Duration::ZERO,
         )?;
         assert!(frame.particle_count() > 0);
+        Ok(())
+    }
+
+    fn course_with_pickup_duplicate(path: &Path) -> Result<EditSession> {
+        let draft = NewProject {
+            template: Template::Character {
+                jump_enabled: false,
+            },
+            ..NewProject::test_draft("Extra Pickup", path)
+        };
+        let (_, mut session) = draft.create()?;
+        session.execute(EditCommand::DuplicateEntities {
+            scene: "course".into(),
+            entities: vec!["second-pickup-group".into()],
+        })?;
+        Ok(session)
+    }
+
+    #[test]
+    fn third_person_starter_pickup_duplicate_tracks_its_own_trigger() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let mut session = course_with_pickup_duplicate(&parent.path().join("course"))?;
+        session.execute(EditCommand::SetEntityTransform {
+            scene: "course".into(),
+            entity: "second-pickup-group-copy".into(),
+            transform: EntityTransform {
+                translation: [0.0, 0.0, -2.6],
+                ..Default::default()
+            },
+        })?;
+
+        let project = session.project();
+        let index = project.scene_index(None)?;
+        let geometry = project.scenes[index]
+            .entities()
+            .context("missing course entities")?;
+        let pickup = geometry
+            .entities
+            .iter()
+            .find(|entity| entity.id == "second-pickup-copy")
+            .context("missing duplicated pickup visual")?;
+        let component = pickup
+            .components
+            .get(LUAU_SCRIPT_ID)
+            .context("missing duplicated pickup script")?;
+        let trigger_key = override_key(&AssetId::parse("script/collect-pickup")?, "trigger_id");
+        assert_eq!(
+            serde_json::from_value::<ScriptValue>(component.fields()[&trigger_key].clone())?,
+            ScriptValue::Entity(Some("second-trigger-copy".into()))
+        );
+
+        assert_duplicate_pickups(project, [15, 53, 74])
+    }
+
+    #[test]
+    fn third_person_starter_counts_overlapping_pickups_and_advances_the_objective() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let session = course_with_pickup_duplicate(&parent.path().join("course"))?;
+        assert_duplicate_pickups(session.project(), [15, 53, 53])
+    }
+
+    fn assert_duplicate_pickups(project: &Project, ticks: [u64; 3]) -> Result<()> {
+        let mut renderer = SceneRenderer::new(project, project.scene_index(None)?)?;
+        let mut input = Router::new(project.input_map())?;
+        input.keyboard_button(Key::W, true, Default::default())?;
+        let mut entered = Vec::new();
+        for tick in 1..=90 {
+            step(project, &mut renderer, &mut input, tick)?;
+            let character = renderer.character_snapshot().context("missing player")?;
+            entered.extend(
+                character
+                    .trigger_events
+                    .iter()
+                    .filter(|event| event.phase == Phase::Entered)
+                    .map(|event| (tick, event.trigger.clone())),
+            );
+            assert_pickup_score(&renderer, entered.len() as i32)?;
+        }
+        assert_eq!(
+            entered
+                .iter()
+                .map(|(tick, id)| (*tick, id.as_ref()))
+                .collect::<Vec<_>>(),
+            [
+                (ticks[0], "first-trigger"),
+                (ticks[1], "second-trigger"),
+                (ticks[2], "second-trigger-copy"),
+            ]
+        );
+        assert!(renderer.entity_script_faults().next().is_none());
         Ok(())
     }
 }

@@ -35,7 +35,7 @@ impl AssetBrowser {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::editor) struct AssetPicker {
     query: String,
     catalog: Arc<[AssetId]>,
@@ -81,6 +81,18 @@ impl AssetPicker {
     }
 
     pub fn choose(
+        &mut self,
+        ui: &mut egui::Ui,
+        catalog: &Arc<[AssetId]>,
+        active: Option<&AssetId>,
+        kind: &'static str,
+    ) -> Option<AssetId> {
+        let selected = self.select(ui, catalog, active, kind)?;
+        ui.close();
+        (Some(&selected) != active).then_some(selected)
+    }
+
+    pub fn select(
         &mut self,
         ui: &mut egui::Ui,
         catalog: &Arc<[AssetId]>,
@@ -146,11 +158,7 @@ impl AssetPicker {
                 }
             }
         });
-        if let Some(asset) = selected {
-            ui.close();
-            return (Some(asset) != active).then(|| asset.clone());
-        }
-        None
+        selected.cloned()
     }
 }
 

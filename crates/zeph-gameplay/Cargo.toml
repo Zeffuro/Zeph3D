@@ -12,3 +12,6 @@ glam.workspace = true
 libloading = { workspace = true, optional = true }
 serde.workspace = true
 tempfile = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+scoped-tls-hkt = "=0.1.5"

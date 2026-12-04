@@ -349,6 +349,191 @@ fn script_insert_rust_entity_references_uses_typed_numeric_handles() -> Result<(
 
 #[test]
 #[cfg(feature = "wasm")]
+fn script_insert_rust_ray_queries_coexists_with_assigned_entity_references() -> Result<()> {
+    let mut dialog = Dialog::new(1, true);
+    dialog.action = Action::RustRuntimeEntities;
+    let source = "#![no_std]\r\npub mod entities {}\r\n";
+    let (offset, helper) = dialog.proposal(source)?;
+    assert_eq!(offset, source.len());
+    let output = format!("{source}{helper}");
+    assert!(syn::parse_file(&output).is_ok());
+    assert!(helper.contains("wasm_import_module = \"zeph_runtime_entities_v1\""));
+    assert!(helper.contains("pub struct RuntimeEntity(NonZeroU64)"));
+    assert!(!helper.replace("\r\n", "").contains('\n'));
+    assert!(dialog.proposal(&output).is_err());
+    assert!(
+        dialog
+            .proposal("pub mod /* custom */ r#runtime_entities;")
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "wasm")]
+fn script_insert_rust_trigger_events_reuses_the_existing_runtime_entity_type() -> Result<()> {
+    let mut dialog = Dialog::new(1, true);
+    dialog.action = Action::RustTriggerEvents;
+    let module = include_str!("rust_runtime_entities.rs").replace("\r\n", "\n");
+    for source in [
+        "#![no_std]\r\n".to_owned(),
+        format!("#![no_std]\n{module}\nfn after() {{}}\n").replace('\n', "\r\n"),
+    ] {
+        let (offset, helper) = dialog.proposal(&source)?;
+        assert!(!helper.replace("\r\n", "").contains('\n'));
+        let mut output = source;
+        output.insert_str(offset, &helper);
+        assert!(syn::parse_file(&output).is_ok());
+        assert_eq!(output.matches("pub struct RuntimeEntity(").count(), 1);
+        assert!(output.contains("pub mod trigger_events"));
+        assert!(output.contains("zeph_trigger_events_v1"));
+        assert!(dialog.proposal(&output).is_err());
+    }
+    let comment = format!("pub mod runtime_entities {{}}\n/*\n{module}\n*/");
+    let nested = format!("mod nested {{\n{module}\n}}");
+    assert!(dialog.proposal(&comment).is_err());
+    assert!(dialog.proposal(&nested).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "wasm")]
+fn script_runtime_helpers_share_one_generated_runtime_entity() -> Result<()> {
+    use Action::{
+        RustPrefabSpawn, RustRuntimeProperties, RustTriggerEvents, RustVisualPointerEvents,
+        RustWorldSelection,
+    };
+
+    let mut dialog = Dialog::new(1, true);
+    for (first, second, third) in [
+        (RustTriggerEvents, RustPrefabSpawn, RustRuntimeProperties),
+        (RustTriggerEvents, RustRuntimeProperties, RustPrefabSpawn),
+        (RustPrefabSpawn, RustTriggerEvents, RustRuntimeProperties),
+        (RustPrefabSpawn, RustRuntimeProperties, RustTriggerEvents),
+        (RustRuntimeProperties, RustTriggerEvents, RustPrefabSpawn),
+        (RustRuntimeProperties, RustPrefabSpawn, RustTriggerEvents),
+    ] {
+        for pointer_position in 0..=3 {
+            let mut source = "#![no_std]\r\n".to_owned();
+            let mut actions = vec![first, second, third];
+            actions.insert(pointer_position, RustVisualPointerEvents);
+            actions.insert(3 - pointer_position, RustWorldSelection);
+            for action in actions {
+                dialog.action = action;
+                let (offset, helper) = dialog.proposal(&source)?;
+                assert!(!helper.replace("\r\n", "").contains('\n'));
+                source.insert_str(offset, &helper);
+            }
+            assert!(syn::parse_file(&source).is_ok());
+            assert_eq!(source.matches("pub struct RuntimeEntity(").count(), 1);
+            assert!(source.contains("pub mod trigger_events"));
+            assert!(source.contains("pub mod visual_pointer_events"));
+            assert!(source.contains("zeph_visual_pointer_events_v1"));
+            assert!(source.contains("pub mod world_selection"));
+            assert!(source.contains("zeph_world_selection_v1"));
+            assert!(source.contains("pub mod prefab_spawn"));
+            assert!(source.contains("pub struct ComponentField"));
+            assert!(
+                source.contains("pub fn component(self, id: &str) -> Option<RuntimeComponent<'_>>")
+            );
+            assert!(source.contains("self.entity.field(self.id, field)"));
+            assert!(dialog.proposal(&source).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "wasm")]
+fn script_insert_upgrades_legacy_runtime_component_helpers_in_place() -> Result<()> {
+    use Action::{RustPrefabSpawn, RustRuntimeProperties, RustTriggerEvents};
+
+    let runtime = include_str!("rust_runtime_entities.rs").replace("\r\n", "\n");
+    let prefix = runtime.strip_suffix("}\n").unwrap();
+    let properties = RUNTIME_PROPERTIES.replace("\r\n", "\n");
+    let legacy = properties.split_once(RUNTIME_COMPONENT_IMPORT).unwrap().0;
+    let trigger = TRIGGER_EVENTS.replace("\r\n", "\n");
+    let spawn = PREFAB_SPAWN.replace("\r\n", "\n");
+    let mut dialog = Dialog::new(1, true);
+    for parts in [
+        vec![legacy],
+        vec![&trigger, legacy],
+        vec![legacy, &spawn],
+        vec![&trigger, legacy, &spawn],
+        vec![&spawn, &trigger, legacy],
+        vec![legacy, &spawn, &trigger],
+    ] {
+        for ending in ["\n", "\r\n"] {
+            let original = format!(
+                "#![no_std]\n{prefix}\n{}}}\nfn after() {{}}\n",
+                parts.join("\n")
+            );
+            let mut source = original.replace('\n', ending);
+            dialog.action = RustRuntimeProperties;
+            let (offset, extra) = dialog.proposal(&source)?;
+            assert!(extra.contains("fn has_component("));
+            assert!(!extra.contains("fn resolve_component_field("));
+            source.insert_str(offset, &extra);
+            assert_eq!(
+                source,
+                original
+                    .replacen(legacy, &properties, 1)
+                    .replace('\n', ending)
+            );
+            assert!(syn::parse_file(&source).is_ok());
+            assert!(dialog.proposal(&source).is_err());
+            for (action, extension) in [(RustTriggerEvents, &trigger), (RustPrefabSpawn, &spawn)] {
+                if !parts.contains(&extension.as_str()) {
+                    dialog.action = action;
+                    let (offset, helper) = dialog.proposal(&source)?;
+                    source.insert_str(offset, &helper);
+                }
+            }
+            assert!(syn::parse_file(&source).is_ok());
+        }
+    }
+    for action in [RustTriggerEvents, RustPrefabSpawn] {
+        dialog.action = action;
+        assert!(dialog.proposal(&format!("{prefix}\n{legacy}}}\n")).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "wasm")]
+fn script_insert_upgrades_runtime_transform_setters_in_place() -> Result<()> {
+    let runtime = include_str!("rust_runtime_entities.rs").replace("\r\n", "\n");
+    let prefix = runtime.strip_suffix("}\n").unwrap();
+    let properties = RUNTIME_PROPERTIES.replace("\r\n", "\n");
+    let (previous, _) = properties.split_once(RUNTIME_TRANSFORM_SETTERS).unwrap();
+    let trigger = TRIGGER_EVENTS.replace("\r\n", "\n");
+    let original = format!("#![no_std]\n{prefix}\n{previous}\n{trigger}}}\nfn after() {{}}\n");
+    let mut dialog = Dialog::new(1, true);
+    for ending in ["\n", "\r\n"] {
+        let mut source = original.replace('\n', ending);
+        dialog.action = Action::RustPrefabSpawn;
+        assert!(dialog.proposal(&source).is_ok());
+        dialog.action = Action::RustRuntimeProperties;
+        let (offset, setters) = dialog.proposal(&source)?;
+        assert!(setters.contains("pub fn set_translation("));
+        assert!(setters.contains("pub fn set_rotation_degrees("));
+        assert!(setters.contains("pub fn set_scale("));
+        assert!(!setters.contains("fn has_component("));
+        source.insert_str(offset, &setters);
+        assert_eq!(
+            source,
+            original
+                .replacen(previous, &properties, 1)
+                .replace('\n', ending)
+        );
+        assert!(syn::parse_file(&source).is_ok());
+        assert!(dialog.proposal(&source).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "wasm")]
 fn script_insert_upgrades_legacy_entity_references_in_place() -> Result<()> {
     let mut dialog = Dialog::new(1, true);
     dialog.action = Action::RustEntityReferences;
@@ -358,20 +543,27 @@ fn script_insert_upgrades_legacy_entity_references_in_place() -> Result<()> {
         "        }\n    }\n"
     );
     let body_end = complete.find(old_tail).unwrap() + old_tail.len();
-    let previous = format!("{}}}\n", &complete[..body_end]);
+    let legacy = format!("{}}}\n", &complete[..body_end]);
+    let text_import = complete[..complete.find("fn read_native_text(").unwrap()]
+        .rfind("    #[link(")
+        .unwrap();
+    let previous = format!("{}}}\n", &complete[..text_import - 1]);
     let before = "#![no_std]\nfn earlier() {}\n";
     let after = "fn update() { let _ = entities::get(\"door\"); }\n";
-    for ending in ["\n", "\r\n"] {
-        let mut source = format!("{before}{previous}{after}").replace('\n', ending);
-        let (offset, field_methods) = dialog.proposal(&source)?;
-        assert_eq!(&source[offset..offset + 1], "}");
-        assert!(field_methods.contains("fn resolve_native("));
-        assert!(!field_methods.contains("pub mod entities"));
-        let expected = format!("{before}{complete}{after}").replace('\n', ending);
-        source.insert_str(offset, &field_methods);
-        assert_eq!(source, expected);
-        assert!(syn::parse_file(&source).is_ok());
-        assert!(dialog.proposal(&source).is_err());
+    for (old, adds_fields) in [(&legacy, true), (&previous, false)] {
+        for ending in ["\n", "\r\n"] {
+            let mut source = format!("{before}{old}{after}").replace('\n', ending);
+            let (offset, field_methods) = dialog.proposal(&source)?;
+            assert_eq!(&source[offset..offset + 1], "}");
+            assert_eq!(field_methods.contains("fn resolve_native("), adds_fields);
+            assert!(field_methods.contains("fn read_native_text("));
+            assert!(!field_methods.contains("pub mod entities"));
+            let expected = format!("{before}{complete}{after}").replace('\n', ending);
+            source.insert_str(offset, &field_methods);
+            assert_eq!(source, expected);
+            assert!(syn::parse_file(&source).is_ok());
+            assert!(dialog.proposal(&source).is_err());
+        }
     }
 
     for foreign in [

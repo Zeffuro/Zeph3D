@@ -116,6 +116,7 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
         grade_ranges: Default::default(),
+        screen_edges: Default::default(),
         shadow_cascades: ShadowCascadeUniform {
             far_matrix: identity,
             depth: [3.0, 4.0, 9.0, 10.0],
@@ -131,6 +132,7 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &legacy,
             uniforms,
         }),
@@ -189,6 +191,7 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             uniforms: LightingUniforms {
                 ao: AoUniform {
                     settings: [1.0, 1.0, 0.0, 0.0],

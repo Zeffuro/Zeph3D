@@ -236,11 +236,14 @@ fn replace_library(
 ) -> Result<Change> {
     let resolved = ResolvedPrefabLibrary::new(&library)?;
     project.validate_prefab_materials(&library)?;
+    for definition in library.values() {
+        crate::script_properties::validate_prefab_references(&definition.entities, &library)?;
+    }
     let entities = || library.values().flat_map(|definition| &definition.entities);
     let mut pending = PendingEntityAssets::default();
     pending.prepare_meshes(project, entities().flat_map(Entity::mesh_ids))?;
     pending.prepare_skins(project, entities().filter_map(Entity::skin_id))?;
-    pending.prepare_decals(project, entities().filter_map(Entity::decal_texture))?;
+    pending.prepare_decals(project, entities().flat_map(Entity::decal_textures))?;
     pending.prepare_sprites(project, entities().flat_map(Entity::sprite_texture_ids))?;
     project.validate_prefab_skins(&library, &pending)?;
     project.validate_prefab_sprite_animations(&library, &pending)?;
@@ -261,6 +264,9 @@ fn replace_library(
             .resolve_prefabs_with(&resolved)
             .and_then(|()| draft.resolve_behavior_graphs(project.behavior_graphs()))
             .and_then(|()| draft.validate())
+            .and_then(|()| {
+                crate::script_properties::validate_prefab_references(&draft.entities, &library)
+            })
             .with_context(|| format!("scene {:?}", scene.id))?;
         project.validate_entity_assets_with_pending(index, &draft, &pending, None)?;
         if &draft != source {

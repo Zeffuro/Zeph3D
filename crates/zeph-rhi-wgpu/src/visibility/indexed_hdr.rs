@@ -15,6 +15,7 @@ pub(crate) enum IndexedCamera<'a> {
     },
     Direct {
         instances: &'a wgpu::Buffer,
+        basis: Option<&'a wgpu::Buffer>,
         ranges: IndexedInstanceRanges<'a>,
     },
     Empty,
@@ -63,6 +64,10 @@ pub(crate) struct IndexedGeometry<'a> {
 }
 
 impl IndexedCamera<'_> {
+    pub(crate) fn has_basis(self) -> bool {
+        matches!(self, Self::Direct { basis: Some(_), .. })
+    }
+
     pub(crate) fn has_instances(self, draw: usize) -> bool {
         match self {
             Self::Direct {
@@ -142,11 +147,14 @@ impl<'a> IndexedGeometry<'a> {
             .shadows
             .and_then(|shadows| shadows.draw_buffer(tile, resident, static_seed))
         {
-            Some((instances, count, groups)) => IndexedCamera::Direct {
-                instances,
-                ranges: groups.map_or(IndexedInstanceRanges::Full(count), |groups| {
-                    IndexedInstanceRanges::Groups(self.mesh_layout.unwrap(), groups)
-                }),
+            Some(draw) => IndexedCamera::Direct {
+                instances: draw.instances,
+                basis: draw.basis,
+                ranges: draw
+                    .groups
+                    .map_or(IndexedInstanceRanges::Full(draw.count), |groups| {
+                        IndexedInstanceRanges::Groups(self.mesh_layout.unwrap(), groups)
+                    }),
             },
             None => IndexedCamera::Empty,
         }
@@ -204,6 +212,7 @@ impl Visibility {
                 };
                 IndexedCamera::Direct {
                     instances: direct.instances.as_ref().unwrap(),
+                    basis: direct.basis.get(),
                     ranges,
                 }
             }

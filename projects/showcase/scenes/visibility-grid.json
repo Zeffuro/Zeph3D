@@ -1,0 +1,7 @@
+{
+  "id": "visibility-grid",
+  "title": "Instance Visibility",
+  "background": [0.012, 0.019, 0.034],
+  "projection": "isometric",
+  "geometry": { "type": "visibility_grid" }
+}

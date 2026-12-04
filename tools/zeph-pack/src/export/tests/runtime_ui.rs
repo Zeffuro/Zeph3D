@@ -1,6 +1,6 @@
 use super::*;
 use zeph_render::editing::{EditCommand, EditSession, RuntimeUiEdit};
-use zeph_render::{GameplayValue, RuntimeUiMode};
+use zeph_render::{GameplayItem, GameplayItems, GameplayValue, RuntimeUiMode};
 
 const PROJECT: &str = r#"{
     "version": 1,
@@ -22,6 +22,72 @@ pub(super) const FONT: &[u8] =
 const CHECKER: &[u8] =
     include_bytes!("../../../../../projects/showcase/assets/texture/checker.zasset");
 const UI_PATH: &str = "assets/ui/workshop.json";
+
+#[test]
+fn item_list_icons_are_checked_and_packaged_with_the_gameplay_values() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let manifest = fixture.project.join(MANIFEST);
+    let base = br#"{
+      "version":1,"title":"Inventory","default_scene":"first",
+      "scenes":[{"id":"first","title":"First","background":[0,0,0],
+        "geometry":{"type":"entities","entities":[]}}],
+      "game_variables":{"inventory":{"items":[{"id":"beacon","label":"Beacon"}]}}
+    }"#;
+    fs::write(&manifest, base)?;
+    let icon = AssetId::parse("texture/checker")?;
+    let mut session = EditSession::load(&fixture.project)?;
+    let command = || -> Result<EditCommand> {
+        Ok(EditCommand::SetGameVariable {
+            name: "inventory".into(),
+            value: Some(GameplayValue::Items(
+                GameplayItems::try_from(vec![GameplayItem {
+                    id: "beacon".into(),
+                    label: "Beacon".into(),
+                    icon: Some(icon.to_string()),
+                }])
+                .map_err(anyhow::Error::msg)?,
+            )),
+        })
+    };
+    let error = session.execute(command()?).unwrap_err();
+    assert!(format!("{error:#}").contains(icon.as_str()), "{error:#}");
+    assert!(session.project().asset_ids().next().is_none());
+    assert!(!session.can_undo());
+
+    fixture.write_asset(icon.as_str(), CHECKER)?;
+    session.execute(command()?)?;
+    assert_eq!(session.project().cooked_asset_ids().next(), Some(&icon));
+    session.execute(EditCommand::Undo {})?;
+    assert!(session.project().cooked_asset_ids().next().is_none());
+    let texture = fixture.project.join("assets").join(icon.relative_path());
+    fs::remove_file(&texture)?;
+    let error = session.execute(command()?).unwrap_err();
+    assert!(format!("{error:#}").contains(icon.as_str()), "{error:#}");
+    assert!(session.project().cooked_asset_ids().next().is_none());
+    fixture.write_asset(icon.as_str(), CHECKER)?;
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.project().cooked_asset_ids().next(), Some(&icon));
+    fs::write(&manifest, session.manifest_json()?)?;
+
+    fs::remove_file(texture)?;
+    let error = pack(&fixture.player, &manifest, &fixture.output).unwrap_err();
+    assert!(format!("{error:#}").contains(icon.as_str()), "{error:#}");
+    fixture.assert_absent()?;
+    fixture.write_asset(icon.as_str(), CHECKER)?;
+    pack(&fixture.player, &manifest, &fixture.output)?;
+    let relocated = fixture.root.path().join("moved game");
+    fs::rename(&fixture.output, &relocated)?;
+    fs::rename(&fixture.project, fixture.root.path().join("parked source"))?;
+    assert_eq!(
+        fs::read(relocated.join("assets").join(icon.relative_path()))?,
+        CHECKER
+    );
+    assert_eq!(
+        Project::load(&relocated)?.cooked_asset_ids().next(),
+        Some(&icon)
+    );
+    Ok(())
+}
 
 #[test]
 fn button_sound_edit_and_relocated_package_keep_typed_wav_dependencies() -> Result<()> {
@@ -329,7 +395,7 @@ fn invalid_or_unreferenced_manifest_overrides_leave_no_package() -> Result<()> {
             "ui/workshop",
             1,
             &oversized,
-            "exceed the vertex submission limit",
+            "runtime UI exceeds the vertex submission limit",
         ),
     ] {
         let manifest = format!(
@@ -385,9 +451,7 @@ fn missing_invalid_or_mismatched_runtime_ui_assets_leave_no_package() -> Result<
         format!(r#"{{"schema_version":1,"nodes":[{nodes}]}}"#),
     )?;
     let error = fixture.pack().unwrap_err();
-    assert!(
-        format!("{error:#}").contains("runtime UI and scene exceed the vertex submission limit")
-    );
+    assert!(format!("{error:#}").contains("runtime UI exceeds the vertex submission limit"));
     fixture.assert_absent()?;
 
     fs::write(fixture.project.join(UI_PATH), DOCUMENT)?;

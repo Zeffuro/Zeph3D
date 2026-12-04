@@ -10,6 +10,7 @@ use zeph_render::{
 
 use super::super::{InspectorEdit, SelectionView, matches_filter, section, trigger_connections};
 use super::presence_edit;
+use crate::editor::assets::AssetBrowser;
 
 pub(super) fn contains(id: &str) -> bool {
     matches!(
@@ -231,6 +232,7 @@ pub(super) fn trigger_events(
     ui: &mut egui::Ui,
     selection: &SelectionView<'_>,
     project: Option<&Project>,
+    assets: Option<&AssetBrowser>,
     filter: &str,
     editable: bool,
 ) -> Option<InspectorEdit> {
@@ -250,6 +252,7 @@ pub(super) fn trigger_events(
                     CharacterTriggerPhase::Entered,
                     CharacterTriggerPhase::Exited,
                 ],
+                assets,
             )
         })
         .inner

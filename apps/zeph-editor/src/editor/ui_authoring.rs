@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -6,7 +8,7 @@ use zeph_asset::AssetId;
 use zeph_render::editing::{EditCommand, EditSession, RuntimeUiEdit};
 use zeph_render::{GameplayVisibilityBinding, HudGameplayLabelBinding, RuntimeUiMode, Scene};
 use zeph_rhi::Extent;
-use zeph_ui::{Document, Intent, Layer, Node, WidgetBranch, WidgetId};
+use zeph_ui::{Document, Intent, Layer, Node, PreviewScrollState, WidgetBranch, WidgetId};
 
 use super::actions::SET_SCRIPT_WIDGET;
 use super::{Editor, assets::AssetPicker};
@@ -17,6 +19,7 @@ mod button_appearance;
 mod button_appearance_audio;
 mod canvas;
 mod canvas_view;
+mod design_scroll;
 mod design_toolbar;
 mod gameplay_binding;
 mod hierarchy;
@@ -35,7 +38,7 @@ mod starter;
 mod style_picker;
 mod typography;
 
-use preview::PreviewInspection;
+use preview::DesignPreview;
 pub(super) use preview::PreviewSettings;
 pub(super) use starter::default_document_name;
 
@@ -68,7 +71,10 @@ pub(super) struct Authoring {
     settings: Option<PreviewSettings>,
     initial_section_states: bool,
     focus_guides: bool,
-    inspection: Option<PreviewInspection>,
+    inspection: Option<Box<DesignPreview>>,
+    scroll_offsets: BTreeMap<AssetId, BTreeMap<Layer, PreviewScrollState>>,
+    scroll_drag: Option<design_scroll::ScrollDrag>,
+    scroll_release_pending: bool,
     draft: Option<Draft>,
     show_widget_properties: bool,
     property_filter: String,
@@ -135,19 +141,11 @@ impl Authoring {
     pub fn invalidate(&mut self) {
         self.inspection = None;
         self.canvas_drag = None;
+        self.abort_scroll_drag();
     }
 
-    fn preview(&mut self, document: &Document, startup: Layer) -> Result<&PreviewInspection> {
-        if self.inspection.is_none() {
-            self.inspection = Some(PreviewInspection::new(
-                self.settings.unwrap_or_else(|| startup_preview(startup)),
-                document,
-                self.initial_section_states,
-            )?);
-        }
-        self.inspection
-            .as_ref()
-            .context("Runtime UI preview is unavailable")
+    fn abort_scroll_drag(&mut self) {
+        self.scroll_release_pending |= self.scroll_drag.take().is_some();
     }
 
     fn select(&mut self, document: &AssetId, node: Option<&Node>) {
@@ -240,6 +238,17 @@ impl Editor {
                 ..settings
             }));
         }
+        let project = self.session.project();
+        self.ui_authoring.scroll_offsets.retain(|id, pages| {
+            let Some(document) = project.runtime_ui(id) else {
+                return false;
+            };
+            pages.retain(|_, offset| {
+                offset.retain_document(document);
+                !offset.is_empty()
+            });
+            !pages.is_empty()
+        });
         self.ui_authoring.invalidate();
         self.ui_authoring
             .synchronize_selection(document_for_scene(&self.session, &self.selected));
@@ -251,6 +260,12 @@ impl Editor {
         } else {
             None
         }
+    }
+
+    pub(super) fn ui_preview_scroll(&self) -> Option<&PreviewScrollState> {
+        let settings = self.runtime_ui_preview()?;
+        let (id, _) = document_for_scene(&self.session, &self.selected)?;
+        self.ui_authoring.scroll_offset(id, settings.layer)
     }
 
     pub(super) fn ui_preview_text(&self) -> Option<(WidgetId, &str)> {
@@ -470,7 +485,7 @@ impl Editor {
         };
         let state = &mut self.ui_authoring;
         let startup = scene_startup_page(scene, document);
-        let preview = serde_json::to_value(state.preview(document, startup)?)?;
+        let preview = serde_json::to_value(state.preview(id, document, startup)?)?;
         Ok(json!({
             "document_id": id,
             "document": document,
@@ -499,7 +514,7 @@ impl Editor {
         );
         let hit = self
             .ui_authoring
-            .preview(document, scene_startup_page(scene, document))?
+            .preview(id, document, scene_startup_page(scene, document))?
             .widget_at(position);
         let selection = hit.map(|widget| WidgetSelection {
             document: id.clone(),
@@ -513,14 +528,14 @@ impl Editor {
         if self.runtime_ui_preview().is_none() {
             return;
         }
-        let Some((scene, _, document)) = attached_document(&self.session, &self.selected) else {
+        let Some((scene, id, document)) = attached_document(&self.session, &self.selected) else {
             return;
         };
         let state = &mut self.ui_authoring;
         let selected = state.selection.as_ref().map(|selection| selection.widget);
         let show_focus = state.focus_guides;
-        let show_handle = state.canvas_drag.is_none();
-        if let Ok(inspection) = state.preview(document, scene_startup_page(scene, document)) {
+        let show_handle = state.canvas_drag.is_none() && state.scroll_drag.is_none();
+        if let Ok(inspection) = state.preview(id, document, scene_startup_page(scene, document)) {
             preview::paint_guides(ui, rect, inspection, selected, show_focus);
             if show_handle {
                 canvas::paint_resize_handle(ui, rect, document, inspection, selected);

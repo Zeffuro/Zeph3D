@@ -16,6 +16,7 @@ mod tests;
 mod tree;
 
 pub(in crate::editor) use browser::DraggedEntity;
+pub(in crate::editor) use browser::SpawnedHierarchy;
 pub(super) use browser::{HierarchyAction, HierarchyOptions};
 pub(super) use browser::{
     hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, selectable_hierarchy_row,
@@ -42,12 +43,27 @@ pub(super) enum InspectorEdit {
     Apply(EditCommand),
     ApplyVisuals(Vec<EditCommand>),
     BindClips(String),
-    FitMotorCapsule { actor: String, visual: String },
-    CreateScript { name: String },
-    CreateRustScript { name: String, create: bool },
+    RetargetClip {
+        source: zeph_asset::AssetId,
+        recipe: zeph_asset::RetargetClipRecipe,
+    },
+    FitMotorCapsule {
+        actor: String,
+        visual: String,
+    },
+    CreateScript {
+        name: String,
+    },
+    CreateRustScript {
+        name: String,
+        create: bool,
+    },
     EditScript(zeph_asset::AssetId),
     OpenScript(zeph_asset::AssetId),
-    Drag { update: DragUpdate, released: bool },
+    Drag {
+        update: DragUpdate,
+        released: bool,
+    },
 }
 
 pub(super) enum DragUpdate {

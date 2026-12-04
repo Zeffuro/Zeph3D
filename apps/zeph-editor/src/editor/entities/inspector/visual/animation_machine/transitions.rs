@@ -84,14 +84,22 @@ impl MachineDraft {
             }
             ui.scope_builder(egui::UiBuilder::new().id(id.with("body")), |ui| {
                 ui.indent("properties", |ui| {
-                    transition_properties(
+                    choose_state(
                         ui,
-                        transition,
+                        "From",
+                        &mut transition.from,
                         &self.graph.states,
                         &self.names,
-                        options,
-                        shared,
                     );
+                    choose_state(
+                        ui,
+                        "To",
+                        &mut transition.to,
+                        &self.graph.states,
+                        &self.names,
+                    );
+                    options.show(ui, transition, shared, &self.graph.inputs);
+                    crossfade_field(ui, transition, options);
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(index > 0, egui::Button::new("Earlier"))
@@ -209,21 +217,11 @@ fn header(
     response.on_hover_text(label)
 }
 
-fn transition_properties(
+fn crossfade_field(
     ui: &mut egui::Ui,
     transition: &mut AnimationTransition,
-    states: &[AnimationState],
-    names: &[String],
     options: &ConditionOptions<'_>,
-    shared: bool,
 ) {
-    choose_state(ui, "From", &mut transition.from, states, names);
-    choose_state(ui, "To", &mut transition.to, states, names);
-    if shared {
-        options.show_shared(ui, transition);
-    } else {
-        options.show(ui, transition);
-    }
     property_row(ui, "Crossfade", |ui, label| {
         ui.add_enabled(
             !options.controller.is_sprite(),

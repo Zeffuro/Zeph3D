@@ -85,24 +85,13 @@ impl Inspector {
                     )
                     .clicked()
                 {
-                    return definition.ok().map(Some);
+                    return definition.ok();
                 }
                 if ui
                     .add_enabled(changed, egui::Button::new("Revert"))
                     .clicked()
                 {
                     *draft = source.map(ClipDraft::from);
-                }
-                if source.is_some()
-                    && ui
-                        .add_enabled(
-                            machine.is_none(),
-                            egui::Button::new("Remove sprite animation"),
-                        )
-                        .on_disabled_hover_text("Remove the state machine first.")
-                        .clicked()
-                {
-                    return Some(None);
                 }
                 None
             })
@@ -111,7 +100,7 @@ impl Inspector {
         .flatten()?;
         Some(InspectorEdit::Apply(selection.edit(
             EntityPropertyEdit::SpriteAnimation {
-                value: change.map(Box::new),
+                value: Some(Box::new(change)),
             },
         )))
     }

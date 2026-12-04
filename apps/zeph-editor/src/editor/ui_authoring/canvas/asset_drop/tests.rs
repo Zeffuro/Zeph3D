@@ -8,7 +8,11 @@ use zeph_render::editing::{EditCommand, EditSession};
 use zeph_ui::Layer;
 
 use super::*;
-use crate::editor::{assets::BrowserKind, document::Document, ui_authoring::PreviewSettings};
+use crate::editor::{
+    assets::{BrowserKind, IntakeDisposition, PlacementIntake},
+    document::Document,
+    ui_authoring::PreviewSettings,
+};
 
 #[test]
 fn image_placement_maps_the_widget_to_safe_area_layout_units() {
@@ -43,12 +47,16 @@ fn image_placement_maps_the_widget_to_safe_area_layout_units() {
 #[test]
 fn imported_image_placement_requires_the_captured_page() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
-    let (document, session) = Document::load(&root.join("project.json"))?;
+    let (document, session) = Document::load(&root)?;
     let manifest = document.path().to_owned();
     let texture = DraggedAsset {
         id: AssetId::parse("texture/checker")?,
         kind: BrowserKind::Texture,
         project_root: document.root().to_owned(),
+    };
+    let intake = PlacementIntake {
+        asset: texture.clone(),
+        disposition: IntakeDisposition::Imported,
     };
     let context = egui::Context::default();
     let mut editor = Editor::new(&context, None, document, session, &root);
@@ -78,13 +86,13 @@ fn imported_image_placement_requires_the_captured_page() -> Result<()> {
         layer: Layer::Hud,
         ..PreviewSettings::default()
     }))?;
-    assert!(editor.finish_imported_drop(target(), &texture).is_err());
+    assert!(editor.finish_imported_drop(target(), &intake).is_err());
     assert!(!editor.session.can_undo());
     editor.set_ui_preview(Some(PreviewSettings {
         layer,
         ..PreviewSettings::default()
     }))?;
-    assert!(editor.finish_imported_drop(target(), &texture)?);
+    assert!(editor.finish_imported_drop(target(), &intake)?);
     let (_, _, authored) = attached_document(&editor.session, &editor.selected).unwrap();
     assert_eq!(authored.nodes.len(), original + 1);
     let node = authored
@@ -216,7 +224,9 @@ fn canvas_texture_drop_creates_one_selected_image_on_the_active_page() -> Result
     let image = node.image.as_ref().unwrap();
     assert_eq!(image.texture, texture);
     assert_eq!(image.fit, ImageFit::Contain);
-    let preview = editor.ui_authoring.preview(document, original_startup)?;
+    let preview = editor
+        .ui_authoring
+        .preview(id, document, original_startup)?;
     let item = preview
         .items
         .iter()

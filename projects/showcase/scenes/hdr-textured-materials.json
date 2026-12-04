@@ -1,0 +1,20 @@
+{
+  "id": "hdr-textured-materials",
+  "title": "HDR Textured Materials",
+  "background": [0.009, 0.015, 0.025],
+  "projection": "isometric",
+  "geometry": {
+    "type": "hdr_lighting",
+    "asset": "mesh/mixed-uv-panel",
+    "exposure_ev": -0.5,
+    "environment": "studio",
+    "sun_intensity": 2.8,
+    "local_lights": [
+      { "name": "Warm panel key", "position": [-0.9, 1.2, 0.7], "color": [1.0, 0.53, 0.26], "intensity": 19.0, "range": 4.1 },
+      { "name": "Cool panel fill", "position": [1.1, 0.65, 0.9], "color": [0.25, 0.65, 1.0], "intensity": 13.0, "range": 3.4 }
+    ],
+    "shadow_cascades": { "split_depth": 7.7, "blend_width": 2.0, "far_depth": 20.0 },
+    "ambient_occlusion": { "radius": 0.65, "intensity": 1.2 },
+    "bloom": { "threshold": 0.95, "intensity": 0.32 }
+  }
+}

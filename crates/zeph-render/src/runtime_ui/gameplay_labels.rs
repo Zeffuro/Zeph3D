@@ -231,9 +231,7 @@ impl UiRoot {
 mod tests {
     use std::collections::{BTreeMap, HashMap};
 
-    use zeph_rhi::MAX_VERTICES;
-
-    use crate::{geometry::QUAD_VERTICES, runtime_ui::validate_world_budget};
+    use crate::{geometry::QUAD_VERTICES, runtime_ui::paint};
 
     use super::*;
 
@@ -313,21 +311,13 @@ mod tests {
         scene
             .gameplay_values
             .insert("score".into(), GameplayValue::Integer(5));
-        let world_limit = MAX_VERTICES - ("SCORE".len() + INTEGER_GLYPHS) * QUAD_VERTICES;
-        validate_world_budget(
-            &document,
-            world_limit,
-            None,
-            Some((&root, &scene.gameplay_values)),
-        )?;
-        assert!(
-            validate_world_budget(
-                &document,
-                world_limit + 1,
-                None,
-                Some((&root, &scene.gameplay_values))
-            )
-            .is_err()
+        let authored = paint::required_vertices(&document, |_| 0)?;
+        let reserved = paint::required_vertices(&document, |id| {
+            root.gameplay_glyph_reserve(id, &scene.gameplay_values)
+        })?;
+        assert_eq!(
+            reserved - authored,
+            ("SCORE".len() + INTEGER_GLYPHS) * QUAD_VERTICES
         );
 
         let mut ui = RuntimeUi::new(document, &HashMap::new(), false)?;
@@ -354,21 +344,13 @@ mod tests {
         scene
             .gameplay_values
             .insert("score".into(), GameplayValue::Text(String::new()));
-        let world_limit = MAX_VERTICES - ("SCORE".len() + MAX_GAMEPLAY_TEXT_BYTES) * QUAD_VERTICES;
-        validate_world_budget(
-            &document,
-            world_limit,
-            None,
-            Some((&root, &scene.gameplay_values)),
-        )?;
-        assert!(
-            validate_world_budget(
-                &document,
-                world_limit + 1,
-                None,
-                Some((&root, &scene.gameplay_values))
-            )
-            .is_err()
+        let authored = paint::required_vertices(&document, |_| 0)?;
+        let reserved = paint::required_vertices(&document, |id| {
+            root.gameplay_glyph_reserve(id, &scene.gameplay_values)
+        })?;
+        assert_eq!(
+            reserved - authored,
+            ("SCORE".len() + MAX_GAMEPLAY_TEXT_BYTES) * QUAD_VERTICES
         );
         let mut ui = RuntimeUi::new(document, &HashMap::new(), false)?;
         let mut runtime = Runtime::default();

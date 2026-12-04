@@ -34,6 +34,45 @@ fn advance(
 }
 
 #[test]
+fn player_state_3d_only_drives_its_motor_while_active() -> Result<()> {
+    let project = project(
+        json!({"type":"entities","entities":[
+            {"id":"floor","name":"Floor","transform":{"translation":[0,-0.2,0],"scale":[10,0.2,10]},
+             "components":[{"type":"zeph/box-collider-3d","version":1}]},
+            {"id":"player","name":"Player","components":[
+                {"type":"zeph/character-motor-3d","version":1,"fields":{"speed":3,"jump_enabled":false}},
+                {"type":"zeph/behavior-state-machine","version":1,"fields":{
+                    "initial":"Drive",
+                    "states":[{"name":"Drive","motion":{"type":"player_input"}},{"name":"Hold"}],
+                    "transitions":[{"from":"Drive","to":"Hold","when":{"type":"pressed","action":"interact"}}]
+                }}]},
+            {"id":"parked","name":"Parked","transform":{"translation":[0,0,-2]},
+             "components":[{"type":"zeph/character-motor-3d","version":1}]}
+        ]}),
+        Value::Null,
+    )?;
+    assert!(project.scene_uses_action_input(0));
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    router.keyboard_button(Key::D, true, Default::default())?;
+    router.keyboard_button(Key::Space, true, Default::default())?;
+    advance(&mut scene, &mut router, 0..15)?;
+    let moving = scene.spatial_motor_snapshots().unwrap();
+    assert_eq!(moving[0].entity, "parked");
+    assert_eq!(moving[0].feet[0], 0.0);
+    assert_eq!(moving[1].entity, "player");
+    assert!(moving[1].feet[0] > 0.65 && moving[1].grounded, "{moving:?}");
+    let moving_x = moving[1].feet[0];
+
+    router.keyboard_button(Key::E, true, Default::default())?;
+    advance(&mut scene, &mut router, 15..30)?;
+    let held = scene.spatial_motor_snapshots().unwrap();
+    assert!((held[1].feet[0] - moving_x).abs() <= 0.055, "{held:?}");
+    assert_eq!(held[1].horizontal_speed, 0.0);
+    Ok(())
+}
+
+#[test]
 fn state_motor_3d_falls_in_hold_and_moves_in_world_space_under_a_fixed_anchor() -> Result<()> {
     let project = project(
         json!({

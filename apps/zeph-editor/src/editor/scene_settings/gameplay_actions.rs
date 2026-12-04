@@ -9,6 +9,7 @@ use zeph_render::{
 
 use crate::editor::{
     Editor,
+    assets::AssetBrowser,
     gameplay_fields::{action_value_field, action_value_label, choose_action, choose_variable},
 };
 
@@ -47,7 +48,7 @@ impl Editor {
         ui.weak("Define an action here, then select it in a Runtime UI button’s Action menu.");
         let command = ui
             .add_enabled_ui(self.scene_navigation_enabled(), |ui| {
-                draft.show(ui, scene.scene, &values)
+                draft.show(ui, scene.scene, &values, &self.assets)
             })
             .inner;
         if let Some((id, binding)) = command {
@@ -82,6 +83,7 @@ impl Draft {
         ui: &mut egui::Ui,
         scene: &Scene,
         values: &BTreeMap<String, GameplayValue>,
+        assets: &AssetBrowser,
     ) -> Option<(AssetId, Option<GameplayUiAction>)> {
         let Some((first, initial)) = values.first_key_value() else {
             ui.weak("Add a gameplay variable first.");
@@ -142,7 +144,7 @@ impl Draft {
         ui.label("Operation");
         choose_action(ui, &mut binding.action, initial);
         ui.label(action_value_label(&binding.action));
-        action_value_field(ui, &mut binding.action);
+        action_value_field(ui, &mut binding.action, Some(assets));
         let existing = self.selected.is_some();
         let duplicate = !existing
             && id.as_ref().is_some_and(|id| {

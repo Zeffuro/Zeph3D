@@ -1,7 +1,7 @@
 use super::{asset_fixture, inspect, put, settle, settle_using, wait_for_job_progress};
 use crate::editor::assets::{
-    AssetBrowser, BrowserKind, ImportDestination, ImportPlacement, ReimportRequest, browse::Area,
-    intake, jobs::JobProgress, source,
+    AssetBrowser, BrowserKind, ImportDestination, ImportPlacement, IntakeDisposition,
+    ReimportRequest, browse::Area, intake, jobs::JobProgress, source,
 };
 use std::{
     fs,
@@ -208,10 +208,12 @@ fn image_placement_intake_returns_cooked_texture_and_target() -> Result<()> {
     assert!(browser.placing_image_import() && !browser.placing_import());
     settle(&mut browser);
     assert!(!browser.placing_image_import());
-    let (target, asset) = browser
+    let (target, intake) = browser
         .take_imported_placement()
         .expect("placement result")
         .map_err(anyhow::Error::msg)?;
+    assert_eq!(intake.disposition, IntakeDisposition::Imported);
+    let asset = intake.asset;
     assert!(browser.take_imported_placement().is_none());
     assert_eq!(target.document, project);
     assert_eq!(target.scene, "main");
@@ -385,6 +387,7 @@ fn asset_intake_cooks_external_model_and_reimports_managed_dependencies() -> Res
     browser.start_reimport(ReimportRequest {
         source: relative.into(),
         cooker: Some(cooker),
+        recook_current: false,
     })?;
     settle_using(&mut browser, |browser| {
         browser.poll_with_session(&mut session)
@@ -454,10 +457,12 @@ fn asset_intake_distinguishes_same_named_gl_tf_bundles_and_reuses_for_placement(
     assert_eq!(data["outcome"]["message"]["errors"], json!([]), "{data:#}");
     assert_eq!(data["outcome"]["message"]["imported"], json!([]));
     assert_eq!(data["outcome"]["message"]["reused"], json!([ids[1]]));
-    let (target, asset) = browser
+    let (target, intake) = browser
         .take_imported_placement()
         .expect("placement result")
         .map_err(anyhow::Error::msg)?;
+    assert_eq!(intake.disposition, IntakeDisposition::Reused);
+    let asset = intake.asset;
     assert_eq!(target.document, project);
     assert_eq!(target.revision, 7);
     assert_eq!(asset.id, ids[1]);

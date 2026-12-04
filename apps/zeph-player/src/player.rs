@@ -26,6 +26,7 @@ use crate::temporal::{History, Sample};
 use crate::textures::TextureBudgetExceeded;
 use crate::timings::{Mode, Run, Scopes, Timings};
 
+mod camera_orbit;
 mod controls;
 mod events;
 #[cfg(windows)]
@@ -39,6 +40,7 @@ mod stats;
 mod ui;
 mod window;
 
+use camera_orbit::CameraOrbit;
 use recording::LiveRecording;
 use scene_textures::WindowTextures;
 
@@ -80,7 +82,7 @@ struct Output {
     occluded: bool,
     focused: bool,
     cursor: Option<[f64; 2]>,
-    character_orbit: bool,
+    character_orbit: CameraOrbit,
     shift_pressed: bool,
     control_pressed: bool,
     textures: WindowTextures,
@@ -302,6 +304,7 @@ impl Player {
         }
         let output = self.output.as_mut().context("window has no renderer")?;
         if output.occluded || output.window.is_minimized().unwrap_or(false) {
+            output.character_orbit = CameraOrbit::Idle;
             if let Some(history) = &mut self.temporal {
                 history.invalidate();
             }
@@ -316,6 +319,7 @@ impl Player {
         let extent = as_extent(output.window.inner_size());
         output.renderer.resize(extent);
         if !extent.has_area() {
+            output.character_orbit = CameraOrbit::Idle;
             if let Some(history) = &mut self.temporal {
                 history.invalidate();
             }
@@ -360,21 +364,17 @@ impl Player {
         if let Some(action) = actions.iter().find_map(|(layer, id)| {
             SceneUiAction::active(id.as_str(), *layer, self.scene.menu()?.ui().layer())
         }) {
-            match action {
-                SceneUiAction::Start(target) => {
-                    let index = self.project.scene_index(Some(target))?;
-                    return self.switch_scene(index);
-                }
-                SceneUiAction::Quit => {
-                    if played_cue {
-                        self.quit_after_cue = Some(Instant::now() + Duration::from_millis(2200));
-                        self.audio.pause();
-                    } else {
-                        events.exit();
-                    }
-                    return Ok(());
-                }
+            output.character_orbit = CameraOrbit::Idle;
+            if let Some(index) = action.destination(&self.project, self.scene.scene_index())? {
+                return self.switch_scene(index);
             }
+            if played_cue {
+                self.quit_after_cue = Some(Instant::now() + Duration::from_millis(2200));
+                self.audio.pause();
+            } else {
+                events.exit();
+            }
+            return Ok(());
         }
         if self.args.interactive_settings()
             && let Some(action) = actions.iter().find_map(|(layer, id)| {
@@ -416,8 +416,13 @@ impl Player {
             &mut self.input,
             self.clock.elapsed(),
         )?;
-        if self.controls.capturing() {
-            output.character_orbit = false;
+        if self.controls.capturing()
+            || self
+                .scene
+                .menu()
+                .is_some_and(zeph_ui::menu::Menu::captures_gameplay)
+        {
+            output.character_orbit = CameraOrbit::Idle;
         }
         #[cfg(not(windows))]
         let latency = Default::default();
@@ -653,9 +658,16 @@ impl Player {
             next.has_duel(),
         )?;
         next.continue_gameplay_from(&self.scene);
-        if self.args.texture_mip_budget_mib.is_some()
-            && let Some(output) = &mut self.output
+        if let Some(output) = &mut self.output
+            && self.args.texture_mip_budget_mib.is_none()
         {
+            output.textures.prepare_next(
+                &self.args,
+                &self.project,
+                &next,
+                output.renderer.as_mut(),
+            )?;
+        } else if let Some(output) = &mut self.output {
             let renderer = output.renderer.as_mut();
             output.textures.release(renderer)?;
             match WindowTextures::prepare(&self.args, &self.project, &next, renderer) {
@@ -684,7 +696,8 @@ impl Player {
         self.clock = Animation::new(self.clock.manually_paused);
         self.refresh_input();
         let title = self.title();
-        if let Some(output) = &self.output {
+        if let Some(output) = &mut self.output {
+            output.character_orbit = CameraOrbit::Idle;
             output.window.set_title(&title);
             output.window.request_redraw();
         }
@@ -853,6 +866,9 @@ impl Player {
     }
 
     fn fail(&mut self, events: &ActiveEventLoop, error: anyhow::Error) {
+        if let Some(output) = &mut self.output {
+            output.character_orbit = CameraOrbit::Idle;
+        }
         self.audio.clear();
         self.error = Some(error);
         events.exit();

@@ -15,6 +15,12 @@ fn fields() -> Instance {
         ("ready", Rule::Bool, Value::Bool(false)),
         ("target", Rule::Entity, Value::Entity(Some("door".into()))),
         ("texture", Rule::Asset, Value::Asset(None)),
+        (
+            "pickup",
+            Rule::Prefab,
+            Value::Prefab(Some("health-pickup".into())),
+        ),
+        ("optional_pickup", Rule::Prefab, Value::Prefab(None)),
         ("get", Rule::Bool, Value::Bool(false)),
         ("end", Rule::String, Value::String("first".into())),
     ];
@@ -132,6 +138,9 @@ fn luau_script_dot_properties_work_without_handles_and_refresh_the_existing_call
         local first
         return function(tick, actors, speed, configured)
             assert(script == properties and script.target == "door" and script.texture == nil)
+            assert(script.pickup == "health-pickup" and script.optional_pickup == nil)
+            assert(configured.pickup == script.pickup and configured.optional_pickup == nil)
+            if tick == 3 then script.pickup = "other" end
             assert(script.unknown == nil and getmetatable == nil and rawset == nil)
             if tick == 1 then
                 first = configured
@@ -161,6 +170,8 @@ fn luau_script_dot_properties_work_without_handles_and_refresh_the_existing_call
     guest.finish_declared_properties(true);
     guest.step_with_speed(2, &[SELF], 1.0).unwrap();
     guest.finish_declared_properties(true);
+    let error = guest.step_with_speed(3, &[SELF], 1.0).unwrap_err();
+    assert!(error.to_string().contains("read-only"), "{error}");
 }
 
 #[test]

@@ -1,0 +1,79 @@
+{
+  "id": "flag-run",
+  "title": "Flag Run",
+  "background": [0.018, 0.034, 0.05],
+  "projection": "orthographic",
+  "cameras": {
+    "play": "course-camera",
+    "views": [{
+      "id": "course-camera",
+      "name": "Course camera",
+      "attached_to": "course-camera",
+      "pose": {
+        "target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 10,
+        "projection": "orthographic", "orthographic_depth": 0, "orthographic_height": 6.2
+      }
+    }]
+  },
+  "runtime_ui": {
+    "document": "ui/paper-grove-trail",
+    "font": "texture/shaped-ui-font",
+    "shaped_font": true,
+    "gameplay_labels": [{ "widget": 2, "variable": "finish_status", "prefix": "" }]
+  },
+  "geometry": {
+    "type": "entities",
+    "gameplay_values": { "finish_status": "Reach the flag with WASD" },
+    "sensor_connections": {
+      "flag": [{
+        "event": "entered", "variable": "finish_status",
+        "action": { "type": "set", "value": "Flag reached! Pause to restart" }, "once": true
+      }]
+    },
+    "entities": [
+      { "id": "runner", "name": "Runner", "transform": { "translation": [-2.4, -0.5, 0.12] },
+        "components": [
+          { "type": "zeph/character-body-2d", "version": 1 },
+          { "type": "zeph/circle-collider-2d", "version": 1, "fields": { "radius": 0.28 } },
+          { "type": "zeph/top-down-movement", "version": 1, "fields": { "speed": 3.4 } }
+        ] },
+      { "id": "runner-sprite", "name": "Runner sprite", "parent": "runner",
+        "visual": { "type": "sprite", "texture": "texture/grove-walker-idle", "size": [0.75, 0.75] } },
+      { "id": "runner-trail", "name": "Runner movement trail", "parent": "runner",
+        "transform": { "translation": [0, 0, -0.04] },
+        "components": [{ "type": "zeph/movement-trail", "version": 1, "fields": {
+          "camera_facing": false, "lifetime_ticks": 42, "max_segments": 24,
+          "min_distance": 0.07, "break_distance": 1.5, "width": 0.19,
+          "red": 0.24, "green": 0.96, "blue": 0.71, "alpha": 0.9
+        } }] },
+      { "id": "flag", "name": "Red flag goal", "transform": { "translation": [2.4, -0.5, 0.06] },
+        "visual": { "type": "sprite", "texture": "texture/grove-red-flag", "size": [0.88, 0.88] },
+        "components": [{ "type": "zeph/circle-collider-2d", "version": 1,
+          "fields": { "radius": 0.48, "sensor": true } }] },
+      { "id": "course-floor", "name": "Course floor",
+        "transform": { "translation": [0, 0, -0.16], "scale": [3.8, 2.2, 0.035] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "flag-run-floor" } },
+      { "id": "divider", "name": "Center divider",
+        "transform": { "translation": [0, 0, 0.09], "scale": [0.3, 1.075, 0.07] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "flag-run-wall" },
+        "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+      { "id": "north-edge", "name": "North wall",
+        "transform": { "translation": [0, 2.09, 0.09], "scale": [3.8, 0.11, 0.07] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "flag-run-wall" },
+        "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+      { "id": "south-edge", "name": "South wall",
+        "transform": { "translation": [0, -2.09, 0.09], "scale": [3.8, 0.11, 0.07] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "flag-run-wall" },
+        "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+      { "id": "west-edge", "name": "West wall",
+        "transform": { "translation": [-3.69, 0, 0.09], "scale": [0.11, 1.98, 0.07] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "flag-run-wall" },
+        "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+      { "id": "east-edge", "name": "East wall",
+        "transform": { "translation": [3.69, 0, 0.09], "scale": [0.11, 1.98, 0.07] },
+        "visual": { "type": "mesh", "asset": "mesh/waystation-block", "material": "flag-run-wall" },
+        "components": [{ "type": "zeph/box-collider-2d", "version": 1, "fields": { "width": 2, "height": 2 } }] },
+      { "id": "course-camera", "name": "Course camera", "transform": { "translation": [0, 0, 10] } }
+    ]
+  }
+}

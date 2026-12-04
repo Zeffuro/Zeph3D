@@ -73,7 +73,9 @@ fn imported_primitives_use_shared_draws_in_entities_mesh_and_hybrid() -> Result<
         renderer.prepare_textures(&project, &mut cache, |source| {
             let id = match source {
                 TextureSource::Cooked(id, _) => Some(id.clone()),
-                TextureSource::White | TextureSource::Environment(_) => None,
+                TextureSource::White
+                | TextureSource::Environment(_)
+                | TextureSource::Generated(_) => None,
             };
             uploads.push(id);
             Ok(handles.insert(()))

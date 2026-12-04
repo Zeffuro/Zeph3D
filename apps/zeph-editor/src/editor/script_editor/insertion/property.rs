@@ -6,11 +6,11 @@ use zeph_render::script_properties::{MAX_PROPERTY_STRING_CHARS, ScriptAssetKind}
 use crate::editor::assets::BrowserKind;
 
 use super::PropertyKind::{
-    self, Asset, Entity, Integer, IntegerSlider, Number, NumberSlider, String as Text, Toggle,
-    Vector3,
+    self, Asset, Entity, Integer, IntegerSlider, Number, NumberSlider, Prefab, String as Text,
+    Toggle, Vector3,
 };
 
-const TYPES: [(PropertyKind, &str); 9] = [
+const TYPES: [(PropertyKind, &str); 10] = [
     (Number, "Number"),
     (Toggle, "Toggle"),
     (Integer, "Integer"),
@@ -20,6 +20,7 @@ const TYPES: [(PropertyKind, &str); 9] = [
     (Vector3, "Vector3"),
     (Entity, "Entity"),
     (Asset, "Asset"),
+    (Prefab, "Prefab"),
 ];
 
 const ASSET_KINDS: [ScriptAssetKind; 6] = [
@@ -80,7 +81,7 @@ impl Property {
         let default = match self.kind {
             Toggle => json!(self.enabled),
             Text => json!(self.text),
-            Entity | Asset => Value::Null,
+            Entity | Asset | Prefab => Value::Null,
             Vector3 => json!([
                 number(&self.vector[0], "Default X")?,
                 number(&self.vector[1], "Default Y")?,
@@ -153,7 +154,7 @@ impl Property {
                     ui.end_row();
                 }
                 match self.kind {
-                    Entity | Asset => {
+                    Entity | Asset | Prefab => {
                         ui.label("Default");
                         ui.weak("Unset");
                         ui.end_row();
@@ -199,6 +200,7 @@ impl Property {
                 Vector3 => "property_vec3",
                 Entity => "property_entity",
                 Asset => "property_asset",
+                Prefab => "property_prefab",
             };
             ui.label(format!("Build to expose this property in the Inspector. Read it during update with {getter} from zeph_properties_v1."));
         } else {

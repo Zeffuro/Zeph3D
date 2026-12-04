@@ -13,6 +13,7 @@ use zeph_asset::{
 
 use super::*;
 
+mod emissive;
 mod texture_cache;
 
 fn triangle() -> (Value, Vec<u8>) {

@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use zeph_asset::AssetId;
-use zeph_ui::{Document, Intent, Widget};
+use zeph_ui::Document;
+#[cfg(test)]
+use zeph_ui::{Intent, Widget};
 
 use super::{Change, create::attach_created_ui};
 use crate::{
@@ -205,17 +207,6 @@ pub(in crate::editing) fn make_finish_marker(
         .find(|node| node.id == STATUS_LABEL)
         .context("Missing finish status label")?;
     status.text = START.into();
-    let restart = layout
-        .nodes
-        .iter_mut()
-        .find(|node| node.id == 7)
-        .context("Missing Restart button")?;
-    restart.kind = Widget::Button {
-        intent: Intent::HostAction {
-            id: AssetId::parse(format!("scene/start/{scene}"))?,
-        },
-    };
-
     let mut scene_change = entities::replace(project, index, draft)?;
     match attach_created_ui(project, index, root, layout, font) {
         Ok(ui_change) => Ok(Change::FinishMarker(
@@ -332,7 +323,7 @@ mod tests {
                 .iter()
                 .any(|node| matches!(&node.kind, Widget::Button {
             intent: Intent::HostAction { id },
-        } if id.as_str() == "scene/start/course"))
+        } if id.as_str() == "scene/restart"))
         );
         Ok(())
     }

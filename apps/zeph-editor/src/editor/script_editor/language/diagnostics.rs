@@ -57,6 +57,38 @@ struct DiagnosticItem {
 }
 
 impl Diagnostics {
+    #[cfg(feature = "luau")]
+    pub(super) fn read_only(revision: u64, text: &str, mut response: Value) -> Self {
+        const PROPERTY_ACCESS_VIOLATION: u64 = 1045;
+        if let Some(items) = response.get_mut("items").and_then(Value::as_array_mut) {
+            items.retain(|item| {
+                item["source"] == "Luau"
+                    && item["code"].as_u64() == Some(PROPERTY_ACCESS_VIOLATION)
+                    && item["message"]
+                        .as_str()
+                        .is_some_and(|message| message.ends_with("is read-only"))
+            });
+        }
+        Self::parse(revision, text, response)
+    }
+
+    #[cfg(feature = "luau")]
+    pub(super) fn extend(&mut self, other: Self) {
+        for item in other.items {
+            if !self
+                .items
+                .iter()
+                .any(|existing| existing.bytes == item.bytes && existing.message == item.message)
+            {
+                self.items.push(item);
+            }
+        }
+        self.items
+            .sort_by_key(|item| (item.severity, item.bytes.start));
+        self.items.truncate(256);
+        self.marks = underline_marks(&self.items);
+    }
+
     pub(super) fn parse(revision: u64, text: &str, mut response: Value) -> Self {
         let source = Source::new(text);
         let values = response.get_mut("items").and_then(Value::as_array_mut);

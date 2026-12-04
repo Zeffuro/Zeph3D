@@ -14,6 +14,7 @@ fn indexed_frame() -> Frame<'static> {
         draws: &[],
         lighting: Some(LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             uniforms: LightingUniforms::zeroed(),
             vertices: &[],
             environment: None,

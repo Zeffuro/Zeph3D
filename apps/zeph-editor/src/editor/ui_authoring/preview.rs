@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use eframe::egui;
 use serde::Serialize;
+use zeph_asset::AssetId;
 use zeph_ui::{
-    Direction, Document, FocusEdge, FocusEdgeKind, Layer, Rect, Ui, WidgetId, menu::Menu,
+    Direction, Document, FocusEdge, FocusEdgeKind, Layer, PreviewScrollState, Rect, Ui, WidgetId,
+    menu::Menu,
 };
 
 pub(in crate::editor) use crate::preview::PreviewSettings;
+
+use super::{Authoring, startup_preview};
 
 #[derive(Serialize)]
 #[serde(remote = "Rect")]
@@ -38,20 +42,151 @@ pub(in crate::editor) struct PreviewInspection {
     pub focus: Option<WidgetId>,
     pub items: Vec<PreviewItem>,
     pub focus_edges: Vec<FocusEdge>,
+    pub scroll_panels: Vec<PreviewScrollPanel>,
 }
 
-impl PreviewInspection {
-    pub fn new(
+#[derive(Serialize)]
+pub(in crate::editor) struct PreviewScrollPanel {
+    pub id: WidgetId,
+    pub offset: f32,
+    pub maximum: f32,
+    #[serde(with = "RectFields")]
+    pub viewport: Rect,
+    #[serde(with = "RectFields")]
+    pub track: Rect,
+    #[serde(serialize_with = "serialize_optional_rect")]
+    pub thumb: Option<Rect>,
+}
+
+fn serialize_optional_rect<S: serde::Serializer>(
+    value: &Option<Rect>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct SerializedRect(#[serde(with = "RectFields")] Rect);
+
+    value.map(SerializedRect).serialize(serializer)
+}
+
+pub(super) struct DesignPreview {
+    pub document: AssetId,
+    pub menu: Menu,
+    pub inspection: PreviewInspection,
+}
+
+impl DesignPreview {
+    fn new(
+        id: AssetId,
         settings: PreviewSettings,
         document: &Document,
         initial_section_states: bool,
+        scroll: PreviewScrollState,
     ) -> Result<Self> {
         settings.validate()?;
         let mut menu = Menu::new(document.clone())?;
         menu.set_preview_expanded_sections(!initial_section_states);
         menu.set_preview(Some((settings.layer, settings.insets)));
+        menu.set_preview_scroll(scroll);
         menu.layout(settings.dimensions(), [0.0; 4])?;
-        Ok(Self::from_ui(settings, menu.ui()))
+        let inspection = PreviewInspection::from_ui(settings, menu.ui());
+        Ok(Self {
+            document: id,
+            menu,
+            inspection,
+        })
+    }
+
+    pub fn refresh(&mut self) {
+        self.inspection = PreviewInspection::from_ui(self.inspection.settings, self.menu.ui());
+    }
+}
+
+impl Authoring {
+    pub(super) fn preview(
+        &mut self,
+        id: &AssetId,
+        document: &Document,
+        startup: Layer,
+    ) -> Result<&PreviewInspection> {
+        self.ensure_design_preview(id, document, startup)?;
+        self.inspection
+            .as_ref()
+            .map(|preview| &preview.inspection)
+            .context("Runtime UI preview is unavailable")
+    }
+
+    pub(super) fn ensure_design_preview(
+        &mut self,
+        id: &AssetId,
+        document: &Document,
+        startup: Layer,
+    ) -> Result<()> {
+        let settings = self.settings.unwrap_or_else(|| startup_preview(startup));
+        if self
+            .inspection
+            .as_ref()
+            .is_some_and(|cached| &cached.document == id && cached.inspection.settings == settings)
+        {
+            return Ok(());
+        }
+        let previous = self
+            .scroll_offset(id, settings.layer)
+            .cloned()
+            .unwrap_or_default();
+        let design = DesignPreview::new(
+            id.clone(),
+            settings,
+            document,
+            self.initial_section_states,
+            previous.clone(),
+        )?;
+        let clamped = design.menu.preview_scroll_state();
+        if previous != clamped {
+            self.save_scroll_offset(id, settings.layer, clamped);
+        }
+        self.inspection = Some(Box::new(design));
+        Ok(())
+    }
+
+    pub(super) fn scroll_offset(&self, id: &AssetId, layer: Layer) -> Option<&PreviewScrollState> {
+        self.scroll_offsets.get(id)?.get(&layer)
+    }
+
+    pub(super) fn save_scroll_offset(
+        &mut self,
+        id: &AssetId,
+        layer: Layer,
+        offset: PreviewScrollState,
+    ) {
+        if !offset.is_empty() {
+            self.scroll_offsets
+                .entry(id.clone())
+                .or_default()
+                .insert(layer, offset);
+        } else if let Some(pages) = self.scroll_offsets.get_mut(id) {
+            pages.remove(&layer);
+            if pages.is_empty() {
+                self.scroll_offsets.remove(id);
+            }
+        }
+    }
+}
+
+impl PreviewInspection {
+    #[cfg(test)]
+    pub fn new(
+        settings: PreviewSettings,
+        document: &Document,
+        initial_section_states: bool,
+    ) -> Result<Self> {
+        Ok(DesignPreview::new(
+            AssetId::parse("ui/preview")?,
+            settings,
+            document,
+            initial_section_states,
+            PreviewScrollState::default(),
+        )?
+        .inspection)
     }
 
     fn from_ui(settings: PreviewSettings, ui: &Ui) -> Self {
@@ -83,6 +218,20 @@ impl PreviewInspection {
                     .filter_map(|direction| ui.focus_edge(item.id, direction))
             })
             .collect();
+        let scroll_panels = items
+            .iter()
+            .filter_map(|item| {
+                let panel = ui.scroll_panel(item.id)?;
+                Some(PreviewScrollPanel {
+                    id: item.id,
+                    offset: panel.offset,
+                    maximum: panel.maximum,
+                    viewport: panel.viewport,
+                    track: panel.track,
+                    thumb: panel.thumb(ui.scale()),
+                })
+            })
+            .collect();
         Self {
             settings,
             scale: ui.scale(),
@@ -93,6 +242,7 @@ impl PreviewInspection {
             focus: ui.focus(),
             items,
             focus_edges,
+            scroll_panels,
         }
     }
 

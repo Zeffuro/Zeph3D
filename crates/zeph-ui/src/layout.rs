@@ -233,7 +233,13 @@ impl LayoutPass<'_> {
                 self.linear(node_index, gap, content, child_region, enabled);
             }
             Flow::Grid => {
-                let columns = usize::from(node.layout.columns);
+                let [width, height] = content.size();
+                let column_gap = node.layout.column_gap.unwrap_or(node.layout.gap) * self.scale;
+                let row_gap = node.layout.row_gap.unwrap_or(node.layout.gap) * self.scale;
+                let columns = node.layout.min_cell_width.map_or_else(
+                    || usize::from(node.layout.columns),
+                    |minimum| responsive_columns(width, minimum * self.scale, column_gap),
+                );
                 let visibility = self.visibility;
                 let visible = || {
                     children
@@ -244,13 +250,25 @@ impl LayoutPass<'_> {
                 if rows == 0 {
                     return;
                 }
-                let size = content.size();
-                let x = cell_extent(size[0], columns, gap);
-                let y = cell_extent(size[1], rows, gap);
+                let responsive = node.layout.min_cell_width.is_some();
+                let column_gap = grid_gap(
+                    width,
+                    columns,
+                    column_gap,
+                    responsive || node.layout.column_gap.is_some(),
+                );
+                let row_gap = grid_gap(
+                    height,
+                    rows,
+                    row_gap,
+                    responsive || node.layout.row_gap.is_some(),
+                );
+                let x = cell_extent(width, columns, column_gap);
+                let y = cell_extent(height, rows, row_gap);
                 for (offset, child) in visible().enumerate() {
                     let min = [
-                        content.min[0] + (offset % columns) as f32 * (x + gap),
-                        content.min[1] + (offset / columns) as f32 * (y + gap),
+                        content.min[0] + (offset % columns) as f32 * (x + column_gap),
+                        content.min[1] + (offset / columns) as f32 * (y + row_gap),
                     ];
                     let slot = Rect {
                         min,
@@ -417,4 +435,19 @@ fn preferred(layout: Layout, kind: &Widget, axis: usize) -> Option<f32> {
 
 fn cell_extent(total: f32, count: usize, gap: f32) -> f32 {
     (total - gap * count.saturating_sub(1) as f32).max(0.0) / count as f32
+}
+
+fn responsive_columns(width: f32, minimum: f32, gap: f32) -> usize {
+    let gap = f64::from(gap);
+    ((f64::from(width) + gap) / (f64::from(minimum) + gap))
+        .floor()
+        .clamp(1.0, f64::from(Layout::MAX_GRID_COLUMNS)) as usize
+}
+
+fn grid_gap(extent: f32, count: usize, gap: f32, constrain: bool) -> f32 {
+    if constrain && count > 1 {
+        gap.min(extent / (count - 1) as f32)
+    } else {
+        gap
+    }
 }

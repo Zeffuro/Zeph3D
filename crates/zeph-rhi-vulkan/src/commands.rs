@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
     AlphaMode, AntiAliasing, Frame, IndexedFrameInputs, IndexedTransparency, LIGHTING_PASSES,
-    LocalShadowUpdate, MAX_VERTICES, RasterAa, TextureHandle, TextureSlots, Usage, Vertex,
+    LocalShadowUpdate, MAX_FRAME_VERTICES, RasterAa, TextureHandle, TextureSlots, Usage, Vertex,
     VertexStream, VertexStreams, lighting_plan_with_visibility, raster_plan_with_visibility,
 };
 
@@ -90,6 +90,7 @@ pub(crate) struct Commands {
     terrain: Option<TerrainBindings>,
     visibility: IndexedVisibility,
     mesh_staging: Option<HostBuffer>,
+    mesh_upload_bytes: usize,
     oit: OitCache,
     fxaa: Option<Fxaa>,
     radiance_2d: Option<Radiance2d>,
@@ -113,7 +114,7 @@ impl Commands {
             submission: Submission::Idle,
             vertices: HostBuffer::new(
                 gpu.clone(),
-                MAX_VERTICES * size_of::<Vertex>(),
+                MAX_FRAME_VERTICES * size_of::<Vertex>(),
                 vk::BufferUsageFlags::VERTEX_BUFFER,
                 vk::MemoryPropertyFlags::HOST_COHERENT,
             )?,
@@ -124,6 +125,7 @@ impl Commands {
             terrain: None,
             visibility: IndexedVisibility::default(),
             mesh_staging: None,
+            mesh_upload_bytes: 0,
             oit: OitCache::default(),
             fxaa: None,
             radiance_2d: None,
@@ -165,6 +167,10 @@ impl Commands {
     pub fn wait(&mut self) -> Result<()> {
         self.wait_submission()
             .context("wait for Vulkan render submission")
+    }
+
+    pub(crate) fn indexed_mesh_upload_bytes(&self) -> usize {
+        self.mesh_upload_bytes
     }
 
     pub fn retire_texture(&mut self, texture: TextureHandle) -> Result<()> {
@@ -229,12 +235,21 @@ impl Commands {
     pub fn render(
         &mut self,
         target: DrawTarget<'_>,
-        frame: Frame<'_>,
+        mut frame: Frame<'_>,
         textures: &TextureSlots<Texture>,
         bindings: &mut TextureBindings,
         mut lighting: Option<&mut Lighting>,
     ) -> Result<()> {
         debug_assert!(matches!(self.submission, Submission::Idle));
+        if let Some(scene) = &mut frame.lighting
+            && scene.uses_screen_edges()
+            && (target.ascii.is_some()
+                || lighting
+                    .as_ref()
+                    .is_some_and(|lighting| !lighting.supports_screen_edges()))
+        {
+            scene.uniforms.screen_edges = Default::default();
+        }
         let terrain = if let Some(paint) = frame.terrain {
             if self.terrain.is_none() {
                 self.terrain = Some(TerrainBindings::new(&self.gpu, bindings)?);
@@ -343,13 +358,13 @@ impl Commands {
         }
         if let Some(frame_lighting) = frame.lighting {
             let bloom = frame_lighting.uses_bloom();
-            let ao = frame_lighting.uses_ao();
+            let surface = frame_lighting.uses_ao() || frame_lighting.uses_screen_edges();
             self.timed_passes = if self.timed_ascii {
                 1
             } else {
-                3 + usize::from(bloom) + usize::from(ao)
+                3 + usize::from(bloom) + usize::from(surface)
             };
-            self.surface_uses_bloom_slot = !self.timed_ascii && ao && !bloom;
+            self.surface_uses_bloom_slot = !self.timed_ascii && surface && !bloom;
             let lighting = lighting.context("lighting resources were not prepared")?;
             let reuse_local_atlas = local_update == LocalShadowUpdate::Reuse;
             self.local_shadow_timed =
@@ -427,6 +442,9 @@ impl Commands {
             self.submit(target.destination)?;
             lighting.on_submit(plan);
         } else {
+            if let Some(lighting) = lighting {
+                lighting.release_edge_only_surface();
+            }
             self.draw_descriptors
                 .prepare(&self.gpu, bindings, textures, frame)?;
             self.timed_passes = 1;
@@ -517,7 +535,7 @@ impl Commands {
         if buffer.is_none() {
             *buffer = Some(HostBuffer::new(
                 gpu.clone(),
-                MAX_VERTICES * size_of::<T>(),
+                MAX_FRAME_VERTICES * size_of::<T>(),
                 vk::BufferUsageFlags::VERTEX_BUFFER,
                 vk::MemoryPropertyFlags::HOST_COHERENT,
             )?);
@@ -585,6 +603,10 @@ impl Commands {
             result?;
         }
         self.mesh_staging = self.visibility.take_mesh_staging();
+        self.mesh_upload_bytes = self
+            .mesh_staging
+            .as_ref()
+            .map_or(0, |staging| staging.allocation().size);
         Ok(())
     }
 

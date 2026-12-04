@@ -9,6 +9,7 @@ use zeph_scene::{DrawInstance, EntityId, Runtime, Visual};
 use crate::{Project, ViewStyle, components::Outline, geometry, materials};
 
 use super::{MeshSurfaces, SurfaceKind, SurfaceRange};
+use crate::presenter::MotionHistory;
 
 #[derive(Default)]
 pub(super) struct Outlines {
@@ -17,7 +18,6 @@ pub(super) struct Outlines {
     always_visible_count: usize,
     has_script: bool,
     hovered: Option<EntityId>,
-    sprite_slots: HashMap<EntityId, u32>,
     sprite_masks: HashMap<zeph_asset::AssetId, crate::hybrid::SpriteTexture>,
     meshes: HashMap<u32, Option<Hull>>,
 }
@@ -26,28 +26,39 @@ impl MeshSurfaces {
     pub(crate) fn register_hover_sprite(
         &mut self,
         project: &Project,
-        id: EntityId,
         slot: u32,
     ) -> anyhow::Result<()> {
-        self.outlines.sprite_slots.insert(id, slot);
-        for texture in self.sprites[slot as usize].texture_ids() {
-            if let Entry::Vacant(entry) = self.outlines.sprite_masks.entry(texture.clone())
-                && let Some(source) = project.textures.get(texture)
-            {
-                entry.insert(crate::hybrid::SpriteTexture::with_alpha_cutoff(
-                    source, 128,
-                )?);
-            }
-        }
-        Ok(())
+        let appearance = self.sprites[slot as usize]
+            .as_ref()
+            .expect("registered hover sprite");
+        cache_sprite_pointer_masks(
+            &mut self.outlines.sprite_masks,
+            project,
+            appearance.texture_ids(),
+        )
+    }
+
+    pub(in crate::presenter) fn prepare_sprite_pointer_masks(
+        &mut self,
+        project: &Project,
+    ) -> Result<()> {
+        cache_sprite_pointer_masks(
+            &mut self.outlines.sprite_masks,
+            project,
+            self.sprites
+                .iter()
+                .flatten()
+                .flat_map(super::EntitySprite::texture_ids),
+        )
     }
 
     pub(in crate::presenter) fn hover_sprite_mask(
         &self,
         id: EntityId,
+        slot: u32,
     ) -> Option<&crate::hybrid::SpriteTexture> {
-        let slot = *self.outlines.sprite_slots.get(&id)?;
-        let (texture, _) = self.sprites[slot as usize].current_texture();
+        let (_, sprite) = self.sprite_appearance(slot as usize, id).ok()?;
+        let (texture, _) = sprite.current_texture();
         self.outlines.sprite_masks.get(texture)
     }
 
@@ -96,20 +107,26 @@ impl MeshSurfaces {
         std::mem::replace(&mut self.outlines.hovered, next) != next
     }
 
-    pub(crate) fn register_outline(
-        &mut self,
-        project: &Project,
-        entity: EntityId,
-        visual: Visual,
-        outline: Outline,
-        scripted: bool,
-    ) -> bool {
+    pub(crate) fn bind_outline(&mut self, entity: EntityId, outline: Outline, scripted: bool) {
+        self.remember_outline(entity, outline);
+        self.outlines.has_script |= scripted;
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn retire_spawned_outline(&mut self, entity: EntityId) {
+        let outlines = &mut self.outlines;
+        if let Some(old) = outlines.settings.remove(&entity) {
+            outlines.hover_count -= usize::from(old.enabled && old.on_hover);
+            outlines.always_visible_count -= usize::from(old.enabled && !old.on_hover);
+        }
+        if outlines.hovered == Some(entity) {
+            outlines.hovered = None;
+        }
+    }
+
+    pub(crate) fn prepare_outline(&mut self, project: &Project, visual: Visual) -> bool {
         let mesh = match visual {
-            Visual::Cube | Visual::Sprite(_) | Visual::SkinnedEntity(_) => {
-                self.remember_outline(entity, outline);
-                self.outlines.has_script |= scripted;
-                return true;
-            }
+            Visual::Cube | Visual::Sprite(_) | Visual::SkinnedEntity(_) => return true,
             Visual::Mesh(mesh) => {
                 if project.meshes[mesh as usize]
                     .imported_materials()
@@ -145,8 +162,6 @@ impl MeshSurfaces {
                     .or_insert_with(|| Hull::new(&project.meshes[level as usize]));
             }
         }
-        self.remember_outline(entity, outline);
-        self.outlines.has_script |= scripted;
         true
     }
 
@@ -159,7 +174,7 @@ impl MeshSurfaces {
         project: &Project,
         world: (&Runtime, &[DrawInstance]),
         camera: (materials::View, Extent),
-        indexed_source_coordinates: Option<bool>,
+        indexed: Option<(bool, Option<&mut MotionHistory>)>,
         output: (&mut Vec<Vertex>, &mut Vec<SurfaceRange>, usize),
         mut skin: impl FnMut(&DrawInstance, Outline, &mut Vec<Vertex>) -> Result<()>,
     ) -> Result<usize> {
@@ -169,6 +184,10 @@ impl MeshSurfaces {
         }
         let (runtime, instances) = world;
         let (vertices, ranges, insert_at) = output;
+        let (indexed_source_coordinates, mut motion) = indexed
+            .map_or((None, None), |(coordinates, motion)| {
+                (Some(coordinates), motion)
+            });
         let before = vertices.len();
         let shift = (before - insert_at) as u32;
         let mut lod = Vec::new();
@@ -207,6 +226,12 @@ impl MeshSurfaces {
                 indexed_source_coordinates.unwrap_or(false),
                 vertices,
             ) {
+                if matches!(range.kind, SurfaceKind::EntitySprite(_))
+                    && let Some(history) = motion.as_deref_mut()
+                {
+                    debug_assert_eq!(shift, 0);
+                    history.record_indexed_contour(instance.entity, range.start as usize, vertices);
+                }
                 range.start -= shift;
                 range.end -= shift;
                 ranges.push(range);
@@ -235,9 +260,11 @@ impl MeshSurfaces {
                 if start + geometry::QUAD_VERTICES > MAX_VERTICES {
                     return None;
                 }
-                self.sprites[slot as usize]
-                    .append_outline(project, instance, view, runtime, outline, vertices)?;
-                SurfaceKind::EntitySprite(slot as usize)
+                let (slot, sprite) = self
+                    .sprite_appearance(slot as usize, instance.entity)
+                    .ok()?;
+                sprite.append_outline(project, instance, view, runtime, outline, vertices)?;
+                SurfaceKind::EntitySprite(slot)
             }
             Visual::Cube => {
                 let points = geometry::CUBE_CORNERS.map(Vec3::from_array);
@@ -279,6 +306,23 @@ impl MeshSurfaces {
             indexed_solid: false,
         })
     }
+}
+
+fn cache_sprite_pointer_masks<'a>(
+    masks: &mut HashMap<zeph_asset::AssetId, crate::hybrid::SpriteTexture>,
+    project: &Project,
+    textures: impl Iterator<Item = &'a zeph_asset::AssetId>,
+) -> Result<()> {
+    for texture in textures {
+        if let Entry::Vacant(entry) = masks.entry(texture.clone())
+            && let Some(source) = project.textures.get(texture)
+        {
+            entry.insert(crate::hybrid::SpriteTexture::with_alpha_cutoff(
+                source, 128,
+            )?);
+        }
+    }
+    Ok(())
 }
 
 struct Hull {

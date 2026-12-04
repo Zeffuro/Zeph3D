@@ -30,6 +30,26 @@ pub(in crate::editor) enum ImportDestination {
     },
 }
 
+pub(in crate::editor) struct PlacementIntake {
+    pub asset: DraggedAsset,
+    pub disposition: IntakeDisposition,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::editor) enum IntakeDisposition {
+    Imported,
+    Reused,
+}
+
+impl IntakeDisposition {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Imported => "Imported",
+            Self::Reused => "Reused",
+        }
+    }
+}
+
 pub(in crate::editor) fn is_model_source(path: &Path) -> bool {
     BrowserKind::Mesh.accepts_import(path)
 }
@@ -69,7 +89,7 @@ impl AssetBrowser {
 
     pub(in crate::editor) fn take_imported_placement(
         &mut self,
-    ) -> Option<Result<(ImportPlacement, DraggedAsset), String>> {
+    ) -> Option<Result<(ImportPlacement, PlacementIntake), String>> {
         self.imported_placement.take()
     }
 
@@ -132,11 +152,12 @@ impl IntakeReport {
         &self,
         target: ImportPlacement,
         root: &Path,
-    ) -> Result<(ImportPlacement, DraggedAsset), String> {
+    ) -> Result<(ImportPlacement, PlacementIntake), String> {
         let is_model = matches!(&target.destination, ImportDestination::Model { .. });
         let asset_type = if is_model { "model" } else { "texture" };
-        let id = match (self.imported.as_slice(), self.reused.as_slice()) {
-            ([id], []) | ([], [id]) => id,
+        let (id, disposition) = match (self.imported.as_slice(), self.reused.as_slice()) {
+            ([id], []) => (id, IntakeDisposition::Imported),
+            ([], [id]) => (id, IntakeDisposition::Reused),
             _ => {
                 return Err(self
                     .errors
@@ -154,10 +175,13 @@ impl IntakeReport {
         };
         Ok((
             target,
-            DraggedAsset {
-                id: id.clone(),
-                kind,
-                project_root: root.to_owned(),
+            PlacementIntake {
+                asset: DraggedAsset {
+                    id: id.clone(),
+                    kind,
+                    project_root: root.to_owned(),
+                },
+                disposition,
             },
         ))
     }

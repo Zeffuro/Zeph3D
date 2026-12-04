@@ -79,6 +79,7 @@ fn native_perspective_ao_is_invariant_to_clip_scaling() -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &vertices,
             uniforms: LightingUniforms {
                 camera_matrix: perspective.map(|column| column.map(|value| value * scale)),
@@ -157,6 +158,7 @@ fn check_bloom(target: &mut WgpuOffscreen) -> Result<()> {
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
         grade_ranges: Default::default(),
+        screen_edges: Default::default(),
     };
     let frame = |uniforms| Frame {
         clear: [0.0, 0.0, 0.0, 1.0],
@@ -167,6 +169,7 @@ fn check_bloom(target: &mut WgpuOffscreen) -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &vertices,
             uniforms,
         }),

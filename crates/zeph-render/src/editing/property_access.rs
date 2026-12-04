@@ -13,8 +13,10 @@ use crate::{
     script_properties::{OVERRIDE_PREFIX, ScriptProperties, override_key, split_override_key},
 };
 
+mod animation;
 mod ordinary;
 mod structured;
+pub use animation::{animation_input_field, animation_state_field};
 use ordinary::OrdinaryProperties;
 use structured::Definition;
 
@@ -77,20 +79,9 @@ pub fn property_schema() -> Value {
                 "editable"
             },
         });
-        let referenced = components::script_fields(schema.id);
-        if !referenced.is_empty() {
-            entry["referenced_fields"] = Value::Array(
-                referenced
-                    .into_iter()
-                    .map(|(field, info)| {
-                        json!({
-                            "id": field.id, "label": field.label, "kind": field.kind,
-                            "description": components::field_description(schema.id, field.id),
-                            "read": true, "write": info.writable
-                        })
-                    })
-                    .collect(),
-            );
+        describe_registered_references(&mut entry, schema.id);
+        if schema.id == components::ANIMATION_STATE_MACHINE_ID {
+            animation::describe_type(&mut entry);
         }
         entry
     }));
@@ -200,7 +191,9 @@ impl PropertyEdit {
             ensure!(present.is_none(), "an entity's transform is always present");
         } else if let Some(present) = present
             && (fields.is_empty()
-                || structured.is_none_or(|value| matches!(value, Definition::BoxTrigger)))
+                || structured.is_none_or(|value| {
+                    matches!(value, Definition::BoxTrigger | Definition::BoneTrigger)
+                }))
         {
             commands.push(make_command(EntityPropertyEdit::ComponentPresence {
                 component: component.clone(),
@@ -292,6 +285,24 @@ fn registered_field(component: &str, field: &ComponentField) -> Value {
         "description": components::field_description(component, field.id),
         "runtime": runtime_access(component, field.id),
     })
+}
+
+fn describe_registered_references(snapshot: &mut Value, component: &str) {
+    let fields = components::script_fields(component);
+    if !fields.is_empty() {
+        snapshot["referenced_fields"] = Value::Array(
+            fields
+                .into_iter()
+                .map(|(field, info)| {
+                    json!({
+                        "id": field.id, "label": field.label, "kind": field.kind,
+                        "description": components::field_description(component, field.id),
+                        "read": true, "write": info.writable
+                    })
+                })
+                .collect(),
+        );
+    }
 }
 
 fn runtime_access(component: &str, field: &str) -> Value {
@@ -387,7 +398,10 @@ fn component_snapshot(project: &Project, entity: &Entity, record: &ComponentReco
         components::WASM_SCRIPT_ID => {
             snapshot["attachment_enabled"] = json!(entity.components.active_wasm().is_some());
         }
-        _ => {}
+        components::ANIMATION_STATE_MACHINE_ID => {
+            animation::describe_entity(&mut snapshot, project, entity);
+        }
+        _ => describe_registered_references(&mut snapshot, record.id()),
     }
     snapshot
 }

@@ -1,0 +1,6 @@
+{
+  "id": "clear",
+  "title": "Animated Color Clear",
+  "background": [0.009, 0.024, 0.055],
+  "geometry": { "type": "clear", "alternate": [0.07, 0.25, 0.31] }
+}

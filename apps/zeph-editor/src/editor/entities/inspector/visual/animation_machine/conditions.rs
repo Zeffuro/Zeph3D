@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use eframe::egui;
 use zeph_input::{Action, ActionMap, Context};
 use zeph_render::{
-    AnimationCondition, AnimationControllerSpeed, AnimationSpeedComparison, AnimationTransition,
-    GameplayValue,
+    AnimationCondition, AnimationControllerSpeed, AnimationInputValue, AnimationSpeedComparison,
+    AnimationTransition, GameplayValue,
 };
 
-use super::property_row;
+use super::{inputs, property_row};
 use crate::editor::gameplay_fields::value_field;
 
 pub(super) struct ConditionOptions<'a> {
@@ -74,6 +74,7 @@ impl Controller {
 enum Kind {
     Pressed,
     Equals,
+    InputEquals,
     Finished,
     Grounded,
     Airborne,
@@ -83,9 +84,10 @@ enum Kind {
 }
 
 impl Kind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Pressed,
         Self::Equals,
+        Self::InputEquals,
         Self::Finished,
         Self::Grounded,
         Self::Airborne,
@@ -98,6 +100,7 @@ impl Kind {
         match condition {
             AnimationCondition::Pressed { .. } => Self::Pressed,
             AnimationCondition::Equals { .. } => Self::Equals,
+            AnimationCondition::InputEquals { .. } => Self::InputEquals,
             AnimationCondition::Finished => Self::Finished,
             AnimationCondition::ControllerGrounded { grounded: true } => Self::Grounded,
             AnimationCondition::ControllerGrounded { grounded: false } => Self::Airborne,
@@ -113,6 +116,7 @@ impl Kind {
         match self {
             Self::Pressed => "Action pressed",
             Self::Equals => "Variable equals",
+            Self::InputEquals => "Transition input equals",
             Self::Finished => "Clip finished",
             Self::Grounded => "Controller grounded",
             Self::Airborne => "Controller airborne",
@@ -145,29 +149,22 @@ impl ConditionOptions<'_> {
         AnimationCondition::Pressed { action }
     }
 
-    pub(super) fn show(&self, ui: &mut egui::Ui, transition: &mut AnimationTransition) {
-        self.show_conditions(ui, transition, false);
-    }
-
-    pub(super) fn show_shared(&self, ui: &mut egui::Ui, transition: &mut AnimationTransition) {
-        self.show_conditions(ui, transition, true);
-    }
-
-    fn show_conditions(
+    pub(super) fn show(
         &self,
         ui: &mut egui::Ui,
         transition: &mut AnimationTransition,
         shared: bool,
+        inputs: &BTreeMap<String, AnimationInputValue>,
     ) {
         ui.push_id("when", |ui| {
-            self.fields(ui, "Condition", &mut transition.when, shared)
+            self.fields(ui, "Condition", &mut transition.when, shared, inputs)
         });
         let also = &mut transition.also;
         let count = also.len();
         let mut edit = None;
         for (index, condition) in also.iter_mut().enumerate() {
             ui.push_id(("also", index), |ui| {
-                self.fields(ui, "And", condition, shared);
+                self.fields(ui, "And", condition, shared, inputs);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(index > 0, egui::Button::new("Earlier condition"))
@@ -200,7 +197,7 @@ impl ConditionOptions<'_> {
                 Controller::TopDown2d(true) => Kind::HorizontalSpeed,
                 _ => Kind::Pressed,
             };
-            if let Some(condition) = self.initial_condition(kind, shared) {
+            if let Some(condition) = self.initial_condition(kind, shared, inputs) {
                 also.push(condition);
             }
         }
@@ -220,7 +217,12 @@ impl ConditionOptions<'_> {
         }
     }
 
-    fn disabled_reason(&self, kind: Kind, shared: bool) -> Option<&'static str> {
+    fn disabled_reason(
+        &self,
+        kind: Kind,
+        shared: bool,
+        inputs: &BTreeMap<String, AnimationInputValue>,
+    ) -> Option<&'static str> {
         if kind.uses_controller() && !self.controller.applies() {
             Some(match self.controller {
                 Controller::Character(_) => {
@@ -230,12 +232,19 @@ impl ConditionOptions<'_> {
             })
         } else if kind == Kind::Equals && !shared && self.values.is_empty() {
             Some("Add a gameplay variable in Scene Settings or Project Settings.")
+        } else if kind == Kind::InputEquals && inputs.is_empty() {
+            Some("Add a declaration under Transition inputs.")
         } else {
             None
         }
     }
 
-    fn initial_condition(&self, kind: Kind, shared: bool) -> Option<AnimationCondition> {
+    fn initial_condition(
+        &self,
+        kind: Kind,
+        shared: bool,
+        inputs: &BTreeMap<String, AnimationInputValue>,
+    ) -> Option<AnimationCondition> {
         Some(match kind {
             Kind::Pressed => self.pressed(),
             Kind::Equals if shared => AnimationCondition::Equals {
@@ -247,6 +256,13 @@ impl ConditionOptions<'_> {
                 AnimationCondition::Equals {
                     variable: variable.clone(),
                     value: value.clone(),
+                }
+            }
+            Kind::InputEquals => {
+                let (input, &default) = inputs.first_key_value()?;
+                AnimationCondition::InputEquals {
+                    input: input.clone(),
+                    value: input_operand(default),
                 }
             }
             Kind::Finished => AnimationCondition::Finished,
@@ -272,6 +288,7 @@ impl ConditionOptions<'_> {
         label: &str,
         condition: &mut AnimationCondition,
         shared: bool,
+        inputs: &BTreeMap<String, AnimationInputValue>,
     ) {
         let current = Kind::from_condition(condition);
         property_row(ui, label, |ui, label| {
@@ -283,7 +300,7 @@ impl ConditionOptions<'_> {
                         .into_iter()
                         .filter(|&kind| self.controller.supports(kind))
                     {
-                        let disabled = self.disabled_reason(choice, shared);
+                        let disabled = self.disabled_reason(choice, shared, inputs);
                         let response = ui
                             .add_enabled_ui(disabled.is_none(), |ui| {
                                 ui.selectable_label(
@@ -296,7 +313,7 @@ impl ConditionOptions<'_> {
                             response.on_disabled_hover_text(reason);
                         } else if response.clicked()
                             && current != choice
-                            && let Some(initial) = self.initial_condition(choice, shared)
+                            && let Some(initial) = self.initial_condition(choice, shared, inputs)
                         {
                             *condition = initial;
                         }
@@ -313,6 +330,9 @@ impl ConditionOptions<'_> {
             AnimationCondition::Equals { variable, value } => {
                 variable_fields(ui, variable, value, self.values);
             }
+            AnimationCondition::InputEquals { input, value } => {
+                input_fields(ui, input, value, inputs);
+            }
             AnimationCondition::ControllerSpeed {
                 speed,
                 comparison,
@@ -325,6 +345,46 @@ impl ConditionOptions<'_> {
             }
             AnimationCondition::ControllerGrounded { .. } | AnimationCondition::Finished => {}
         }
+    }
+}
+
+fn input_fields(
+    ui: &mut egui::Ui,
+    input: &mut String,
+    value: &mut AnimationInputValue,
+    inputs: &BTreeMap<String, AnimationInputValue>,
+) {
+    property_row(ui, "Input", |ui, label| {
+        egui::ComboBox::from_id_salt("transition-input")
+            .truncate()
+            .selected_text(input.as_str())
+            .show_ui(ui, |ui| {
+                for (choice, default) in inputs {
+                    if ui
+                        .selectable_label(
+                            input == choice,
+                            format!("{choice} ({})", default.type_label()),
+                        )
+                        .clicked()
+                        && input != choice
+                    {
+                        input.clone_from(choice);
+                        *value = input_operand(*default);
+                    }
+                }
+            })
+            .response
+            .labelled_by(label);
+    });
+    property_row(ui, "Value", |ui, label| {
+        inputs::value_field(ui, label, value, "On");
+    });
+}
+
+fn input_operand(default: AnimationInputValue) -> AnimationInputValue {
+    match default {
+        AnimationInputValue::Toggle(value) => AnimationInputValue::Toggle(!value),
+        AnimationInputValue::Number(_) => default,
     }
 }
 

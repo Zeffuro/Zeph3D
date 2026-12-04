@@ -2,7 +2,7 @@ use crate::Scene;
 
 use super::{
     AmbientOcclusionSettings, BloomSettings, FogSettings, GradeSettings, HdrSettings,
-    HeightFogSettings,
+    HeightFogSettings, ScreenEdgeSettings,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -10,6 +10,7 @@ pub struct SceneEffects {
     pub fog: Option<FogSettings>,
     pub height_fog: Option<HeightFogSettings>,
     pub bloom: Option<BloomSettings>,
+    pub screen_edges: Option<ScreenEdgeSettings>,
     pub grade: Option<GradeSettings>,
     pub ambient_occlusion: Option<AmbientOcclusionSettings>,
 }
@@ -24,6 +25,7 @@ impl SceneEffects {
             fog: settings.fog,
             height_fog: settings.height_fog,
             bloom: settings.bloom,
+            screen_edges: settings.screen_edges,
             grade: settings.grade,
             ambient_occlusion: settings.ambient_occlusion,
         }
@@ -36,6 +38,9 @@ impl SceneEffects {
                 fog.validate().is_ok()
             }),
             bloom: valid_or(self.bloom, authored.bloom, |bloom| bloom.validate().is_ok()),
+            screen_edges: valid_or(self.screen_edges, authored.screen_edges, |edges| {
+                edges.validate().is_ok()
+            }),
             grade: valid_or(self.grade, authored.grade, |grade| grade.validate().is_ok()),
             ambient_occlusion: valid_or(self.ambient_occlusion, authored.ambient_occlusion, |ao| {
                 ao.validate().is_ok()

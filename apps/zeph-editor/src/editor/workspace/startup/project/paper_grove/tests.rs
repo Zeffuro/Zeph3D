@@ -222,7 +222,7 @@ fn play_twice(project: &Project) -> Result<()> {
     let mut renderer = SceneRenderer::new(project, project.scene_index(None)?)?;
     finish_trail(project, &mut renderer)?;
     let menu = renderer.menu_mut().unwrap();
-    menu.allow_host_actions([AssetId::parse("scene/start/trail")?]);
+    menu.allow_host_actions([AssetId::parse("scene/restart")?]);
     menu.command(Command::Pause)?;
     menu.layout([EXTENT.width as f32, EXTENT.height as f32], [0.0; 4])?;
     menu.command(Command::Navigate {
@@ -231,7 +231,7 @@ fn play_twice(project: &Project) -> Result<()> {
     menu.command(Command::Activate)?;
     assert_eq!(
         menu.drain_host_actions(),
-        [(Layer::Pause, AssetId::parse("scene/start/trail")?)]
+        [(Layer::Pause, AssetId::parse("scene/restart")?)]
     );
     let mut restarted = SceneRenderer::new(project, project.scene_index(None)?)?;
     restarted.continue_gameplay_from(&renderer);

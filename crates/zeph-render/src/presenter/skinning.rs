@@ -18,6 +18,7 @@ use crate::{
 use super::{MeshSurfaces, motion::MotionCorners};
 
 mod avatar;
+mod decals;
 mod entities;
 mod entity_events;
 mod hdr;
@@ -49,7 +50,7 @@ pub(super) fn draw_input<'a>(
 ) -> Result<SkinDrawInput<'a>> {
     let model = instance.transform;
     if let Visual::SkinnedEntity(slot) = instance.visual {
-        return entities.sample(slot, model, seconds, cursor_seconds, character);
+        return entities.sample(slot, instance, seconds, cursor_seconds, character);
     }
     let draw = legacy.as_mut().context("missing animation sampler")?;
     if let Some(avatar) = avatar {

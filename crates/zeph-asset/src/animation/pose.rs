@@ -44,6 +44,16 @@ impl SkinPose {
         Some(self.globals.get(joint)?.w_axis.truncate().as_vec3())
     }
 
+    /// The sampled joint in model space, before applying its inverse bind transform.
+    pub fn joint_transform(&self, joint: usize) -> Option<Mat4> {
+        self.skeleton?;
+        Some(self.globals.get(joint)?.as_mat4())
+    }
+
+    pub(super) fn model_transform(&self, joint: usize) -> glam::DMat4 {
+        self.globals[joint]
+    }
+
     pub fn palette(&self) -> &[Mat4] {
         if self.skeleton.is_some() {
             &self.palette
@@ -254,7 +264,7 @@ impl SkinAsset {
         Ok((clip, time))
     }
 
-    fn build_pose(
+    pub(super) fn build_pose(
         &self,
         pose: &mut SkinPose,
         mut local: impl FnMut(usize, JointTransform) -> JointTransform,
@@ -291,7 +301,11 @@ impl SkinAsset {
     }
 }
 
-fn sample_track(track: &[JointKeyframe], time: f32, rest: JointTransform) -> JointTransform {
+pub(super) fn sample_track(
+    track: &[JointKeyframe],
+    time: f32,
+    rest: JointTransform,
+) -> JointTransform {
     let Some(last) = track.last() else {
         return rest;
     };

@@ -79,6 +79,7 @@ pub const HDR_TERRAIN_SHADER: &str = concat!(
     include_str!("../shaders/geometry/coverage.wgsl"),
     include_str!("../shaders/lighting/lighting.wgsl"),
     include_str!("../shaders/lighting/local_shadow.wgsl"),
+    include_str!("../shaders/lighting/material_decals.wgsl"),
     "\nconst TERRAIN_SET: u32 = 3u;\n",
     include_str!("../shaders/terrain/sampling.wgsl"),
     include_str!("../shaders/terrain/hdr.wgsl"),

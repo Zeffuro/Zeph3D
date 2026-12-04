@@ -95,6 +95,7 @@ fn native_single_map_directional_shadows_keep_terrain_clear_and_contact_shadows(
                 },
                 environment: None,
                 radiance_3d: None,
+                material_decals: None,
             }),
             project_surfaces: &[],
             terrain: None,
@@ -177,6 +178,7 @@ fn native_cascaded_shadow_atlas_survives_scene_switch_and_viewport_resize() -> R
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
         grade_ranges: Default::default(),
+        screen_edges: Default::default(),
     };
     let cascaded = LightingUniforms {
         shadow_cascades: ShadowCascadeUniform {
@@ -202,6 +204,7 @@ fn native_cascaded_shadow_atlas_survives_scene_switch_and_viewport_resize() -> R
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &vertices,
             uniforms,
         }),
@@ -243,6 +246,7 @@ fn native_cascaded_shadow_atlas_survives_scene_switch_and_viewport_resize() -> R
             lighting: Some(LightingFrame {
                 environment: None,
                 radiance_3d: None,
+                material_decals: None,
                 vertices: &occluded,
                 uniforms: diagnostic,
             }),

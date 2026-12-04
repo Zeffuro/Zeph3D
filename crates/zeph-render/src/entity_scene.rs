@@ -5,7 +5,7 @@ use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize, Serializer};
 use zeph_asset::AssetId;
 use zeph_gameplay::GameplayValue;
-use zeph_scene::LocalTransform;
+use zeph_scene::{LocalTransform, VisualTransform};
 
 use crate::{
     components::ComponentSet,
@@ -13,11 +13,14 @@ use crate::{
 };
 
 mod behavior;
+pub(crate) mod bone_trigger;
 mod editor_state;
 mod script_targets;
 mod transform;
+mod world_selection;
 
 pub use editor_state::EntityEditorState;
+pub use world_selection::WorldSelectionSettings;
 
 pub const MAX_SCENE_ENTITIES: usize = 10_000;
 use zeph_gameplay::properties::{MAX_WORLD_COMPONENT, valid_world_transform};
@@ -44,6 +47,10 @@ pub struct EntityScene {
         deserialize_with = "crate::recipe::deserialize_unique_map"
     )]
     pub gameplay_values: BTreeMap<String, GameplayValue>,
+    #[serde(default)]
+    pub script_visual_pointer_events: bool,
+    #[serde(default)]
+    pub world_selection: Option<WorldSelectionSettings>,
     #[serde(default)]
     pub terrain: Option<crate::TerrainSettings>,
     #[serde(default, deserialize_with = "crate::recipe::deserialize_unique_map")]
@@ -73,6 +80,10 @@ impl Serialize for EntityScene {
             sensor_connections: &'a BTreeMap<String, Vec<crate::TriggerConnection>>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             gameplay_values: &'a BTreeMap<String, GameplayValue>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            script_visual_pointer_events: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            world_selection: &'a Option<WorldSelectionSettings>,
             #[serde(skip_serializing_if = "Option::is_none")]
             terrain: &'a Option<crate::TerrainSettings>,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -94,6 +105,8 @@ impl Serialize for EntityScene {
             particle_emitters: &self.particle_emitters,
             sensor_connections: &self.sensor_connections,
             gameplay_values: &self.gameplay_values,
+            script_visual_pointer_events: self.script_visual_pointer_events,
+            world_selection: &self.world_selection,
             terrain: &self.terrain,
             editor_states: &self.editor_states,
         }
@@ -140,6 +153,20 @@ pub enum EntityVisual {
     },
 }
 
+impl EntityVisual {
+    pub fn supports_visual_yaw(&self) -> bool {
+        matches!(self, Self::Mesh { .. } | Self::Skinned { .. })
+    }
+
+    pub(crate) fn yaw_degrees(&self, entity: &Entity) -> f32 {
+        if self.supports_visual_yaw() {
+            entity.components.visual_yaw()
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpriteFacing {
@@ -172,8 +199,11 @@ impl Entity {
         )
     }
 
-    pub(crate) fn decal_texture(&self) -> Option<&AssetId> {
-        self.components.projected_decal()?.texture.as_ref()
+    pub(crate) fn decal_textures(&self) -> impl Iterator<Item = (&AssetId, bool)> {
+        self.components
+            .projected_decal()
+            .into_iter()
+            .flat_map(|decal| decal.maps())
     }
 
     pub(crate) fn mesh_ids(&self) -> impl Iterator<Item = &AssetId> {
@@ -342,11 +372,9 @@ impl EntityScene {
                 && let Some(visual) = visual_for(entity)
             {
                 let offset = Vec3::from_array(entity.components.visual_offset());
-                let visual_world = if offset == Vec3::ZERO {
-                    world[index]
-                } else {
-                    world[index] * Mat4::from_translation(offset)
-                };
+                let visual_world =
+                    VisualTransform::local_matrix(offset, visual.yaw_degrees(entity))
+                        .map_or(world[index], |local| world[index] * local);
                 visit(entity, visual, visual_world)?;
             }
         }
@@ -393,6 +421,9 @@ impl EntityScene {
                 .validate()
                 .with_context(|| format!("components of entity {:?}", entity.id))?;
             entity.validate_animation_owner()?;
+            if entity.components.bone_trigger_3d().is_some() {
+                self.validate_bone_trigger_parent(index, parents[index])?;
+            }
             if let Some((source, _)) = entity.components.active_luau() {
                 luau_scripts += 1;
                 ensure!(
@@ -473,6 +504,7 @@ impl EntityScene {
             duel.validate(self)?;
         }
         self.validate_particle_emitters()?;
+        self.validate_movement_trails()?;
         if let Some(terrain) = &self.terrain {
             terrain.validate()?;
         }

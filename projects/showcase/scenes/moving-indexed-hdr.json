@@ -1,0 +1,19 @@
+{
+  "id": "moving-indexed-hdr",
+  "title": "Moving Indexed HDR",
+  "background": [0.012, 0.019, 0.034],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 2.4,
+    "environment": "courtyard",
+    "shadow_cascades": {},
+    "ambient_occlusion": { "radius": 0.55, "intensity": 0.85 },
+    "bloom": { "threshold": 0.72, "intensity": 0.15 }
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/indexed-material-panel", "side": 4,
+    "cooked_materials": true,
+    "translation_animation": { "offset": [0.22, 0.3, 0.0], "period_ms": 2400 }
+  }
+}

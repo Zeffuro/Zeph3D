@@ -1,0 +1,17 @@
+{
+  "id": "entity-script-workshop",
+  "title": "Luau Script Workshop",
+  "background": [0.010, 0.020, 0.038],
+  "projection": "isometric",
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {"id":"floor","name":"Display platform","visual":{"type":"cube"},"transform":{"translation":[0,-0.65,0],"scale":[3.4,0.2,1.9]}},
+      {"id":"beacon","name":"Rising beacon","visual":{"type":"mesh","asset":"mesh/beacon"},"transform":{"translation":[-0.8,0.4,0],"scale":[0.55,0.55,0.55]},
+        "components":[{"type":"zeph/luau-script","version":1,"required":false,"fields":{"source":"script/beacon-lift","speed":0.65}}]},
+      {"id":"marker","name":"Lowering beacon","visual":{"type":"mesh","asset":"mesh/beacon"},"transform":{"translation":[0.75,0.4,0],"scale":[0.55,0.55,0.55]},
+        "components":[{"type":"zeph/luau-script","version":1,"required":false,"fields":{"source":"script/beacon-lift","speed":0.35,"script_property/script/beacon-lift/reverse":true}}]},
+      {"id":"reference","name":"Reference block","visual":{"type":"cube"},"transform":{"translation":[0,0.0,0.9],"scale":[0.24,0.4,0.24]}}
+    ]
+  }
+}

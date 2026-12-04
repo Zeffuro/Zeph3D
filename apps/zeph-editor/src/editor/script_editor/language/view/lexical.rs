@@ -1,6 +1,37 @@
+use std::ops::Range;
+
 use super::{Token, TokenKind};
 
 pub(super) fn tokens(source: &str) -> impl Iterator<Item = Token> + '_ {
+    styled_tokens(source, false)
+}
+
+#[cfg(feature = "luau")]
+pub(in crate::editor::script_editor::language) fn declaration_keywords(
+    source: &str,
+) -> impl Iterator<Item = &str> {
+    styled_tokens(source, true)
+        .filter(|token| token.kind == TokenKind::Keyword)
+        .map(|token| &source[token.bytes])
+}
+
+fn styled_tokens(source: &str, include_const: bool) -> impl Iterator<Item = Token> + '_ {
+    lex::<false>(source, include_const)
+        .filter_map(|(bytes, kind)| kind.map(|kind| Token { bytes, kind }))
+}
+
+#[cfg(feature = "luau")]
+pub(in crate::editor::script_editor::language) fn syntax_spans(
+    source: &str,
+) -> impl Iterator<Item = Range<usize>> + '_ {
+    lex::<true>(source, false)
+        .filter_map(|(bytes, kind)| (kind != Some(TokenKind::Comment)).then_some(bytes))
+}
+
+fn lex<const INCLUDE_SYNTAX: bool>(
+    source: &str,
+    include_const: bool,
+) -> impl Iterator<Item = (Range<usize>, Option<TokenKind>)> + '_ {
     let bytes = source.as_bytes();
     let mut at = 0;
     let mut interpolations = Vec::new();
@@ -17,45 +48,46 @@ pub(super) fn tokens(source: &str) -> impl Iterator<Item = Token> + '_ {
                             .position(|&byte| matches!(byte, b'\n' | b'\r'))
                             .unwrap_or(bytes.len() - at)
                     });
-                    TokenKind::Comment
+                    Some(TokenKind::Comment)
                 }
-                b'[' => {
-                    let Some(end) = long_end(&bytes[start..]) else {
-                        continue;
-                    };
+                b'[' => long_end(&bytes[start..]).map(|end| {
                     at = start + end;
                     TokenKind::Literal
-                }
+                }),
                 b'\'' | b'"' | b'`' => {
                     at += string_section(&bytes[at..], first, &mut interpolations);
-                    TokenKind::Literal
+                    Some(TokenKind::Literal)
                 }
                 b'{' => {
                     if let Some(depth) = interpolations.last_mut() {
                         *depth += 1;
                     }
-                    continue;
+                    None
                 }
                 b'}' if interpolations.last() == Some(&0) => {
                     interpolations.pop();
                     at += string_section(&bytes[at..], b'`', &mut interpolations);
-                    TokenKind::Literal
+                    Some(TokenKind::Literal)
                 }
                 b'}' => {
                     if let Some(depth) = interpolations.last_mut() {
                         *depth -= 1;
                     }
-                    continue;
+                    None
                 }
                 b'.' if bytes.get(at) == Some(&b'.') => {
                     at += 1 + usize::from(bytes.get(at + 1) == Some(&b'.'));
-                    continue;
+                    None
+                }
+                b'-' if bytes.get(at) == Some(&b'>') => {
+                    at += 1;
+                    None
                 }
                 b'0'..=b'9' | b'.'
                     if first != b'.' || bytes.get(at).is_some_and(u8::is_ascii_digit) =>
                 {
                     at += number_tail(&bytes[at..]);
-                    TokenKind::Literal
+                    Some(TokenKind::Literal)
                 }
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                     while bytes
@@ -64,17 +96,19 @@ pub(super) fn tokens(source: &str) -> impl Iterator<Item = Token> + '_ {
                     {
                         at += 1;
                     }
-                    let Some(kind) = word_kind(&source[start..at], &source[at..]) else {
-                        continue;
-                    };
-                    kind
+                    let word = &source[start..at];
+                    if include_const && word == "const" {
+                        Some(TokenKind::Keyword)
+                    } else {
+                        word_kind(word, &source[at..])
+                    }
                 }
+                _ if first.is_ascii_graphic() => None,
                 _ => continue,
             };
-            return Some(Token {
-                bytes: start..at,
-                kind,
-            });
+            if INCLUDE_SYNTAX || kind.is_some() {
+                return Some((start..at, kind));
+            }
         }
         None
     })
@@ -100,6 +134,7 @@ fn word_kind(word: &str, rest: &str) -> Option<TokenKind> {
         | "ZephConfiguredUpdate"
         | "ZephMove"
         | "ZephTriggerEvent"
+        | "ZephVisualPointerEvent"
         | "ZephGameplayContext"
         | "ZephWidgetState"
         | "ZephWidgetPatch"

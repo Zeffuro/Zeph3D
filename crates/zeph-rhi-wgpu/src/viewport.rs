@@ -294,7 +294,7 @@ impl WgpuViewport {
                     hdr.then(|| render.indexed_shadow_work(frame)).flatten(),
                     transparency.and_then(|mode| render.indexed_blend_work_for_mode(frame, mode)),
                     AntiAliasing::Off,
-                    (false, gpu_sampled),
+                    (false, gpu_sampled, false),
                 );
                 base.indexed_visibility = render.indexed_visibility(frame, shade_submission);
                 base.graph = encoded.graph;
@@ -333,14 +333,12 @@ impl WgpuViewport {
                 }
                 if indexed {
                     return ViewportSubmission {
-                        passes: if indexed_motion {
-                            diagnostics::temporal_indexed_motion_passes(
-                                indexed_blend,
-                                gpu_visibility,
-                            )
-                        } else {
-                            temporal_passes(indexed_blend, gpu_visibility)
-                        },
+                        passes: diagnostics::temporal_indexed_passes(
+                            frame,
+                            indexed_blend,
+                            gpu_visibility,
+                            indexed_motion,
+                        ),
                         draw_calls: base.draw_calls + 2,
                         vertices: base.vertices.map(|count| count + 6),
                         ..base
@@ -501,6 +499,10 @@ impl WgpuViewport {
         }
         if DIAGNOSTICS {
             zeph_profile::scope!("wgpu viewport submission diagnostics");
+            let screen_edges = self.ascii.is_none()
+                && frame
+                    .lighting
+                    .is_some_and(|lighting| lighting.uses_screen_edges());
             let mut submission = ViewportSubmission::record(
                 frame,
                 visibility_candidates,
@@ -508,7 +510,7 @@ impl WgpuViewport {
                 self.render.indexed_shadow_work(frame),
                 self.render.indexed_blend_work(frame),
                 self.render.anti_aliasing,
-                (premultiply.is_some(), gpu_sampled),
+                (premultiply.is_some(), gpu_sampled, screen_edges),
             );
             submission.indexed_visibility = self.render.indexed_visibility(frame, shade_submission);
             submission.graph = graph;

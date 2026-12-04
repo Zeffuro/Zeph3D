@@ -11,9 +11,12 @@ mod gameplay_camera;
 mod gameplay_catalog;
 mod gameplay_items;
 mod gameplay_outline;
+mod program;
+mod runtime_entities;
 
 pub use gameplay::{GameplayExtensions, GameplayInput, GameplayWrites, TriggerEvent};
 pub use gameplay_camera::{CameraCommand, CameraInput};
+pub use program::SpawnedProgram;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,10 +27,7 @@ use std::{
     },
 };
 
-use mlua::{
-    Function, Lua, LuaOptions, StdLib, Table, Value, VmState,
-    chunk::{ChunkMode, Compiler},
-};
+use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value, VmState, chunk::ChunkMode};
 use zeph_gameplay::GameplayCatalog;
 use zeph_gameplay::properties::ReferenceFrame;
 
@@ -102,10 +102,11 @@ impl std::error::Error for Error {}
 pub struct Script {
     update: Function,
     uses_property_handles: bool,
+    binds_entity_basis: bool,
     actor_fields: Table,
     properties: Option<Table>,
     declared_revision: Option<usize>,
-    gameplay_item_snapshots: gameplay::ItemSnapshots,
+    gameplay_snapshots: gameplay::Snapshots,
     gameplay_catalog_snapshot: gameplay_catalog::CatalogSnapshot,
     lua: Lua,
     remaining: Arc<AtomicU32>,
@@ -113,6 +114,11 @@ pub struct Script {
     grants: HashMap<u32, bool>,
     moved: HashSet<u32>,
     commands: Vec<Command>,
+}
+
+enum Program<'a> {
+    Source(&'a str),
+    Spawned(&'a SpawnedProgram),
 }
 
 impl Script {
@@ -127,7 +133,7 @@ impl Script {
         caps: Capabilities,
         properties: Option<&[(String, PropertyValue)]>,
     ) -> Result<Self, Error> {
-        Self::new_inner(name, source, caps, properties, None)
+        Self::new_inner(name, Program::Source(source), caps, properties, None)
     }
 
     pub fn new_with_declared_properties(
@@ -136,19 +142,34 @@ impl Script {
         caps: Capabilities,
         declared: Option<DeclaredProperties>,
     ) -> Result<Self, Error> {
-        Self::new_inner(name, source, caps, None, declared)
+        Self::new_inner(name, Program::Source(source), caps, None, declared)
+    }
+
+    pub fn new_spawned(
+        program: &SpawnedProgram,
+        caps: Capabilities,
+        declared: Option<DeclaredProperties>,
+    ) -> Result<Self, Error> {
+        Self::new_inner(
+            program.name(),
+            Program::Spawned(program),
+            caps,
+            None,
+            declared,
+        )
     }
 
     fn new_inner(
         name: &str,
-        source: &str,
+        program: Program<'_>,
         caps: Capabilities,
         properties: Option<&[(String, PropertyValue)]>,
         declared: Option<DeclaredProperties>,
     ) -> Result<Self, Error> {
-        if source.trim().is_empty() || source.len() > MAX_SOURCE_BYTES || source.contains('\0') {
-            return Err(Error::InvalidSource);
+        if let Program::Source(source) = &program {
+            program::validate(source)?;
         }
+        let fresh_entity = matches!(program, Program::Spawned(_));
         let lua = Lua::new_with(StdLib::MATH, LuaOptions::default())
             .map_err(|error| vm_error("initialize", error))?;
         lua.set_memory_limit(MEMORY_LIMIT)
@@ -160,9 +181,10 @@ impl Script {
             .map_err(|error| vm_error("set globals", error))?;
         lua.sandbox(true)
             .map_err(|error| vm_error("sandbox", error))?;
-        lua.set_compiler(Compiler::new().set_optimization_level(2));
+        lua.set_compiler(program::compiler());
+        // Fresh copies avoid native compilation on their spawn tick.
         #[cfg(feature = "jit")]
-        lua.enable_jit(true);
+        lua.enable_jit(!fresh_entity);
 
         let actor_fields =
             actor_fields(&lua).map_err(|error| vm_error("set actor fields", error))?;
@@ -191,36 +213,45 @@ impl Script {
                 .map(|_| VmState::Continue)
                 .map_err(|_| mlua::Error::RuntimeError(BUDGET_ERROR.into()))
         });
-        let program = lua
-            .load(source)
+        let chunk = match program {
+            Program::Source(source) => lua.load(source).set_mode(ChunkMode::Text),
+            Program::Spawned(program) => lua.load(program.bytecode()).set_mode(ChunkMode::Binary),
+        };
+        let program = chunk
             .set_name(name)
-            .set_mode(ChunkMode::Text)
             .set_environment(environment)
             .into_function()
             .map_err(|error| vm_error("compile", error))?;
         let update = program
             .call::<Function>(())
             .map_err(|error| vm_error("initialize script", error))?;
-        let (uses_property_handles, declared_revision) = entity_properties::finish_binding(&lua);
+        let (uses_property_handles, binds_entity_basis, declared_revision) =
+            entity_properties::finish_binding(&lua);
+        let initial_actors = if fresh_entity { 1 } else { MAX_ACTORS };
         Ok(Self {
             update,
             uses_property_handles,
+            binds_entity_basis,
             actor_fields,
             properties,
             declared_revision,
-            gameplay_item_snapshots: gameplay::ItemSnapshots::default(),
+            gameplay_snapshots: gameplay::Snapshots::default(),
             gameplay_catalog_snapshot: gameplay_catalog::CatalogSnapshot::default(),
             lua,
             remaining,
             caps,
-            grants: HashMap::with_capacity(MAX_ACTORS),
-            moved: HashSet::with_capacity(MAX_ACTORS),
-            commands: Vec::with_capacity(MAX_ACTORS),
+            grants: HashMap::with_capacity(initial_actors),
+            moved: HashSet::with_capacity(initial_actors),
+            commands: Vec::with_capacity(initial_actors),
         })
     }
 
     pub fn uses_entity_properties(&self) -> bool {
         self.uses_property_handles
+    }
+
+    pub fn may_write_entity_basis(&self) -> bool {
+        self.binds_entity_basis
     }
 
     pub fn finish_declared_properties(&mut self, commit: bool) {
@@ -378,7 +409,7 @@ impl Script {
             let snapshot = gameplay::snapshot(
                 &self.lua,
                 context,
-                &mut self.gameplay_item_snapshots,
+                &mut self.gameplay_snapshots,
                 catalog,
                 extensions,
             )
@@ -458,12 +489,13 @@ fn allowed_environment(lua: &Lua, declared: Option<&DeclaredProperties>) -> mlua
     }
     allowed_math.set_readonly(true);
     let env =
-        lua.create_table_with_capacity(0, GLOBALS.len() + 2 + usize::from(declared.is_some()))?;
+        lua.create_table_with_capacity(0, GLOBALS.len() + 3 + usize::from(declared.is_some()))?;
     for &name in GLOBALS {
         env.raw_set(name, globals.get::<Value>(name)?)?;
     }
     env.raw_set("math", allowed_math)?;
     entity_properties::install(lua, &env, declared)?;
+    runtime_entities::install(lua, &env)?;
     env.set_readonly(true);
     // Builtin fast calls must respect capabilities omitted from this environment.
     env.set_safeenv(false);
@@ -519,7 +551,10 @@ fn snapshot(
 }
 
 fn vm_error(phase: &'static str, error: mlua::Error) -> Error {
-    let message = error.to_string();
+    vm_detail(phase, &error.to_string())
+}
+
+fn vm_detail(phase: &'static str, message: &str) -> Error {
     let mut detail = String::new();
     for character in message.chars().take(512) {
         if character.is_control() {

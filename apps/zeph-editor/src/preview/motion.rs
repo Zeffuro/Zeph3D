@@ -91,10 +91,12 @@ pub(super) fn draw<T: PreviewTarget>(
         return draw_hdr(target, frame, lighting, vectors, previous_report);
     }
     let (vertices, source, continuous) = if frame.visibility.is_some() {
+        let previous =
+            previous_report.is_some_and(|report| report.source == MotionSource::LdrIndexed);
         (
-            &[][..],
+            vectors.map_or(&[][..], |vectors| vectors.vertices),
             MotionSource::LdrIndexed,
-            previous_report.is_some_and(|report| report.source == MotionSource::LdrIndexed),
+            previous && vectors.is_none_or(|vectors| vectors.continuous),
         )
     } else if let Some(vectors) = vectors.filter(|vectors| !vectors.diagnostic_compatible) {
         (
@@ -108,16 +110,12 @@ pub(super) fn draw<T: PreviewTarget>(
     Ok(target
         .draw_ldr_motion_debug(frame, vertices, continuous)?
         .map(|(output, continuous)| {
-            let covered = if frame.visibility.is_some() {
-                0
-            } else {
-                frame
-                    .draws
-                    .iter()
-                    .filter(|draw| draw.alpha != AlphaMode::Blend)
-                    .map(|draw| draw.vertex_count as usize)
-                    .sum()
-            };
+            let covered = frame
+                .stream_draws()
+                .iter()
+                .filter(|draw| draw.alpha != AlphaMode::Blend && !draw.is_screen_overlay())
+                .map(|draw| draw.vertex_count as usize)
+                .sum();
             (
                 output,
                 MotionReport::for_frame(frame, covered, source, continuous),

@@ -8,12 +8,13 @@ use std::{
     },
 };
 
-use zeph_asset::SkinAsset;
+use zeph_asset::{AssetId, SkinAsset};
 use zeph_rhi::{AlphaMode, Extent, HdrMotion, MotionVertex, Vertex};
 use zeph_scene::{EntityId, Visual};
 
 use crate::{
     Geometry, Scene, ViewStyle,
+    geometry::QUAD_VERTICES,
     material_library::SurfaceMaterial,
     materials::{self, RetainedFace},
     picking::AuthoredGeometry,
@@ -49,6 +50,10 @@ struct Sample {
     camera_motion_cut: Option<(u64, usize)>,
     instances: HashMap<EntityId, InstanceSpan>,
     vertices: Vec<MotionVertex>,
+    indexed_terrain: usize,
+    indexed_sprites: Vec<EntityId>,
+    indexed_contours: Vec<EntityId>,
+    contours: HashMap<EntityId, ContourSpan>,
     corners: MotionCorners,
     hdr: HdrSample,
 }
@@ -71,6 +76,27 @@ pub(super) enum MotionSource {
     Visual(Visual),
     MaterialMesh { mesh: u32, material: Arc<str> },
     Skin(Arc<SkinAsset>),
+    Sprite(Arc<SpriteAppearance>),
+}
+
+pub(super) struct SpriteAppearance {
+    texture: AssetId,
+    atlas: bool,
+    uvs: [[u32; 2]; QUAD_VERTICES],
+    colors: [[u32; 4]; QUAD_VERTICES],
+}
+
+struct ContourSpan {
+    start: usize,
+    appearance: ContourAppearance,
+}
+
+#[derive(PartialEq, Eq)]
+struct ContourAppearance {
+    uvs: [[u32; 2]; QUAD_VERTICES],
+    color: [u32; 4],
+    shape: [u32; 4],
+    bounds: [u32; 4],
 }
 
 impl MotionSource {
@@ -113,6 +139,7 @@ impl MotionSource {
                 },
             ) => old == new && old_material == new_material,
             (Self::Skin(old), Self::Skin(new)) => Arc::ptr_eq(old, new),
+            (Self::Sprite(old), Self::Sprite(new)) => Arc::ptr_eq(old, new),
             _ => false,
         }
     }
@@ -148,6 +175,10 @@ impl Sample {
         self.camera_motion_cut = None;
         self.instances.clear();
         self.vertices.clear();
+        self.indexed_terrain = 0;
+        self.indexed_sprites.clear();
+        self.indexed_contours.clear();
+        self.contours.clear();
         self.corners.0.clear();
         self.hdr.clear();
     }
@@ -328,6 +359,142 @@ impl MotionHistory {
         }
     }
 
+    pub(super) fn record_unpaired_until(&mut self, vertices: &[Vertex]) {
+        let start = self.pending.vertices.len();
+        self.record_unpaired(start, &vertices[start..]);
+    }
+
+    pub(super) fn record_indexed_terrain(&mut self, vertices: &[Vertex]) {
+        let terrain = vertices.len();
+        let previous = (self.compatible() && self.previous.indexed_terrain == terrain)
+            .then(|| &self.previous.vertices[..terrain]);
+        self.pending.indexed_terrain = terrain;
+        self.pending
+            .vertices
+            .extend(vertices.iter().enumerate().map(|(index, vertex)| {
+                let current_clip = vertex.clip_position;
+                MotionVertex {
+                    current_clip,
+                    previous_clip: previous.map_or(current_clip, |old| old[index].current_clip),
+                    history_valid: u32::from(previous.is_some()),
+                }
+            }));
+    }
+
+    pub(super) fn record_indexed_sprite(
+        &mut self,
+        entity: EntityId,
+        (texture, atlas): (&AssetId, bool),
+        start: usize,
+        vertices: &[Vertex; QUAD_VERTICES],
+    ) {
+        let uvs = vertices.map(|vertex| vertex.uv.map(f32::to_bits));
+        let colors = vertices.map(|vertex| vertex.color.map(f32::to_bits));
+        let appearance = self
+            .previous
+            .instances
+            .get(&entity)
+            .and_then(|span| {
+                let MotionSource::Sprite(appearance) = &span.source else {
+                    return None;
+                };
+                (appearance.texture == *texture
+                    && appearance.atlas == atlas
+                    && appearance.uvs == uvs
+                    && appearance.colors == colors)
+                    .then(|| Arc::clone(appearance))
+            })
+            .unwrap_or_else(|| {
+                Arc::new(SpriteAppearance {
+                    texture: texture.clone(),
+                    atlas,
+                    uvs,
+                    colors,
+                })
+            });
+        self.pending.indexed_sprites.push(entity);
+        self.record(
+            entity,
+            MotionSource::Sprite(appearance),
+            start,
+            self.corner_count(),
+            vertices,
+        );
+        // A rejected clip sample still occupies its draw range.
+        self.record_unpaired(start, vertices);
+    }
+
+    pub(super) fn record_indexed_contour(
+        &mut self,
+        entity: EntityId,
+        start: usize,
+        stream: &[Vertex],
+    ) {
+        self.record_unpaired_until(&stream[..start]);
+        let vertices: &[Vertex; QUAD_VERTICES] = stream[start..start + QUAD_VERTICES]
+            .try_into()
+            .expect("entity sprite contour emits one quad");
+        self.pending.indexed_contours.push(entity);
+        if !vertices
+            .iter()
+            .all(|vertex| vertex.clip_position.iter().all(|value| value.is_finite()))
+        {
+            self.record_unpaired(start, vertices);
+            return;
+        }
+        let appearance = ContourAppearance {
+            uvs: vertices.map(|vertex| vertex.uv.map(f32::to_bits)),
+            color: vertices[0].color.map(f32::to_bits),
+            shape: vertices[0].normal_roughness.map(f32::to_bits),
+            bounds: vertices[0].view_metallic.map(f32::to_bits),
+        };
+        // The contour and base resolve the same texture and sampler for this entity.
+        let base_matches = self
+            .pending
+            .instances
+            .get(&entity)
+            .is_some_and(|span| self.pending.vertices[span.range.start].history_valid != 0);
+        let previous = self
+            .previous
+            .contours
+            .get(&entity)
+            .filter(|span| base_matches && span.appearance == appearance)
+            .map(|span| &self.previous.vertices[span.start..span.start + QUAD_VERTICES]);
+        self.pending
+            .vertices
+            .extend(vertices.iter().enumerate().map(|(index, vertex)| {
+                let current_clip = vertex.clip_position;
+                MotionVertex {
+                    current_clip,
+                    previous_clip: previous.map_or(current_clip, |old| old[index].current_clip),
+                    history_valid: u32::from(previous.is_some()),
+                }
+            }));
+        self.pending
+            .contours
+            .insert(entity, ContourSpan { start, appearance });
+    }
+
+    fn indexed_sprites_match(&self) -> bool {
+        self.pending.indexed_sprites == self.previous.indexed_sprites
+            && self.pending.indexed_sprites.iter().all(|entity| {
+                self.pending
+                    .instances
+                    .get(entity)
+                    .is_some_and(|span| self.pending.vertices[span.range.start].history_valid != 0)
+            })
+    }
+
+    fn indexed_contours_match(&self) -> bool {
+        self.pending.indexed_contours == self.previous.indexed_contours
+            && self.pending.indexed_contours.iter().all(|entity| {
+                self.pending
+                    .contours
+                    .get(entity)
+                    .is_some_and(|span| self.pending.vertices[span.start].history_valid != 0)
+            })
+    }
+
     pub(super) fn finish(&mut self, frame: &SceneFrame<'_>) -> Option<MotionFrame<'_>> {
         if self.pending.hdr.clip.is_some() {
             if !self.pending.hdr.covers(frame) {
@@ -339,6 +506,20 @@ impl MotionHistory {
                 vertices: &[],
                 hdr: Some(self.pending.hdr.frame()),
                 continuous: self.compatible(),
+                diagnostic_compatible: false,
+            });
+        }
+        if frame.visibility.is_some()
+            && self.pending.view.is_some()
+            && self.pending.vertices.len() == frame.vertices.len()
+        {
+            self.ready = true;
+            return Some(MotionFrame {
+                vertices: &self.pending.vertices,
+                hdr: None,
+                continuous: self.compatible()
+                    && self.indexed_sprites_match()
+                    && self.indexed_contours_match(),
                 diagnostic_compatible: false,
             });
         }

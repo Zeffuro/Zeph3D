@@ -5,7 +5,7 @@ use zeph_render::{
 };
 
 use super::time_field;
-use crate::editor::physics_colliders::edit_layer_selection;
+use crate::editor::{physics_colliders::edit_layer_selection, workbench_inspector::property_row};
 
 #[derive(Clone)]
 struct FollowDraft {
@@ -51,21 +51,36 @@ pub(super) fn settings(
     }
     target_picker(ui, scene, view, "Look At target", &mut draft.look_at);
     ui.add_enabled_ui(draft.follow.is_some(), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Offset space");
-            ui.selectable_value(&mut draft.offset_space, CameraOffsetSpace::World, "World");
-            ui.selectable_value(&mut draft.offset_space, CameraOffsetSpace::Target, "Target");
+        property_row(ui, "Offset space", |ui, label| {
+            egui::ComboBox::from_id_salt(label)
+                .selected_text(match draft.offset_space {
+                    CameraOffsetSpace::World => "World",
+                    CameraOffsetSpace::Target => "Target",
+                })
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut draft.offset_space, CameraOffsetSpace::World, "World");
+                    ui.selectable_value(
+                        &mut draft.offset_space,
+                        CameraOffsetSpace::Target,
+                        "Target",
+                    );
+                })
+                .response
+                .labelled_by(label);
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Offset");
-            for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut draft.offset) {
-                ui.add(
-                    egui::DragValue::new(value)
-                        .prefix(format!("{axis} "))
-                        .range(-1.0e12..=1.0e12)
-                        .speed(0.1),
-                );
-            }
+        property_row(ui, "Offset", |ui, label| {
+            ui.horizontal_wrapped(|ui| {
+                for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut draft.offset) {
+                    ui.add(
+                        egui::DragValue::new(value)
+                            .prefix(format!("{axis} "))
+                            .range(-1.0e12..=1.0e12)
+                            .speed(0.1),
+                    )
+                    .labelled_by(label);
+                }
+            });
         });
         time_field(
             ui,
@@ -83,14 +98,13 @@ pub(super) fn settings(
             CameraFollow::MAX_DAMPING,
         );
     });
-    ui.horizontal_wrapped(|ui| {
-        let label = ui.label("Teleport distance");
+    property_row(ui, "Teleport distance", |ui, label| {
         ui.add(
             egui::DragValue::new(&mut draft.teleport_distance)
                 .range(0.0..=1.0e12)
                 .speed(0.1),
         )
-        .labelled_by(label.id);
+        .labelled_by(label);
     });
     let apply = ui
         .add_enabled(
@@ -136,7 +150,7 @@ fn collision_settings(
     if ui
         .checkbox(&mut enabled, "Camera collision")
         .on_hover_text(if scene_2d {
-            "Use Add Component → Camera Obstacle on blocking entities."
+            "Add a Camera Obstacle component to blockers."
         } else {
             "Pull the camera in when a blocker crosses the probe."
         })
@@ -153,34 +167,43 @@ fn collision_settings(
     }
     if let Some(collision) = &mut follow.collision {
         if !scene_2d {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Collision source");
-                ui.selectable_value(
-                    &mut collision.source,
-                    CameraCollisionSource::SolidColliders,
-                    "Solid colliders",
-                )
-                .on_hover_text("Use solid boxes and sculpted terrain.");
-                ui.selectable_value(
-                    &mut collision.source,
-                    CameraCollisionSource::CameraObstacles,
-                    "Camera obstacles",
-                )
-                .on_hover_text("Use boxes added with Add Component → Camera Obstacle.");
+            property_row(ui, "Collision source", |ui, label| {
+                let name = |source| match source {
+                    CameraCollisionSource::SolidColliders => "Solid colliders",
+                    CameraCollisionSource::CameraObstacles => "Camera obstacles",
+                };
+                egui::ComboBox::from_id_salt(label)
+                    .selected_text(name(collision.source))
+                    .width(ui.available_width())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for source in [
+                            CameraCollisionSource::SolidColliders,
+                            CameraCollisionSource::CameraObstacles,
+                        ] {
+                            ui.selectable_value(&mut collision.source, source, name(source));
+                        }
+                    })
+                    .response
+                    .labelled_by(label);
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Obstruction response");
-                ui.selectable_value(
-                    &mut collision.obstruction,
-                    CameraObstruction::PullIn,
-                    "Pull in",
-                );
-                ui.selectable_value(
-                    &mut collision.obstruction,
-                    CameraObstruction::RaiseCamera,
-                    "Raise when close",
-                )
-                .on_hover_text("Try a higher clear view when an obstacle brings the camera close.");
+            property_row(ui, "Obstruction response", |ui, label| {
+                let name = |mode| match mode {
+                    CameraObstruction::PullIn => "Pull in",
+                    CameraObstruction::RaiseCamera => "Raise when close",
+                };
+                egui::ComboBox::from_id_salt(label)
+                    .selected_text(name(collision.obstruction))
+                    .width(ui.available_width())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for mode in [CameraObstruction::PullIn, CameraObstruction::RaiseCamera] {
+                            ui.selectable_value(&mut collision.obstruction, mode, name(mode));
+                        }
+                    })
+                    .response
+                    .labelled_by(label)
+                    .on_hover_text("Try a higher angle when an obstacle brings the camera close.");
             });
         }
         if collision.source == CameraCollisionSource::SolidColliders {
@@ -196,10 +219,9 @@ fn collision_settings(
             ("Probe radius", &mut collision.radius, 0.01..=10.0),
             ("Pivot height", &mut collision.pivot_height, -100.0..=100.0),
         ] {
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label(name);
+            property_row(ui, name, |ui, label| {
                 ui.add(egui::DragValue::new(value).range(range).speed(0.01))
-                    .labelled_by(label.id);
+                    .labelled_by(label);
             });
         }
         time_field(
@@ -224,10 +246,11 @@ fn target_picker(
     let selected = target
         .as_ref()
         .and_then(|id| entities.entities.iter().find(|entity| &entity.id == id));
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
+    property_row(ui, label, |ui, label| {
         egui::ComboBox::from_id_salt(label)
             .selected_text(selected.map_or("None", |entity| entity.name.as_str()))
+            .width(ui.available_width())
+            .truncate()
             .show_ui(ui, |ui| {
                 ui.selectable_value(target, None, "None");
                 for entity in &entities.entities {
@@ -244,6 +267,8 @@ fn target_picker(
                         *target = Some(entity.id.clone());
                     }
                 }
-            });
+            })
+            .response
+            .labelled_by(label);
     });
 }

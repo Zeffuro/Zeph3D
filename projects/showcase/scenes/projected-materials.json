@@ -1,0 +1,34 @@
+{
+  "id": "projected-materials",
+  "title": "Projected Materials",
+  "background": [0.010, 0.020, 0.035],
+  "projection": "isometric",
+  "hdr": { "exposure_ev": -0.5, "sun_intensity": 2.4 },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "bulkhead", "name": "Bulkhead", "visual": { "type": "cube" },
+        "transform": { "translation": [-1.03, -0.04, -0.68], "scale": [0.75, 0.69, 0.22] } },
+      { "id": "enamel", "name": "Enamel panel", "visual": { "type": "mesh", "asset": "mesh/lod-panel" },
+        "transform": { "translation": [1.0, -0.02, -0.67], "scale": [0.62, 0.62, 0.62] } },
+      { "id": "floor", "name": "Floor", "visual": { "type": "cube" },
+        "transform": { "translation": [0, -0.92, 0], "scale": [2.4, 0.06, 1.55] } },
+      {
+        "id": "bulkhead-mark", "name": "Rough metallic stencil",
+        "transform": { "translation": [-0.96, 0.05, -0.45], "rotation_degrees": [0, 0, -11], "scale": [0.58, 0.50, 0.22] },
+        "components": [{ "type": "zeph/projected-decal", "version": 1, "fields": {
+          "texture": "texture/landing-stencil", "affect_material": true, "albedo_mix": 0.75,
+          "normal": "texture/swatch-normal", "orm": "texture/swatch-metallic-roughness"
+        } }]
+      },
+      {
+        "id": "panel-mark", "name": "Emissive enamel stencil",
+        "transform": { "translation": [1.05, 0.04, -0.64], "scale": [0.43, 0.39, 0.18] },
+        "components": [{ "type": "zeph/projected-decal", "version": 1, "fields": {
+          "texture": "texture/landing-stencil", "affect_material": true, "albedo_mix": 0.25,
+          "emission": "texture/swatch-emissive", "emission_energy": 3.0
+        } }]
+      }
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "id": "runtime-ui-images",
+  "title": "Runtime UI Images",
+  "background": [0.012, 0.021, 0.033],
+  "projection": "isometric",
+  "runtime_ui": { "document": "ui/images", "font": "texture/canvas-font" },
+  "geometry": { "type": "input_workshop" }
+}

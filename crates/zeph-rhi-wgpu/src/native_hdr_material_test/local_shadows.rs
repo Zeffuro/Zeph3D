@@ -99,6 +99,7 @@ fn check_moving_indexed_cutout(target: &mut WgpuOffscreen) -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &[],
             uniforms,
         }),
@@ -342,6 +343,7 @@ fn check_shadows(target: &mut WgpuOffscreen) -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &receiver,
             uniforms,
         }),

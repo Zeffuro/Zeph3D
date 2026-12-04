@@ -112,6 +112,7 @@ fn native_hdr_material_coverage_blending_and_cache_survive_reuse() -> Result<()>
             lighting: Some(LightingFrame {
                 radiance_3d: None,
                 environment: None,
+                material_decals: None,
                 vertices: &legacy,
                 uniforms: LightingUniforms {
                     camera_matrix: identity,
@@ -138,6 +139,7 @@ fn native_hdr_material_coverage_blending_and_cache_survive_reuse() -> Result<()>
                     sky_matrix: Default::default(),
                     environment_irradiance: Default::default(),
                     grade_ranges: Default::default(),
+                    screen_edges: Default::default(),
                 },
             }),
             project_surfaces: &[],

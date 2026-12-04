@@ -1,0 +1,53 @@
+{
+  "id": "hdr-entity-workshop",
+  "title": "HDR Entity Workshop",
+  "background": [0.015, 0.024, 0.037],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 2.4,
+    "local_lights": [
+      { "name": "Warm display key", "position": [-1.4, 1.65, 1.2], "color": [1.0, 0.58, 0.32], "intensity": 15, "range": 4.1 },
+      { "name": "Cool beacon fill", "position": [1.55, 1.10, 0.9], "color": [0.28, 0.65, 1.0], "intensity": 9, "range": 3.1 }
+    ],
+    "shadow_cascades": { "split_depth": 7.7, "blend_width": 2, "far_depth": 20 },
+    "ambient_occlusion": { "radius": 0.55, "intensity": 1.0 },
+    "bloom": { "threshold": 0.9, "intensity": 0.25 }
+  },
+  "geometry": {
+    "type": "entities",
+    "terrain": {
+      "origin": [-2.7, -0.86, -1.65],
+      "cell_size": 0.9,
+      "width": 7,
+      "depth": 5,
+      "low_color": [0.13, 0.17, 0.21],
+      "high_color": [0.25, 0.30, 0.36],
+      "heights": [
+        0.08, 0.05, 0.04, 0.03, 0.03, 0.05, 0.08,
+        0.04, 0.01, 0, 0, 0, 0.02, 0.05,
+        0.02, 0, 0, 0, 0, 0, 0.03,
+        0.03, 0.01, 0, 0, 0, 0.01, 0.04,
+        0.05, 0.04, 0.02, 0.01, 0.01, 0.03, 0.07
+      ]
+    },
+    "entities": [
+      { "id": "exhibit", "name": "Material exhibit", "transform": { "rotation_degrees": [0, -13, 0] } },
+      {
+        "id": "panel", "name": "Mirrored glTF material panel", "parent": "exhibit",
+        "transform": { "translation": [-0.73, 0.39, -0.14], "scale": [-1.38, 1.38, 1.38] },
+        "visual": { "type": "mesh", "asset": "mesh/mixed-uv-panel" }
+      },
+      {
+        "id": "pedestal", "name": "Beacon pedestal",
+        "transform": { "translation": [1.37, -0.69, 0.5], "rotation_degrees": [0, 20, 0], "scale": [0.54, 0.18, 0.53] },
+        "visual": { "type": "cube" }
+      },
+      {
+        "id": "beacon", "name": "Beacon with authored material", "parent": "pedestal",
+        "transform": { "translation": [0, 4.25, 0], "scale": [0.93, 2.8, 0.95] },
+        "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "detail-emissive" }
+      }
+    ]
+  }
+}

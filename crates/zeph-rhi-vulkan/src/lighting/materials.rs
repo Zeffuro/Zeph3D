@@ -27,7 +27,7 @@ const SAMPLER_BINDINGS: [u32; 5] = [1, 3, 5, 7, 9];
 
 pub(super) struct Materials {
     pipelines: HashMap<(GeometryPass, AlphaMode, bool), Pipeline>,
-    indexed_pipelines: HashMap<(GeometryPass, AlphaMode, indexed::IndexedShade, bool), Pipeline>,
+    indexed_pipelines: HashMap<indexed::IndexedPipelineKey, Pipeline>,
     cached: HashMap<LightingMaterialBindings, CachedSet>,
     draws: Vec<PreparedDraw>,
     opaque_count: usize,
@@ -105,7 +105,7 @@ impl Materials {
                     false,
                 )?;
             }
-            if uniforms.uses_ao() {
+            if uniforms.uses_ao() || uniforms.uses_screen_edges() {
                 self.prepare_pipeline(
                     lighting,
                     GeometryPass::Surface,

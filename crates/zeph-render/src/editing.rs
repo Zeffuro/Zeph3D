@@ -9,8 +9,8 @@ use crate::{
     CollisionLayer, Entity, EntityTransform, EntityVisual, FogSettings, Geometry, GradeSettings,
     HdrSettings, HeightFogSettings, LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge,
     PrefabDefinition, PreparedManifest, Project, Projection, Scene, SceneDocuments,
-    ShadowCascadeSettings, VisibilityTransparency, WorldSprite, recipe::RecipeDefinition,
-    skinned::SkinnedScene, validate_color,
+    ScreenEdgeSettings, ShadowCascadeSettings, VisibilityTransparency, WorldSprite,
+    recipe::RecipeDefinition, skinned::SkinnedScene, validate_color,
 };
 
 mod animation_graphs;
@@ -40,6 +40,8 @@ mod recipes;
 mod runtime_ui;
 mod visibility;
 mod visual_fields;
+#[cfg(test)]
+mod world_selection_tests;
 
 pub use behavior_graphs::BehaviorGraphOwner;
 use changes::Change;
@@ -51,7 +53,10 @@ pub use properties::{
     ENTITY_TRANSFORM_PROPERTIES, EntityAxis, EntityPropertyEdit, EntityTransformField,
     PropertyType, PropertyUnits, TransformProperty,
 };
-pub use property_access::{PropertyPatch, PropertyPatchOutcome, PropertyTarget, property_schema};
+pub use property_access::{
+    PropertyPatch, PropertyPatchOutcome, PropertyTarget, animation_input_field,
+    animation_state_field, property_schema,
+};
 pub use recipes::{
     RecipeConflict, RecipeMode, RecipePreview, RecipePreviewRow, RecipePreviewSummary,
     RecipeRefreshRequest, RecipeRequest,
@@ -150,6 +155,14 @@ pub enum EditCommand {
     SetGameVariable {
         name: String,
         value: Option<crate::GameplayValue>,
+    },
+    SetScriptVisualPointerEvents {
+        scene: String,
+        enabled: bool,
+    },
+    SetWorldSelection {
+        scene: String,
+        settings: Option<crate::WorldSelectionSettings>,
     },
     SetGameplayUiAction {
         scene: String,
@@ -311,6 +324,10 @@ pub enum EditCommand {
     SetBloom {
         scene: String,
         bloom: Option<BloomSettings>,
+    },
+    SetScreenEdges {
+        scene: String,
+        screen_edges: Option<ScreenEdgeSettings>,
     },
     SetGrade {
         scene: String,
@@ -493,6 +510,8 @@ pub struct ProjectInspection<'a> {
     pub default_scene: &'a str,
     pub scenes: Vec<SceneListEntry<'a>>,
     pub assets: Vec<&'a AssetId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefabs: Vec<&'a str>,
     #[serde(skip_serializing_if = "crate::GameplayCatalog::is_empty")]
     pub gameplay_catalog: &'a crate::GameplayCatalog,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -618,7 +637,7 @@ impl EditSession {
     }
 
     pub fn prefabs(&self) -> &crate::PrefabLibrary {
-        &self.project.prefabs
+        self.project.prefabs()
     }
 
     pub fn inspect(&self) -> ProjectInspection<'_> {
@@ -639,6 +658,7 @@ impl EditSession {
                 })
                 .collect(),
             assets,
+            prefabs: project.prefabs().keys().map(String::as_str).collect(),
             gameplay_catalog: project.gameplay_catalog(),
             gameplay_saves: project.gameplay_saves(),
             can_undo: self.can_undo(),
@@ -875,6 +895,8 @@ impl EditSession {
                             | EditCommand::EditRuntimeUi { .. }
                             | EditCommand::SetGameplayValue { .. }
                             | EditCommand::SetGameVariable { .. }
+                            | EditCommand::SetScriptVisualPointerEvents { .. }
+                            | EditCommand::SetWorldSelection { .. }
                             | EditCommand::SetGameplaySaves { .. }
                             | EditCommand::SetGameplayUiAction { .. }
                             | EditCommand::SetHudGameplayLabel { .. }
@@ -894,6 +916,7 @@ impl EditSession {
                             | EditCommand::SetHeightFog { .. }
                             | EditCommand::SetShadowCascades { .. }
                             | EditCommand::SetBloom { .. }
+                            | EditCommand::SetScreenEdges { .. }
                             | EditCommand::SetGrade { .. }
                             | EditCommand::SetAmbientOcclusion { .. }
                             | EditCommand::SetAnimationPlayback { .. }
@@ -1046,7 +1069,13 @@ fn append_scene(
 
 fn apply(project: &mut Project, command: EditCommand) -> Result<Change> {
     let mut inverse = apply_command(project, command)?;
-    if let Err(error) = inverse.validate_scene_dependencies(project) {
+    let result = inverse.validate_scene_dependencies(project).and_then(|()| {
+        if inverse.affects_item_icons() {
+            project.load_edited_item_icons()?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
         changes::reverse(project, std::slice::from_mut(&mut inverse));
         return Err(error);
     }
@@ -1113,6 +1142,29 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         EditCommand::SetGameVariable { name, value } => {
             return gameplay::set_game_variable(project, name, value);
         }
+        EditCommand::SetScriptVisualPointerEvents { scene, enabled } => {
+            let index = project.scene_index(Some(&scene))?;
+            let Geometry::Entities(world) = &mut project.scenes[index].geometry else {
+                bail!("Script pointer events require an entity scene");
+            };
+            Change::ScriptVisualPointerEvents(
+                index,
+                mem::replace(&mut world.script_visual_pointer_events, enabled),
+            )
+        }
+        EditCommand::SetWorldSelection { scene, settings } => {
+            let index = project.scene_index(Some(&scene))?;
+            if let Some(settings) = &settings {
+                settings.validate(project.input_map())?;
+            }
+            let Geometry::Entities(world) = &mut project.scenes[index].geometry else {
+                bail!("World Selection requires an entity scene");
+            };
+            Change::WorldSelection(
+                index,
+                Box::new(mem::replace(&mut world.world_selection, settings)),
+            )
+        }
         EditCommand::SetGameplayUiAction { scene, id, binding } => {
             return gameplay::set_ui_action(project, &scene, id, binding);
         }
@@ -1137,6 +1189,7 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         }
         EditCommand::SetInputMap { map } => {
             map.validate().context("validate input bindings")?;
+            project.validate_world_selection_actions(&map)?;
             project.validate_animation_graph_actions(&map)?;
             project.validate_behavior_graphs(&map)?;
             project.validate_prefab_behavior_machines(
@@ -1427,6 +1480,7 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
         | EditCommand::SetHeightFog { .. }
         | EditCommand::SetShadowCascades { .. }
         | EditCommand::SetBloom { .. }
+        | EditCommand::SetScreenEdges { .. }
         | EditCommand::SetGrade { .. }
         | EditCommand::SetAmbientOcclusion { .. }) => return lighting::apply(project, command),
         EditCommand::SetEntityTransform {

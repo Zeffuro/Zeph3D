@@ -98,6 +98,7 @@ fn record(
         hash,
         dependencies,
         error: None,
+        decal_texture_srgb: (kind == BrowserKind::Texture).then_some(true),
         searchable,
         stamp: Stamp {
             length: 0,

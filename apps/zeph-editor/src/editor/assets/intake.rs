@@ -6,8 +6,10 @@ pub(in crate::editor) use drop_ui::file_drop_target;
 pub(in crate::editor) use drop_ui::{
     WaylandFileDrops, capture_x11_file_drop, invalidate_wayland_file_drops,
 };
+#[cfg(test)]
+pub(in crate::editor) use placement::IntakeDisposition;
 pub(in crate::editor) use placement::{
-    ImportDestination, ImportPlacement, is_model_source, is_texture_source,
+    ImportDestination, ImportPlacement, PlacementIntake, is_model_source, is_texture_source,
 };
 
 use std::{

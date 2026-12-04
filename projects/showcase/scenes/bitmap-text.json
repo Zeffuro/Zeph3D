@@ -1,0 +1,25 @@
+{
+  "id": "bitmap-text",
+  "title": "Bitmap Text and Alpha Cutout",
+  "background": [0.009, 0.014, 0.027],
+  "geometry": {
+    "type": "sprite_tiles",
+    "canvas_size": [320, 200],
+    "atlas": { "asset": "texture/canvas-font", "grid": [16, 8], "cell_size": [8, 8] },
+    "font": { "first_tile": 0, "first_ascii": 33, "glyph_count": 94 },
+    "tile_layers": [
+      { "origin": [20, 28], "grid": [1, 1], "tile_size": [280, 144], "tiles": [96] },
+      { "origin": [232, 57], "grid": [2, 2], "tile_size": [16, 16], "tiles": [97, 98, 99, 100] }
+    ],
+    "sprites": [
+      { "position": [20, 28], "size": [280, 3], "tile": 102 },
+      { "position": [248, 74], "size": [21, 21], "tile": 101 },
+      { "position": [41, 112], "size": [238, 1], "tile": 97 }
+    ],
+    "text_runs": [
+      { "position": [41, 47], "glyph_size": [24, 24], "text": "ZEPH3D" },
+      { "position": [41, 87], "glyph_size": [12, 12], "text": "NATIVE 2D TEXT" },
+      { "position": [41, 126], "glyph_size": [10, 10], "text": "ASCII 0123456789\nAa Zz !? + /" }
+    ]
+  }
+}

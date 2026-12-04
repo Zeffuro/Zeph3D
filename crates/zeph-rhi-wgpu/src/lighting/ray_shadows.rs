@@ -4,7 +4,8 @@ use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use zeph_rhi::{
-    Extent, Frame, LIGHTING_SHADER, LightingFrame, LocalLightUniform, MAX_LOCAL_LIGHTS,
+    Extent, Frame, LIGHTING_BASE_SHADER, LIGHTING_SHADER, LightingFrame, LocalLightUniform,
+    MAX_LOCAL_LIGHTS,
 };
 
 use crate::visibility::RayMesh;
@@ -244,14 +245,19 @@ impl Lighting {
     }
 }
 
-pub(super) fn lighting_source(ray: bool) -> Cow<'static, str> {
+pub(super) fn lighting_source(ray: bool, material_decals: bool) -> Cow<'static, str> {
+    let source = if material_decals {
+        LIGHTING_SHADER
+    } else {
+        LIGHTING_BASE_SHADER
+    };
     if !ray {
-        return LIGHTING_SHADER.into();
+        return source.into();
     }
     let standard = "attenuation *= local_shadow_visibility(local, position, geometric);";
     let augmented = "if lighting.local_light_count.y == 0u { attenuation *= local_shadow_visibility(local, position, geometric) * lantern_ray_visibility(i, position); }";
-    let shader = LIGHTING_SHADER.replace(standard, augmented);
-    assert_ne!(shader, LIGHTING_SHADER, "ray-shadow lighting hook");
+    let shader = source.replace(standard, augmented);
+    assert_ne!(shader, source, "ray-shadow lighting hook");
     format!(
         "{shader}\n{}",
         include_str!("../../shaders/lighting/ray_shadows/shade.wgsl")

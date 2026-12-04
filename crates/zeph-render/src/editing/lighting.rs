@@ -15,6 +15,7 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
         | EditCommand::SetHeightFog { scene, .. }
         | EditCommand::SetShadowCascades { scene, .. }
         | EditCommand::SetBloom { scene, .. }
+        | EditCommand::SetScreenEdges { scene, .. }
         | EditCommand::SetGrade { scene, .. }
         | EditCommand::SetAmbientOcclusion { scene, .. } => scene,
         _ => unreachable!("expected a lighting edit"),
@@ -97,6 +98,12 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
                     .with_context(|| format!("scene {scene:?}"))?;
             }
             settings.bloom = bloom;
+        }
+        EditCommand::SetScreenEdges { screen_edges, .. } => {
+            if let Some(edges) = screen_edges {
+                edges.validate()?;
+            }
+            settings.screen_edges = screen_edges;
         }
         EditCommand::SetGrade { grade, .. } => {
             if let Some(grade) = grade {

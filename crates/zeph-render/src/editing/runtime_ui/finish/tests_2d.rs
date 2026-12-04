@@ -135,7 +135,7 @@ fn finish_marker_2d_is_atomic_and_completes_again_after_restart() -> Result<()> 
         assert!(ui.nodes.iter().any(|node| matches!(
             &node.kind,
             Widget::Button { intent: Intent::HostAction { id } }
-                if id.as_str() == "scene/start/main"
+                if id.as_str() == "scene/restart"
         )));
         complete_play(&project)?;
         complete_play(&project)?;

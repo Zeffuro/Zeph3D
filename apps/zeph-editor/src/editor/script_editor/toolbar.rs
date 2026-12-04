@@ -19,6 +19,7 @@ impl Editor {
                 "Insert…",
                 "Personal snippets…",
                 "Go to Line…",
+                "Rename Symbol…",
                 "API Reference",
                 "Enable Luau Tools",
                 #[cfg(feature = "wasm")]
@@ -143,6 +144,18 @@ impl Editor {
                 language.open_go_to_line(open.revision);
                 close_menu(ui, in_menu);
             }
+        }
+        if dock
+            .active
+            .is_some_and(|index| Kind::of(&dock.documents[index].id) != Kind::Wgsl)
+            && ui
+                .add_enabled(dock.can_start_rename(), egui::Button::new("Rename Symbol…"))
+                .on_hover_text("Rename the symbol under the caret (F2)")
+                .on_disabled_hover_text("Start language tools to rename a symbol")
+                .clicked()
+        {
+            dock.begin_rename(ui.ctx());
+            close_menu(ui, in_menu);
         }
         if ui
             .add_enabled(

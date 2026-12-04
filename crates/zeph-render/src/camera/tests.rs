@@ -83,9 +83,7 @@ fn finite_perspective_far_preserves_the_lens_and_clips_at_the_requested_distance
 
 #[test]
 fn navigation_moves_the_camera_about_the_expected_anchor() -> Result<()> {
-    let project = Project::read_manifest(
-        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
-    )?;
+    let project = crate::read_showcase_manifest()?;
     let mut camera = EditorCamera::for_scene(&project.scenes[project.scene_index(Some("cube"))?]);
     let initial = camera;
     let origin = [0.0; 3];
@@ -138,9 +136,7 @@ fn navigation_moves_the_camera_about_the_expected_anchor() -> Result<()> {
 
 #[test]
 fn axis_views_keep_orthographic_alignment_and_pixel_pan() -> Result<()> {
-    let project = Project::read_manifest(
-        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
-    )?;
+    let project = crate::read_showcase_manifest()?;
     let mut camera = EditorCamera::for_scene(&project.scenes[project.scene_index(Some("cube"))?]);
     camera.pan([81.0, -22.0], SIZE)?;
     let target = Vec3::from_array(camera.target());
@@ -346,9 +342,7 @@ fn framing_keeps_extreme_authored_bounds_in_both_projections() -> Result<()> {
 
 #[test]
 fn rejected_navigation_preserves_the_previous_view() -> Result<()> {
-    let project = Project::read_manifest(
-        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
-    )?;
+    let project = crate::read_showcase_manifest()?;
     let index = project.scene_index(Some("entity-workshop"))?;
     let before = EditorCamera::for_scene(&project.scenes[index]);
     let mut camera = before;

@@ -64,8 +64,10 @@ mod tests {
     fn gameplay_items_roundtrip_and_invalid_wasm_write_is_atomic() -> anyhow::Result<()> {
         let initial: GameplayItems =
             serde_json::from_str(r#"{"items":[{"id":"key","label":"Key"}]}"#)?;
-        let incoming = br#"{"items":[{"id":"torch","label":"Torch"}]}"#;
+        let incoming =
+            br#"{"items":[{"id":"torch","label":"Torch","icon":"texture/items/torch"}]}"#;
         let invalid = br#"{"items":[{"id":"torch","label":"A"},{"id":"torch","label":"B"}]}"#;
+        let invalid_icon = br#"{"items":[{"id":"torch","label":"Torch","icon":"mesh/torch"}]}"#;
         let encode = |data: &[u8]| {
             data.iter()
                 .map(|byte| format!("\\{byte:02x}"))
@@ -79,21 +81,27 @@ mod tests {
             (data (i32.const 0) "game/inventory")
             (data (i32.const 64) "{}")
             (data (i32.const 256) "{}")
+            (data (i32.const 512) "{}")
             (func (export "abi_version") (result i32) (i32.const 1))
             (func (export "update") (param $tick i64)
                 (if (i32.ne (call $read (i32.const 0) (i32.const 14) (i32.const 64000) (i32.const 0)) (i32.const {})) (then unreachable))
                 (call $write (i32.const 0) (i32.const 14) (i32.const 64) (i32.const {}))
                 (if (i32.ne (call $read (i32.const 0) (i32.const 14) (i32.const 1024) (i32.const 1000)) (i32.const {})) (then unreachable))
-                (if (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 123)) (then unreachable))
+                (call $write (i32.const 0) (i32.const 14) (i32.const 1024) (i32.const {}))
                 (if (i64.eq (local.get $tick) (i64.const 2)) (then
-                    (call $write (i32.const 0) (i32.const 14) (i32.const 256) (i32.const {})))))
+                    (call $write (i32.const 0) (i32.const 14) (i32.const 256) (i32.const {}))))
+                (if (i64.eq (local.get $tick) (i64.const 3)) (then
+                    (call $write (i32.const 0) (i32.const 14) (i32.const 512) (i32.const {})))))
         )"#,
             encode(incoming),
             encode(invalid),
+            encode(invalid_icon),
             serde_json::to_vec(&initial)?.len(),
             incoming.len(),
             incoming.len(),
-            invalid.len()
+            incoming.len(),
+            invalid.len(),
+            invalid_icon.len()
         ))?;
         let mut plugin = Plugin::new(&bytes, Capabilities::default())?;
         let mut values = BTreeMap::from([("game/inventory".into(), GameplayValue::Items(initial))]);
@@ -102,9 +110,20 @@ mod tests {
             unreachable!()
         };
         assert_eq!(items.as_slice()[0].id, "torch");
+        assert_eq!(
+            items.as_slice()[0].icon.as_deref(),
+            Some("texture/items/torch")
+        );
         let before = values.clone();
         let error = plugin.step_with_gameplay(2, &[], &mut values).unwrap_err();
         assert!(format!("{error:#}").contains("unique"), "{error:#}");
+        assert_eq!(values, before);
+        let mut plugin = Plugin::new(&bytes, Capabilities::default())?;
+        let error = plugin.step_with_gameplay(3, &[], &mut values).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("canonical texture asset ID"),
+            "{error:#}"
+        );
         assert_eq!(values, before);
         Ok(())
     }

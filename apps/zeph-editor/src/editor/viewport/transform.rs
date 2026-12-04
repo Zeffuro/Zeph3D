@@ -139,11 +139,22 @@ struct Root {
 }
 
 impl Target {
+    #[cfg(test)]
     pub fn new(
         scene: &EntityScene,
         active: &str,
         selected: &[String],
         settings: TransformSettings,
+    ) -> Result<Self> {
+        Self::with_attachments(scene, active, selected, settings, |_| None)
+    }
+
+    pub fn with_attachments(
+        scene: &EntityScene,
+        active: &str,
+        selected: &[String],
+        settings: TransformSettings,
+        attachment: impl Fn(&str) -> Option<(EntityWorldTransforms, Quat)>,
     ) -> Result<Self> {
         let members: HashSet<_> = selected.iter().map(String::as_str).collect();
         ensure!(
@@ -155,18 +166,41 @@ impl Target {
             .iter()
             .map(|entity| (entity.id.as_str(), entity))
             .collect();
-        let active_world = world_transforms(scene, active)?;
-        let basis = if settings.space == TransformSpace::Local {
-            let mut rotation = DQuat::IDENTITY;
-            let mut current = Some(active);
-            while let Some(id) = current {
-                let entity = entities[id];
-                let [x, y, z] = entity.transform.rotation_degrees.map(f32::to_radians);
-                rotation =
-                    DQuat::from_euler(EulerRot::XYZ, x.into(), y.into(), z.into()) * rotation;
-                current = entity.parent.as_deref();
+        let transforms = |id| {
+            let entity = entities
+                .get(id)
+                .with_context(|| format!("Selected entity {id:?} no longer exists"))?;
+            if entity
+                .components
+                .bone_trigger_3d()
+                .and_then(|trigger| trigger.joint.as_ref())
+                .is_some()
+            {
+                attachment(id)
+                    .map(|(pose, rotation)| (pose, Some(rotation)))
+                    .context("The assigned joint has no current visible pose")
+            } else {
+                Ok((world_transforms(scene, id)?, None))
             }
-            DMat3::from_quat(rotation.normalize())
+        };
+        let (active_world, joint_rotation) = transforms(active)?;
+        let basis = if settings.space == TransformSpace::Local {
+            let rotation = joint_rotation.map_or_else(
+                || {
+                    let mut rotation = DQuat::IDENTITY;
+                    let mut current = Some(active);
+                    while let Some(id) = current {
+                        let entity = entities[id];
+                        let [x, y, z] = entity.transform.rotation_degrees.map(f32::to_radians);
+                        rotation = DQuat::from_euler(EulerRot::XYZ, x.into(), y.into(), z.into())
+                            * rotation;
+                        current = entity.parent.as_deref();
+                    }
+                    rotation.normalize()
+                },
+                |rotation| rotation.as_dquat().normalize(),
+            );
+            DMat3::from_quat(rotation)
         } else {
             DMat3::IDENTITY
         };
@@ -188,7 +222,7 @@ impl Target {
             let transforms = if id == active {
                 active_world
             } else {
-                world_transforms(scene, id)?
+                transforms(id)?.0
             };
             let parent = Mat3::from_mat4(transforms.parent).as_dmat3();
             let inverse_parent = parent.inverse();

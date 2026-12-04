@@ -4,6 +4,7 @@ use zeph_render::editing::{CameraProjection, EditCommand};
 use super::{Editor, theme};
 
 mod gameplay_actions;
+mod world_selection;
 
 #[cfg(test)]
 mod tests;
@@ -50,6 +51,8 @@ impl Editor {
         let has_hinges = scene.scene.physics_hinges().is_some();
         let has_constraints = scene.scene.physics_constraints().is_some();
         let entities = scene.scene.entities();
+        let script_pointer = entities.map(|scene| scene.script_visual_pointer_events);
+        let world_selection = entities.map(|scene| scene.world_selection);
         let has_gameplay_actions = entities.is_some() && scene.scene.runtime_ui_id().is_some();
         let has_terrain = entities.is_some();
         let has_character = entities.is_some_and(|scene| scene.character.is_some());
@@ -215,6 +218,25 @@ impl Editor {
             filter.section(ui, GAMEPLAY_SECTION, keywords, false, |ui| {
                 self.gameplay_value_settings(ui, drafts, false);
             });
+        }
+        if let Some(mut enabled) = script_pointer {
+            filter.section(ui, "Script input", "pointer hover mouse enter exit gameplay events", false, |ui| {
+                if ui.checkbox(&mut enabled, "Visual pointer events")
+                    .on_hover_text("Send scripts an event when the pointer enters or leaves the foremost visible entity.")
+                    .changed()
+                {
+                    self.execute(EditCommand::SetScriptVisualPointerEvents { scene: self.selected.clone(), enabled });
+                }
+            });
+        }
+        if let Some(settings) = world_selection {
+            filter.section(
+                ui,
+                "World Selection",
+                "world selectable focus keyboard controller gamepad next previous activate",
+                false,
+                |ui| self.world_selection_settings(ui, settings),
+            );
         }
         if has_gameplay_actions {
             let key = ui.make_persistent_id((
@@ -443,12 +465,17 @@ impl SettingsFilter<'_> {
                 ),
                 (
                     true,
+                    "screen edges outline contour crease depth color",
+                    Editor::screen_edge_settings,
+                ),
+                (
+                    true,
                     "color grade grading contrast saturation gain",
                     Editor::grade_settings,
                 ),
                 (
                     true,
-                    "ambient occlusion ao ssao radius depth",
+                    "ambient occlusion ao ssao radius depth multi-bounce multi bounce",
                     Editor::ao_settings,
                 ),
             ],

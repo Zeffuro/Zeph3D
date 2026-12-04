@@ -18,9 +18,29 @@ Open Edit > Keyboard shortcuts to jump to Editor Preferences > Shortcuts. Filter
 
 Choose New project and select Third Person. Press F5, cross both pads, then press E at the beacon. Hold right mouse to look. R returns to the activated checkpoint. Open Pause > Course Guide to see a custom full-screen page. In Scene Settings, expand Character and World colliders to inspect the trigger layers.
 
+## Make a 3D character move
+
+In Blank 3D, place your model and add solid ground with Hierarchy > Add root > Floor. Select the character's root in the Hierarchy and choose Inspector > Add Component > Character Controller. The model can be on the root or a child. Choose Fit Capsule to Visual, then press F5, click the game view, and use WASD to walk.
+
+## Make a camera follow a character
+
+Frame the character from behind in the editor viewport. Choose Hierarchy > Add root > Camera to place a camera at that view. In its Inspector, set Camera > Motion to Follow and choose the character's root as the Follow target. Set a Look At target to aim the camera at the character. Apply the follow settings, choose Use for Play, and press F5 to check the shot while walking.
+
+## Make a character walk and face movement
+
+Select the character's root and set Character Controller > Facing to Face movement. Open Locomotion, choose a skinned visual with distinct Idle and Walk clips, then choose Enable Locomotion. Play to check that walking starts with input and stops when the character stops.
+
+If the model walks backward, choose **Turn Model 180°** in the root’s Character Controller. Choose the body model if the branch contains several. To fine-tune the angle, select the model and edit **Visual Yaw**.
+
+For automatic camera rotation, open **Character Controller > Orbit Camera** and set **Auto orbit speed**. Use zero for manual orbit only. A negative speed reverses the orbit.
+
 ## Make a finish marker
 
 Once your 2D actor can move, give a separate goal entity a Box Collider 2D or Circle Collider 2D and enable Sensor. In 3D, place a root Cube where the character can reach it. Select the goal in the Hierarchy and choose Make Finish Marker in the Inspector to add status text and a Pause > Restart button. Press F5 to try it.
+
+## Remove a component
+
+Choose **Remove Component** beside **Add Component** at the top of the Inspector. With multiple entities selected, the menu shows how many carry each shared component and names the owner of each individual attachment. Use **Ctrl+Z** to restore the removal.
 
 ## Jump
 

@@ -1,0 +1,73 @@
+{
+  "id": "particle-foundry",
+  "title": "Particle Foundry",
+  "background": [0.006, 0.01, 0.02],
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {
+        "id": "platform",
+        "name": "Foundry platform",
+        "transform": { "translation": [0, -1.32, 0], "scale": [1.77, 0.13, 0.64] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-dark-plate" }
+      },
+      {
+        "id": "hot-nozzle",
+        "name": "Ember nozzle",
+        "transform": { "translation": [-0.73, -0.91, 0.05], "scale": [0.25, 0.25, 0.25] },
+        "visual": { "type": "mesh", "asset": "mesh/beacon" }
+      },
+      {
+        "id": "hot-emitter",
+        "name": "Ember particles",
+        "parent": "hot-nozzle",
+        "transform": { "translation": [0, 0.78, 0], "scale": [4, 4, 4] }
+      },
+      {
+        "id": "cool-nozzle",
+        "name": "Plasma nozzle",
+        "transform": { "translation": [0.73, -0.91, -0.05], "scale": [0.25, 0.25, 0.25] },
+        "visual": { "type": "mesh", "asset": "mesh/beacon" }
+      },
+      {
+        "id": "cool-emitter",
+        "name": "Plasma particles",
+        "parent": "cool-nozzle",
+        "transform": { "translation": [0, 0.78, 0], "scale": [4, 4, 4] }
+      },
+      {
+        "id": "glass-guard",
+        "name": "Plasma sight glass",
+        "transform": { "translation": [0.73, -0.61, 0.02], "scale": [0.21, 0.055, 0.10] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-cyan-glass" }
+      }
+    ],
+    "particle_emitters": {
+      "hot-emitter": {
+        "seed": 174,
+        "rate": 58,
+        "lifetime_ticks": 115,
+        "velocity": [0.19, 1.04, 0.12],
+        "velocity_jitter": 0.53,
+        "acceleration": [0.14, 0.34, 0],
+        "start_size": 0.21,
+        "end_size": 0.07,
+        "start_color": [1, 0.49, 0.105, 0.85],
+        "end_color": [0.85, 0.12, 0.035, 0]
+      },
+      "cool-emitter": {
+        "seed": 353,
+        "rate": 44,
+        "lifetime_ticks": 118,
+        "max_particles": 82,
+        "velocity": [-0.18, 1.07, -0.1],
+        "velocity_jitter": 0.42,
+        "acceleration": [-0.2, 0.25, 0],
+        "start_size": 0.24,
+        "end_size": 0.15,
+        "start_color": [0.08, 0.74, 1, 0.78],
+        "end_color": [0.36, 0.21, 0.92, 0]
+      }
+    }
+  }
+}

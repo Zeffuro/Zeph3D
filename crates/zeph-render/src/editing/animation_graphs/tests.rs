@@ -34,6 +34,7 @@ fn shared_graph_edits_are_atomic_across_bindings_and_history() -> Result<()> {
     };
     let graph = AnimationStateMachine {
         initial: "Watch".into(),
+        inputs: Default::default(),
         states: vec![
             AnimationState {
                 name: "Watch".into(),

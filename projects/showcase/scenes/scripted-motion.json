@@ -1,0 +1,7 @@
+{
+  "id": "scripted-motion",
+  "title": "Scripted Orbital Formation",
+  "background": [0.010, 0.020, 0.038],
+  "projection": "isometric",
+  "geometry": { "type": "scripted_motion", "script": "script/formation" }
+}

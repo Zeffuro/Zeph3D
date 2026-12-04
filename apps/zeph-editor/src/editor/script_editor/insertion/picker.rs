@@ -18,7 +18,7 @@ const PROPERTY: Entry = Entry {
     keywords: "setting default slider entity field",
 };
 
-const RUST: [Entry; 12] = [
+const RUST: [Entry; 18] = [
     PROPERTY,
     Entry {
         action: Action::RustUpdate,
@@ -65,8 +65,44 @@ const RUST: [Entry; 12] = [
     Entry {
         action: Action::RustEntityReferences,
         label: "Entity references",
-        detail: "Use entities::get to access entities assigned to Inspector properties.",
-        keywords: "assigned target entity field entities::get move translation rotation scale outline",
+        detail: "Use entities::get to access assigned entities, including their active animation state and transition inputs.",
+        keywords: "assigned target entity field entities::get move translation rotation scale outline animation animator",
+    },
+    Entry {
+        action: Action::RustRuntimeEntities,
+        label: "3D ray queries",
+        detail: "Cast a ray during fixed update and get the entity it hit.",
+        keywords: "physics raycast runtime entity runtime_entities::cast_ray_3d translation",
+    },
+    Entry {
+        action: Action::RustRuntimeProperties,
+        label: "Runtime entity properties",
+        detail: "Read and edit entities returned by rays, triggers or prefab spawning.",
+        keywords: "runtime child hierarchy field transform outline animation state",
+    },
+    Entry {
+        action: Action::RustTriggerEvents,
+        label: "Trigger events",
+        detail: "Read which entities entered, exited, or interacted with a trigger during fixed update.",
+        keywords: "sensor overlap actor runtime_entities::trigger_events",
+    },
+    Entry {
+        action: Action::RustVisualPointerEvents,
+        label: "Visual pointer events",
+        detail: "Read when the pointer enters or exits a visual. Enable Visual Pointer Events in Scene Settings.",
+        keywords: "hover cursor mouse entered exited runtime_entities::visual_pointer_events",
+    },
+    Entry {
+        action: Action::RustWorldSelection,
+        label: "World selection",
+        detail: "Read the focused world entity and its activation during this fixed update.",
+        keywords: "keyboard controller focus activate runtime_entities::world_selection",
+    },
+    Entry {
+        action: Action::RustPrefabSpawn,
+        label: "Prefab spawning",
+        detail: "Spawn an assigned prefab and get a live entity on the next fixed update.",
+        keywords: "instantiate instance despawn world runtime_entities::prefab_spawn",
     },
     Entry {
         action: Action::RustGameplay,
@@ -88,7 +124,7 @@ const RUST: [Entry; 12] = [
     },
 ];
 
-const LUAU: [Entry; 3] = [
+const LUAU: [Entry; 4] = [
     PROPERTY,
     Entry {
         action: Action::EntityUpdate,
@@ -101,6 +137,12 @@ const LUAU: [Entry; 3] = [
         label: "Scene fixed update",
         detail: "Add the fixed-update callback for a scene-wide script.",
         keywords: "hook template actor tick",
+    },
+    Entry {
+        action: Action::LuauAnimationReference,
+        label: "Read animation state",
+        detail: "Read a referenced entity's active state. Its animation graph declares the transition inputs a script can set.",
+        keywords: "assigned target entity component animator transition input",
     },
 ];
 
@@ -292,11 +334,13 @@ impl Dialog {
             return true;
         }
         let snippet = match self.action {
-            Action::EntityUpdate | Action::SceneUpdate => self.luau_snippet(source),
+            Action::EntityUpdate | Action::SceneUpdate | Action::LuauAnimationReference => {
+                self.luau_snippet(source)
+            }
             Action::RustReadProperty => {
                 property_reader::pick(ui, source, &mut self.property_to_read)
             }
-            _ => self.rust_snippet(source),
+            _ => self.rust_proposal(source).map(|(_, text)| text),
         };
         match snippet {
             Ok(snippet) => {
@@ -349,6 +393,9 @@ mod tests {
         let result = matching(true, "outline pixelated");
         assert_eq!(result.len(), 1);
         assert!(result[0].action == Action::RustOutline);
+        let result = matching(true, "visual pointer events");
+        assert_eq!(result.len(), 1);
+        assert!(result[0].action == Action::RustVisualPointerEvents);
         assert_eq!(matching(false, "  fixed  update  ").len(), 2);
         assert_eq!(matching(true, "").len(), RUST.len());
         assert_eq!(matching(false, "").len(), LUAU.len());

@@ -13,8 +13,8 @@ mod trimesh;
 #[path = "../world.rs"]
 mod world;
 
-pub use motor::{CharacterMotor3d, MotorConfig3d, MotorIntent3d, MotorState3d};
-pub use query::sphere_cast_box;
+pub use motor::{CharacterMotor3d, MotorConfig3d, MotorIntent3d, MotorShape3d, MotorState3d};
+pub use query::{BoxFace3d, sphere_cast_box};
 pub use world::PhysicsWorld as PhysicsWorld3d;
 
 impl PhysicsWorld3d {

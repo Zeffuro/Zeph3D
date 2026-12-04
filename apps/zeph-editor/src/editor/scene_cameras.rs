@@ -557,19 +557,7 @@ impl Editor {
             Change::SetPlay(camera) => cameras.play = camera,
             Change::SetCheckpointShot(shot) => cameras.set_checkpoint_shot_settings(shot),
             Change::SetScriptedShots(enabled) => cameras.set_scripted_shots(enabled),
-            Change::Remove(id) => {
-                cameras.views.retain(|view| view.id != id);
-                if cameras.play.as_deref() == Some(id.as_str()) {
-                    cameras.play = None;
-                }
-                if cameras
-                    .checkpoint_shot()
-                    .is_some_and(|(camera, _)| camera == id)
-                {
-                    cameras.set_checkpoint_shot(None, 0);
-                }
-                cameras.set_motion(id, None);
-            }
+            Change::Remove(id) => remove_view(&mut cameras, &id),
             Change::LookThrough(_) => unreachable!(),
         }
         self.edit_scene_cameras(cameras)?;
@@ -588,6 +576,20 @@ impl Editor {
             }),
         )
     }
+}
+
+pub(in crate::editor) fn remove_view(cameras: &mut SceneCameras, id: &str) {
+    cameras.views.retain(|view| view.id != id);
+    if cameras.play.as_deref() == Some(id) {
+        cameras.play = None;
+    }
+    if cameras
+        .checkpoint_shot()
+        .is_some_and(|(camera, _)| camera == id)
+    {
+        cameras.set_checkpoint_shot(None, 0);
+    }
+    cameras.set_motion(id.to_owned(), None);
 }
 
 fn camera_actions(

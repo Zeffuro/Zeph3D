@@ -109,6 +109,20 @@ fn snippet(source: &str, field: &ScriptProperty) -> Result<String> {
                 "    core::str::from_utf8(buffer.get(..len as usize)?).ok()",
             ),
         ),
+        PropertyKind::Prefab => (
+            "buffer: &mut [u8; 64]",
+            "Option<&str>",
+            "fn property_prefab(name: *const u8, name_len: u32, out: *mut u8, capacity: u32) -> u32;",
+            concat!(
+                "let len = unsafe {\n",
+                "        property_prefab(NAME.as_ptr(), NAME.len() as u32, buffer.as_mut_ptr(), buffer.len() as u32)\n",
+                "    };\n",
+                "    if len == 0 {\n",
+                "        return None;\n",
+                "    }\n",
+                "    core::str::from_utf8(buffer.get(..len as usize)?).ok()",
+            ),
+        ),
         PropertyKind::Vector3 => (
             "",
             "[f32; 3]",

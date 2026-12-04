@@ -70,6 +70,45 @@ fn png(pixel: [u8; 4]) -> Result<Vec<u8>> {
 }
 
 #[test]
+fn gltf_emissive_strength_persists_untextured_skin_emission_in_gltf_and_glb() -> Result<()> {
+    const EXTENSION: &str = "KHR_materials_emissive_strength";
+
+    let directory = tempfile::tempdir()?;
+    let id = AssetId::parse("animation/emissive-strength")?;
+    let mut fixture = Fixture::new();
+    fixture.document["extensionsUsed"] = json!([EXTENSION]);
+    let material = &mut fixture.document["materials"][0];
+    material["emissiveFactor"] = json!([0.25, 0.5, 1.0]);
+    material["extensions"][EXTENSION] = json!({ "emissiveStrength": 4 });
+
+    let gltf = fixture.write_gltf(directory.path())?;
+    let glb = fixture.write_glb(directory.path())?;
+    let external = animation::cook(&gltf, &id)?;
+    let external = Asset::decode(&external)?;
+    let bundled = animation::cook(&glb, &id)?;
+    let bundled = Asset::decode(&bundled)?;
+    assert_eq!(external.payload, bundled.payload);
+    let skin = SkinAsset::decode(&bundled)?;
+    let materials = skin
+        .surfaces()
+        .and_then(|surfaces| surfaces.materials.as_ref())
+        .context("emissive skin material")?;
+    assert_eq!(materials.primitive_materials, [Some(0)]);
+    assert_eq!(materials.materials[0].emissive, [1.0, 2.0, 4.0]);
+    assert!(materials.textures.is_empty());
+
+    fixture.document["materials"][0]["extensions"][EXTENSION]["emissiveStrength"] = json!(-1);
+    let invalid = fixture.write_glb(directory.path())?;
+    let error = format!("{:#}", animation::cook(&invalid, &id).unwrap_err());
+    assert!(error.contains("glTF skinned mesh 0 primitive 0"), "{error}");
+    assert!(
+        error.contains("emissiveStrength must be finite and nonnegative"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn vertex_color_clamps_exporter_rounding_before_skinned_material_multiply() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let id = AssetId::parse("animation/vertex-color-rounding")?;

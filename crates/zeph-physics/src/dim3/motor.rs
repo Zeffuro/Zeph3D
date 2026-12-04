@@ -3,98 +3,17 @@ use rapier::control::{CharacterLength, KinematicCharacterController};
 use rapier::math::{Pose, Vector};
 use rapier::parry::bounding_volume::BoundingVolume;
 use rapier::parry::query::{Contact, ShapeCastOptions};
-use rapier::parry::shape::{Capsule, Shape};
+use rapier::parry::shape::{Capsule, Cuboid, Shape};
 use rapier::pipeline::QueryPipeline;
 use rapier::prelude::{Collider, ColliderHandle, RigidBodySet};
-use serde::{Deserialize, Serialize};
 
 use super::{PhysicsWorld3d, from_backend, rapier, to_backend};
 use crate::{BodyHandle, PhysicsError};
 
+mod config;
+pub use config::{MotorConfig3d, MotorShape3d};
+
 const CONTACT_EPSILON: f32 = 1.0e-5;
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MotorConfig3d {
-    pub radius: f32,
-    /// Full height of the upright capsule, including its rounded ends.
-    pub height: f32,
-    pub speed: f32,
-    #[serde(skip_serializing_if = "jump_is_enabled")]
-    pub jump_enabled: bool,
-    pub jump_speed: f32,
-    /// Downward acceleration in world units per second squared.
-    pub gravity: f32,
-    /// Maximum walkable incline in radians.
-    pub max_slope_angle: f32,
-    /// Maximum automatic rise. Zero disables stair stepping.
-    pub step_height: f32,
-    /// Additional horizontal room to check past the front of a step.
-    pub step_min_width: f32,
-    pub ground_snap: f32,
-    pub skin: f32,
-    #[serde(skip_serializing_if = "is_full_collision_mask")]
-    pub collision_mask: u32,
-}
-
-fn is_full_collision_mask(mask: &u32) -> bool {
-    *mask == u32::MAX
-}
-
-fn jump_is_enabled(enabled: &bool) -> bool {
-    *enabled
-}
-
-impl Default for MotorConfig3d {
-    fn default() -> Self {
-        Self {
-            radius: 0.35,
-            height: 1.7,
-            speed: 5.0,
-            jump_enabled: true,
-            jump_speed: 6.0,
-            gravity: 19.62,
-            max_slope_angle: std::f32::consts::FRAC_PI_4,
-            step_height: 0.32,
-            step_min_width: 0.2,
-            ground_snap: 0.18,
-            skin: 0.02,
-            collision_mask: u32::MAX,
-        }
-    }
-}
-
-impl MotorConfig3d {
-    pub fn validate(self) -> Result<(), PhysicsError> {
-        let distances = [
-            self.radius,
-            self.height,
-            self.speed,
-            self.jump_speed,
-            self.gravity,
-            self.step_height,
-            self.step_min_width,
-            self.ground_snap,
-            self.skin,
-        ];
-        if distances
-            .into_iter()
-            .any(|value| value < 0.0 || !(value * value).is_finite())
-            || !self.query_reach().powi(2).is_finite()
-            || self.radius <= self.skin
-            || self.height * 0.5 < self.radius
-            || self.skin < CONTACT_EPSILON
-            || !(0.0..std::f32::consts::FRAC_PI_2).contains(&self.max_slope_angle)
-        {
-            return Err(PhysicsError::InvalidMotorConfig);
-        }
-        Ok(())
-    }
-
-    fn query_reach(self) -> f32 {
-        self.height + self.ground_snap + self.step_height + self.step_min_width
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MotorIntent3d {
@@ -112,7 +31,7 @@ pub struct MotorState3d {
     /// Planar displacement resolved by the movement cast, relative to the support.
     pub locomotion_delta: Vec2,
     pub grounded: bool,
-    /// An unsupported capsule advancing toward the verified tread of an automatic step.
+    /// An unsupported character advancing toward the verified tread of an automatic step.
     pub auto_stepping: bool,
     pub ground: Option<BodyHandle>,
     pub ground_normal: Vec3,
@@ -142,22 +61,66 @@ struct StepApproach {
     landing: ColliderHandle,
 }
 
-/// A Y-up capsule driven by intent and physics queries at the world's fixed rate.
+#[derive(Clone, Copy, Default)]
+struct PlatformMomentum {
+    planar: Vec2,
+    pending_vertical: f32,
+}
+
+struct SolvedStep {
+    state: MotorState3d,
+    support: Option<Support>,
+    vertical_speed: f32,
+    step_approach: Option<StepApproach>,
+    platform_momentum: PlatformMomentum,
+}
+
+#[derive(Default)]
+struct MovementContact {
+    hit_ceiling: bool,
+    carried_velocity: Vec2,
+}
+
+enum MotorHull {
+    Capsule(Capsule),
+    Box(Cuboid),
+}
+
+impl MotorHull {
+    fn as_shape(&self) -> &dyn Shape {
+        match self {
+            Self::Capsule(shape) => shape,
+            Self::Box(shape) => shape,
+        }
+    }
+}
+
+/// A Y-up character driven by intent and physics queries at the world's fixed rate.
 pub struct CharacterMotor3d {
     config: MotorConfig3d,
-    capsule: Capsule,
+    hull: MotorHull,
     state: MotorState3d,
     vertical_speed: f32,
     support: Option<Support>,
     step_approach: Option<StepApproach>,
+    platform_momentum: PlatformMomentum,
 }
 
 impl CharacterMotor3d {
     pub fn new(config: MotorConfig3d, feet: Vec3) -> Result<Self, PhysicsError> {
         config.validate()?;
+        let hull = match config.shape {
+            MotorShape3d::Capsule => MotorHull::Capsule(Capsule::new_y(
+                config.height * 0.5 - config.radius,
+                config.radius,
+            )),
+            MotorShape3d::Box { width, depth } => {
+                MotorHull::Box(Cuboid::new(Vector::new(width, config.height, depth) * 0.5))
+            }
+        };
         let motor = Self {
             config,
-            capsule: Capsule::new_y(config.height * 0.5 - config.radius, config.radius),
+            hull,
             state: MotorState3d {
                 feet,
                 ..MotorState3d::default()
@@ -165,8 +128,9 @@ impl CharacterMotor3d {
             vertical_speed: 0.0,
             support: None,
             step_approach: None,
+            platform_momentum: PlatformMomentum::default(),
         };
-        motor.capsule_pose(feet)?;
+        motor.hull_pose(feet)?;
         Ok(motor)
     }
 
@@ -174,21 +138,21 @@ impl CharacterMotor3d {
         self.state
     }
 
-    /// Signed vertical speed after collision resolution, excluding platform carry.
+    /// Signed vertical speed after collision resolution, excluding current support displacement.
     pub fn vertical_speed(&self) -> f32 {
         self.vertical_speed
     }
 
-    /// Visit sensor shapes that overlap the current capsule within the supplied layer mask.
+    /// Visit sensor shapes that overlap the current hull within the supplied layer mask.
     pub fn visit_sensor_overlaps(
         &self,
         world: &PhysicsWorld3d,
         mask: u32,
         mut visit: impl FnMut(BodyHandle),
     ) -> Result<(), PhysicsError> {
-        let pose = self.capsule_pose(self.state.feet)?;
+        let pose = self.hull_pose(self.state.feet)?;
         world.with_sensor_queries(mask, |queries| {
-            for (handle, _) in queries.intersect_shape(pose, &self.capsule) {
+            for (handle, _) in queries.intersect_shape(pose, self.hull.as_shape()) {
                 if let Some((_, body)) = world.query_participant(handle) {
                     visit(body);
                 }
@@ -221,7 +185,7 @@ impl CharacterMotor3d {
         feet: Vec3,
         retry_dynamic: bool,
     ) -> Result<MotorState3d, PhysicsError> {
-        let pose = self.capsule_pose(feet)?;
+        let pose = self.hull_pose(feet)?;
         let (state, support) = world.with_queries(self.config.collision_mask, |queries| {
             let resolve = |queries: QueryPipeline<'_>| {
                 let pose = self.recover(queries, pose)?;
@@ -239,6 +203,7 @@ impl CharacterMotor3d {
         self.support = support;
         self.vertical_speed = 0.0;
         self.step_approach = None;
+        self.platform_momentum = PlatformMomentum::default();
         Ok(self.state)
     }
 
@@ -281,23 +246,23 @@ impl CharacterMotor3d {
         horizontal: Vector,
         jump: bool,
     ) -> Result<MotorState3d, PhysicsError> {
-        let (state, support, vertical_speed, step_approach) =
-            world.with_queries(self.config.collision_mask, |q| {
-                match self.solve(world, q, horizontal, jump) {
-                    Err(PhysicsError::CharacterOverlap) => {
-                        let pose = self.capsule_pose(self.state.feet)?;
-                        self.retry_dynamic_overlap(q, pose, |filtered| {
-                            self.solve(world, filtered, horizontal, jump)
-                        })
-                    }
-                    result => result,
+        let step = world.with_queries(self.config.collision_mask, |q| {
+            match self.solve(world, q, horizontal, jump) {
+                Err(PhysicsError::CharacterOverlap) => {
+                    let pose = self.hull_pose(self.state.feet)?;
+                    self.retry_dynamic_overlap(q, pose, |filtered| {
+                        self.solve(world, filtered, horizontal, jump)
+                    })
                 }
-            })?;
-        self.state = state;
-        self.support = support;
-        self.vertical_speed = vertical_speed;
-        self.step_approach = step_approach;
-        Ok(state)
+                result => result,
+            }
+        })?;
+        self.state = step.state;
+        self.support = step.support;
+        self.vertical_speed = step.vertical_speed;
+        self.step_approach = step.step_approach;
+        self.platform_momentum = step.platform_momentum;
+        Ok(step.state)
     }
 
     fn retry_dynamic_overlap<T>(
@@ -306,9 +271,9 @@ impl CharacterMotor3d {
         pose: Pose,
         solve: impl FnOnce(QueryPipeline<'_>) -> Result<T, PhysicsError>,
     ) -> Result<T, PhysicsError> {
-        // The solver can move a prop through the query-only capsule between motor ticks.
+        // The solver can move a prop through the query-only motor hull between ticks.
         let overlapping = queries
-            .intersect_aabb_conservative(self.capsule.compute_aabb(&pose))
+            .intersect_aabb_conservative(self.hull.as_shape().compute_aabb(&pose))
             .filter_map(|(handle, collider)| {
                 let body = queries.bodies.get(collider.parent()?)?;
                 (body.is_dynamic() && self.penetration(&queries, &pose, collider).is_some())
@@ -336,13 +301,13 @@ impl CharacterMotor3d {
         queries: QueryPipeline<'_>,
         horizontal: Vector,
         jump: bool,
-    ) -> Result<(MotorState3d, Option<Support>, f32, Option<StepApproach>), PhysicsError> {
+    ) -> Result<SolvedStep, PhysicsError> {
         let dt = world.fixed_dt();
-        let initial = self.capsule_pose(self.state.feet)?;
+        let initial = self.hull_pose(self.state.feet)?;
         let mut pose = self.recover(queries, initial)?;
         let carried = self.support_delta(world, queries, initial.translation);
         let carry_length = checked_length(carried)?;
-        let mut hit_ceiling = false;
+        let mut contact = MovementContact::default();
 
         // The poses already include this tick's platform displacement. Suppress Rapier's
         // kinematic friction so carry comes only from the change in the supporting pose.
@@ -351,52 +316,71 @@ impl CharacterMotor3d {
             bodies: &no_moving_bodies,
             ..queries
         };
-        if carry_length > CONTACT_EPSILON {
+        let carry_delta = if carry_length > CONTACT_EPSILON {
             let axis = carried / carry_length;
-            let repaired = (pose.translation - initial.translation).dot(axis).max(0.0);
-            let remaining = axis * (carry_length - repaired).max(0.0);
-            (pose, _) = self.move_capsule(
-                dt,
-                movement_queries,
-                pose,
-                remaining,
-                false,
-                &mut hit_ceiling,
-            )?;
-        }
+            let repaired = (pose.translation - initial.translation)
+                .dot(axis)
+                .clamp(0.0, carry_length);
+            let remaining = axis * (carry_length - repaired);
+            let carry_origin = pose.translation;
+            (pose, _) =
+                self.move_hull(dt, movement_queries, pose, remaining, false, &mut contact)?;
+            axis * repaired + (pose.translation - carry_origin)
+        } else {
+            Vector::ZERO
+        };
 
-        let started_grounded = self.vertical_speed <= 0.0
-            && self
-                .ground_below(queries, &pose, self.contact_probe())
-                .is_some();
+        let previous_speed = self.vertical_speed + self.platform_momentum.pending_vertical;
+        let start_ground = (previous_speed <= 0.0)
+            .then(|| self.ground_below(queries, &pose, self.contact_probe()))
+            .flatten();
+        let started_grounded = start_ground.is_some();
         let jumping =
             started_grounded && jump && self.config.jump_enabled && self.config.jump_speed > 0.0;
         let mut vertical_speed = if jumping {
             self.config.jump_speed
         } else {
-            self.vertical_speed - self.config.gravity * dt
+            previous_speed - self.config.gravity * dt
         };
+        let drifting = if started_grounded {
+            Vec2::ZERO
+        } else {
+            self.platform_momentum.planar
+        };
+        let mut pending_vertical = 0.0;
+        contact.carried_velocity = drifting;
+        if jumping
+            && self
+                .support
+                .zip(start_ground)
+                .is_some_and(|(support, ground)| support.handle == ground.handle)
+        {
+            // This tick already applied carry. Inherit the resolved motion starting next tick.
+            contact.carried_velocity = Vec2::new(carry_delta.x, carry_delta.z) / dt;
+            pending_vertical = carry_delta.y / dt;
+        }
         let move_along_ground = started_grounded && !jumping;
         // A combined downward cast can repeatedly hit the floor and discard the planar stride.
         let translation = if move_along_ground {
             horizontal
         } else {
-            horizontal + Vector::Y * (vertical_speed * dt)
+            horizontal + Vector::new(drifting.x, vertical_speed, drifting.y) * dt
         };
         let movement_origin = pose.translation;
-        let (moved, step_approach) = self.move_capsule(
+        let (moved, step_approach) = self.move_hull(
             dt,
             movement_queries,
             pose,
             translation,
             move_along_ground,
-            &mut hit_ceiling,
+            &mut contact,
         )?;
         let movement_delta = moved.translation - movement_origin;
         pose = self.recover(queries, moved)?;
 
-        if hit_ceiling && vertical_speed > 0.0 {
-            vertical_speed = 0.0;
+        if contact.hit_ceiling {
+            vertical_speed = vertical_speed.min(0.0);
+            pending_vertical = pending_vertical.min(0.0);
         }
         let mut ground = None;
         if !jumping && vertical_speed <= 0.0 {
@@ -407,13 +391,13 @@ impl CharacterMotor3d {
             };
             ground = self.ground_below(queries, &pose, range);
             if move_along_ground && ground.is_none() {
-                (pose, _) = self.move_capsule(
+                (pose, _) = self.move_hull(
                     dt,
                     movement_queries,
                     pose,
                     Vector::Y * (vertical_speed * dt),
                     false,
-                    &mut hit_ceiling,
+                    &mut contact,
                 )?;
                 pose = self.recover(queries, pose)?;
                 ground = self.ground_below(queries, &pose, self.contact_probe());
@@ -426,8 +410,24 @@ impl CharacterMotor3d {
 
         let (mut state, support) = self.resolve_state(world, queries, pose, ground);
         state.velocity = (state.feet - self.state.feet) / dt;
-        state.locomotion_delta = Vec2::new(movement_delta.x, movement_delta.z);
-        state.hit_ceiling = hit_ceiling;
+        let locomotion_delta = if state.grounded && drifting != Vec2::ZERO {
+            // Landing ends the drift. Sample the new ground stride for locomotion transitions.
+            self.move_hull(
+                dt,
+                movement_queries,
+                pose,
+                horizontal,
+                false,
+                &mut MovementContact::default(),
+            )
+            .map_or(Vector::ZERO, |(stride, _)| {
+                stride.translation - pose.translation
+            })
+        } else {
+            movement_delta
+        };
+        state.locomotion_delta = Vec2::new(locomotion_delta.x, locomotion_delta.z);
+        state.hit_ceiling = contact.hit_ceiling;
         let step_approach = step_approach.or(self.step_approach).filter(|step| {
             !state.grounded
                 && !jumping
@@ -436,13 +436,32 @@ impl CharacterMotor3d {
                 && self.step_landing_remains_valid(queries, pose, step)
         });
         state.auto_stepping = step_approach.is_some();
-        if !state.feet.is_finite() || !state.velocity.is_finite() || !vertical_speed.is_finite() {
+        let platform_momentum = if state.grounded {
+            PlatformMomentum::default()
+        } else {
+            PlatformMomentum {
+                planar: contact.carried_velocity,
+                pending_vertical,
+            }
+        };
+        if !state.feet.is_finite()
+            || !state.velocity.is_finite()
+            || !vertical_speed.is_finite()
+            || !platform_momentum.planar.is_finite()
+            || !platform_momentum.pending_vertical.is_finite()
+        {
             return Err(PhysicsError::InvalidVelocity);
         }
-        Ok((state, support, vertical_speed, step_approach))
+        Ok(SolvedStep {
+            state,
+            support,
+            vertical_speed,
+            step_approach,
+            platform_momentum,
+        })
     }
 
-    fn capsule_pose(&self, feet: Vec3) -> Result<Pose, PhysicsError> {
+    fn hull_pose(&self, feet: Vec3) -> Result<Pose, PhysicsError> {
         let center = feet + Vec3::Y * (self.config.height * 0.5);
         self.checked_pose(to_backend(center))
     }
@@ -469,8 +488,12 @@ impl CharacterMotor3d {
     }
 
     fn ground_below(&self, queries: QueryPipeline<'_>, pose: &Pose, range: f32) -> Option<Ground> {
-        let (handle, hit) =
-            queries.cast_shape(pose, -Vector::Y, &self.capsule, self.cast_options(range))?;
+        let (handle, hit) = queries.cast_shape(
+            pose,
+            -Vector::Y,
+            self.hull.as_shape(),
+            self.cast_options(range),
+        )?;
         let normal = from_backend(hit.normal1);
         if !normal.is_finite() || !(0.0..=range).contains(&hit.time_of_impact) {
             return None;
@@ -497,7 +520,8 @@ impl CharacterMotor3d {
         // A wall at the skin distance can hide a simultaneous floor contact. Keep the
         // nearest impact as the limit for translation, even when a different shape supports us.
         let range = range.min(blocked_at + self.contact_probe());
-        let mut aabb = self.capsule.compute_aabb(pose).loosened(self.config.skin);
+        let shape = self.hull.as_shape();
+        let mut aabb = shape.compute_aabb(pose).loosened(self.config.skin);
         aabb.mins.y -= range;
         let options = self.cast_options(range);
         queries
@@ -510,7 +534,7 @@ impl CharacterMotor3d {
                         &base.inv_mul(pose),
                         base.rotation.inverse() * -Vector::Y,
                         collider.shape(),
-                        &self.capsule,
+                        shape,
                         options,
                     )
                     .ok()??;
@@ -585,14 +609,14 @@ impl CharacterMotor3d {
         pose_delta().unwrap_or(Vector::ZERO)
     }
 
-    fn move_capsule(
+    fn move_hull(
         &self,
         dt: f32,
         queries: QueryPipeline<'_>,
         pose: Pose,
         translation: Vector,
         allow_step: bool,
-        hit_ceiling: &mut bool,
+        contact: &mut MovementContact,
     ) -> Result<(Pose, Option<StepApproach>), PhysicsError> {
         let length = checked_length(translation)?;
         if length <= CONTACT_EPSILON {
@@ -615,18 +639,29 @@ impl CharacterMotor3d {
             None
         };
         let mut riser = None;
-        let mut ceiling = false;
+        let mut collision_contact = MovementContact {
+            hit_ceiling: false,
+            carried_velocity: contact.carried_velocity,
+        };
         let movement = controller.move_shape(
             dt,
             &queries,
-            &self.capsule,
+            self.hull.as_shape(),
             &pose,
             translation,
             |collision| {
                 let normal = collision.hit.normal1;
-                ceiling |= normal.y < -0.1
+                collision_contact.hit_ceiling |= normal.y < -0.1
                     && collision.translation_remaining.y > 0.0
                     && collision.translation_remaining.dot(normal) < 0.0;
+                if collision_contact.carried_velocity != Vec2::ZERO
+                    && normal.y.abs() < config.max_slope_angle.cos()
+                    && collision.translation_remaining.dot(normal) < -CONTACT_EPSILON
+                    && let Some(axis) = Vec2::new(normal.x, normal.z).try_normalize()
+                {
+                    let into_surface = collision_contact.carried_velocity.dot(axis).min(0.0);
+                    collision_contact.carried_velocity -= axis * into_surface;
+                }
                 if riser.is_none()
                     && normal.y >= -CONTACT_EPSILON
                     && normal.y < config.max_slope_angle.cos()
@@ -643,7 +678,8 @@ impl CharacterMotor3d {
                 return Ok((self.checked_pose(stepped.translation)?, Some(approach)));
             }
         }
-        *hit_ceiling |= ceiling;
+        contact.hit_ceiling |= collision_contact.hit_ceiling;
+        contact.carried_velocity = collision_contact.carried_velocity;
         Ok((
             self.checked_pose(pose.translation + movement.translation)?,
             None,
@@ -660,16 +696,17 @@ impl CharacterMotor3d {
         if distance <= CONTACT_EPSILON {
             return None;
         }
+        let shape = self.hull.as_shape();
         let sweep = |pose: &Pose, direction, length| {
             queries
-                .cast_shape(pose, direction, &self.capsule, self.cast_options(length))
+                .cast_shape(pose, direction, shape, self.cast_options(length))
                 .map(|(_, hit)| hit.time_of_impact)
         };
         let lift = self.config.step_height;
         let raise = sweep(&riser, Vector::Y, lift).unwrap_or(lift);
         let raised = Pose::from_translation(riser.translation + Vector::Y * raise);
-        let reach =
-            distance.max(self.config.radius + self.config.step_min_width + self.config.skin);
+        let reach = distance
+            .max(self.config.planar_extent(axis) + self.config.step_min_width + self.config.skin);
         if raise <= CONTACT_EPSILON || sweep(&raised, axis, reach).is_some() {
             return None;
         }
@@ -741,7 +778,11 @@ impl CharacterMotor3d {
     }
 
     fn deepest_overlap(&self, queries: QueryPipeline<'_>, pose: &Pose) -> Option<(Vector, f32)> {
-        let aabb = self.capsule.compute_aabb(pose).loosened(self.config.skin);
+        let aabb = self
+            .hull
+            .as_shape()
+            .compute_aabb(pose)
+            .loosened(self.config.skin);
         queries
             .intersect_aabb_conservative(aabb)
             .filter_map(|(_, collider)| {
@@ -761,7 +802,7 @@ impl CharacterMotor3d {
         let relative = pose.inv_mul(collider.position());
         let contact = queries
             .dispatcher
-            .contact(&relative, &self.capsule, collider.shape(), 0.0)
+            .contact(&relative, self.hull.as_shape(), collider.shape(), 0.0)
             .ok()??;
         (contact.dist < -CONTACT_EPSILON).then_some(contact)
     }

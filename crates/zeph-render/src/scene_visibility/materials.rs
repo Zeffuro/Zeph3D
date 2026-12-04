@@ -2,14 +2,14 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use anyhow::{Result, ensure};
 use glam::Vec3;
-use zeph_asset::{ImportedAlphaMode, Mesh};
+use zeph_asset::Mesh;
 use zeph_rhi::{
     MAX_INDEXED_BLEND_INSTANCES, MAX_VERTICES, VisibilityMaterialVertex, VisibilityMesh,
 };
 
 use crate::{
     Project, material_detail,
-    material_library::SurfaceMaterial,
+    material_library::{SurfaceMaterial, imported_blend_draws},
     materials::mesh_normalization,
     presenter::{SurfaceKind, SurfaceRange},
 };
@@ -36,16 +36,7 @@ pub(super) fn index_count(mesh: &Mesh) -> usize {
 }
 
 pub(super) fn blend_primitive_count(mesh: &Mesh) -> usize {
-    mesh.imported_materials().map_or(0, |imported| {
-        imported
-            .primitive_materials
-            .iter()
-            .flatten()
-            .filter(|&&slot| {
-                imported.materials[usize::from(slot)].alpha_mode == ImportedAlphaMode::Blend
-            })
-            .count()
-    })
+    mesh.imported_materials().map_or(0, imported_blend_draws)
 }
 
 pub(super) fn geometry(

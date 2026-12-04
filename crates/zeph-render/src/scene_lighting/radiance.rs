@@ -226,8 +226,7 @@ mod tests {
 
     #[test]
     fn authored_radiance_plan_is_shared_across_camera_frames() -> Result<()> {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase/project.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
         let project = Project::load(&path)?;
         for (scene, textured) in [
             ("radiance-cascades-3d", false),
@@ -279,8 +278,7 @@ mod tests {
 
     #[test]
     fn indexed_radiance_reuses_the_plan_across_orbit_and_resize() -> Result<()> {
-        let path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase/project.json");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
         let project = Project::load(&path)?;
         let mut renderer = SceneRenderer::new(
             &project,

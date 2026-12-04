@@ -27,6 +27,7 @@ fn native_fxaa_preserves_flat_color_alpha_and_overlays_after_filtering() -> Resu
     let lighting = LightingFrame {
         radiance_3d: None,
         environment: None,
+        material_decals: None,
         vertices: &lit,
         uniforms: LightingUniforms {
             camera_matrix: identity,

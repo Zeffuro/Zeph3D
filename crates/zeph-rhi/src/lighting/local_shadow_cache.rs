@@ -195,6 +195,7 @@ mod tests {
             draws: &[],
             lighting: Some(LightingFrame {
                 radiance_3d: None,
+                material_decals: None,
                 uniforms,
                 vertices: &[],
                 environment: None,
@@ -276,6 +277,7 @@ mod tests {
             draws: &draw,
             lighting: Some(LightingFrame {
                 radiance_3d: None,
+                material_decals: None,
                 uniforms,
                 vertices: &[],
                 environment: None,
@@ -383,6 +385,7 @@ mod tests {
             draws: &[],
             lighting: Some(LightingFrame {
                 radiance_3d: None,
+                material_decals: None,
                 uniforms,
                 vertices,
                 environment: None,

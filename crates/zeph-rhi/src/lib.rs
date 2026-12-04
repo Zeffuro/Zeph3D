@@ -38,17 +38,20 @@ pub use lighting::{
     AoUniform, ENVIRONMENT_BRDF_SIZE, ENVIRONMENT_HEIGHT, ENVIRONMENT_LAYERS, ENVIRONMENT_LEVELS,
     ENVIRONMENT_WIDTH, FogUniform, GradeUniform, HDR_OVERLAY_SHADER, HDR_TEMPORAL_COMPOSE_PASS,
     HDR_TEMPORAL_DEPTH_COPY_PASS, HDR_TEMPORAL_LAYERS_PASS, HDR_TEMPORAL_RESOLVE_PASS,
-    HdrTemporalInputs, HeightFogUniform, LIGHTING_PASSES, LIGHTING_SHADER,
+    HdrTemporalInputs, HeightFogUniform, LIGHTING_BASE_SHADER, LIGHTING_PASSES, LIGHTING_SHADER,
     LOCAL_SHADOW_ATLAS_COLUMNS, LOCAL_SHADOW_ATLAS_ROWS, LOCAL_SHADOW_TILE_SIZE, LightingFrame,
     LightingInputs, LightingPlan, LightingResource, LightingStage, LightingTemporal,
     LightingUniforms, LightingVertex, LocalLightUniform, LocalShadowCache, LocalShadowUniform,
-    LocalShadowUpdate, MAX_LIGHTING_VERTICES, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES,
-    SHADOW_SIZE, ShadowCascadeUniform, TONEMAP_SHADER, bloom_extent, environment_brdf_bytes,
-    environment_bytes, lighting_motion_plan, lighting_plan, lighting_plan_for_frame,
-    lighting_plan_with_opaque_ao_depth, lighting_plan_with_visibility, lighting_resource,
-    lighting_resource_for, lighting_resource_for_effects, lighting_resource_for_passes,
-    lighting_resource_for_temporal, lighting_steps, lighting_steps_for, lighting_steps_for_effects,
-    lighting_steps_for_passes, lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
+    LocalShadowUpdate, MAX_DECAL_MIP_RECTS, MAX_DECAL_TILES, MAX_LIGHTING_VERTICES,
+    MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, MAX_MATERIAL_DECALS, MaterialDecalFrame,
+    MaterialDecalProjector, MaterialDecalTiles, MaterialDecalUniform, SCREEN_EDGES_SHADER,
+    SHADOW_SIZE, ScreenEdgeUniform, ShadowCascadeUniform, TONEMAP_SHADER, bloom_extent,
+    environment_brdf_bytes, environment_bytes, lighting_motion_plan, lighting_plan,
+    lighting_plan_for_frame, lighting_plan_with_opaque_ao_depth, lighting_plan_with_visibility,
+    lighting_resource, lighting_resource_for, lighting_resource_for_effects,
+    lighting_resource_for_passes, lighting_resource_for_temporal, lighting_steps,
+    lighting_steps_for, lighting_steps_for_effects, lighting_steps_for_passes,
+    lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
 };
 pub use lighting_material::LightingMaterialBindings;
 pub use mesh_upload::{MeshUploadLayout, MeshUploadPlan, MeshUploadStage, mesh_upload_plan};
@@ -76,10 +79,11 @@ pub use visibility::{
     IndexedShadowCasters, IndexedShadowCastersTile, IndexedTransparency, MAX_AUTHORED_DRAW_COUNT,
     MAX_AUTHORED_GROUPS, MAX_AUTHORED_INDEX_COUNT, MAX_AUTHORED_VERTEX_BYTES,
     MAX_INDEXED_BLEND_INSTANCES, MAX_RESIDENT_VISIBILITY_INSTANCES, MAX_VISIBILITY_MESH_GROUPS,
-    ResidentVisibilityInstances, VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityFrame,
-    VisibilityGroupRanges, VisibilityInstance, VisibilityLod, VisibilityLodBins,
-    VisibilityLodRanges, VisibilityLodView, VisibilityMaterialVertex, VisibilityMesh,
-    VisibilityMotionPartition, VisibilityTranslationSource, VisibilityView,
+    ResidentVisibilityInstances, VISIBILITY_INDICES, VISIBILITY_VERTICES, VisibilityBasis,
+    VisibilityBasisUpdate, VisibilityFrame, VisibilityGroupRanges, VisibilityInstance,
+    VisibilityLod, VisibilityLodBins, VisibilityLodRanges, VisibilityLodView,
+    VisibilityMaterialVertex, VisibilityMesh, VisibilityMotionPartition,
+    VisibilityTranslationSource, VisibilityView,
 };
 pub use visibility_inputs::{
     BufferUpdate, FullShadowBuffer, IndexedFrameInputs, IndexedShadowInputs, VisibilityInputs,
@@ -130,6 +134,8 @@ pub const TEXTURE_BINDING: u32 = ALBEDO.2;
 pub const SAMPLER_BINDING: u32 = SAMPLER.2;
 const _: () = assert!(ALBEDO.1 == SAMPLER.1);
 pub const MAX_VERTICES: usize = 4096;
+pub const MAX_UI_VERTICES: usize = 4096;
+pub const MAX_FRAME_VERTICES: usize = MAX_VERTICES + MAX_UI_VERTICES;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -291,6 +297,10 @@ pub enum DrawTexture {
 }
 
 impl Draw {
+    pub fn is_standard_world_blend(self) -> bool {
+        self.alpha == AlphaMode::Blend && matches!(self.texture, Some(DrawTexture::Sprite(_)))
+    }
+
     pub fn is_screen_overlay(self) -> bool {
         matches!(
             self.texture,
@@ -506,10 +516,19 @@ impl<'a> Frame<'a> {
                     .into_iter()
                     .flat_map(|terrain| terrain.textures),
             )
+            .chain(
+                self.lighting
+                    .and_then(|lighting| lighting.material_decals)
+                    .into_iter()
+                    .flat_map(|decals| [decals.color_atlas, decals.data_atlas]),
+            )
     }
 
     pub fn validate(&self) -> Result<()> {
         self.validate_project_surfaces()?;
+        if let Some(decals) = self.lighting.and_then(|lighting| lighting.material_decals) {
+            decals.validate()?;
+        }
         if let Some(terrain) = self.terrain {
             terrain.validate(self)?;
         }
@@ -579,8 +598,10 @@ impl<'a> Frame<'a> {
                         (draw.is_screen_overlay() && draw.is_hdr_overlay())
                             || (draw.alpha == AlphaMode::Opaque
                                 && draw.hdr_world_sprite_mode() == Some(HdrWorldSpriteMode::Cutout))
+                            || (draw.alpha == AlphaMode::Blend
+                                && draw.hdr_world_sprite_mode() == Some(HdrWorldSpriteMode::Blend))
                     }),
-                    "indexed HDR composition requires screen overlays or cutout world sprites"
+                    "indexed HDR composition requires screen overlays or cutout or blended world sprites"
                 );
                 if !overlay.is_empty() || !self.vertices.is_empty() {
                     lighting_material::validate(
@@ -598,10 +619,12 @@ impl<'a> Frame<'a> {
                     "mixed indexed frames require a resident mesh"
                 );
                 ensure!(
-                    draws
-                        .iter()
-                        .all(|draw| draw.is_screen_overlay() || draw.alpha == AlphaMode::Opaque),
-                    "mixed indexed frames require opaque streamed world draws"
+                    draws.iter().all(|draw| {
+                        draw.is_screen_overlay()
+                            || draw.alpha == AlphaMode::Opaque
+                            || draw.is_standard_world_blend()
+                    }),
+                    "mixed indexed frames require opaque streamed world draws or blended sprites"
                 );
                 let indexed_alpha = !draws.is_empty()
                     && (blended != 0
@@ -630,7 +653,7 @@ impl<'a> Frame<'a> {
 
     fn validate_standard_stream(&self, draws: &[Draw], indexed_alpha: bool) -> Result<()> {
         ensure!(
-            self.vertices.len() <= MAX_VERTICES,
+            self.vertices.len() <= MAX_FRAME_VERTICES,
             "frame exceeds the vertex submission limit"
         );
         let (blended, alpha_coverage) =
@@ -647,11 +670,12 @@ impl<'a> Frame<'a> {
             "blended draws require an opaque background"
         );
         let mut coverage = if blended {
-            Some([0_u64; (MAX_VERTICES / 3).div_ceil(64)])
+            Some([0_u64; (MAX_FRAME_VERTICES / 3).div_ceil(64)])
         } else {
             None
         };
         let mut covered = 0_u32;
+        let mut ui_vertices = 0;
         let mut detailed = false;
         let mut separate_uvs = false;
         for draw in draws {
@@ -712,6 +736,9 @@ impl<'a> Frame<'a> {
                 || matches!(draw.texture, Some(DrawTexture::DetailedMaterial { .. }));
             separate_uvs |= draw.has_separate_uvs();
             covered += draw.vertex_count;
+            if draw.is_screen_overlay() {
+                ui_vertices += draw.vertex_count as usize;
+            }
         }
         let expected_details = if detailed { self.vertices.len() } else { 0 };
         ensure!(
@@ -727,7 +754,7 @@ impl<'a> Frame<'a> {
             covered as usize == self.vertices.len(),
             "draws must cover all vertices in the frame"
         );
-        Ok(())
+        validate_stream_vertex_budget(self.vertices.len(), ui_vertices)
     }
 
     pub fn is_textured(&self) -> bool {
@@ -749,6 +776,18 @@ impl<'a> Frame<'a> {
             draw(self)
         }
     }
+}
+
+fn validate_stream_vertex_budget(vertices: usize, ui_vertices: usize) -> Result<()> {
+    ensure!(
+        vertices - ui_vertices <= MAX_VERTICES,
+        "world exceeds the vertex submission limit"
+    );
+    ensure!(
+        ui_vertices <= MAX_UI_VERTICES,
+        "runtime UI exceeds the vertex submission limit"
+    );
+    Ok(())
 }
 
 fn include_triangles(coverage: &mut [u64], first: u32, end: u32) -> bool {
@@ -940,6 +979,9 @@ pub trait Renderer {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod stream_budget_tests;
 
 #[cfg(test)]
 mod tests {

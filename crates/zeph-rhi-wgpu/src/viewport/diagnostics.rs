@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use zeph_rhi::{
-    AlphaMode, AntiAliasing, Frame, HDR_TEMPORAL_DEPTH_COPY_PASS, HDR_TEMPORAL_LAYERS_PASS,
+    AlphaMode, AntiAliasing, Draw, Frame, HDR_TEMPORAL_DEPTH_COPY_PASS, HDR_TEMPORAL_LAYERS_PASS,
     IndexedTransparency, graph::CompiledGraph,
 };
 
@@ -22,20 +22,52 @@ const QUERY_BYTES: u64 = 2 * wgpu::QUERY_SIZE as u64;
 const COUNT_BYTES: u64 = size_of::<u32>() as u64;
 const READBACK_BYTES: u64 = QUERY_BYTES + COUNT_BYTES;
 
-pub(super) fn temporal_indexed_motion_passes(
+pub(super) fn temporal_indexed_passes(
+    frame: Frame<'_>,
     blend: Option<IndexedTransparency>,
     cull: bool,
+    moving: bool,
 ) -> &'static [&'static str] {
-    static PASSES: [std::sync::OnceLock<Box<[&str]>>; 6] =
-        [const { std::sync::OnceLock::new() }; 6];
+    static PASSES: [std::sync::OnceLock<Box<[&str]>>; 48] =
+        [const { std::sync::OnceLock::new() }; 48];
+    let hud = frame
+        .stream_draws()
+        .iter()
+        .any(|draw| draw.is_screen_overlay());
+    let decals = frame
+        .stream_draws()
+        .iter()
+        .copied()
+        .any(Draw::is_standard_world_blend);
+    if !moving && !hud && !decals {
+        return zeph_rhi::temporal_passes(blend, cull);
+    }
     let mode = match blend {
         None => 0,
         Some(IndexedTransparency::Sorted) => 1,
         Some(IndexedTransparency::Weighted) => 2,
     };
-    PASSES[2 * mode + usize::from(cull)].get_or_init(|| {
+    let key = 16 * mode
+        + 8 * usize::from(cull)
+        + 4 * usize::from(moving)
+        + 2 * usize::from(decals)
+        + usize::from(hud);
+    PASSES[key].get_or_init(|| {
         let mut passes = zeph_rhi::temporal_passes(blend, cull).to_vec();
-        passes[usize::from(cull)] = "Temporal raster and indexed velocity";
+        if moving {
+            passes[usize::from(cull)] = "Temporal raster and indexed velocity";
+        }
+        if decals {
+            let blend_index = 3 + usize::from(cull);
+            if blend == Some(IndexedTransparency::Sorted) {
+                passes[blend_index] = "Decals and sorted transparency";
+            } else {
+                passes.insert(blend_index, "Depth-tested decals");
+            }
+        }
+        if hud {
+            passes.push("Screen overlay");
+        }
         passes.into_boxed_slice()
     })
 }
@@ -111,6 +143,35 @@ pub(super) fn temporal_hdr_passes(
     })
 }
 
+fn raster_hdr_passes(
+    bloom: bool,
+    ao: bool,
+    local: bool,
+    screen_edges: bool,
+) -> &'static [&'static str] {
+    static PASSES: [std::sync::OnceLock<Box<[&str]>>; 12] =
+        [const { std::sync::OnceLock::new() }; 12];
+    let surface = if screen_edges { 2 } else { usize::from(ao) };
+    let key = 4 * surface + 2 * usize::from(local) + usize::from(bloom);
+    PASSES[key].get_or_init(|| {
+        let mut passes = vec!["Frustum cull", "Directional shadow"];
+        if local {
+            passes.push("Local shadow");
+        }
+        if screen_edges {
+            passes.push("HDR opaque surface");
+        } else if ao {
+            passes.push("AO geometry");
+        }
+        passes.push("HDR shade");
+        if bloom {
+            passes.push("HDR bloom");
+        }
+        passes.extend(["HDR resolve", "FXAA"]);
+        passes.into_boxed_slice()
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ViewportSubmission {
     pub passes: &'static [&'static str],
@@ -156,7 +217,7 @@ impl ViewportSubmission {
         indexed_shadow_work: Option<IndexedShadowWork>,
         indexed_blend_work: Option<IndexedBlendWork>,
         anti_aliasing: AntiAliasing,
-        (premultiply, gpu_sampled): (bool, bool),
+        (premultiply, gpu_sampled, screen_edges): (bool, bool, bool),
     ) -> Self {
         let gpu_visibility = frame.visibility.is_some() && direct_visibility_indices.is_none();
         let blend_runs = indexed_blend_work.as_ref().map_or(0, |work| work.runs);
@@ -187,80 +248,16 @@ impl ViewportSubmission {
             &[]
         };
         let (passes, draw_calls, vertices): (&[_], _, _) = if let Some(lighting) = frame.lighting {
-            let passes: &[_] = match (bloom_active, ao_active, local_shadow_faces > 0) {
-                (true, true, true) => &[
-                    "Frustum cull",
-                    "Directional shadow",
-                    "Local shadow",
-                    "AO geometry",
-                    "HDR shade",
-                    "HDR bloom",
-                    "HDR resolve",
-                    "FXAA",
-                ],
-                (false, true, true) => &[
-                    "Frustum cull",
-                    "Directional shadow",
-                    "Local shadow",
-                    "AO geometry",
-                    "HDR shade",
-                    "HDR resolve",
-                    "FXAA",
-                ],
-                (true, false, true) => &[
-                    "Frustum cull",
-                    "Directional shadow",
-                    "Local shadow",
-                    "HDR shade",
-                    "HDR bloom",
-                    "HDR resolve",
-                    "FXAA",
-                ],
-                (false, false, true) => &[
-                    "Frustum cull",
-                    "Directional shadow",
-                    "Local shadow",
-                    "HDR shade",
-                    "HDR resolve",
-                    "FXAA",
-                ],
-                (true, true, false) => &[
-                    "Frustum cull",
-                    "Directional shadow",
-                    "AO geometry",
-                    "HDR shade",
-                    "HDR bloom",
-                    "HDR resolve",
-                    "FXAA",
-                ],
-                (false, true, false) => &[
-                    "Frustum cull",
-                    "Directional shadow",
-                    "AO geometry",
-                    "HDR shade",
-                    "HDR resolve",
-                    "FXAA",
-                ],
-                (true, false, false) => &[
-                    "Frustum cull",
-                    "Directional shadow",
-                    "HDR shade",
-                    "HDR bloom",
-                    "HDR resolve",
-                    "FXAA",
-                ],
-                (false, false, false) => &[
-                    "Frustum cull",
-                    "Directional shadow",
-                    "HDR shade",
-                    "HDR resolve",
-                    "FXAA",
-                ],
-            };
-            let solid_passes =
-                (shadow_cascades + local_shadow_faces) as usize + usize::from(ao_active);
+            let passes = raster_hdr_passes(
+                bloom_active,
+                ao_active,
+                local_shadow_faces > 0,
+                screen_edges,
+            );
+            let surface_passes = usize::from(ao_active || screen_edges);
+            let solid_passes = (shadow_cascades + local_shadow_faces) as usize + surface_passes;
             let geometry_passes = 1 + solid_passes;
-            let fullscreen_passes = 1 + usize::from(bloom_active);
+            let fullscreen_passes = 1 + usize::from(bloom_active) + usize::from(screen_edges);
             let solid_draws = frame.draws.iter().filter(|draw| {
                 draw.alpha != AlphaMode::Blend && draw.lighting_material_bindings().is_some()
             });
@@ -270,7 +267,7 @@ impl ViewportSubmission {
                 });
             let passes = &passes[usize::from(!gpu_visibility)..passes.len() - usize::from(!fxaa)];
             if let Some(shadows) = &indexed_shadow_work {
-                let camera_passes = 1 + usize::from(ao_active);
+                let camera_passes = 1 + surface_passes;
                 let shadow_draws = shadows.tiles * solid_draw_calls;
                 let camera_draws = usize::from(direct_visibility_indices != Some(0))
                     * camera_passes

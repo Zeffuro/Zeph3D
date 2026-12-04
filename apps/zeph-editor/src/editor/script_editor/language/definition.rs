@@ -49,6 +49,11 @@ impl Location {
     pub(in crate::editor::script_editor) fn byte(self, text: &str) -> Option<usize> {
         Some(Source::new(text).range(self.range)?.start)
     }
+
+    #[cfg(feature = "luau")]
+    pub(super) fn start_byte(&self, source: &Source<'_>) -> Option<usize> {
+        source.byte(self.range.start)
+    }
 }
 
 #[derive(Default)]
@@ -172,11 +177,50 @@ pub(super) fn lookup(
         .and_then(|byte| Source::new(&text).position(byte))
         .context("Invalid definition source position")?;
     open.sync(server, &uri, &text, revision, overlays)?;
+    request_locations(server, &uri, position)
+}
+
+pub(super) fn request_locations(
+    server: &mut Server,
+    uri: &Url,
+    position: super::protocol::Position,
+) -> Result<Vec<Location>> {
     let response = server.request(
         "textDocument/definition",
         json!({"textDocument": {"uri": uri.as_str()}, "position": position}),
     )?;
     Ok(locations(response))
+}
+
+#[cfg(feature = "luau")]
+pub(super) fn request_type_locations(
+    server: &mut Server,
+    uri: &Url,
+    position: super::protocol::Position,
+) -> Result<Vec<Location>> {
+    let response = server.request(
+        "textDocument/typeDefinition",
+        json!({"textDocument": {"uri": uri.as_str()}, "position": position}),
+    )?;
+    Ok(locations(response))
+}
+
+#[cfg(feature = "luau")]
+pub(super) fn request_references(
+    server: &mut Server,
+    uri: &Url,
+    position: super::protocol::Position,
+) -> Result<Vec<Location>> {
+    let response = server.request(
+        "textDocument/references",
+        json!({"textDocument": {"uri": uri.as_str()}, "position": position,
+            "context": {"includeDeclaration": true}}),
+    )?;
+    match response {
+        Value::Array(values) => Ok(values.into_iter().filter_map(Location::parse).collect()),
+        Value::Null => Ok(Vec::new()),
+        _ => anyhow::bail!("Invalid Luau reference response"),
+    }
 }
 
 fn locations(response: Value) -> Vec<Location> {

@@ -11,6 +11,7 @@ use crate::{
 use super::*;
 
 mod runtime_properties;
+mod spawned;
 
 const TICK: Duration = Duration::from_nanos(16_666_667);
 

@@ -1,0 +1,21 @@
+{
+  "id": "anisotropy-runway",
+  "title": "Grazing Texture Filtering",
+  "background": [0.010, 0.017, 0.029],
+  "material_anisotropy": 8,
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {
+        "id": "runway", "name": "Striped calibration deck",
+        "transform": { "translation": [0, -0.62, 0], "scale": [3.65, 1, 2.8] },
+        "visual": { "type": "mesh", "asset": "mesh/anisotropy-runway" }
+      },
+      {
+        "id": "marker", "name": "Far distance marker",
+        "transform": { "translation": [0, -0.14, -3.13], "scale": [0.29, 0.29, 0.29] },
+        "visual": { "type": "mesh", "asset": "mesh/beacon" }
+      }
+    ]
+  }
+}

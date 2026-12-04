@@ -57,6 +57,10 @@ pub enum EntityPropertyEdit {
     BoxTrigger3d {
         value: Box<crate::components::BoxTrigger3d>,
     },
+    #[serde(rename = "bone_trigger_3d")]
+    BoneTrigger3d {
+        value: Box<crate::components::BoneTrigger3d>,
+    },
     ComponentPresence {
         component: String,
         present: bool,

@@ -51,3 +51,10 @@ fn vs_hdr_indexed_local_shadow(
 ) -> HdrShadowVertex {
     return indexed_hdr_shadow(input, center_half_size, tint, lighting.local_shadows.matrices[indexed_hdr_face.x]);
 }
+
+@vertex
+fn vs_hdr_indexed_local_shadow_basis(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> HdrShadowVertex {
+    return indexed_hdr_basis_shadow(input, center, tint, basis, lighting.local_shadows.matrices[indexed_hdr_face.x]);
+}

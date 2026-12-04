@@ -1,0 +1,16 @@
+{
+  "id": "hybrid",
+  "title": "Hybrid Mesh and World Sprites",
+  "background": [0.013, 0.019, 0.037],
+  "projection": "isometric",
+  "geometry": {
+    "type": "hybrid",
+    "mesh": "mesh/beacon",
+    "texture": "texture/checker",
+    "spin_radians_per_second": 0.38,
+    "sprites": [
+      { "position": [-1.311, -0.615, -0.533], "size": [1.65, 1.65] },
+      { "position": [1.385, 0.328, -0.160], "size": [1.10, 1.10] }
+    ]
+  }
+}

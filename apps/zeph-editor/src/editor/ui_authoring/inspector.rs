@@ -304,19 +304,20 @@ pub(super) fn widget(
             |ui| super::progress::controls(ui, project, scene, bar, inputs),
         );
     }
-    if let Widget::ItemList {
-        rows,
-        variable,
-        selection,
-    } = &mut node.kind
-    {
+    if matches!(node.kind, Widget::ItemList { .. }) {
         sections.show(
             ui,
             "Item list",
             true,
-            &["items variable", "selected ID", "visible rows"],
+            &[
+                "items variable",
+                "selected ID",
+                "filter variable",
+                "visible rows",
+                "show item icons",
+            ],
             |ui| {
-                super::item_list::controls(ui, project, scene, rows, variable, selection, inputs);
+                super::item_list::controls(ui, project, scene, &mut node.kind, inputs);
             },
         );
     }

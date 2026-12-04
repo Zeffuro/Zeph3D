@@ -19,6 +19,7 @@ enum Action {
     Property,
     EntityUpdate,
     SceneUpdate,
+    LuauAnimationReference,
     RustUpdate,
     RustPosition,
     RustMove,
@@ -27,6 +28,12 @@ enum Action {
     RustOutline,
     RustEntityProperties,
     RustEntityReferences,
+    RustRuntimeEntities,
+    RustRuntimeProperties,
+    RustTriggerEvents,
+    RustVisualPointerEvents,
+    RustWorldSelection,
+    RustPrefabSpawn,
     RustGameplay,
     RustGameplayCatalog,
     RustUiWidgets,
@@ -116,6 +123,25 @@ impl Dialog {
                     .context("Insert fixed update")?;
                 (source.len(), insertion)
             }
+            Action::LuauAnimationReference => {
+                let offset = Language::luau_content_start(source);
+                let snippet = self.luau_snippet(source)?.replace('\n', newline);
+                let prefix = source[..offset].trim_start_matches('\u{feff}');
+                let gap = if !prefix.is_empty() && !prefix.ends_with('\n') {
+                    newline
+                } else {
+                    ""
+                };
+                let insertion = format!("{gap}{snippet}{newline}");
+                #[cfg(feature = "luau")]
+                {
+                    let mut candidate = source.to_owned();
+                    candidate.insert_str(offset, &insertion);
+                    zeph_luau::authoring::check_syntax(&candidate)
+                        .context("Insert animation state reader")?;
+                }
+                (offset, insertion)
+            }
             Action::RustUpdate
             | Action::RustPosition
             | Action::RustMove
@@ -124,14 +150,16 @@ impl Dialog {
             | Action::RustOutline
             | Action::RustEntityProperties
             | Action::RustEntityReferences
+            | Action::RustRuntimeEntities
+            | Action::RustRuntimeProperties
+            | Action::RustTriggerEvents
+            | Action::RustVisualPointerEvents
+            | Action::RustWorldSelection
+            | Action::RustPrefabSpawn
             | Action::RustGameplay
             | Action::RustGameplayCatalog
             | Action::RustUiWidgets => {
-                let (offset, snippet) = if self.action == Action::RustEntityReferences {
-                    rust_entity_reference_snippet(source)?
-                } else {
-                    (source.len(), self.rust_snippet(source)?)
-                };
+                let (offset, snippet) = self.rust_proposal(source)?;
                 let mut insertion = String::new();
                 if offset == source.len() && !source.is_empty() {
                     if !source.ends_with('\n') {
@@ -151,6 +179,16 @@ impl Dialog {
     }
 
     fn luau_snippet(&self, source: &str) -> Result<String> {
+        if self.action == Action::LuauAnimationReference {
+            ensure!(
+                !source.contains("function read_animation_state("),
+                "read_animation_state already exists."
+            );
+            return Ok(format!(
+                "local function read_animation_state(target: ZephReferencedEntity?): string?\n    if not target then return nil end\n    local animator = target:component(\"{}\")\n    return if animator then animator.state else nil\nend\n",
+                zeph_render::ANIMATION_COMPONENT_ID,
+            ));
+        }
         ensure!(
             Language::can_insert_hook(source),
             "Insert the fixed-update hook before adding executable code."
@@ -165,6 +203,70 @@ impl Dialog {
         } else {
             "type Actor = { id: number, x: number, y: number, z: number }\n\nreturn function(tick: number, actors: {Actor}): {{number}}\n    return {}\nend\n".into()
         })
+    }
+
+    fn rust_proposal(&self, source: &str) -> Result<(usize, String)> {
+        match self.action {
+            Action::RustEntityReferences => rust_entity_reference_snippet(source),
+            Action::RustRuntimeProperties => rust_runtime_extension(
+                source,
+                RUNTIME_PROPERTIES,
+                [
+                    TRIGGER_EVENTS,
+                    PREFAB_SPAWN,
+                    VISUAL_POINTER_EVENTS,
+                    WORLD_SELECTION,
+                ],
+                "Runtime entity properties",
+            ),
+            Action::RustTriggerEvents => rust_runtime_extension(
+                source,
+                TRIGGER_EVENTS,
+                [
+                    PREFAB_SPAWN,
+                    RUNTIME_PROPERTIES,
+                    VISUAL_POINTER_EVENTS,
+                    WORLD_SELECTION,
+                ],
+                "Trigger events",
+            ),
+            Action::RustVisualPointerEvents => rust_runtime_extension(
+                source,
+                VISUAL_POINTER_EVENTS,
+                [
+                    TRIGGER_EVENTS,
+                    PREFAB_SPAWN,
+                    RUNTIME_PROPERTIES,
+                    WORLD_SELECTION,
+                ],
+                "Visual pointer events",
+            ),
+            Action::RustWorldSelection => rust_runtime_extension(
+                source,
+                WORLD_SELECTION,
+                [
+                    TRIGGER_EVENTS,
+                    PREFAB_SPAWN,
+                    RUNTIME_PROPERTIES,
+                    VISUAL_POINTER_EVENTS,
+                ],
+                "World selection",
+            ),
+            Action::RustPrefabSpawn => rust_runtime_extension(
+                source,
+                PREFAB_SPAWN,
+                [
+                    TRIGGER_EVENTS,
+                    RUNTIME_PROPERTIES,
+                    VISUAL_POINTER_EVENTS,
+                    WORLD_SELECTION,
+                ],
+                "Prefab spawning",
+            ),
+            _ => self
+                .rust_snippet(source)
+                .map(|snippet| (source.len(), snippet)),
+        }
     }
 
     fn rust_snippet(&self, source: &str) -> Result<String> {
@@ -241,8 +343,12 @@ impl Dialog {
                 );
                 Ok(props.into())
             }
-            Action::RustEntityReferences => {
-                rust_entity_reference_snippet(source).map(|(_, text)| text)
+            Action::RustRuntimeEntities => {
+                ensure!(
+                    !Language::has_rust_declaration(source, "runtime_entities"),
+                    "This script already has a declaration named runtime_entities."
+                );
+                Ok(include_str!("insertion/rust_runtime_entities.rs").replace("\r\n", "\n"))
             }
             Action::RustGameplay => {
                 ensure!(
@@ -270,6 +376,116 @@ impl Dialog {
     }
 }
 
+const TRIGGER_EVENTS: &str = include_str!("insertion/rust_trigger_events.rs");
+const VISUAL_POINTER_EVENTS: &str = include_str!("insertion/rust_visual_pointer_events.rs");
+const WORLD_SELECTION: &str = include_str!("insertion/rust_world_selection.rs");
+const PREFAB_SPAWN: &str = include_str!("insertion/rust_prefab_spawn.rs");
+const RUNTIME_PROPERTIES: &str = include_str!("insertion/rust_runtime_properties.rs");
+const RUNTIME_COMPONENT_IMPORT: &str = concat!(
+    "\n    #[link(wasm_import_module = \"zeph_runtime_entities_v1\")]\n",
+    "    unsafe extern \"C\" {\n        fn has_component("
+);
+const RUNTIME_TRANSFORM_SETTERS: &str =
+    "\n    impl RuntimeEntity {\n        /// Stage local translation.";
+
+fn rust_runtime_extension(
+    source: &str,
+    extension: &str,
+    existing: [&str; 4],
+    label: &str,
+) -> Result<(usize, String)> {
+    let runtime = include_str!("insertion/rust_runtime_entities.rs").replace("\r\n", "\n");
+    let properties = RUNTIME_PROPERTIES.replace("\r\n", "\n");
+    let component_start = properties
+        .find(RUNTIME_COMPONENT_IMPORT)
+        .expect("runtime component import");
+    let transform_start = properties
+        .find(RUNTIME_TRANSFORM_SETTERS)
+        .expect("runtime transform setters");
+    let previous_properties = [
+        &properties[..transform_start],
+        &properties[..component_start],
+    ];
+    let adds_properties = extension == RUNTIME_PROPERTIES;
+    let includes_properties = existing.contains(&RUNTIME_PROPERTIES);
+    let extension = extension.replace("\r\n", "\n");
+    let prefix = runtime
+        .strip_suffix("}\n")
+        .expect("runtime entities module");
+    if !Language::has_rust_declaration(source, "runtime_entities") {
+        return Ok((source.len(), format!("{prefix}\n{extension}}}\n")));
+    }
+    let existing = existing.map(|item| item.replace("\r\n", "\n"));
+    let existing = existing.each_ref().map(String::as_str);
+    if adds_properties {
+        for previous in previous_properties {
+            if let Some(offset) = runtime_module_end(source, prefix, existing, Some(previous)) {
+                return Ok((offset, properties[previous.len()..].into()));
+            }
+        }
+    }
+    let offset = runtime_module_end(source, prefix, existing, None)
+        .or_else(|| {
+            if !includes_properties {
+                return None;
+            }
+            previous_properties.into_iter().find_map(|previous| {
+                let existing =
+                    existing.map(|part| if part == properties { previous } else { part });
+                runtime_module_end(source, prefix, existing, None)
+            })
+        })
+        .with_context(|| format!("Insert {label} with the generated runtime_entities helper."))?;
+    Ok((offset, format!("\n{extension}")))
+}
+
+fn runtime_module_end(
+    source: &str,
+    prefix: &str,
+    existing: [&str; 4],
+    required: Option<&str>,
+) -> Option<usize> {
+    let source_lf = source.replace("\r\n", "\n");
+    let parts = existing.map(|part| format!("\n{part}"));
+    let required = required.map(|part| format!("\n{part}"));
+    for (start, _) in source_lf.match_indices(prefix) {
+        let body = &source_lf[start + prefix.len()..];
+        let mut rest = body;
+        let mut parts = parts.each_ref().map(|part| Some(part.as_str()));
+        let mut required = required.as_deref();
+        let mut after_required = None;
+        loop {
+            if let Some(after) = required.and_then(|part| rest.strip_prefix(part)) {
+                required = None;
+                after_required = Some(after);
+                rest = after;
+            } else if let Some((part, after)) = parts
+                .iter_mut()
+                .find_map(|part| rest.strip_prefix((*part)?).map(|after| (part, after)))
+            {
+                *part = None;
+                rest = after;
+            } else {
+                break;
+            }
+        }
+        if required.is_some() || !rest.starts_with('}') {
+            continue;
+        }
+        let module_len = prefix.len() + (body.len() - rest.len()) + 1;
+        let module = &source_lf[start..start + module_len];
+        if let Some(offset) = generated_module_end(source, module) {
+            let tail = after_required.map_or("", |after| &after[..after.len() - rest.len()]);
+            return Some(if source[..offset].ends_with(tail) {
+                offset - tail.len()
+            } else {
+                offset - tail.replace('\n', "\r\n").len()
+            });
+        }
+    }
+    None
+}
+
 fn rust_entity_reference_snippet(source: &str) -> Result<(usize, String)> {
     let helper = include_str!("insertion/rust_entity_references.rs");
     if !Language::has_rust_declaration(source, "entities") {
@@ -280,19 +496,27 @@ fn rust_entity_reference_snippet(source: &str) -> Result<(usize, String)> {
         "\n    #[link(wasm_import_module = \"zeph_entity_refs_v1\")]\n",
         "    unsafe extern \"C\" {\n        fn resolve_native("
     );
-    let start = helper
-        .find(NATIVE_IMPORTS)
-        .expect("component field imports");
+    const TEXT_IMPORT: &str = concat!(
+        "\n    #[link(wasm_import_module = \"zeph_entity_refs_v1\")]\n",
+        "    unsafe extern \"C\" {\n        fn read_native_text("
+    );
     let end = helper.trim_end().len() - 1;
-    let legacy = format!("{}}}", &helper[..start]);
-    let offset = legacy_entity_reference_end(source, &legacy)
-        .context("This script already has a declaration named entities.")?;
-    Ok((offset, helper[start..end].into()))
+    for (marker, label) in [
+        (TEXT_IMPORT, "text import"),
+        (NATIVE_IMPORTS, "component field imports"),
+    ] {
+        let start = helper.find(marker).expect(label);
+        let previous = format!("{}}}", &helper[..start]);
+        if let Some(offset) = generated_module_end(source, &previous) {
+            return Ok((offset, helper[start..end].into()));
+        }
+    }
+    anyhow::bail!("This script already has a declaration named entities.")
 }
 
 #[cfg(feature = "wasm")]
-fn legacy_entity_reference_end(source: &str, legacy: &str) -> Option<usize> {
-    const MARKER: &str = "__zeph_existing_entities";
+fn generated_module_end(source: &str, legacy: &str) -> Option<usize> {
+    const MARKER: &str = "__zeph_existing_script_helper";
     if source.contains(MARKER) {
         return None;
     }
@@ -316,7 +540,7 @@ fn legacy_entity_reference_end(source: &str, legacy: &str) -> Option<usize> {
 }
 
 #[cfg(not(feature = "wasm"))]
-fn legacy_entity_reference_end(_: &str, _: &str) -> Option<usize> {
+fn generated_module_end(_: &str, _: &str) -> Option<usize> {
     None
 }
 
@@ -352,7 +576,7 @@ fn entity_hook(properties: &ScriptProperties) -> String {
             let kind = match field.kind {
                 PropertyKind::Toggle => "boolean",
                 PropertyKind::String => "string",
-                PropertyKind::Entity | PropertyKind::Asset => "string?",
+                PropertyKind::Entity | PropertyKind::Asset | PropertyKind::Prefab => "string?",
                 PropertyKind::Vector3 => "{ x: number, y: number, z: number }",
                 _ => "number",
             };

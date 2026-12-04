@@ -300,7 +300,10 @@ impl LightingMesh {
                 SurfaceKind::Material(index) => {
                     self.materials[index].definition.alpha_mode != AlphaMode::Blend
                 }
-                SurfaceKind::Particle | SurfaceKind::Decal(_) | SurfaceKind::MeshOutline => false,
+                SurfaceKind::Particle
+                | SurfaceKind::Trail
+                | SurfaceKind::Decal(_)
+                | SurfaceKind::MeshOutline => false,
                 SurfaceKind::Sprite(_) | SurfaceKind::EntitySprite(_) => {
                     unreachable!("HDR solid geometry has no sprite surfaces")
                 }

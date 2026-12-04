@@ -261,6 +261,101 @@ fn runtime_ui_scene_actions_travel_and_quit_without_switching_the_editor_scene()
 }
 
 #[test]
+fn shared_pause_restart_resets_the_running_scene_after_scene_travel() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let manifest = root.path().join("project.json");
+    let font = "assets/texture/shaped-ui-font.zasset";
+    fs::create_dir_all(root.path().join("assets/texture"))?;
+    fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/showcase")
+            .join(font),
+        root.path().join(font),
+    )?;
+    let geometry = json!({"type":"entities","entities":[]});
+    let button = |id, layer, text, intent, navigation| {
+        json!({
+            "id":id,"layer":layer,"text":text,"kind":{"type":"button","intent":intent},
+            "navigation":navigation
+        })
+    };
+    let target = |id| json!({"host_action":{"id":id}});
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&json!({
+            "version":1,"title":"Shared UI","default_scene":"garden",
+            "scenes":[
+                {"id":"garden","title":"Garden","background":[0,0,0],"projection":"orthographic",
+                 "geometry":geometry,"runtime_ui":{"document":"ui/shared","font":"texture/shaped-ui-font","shaped_font":true}},
+                {"id":"ridge","title":"Ridge","background":[0,0,1],"geometry":geometry}
+            ],
+            "runtime_ui_overrides":{"ui/shared":{"schema_version":3,"startup_layer":"hud",
+                "layers":[{"layer":"pause","focus":2}],"nodes":[
+                    button(1,"hud","Pause",json!("pause"),json!({})),
+                    button(2,"pause","Visit Ridge",target("scene/start/ridge"),json!({"down":3})),
+                    button(3,"pause","Restart",target("scene/restart"),json!({"down":4})),
+                    button(4,"pause","Back to Garden",target("scene/start/garden"),json!({}))
+                ]}}
+        }))?,
+    )?;
+    let play = |operation| json!({"kind":"play","command":{"operation":operation}});
+    let menu = |operation| json!({"kind":"runtime_ui","command":{"operation":operation}});
+    let down = json!({"kind":"runtime_ui","command":{"operation":"navigate","direction":"down"}});
+    let frame = json!({"kind":"inspect_play_frame"});
+    let requests = [
+        (
+            "link",
+            json!({"kind":"invoke","action":"link_runtime_ui","edit":{
+                "command":"link_runtime_ui","scene":"ridge","source_scene":"garden"
+            }}),
+        ),
+        ("save", json!({"kind":"invoke","action":"save"})),
+        ("start", play("start")),
+        ("pause transport", play("pause")),
+        ("pause garden", menu("pause")),
+        ("travel to ridge", menu("activate")),
+        (
+            "advance ridge",
+            json!({"kind":"play","command":{"operation":"advance","ticks":4}}),
+        ),
+        ("ridge before restart", frame.clone()),
+        ("pause ridge", menu("pause")),
+        ("select restart", down.clone()),
+        ("restart ridge", menu("activate")),
+        ("ridge after restart", frame.clone()),
+        ("pause ridge again", menu("pause")),
+        ("down once", down.clone()),
+        ("down twice", down),
+        ("travel to garden", menu("activate")),
+        ("garden after travel", frame),
+        ("stop", play("stop")),
+        ("return to authored scene", json!({"kind":"inspect"})),
+    ];
+    let commands = requests
+        .iter()
+        .map(|(_, action)| action.clone())
+        .collect::<Vec<_>>();
+    let responses = request_all_with_state(&manifest, Some(&root.path().join("state")), &commands)?;
+    for ((label, _), reply) in requests.iter().zip(&responses) {
+        assert!(reply.get("error").is_none(), "{label}: {reply}");
+    }
+    let result = |label| {
+        &responses[requests
+            .iter()
+            .position(|(name, _)| *name == label)
+            .unwrap()]["result"]
+    };
+    assert_eq!(result("ridge before restart")["scene"], "ridge");
+    assert_eq!(result("ridge before restart")["tick"], 4);
+    assert_eq!(result("restart ridge")["state"]["layer"], "hud");
+    assert_eq!(result("ridge after restart")["scene"], "ridge");
+    assert_eq!(result("ridge after restart")["tick"], 0);
+    assert_eq!(result("garden after travel")["scene"], "garden");
+    assert_eq!(result("return to authored scene")["scene"]["id"], "garden");
+    Ok(())
+}
+
+#[test]
 fn named_page_authoring_previews_and_runs_the_saved_page_graph() -> Result<()> {
     let root = tempfile::tempdir()?;
     let manifest = root.path().join("project.json");

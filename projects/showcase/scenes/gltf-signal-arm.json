@@ -1,0 +1,17 @@
+{
+  "id": "gltf-signal-arm",
+  "title": "Imported glTF Signal Arm",
+  "background": [0.010, 0.020, 0.036],
+  "geometry": {
+    "type": "skinned",
+    "asset": "anim/gltf-signal-arm",
+    "clip": 0,
+    "blend_to": 1,
+    "blend_weight": 0.14,
+    "markers": [
+      { "clip": 0, "time_ms": 400, "name": "arm_raised" },
+      { "clip": 0, "time_ms": 1000, "name": "signal_complete" },
+      { "clip": 1, "time_ms": 500, "name": "counter_signal" }
+    ]
+  }
+}

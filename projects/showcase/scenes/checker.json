@@ -1,0 +1,6 @@
+{
+  "id": "checker",
+  "title": "Cooked KTX2 Checker",
+  "background": [0.009, 0.014, 0.027],
+  "geometry": { "type": "textured_quad", "asset": "texture/checker" }
+}

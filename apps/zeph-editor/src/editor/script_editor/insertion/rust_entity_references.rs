@@ -219,4 +219,19 @@ pub mod entities {
             unsafe { write_native(self.0.get(), tag, x, y, z) != 0 }
         }
     }
+
+    #[link(wasm_import_module = "zeph_entity_refs_v1")]
+    unsafe extern "C" {
+        fn read_native_text(token: u32, output: *mut u8, capacity: usize) -> i32;
+    }
+
+    impl ComponentField {
+        /// Read a live text field into a buffer provided by the caller.
+        /// Returns `None` when the field is unavailable or the buffer is too small.
+        pub fn text(self, buffer: &mut [u8]) -> Option<&str> {
+            let len = unsafe { read_native_text(self.0.get(), buffer.as_mut_ptr(), buffer.len()) };
+            let len = usize::try_from(len).ok()?;
+            core::str::from_utf8(buffer.get(..len)?).ok()
+        }
+    }
 }

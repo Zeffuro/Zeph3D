@@ -2,7 +2,12 @@ use glam::{EulerRot, Mat3, Mat4, Quat};
 
 use crate::OutlineStyle;
 
+mod animation;
 pub mod references;
+pub use animation::{
+    ANIMATION_COMPONENT_ID, ANIMATION_STATE_FIELD, AnimationInputValue, AnimationInputWatch,
+    EntityAnimationProperties, MAX_ANIMATION_INPUTS,
+};
 pub use references::ReferenceFrame;
 
 pub const MAX_WORLD_COMPONENT: f32 = 1_000_000.0;

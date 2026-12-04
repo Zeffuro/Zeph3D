@@ -1,9 +1,37 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use crate::{Document, Item, Rect, Ui, WidgetId};
+use crate::{Document, Item, Layer, Rect, Ui, WidgetId};
 
 const ROW_PIXELS: f32 = 28.0;
 pub(crate) const BAR_WIDTH: f32 = 8.0;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreviewScrollState(BTreeMap<WidgetId, f32>);
+
+impl PreviewScrollState {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn retain_document(&mut self, document: &Document) {
+        if self.is_empty() {
+            return;
+        }
+        let scrollable: HashSet<_> = document
+            .nodes
+            .iter()
+            .filter(|node| node.layout.scroll_y)
+            .map(|node| node.id)
+            .collect();
+        self.0.retain(|id, _| scrollable.contains(id));
+    }
+}
+
+pub struct PreviewScrollDrag {
+    widget: WidgetId,
+    layer: Layer,
+    drag: Drag,
+}
 
 pub struct ScrollPanel {
     pub viewport: Rect,
@@ -26,6 +54,12 @@ impl ScrollPanel {
             self.offset,
             scale,
         ))
+    }
+
+    fn thumb_scroll_rate(&self, scale: f32) -> Option<(Rect, f32)> {
+        let thumb = self.thumb(scale)?;
+        let travel = self.track.size()[1] - thumb.size()[1];
+        (travel > 0.0).then(|| (thumb, self.maximum * scale / travel))
     }
 }
 
@@ -221,12 +255,11 @@ pub(crate) struct Capture {
 
 impl Ui {
     pub(super) fn capture_panel(&self, panel: usize, point: [f32; 2]) -> Capture {
-        let thumb_rate = self.scroll.view(panel).and_then(|view| {
-            let thumb = view.thumb(self.scale())?;
-            let travel = view.track.size()[1] - thumb.size()[1];
-            (view.track.contains(point) && travel > 0.0)
-                .then(|| view.maximum * self.scale() / travel)
-        });
+        let thumb_rate = self
+            .scroll
+            .view(panel)
+            .filter(|view| view.track.contains(point))
+            .and_then(|view| view.thumb_scroll_rate(self.scale()).map(|(_, rate)| rate));
         Capture {
             panel,
             drag: Drag::new(point[1]),
@@ -236,6 +269,98 @@ impl Ui {
 
     pub fn scroll_panel(&self, id: WidgetId) -> Option<ScrollPanel> {
         self.scroll.view(*self.index.ids.get(&id)?)
+    }
+
+    pub(crate) fn preview_scroll_offsets(&self) -> PreviewScrollState {
+        PreviewScrollState(
+            self.scroll
+                .panels
+                .iter()
+                .filter(|(_, panel)| panel.offset > 0.0)
+                .map(|(&index, panel)| (self.document.nodes[index].id, panel.offset))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn restore_preview_scroll_offsets(&mut self, state: &PreviewScrollState) {
+        let mut changed = false;
+        for (&index, panel) in &mut self.scroll.panels {
+            let id = self.document.nodes[index].id;
+            let offset = state.0.get(&id).copied().unwrap_or_default();
+            let offset = panel
+                .window
+                .map_or(offset, |window| offset.min(window.maximum));
+            changed |= panel.offset != offset && panel.window.is_some();
+            panel.offset = offset;
+        }
+        if changed {
+            self.reflow();
+        }
+    }
+
+    pub(crate) fn wheel_preview_panel(&mut self, panel: usize, rows: f32) {
+        self.scroll_panels(panel, rows * ROW_PIXELS * self.scale());
+    }
+
+    pub(crate) fn preview_scrollbar_at(&self, point: [f32; 2]) -> Option<usize> {
+        let panel = self.scroll_panel_at(point)?;
+        let view = self.scroll.view(panel)?;
+        view.thumb_scroll_rate(self.scale())?;
+        view.track.contains(point).then_some(panel)
+    }
+
+    pub(crate) fn preview_scrollbar_press(
+        &mut self,
+        panel: usize,
+        point: [f32; 2],
+    ) -> PreviewScrollDrag {
+        let scale = self.scale();
+        let (thumb, rate) = self
+            .scroll
+            .view(panel)
+            .and_then(|view| view.thumb_scroll_rate(scale))
+            .expect("visible scroll track");
+        let widget = self.document.nodes[panel].id;
+        if !thumb.contains(point) {
+            let delta = (point[1] - thumb.center()[1]) * rate;
+            if self.scroll.move_by(panel, delta, scale) != 0.0 {
+                self.reflow();
+            }
+        }
+        PreviewScrollDrag {
+            widget,
+            layer: self.layer(),
+            drag: Drag::new(point[1]),
+        }
+    }
+
+    pub(crate) fn preview_scrollbar_drag(
+        &mut self,
+        capture: &mut PreviewScrollDrag,
+        point: [f32; 2],
+    ) -> bool {
+        if capture.layer != self.layer() {
+            return false;
+        }
+        let Some(item) = self.item(capture.widget) else {
+            return false;
+        };
+        let panel = item.node_index;
+        let scale = self.scale();
+        let Some((_, rate)) = self
+            .scroll
+            .view(panel)
+            .filter(|view| !view.track.intersect(item.clip).is_empty())
+            .and_then(|view| view.thumb_scroll_rate(scale))
+        else {
+            return false;
+        };
+        let delta = capture.drag.motion(point[1], 0.0);
+        if delta == 0.0 || self.scroll.move_by(panel, -delta * rate, scale) == 0.0 {
+            return false;
+        }
+        self.reflow();
+        true
     }
 
     pub(crate) fn scroll_panel_at(&self, point: [f32; 2]) -> Option<usize> {
@@ -281,7 +406,7 @@ impl Ui {
         let Some(panel) = self.scroll_panel_at(point) else {
             return false;
         };
-        self.scroll_panels(panel, rows * ROW_PIXELS * self.scale());
+        self.wheel_preview_panel(panel, rows);
         true
     }
 
@@ -344,6 +469,33 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_scroll_prunes_deleted_or_retyped_panels_before_id_reuse() -> anyhow::Result<()> {
+        let mut document = Document::from_json(
+            br#"{
+               "schema_version": 1,
+               "nodes": [
+                   {"id": 1, "hidden": true, "layout": {"flow": "column", "scroll_y": true}},
+                   {"id": 2, "layout": {"flow": "column"}},
+                   {"id": 4, "layer": "settings", "layout": {"flow": "column", "scroll_y": true}}
+               ]
+            }"#,
+        )?;
+        let mut state =
+            PreviewScrollState(BTreeMap::from([(1, 12.0), (2, 18.0), (3, 25.0), (4, 65.0)]));
+        state.retain_document(&document);
+        assert_eq!(state.0, BTreeMap::from([(1, 12.0), (4, 65.0)]));
+
+        document.nodes[1].layout.scroll_y = true;
+        state.retain_document(&document);
+        assert_eq!(state.0, BTreeMap::from([(1, 12.0), (4, 65.0)]));
+        assert!(!state.is_empty());
+        document.nodes.clear();
+        state.retain_document(&document);
+        assert!(state.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn nested_wheel_bubbles_at_limit_and_thumb_drags_clamp_after_resize() -> anyhow::Result<()> {

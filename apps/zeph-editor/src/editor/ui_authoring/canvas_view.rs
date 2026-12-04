@@ -75,9 +75,11 @@ impl CanvasView {
         if self.pan_with_middle_button(ui, response) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if let Some(position) = response.hover_pos() {
-            let scroll = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y));
-            if scroll != 0.0 {
-                let multiplier = STEP.powf((scroll / 48.0).clamp(-4.0, 4.0));
+            let multiplier = ui.input_mut(|input| {
+                let scroll = std::mem::take(&mut input.smooth_scroll_delta.y);
+                input.zoom_delta() * STEP.powf((scroll / 48.0).clamp(-4.0, 4.0))
+            });
+            if multiplier != 1.0 {
                 self.zoom_at(multiplier, position - response.rect.center());
             }
         }
@@ -137,7 +139,7 @@ impl CanvasView {
             }
             if ui
                 .button("Fit")
-                .on_hover_text("Fit the whole canvas. Scroll to zoom and middle-drag to pan.")
+                .on_hover_text("Fit the whole canvas. Ctrl+wheel zooms and middle-drag pans.")
                 .clicked()
             {
                 *self = Self::default();
@@ -162,6 +164,7 @@ impl Editor {
             .map(|preview| preview.texture_id())
         else {
             self.ui_authoring.canvas_view.pan_pointer = None;
+            self.ui_authoring.abort_scroll_drag();
             self.cancel_ui_canvas_drag();
             ui.centered_and_justified(|ui| ui.weak("UI preview unavailable"));
             return;
@@ -172,15 +175,35 @@ impl Editor {
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if !workspace.is_positive() {
             self.ui_authoring.canvas_view.pan_pointer = None;
+            self.ui_authoring.abort_scroll_drag();
             self.cancel_ui_canvas_drag();
             return;
         }
-        let view = &mut self.ui_authoring.canvas_view;
-        let accepts_pointer = view.accepts_pointer(ui);
+        let accepts_pointer = self.ui_authoring.canvas_view.accepts_pointer(ui);
+        let mut canvas = self.ui_authoring.canvas_view.rect(workspace, pixels);
+        let mut consumed = false;
         if accepts_pointer && self.ui_authoring.canvas_drag.is_none() {
-            view.navigate(ui, &response);
+            if !self.preview_pending
+                || self.ui_authoring.scroll_drag.is_some()
+                || self.ui_authoring.scroll_release_pending
+            {
+                match self.interact_ui_design_scroll(ui, &response, canvas) {
+                    Ok(handled) => consumed = handled,
+                    Err(error) => {
+                        self.ui_authoring.abort_scroll_drag();
+                        self.error = Some(format!("UI Canvas: {error:#}"));
+                        consumed = true;
+                    }
+                }
+            }
+            if !consumed {
+                let view = &mut self.ui_authoring.canvas_view;
+                view.navigate(ui, &response);
+                canvas = view.rect(workspace, pixels);
+            }
+        } else {
+            self.ui_authoring.abort_scroll_drag();
         }
-        let canvas = view.rect(workspace, pixels);
         ui.scope(|ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(workspace));
             egui::Image::new((texture, canvas.size())).paint_at(ui, canvas);
@@ -198,6 +221,9 @@ impl Editor {
             self.draw_ui_guides(ui, canvas);
             if !accepts_pointer {
                 self.cancel_ui_canvas_drag();
+                return;
+            }
+            if consumed {
                 return;
             }
             if let Err(error) = self.interact_ui_canvas(ui, &response, canvas) {

@@ -1,6 +1,7 @@
 mod legacy;
 
 use std::{
+    fs,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
@@ -9,7 +10,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use tempfile::NamedTempFile;
-use zeph_asset::{Asset, AssetId, AssetKind, CookedAssetDir, SkinAsset, encode, read_file};
+use zeph_asset::{
+    Asset, AssetId, AssetKind, CookedAssetDir, RetargetClipRecipe, SkinAsset, encode, read_file,
+};
 use zeph_render::{
     EntityVisual,
     editing::{EditCommand, EntityPropertyEdit},
@@ -17,7 +20,10 @@ use zeph_render::{
 
 use super::{
     Job, JobKind, JobResult, Outcome, import,
+    index::Stamp,
     jobs::{self, JobProgress},
+    relocation::check_stamp,
+    runtime_move::lock_asset_updates,
 };
 use crate::editor::{Editor, scene_entities};
 
@@ -39,7 +45,11 @@ pub(super) struct BoundClips {
 }
 
 impl Editor {
-    pub(in crate::editor) fn start_clip_binding(&mut self, source: &str) -> Result<()> {
+    pub(in crate::editor) fn start_clip_binding(
+        &mut self,
+        source: &str,
+        recipe: Option<RetargetClipRecipe>,
+    ) -> Result<()> {
         self.ensure_editing()?;
         ensure!(
             !self.assets.is_busy(),
@@ -92,6 +102,7 @@ impl Editor {
                 target,
                 cooker.as_deref(),
                 progress,
+                recipe.as_ref(),
             )?))
         })?);
         self.assets.outcome = Outcome::Ready;
@@ -150,20 +161,20 @@ impl Editor {
         );
         *asset = id.clone();
         let root = jobs::project_root(document.root())?;
-        let relative = install(&root, &id, file)?;
+        let relative = install_and_assign(&root, &id, file, || {
+            self.apply_edit(EditCommand::SetEntityProperty {
+                scene: target.scene.clone(),
+                entities: vec![target.entity.clone()],
+                property: EntityPropertyEdit::Visual {
+                    value: Some(visual),
+                },
+            })
+        })?;
         self.assets.select_after_scan = Some(relative);
         self.assets.reveal_after_scan = true;
         if let Err(error) = self.assets.refresh() {
             self.assets.watch_warning = Some(format!("Refresh Assets: {error:#}"));
         }
-        self.apply_edit(EditCommand::SetEntityProperty {
-            scene: target.scene.clone(),
-            entities: vec![target.entity.clone()],
-            property: EntityPropertyEdit::Visual {
-                value: Some(visual),
-            },
-        })
-        .with_context(|| format!("{id} is in Assets, but could not be assigned"))?;
         self.status = format!(
             "Added {added} {} to {}. Choose a clip in the Inspector.",
             if added == 1 { "clip" } else { "clips" },
@@ -179,6 +190,7 @@ fn stage(
     target: ClipTarget,
     cooker: Option<&Path>,
     progress: &JobProgress,
+    recipe: Option<&RetargetClipRecipe>,
 ) -> Result<BoundClips> {
     let root = jobs::project_root(root)?;
     let directory = CookedAssetDir::open(&root.join("assets"))?;
@@ -248,6 +260,11 @@ fn stage(
         .arg(&output)
         .arg("--target")
         .arg(base);
+    if let Some(recipe) = recipe {
+        let mapping = scratch.path().join("mapping.json");
+        serde_json::to_writer(std::fs::File::create(&mapping)?, recipe)?;
+        command.arg("--retarget").arg(mapping);
+    }
     import::run_cooker(&mut command, scratch.path(), progress)?;
 
     let bytes = read_file(&output)?;
@@ -282,18 +299,113 @@ fn stage(
     })
 }
 
-fn install(root: &Path, id: &AssetId, file: NamedTempFile) -> Result<PathBuf> {
+fn install_and_assign(
+    root: &Path,
+    id: &AssetId,
+    file: NamedTempFile,
+    assign: impl FnOnce() -> Result<()>,
+) -> Result<PathBuf> {
     let relative = Path::new("assets").join(id.relative_path());
-    let directory = CookedAssetDir::open(&root.join("assets"))?;
+    let assets = root.join("assets");
+    let _lock = lock_asset_updates(&assets)?;
+    let directory = CookedAssetDir::open(&assets)?;
     if let Some(existing) = directory.find(id)? {
         ensure!(
             read_file(&existing)? == read_file(file.path())?,
             "An asset with the same ID already exists. Refresh and retry."
         );
-        return Ok(existing.strip_prefix(root)?.to_owned());
+        let relative = existing.strip_prefix(root)?.to_owned();
+        assign()?;
+        return Ok(relative);
     }
     import::prepare_parent(root, &relative, true)?;
-    file.persist_noclobber(root.join(&relative))
+    let output = root.join(&relative);
+    let installed = file
+        .persist_noclobber(&output)
         .with_context(|| format!("Install {id} in Assets"))?;
+    let stamp = installed.metadata().map(|metadata| Stamp::new(&metadata));
+    drop(installed);
+    if let Err(assignment) = assign() {
+        let cleanup = (|| -> Result<()> {
+            check_stamp(
+                &output,
+                stamp.context("Read the installed file's metadata")?,
+            )?;
+            fs::remove_file(&output)?;
+            Ok(())
+        })();
+        return match cleanup {
+            Ok(()) => Err(assignment),
+            Err(error) => Err(assignment).with_context(|| {
+                format!(
+                    "Could not remove the unassigned asset {} ({error:#})",
+                    output.display()
+                )
+            }),
+        };
+    }
     Ok(relative)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_binding_rejected_assignment_removes_only_new_unchanged_files() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path().canonicalize()?;
+        fs::create_dir(root.join("assets"))?;
+        let id = AssetId::parse("anim/test-binding")?;
+        let bytes = encode(&id, AssetKind::Animation, 1, &[], b"test")?;
+        let stage = || -> Result<NamedTempFile> {
+            let mut file = NamedTempFile::new_in(&root)?;
+            file.write_all(&bytes)?;
+            file.as_file().sync_all()?;
+            Ok(file)
+        };
+        let output = root.join("assets").join(id.relative_path());
+        let reject = || -> Result<()> {
+            assert_eq!(read_file(&output)?, bytes);
+            anyhow::bail!("rejected scene edit")
+        };
+        assert_eq!(
+            install_and_assign(&root, &id, stage()?, reject)
+                .unwrap_err()
+                .to_string(),
+            "rejected scene edit"
+        );
+        assert!(!output.exists());
+
+        assert_eq!(
+            install_and_assign(&root, &id, stage()?, || Ok(()))?,
+            output.strip_prefix(&root)?
+        );
+        assert!(install_and_assign(&root, &id, stage()?, reject).is_err());
+        assert_eq!(read_file(&output)?, bytes);
+        fs::remove_file(&output)?;
+
+        install_and_assign(&root, &id, stage()?, || {
+            let competing = install_and_assign(&root, &id, stage()?, || {
+                panic!("a second binding cannot use a pending asset")
+            })
+            .unwrap_err();
+            assert!(
+                competing
+                    .to_string()
+                    .contains("asset update is in progress")
+            );
+            Ok(())
+        })?;
+        fs::remove_file(&output)?;
+
+        let error = install_and_assign(&root, &id, stage()?, || {
+            fs::write(&output, b"independent edit")?;
+            anyhow::bail!("rejected scene edit")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("Could not remove"));
+        assert_eq!(fs::read(output)?, b"independent edit");
+        Ok(())
+    }
 }

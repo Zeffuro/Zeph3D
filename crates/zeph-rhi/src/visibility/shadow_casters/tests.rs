@@ -173,6 +173,7 @@ fn fixed_light_updates_tiles_when_the_receiver_moves() -> anyhow::Result<()> {
     ])?;
     let mut lighting = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: cascaded_uniforms(),
@@ -259,6 +260,7 @@ fn moving_slots_refit_the_tree_and_upload_current_casters() -> anyhow::Result<()
     let mut casters = IndexedShadowCasters::default();
     let mut frame = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -317,6 +319,7 @@ fn fresh_grouped_casters_refit_one_bound_and_rebuild_after_regrouping() -> anyho
     };
     let mut lighting = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -415,6 +418,7 @@ fn local_shadow_groups_follow_membership_and_layout_during_motion() -> anyhow::R
     ])?;
     let mut lighting = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -472,6 +476,7 @@ fn local_seed_partitions_all_resident_and_restores_empty_moving_faces() -> anyho
     )?;
     let mut lighting = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -529,6 +534,7 @@ fn inactive_slots_invalidate_live_depth_and_preserve_static_local_depth() -> any
     let view = VisibilityView::new(clip)?;
     let mut lighting = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -625,6 +631,7 @@ fn tile_revisions_follow_selection_resident_and_effect_changes() -> anyhow::Resu
     let resident = ResidentVisibilityInstances::new(instances.clone())?;
     let mut frame = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),
@@ -686,6 +693,7 @@ fn zero_sun_suspends_directional_tiles_until_lighting_or_debug_needs_them() -> a
         ResidentVisibilityInstances::new_moving_authored_groups(vec![vec![in_light, outside]])?;
     let mut frame = LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         environment: None,
         vertices: &[],
         uniforms: LightingUniforms::zeroed(),

@@ -1,0 +1,13 @@
+{
+  "id": "materials",
+  "title": "Metallic and Roughness Materials",
+  "background": [0.009, 0.014, 0.027],
+  "geometry": {
+    "type": "material_spheres",
+    "spheres": [
+      { "position": [-1.7, 0, 0], "radius": 0.74, "albedo": [0.50, 0.24, 0.06], "metallic": 0, "roughness": 0.25 },
+      { "position": [0, 0, 0], "radius": 0.74, "albedo": [0.50, 0.24, 0.06], "metallic": 1, "roughness": 0.25 },
+      { "position": [1.7, 0, 0], "radius": 0.74, "albedo": [0.50, 0.24, 0.06], "metallic": 1, "roughness": 0.65 }
+    ]
+  }
+}

@@ -45,6 +45,9 @@ impl SceneRenderer {
             .runtime
             .as_ref()
             .context("missing indexed entity world")?;
+        if let Some(decals) = &mut self.decals {
+            decals.begin_skin_frame(runtime);
+        }
         let Some(instance) = runtime.with_render_world(|world| {
             world
                 .instances()
@@ -67,16 +70,20 @@ impl SceneRenderer {
             (&mut lighting.vertices, &mut lighting.material_mesh),
             motion.as_deref_mut().map(MotionHistory::hdr_corners),
         )?;
+        if let Some(decals) = &mut self.decals {
+            draw.record_decals(
+                &avatar.asset,
+                model,
+                &mut decals.streamed_skins,
+                &lighting.material_mesh.materials,
+            );
+        }
         ensure!(
             lighting.vertices.len() <= MAX_LIGHTING_VERTICES,
             "indexed avatar and terrain exceed the lighting vertex limit"
         );
         if let Some(authored) = &mut self.authored_geometry {
-            authored.append_hdr(
-                instance.entity,
-                terrain_count..lighting.vertices.len(),
-                0..0,
-            );
+            authored.append_hdr(&instance, terrain_count..lighting.vertices.len(), 0..0);
         }
         if let Some(history) = motion {
             history.record_hdr(

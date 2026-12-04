@@ -3,18 +3,27 @@ use std::collections::HashSet;
 use anyhow::Result;
 
 use crate::{
-    EntityScene,
+    CharacterFacing, EntityScene,
     components::{LUAU_SCRIPT_ID, WASM_SCRIPT_ID},
     script_properties::split_override_key,
 };
 
 impl EntityScene {
-    pub(crate) fn changing_mesh_bases(&self) -> Result<HashSet<&str>> {
+    pub(crate) fn changing_mesh_bases<'a>(
+        &'a self,
+        script_owners: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashSet<&'a str>> {
         let mut branches = self.script_reference_targets();
         #[cfg(any(feature = "luau", feature = "wasm"))]
         if !branches.is_empty() {
             let locked = self.locked_reference_transforms()?;
             branches.retain(|id| !locked.contains(id));
+        }
+        branches.extend(script_owners);
+        if let Some(character) = &self.character
+            && character.resolved_facing() == CharacterFacing::Movement
+        {
+            branches.insert(character.actor.as_str());
         }
         if !branches.is_empty()
             || self
@@ -64,6 +73,23 @@ impl EntityScene {
 
     #[cfg(any(feature = "luau", feature = "wasm"))]
     pub(crate) fn locked_reference_transforms(&self) -> Result<HashSet<&str>> {
+        let mut locked = self.physics_owned_transforms()?;
+        for entity in &self.entities {
+            let components = &entity.components;
+            if components.active_luau().is_some()
+                || components.active_wasm().is_some()
+                || components
+                    .effective_behavior_state_machine()
+                    .is_some_and(crate::BehaviorStateMachine::owns_motion)
+            {
+                locked.insert(&entity.id);
+            }
+        }
+        Ok(locked)
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn physics_owned_transforms(&self) -> Result<HashSet<&str>> {
         let (order, parents) = self.layout()?;
         let mut locked: HashSet<_> = self
             .scene_movement_drivers()
@@ -87,17 +113,6 @@ impl EntityScene {
                 if let Some(parent) = parents[i] {
                     locked.insert(&self.entities[parent].id);
                 }
-            }
-        }
-        for entity in &self.entities {
-            let components = &entity.components;
-            if components.active_luau().is_some()
-                || components.active_wasm().is_some()
-                || components
-                    .effective_behavior_state_machine()
-                    .is_some_and(crate::BehaviorStateMachine::owns_motion)
-            {
-                locked.insert(&entity.id);
             }
         }
         Ok(locked)

@@ -1,0 +1,16 @@
+{
+  "id": "imported-gltf-materials",
+  "title": "Imported glTF Materials",
+  "background": [0.012, 0.018, 0.029],
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {
+        "id": "imported-panel",
+        "name": "Enamel, cutout and blue glass",
+        "visual": { "type": "mesh", "asset": "mesh/imported-material-panel" },
+        "transform": { "scale": [1.32, 1.32, 1.32] }
+      }
+    ]
+  }
+}

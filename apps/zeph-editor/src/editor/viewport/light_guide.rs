@@ -14,6 +14,8 @@ impl Editor {
             || self.light_guide_selection().is_some()
             || self.character_guide_selection().is_some()
             || self.selected_collider_2d().is_some()
+            || self.selected_pointer_area().is_some()
+            || self.selected_bone_trigger().is_some()
     }
 
     fn light_guide_selection(&self) -> Option<&str> {

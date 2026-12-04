@@ -210,6 +210,9 @@ impl eframe::App for EditorApp {
         }
         self.editor.sync_appearance(ctx);
         self.poll_export(ctx);
+        if !ctx.input(super::viewport::viewport_input_available) {
+            self.editor.cancel_game_camera_drag();
+        }
         if ctx.input(|input| !input.focused || input.viewport().minimized == Some(true)) {
             self.editor.cancel_inspector_gesture();
             self.editor.cancel_viewport_gesture();
@@ -457,11 +460,9 @@ impl eframe::App for EditorApp {
                 Err(error) => self.editor.error = Some(format!("Open Inspector: {error:#}")),
             }
         }
-        if Editor::take_collision_layer_settings_request(ui.ctx()) {
+        if self.editor.take_project_settings_request(ui.ctx()) {
             if let Err(error) = self.open_tool(Panel::ProjectSettings) {
-                self.editor.error = Some(format!("Open Collision Layers: {error:#}"));
-            } else {
-                self.editor.show_project_collision_layers();
+                self.editor.error = Some(format!("Open Project Settings: {error:#}"));
             }
             ui.ctx().request_repaint();
         }

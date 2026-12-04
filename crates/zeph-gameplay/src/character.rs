@@ -52,6 +52,8 @@ pub struct CameraRigConfig {
     pub target_height: f32,
     pub pitch: f32,
     pub yaw: f32,
+    #[serde(skip_serializing_if = "no_auto_orbit")]
+    pub auto_orbit_degrees_per_second: f32,
     pub collision_radius: f32,
     pub return_damping: f32,
     #[serde(skip_serializing_if = "CameraObstruction::is_pull_in")]
@@ -65,6 +67,7 @@ impl Default for CameraRigConfig {
             target_height: 1.4,
             pitch: 0.3,
             yaw: 0.0,
+            auto_orbit_degrees_per_second: 0.0,
             collision_radius: 0.25,
             return_damping: 10.0,
             obstruction: CameraObstruction::default(),
@@ -82,6 +85,10 @@ impl CameraRigConfig {
         setting("pitch", (-MAX_PITCH..=MAX_PITCH).contains(&self.pitch))?;
         setting("yaw", self.yaw.is_finite())?;
         setting(
+            "auto_orbit_degrees_per_second",
+            (-360.0..=360.0).contains(&self.auto_orbit_degrees_per_second),
+        )?;
+        setting(
             "collision_radius",
             self.collision_radius.is_finite() && self.collision_radius > 0.0,
         )?;
@@ -90,6 +97,10 @@ impl CameraRigConfig {
             self.return_damping.is_finite() && self.return_damping > 0.0,
         )
     }
+}
+
+fn no_auto_orbit(speed: &f32) -> bool {
+    *speed == 0.0
 }
 
 fn setting(field: &'static str, valid: bool) -> Result<(), CharacterError> {
@@ -214,12 +225,16 @@ impl CameraRig {
     pub fn step<E>(
         &mut self,
         feet: Vec3,
-        orbit: Vec2,
+        mut orbit: Vec2,
         dt: f32,
         cast: impl FnMut(CameraCast) -> Result<Option<f32>, E>,
     ) -> Result<(), CameraStepError<E>> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(CameraStepError::Input(CharacterError::CameraInput));
+        }
+        if self.config.auto_orbit_degrees_per_second != 0.0 {
+            let degrees = f64::from(self.config.auto_orbit_degrees_per_second) * f64::from(dt);
+            orbit.x += (degrees % 360.0).to_radians() as f32;
         }
         let return_fraction = -(-dt * self.config.return_damping).exp_m1();
         self.update(feet, orbit, return_fraction, cast)

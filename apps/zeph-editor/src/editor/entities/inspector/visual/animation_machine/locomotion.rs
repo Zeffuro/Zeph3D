@@ -91,6 +91,7 @@ pub(super) fn editable_graph(
         }
     }
     AnimationStateMachine {
+        inputs: Default::default(),
         initial: IDLE.into(),
         states,
         transitions,

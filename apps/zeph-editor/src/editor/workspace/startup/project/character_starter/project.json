@@ -49,11 +49,11 @@
               ],
               "transitions": [
                 { "from": "CROSS BOTH PADS", "to": "ACTIVATE THE BEACON",
-                  "when": { "type": "equals", "variable": "score", "value": 2 } },
+                  "when": { "type": "compare_integer", "variable": "score", "comparison": "at_least", "value": 2 } },
                 { "from": "CROSS BOTH PADS", "to": "FIND THE OTHER PICKUP",
                   "when": { "type": "equals", "variable": "score", "value": 1 } },
                 { "from": "FIND THE OTHER PICKUP", "to": "ACTIVATE THE BEACON",
-                  "when": { "type": "equals", "variable": "score", "value": 2 } }
+                  "when": { "type": "compare_integer", "variable": "score", "comparison": "at_least", "value": 2 } }
               ]
             } }]
           },
@@ -64,25 +64,47 @@
           { "id": "deck", "name": "Course deck", "transform": { "translation": [0, -0.24, -0.8], "scale": [3.3, 0.24, 4.65] }, "visual": { "type": "cube" } },
           { "id": "low-step", "name": "Practice step", "transform": { "translation": [-2.05, 0.13, -2.35], "scale": [0.58, 0.13, 0.88] }, "visual": { "type": "cube" } },
           { "id": "ramp", "name": "Practice ramp", "transform": { "translation": [2.05, 0.28, -2.35], "rotation_degrees": [16, 0, 0], "scale": [0.58, 0.11, 0.88] }, "visual": { "type": "cube" } },
-          { "id": "first-trigger", "name": "Start pad trigger", "transform": { "translation": [0, 0.51, 0.95], "scale": [1.06, 0.51, 0.54] } },
-          { "id": "second-trigger", "name": "Final pad trigger", "transform": { "translation": [0, 0.51, -1.30], "scale": [1.06, 0.51, 0.54] } },
-          { "id": "first-pad", "name": "Start pad surface", "transform": { "translation": [0, 0.013, 0.95], "scale": [1.06, 0.013, 0.54] }, "visual": { "type": "cube" } },
-          { "id": "second-pad", "name": "Final pad surface", "transform": { "translation": [0, 0.013, -1.30], "scale": [1.06, 0.013, 0.54] }, "visual": { "type": "cube" } },
+          { "id": "first-pickup-group", "name": "Start pad pickup", "transform": { "translation": [0, 0, 0.95] } },
+          { "id": "second-pickup-group", "name": "Final pad pickup", "transform": { "translation": [0, 0, -1.30] } },
+          {
+            "id": "first-trigger",
+            "name": "Start pad trigger",
+            "parent": "first-pickup-group",
+            "transform": { "translation": [0, 0.51, 0], "scale": [1.06, 0.51, 0.54] },
+            "components": [{ "type": "zeph/box-trigger-3d", "version": 1, "fields": {
+              "membership": ["world/trigger"],
+              "connections": [{ "event": "entered", "variable": "score", "action": { "type": "add_integer", "amount": 1 }, "once": true }]
+            } }]
+          },
+          {
+            "id": "second-trigger",
+            "name": "Final pad trigger",
+            "parent": "second-pickup-group",
+            "transform": { "translation": [0, 0.51, 0], "scale": [1.06, 0.51, 0.54] },
+            "components": [{ "type": "zeph/box-trigger-3d", "version": 1, "fields": {
+              "membership": ["world/trigger"],
+              "connections": [{ "event": "entered", "variable": "score", "action": { "type": "add_integer", "amount": 1 }, "once": true }]
+            } }]
+          },
+          { "id": "first-pad", "name": "Start pad surface", "parent": "first-pickup-group", "transform": { "translation": [0, 0.013, 0], "scale": [1.06, 0.013, 0.54] }, "visual": { "type": "cube" } },
+          { "id": "second-pad", "name": "Final pad surface", "parent": "second-pickup-group", "transform": { "translation": [0, 0.013, 0], "scale": [1.06, 0.013, 0.54] }, "visual": { "type": "cube" } },
           {
             "id": "first-pickup",
-            "name": "Start pad pickup",
-            "transform": { "translation": [0.67, 0.64, 0.95], "rotation_degrees": [0, 25, 0], "scale": [0.26, 0.25, 0.22] },
+            "name": "Start pickup visual",
+            "parent": "first-pickup-group",
+            "transform": { "translation": [0.67, 0.64, 0], "rotation_degrees": [0, 25, 0], "scale": [0.26, 0.25, 0.22] },
             "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "course-gold" },
             "components": [{ "type": "zeph/luau-script", "version": 1, "required": false,
-              "fields": { "source": "script/collect-pickup", "script_property/script/collect-pickup/trigger_id": { "type": "string", "value": "first-trigger" } } }]
+              "fields": { "source": "script/collect-pickup", "script_property/script/collect-pickup/trigger_id": { "type": "entity", "value": "first-trigger" } } }]
           },
           {
             "id": "second-pickup",
-            "name": "Final pad pickup",
-            "transform": { "translation": [-0.67, 0.64, -1.30], "rotation_degrees": [0, -25, 0], "scale": [0.26, 0.25, 0.22] },
+            "name": "Final pickup visual",
+            "parent": "second-pickup-group",
+            "transform": { "translation": [-0.67, 0.64, 0], "rotation_degrees": [0, -25, 0], "scale": [0.26, 0.25, 0.22] },
             "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "course-gold" },
             "components": [{ "type": "zeph/luau-script", "version": 1, "required": false,
-              "fields": { "source": "script/collect-pickup", "script_property/script/collect-pickup/trigger_id": { "type": "string", "value": "second-trigger" } } }]
+              "fields": { "source": "script/collect-pickup", "script_property/script/collect-pickup/trigger_id": { "type": "entity", "value": "second-trigger" } } }]
           },
           { "id": "start-left", "name": "Start marker left", "transform": { "translation": [-1.22, 0, 0.95] } },
           { "id": "start-right", "name": "Start marker right", "transform": { "translation": [1.22, 0, 0.95] } },
@@ -110,11 +132,7 @@
           "colliders": [
             { "entity": "deck", "membership": ["world/floor"] },
             { "entity": "low-step", "membership": ["world/floor"] },
-            { "entity": "ramp", "membership": ["world/floor"] },
-            { "entity": "first-trigger", "membership": ["world/trigger"], "trigger": true,
-              "connections": [{ "event": "entered", "variable": "score", "action": { "type": "add_integer", "amount": 1 }, "once": true }] },
-            { "entity": "second-trigger", "membership": ["world/trigger"], "trigger": true,
-              "connections": [{ "event": "entered", "variable": "score", "action": { "type": "add_integer", "amount": 1 }, "once": true }] }
+            { "entity": "ramp", "membership": ["world/floor"] }
           ],
           "checkpoints": [{ "entity": "checkpoint", "spawn": "checkpoint-spawn" }]
         },

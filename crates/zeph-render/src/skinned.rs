@@ -12,7 +12,9 @@ use zeph_rhi::MAX_VERTICES;
 
 use crate::{Geometry, Project, Scene};
 
+mod clip_sample;
 mod events;
+pub(super) use clip_sample::SkinClipSample;
 pub(super) use events::EventTrack;
 pub use events::{AnimationEvent, AnimationEventSnapshot, AnimationMarker, MAX_ANIMATION_MARKERS};
 pub use events::{EntityAnimationEventSnapshot, EntityAnimationTrackSnapshot};
@@ -67,15 +69,8 @@ impl AnimationPlayback {
         world_seconds: f64,
         pose: &mut SkinPose,
     ) -> Result<()> {
-        let time = world_seconds * f64::from(self.speed);
-        let clip_time = |index: usize| {
-            let duration = f64::from(asset.clips()[index].duration);
-            if self.looping {
-                time.rem_euclid(duration) as f32
-            } else {
-                time.min(duration) as f32
-            }
-        };
+        let clip_time =
+            |index: usize| self.clip_seconds(world_seconds, asset.clips()[index].duration);
         let first = usize::from(self.clip);
         if let Some(second) = self.blend_to.map(usize::from) {
             asset.sample_blended_pose(
@@ -87,6 +82,16 @@ impl AnimationPlayback {
             )
         } else {
             asset.sample_pose(first, clip_time(first), false, pose)
+        }
+    }
+
+    pub(crate) fn clip_seconds(self, world_seconds: f64, duration: f32) -> f32 {
+        let time = world_seconds * f64::from(self.speed);
+        let duration = f64::from(duration);
+        if self.looping {
+            time.rem_euclid(duration) as f32
+        } else {
+            time.min(duration) as f32
         }
     }
 
@@ -378,6 +383,10 @@ impl SkinSample {
 }
 
 impl SkinnedGeometry {
+    pub(super) fn sampled_vertices(&self) -> (&[MeshVertex], &[SkinTangentFrame]) {
+        (&self.deformed, &self.tangent_frames)
+    }
+
     pub fn sample(
         &mut self,
         asset: &SkinAsset,
@@ -406,12 +415,28 @@ fn sample_locomotion(
 ) -> Result<()> {
     let idle = (locomotion.idle, locomotion.idle_seconds);
     let walk = (locomotion.walk, locomotion.walk_seconds);
+    let Some(overlay) = locomotion_overlay(locomotion) else {
+        return asset.sample_blended_pose(idle, walk, locomotion.walk_weight, true, pose);
+    };
+    asset.sample_layered_pose(
+        ([idle, walk], locomotion.walk_weight),
+        (overlay.clips, overlay.blend),
+        overlay.weight,
+        pose,
+    )
+}
+
+struct LocomotionOverlay {
+    clips: [(usize, f32, bool); 2],
+    blend: f32,
+    weight: f32,
+}
+
+fn locomotion_overlay(locomotion: crate::character::LocomotionPose) -> Option<LocomotionOverlay> {
     let jump = locomotion.jump.filter(|sample| sample.weight > 0.0);
     let fall = locomotion.fall.filter(|sample| sample.weight > 0.0);
-    let (overlay, blend, weight) = match (jump, fall) {
-        (None, None) => {
-            return asset.sample_blended_pose(idle, walk, locomotion.walk_weight, true, pose);
-        }
+    let (clips, blend, weight) = match (jump, fall) {
+        (None, None) => return None,
         (Some(jump), None) => ([(jump.clip, jump.seconds, false); 2], 0.0, jump.weight),
         (None, Some(fall)) => ([(fall.clip, fall.seconds, true); 2], 0.0, fall.weight),
         (Some(jump), Some(fall)) => {
@@ -426,12 +451,11 @@ fn sample_locomotion(
             )
         }
     };
-    asset.sample_layered_pose(
-        ([idle, walk], locomotion.walk_weight),
-        (overlay, blend),
-        weight.min(1.0),
-        pose,
-    )
+    Some(LocomotionOverlay {
+        clips,
+        blend,
+        weight: weight.min(1.0),
+    })
 }
 
 #[cfg(test)]

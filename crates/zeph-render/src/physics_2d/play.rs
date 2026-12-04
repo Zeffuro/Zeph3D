@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+#[cfg(any(test, feature = "luau", feature = "wasm"))]
+use anyhow::ensure;
 use anyhow::{Context, Result};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use serde::Serialize;
@@ -7,14 +9,19 @@ use zeph_input::PlayerActions;
 use zeph_physics::{
     BodyDesc2d, BodyHandle, BodyKind, CollisionLayers, ContactKind, PhysicsWorld2d, ShapeHandle,
 };
-use zeph_scene::{EntityId, FIXED_HZ, Runtime};
+use zeph_scene::{EntityId, FIXED_HZ, Runtime, trigger_events::SceneTriggerEvent};
 
 use crate::{
-    CharacterTriggerPhase, EntityScene, behavior_machine_runtime::BehaviorMachines,
+    CharacterTriggerPhase, Entity, EntityScene, behavior_machine_runtime::BehaviorMachines,
     character::TriggerConnections, entity_scene::world_matrix,
 };
 
+#[cfg(any(test, feature = "luau", feature = "wasm"))]
+use super::validate_collider_placement;
 use super::{ColliderPlacement, movement_speed};
+
+#[cfg(test)]
+mod spawn_tests;
 
 #[derive(Debug, Serialize)]
 pub struct PhysicsSnapshot2d<'a> {
@@ -42,6 +49,16 @@ impl SensorEvent2d {
             SensorPhase2d::Exited => CharacterTriggerPhase::Exited,
         };
         (self.sensor.as_str(), phase)
+    }
+
+    fn script_event(&self, sensor: EntityId, actor: EntityId) -> SceneTriggerEvent<'_> {
+        let (trigger, phase) = self.trigger_event();
+        SceneTriggerEvent {
+            trigger,
+            phase,
+            trigger_entity: Some(sensor),
+            actor: Some(actor),
+        }
     }
 }
 
@@ -75,25 +92,126 @@ enum Motion {
     },
 }
 
+#[derive(Clone, Copy)]
+#[cfg(any(test, feature = "luau", feature = "wasm"))]
+pub(crate) struct SpawnBody2d(PreparedBody);
+
+#[cfg(any(test, feature = "luau", feature = "wasm"))]
+impl SpawnBody2d {
+    pub(crate) fn new(
+        entity: &Entity,
+        world: Mat4,
+        parent_world: Option<Mat4>,
+    ) -> Result<Option<Self>> {
+        let Some(collider) = entity.components.collider_2d() else {
+            return Ok(None);
+        };
+        validate_collider_placement(entity, false, world, collider)?;
+        ensure!(
+            movement_speed(entity).is_none(),
+            "spawned 2D character movement is unsupported"
+        );
+        Ok(PreparedBody::new(entity, world, parent_world)?.map(Self))
+    }
+
+    pub(crate) fn is_dynamic(&self) -> bool {
+        matches!(self.0.role, BodyRole::Dynamic { .. })
+    }
+
+    pub(crate) fn is_sensor(&self) -> bool {
+        matches!(self.0.role, BodyRole::Sensor)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedBody {
+    collider: ColliderPlacement,
+    local_origin: Vec3,
+    parent_inverse: Option<Mat4>,
+    role: BodyRole,
+}
+
+#[derive(Clone, Copy)]
+enum BodyRole {
+    Static,
+    Sensor,
+    Character(f32),
+    Dynamic {
+        gravity_scale: f32,
+        local_rotation: Quat,
+        turn_sign: f32,
+    },
+}
+
+impl PreparedBody {
+    fn new(entity: &Entity, world: Mat4, parent: Option<Mat4>) -> Result<Option<Self>> {
+        let Some(collider) = entity.components.collider_2d() else {
+            return Ok(None);
+        };
+        let local = entity.transform.local();
+        let role = if collider.sensor {
+            BodyRole::Sensor
+        } else if let Some(rigid) = entity.components.rigid_body_2d() {
+            let handedness = world.x_axis.truncate().cross(world.y_axis.truncate()).z;
+            BodyRole::Dynamic {
+                gravity_scale: rigid.gravity_scale,
+                local_rotation: local.rotation,
+                turn_sign: handedness.signum() * local.scale.x.signum() * local.scale.y.signum(),
+            }
+        } else if let Some(speed) = movement_speed(entity) {
+            BodyRole::Character(speed)
+        } else {
+            BodyRole::Static
+        };
+        Ok(Some(Self {
+            collider: ColliderPlacement::from_world(world, collider)?,
+            local_origin: local.translation,
+            parent_inverse: parent.map(|transform| transform.inverse()),
+            role,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct SensorEvents {
+    rows: Vec<SensorEvent2d>,
+    participants: Vec<(EntityId, EntityId)>,
+}
+
 pub(crate) struct PhysicsScene2d {
     world: PhysicsWorld2d,
     actors: Vec<Actor>,
     actor_by_body: HashMap<BodyHandle, usize>,
     actor_by_name: HashMap<String, usize>,
-    sensor_by_body: HashMap<BodyHandle, String>,
-    sensor_events: Vec<SensorEvent2d>,
+    sensor_by_body: HashMap<BodyHandle, (String, EntityId)>,
+    #[cfg(any(test, feature = "luau", feature = "wasm"))]
+    spawned: HashMap<EntityId, BodyHandle>,
+    sensor_events: SensorEvents,
+    retirement_events: SensorEvents,
     connections: TriggerConnections,
     pub(crate) has_dynamic_bodies: bool,
 }
 
 impl PhysicsScene2d {
     pub(crate) fn new(scene: &EntityScene, ids: &HashMap<EntityId, String>) -> Result<Self> {
-        let mut world = PhysicsWorld2d::new(Vec2::new(0.0, -9.81), 1.0 / FIXED_HZ as f32)?;
-        let mut actors = Vec::new();
-        let mut actor_by_body = HashMap::new();
-        let mut actor_by_name = HashMap::new();
-        let mut sensor_by_body = HashMap::new();
-        let mut has_dynamic_bodies = false;
+        let mut physics = Self {
+            world: PhysicsWorld2d::new(Vec2::new(0.0, -9.81), 1.0 / FIXED_HZ as f32)?,
+            actors: Vec::new(),
+            actor_by_body: HashMap::new(),
+            actor_by_name: HashMap::new(),
+            sensor_by_body: HashMap::new(),
+            #[cfg(any(test, feature = "luau", feature = "wasm"))]
+            spawned: HashMap::new(),
+            sensor_events: SensorEvents::default(),
+            retirement_events: SensorEvents::default(),
+            has_dynamic_bodies: false,
+            connections: TriggerConnections::new(
+                scene
+                    .sensor_connections
+                    .iter()
+                    .map(|(sensor, connections)| (sensor.as_str(), connections.as_slice())),
+            ),
+        };
         let by_name: HashMap<_, _> = ids.iter().map(|(&id, name)| (name.as_str(), id)).collect();
         let (order, parents) = scene.layout()?;
         let mut worlds = vec![Mat4::IDENTITY; scene.entities.len()];
@@ -101,90 +219,165 @@ impl PhysicsScene2d {
             let entity = &scene.entities[index];
             let parent = parents[index].map(|p| worlds[p]);
             worlds[index] = world_matrix(entity, parent)?;
-            let Some(collider) = entity.components.collider_2d() else {
+            let Some(prepared) = PreparedBody::new(entity, worlds[index], parent)? else {
                 continue;
             };
-            let placement = ColliderPlacement::from_world(worlds[index], collider)?;
-            let mover = movement_speed(entity);
-            let rigid = entity.components.rigid_body_2d();
-            let body = world.insert_body(BodyDesc2d {
-                kind: if rigid.is_some() {
-                    BodyKind::Dynamic
-                } else if mover.is_some() {
-                    BodyKind::Kinematic
-                } else {
-                    BodyKind::Static
-                },
-                position: placement.position,
-                rotation: placement.rotation,
-                ..Default::default()
-            })?;
-            let shape = world.insert_shape_at(
-                body,
-                placement.shape,
-                CollisionLayers::ALL,
-                placement.offset,
-                collider.sensor,
-            )?;
-            if collider.sensor {
-                sensor_by_body.insert(body, entity.id.clone());
-            } else {
-                let local = entity.transform.local();
-                let motion = if let Some(rigid) = rigid {
-                    world.set_gravity_scale(body, rigid.gravity_scale)?;
-                    has_dynamic_bodies = true;
-                    let basis = worlds[index];
-                    let handedness = basis.x_axis.truncate().cross(basis.y_axis.truncate()).z;
-                    Motion::Dynamic {
-                        initial_angle: placement.rotation,
-                        local_rotation: local.rotation,
-                        turn_sign: handedness.signum()
-                            * local.scale.x.signum()
-                            * local.scale.y.signum(),
-                    }
-                } else if let Some(speed) = mover {
-                    Motion::Character { shape, speed }
-                } else {
-                    continue;
-                };
-                actor_by_body.insert(body, actors.len());
-                actor_by_name.insert(entity.id.clone(), actors.len());
-                actors.push(Actor {
-                    name: entity.id.clone(),
-                    entity: *by_name
-                        .get(entity.id.as_str())
-                        .context("missing 2D runtime entity")?,
-                    body,
-                    motion,
-                    resolved_speed: 0.0,
-                    origin: placement.position,
-                    local_origin: local.translation,
-                    parent_inverse: parent.unwrap_or(Mat4::IDENTITY).inverse(),
-                });
-            }
+            let id = *by_name
+                .get(entity.id.as_str())
+                .context("missing 2D collision entity")?;
+            physics.add_body(id, entity.id.clone(), Vec3::ZERO, prepared)?;
         }
-        for actor in &actors {
+        for actor in &physics.actors {
             if let Motion::Character { shape, .. } = actor.motion {
-                world
+                physics
+                    .world
                     .move_character(actor.body, shape, Vec2::ZERO)
                     .with_context(|| format!("2D character {:?} spawn", actor.name))?;
             }
         }
-        Ok(Self {
-            world,
-            actors,
-            actor_by_body,
-            actor_by_name,
-            sensor_by_body,
-            sensor_events: Vec::new(),
-            has_dynamic_bodies,
-            connections: TriggerConnections::new(
-                scene
-                    .sensor_connections
-                    .iter()
-                    .map(|(sensor, connections)| (sensor.as_str(), connections.as_slice())),
-            ),
-        })
+        Ok(physics)
+    }
+
+    fn add_body(
+        &mut self,
+        entity: EntityId,
+        name: String,
+        translation: Vec3,
+        prepared: PreparedBody,
+    ) -> Result<BodyHandle> {
+        let placement = prepared.collider;
+        let position = placement.position + translation.truncate();
+        let body = self.world.insert_body(BodyDesc2d {
+            kind: match prepared.role {
+                BodyRole::Dynamic { .. } => BodyKind::Dynamic,
+                BodyRole::Character(_) => BodyKind::Kinematic,
+                BodyRole::Static | BodyRole::Sensor => BodyKind::Static,
+            },
+            position,
+            rotation: placement.rotation,
+            ..Default::default()
+        })?;
+        let shape = self
+            .world
+            .insert_shape_at(
+                body,
+                placement.shape,
+                CollisionLayers::ALL,
+                placement.offset,
+                matches!(prepared.role, BodyRole::Sensor),
+            )
+            .and_then(|shape| {
+                if let BodyRole::Dynamic { gravity_scale, .. } = prepared.role {
+                    self.world.set_gravity_scale(body, gravity_scale)?;
+                }
+                Ok(shape)
+            });
+        let shape = match shape {
+            Ok(shape) => shape,
+            Err(error) => {
+                self.world.remove_body(body).expect("just inserted 2D body");
+                return Err(error.into());
+            }
+        };
+        let motion = match prepared.role {
+            BodyRole::Static => return Ok(body),
+            BodyRole::Sensor => {
+                self.sensor_by_body.insert(body, (name, entity));
+                return Ok(body);
+            }
+            BodyRole::Character(speed) => Motion::Character { shape, speed },
+            BodyRole::Dynamic {
+                local_rotation,
+                turn_sign,
+                ..
+            } => {
+                self.has_dynamic_bodies = true;
+                Motion::Dynamic {
+                    initial_angle: placement.rotation,
+                    local_rotation,
+                    turn_sign,
+                }
+            }
+        };
+        self.actor_by_body.insert(body, self.actors.len());
+        self.actor_by_name.insert(name.clone(), self.actors.len());
+        let local_origin = if prepared.parent_inverse.is_none() {
+            prepared.local_origin + translation
+        } else {
+            prepared.local_origin
+        };
+        self.actors.push(Actor {
+            name,
+            entity,
+            body,
+            motion,
+            resolved_speed: 0.0,
+            origin: position,
+            local_origin,
+            parent_inverse: prepared.parent_inverse.unwrap_or(Mat4::IDENTITY),
+        });
+        Ok(body)
+    }
+
+    #[cfg(any(test, feature = "luau", feature = "wasm"))]
+    pub(crate) fn register_spawned(
+        &mut self,
+        bodies: impl IntoIterator<Item = (EntityId, String, Vec3, SpawnBody2d)>,
+    ) -> Result<()> {
+        let mut inserted = Vec::new();
+        let result = bodies
+            .into_iter()
+            .try_for_each(|(entity, name, translation, prepared)| {
+                ensure!(
+                    !self.spawned.contains_key(&entity) && !self.actor_by_name.contains_key(&name),
+                    "duplicate spawned 2D collision entity {name:?}"
+                );
+                let body = self.add_body(entity, name, translation, prepared.0)?;
+                self.spawned.insert(entity, body);
+                inserted.push(entity);
+                Ok(())
+            });
+        if result.is_err() {
+            self.retire_spawned(&inserted)
+                .expect("just registered spawned 2D bodies");
+        }
+        result
+    }
+
+    #[cfg(any(test, feature = "luau", feature = "wasm"))]
+    pub(crate) fn retire_spawned(&mut self, entities: &[EntityId]) -> Result<()> {
+        let mut removed_actor = false;
+        let result = entities.iter().try_for_each(|entity| {
+            let Some(&body) = self.spawned.get(entity) else {
+                return Ok(());
+            };
+            self.world.remove_body(body)?;
+            // Rapier's stopped edges still need both names before their entries are removed.
+            self.drain_sensor_events(true);
+            self.spawned.remove(entity);
+            self.sensor_by_body.remove(&body);
+            if let Some(index) = self.actor_by_body.remove(&body) {
+                self.actor_by_name.remove(&self.actors[index].name);
+                removed_actor = true;
+            }
+            Ok(())
+        });
+        if removed_actor {
+            self.actors
+                .retain(|actor| self.actor_by_body.contains_key(&actor.body));
+            for (index, actor) in self.actors.iter().enumerate() {
+                self.actor_by_body.insert(actor.body, index);
+                *self
+                    .actor_by_name
+                    .get_mut(&actor.name)
+                    .expect("live 2D actor") = index;
+            }
+            self.has_dynamic_bodies = self
+                .actors
+                .iter()
+                .any(|actor| matches!(actor.motion, Motion::Dynamic { .. }));
+        }
+        result
     }
 
     pub(crate) fn has_movement(&self) -> bool {
@@ -195,6 +388,14 @@ impl PhysicsScene2d {
         self.actor_by_name
             .get(name)
             .map(|&index| self.actors[index].resolved_speed)
+    }
+
+    pub(crate) fn has_sensors(&self) -> bool {
+        !self.sensor_by_body.is_empty()
+    }
+
+    pub(crate) fn has_triggers(&self) -> bool {
+        self.has_sensors() && self.has_movement()
     }
 
     pub(crate) fn step(&mut self, actions: &PlayerActions, runtime: &mut Runtime) -> Result<()> {
@@ -251,10 +452,38 @@ impl PhysicsScene2d {
                 _ => {}
             }
         }
-        self.sensor_events.clear();
+        self.sensor_events.rows.clear();
+        self.sensor_events.participants.clear();
+        std::mem::swap(&mut self.sensor_events, &mut self.retirement_events);
+        self.drain_sensor_events(false);
+        self.connections.dispatch(
+            self.sensor_events
+                .rows
+                .iter()
+                .map(SensorEvent2d::trigger_event),
+            runtime,
+        )?;
+        if !self.sensor_events.rows.is_empty() {
+            runtime.publish_runtime_trigger_events(
+                self.sensor_events
+                    .rows
+                    .iter()
+                    .zip(&self.sensor_events.participants)
+                    .map(|(event, &(sensor, actor))| event.script_event(sensor, actor)),
+            );
+        }
+        Ok(())
+    }
+
+    fn drain_sensor_events(&mut self, retiring: bool) {
+        let events = if retiring {
+            &mut self.retirement_events
+        } else {
+            &mut self.sensor_events
+        };
         for event in self.world.drain_contact_events() {
             let [first, second] = event.bodies;
-            if let Some((sensor, &actor)) = self
+            if let Some(((sensor, sensor_entity), &actor)) = self
                 .sensor_by_body
                 .get(&first)
                 .zip(self.actor_by_body.get(&second))
@@ -264,7 +493,7 @@ impl PhysicsScene2d {
                         .zip(self.actor_by_body.get(&first))
                 })
             {
-                self.sensor_events.push(SensorEvent2d {
+                events.rows.push(SensorEvent2d {
                     sensor: sensor.clone(),
                     body: self.actors[actor].name.clone(),
                     phase: match event.kind {
@@ -272,29 +501,18 @@ impl PhysicsScene2d {
                         ContactKind::Stopped => SensorPhase2d::Exited,
                     },
                 });
+                events
+                    .participants
+                    .push((*sensor_entity, self.actors[actor].entity));
             }
         }
-        self.connections.dispatch(
-            self.sensor_events.iter().map(SensorEvent2d::trigger_event),
-            runtime,
-        )?;
-        #[cfg(feature = "luau")]
-        if !self.sensor_events.is_empty() {
-            runtime.publish_script_trigger_events(self.sensor_events.iter().map(|event| {
-                (
-                    event.sensor.as_str(),
-                    match event.phase {
-                        SensorPhase2d::Entered => "entered",
-                        SensorPhase2d::Exited => "exited",
-                    },
-                )
-            }));
-        }
-        Ok(())
     }
 
     pub(crate) fn trigger_events(&self) -> impl Iterator<Item = (&str, CharacterTriggerPhase)> {
-        self.sensor_events.iter().map(SensorEvent2d::trigger_event)
+        self.sensor_events
+            .rows
+            .iter()
+            .map(SensorEvent2d::trigger_event)
     }
 
     pub(crate) fn snapshot(&self) -> PhysicsSnapshot2d<'_> {
@@ -309,7 +527,7 @@ impl PhysicsScene2d {
                     })
                 })
                 .collect(),
-            sensor_events: &self.sensor_events,
+            sensor_events: &self.sensor_events.rows,
         }
     }
 }

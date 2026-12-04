@@ -264,9 +264,9 @@ impl Lighting {
         device: &wgpu::Device,
         cascaded: bool,
     ) -> Result<()> {
-        let local = self.local_shadows.as_mut().expect("local shadow atlas");
-        let group = &mut local.shade_groups[usize::from(cascaded)];
-        if group.is_none() {
+        let local = self.local_shadows.as_ref().expect("local shadow atlas");
+        let slot = usize::from(cascaded);
+        if local.shade_groups[slot].is_none() {
             let directional = if cascaded {
                 &self
                     .shadow_atlas
@@ -276,21 +276,18 @@ impl Lighting {
             } else {
                 &self.shadow_map
             };
-            *group = Some(gpu_errors(
-                device,
-                "binding wgpu local shadow atlas",
-                || {
-                    shade_textures(
-                        device,
-                        &self.shade_layout,
-                        [directional, &local.view],
-                        &self.environment,
-                        &self.environment_sampler,
-                        &self.environment_brdf,
-                        self.ray_shadows.as_ref().map(|shadows| &shadows.mask),
-                    )
-                },
-            )?);
+            let group = gpu_errors(device, "binding wgpu local shadow atlas", || {
+                shade_textures(
+                    device,
+                    &self.shade_layout,
+                    [directional, &local.view],
+                    [&self.environment, &self.environment_brdf],
+                    &self.environment_sampler,
+                    self.ray_mask(),
+                    self.disabled_material_decals(),
+                )
+            })?;
+            self.local_shadows.as_mut().unwrap().shade_groups[slot] = Some(group);
         }
         Ok(())
     }

@@ -10,6 +10,7 @@ mod logic;
 pub mod navigation;
 mod outline;
 pub mod properties;
+pub mod runtime_entities;
 pub mod script_properties;
 mod ui_widgets;
 mod values;

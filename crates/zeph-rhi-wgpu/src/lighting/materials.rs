@@ -112,7 +112,7 @@ impl MaterialPipelines {
         shade_layouts: [Option<&wgpu::BindGroupLayout>; 4],
         cascaded: bool,
         local_shadows: bool,
-        (samples, coverage, ao, radiance): (u32, bool, AoShade, bool),
+        (samples, coverage, ao, uses_surface, radiance): (u32, bool, AoShade, bool, bool),
     ) -> Result<()> {
         let [scene, _, _, materials] = shade_layouts;
         let geometry_layouts = [scene, None, None, materials];
@@ -150,10 +150,10 @@ impl MaterialPipelines {
                 )?);
             }
         }
-        if ao.enabled() && self.surface.is_none() {
+        if uses_surface && self.surface.is_none() {
             self.surface = Some(gpu_errors(
                 device,
-                "creating wgpu HDR material AO fill",
+                "creating wgpu HDR material surface fill",
                 || {
                     create(
                         "vs_hdr_material",

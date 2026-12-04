@@ -1,0 +1,21 @@
+{
+  "id": "directional-shadow-cascades",
+  "title": "Directional Shadow Cascades",
+  "background": [0.025, 0.038, 0.059],
+  "projection": "perspective",
+  "geometry": {
+    "type": "hdr_lighting",
+    "asset": "mesh/beacon",
+    "exposure_ev": -0.75,
+    "environment": "studio",
+    "sun_intensity": 2.8,
+    "shadow_cascades": { "split_depth": 10.5, "blend_width": 2.5, "far_depth": 25.0 },
+    "boxes": [
+      { "min": [-3.35, -1.25, -14.80], "max": [3.35, -1.05, -2.40], "color": [0.28, 0.34, 0.39] },
+      { "min": [-2.30, -1.05, -4.15], "max": [-1.60, 0.18, -3.45], "color": [0.55, 0.28, 0.15] },
+      { "min": [1.50, -1.05, -6.75], "max": [2.26, 0.48, -5.99], "color": [0.35, 0.53, 0.63] },
+      { "min": [-0.86, -1.05, -9.60], "max": [-0.10, 0.78, -8.84], "color": [0.50, 0.64, 0.56] },
+      { "min": [1.32, -1.05, -12.56], "max": [2.08, 0.70, -11.80], "color": [0.55, 0.38, 0.26] }
+    ]
+  }
+}

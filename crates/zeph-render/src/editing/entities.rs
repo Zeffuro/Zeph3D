@@ -161,6 +161,13 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
                             draft.prefab_member(&entity).is_none(),
                             "Detach the prefab before reparenting a linked entity"
                         );
+                        ensure!(
+                            draft.entities[index]
+                                .components
+                                .bone_trigger_3d()
+                                .is_none_or(|trigger| trigger.joint.is_none()),
+                            "Use Keep Local to reparent a configured Bone Trigger 3D, or clear its Joint first"
+                        );
                         draft.reparent_keep_world(index, parent).with_context(|| {
                             format!("Cannot keep the world transform when reparenting {entity:?}")
                         })?;
@@ -324,6 +331,9 @@ fn set_property(
             EntityPropertyEdit::BoxTrigger3d { value } => {
                 entity.components.set_box_trigger_3d(value)?;
             }
+            EntityPropertyEdit::BoneTrigger3d { value } => {
+                entity.components.set_bone_trigger_3d(value)?;
+            }
             EntityPropertyEdit::ComponentPresence { component, present } => {
                 entity.components.set_present(component, *present)?;
                 if entity.components.collider_2d().is_none() {
@@ -447,11 +457,12 @@ fn replace_with_pending(
 ) -> Result<Change> {
     snapshot.resolve_behavior_graphs(project.behavior_graphs())?;
     snapshot.validate()?;
+    crate::script_properties::validate_prefab_references(&snapshot.entities, &project.prefabs)?;
     pending.prepare_meshes(project, snapshot.mesh_ids())?;
     pending.prepare_skins(project, snapshot.skin_ids())?;
     pending.prepare_decals(
         project,
-        snapshot.entities.iter().filter_map(Entity::decal_texture),
+        snapshot.entities.iter().flat_map(Entity::decal_textures),
     )?;
     pending.prepare_sprites(project, snapshot.sprite_texture_ids())?;
     pending.prepare_terrain_textures(

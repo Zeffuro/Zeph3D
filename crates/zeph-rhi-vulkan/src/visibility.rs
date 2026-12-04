@@ -1,9 +1,10 @@
+mod basis;
 mod draw;
 mod upload;
 
 use std::{mem::offset_of, rc::Rc};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ash::vk;
 use zeph_rhi::{
     AlphaMode, AntiAliasing, BufferUpdate, Frame, FullShadowBuffer, INDEXED_SHADOW_TILES,
@@ -22,6 +23,7 @@ use crate::{
     pipeline::{Blend, Graphics, Pipeline},
 };
 
+use basis::{BasisBuffer, BasisVertex};
 pub(crate) use draw::IndexedDraw;
 use upload::MeshBuffer;
 
@@ -66,9 +68,9 @@ pub(crate) fn material_pipeline(
     layouts: &[vk::DescriptorSetLayout],
     alpha: AlphaMode,
     weighted: bool,
+    basis: bool,
 ) -> Result<Pipeline> {
-    let bindings = material_bindings();
-    let attributes = material_attributes();
+    let input = IndexedMaterialInput::new();
     let (fragment, blend) = match alpha {
         AlphaMode::Opaque => (c"fs_indexed_material", Blend::Replace),
         AlphaMode::Mask => (c"fs_indexed_mask", Blend::Replace),
@@ -82,11 +84,13 @@ pub(crate) fn material_pipeline(
         layouts,
         Graphics {
             shader: include_bytes!(concat!(env!("OUT_DIR"), "/visibility_material.spv")),
-            vertex: c"vs_indexed_material",
+            vertex: if basis {
+                c"vs_indexed_material_basis"
+            } else {
+                c"vs_indexed_material"
+            },
             fragment: Some(fragment),
-            input: vk::PipelineVertexInputStateCreateInfo::default()
-                .vertex_binding_descriptions(&bindings)
-                .vertex_attribute_descriptions(&attributes),
+            input: input.layout(basis),
             colors: if weighted {
                 &ACCUMULATION_FORMATS
             } else {
@@ -102,11 +106,45 @@ pub(crate) fn material_pipeline(
     )
 }
 
-pub(crate) fn material_bindings() -> [vk::VertexInputBindingDescription; 2] {
-    bindings::<VisibilityMaterialVertex>()
+pub(crate) struct IndexedMaterialInput {
+    bindings: [vk::VertexInputBindingDescription; 3],
+    attributes: [vk::VertexInputAttributeDescription; 14],
 }
 
-pub(crate) fn material_attributes() -> [vk::VertexInputAttributeDescription; 11] {
+impl IndexedMaterialInput {
+    pub(crate) fn new() -> Self {
+        let [mesh, instances] = bindings::<VisibilityMaterialVertex>();
+        let bindings = [
+            mesh,
+            instances,
+            vk::VertexInputBindingDescription::default()
+                .binding(2)
+                .stride(size_of::<BasisVertex>() as u32)
+                .input_rate(vk::VertexInputRate::INSTANCE),
+        ];
+        let mut attributes = [vk::VertexInputAttributeDescription::default(); 14];
+        attributes[..11].copy_from_slice(&material_attributes());
+        for (column, attribute) in attributes[11..].iter_mut().enumerate() {
+            *attribute = vk::VertexInputAttributeDescription::default()
+                .binding(2)
+                .location(11 + column as u32)
+                .format(vk::Format::R32G32B32A32_SFLOAT)
+                .offset((column * size_of::<[f32; 4]>()) as u32);
+        }
+        Self {
+            bindings,
+            attributes,
+        }
+    }
+
+    pub(crate) fn layout(&self, basis: bool) -> vk::PipelineVertexInputStateCreateInfo<'_> {
+        vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&self.bindings[..2 + usize::from(basis)])
+            .vertex_attribute_descriptions(&self.attributes[..if basis { 14 } else { 11 }])
+    }
+}
+
+fn material_attributes() -> [vk::VertexInputAttributeDescription; 11] {
     let attribute =
         vk::VertexInputAttributeDescription::default().format(vk::Format::R32G32B32A32_SFLOAT);
     let [center, tint] = instance_attributes(9);
@@ -173,26 +211,33 @@ fn instance_attributes(location: u32) -> [vk::VertexInputAttributeDescription; 2
 #[derive(Default)]
 pub(crate) struct IndexedVisibility {
     compact: Vec<VisibilityInstance>,
+    basis_vertices: Vec<BasisVertex>,
     lod_slots: Vec<u32>,
     lod_bins: VisibilityLodBins,
     tiers: Option<VisibilityLodRanges>,
     groups: Option<VisibilityGroupRanges>,
     lod_view: Option<VisibilityLodView>,
     instances: Option<MappedHostBuffer>,
+    camera_bases: BasisBuffer,
     mesh: Option<MeshBuffer>,
     prepared: Option<(ResidentVisibilityInstances, VisibilityView)>,
     has_solid: bool,
     blend: IndexedBlend,
     blend_instances: Option<(u64, HostBuffer)>,
+    blend_bases: BasisBuffer,
     shadow_casters: IndexedShadowCasters,
     shadow_tiles: [Option<(u64, HostBuffer)>; INDEXED_SHADOW_TILES],
+    shadow_tile_bases: [BasisBuffer; INDEXED_SHADOW_TILES],
     static_shadow_tiles: [Option<HostBuffer>; MAX_LOCAL_SHADOW_FACES],
+    static_shadow_bases: [BasisBuffer; MAX_LOCAL_SHADOW_FACES],
     shadow_resident: Option<(ResidentVisibilityInstances, HostBuffer)>,
+    shadow_resident_bases: BasisBuffer,
 }
 
 impl IndexedVisibility {
     pub fn release_static_shadow_tiles(&mut self) {
         self.static_shadow_tiles = Default::default();
+        self.static_shadow_bases = Default::default();
     }
 
     pub fn record_mesh_upload(&self, device: &ash::Device, cmd: vk::CommandBuffer) {
@@ -202,7 +247,7 @@ impl IndexedVisibility {
     }
 
     pub fn take_mesh_staging(&mut self) -> Option<HostBuffer> {
-        self.mesh.as_mut()?.staging.take()
+        self.mesh.as_mut()?.take_staging()
     }
 
     pub fn prepare(
@@ -217,6 +262,15 @@ impl IndexedVisibility {
             .visibility
             .context("missing Vulkan visibility batch")?;
         let mesh = batch.mesh().context("missing indexed visibility mesh")?;
+        if batch
+            .resident_instances()
+            .is_some_and(|instances| !instances.bases().is_empty())
+        {
+            ensure!(
+                !frame.draws.is_empty(),
+                "Vulkan indexed instance bases require material rendering"
+            );
+        }
         self.blend.prepare_for(frame, transparency)?;
         let blend = self.prepare_blend(gpu, mesh)?;
         self.has_solid = frame.draws.is_empty()
@@ -280,18 +334,18 @@ impl IndexedVisibility {
         self.lod_view = batch.lod_view();
         self.tiers = None;
         self.groups = None;
-        let instances = batch.instances();
         let visible_ids = self.blend.visible_ids();
         self.compact
-            .try_reserve(visible_ids.map_or(instances.len(), <[u32]>::len))
+            .try_reserve(visible_ids.map_or(batch.instance_count(), <[u32]>::len))
             .context("allocate Vulkan visible instances")?;
-        if self.lod_view.is_some() {
+        let basis_slots = if self.lod_view.is_some() {
             self.tiers = Some(self.lod_bins.partition(
                 *batch,
                 visible_ids,
                 &mut self.compact,
                 &mut self.lod_slots,
             ));
+            self.lod_slots.as_slice()
         } else if !resident.group_ends().is_empty() {
             let ids = if let Some(ids) = visible_ids {
                 ids
@@ -301,26 +355,27 @@ impl IndexedVisibility {
             };
             self.groups = resident.group_ranges(Some(ids));
             self.compact
-                .extend(ids.iter().map(|&id| instances[id as usize]));
+                .extend(ids.iter().map(|&id| *batch.instance(id as usize)));
+            ids
         } else if let Some(ids) = visible_ids {
             self.compact
-                .extend(ids.iter().map(|&id| instances[id as usize]));
+                .extend(ids.iter().map(|&id| *batch.instance(id as usize)));
+            ids
         } else {
             self.compact.extend(
-                instances
+                resident
                     .iter()
                     .copied()
                     .filter(|instance| batch.view.contains(instance)),
             );
-        }
+            &[]
+        };
         if self.compact.is_empty() {
             self.prepared = Some((resident.clone(), batch.view));
             return Ok(false);
         }
 
-        if !same_mesh {
-            self.mesh = Some(MeshBuffer::new(gpu.clone(), mesh)?);
-        }
+        MeshBuffer::prepare(&mut self.mesh, gpu, mesh)?;
         if self.instances.is_none() {
             let buffer = HostBuffer::new(
                 gpu.clone(),
@@ -334,6 +389,12 @@ impl IndexedVisibility {
             .as_mut()
             .expect("visibility instance buffer was allocated")
             .write(bytemuck::cast_slice(&self.compact))?;
+        self.camera_bases.prepare_resident(
+            gpu,
+            resident,
+            Some(basis_slots),
+            &mut self.basis_vertices,
+        )?;
         self.prepared = Some((resident.clone(), batch.view));
         Ok(true)
     }
@@ -342,13 +403,7 @@ impl IndexedVisibility {
         if self.blend.runs().is_empty() {
             return Ok(BufferUpdate::None);
         }
-        if !self
-            .mesh
-            .as_ref()
-            .is_some_and(|cached| cached.source.same_allocation(mesh))
-        {
-            self.mesh = Some(MeshBuffer::new(gpu.clone(), mesh)?);
-        }
+        MeshBuffer::prepare(&mut self.mesh, gpu, mesh)?;
         let revision = self.blend.revision();
         if self
             .blend_instances
@@ -371,6 +426,7 @@ impl IndexedVisibility {
             )?,
         };
         buffer.write(&[bytes])?;
+        self.blend_bases.prepare(gpu, self.blend.basis_vertices())?;
         self.blend_instances = Some((revision, buffer));
         Ok(BufferUpdate::Upload)
     }
@@ -422,6 +478,12 @@ impl IndexedVisibility {
                 upload.take().map(|(_, buffer)| buffer),
                 tile.instances,
             )?;
+            self.shadow_tile_bases[index].prepare_resident(
+                gpu,
+                resident,
+                tile.source_slots,
+                &mut self.basis_vertices,
+            )?;
             *upload = Some((tile.revision, buffer));
             inputs.record_compact(index, true);
         }
@@ -435,6 +497,12 @@ impl IndexedVisibility {
                     continue;
                 };
                 *upload = Some(write_shadow_instances(gpu, upload.take(), tile.instances)?);
+                self.static_shadow_bases[face].prepare_resident(
+                    gpu,
+                    resident,
+                    tile.source_slots,
+                    &mut self.basis_vertices,
+                )?;
                 inputs.record_compact(2 + face, true);
                 has_casters = true;
             }
@@ -442,13 +510,7 @@ impl IndexedVisibility {
         if !has_casters {
             return Ok(inputs);
         }
-        if !self
-            .mesh
-            .as_ref()
-            .is_some_and(|cached| cached.source.same_allocation(mesh))
-        {
-            self.mesh = Some(MeshBuffer::new(gpu.clone(), mesh)?);
-        }
+        MeshBuffer::prepare(&mut self.mesh, gpu, mesh)?;
         if !inputs.uses_full() {
             return Ok(inputs);
         }
@@ -467,6 +529,12 @@ impl IndexedVisibility {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             )?;
             buffer.write(&[bytes])?;
+            self.shadow_resident_bases.prepare_resident(
+                gpu,
+                resident,
+                None,
+                &mut self.basis_vertices,
+            )?;
             self.shadow_resident = Some((resident.clone(), buffer));
             FullShadowBuffer::Upload
         };
@@ -481,21 +549,28 @@ impl IndexedVisibility {
         if tile.instances.is_empty() {
             return None;
         }
-        let buffer = if tile.all_resident {
-            &self
-                .shadow_resident
-                .as_ref()
-                .expect("resident casters were uploaded")
-                .1
+        let (buffer, bases) = if tile.all_resident {
+            (
+                &self
+                    .shadow_resident
+                    .as_ref()
+                    .expect("resident casters were uploaded")
+                    .1,
+                &self.shadow_resident_bases,
+            )
         } else {
-            &self.shadow_tiles[index]
-                .as_ref()
-                .expect("tile casters were uploaded")
-                .1
+            (
+                &self.shadow_tiles[index]
+                    .as_ref()
+                    .expect("tile casters were uploaded")
+                    .1,
+                &self.shadow_tile_bases[index],
+            )
         };
         Some(IndexedGeometry {
             mesh: self.mesh.as_ref().expect("visibility mesh was uploaded"),
             instances: buffer.handle(),
+            bases: bases.handle(),
             count: tile.instances.len() as u32,
             tiers: None,
             groups: tile.group_ranges,
@@ -513,6 +588,7 @@ impl IndexedVisibility {
                 .as_ref()
                 .expect("static casters were uploaded")
                 .handle(),
+            bases: self.static_shadow_bases[face].handle(),
             count: tile.instances.len() as u32,
             tiers: None,
             groups: tile.group_ranges,
@@ -526,6 +602,7 @@ impl IndexedVisibility {
         Some(IndexedGeometry {
             mesh: self.mesh.as_ref().expect("visibility mesh was uploaded"),
             instances: self.instances.as_ref()?.handle(),
+            bases: self.camera_bases.handle(),
             count: self.compact.len() as u32,
             tiers: self.tiers.as_ref(),
             groups: self.groups.as_ref(),
@@ -540,6 +617,7 @@ impl IndexedVisibility {
         let geometry = IndexedGeometry {
             mesh: self.mesh.as_ref().expect("visibility mesh was uploaded"),
             instances: self.blend_instances.as_ref()?.1.handle(),
+            bases: self.blend_bases.handle(),
             count: self.blend.instances().len() as u32,
             tiers: None,
             groups: None,
@@ -551,6 +629,7 @@ impl IndexedVisibility {
 pub(crate) struct IndexedGeometry<'a> {
     mesh: &'a MeshBuffer,
     instances: vk::Buffer,
+    bases: Option<vk::Buffer>,
     count: u32,
     tiers: Option<&'a VisibilityLodRanges>,
     groups: Option<&'a VisibilityGroupRanges>,
@@ -576,6 +655,10 @@ fn write_shadow_instances(
 }
 
 impl IndexedGeometry<'_> {
+    pub(crate) fn has_bases(&self) -> bool {
+        self.bases.is_some()
+    }
+
     pub fn has_instances(&self, draw: usize) -> bool {
         self.groups
             .is_none_or(|groups| !groups.range(self.mesh.source.draw_group(draw)).is_empty())
@@ -590,13 +673,20 @@ impl IndexedGeometry<'_> {
         let mesh = self.mesh.buffer.handle;
         let vertex_bytes = self.mesh.layout.vertex_bytes() as u64;
         let instance_bytes = u64::from(self.count) * size_of::<VisibilityInstance>() as u64;
+        let buffers = [mesh, self.instances, self.bases.unwrap_or_default()];
+        let sizes = [
+            vertex_bytes,
+            instance_bytes,
+            u64::from(self.count) * size_of::<BasisVertex>() as u64,
+        ];
+        let used = 2 + usize::from(self.bases.is_some());
         unsafe {
             device.cmd_bind_vertex_buffers2(
                 cmd,
                 0,
-                &[mesh, self.instances],
-                &[0, 0],
-                Some(&[vertex_bytes, instance_bytes]),
+                &buffers[..used],
+                &[0, 0, 0][..used],
+                Some(&sizes[..used]),
                 None,
             );
             let index_type = if self.mesh.source.wide_indices().is_some() {

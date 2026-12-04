@@ -5,6 +5,14 @@ use zeph_gameplay::{GameplayItem, GameplayItems};
 use crate::scroll::Drag;
 use crate::{Choice, Document, Item, Node, PointerCapture, Rect, Setting, Ui, Widget, WidgetId};
 
+mod filter;
+#[cfg(test)]
+mod filter_tests;
+#[cfg(test)]
+mod icon_tests;
+use filter::ItemData;
+pub use filter::item_matches_filter;
+
 pub const MAX_VISIBLE_ITEM_ROWS: u8 = 8;
 
 pub type ChoiceRows<'a> = Rows<'a, Choice>;
@@ -64,11 +72,12 @@ struct Position {
     selected: Option<usize>,
     fraction: f32,
     observed_selection: Option<String>,
+    selected_item: Option<String>,
 }
 
 pub(crate) struct Lists {
     positions: BTreeMap<WidgetId, Position>,
-    items: BTreeMap<WidgetId, GameplayItems>,
+    items: BTreeMap<WidgetId, ItemData>,
 }
 
 impl Lists {
@@ -88,7 +97,7 @@ impl Lists {
                 .nodes
                 .iter()
                 .filter(|node| matches!(node.kind, Widget::ItemList { .. }))
-                .map(|node| (node.id, GameplayItems::default()))
+                .map(|node| (node.id, ItemData::default()))
                 .collect(),
         }
     }
@@ -142,39 +151,63 @@ impl Lists {
         node: &Node,
         incoming: &GameplayItems,
         selection: Option<&str>,
+        query: Option<&str>,
         pressed: Option<usize>,
     ) -> (bool, bool, Option<usize>) {
         let Some(current) = self.items.get_mut(&node.id) else {
             return (false, false, pressed);
         };
         let position = self.positions.get_mut(&node.id).expect("indexed item list");
-        let next = incoming.as_slice();
-        let lookup = |id: &str| next.iter().position(|item| item.id == id);
-        let data_changed = current != incoming;
+        let mut data_changed = false;
         let mut retained_press = pressed;
-        if data_changed {
-            let prior = current.as_slice();
-            let retain = |index| {
-                prior
-                    .get(index)
-                    .and_then(|item: &GameplayItem| lookup(&item.id))
-            };
-            position.first = retain(position.first)
-                .unwrap_or(position.first)
-                .min(next.len().saturating_sub(usize::from(row_limit(node))));
-            position.active = retain(position.active)
-                .unwrap_or(position.active)
-                .min(next.len().saturating_sub(1));
-            position.selected = position.selected.and_then(retain);
-            retained_press = pressed.and_then(retain);
-            position.fraction = 0.0;
-            current.clone_from(incoming);
+        if let Some(updated) = current.updated(incoming, query) {
+            let (prior, next) = (current.as_slice(), updated.as_slice());
+            let filtering = current.is_filtered() || updated.is_filtered();
+            data_changed = !filtering || prior != next;
+            if data_changed {
+                let retain = |index| {
+                    prior
+                        .get(index)
+                        .and_then(|item: &GameplayItem| find_item(next, &item.id))
+                };
+                position.first = retain(position.first)
+                    .unwrap_or(if filtering { 0 } else { position.first })
+                    .min(next.len().saturating_sub(usize::from(row_limit(node))));
+                position.active = retain(position.active)
+                    .unwrap_or(if filtering {
+                        position.first
+                    } else {
+                        position.active
+                    })
+                    .min(next.len().saturating_sub(1));
+                retained_press = pressed.and_then(retain);
+                position.fraction = 0.0;
+            }
+            if selection.is_none()
+                && position
+                    .selected_item
+                    .as_deref()
+                    .is_some_and(|id| !updated.has_source_id(id))
+            {
+                position.selected_item = None;
+            }
+            *current = updated;
         }
         if !data_changed && position.observed_selection.as_deref() == selection {
             return (false, false, pressed);
         }
-        position.observed_selection = selection.map(str::to_owned);
-        let selected = selection.map_or(position.selected, lookup);
+        if position.observed_selection.as_deref() != selection {
+            position.observed_selection = selection.map(str::to_owned);
+        }
+        if let Some(selection) = selection
+            && position.selected_item.as_deref() != Some(selection)
+        {
+            position.selected_item = Some(selection.to_owned());
+        }
+        let selected = position
+            .selected_item
+            .as_deref()
+            .and_then(|id| find_item(current.as_slice(), id));
         let selection_changed = position.selected != selected;
         position.selected = selected;
         (data_changed, selection_changed, retained_press)
@@ -185,6 +218,9 @@ impl Lists {
         let item = self.items.get(&id)?.as_slice().get(position.active)?;
         let changed = position.selected != Some(position.active);
         position.selected = Some(position.active);
+        if changed {
+            position.selected_item = Some(item.id.clone());
+        }
         Some((&item.id, changed))
     }
 
@@ -264,6 +300,10 @@ impl Lists {
     }
 }
 
+fn find_item(items: &[GameplayItem], id: &str) -> Option<usize> {
+    items.iter().position(|item| item.id == id)
+}
+
 impl Ui {
     pub fn choice_rows(&self, id: WidgetId) -> Option<ChoiceRows<'_>> {
         let item = self.item(id)?;
@@ -304,6 +344,16 @@ impl Ui {
         items: &GameplayItems,
         selection: Option<&str>,
     ) {
+        self.set_gameplay_items_filtered(id, items, selection, None);
+    }
+
+    pub fn set_gameplay_items_filtered(
+        &mut self,
+        id: WidgetId,
+        items: &GameplayItems,
+        selection: Option<&str>,
+        query: Option<&str>,
+    ) {
         let Some(&index) = self.index.ids.get(&id) else {
             return;
         };
@@ -317,10 +367,12 @@ impl Ui {
             &self.document.nodes[index],
             items,
             selection,
+            query,
             press.map(|(_, index)| index),
         );
         if data {
-            if items.as_slice().len() <= usize::from(row_limit(&self.document.nodes[index])) {
+            let node = &self.document.nodes[index];
+            if self.lists.count(node) <= usize::from(row_limit(node)) {
                 self.pointers
                     .retain(|_, capture| capture.widget != id || capture.item_scroll.is_none());
             }
@@ -470,6 +522,7 @@ mod tests {
             .map(|i| GameplayItem {
                 id: format!("item-{i}"),
                 label: format!("Item {i}"),
+                icon: None,
             })
             .collect::<Vec<_>>();
         let items = GameplayItems::try_from(entries.clone()).map_err(anyhow::Error::msg)?;

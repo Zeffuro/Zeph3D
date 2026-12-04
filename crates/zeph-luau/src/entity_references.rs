@@ -143,17 +143,20 @@ impl UserData for NativeComponent {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, component, name: LuaString| {
             let name = name.to_str()?;
-            let value = with_update_references(lua, |frame| {
-                let field = frame.native_field(component.slot, &component.id, &name)?;
-                frame.native_get(component.slot, field)
-            })?;
-            entity_value(lua, value)
+            with_update_references(lua, |frame| {
+                let Some(field) = frame.native_field(component.slot, &component.id, &name) else {
+                    return Ok(Value::Nil);
+                };
+                if let Some(text) = frame.native_text(component.slot, field) {
+                    return Ok(Value::String(lua.create_string(text)?));
+                }
+                entity_value(lua, frame.native_get(component.slot, field))
+            })?
         });
         methods.add_meta_method(
             MetaMethod::NewIndex,
             |lua, component, (name, value): (LuaString, Value)| {
                 let name = name.to_str()?;
-                let value = to_entity_value(value)?;
                 with_update_references(lua, |frame| {
                     let field = frame
                         .native_field(component.slot, &component.id, &name)
@@ -162,8 +165,13 @@ impl UserData for NativeComponent {
                                 "unknown or unavailable native component field {name:?}"
                             ))
                         })?;
+                    if frame.native_text(component.slot, field).is_some() {
+                        return Err(mlua::Error::runtime(
+                            "referenced component field is read-only",
+                        ));
+                    }
                     frame
-                        .native_set(component.slot, field, value)
+                        .native_set(component.slot, field, to_entity_value(value)?)
                         .map_err(mlua::Error::runtime)
                 })?
             },

@@ -157,6 +157,7 @@ impl Timings {
             self.features.insert("hdr");
             for (enabled, name) in [
                 (lighting.uses_ao(), "ssao"),
+                (lighting.uses_screen_edges(), "screen_edges_requested"),
                 (lighting.uses_bloom(), "bloom"),
                 (lighting.uses_grade(), "color_grading"),
                 (lighting.uses_height_fog(), "height_fog"),
@@ -361,7 +362,11 @@ impl Timings {
                     "HDR tone map and output"
                 },
                 "HDR bloom extraction",
-                "Geometry and depth for ambient occlusion",
+                if self.features.contains("screen_edges_requested") {
+                    "Visible HDR surface geometry and depth shared by Screen Edges and ambient occlusion"
+                } else {
+                    "Geometry and depth for ambient occlusion"
+                },
                 "Local shadow atlas update, including static depth restore when active",
             ]),
             cpu_update_scope: "Player update and scene scheduler advance, including scheduled ECS extraction",
@@ -514,9 +519,7 @@ mod tests {
             .map(OsString::from),
         )?
         .unwrap();
-        let project = Project::read_manifest(
-            include_bytes!("../../../projects/showcase/project.json").as_slice(),
-        )?;
+        let project = crate::test_showcase::project()?;
         let scene = project.scene_index(Some("hierarchy"))?;
         let mut timings = Timings::new(&args);
         let start = Instant::now();

@@ -13,6 +13,7 @@ enum Binding {
 struct Access {
     binding: bool,
     used: bool,
+    bound_basis: bool,
     active: bool,
     current: Option<EntityProperties>,
     declared: Option<Instance>,
@@ -26,6 +27,7 @@ pub(super) fn install(lua: &Lua, env: &Table, declared: Option<&Instance>) -> ml
     lua.set_app_data(Access {
         binding: true,
         used: false,
+        bound_basis: false,
         active: false,
         current: None,
         declared: None,
@@ -54,6 +56,8 @@ pub(super) fn install(lua: &Lua, env: &Table, declared: Option<&Instance>) -> ml
                 Ok(Binding::Declared(slot))
             } else if let Some(key) = PropertyKey::resolve(&component, &field) {
                 access.used = true;
+                access.bound_basis |=
+                    matches!(key, PropertyKey::RotationDegrees | PropertyKey::Scale);
                 Ok(Binding::Entity(key))
             } else {
                 Err(mlua::Error::runtime(format!(
@@ -70,11 +74,12 @@ pub(super) fn bind_declared(lua: &Lua, fields: Option<Instance>) {
         .declared = fields;
 }
 
-pub(super) fn finish_binding(lua: &Lua) -> (bool, Option<usize>) {
+pub(super) fn finish_binding(lua: &Lua) -> (bool, bool, Option<usize>) {
     let mut access = lua.app_data_mut::<Access>().expect("property bindings");
     access.binding = false;
     (
         access.used,
+        access.bound_basis,
         access.declared.as_ref().map(Instance::revision),
     )
 }
@@ -261,10 +266,11 @@ pub(super) fn script_value(lua: &Lua, value: ValueRef<'_>) -> mlua::Result<Value
         ValueRef::Number(value) => Value::Number(value.into()),
         ValueRef::Bool(value) => Value::Boolean(value),
         ValueRef::Integer(value) => Value::Integer(value.into()),
-        ValueRef::String(value) | ValueRef::Entity(Some(value)) | ValueRef::Asset(Some(value)) => {
-            Value::String(lua.create_string(value)?)
-        }
-        ValueRef::Entity(None) | ValueRef::Asset(None) => Value::Nil,
+        ValueRef::String(value)
+        | ValueRef::Entity(Some(value))
+        | ValueRef::Asset(Some(value))
+        | ValueRef::Prefab(Some(value)) => Value::String(lua.create_string(value)?),
+        ValueRef::Entity(None) | ValueRef::Asset(None) | ValueRef::Prefab(None) => Value::Nil,
         ValueRef::Vector3(value) => {
             let table = lua.create_table_with_capacity(0, 3)?;
             for (axis, component) in ["x", "y", "z"].into_iter().zip(value) {
@@ -294,7 +300,7 @@ fn from_lua(rule: Rule, value: Value) -> mlua::Result<DeclaredValue> {
         (Rule::Vector3, Value::Table(table)) if !table.has_metatable() => {
             DeclaredValue::Vector3(vector(table)?)
         }
-        (Rule::Entity | Rule::Asset, _) => {
+        (Rule::Entity | Rule::Asset | Rule::Prefab, _) => {
             return Err(mlua::Error::runtime("declared property is read-only"));
         }
         _ => return Err(type_error()),

@@ -103,6 +103,7 @@ fn render_hud(target: &mut VulkanOffscreen, extent: Extent) -> Result<[[[u8; 4];
             vertices: &[],
             uniforms,
             environment: None,
+            material_decals: None,
         }),
         ..frame
     })?);

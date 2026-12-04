@@ -845,6 +845,7 @@ mod tests {
             sky_matrix: Default::default(),
             environment_irradiance: Default::default(),
             grade_ranges: Default::default(),
+            screen_edges: Default::default(),
         };
         uniforms.light_matrix[2][0] = 1.0;
         let frame = Frame {
@@ -863,6 +864,7 @@ mod tests {
             lighting: Some(LightingFrame {
                 environment: None,
                 radiance_3d: None,
+                material_decals: None,
                 vertices: &vertices,
                 uniforms,
             }),
@@ -942,6 +944,7 @@ mod tests {
             lighting: Some(LightingFrame {
                 environment: Some(handle),
                 radiance_3d: None,
+                material_decals: None,
                 vertices: &vertices,
                 uniforms: LightingUniforms {
                     settings: [0.0, 2.0, 0.0, 0.0],
@@ -986,6 +989,7 @@ mod tests {
             lighting: Some(LightingFrame {
                 environment: None,
                 radiance_3d: None,
+                material_decals: None,
                 vertices: &pole_quad,
                 uniforms: LightingUniforms {
                     eye: [0.0, 1.0, 0.0, 1.0],
@@ -1065,6 +1069,7 @@ mod tests {
             lighting: Some(LightingFrame {
                 environment: None,
                 radiance_3d: None,
+                material_decals: None,
                 vertices: &mirror,
                 uniforms: LightingUniforms {
                     light_matrix: identity,

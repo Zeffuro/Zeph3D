@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use zeph_asset::{SkinAsset, SkinPose};
 use zeph_physics::{BodyHandle, MotorConfig3d, MotorState3d, PhysicsWorld3d, RayHit3d};
 use zeph_scene::{EntityId, Runtime};
 
 use crate::skinned::SkinSample;
+
+mod edge;
+mod sole;
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -115,6 +118,7 @@ pub(crate) struct FootPlacementPose {
     pelvis: u16,
     offset: Vec3,
     legs: [Option<PlantedLeg>; 2],
+    edges: [Option<PlantedLeg>; 2],
 }
 
 impl FootPlacementPose {
@@ -122,15 +126,8 @@ impl FootPlacementPose {
         if self.offset != Vec3::ZERO {
             skin.translate_pose_joint(pose, usize::from(self.pelvis), self.offset)?;
         }
-        for leg in self.legs.into_iter().flatten() {
-            skin.apply_leg_ik(
-                pose,
-                leg.chain.map(usize::from),
-                leg.target,
-                leg.knee_hint,
-                leg.up,
-                leg.weight,
-            )?;
+        for leg in self.legs.into_iter().chain(self.edges).flatten() {
+            leg.apply(skin, pose)?;
         }
         Ok(())
     }
@@ -145,11 +142,23 @@ struct PlantedLeg {
     weight: f32,
 }
 
-#[derive(Clone, Copy)]
+impl PlantedLeg {
+    fn apply(self, skin: &SkinAsset, pose: &mut SkinPose) -> Result<()> {
+        skin.apply_leg_ik(
+            pose,
+            self.chain.map(usize::from),
+            self.target,
+            self.knee_hint,
+            self.up,
+            self.weight,
+        )
+    }
+}
+
 struct Leg {
     chain: [usize; 3],
     rest_height: f32,
-    sole_offset: f32,
+    sole: sole::FootSole,
     length: f32,
     rest_bend: Vec3,
 }
@@ -165,31 +174,10 @@ impl Leg {
             length.is_finite() && length > f32::EPSILON,
             "foot placement needs a nonzero leg length"
         );
-        let foot_joints: Vec<_> = (0..skin.joints().len())
-            .map(|joint| in_branch(skin, joint, chain[2]))
-            .collect();
-        let sole = skin
-            .vertices()
-            .iter()
-            .filter(|vertex| {
-                vertex
-                    .joints
-                    .into_iter()
-                    .zip(vertex.weights)
-                    .filter(|&(joint, _)| foot_joints.get(usize::from(joint)) == Some(&true))
-                    .map(|(_, weight)| weight)
-                    .sum::<f32>()
-                    > 0.5
-            })
-            .map(|vertex| vertex.vertex.position[1])
-            .min_by(f32::total_cmp);
-        let sole_offset = sole.map_or(length * 0.08, |sole| {
-            (ankle.y - sole).clamp(0.0, length * 0.25)
-        });
         Ok(Self {
             chain,
             rest_height: ankle.y,
-            sole_offset,
+            sole: sole::FootSole::new(skin, chain[2], ankle, length),
             length,
             rest_bend: knee_bend(hip, knee, ankle),
         })
@@ -217,11 +205,23 @@ pub struct FootContactSnapshot {
     pub clearance: f32,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct FootEdgeSnapshot {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub clearance: Option<f32>,
+    pub lift: f32,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct FootPlacementSnapshot {
     pub pelvis_offset: f32,
     pub left: Option<FootContactSnapshot>,
     pub right: Option<FootContactSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_edge: Option<FootEdgeSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub right_edge: Option<FootEdgeSnapshot>,
 }
 
 pub(super) enum FootPlacementPlayback {
@@ -240,6 +240,9 @@ pub(super) struct FootPlacement {
     anchors: [Option<Anchor>; 2],
     weights: [f32; 2],
     pelvis_offset: f32,
+    edge_motion: [edge::EdgeMotion; 2],
+    edge_grounded: bool,
+    cross_weighted_sole: [bool; 2],
     pub(super) correction: Option<FootPlacementPose>,
     pub(super) snapshot: FootPlacementSnapshot,
 }
@@ -252,17 +255,25 @@ impl FootPlacement {
         settings: &FootPlacementSettings,
     ) -> Result<Self> {
         let (pelvis, [left, right]) = settings.chains(&skin)?;
+        let legs = [Leg::new(&skin, left)?, Leg::new(&skin, right)?];
+        let cross_weighted_sole = [
+            legs[1].sole.uses_branch(&skin, left[0]),
+            legs[0].sole.uses_branch(&skin, right[0]),
+        ];
         Ok(Self {
             entity: entity.to_owned(),
             playback,
             visual,
             pose: SkinPose::with_capacity(skin.joints().len()),
-            legs: [Leg::new(&skin, left)?, Leg::new(&skin, right)?],
+            legs,
             skin,
             pelvis,
             anchors: [None; 2],
             weights: [0.; 2],
             pelvis_offset: 0.,
+            edge_motion: [edge::EdgeMotion::default(); 2],
+            edge_grounded: false,
+            cross_weighted_sole,
             correction: None,
             snapshot: FootPlacementSnapshot::default(),
         })
@@ -275,6 +286,8 @@ impl FootPlacement {
         self.anchors = [None; 2];
         self.weights = [0.; 2];
         self.pelvis_offset = 0.;
+        self.edge_motion = [edge::EdgeMotion::default(); 2];
+        self.edge_grounded = false;
         self.correction = None;
         self.snapshot = FootPlacementSnapshot::default();
     }
@@ -320,12 +333,14 @@ impl FootPlacement {
             self.reset();
             return Ok(());
         }
+        let recontact = !self.edge_grounded;
+        self.edge_grounded = true;
         for (index, leg) in self.legs.iter().enumerate() {
             let ankle = self
                 .pose
                 .joint_position(leg.chain[2])
                 .context("missing sampled ankle")?;
-            let foot = model.transform_point3(ankle) - Vec3::Y * (leg.sole_offset * up_scale);
+            let foot = model.transform_point3(ankle);
             let elevation = (ankle.y - leg.rest_height) / leg.length;
             let want = if self.anchors[index].is_some() {
                 0.115
@@ -357,9 +372,18 @@ impl FootPlacement {
             } else {
                 None
             };
-            let target = hit.position + Vec3::Y * (leg.sole_offset * up_scale);
             let weight = self.weights[index];
-            down = down.min((hit.position.y - foot.y) * weight);
+            let plane = model.transpose().transform_vector3(hit.normal);
+            let up = plane.normalize_or_zero();
+            let tilt = Quat::from_rotation_arc(Vec3::Y, up);
+            let [floor, tilted] =
+                leg.sole
+                    .lowest_projections(&self.pose, ankle, [plane, tilt.inverse() * plane]);
+            let anchor_height = hit.normal.dot(foot - hit.position);
+            let clearance = (anchor_height + floor) / hit.normal.y;
+            let ankle_height = (-tilted / hit.normal.y).clamp(0.0, leg.length * up_scale);
+            let target = hit.position + Vec3::Y * ankle_height;
+            down = down.min(-clearance * weight);
             let hip = self
                 .pose
                 .joint_position(leg.chain[0])
@@ -381,13 +405,10 @@ impl FootPlacement {
                 chain: leg.chain.map(|joint| joint as u16),
                 target: inverse.transform_point3(target),
                 knee_hint,
-                up: model
-                    .transpose()
-                    .transform_vector3(hit.normal)
-                    .normalize_or_zero(),
+                up,
                 weight,
             });
-            contacts[index] = Some((hit, foot.y - hit.position.y));
+            contacts[index] = Some((hit, clearance));
         }
         self.pelvis_offset += (down.max(-0.12 * leg_scale) - self.pelvis_offset) * response;
         for (target, contact) in legs.iter_mut().zip(contacts) {
@@ -400,28 +421,55 @@ impl FootPlacement {
                 }
             }
         }
-        if legs.iter().all(Option::is_none) && self.pelvis_offset.abs() < 0.001 {
-            self.reset();
-            return Ok(());
-        }
-        let correction = FootPlacementPose {
+        let mut correction = FootPlacementPose {
             tick,
             pelvis: self.pelvis as u16,
             offset: inverse.transform_vector3(Vec3::Y * self.pelvis_offset),
             legs,
+            edges: [None; 2],
         };
         correction.apply(&self.skin, &mut self.pose)?;
+        let [left_edge, right_edge] = self.resolve_edges(
+            sample,
+            &mut correction,
+            contacts.map(|contact| contact.map(|(hit, _)| hit)),
+            edge::GroundQuery {
+                world,
+                config,
+                feet_y: state.feet.y,
+                limit,
+                model,
+                inverse,
+                up_scale,
+                dt,
+                recontact,
+            },
+        )?;
+        if correction
+            .legs
+            .iter()
+            .chain(&correction.edges)
+            .all(Option::is_none)
+            && self.pelvis_offset.abs() < 0.001
+        {
+            self.reset();
+            self.edge_grounded = true;
+            return Ok(());
+        }
         let [left, right] = std::array::from_fn(|index| {
             let (hit, _) = contacts[index]?;
             let weight = correction.legs[index]?.weight;
-            let ankle = self.pose.joint_position(self.legs[index].chain[2])?;
-            let ankle = model.transform_point3(ankle);
+            let leg = &self.legs[index];
+            let local = self.pose.joint_position(leg.chain[2])?;
+            let ankle = model.transform_point3(local);
+            let plane = model.transpose().transform_vector3(hit.normal);
+            let [sole] = leg.sole.lowest_projections(&self.pose, local, [plane]);
             Some(FootContactSnapshot {
                 point: hit.position.to_array(),
                 normal: hit.normal.to_array(),
                 ankle: ankle.to_array(),
                 weight,
-                clearance: ankle.y - self.legs[index].sole_offset * up_scale - hit.position.y,
+                clearance: hit.normal.dot(ankle - hit.position) + sole,
             })
         });
         self.correction = Some(correction);
@@ -429,6 +477,8 @@ impl FootPlacement {
             pelvis_offset: self.pelvis_offset,
             left,
             right,
+            left_edge,
+            right_edge,
         };
         Ok(())
     }
@@ -451,5 +501,9 @@ fn ground_at(
         )
         .ok()
         .flatten()
-        .filter(|hit| hit.distance > 0.0 && hit.normal.y >= config.max_slope_angle.cos() - 0.001)
+        .filter(|hit| {
+            hit.distance > 0.0
+                && hit.normal.y > f32::EPSILON
+                && hit.normal.y >= config.max_slope_angle.cos() - 0.001
+        })
 }

@@ -1,0 +1,205 @@
+{
+  "wgpu_hal": "29.0.4",
+  "wgpu_commit": "e99f5305ded96ff7006f0714d043a7f735bd45c2",
+  "naga": "29.0.4",
+  "identity": "Mapped PE header and CodeView RSDS build identity",
+  "compiler": [
+    {
+      "name": "july-2026",
+      "api_version": "1.9",
+      "sha256": "9a5100511e127c6a2fc78edf984f95074a76d35b90c90c4d342430a5ae160e9b",
+      "codeview_rva": 24563068,
+      "codeview": [
+        82,
+        83,
+        68,
+        83,
+        230,
+        174,
+        87,
+        1,
+        17,
+        227,
+        196,
+        79,
+        159,
+        202,
+        211,
+        141,
+        125,
+        39,
+        230,
+        37,
+        1,
+        0,
+        0,
+        0
+      ],
+      "pe_header_rva": 272,
+      "pe_header": [
+        80,
+        69,
+        0,
+        0,
+        100,
+        134,
+        6,
+        0,
+        20,
+        24,
+        106,
+        106,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        240,
+        0,
+        34,
+        32
+      ],
+      "release": "https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2607",
+      "release_archive_sha256": "a1dfb116ba3eeae6a1582291b53a8e7bf65ad760676bd3194685c8f7367cd241"
+    },
+    {
+      "name": "july-2026-alternate",
+      "api_version": "1.10",
+      "sha256": "0c7a5fab6466c211fe39d90d845b7d6a64ac73e8c809d4fa0c09907bb45c1f3d",
+      "codeview_rva": 22882376,
+      "codeview": [
+        82,
+        83,
+        68,
+        83,
+        62,
+        6,
+        97,
+        45,
+        39,
+        31,
+        74,
+        188,
+        76,
+        76,
+        68,
+        32,
+        80,
+        68,
+        66,
+        46,
+        1,
+        0,
+        0,
+        0
+      ],
+      "pe_header_rva": 120,
+      "pe_header": [
+        80,
+        69,
+        0,
+        0,
+        100,
+        134,
+        9,
+        0,
+        131,
+        61,
+        188,
+        106,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        240,
+        0,
+        34,
+        32
+      ]
+    }
+  ],
+  "stages": {
+    "fs_indexed_material": {
+      "profile": "ps_6_8",
+      "arguments": [
+        "Indexed visibility surface shader",
+        "-E",
+        "fs_indexed_material",
+        "-T",
+        "ps_6_8",
+        "-HV",
+        "2018",
+        "-no-warnings",
+        "-Ges"
+      ],
+      "hlsl_sha256": "093b97434dabb8fcada58d713a2d166c6ada19fb7604a411f3b28a3535fbeea8",
+      "bytecode": {
+        "july-2026": {
+          "sha256": "d82031e87f902ebd9717e2521310f4a047d98990d317bcad4438a1cf07d42979",
+          "bytes": 9052
+        },
+        "july-2026-alternate": {
+          "sha256": "e352528567c5068292d1495f7d4b7e68ca4f03b6318598bd7b3709433f6b3e6c",
+          "bytes": 9004
+        }
+      }
+    },
+    "vs_indexed_material_basis": {
+      "profile": "vs_6_8",
+      "arguments": [
+        "Indexed visibility surface shader",
+        "-E",
+        "vs_indexed_material_basis",
+        "-T",
+        "vs_6_8",
+        "-HV",
+        "2018",
+        "-no-warnings",
+        "-Ges"
+      ],
+      "hlsl_sha256": "989b9805e2795b59942c317de2d52bb71fb397fea92454da34a8ece046a7a8a1",
+      "bytecode": {
+        "july-2026": {
+          "sha256": "a7bc9838b9d9de552a2086350e54920ad7c1a9f4943aede326b559f7861ef9f1",
+          "bytes": 9480
+        },
+        "july-2026-alternate": {
+          "sha256": "a888c0fe9fefb70307b4a1c8191f45ea3f2d3735fe70d3d855c29e7570e34379",
+          "bytes": 9436
+        }
+      }
+    },
+    "vs_indexed_material_direct": {
+      "profile": "vs_6_8",
+      "arguments": [
+        "Indexed visibility surface shader",
+        "-E",
+        "vs_indexed_material_direct",
+        "-T",
+        "vs_6_8",
+        "-HV",
+        "2018",
+        "-no-warnings",
+        "-Ges"
+      ],
+      "hlsl_sha256": "7f9746479b100450c94afc6b20dc3e8125e41e0b845588ae95d60ba92562b74c",
+      "bytecode": {
+        "july-2026": {
+          "sha256": "d28e929b7236746394f80bbff0030ccb341f0df1ae8fb4cd86343ace011e5bb7",
+          "bytes": 7744
+        },
+        "july-2026-alternate": {
+          "sha256": "e0cee5481ca0d63a56a95c8bae7fd702c04cdefa3b0576e86f5844dddff38f79",
+          "bytes": 7696
+        }
+      }
+    }
+  }
+}

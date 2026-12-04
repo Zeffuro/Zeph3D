@@ -86,7 +86,163 @@ return function()
 end
 ```
 
-The component lookup returns `nil` if the target lacks the component. Scripts offers field completion for registered component IDs. The Patrol example exposes `enabled`, `speed`, and `range` for editing. Its `distance` reports the current displacement from its start. CLI and MCP expose the same live field descriptions in the component's `referenced_fields` schema.
+The component lookup returns `nil` if the target lacks the component. Scripts offers field completion for registered component IDs. The Patrol example exposes `enabled`, `speed`, and `range` for editing. Its read-only `distance` reports the current displacement from its start. Luau Tools marks writes to typed read-only fields in strict scripts. Inspect the target entity through CLI, MCP or editor control to see the registered access and descriptions under `referenced_fields`.
+
+### Another entity's animation
+
+Declare an Entity field such as `target` and assign the visual with the Animation State Machine in the script's Inspector. In a transition, choose an animation input condition and pick a toggle or number declared by the graph. Use that input's name in the script.
+
+In **Scripts → Insert**, choose **Entity fixed update** to start a blank script. **Read animation state** adds a helper to a script with a callback.
+
+```lua
+return function(tick)
+    local target = entities.target
+    local animator = if target then target:component("zeph/animation-state-machine") else nil
+    if animator and animator.state == "Idle" and tick == 30 then
+        animator.armed = true
+    end
+    return {}
+end
+```
+
+`state` gives the active state name at the start of the fixed update. It is read-only. Successful input writes are visible to the same script immediately and reach the graph before animation advances that tick. The graph takes transitions in its authored order. Each visual starts with the graph's defaults and keeps its own values, including visuals in separate copies of the same prefab.
+
+### physics.raycast3d
+
+Attach a script to a Hierarchy entity and give the target a 3D collider. To highlight a hit target, add **Outline** to the same entity as its collider. Start with **Enabled** and **On hover** off if the ray should control whether the outline is visible.
+
+```luau
+local selected
+return function()
+    local hit, issue = physics.raycast3d({x=0, y=1, z=0}, {x=0, y=0, z=-1}, 8)
+    if issue then return {} end
+    local target = if hit then hit.entity else nil
+    if target ~= selected then
+        if selected then selected:set_outline_enabled(false) end
+        if target then target:set_outline_enabled(true) end
+        selected = target
+    end
+    return {}
+end
+```
+
+The nearest hit has world-space `position`, surface `normal`, `distance` and an optional `entity`. Terrain can return a hit without an entity. Pass optional `mask`, `include_sensors` or `exclude_self` fields to select collision layers, include triggers or hit the caller's own collider. Defaults include all layers, skip sensors and exclude self. A miss returns `nil`. An unavailable 3D world or invalid ray returns an error string as the second value.
+
+`hit.entity:translation()` reads the current local Transform translation. A missing or retired target returns `nil`. `set_outline_enabled` returns whether the write was accepted for the current tick. The write requires an existing Outline on a supported visual and commits only after a successful update. A script can retain the handle for the current Play instance. Restart and scene changes invalidate runtime handles.
+
+### Visual pointer events
+
+In **Scene Settings → Script input**, enable **Visual pointer events**. The next fixed update receives an `exited` event for the previous target followed by an `entered` event for the new target. Holding the pointer over the same object produces no new events. The pointer can change targets when geometry or the camera moves. When UI captures the pointer or the pointer leaves the view, the world target clears. A [Pointer Area](gameplay.md#react-to-a-pointer) lets the same events target a local rectangle, a box, or an entity with no visual.
+
+In Luau, read `gameplay.visual_pointer_events` from your update function. Each frozen row contains `phase` and `entity`. An exit from a retired visual still arrives with `entity` set to `nil`.
+
+```luau
+return function(_, _, _, _, gameplay)
+    for _, event in ipairs(gameplay.visual_pointer_events) do
+        if event.entity then
+            event.entity:set_outline_enabled(event.phase == "entered")
+        end
+    end
+    return {}
+end
+```
+
+In a project Rust script, use **Insert → Visual pointer events**, then read the same transitions in `update`.
+
+```rust
+use runtime_entities::visual_pointer_events::{self, Phase};
+
+for event in visual_pointer_events::iter() {
+    if let Some(entity) = event.entity {
+        entity.set_outline_enabled(event.phase == Phase::Entered);
+    }
+}
+```
+
+For this example, add **Outline** to the visuals you want to highlight and start with **Enabled** and **Only on pointer hover** both cleared. The event also works for visuals with no Outline. The handle supports the same operations as a ray hit or trigger participant.
+
+### World selection
+
+After you [configure World Selection](gameplay.md#select-world-objects-with-a-keyboard-or-controller), both script languages can read the current focused entity and the entity activated on this fixed tick. Holding an activation button produces one activation per press. The fields are optional when there is no eligible entity. The snapshot is independent of cursor hover.
+
+In Luau, read `gameplay.world_selection` in the update function.
+
+```luau
+return function(_, _, _, _, gameplay)
+    local selection = gameplay.world_selection
+    local activated = selection and selection.activated
+    if activated then
+        activated:set_outline_enabled(true)
+    end
+    return {}
+end
+```
+
+In a project Rust script, use **Insert → World selection**. The helper supplies `world_selection::focused()` and `world_selection::activated()`.
+
+```rust
+use runtime_entities::world_selection;
+
+if let Some(entity) = world_selection::activated() {
+    entity.set_outline_enabled(true);
+}
+```
+
+Both examples use the activated entity's existing Outline. Your script can also bind it to a gameplay variable, play an animation, or use another operation available on a live entity handle.
+
+### Properties on a live entity handle
+
+Ray hits, trigger participants and spawned roots carry the same `RuntimeEntity` handle. In a fixed update, use `target.transform` for its local Transform, `target.outline` for its existing Outline, or `target:component("zeph/animation-state-machine")` to read `state` and edit named inputs. A missing component or retired target returns `nil`.
+
+```lua
+local target = hit.entity
+local animator = target and target:component("zeph/animation-state-machine")
+if animator and animator.state == "Idle" then
+    animator.armed = true
+end
+```
+
+Use `root:child(1)` to reach the first direct child in Hierarchy order after a spawned root becomes live. Spawn returns a group root. Visuals, animation graphs and game components stay on their authored members. A visual child can have a writable Transform even when a collider, controller or other movement driver owns the parent.
+
+Add Outline to the visual in the prefab to give each spawned copy its own style. Script writes affect only the targeted copy, and **Only on pointer hover** follows that copy's pointer target.
+
+```lua
+local visual = hit.entity and hit.entity:child(1)
+local transform = visual and visual.transform
+if transform then
+    transform.rotation_degrees = {x = 0, y = 45, z = 0}
+    transform.scale = {x = 1.2, y = 1, z = 1.2}
+end
+```
+
+Eligible live Transform fields are writable in streamed and indexed scenes. An indexed visual can move, rotate, or scale while other placements keep sharing its mesh. Physics and movement drivers can own a Transform. An invalid local or combined world transform rejects the staged edit, including a change whose relative transform exceeds the precision of the shared indexed representation. Reads through the same live handle see its staged edits during the callback.
+
+Use `target:set_translation(vector)`, `target:set_rotation_degrees(vector)` or `target:set_scale(vector)` when the target's permission may vary. Each returns `false` when the handle is gone, the Transform is reserved, or the value fails local validation.
+
+The same component lookup works with a game's registered script fields. For example, the Showcase Patrol component exposes writable `speed` and computed, read-only `distance`. Each prefab copy has its own fields.
+
+```lua
+local mover = hit.entity and hit.entity:child(1)
+local patrol = mover and mover:component("showcase/patrol")
+if patrol and patrol.distance < 1 then
+    patrol.speed = 3
+end
+```
+
+In strict Luau, a literal registered component ID offers field completion, hover help and read-only checks. A failed callback discards its pending edits. Two paths editing the same Transform in one callback cause a conflict, including when one path is an Inspector-assigned reference. Other property conflicts are checked by field.
+
+Use the same lookup with `zeph/movement-trail` for a placed entity or a member of a spawned prefab. The writable fields are `enabled`, `camera_facing`, `width`, `red`, `green`, `blue`, and `alpha`. Lifetime, spacing, break distance, and segment count are readable. Disabling a trail clears its path. Every copy reserves its authored segment count, including while disabled.
+
+```lua
+local marker = spawned:child(1)
+local trail = marker and marker:component("zeph/movement-trail")
+if trail then
+    trail.enabled = true
+    trail.width = 0.25
+end
+```
+
+In project Rust, use `handle.component("zeph/movement-trail")` on a live handle or `entity.field("zeph/movement-trail", "width")` on an Inspector-assigned entity. A move, style update, or retirement takes effect for the targeted copy.
 
 ### Asset property
 
@@ -234,7 +390,50 @@ for _, event in ipairs(gameplay.triggers) do
 end
 ```
 
-Read the character’s trigger events for this update. Each event has a trigger entity ID and a phase of `entered`, `exited`, or `interacted`. Trigger connections apply their writes before scripts read `gameplay.values`. Declare a gameplay variable to supply the gameplay context in a trigger-only scene.
+Read this fixed update's trigger events from 2D sensors, Box Trigger 3D and Bone Trigger 3D. `event.phase` is `entered`, `exited`, or `interacted`. Placed sensors report their authored ID in `event.trigger`. Spawned sensors report a session-local ID. Compare `event.trigger_entity` with the live prefab member to identify a copy. Trigger and actor handles can be `nil` if a participant has retired.
+
+For example, set the Outline of a body that enters a crate scanner. Give the body an Outline component and clear **Only on pointer hover** so the script can control it.
+
+```luau
+return function(_, _, _, _, gameplay)
+    if gameplay then
+        for _, event in ipairs(gameplay.triggers) do
+            if event.trigger == "scanner" and event.actor and event.phase ~= "interacted" then
+                event.actor:set_outline_enabled(event.phase == "entered")
+            end
+        end
+    end
+    return {}
+end
+```
+
+In a trigger scene the array is empty between events. Trigger connections apply their writes before scripts read `gameplay.values`. A trigger scene can supply this context without a declared gameplay variable.
+
+### Spawning an assigned prefab
+
+```luau
+--@property {"name":"pickup","type":"prefab","default":null}
+
+local instance
+return function(tick)
+    if tick == 1 then
+        instance = world.spawn(script.pickup, {x = 0, y = 1, z = 0})
+    elseif tick == 120 and instance then
+        world.despawn(instance)
+    end
+    return {}
+end
+```
+
+Choose a prefab from the project in the script component's **Pickup** field, or drop it from **Prefabs**. The assigned ID is optional and read-only during Play. `world.spawn` takes the prefab and the desired world position. It returns a handle to the instance's grouping root, or `nil` and a reason if the request is rejected. The root becomes available after the fixed update succeeds. The next update can read its local translation. Descendants keep their relative transforms and are removed together when `world.despawn` commits. Only the script that spawned an instance can remove it. Restart clears spawned instances, and Play leaves the saved hierarchy as authored.
+
+A spawned pickup can have **Rigid Body 3D** with **Box Collider 3D**. In an XY scene it can use **Rigid Body 2D** with a solid box or circle collider. Spawned XY box and circle colliders also support fixed bodies and sensors. Physics starts after the spawn commits. A trigger's `actor` identifies the participating body. Keep the handle returned by spawn to remove the whole prefab. A natural exit in the same fixed update can still report a live actor. After removal, stored handles to the root and its body no longer resolve, and a pending exit can lack an actor.
+
+Scripted prefabs support groups, cubes, static meshes, sprites and skinned models. Add **Sprite Animation** or select a skinned model's playback clip to start animation when each copy spawns. An inline or shared **Animation State Machine** can switch clips using action presses, gameplay variables and clip completion. Copies share the asset but keep their own playback state, which ends when the prefab is removed. Controller-driven transitions and skinned clip markers are currently available on authored entities. The streamed scene's existing vertex budget limits how many copies can be live at once.
+
+Attach a **Luau Script** or **Rust Script** to a prefab member to give each copy its own script state. Set its properties on the prefab, including **Entity** fields that point to other members of the same prefab. Use a separate member for the script when physics owns the body transform. The script starts on the first fixed update after spawn. It stops when the branch is removed, and any prefabs it spawned are removed with it. Authored and spawned scripts share the scene's limit of 16 attachments per language.
+
+Spawned Luau copies share bytecode compiled when Play starts. Each copy runs it in a fresh interpreter, so spawning a group skips native compilation on the fixed tick.
 
 ### Item lists
 
@@ -246,6 +445,8 @@ end
 ```
 
 An Item list is a read-only array under `gameplay.values`. Return a dense array to replace it or `{}` as the variable’s new value to clear it. Lists hold up to 4,096 records with unique lowercase IDs and labels of up to 64 printable ASCII bytes.
+
+In both languages, an item may include an `icon` string such as `texture/supplies/beacon`. For a script-created item, reference a texture used by an authored Item list or an Image in the same UI document. This includes the texture in the project's assets for export. An unavailable icon leaves the row's label usable.
 
 ### gameplay.ui
 
@@ -419,6 +620,96 @@ if let Some(enabled) = entities::get("guard").and_then(|guard| guard.field("show
     enabled.set_bool(false);
 }
 ```
+
+The same API reads animation state and sets graph inputs on an assigned visual. Use **Insert → Entity references** to add `ComponentField` methods or update a generated copy already in your script. The buffer must fit the state name in UTF-8 bytes.
+
+```rust
+fn arm_if_idle() -> Option<()> {
+    let target = entities::get("target")?;
+    let mut name = [0; 128];
+    if target.field("zeph/animation-state-machine", "state")?.text(&mut name)? == "Idle" {
+        target.field("zeph/animation-state-machine", "armed")?.set_bool(true);
+    }
+    Some(())
+}
+```
+
+### runtime_entities::cast_ray_3d
+
+In Scripts, choose **Insert → 3D ray queries**. Call the helper during `update`.
+
+```rust
+use runtime_entities::{RayQuery3d, cast_ray_3d};
+
+let ray = RayQuery3d::new([0.0, 1.0, 0.0], [0.0, 0.0, -1.0], 8.0);
+if let Ok(Some(hit)) = cast_ray_3d(ray)
+    && let Some(target) = hit.entity
+{
+    let local_position = target.translation();
+    target.set_outline_enabled(local_position.is_some());
+}
+```
+
+`Ok(None)` means the cast missed. `RayError` distinguishes an unavailable scene world from an invalid query. The hit and options use the same coordinates, collision masks, sensor behavior and handle lifetime as Luau. A missing target or Outline produces `None` on read or `false` on write. A trap discards the tick's pending writes.
+
+### Runtime entity properties in Rust
+
+Choose **Scripts → Insert → Runtime entity properties** to add or update the helper in your generated module. A handle from a ray, trigger or spawned prefab can access its local Transform, Outline, Animation State Machine and registered game-component fields. Use `set_translation`, `set_rotation_degrees` and `set_scale` for eligible local Transforms. A setter returns `false` when the handle is gone, the Transform is reserved, or the value is invalid. The fixed update validates the combined hierarchy before it commits the edits.
+
+```rust
+fn arm_if_idle(target: runtime_entities::RuntimeEntity) -> Option<()> {
+    let mut buffer = [0; 128];
+    if target.field("zeph/animation-state-machine", "state")?.text(&mut buffer)? == "Idle" {
+        target.field("zeph/animation-state-machine", "armed")?.set_bool(true);
+    }
+    Some(())
+}
+
+fn speed_up(mover: runtime_entities::RuntimeEntity) -> Option<bool> {
+    let patrol = mover.component("showcase/patrol")?;
+    let distance = patrol.field("distance")?.number()?;
+    Some(distance < 1.0 && patrol.field("speed")?.set_number(3.0))
+}
+```
+
+`root.child(0)` resolves the first direct child in Hierarchy order after the prefab commits. A retired root, child or component lookup returns `None`. Successful input changes reach that visual's graph before it advances. A guest failure discards staged changes.
+
+### Rust trigger events
+
+Choose **Scripts → Insert → Trigger events**. Iterate within your fixed update. Placed sensors provide their authored ID and spawned sensors provide a session-local ID. The optional live trigger and actor handles work the same way as in Luau.
+
+```rust
+use runtime_entities::trigger_events::{self, Phase};
+
+fn update_scanner() {
+    for event in trigger_events::iter() {
+        if event.trigger_id() == Some("scanner") && event.phase != Phase::Interacted
+            && let Some(actor) = event.actor
+        {
+            actor.set_outline_enabled(event.phase == Phase::Entered);
+        }
+    }
+}
+```
+
+Events last for one fixed update. A retained entity handle stays valid only for its original attachment and Play instance, and a retired entity remains invalid if its slot is reused.
+
+### Prefab spawning
+
+Declare an optional `prefab` property in the Rust comment header and set it in the Inspector. In **Scripts → Insert**, choose **Read property** for its generated reader and **Prefab spawning** for the shared `RuntimeEntity` helper.
+
+```rust
+//@property {"name":"pickup","type":"prefab","default":null}
+use runtime_entities::{RuntimeEntity, prefab_spawn};
+
+fn spawn_pickup() -> Option<RuntimeEntity> {
+    let mut buffer = [0; 64];
+    let prefab = read_pickup(&mut buffer)?;
+    prefab_spawn::spawn(prefab, [0.0, 1.0, 0.0]).ok()
+}
+```
+
+`prefab_spawn::spawn` returns `Result<RuntimeEntity, SpawnError>`. The construction, lifetime and retirement rules are shared with Luau. `prefab_spawn::despawn` returns whether the request was accepted.
 
 ### outline::get
 

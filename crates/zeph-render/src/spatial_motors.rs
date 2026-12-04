@@ -3,15 +3,17 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use serde::Serialize;
+use zeph_input::{Action, PlayerActions};
 use zeph_physics::{
     BodyDesc3d, BodyHandle, BodyKind, CharacterMotor3d, CollisionLayers, MotorIntent3d,
     PhysicsWorld3d, Shape3d,
 };
-use zeph_scene::{EntityId, Runtime};
+use zeph_scene::{EntityId, Runtime, trigger_events::SceneTriggerEvent};
 
 use crate::{
     CharacterTriggerPhase, CollisionLayer, Entity, EntityScene,
     animation_machine::AnimationControllerSample,
+    behavior_machine::BehaviorMotion,
     behavior_machine_runtime::BehaviorMachines,
     camera::{ObstacleBox, ObstacleShape},
     character::{TriggerAreas, Triggers, facing_yaw, heading_direction},
@@ -30,6 +32,7 @@ pub struct SpatialMotorSnapshot<'a> {
 pub(crate) struct SpatialMotors {
     fixed_dt: f32,
     actors: Vec<Actor>,
+    triggered: Vec<usize>,
 }
 
 struct Actor {
@@ -106,29 +109,44 @@ impl SpatialMotors {
             actors.push(actor);
         }
         actors.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        Ok(Some(Self { fixed_dt, actors }))
+        Ok(Some(Self {
+            fixed_dt,
+            actors,
+            triggered: Vec::new(),
+        }))
     }
 
     pub(crate) fn step(
         &mut self,
+        actions: &PlayerActions,
         runtime: &mut Runtime,
         world: &PhysicsWorld3d,
         areas: &TriggerAreas,
     ) -> Result<()> {
-        for actor in &mut self.actors {
-            let intent = runtime
+        self.triggered.clear();
+        for (index, actor) in self.actors.iter_mut().enumerate() {
+            let motion = runtime
                 .read_fixed_gameplay::<BehaviorMachines, _>(|machines| {
-                    machines.motor_intent_3d(actor.entity)
+                    machines.motor_motion_3d(actor.entity)
                 })
-                .flatten()
-                .unwrap_or_default();
-            let movement = Vec3::new(intent.x, 0.0, intent.y);
-            let jump = BehaviorMachines::take_motor_jump(runtime, actor.entity);
+                .flatten();
+            let [x, z] = match motion {
+                Some(BehaviorMotion::PlayerInput) => actions.movement(),
+                Some(BehaviorMotion::Motor3d { direction }) => direction,
+                _ => [0.0; 2],
+            };
+            let movement = Vec3::new(x, 0.0, z);
+            let jump = BehaviorMachines::take_motor_jump(runtime, actor.entity)
+                || (matches!(motion, Some(BehaviorMotion::PlayerInput))
+                    && actions.pressed(Action::Jump));
             actor
                 .motor
                 .step(world, MotorIntent3d { movement, jump })
                 .with_context(|| format!("move 3D character {:?}", actor.name))?;
             actor.triggers.update(world, &actor.motor, false, areas)?;
+            if !actor.triggers.events().is_empty() {
+                self.triggered.push(index);
+            }
             let translation = actor.local_translation();
             if let Some(facing) = &actor.facing
                 && let Some(direction) = movement.try_normalize()
@@ -146,10 +164,17 @@ impl SpatialMotors {
     }
 
     pub(crate) fn trigger_events(&self) -> impl Iterator<Item = (&str, CharacterTriggerPhase)> {
-        self.actors
+        self.triggered
             .iter()
-            .flat_map(|actor| actor.triggers.events())
+            .flat_map(|&index| self.actors[index].triggers.events())
             .map(|event| (event.trigger.as_ref(), event.phase))
+    }
+
+    pub(crate) fn script_trigger_events(&self) -> impl Iterator<Item = SceneTriggerEvent<'_>> {
+        self.triggered.iter().flat_map(|&index| {
+            let actor = &self.actors[index];
+            actor.triggers.script_events(actor.entity)
+        })
     }
 
     pub(crate) fn sample(&self, name: &str) -> Option<AnimationControllerSample> {

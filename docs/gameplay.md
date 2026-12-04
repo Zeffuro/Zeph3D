@@ -126,9 +126,13 @@ For a visible hover highlight, select the entity that owns the visual, choose **
 
 A **Gameplay State Machine** can run on any ordinary Hierarchy entity, including a door with no movement components. Name your own states, such as `Locked` and `Open`, and choose what triggers each transition. Add an **Animation State Machine** to the visual when you want to switch clips. Jump is a separate, optional setting on the 3D Character Controller.
 
-To show a character name under the mouse, add a **Gameplay State Machine** to the entity that displays the character. Make two states, such as `Hidden` and `Showing name`. Set the forward transition to **Pointer over this visual** and the return transition to **Pointer outside this visual**. Use **State output** or **Add entry write** to update a Text variable, then bind a HUD label to it. The same shared graph can be assigned to several actors. Outline and Character Controller are optional.
+To show a character name under the mouse, add a **Gameplay State Machine** to the entity that displays the character. Make two states, such as `Hidden` and `Showing name`. Set the forward transition to **Pointer over this entity** and the return transition to **Pointer outside this entity**. Use **State output** or **Add entry write** to update a Text variable, then bind a HUD label to it. The same shared graph can be assigned to several actors. Outline and Character Controller are optional.
 
 The pointer tests the current game view. A closer object or terrain can cover a target, Sprite texture holes let the pointer through, and menus and scrollable UI take priority. For a mesh with an alpha-masked material, the hit area follows its triangles, including gaps painted into its texture. A mouse held still can enter or leave when the camera or an object moves.
+
+Choose **Add Component → Gameplay → Pointer Area** to size the target independently of the art or to make a hotspot on an empty entity. Enable **Planar** for a rectangle in the entity's local XY plane, or set Width, Height and Depth for a box. The area follows the entity and its parents. A foreground visual or terrain can cover it. The component is used for picking and has no physics body or sensor.
+
+To receive the same changes in a script, turn on **Scene Settings → Script input → Visual pointer events**. Both Luau and project Rust receive the exit of the previous target before the enter of the new one. HUD controls that capture the cursor clear the world target. [Script examples](script-api.md#visual-pointer-events)
 
 In a new **Third Person** project, select **Course Objective** in the Hierarchy to see a working example. Its transitions watch the pickup counter, and its **State output** supplies the HUD hint. Rename a state and apply the edit to change that hint in Play.
 
@@ -142,6 +146,14 @@ Open [Sentry Switchyard](../projects/showcase/sentry-switchyard.project.json) fo
 4. Choose **Apply behavior machine** and test in Play. For reuse, save the branch as a prefab before adding scene-specific sensor references, or include the sensor in the prefab. Placed copies maintain independent state and timers. Configure each copy's sensor and output bindings as needed.
 
 Use **Move to offset** or **Ping-pong** for local movement on a visual branch. A machine with only **Hold** states can live directly on a trigger, as the exit rule does in the sample.
+
+### Select world objects with a keyboard or controller
+
+In **Project → Input Map**, make three named actions with **Gameplay** bindings for Next, Previous, and Activate. Give each action a keyboard binding, a controller binding, or both. For example, bind Page Down and D-pad Right to Next, Page Up and D-pad Left to Previous, and Enter and gamepad X to Activate. In **Scene Settings → World Selection**, assign those three actions and apply the settings.
+
+Add **Gameplay → World Selectable** to each target in the Hierarchy. Lower Order values come first when moving forward. Give targets different Order values when their order matters. Next and Previous wrap around the eligible targets. The first navigation press chooses a target and Activate acts on that target. Hidden branches are skipped. The game menu takes input priority.
+
+Use **World focus on this entity**, **World focus off this entity**, or **World selection activated** as gameplay state-machine conditions. To add custom feedback or actions in Luau or project Rust, read the [focused and activated entities](script-api.md#world-selection). World Selectable works on empty entities and on visuals in XY and 3D scenes.
 
 ### Use player input in gameplay states
 
@@ -181,12 +193,12 @@ Open **Shared graph definition → Binding slots** to add a sensor or typed vari
 
 Open [Sentry Outpost](../projects/showcase/sentry-outpost.project.json) and press **F5**. Watch one sentry stop at a barrier while the other patrols. Use **WASD** to visit both orange pads, then reach the green exit. **Pause → Restart** resets the outpost.
 
-1. Select the moving actor in the Hierarchy and add **Character Motor 3D** and **Gameplay State Machine** on the same entity. Place its skinned visual on the actor or a child. In **Character Motor 3D**, choose **Fit Capsule to Visual** to set the capsule height and feet offset from the body. Adjust the radius, speed and ground movement there.
+1. Select the moving actor in the Hierarchy and add **Character Motor 3D** and **Gameplay State Machine** on the same entity. Place its skinned visual on the actor or a child. With **Shape → Capsule**, choose **Fit Capsule to Visual** to set the height and feet offset from the body. With **Shape → Box**, set **Width**, **Height**, and **Depth** to the full collision dimensions along the world X, Y, and Z axes. The box stays upright and aligned to the world axes as the visual turns.
 2. Set a state's **Movement** to **Move with 3D motor** and choose a world direction in **X** and **Z**. For example, X = 0 and Z = −1 moves toward world −Z at full speed. A direction up to length 1 scales the motor speed. **Hold** stops horizontal motion and keeps gravity active.
 3. Use terrain or add **Box Collider 3D** to floor and wall roots. The box uses the entity's position, rotation and scale as its center, rotation and half extents. A separate player **Character Controller** can use the same surfaces.
 4. Choose **Apply behavior machine** and test in Play. An **Animation State Machine** on the visual can use **Horizontal speed** to show idle when the motor hits a wall. Save the actor branch as a prefab to place independent copies under fixed parent transforms.
 
-Scene Character triggers respond to the player. The moving capsules resolve against the scene's solid surfaces.
+Scene Character triggers respond to the player. Character Motors resolve against the scene's solid surfaces.
 
 ### Play a scripted camera shot
 
@@ -447,6 +459,10 @@ The generated starter includes types for `actor.id`, `actor.x`, `actor.y`, and `
 The Scripts tab shows line numbers, syntax colors, and syntax errors in Luau builds. With the source focused, press **Ctrl+G** to go to a line. If your editor includes the bundled language server, opening a script starts Luau Tools. For a source build, put `luau-lsp` on PATH or set `ZEPH_LUAU_LSP` to its absolute path and click **Enable Luau Tools**. Suggestions appear after a brief pause while typing. **Tab** accepts a faint inline suggestion. For the completion list, press **Ctrl+Space**, then accept with **Enter** or **Tab**. **Escape** dismisses suggestions. Hover a diagnostic underline or click an entry in **Problems** to jump to the reported position. In VS Code, set `luau-lsp.platform.type` to `standard`. [Luau Language Server](https://github.com/JohnnyMorganz/luau-lsp)
 
 With Luau Tools on, hover over a name to see its type and available documentation. **Ctrl+click** the name or press **F12** at the caret to go to its definition in project script source.
+
+With Luau Tools or Rust Tools running, place the caret on a symbol and press **F2**, or choose **Rename Symbol** in the source menu. Enter the new name and select **Preview** to review the changed lines in each source file. **Apply Rename** updates the open editors as one operation. **Save All** writes the files. Use **Undo Rename** or **Redo Rename** in a changed file's context menu to reverse or repeat the operation across its files.
+
+Rename uses the references identified by the language tools. Project Rust supports references across managed modules within the crate. Review the preview for dynamic names and check for collisions with existing identifiers, especially in Luau. If a source file changes while the preview is open, start a new preview before applying.
 
 While editing, syntax and language-server diagnostics update after a 500 ms typing pause by default. Open **Problems** at the bottom of Scripts for messages and source locations. Change the delay in **Editor Preferences → Scripts**. Manual completion remains available while diagnostics are pending.
 

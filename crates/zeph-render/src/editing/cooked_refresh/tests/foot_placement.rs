@@ -7,7 +7,16 @@ use crate::{
     editing::{EntityPropertyEdit, ReparentMode},
 };
 
-fn write_skin(fixture: &Fixture, id: &str, left_ankle: &str) -> Result<()> {
+pub(super) fn write_skin(fixture: &Fixture, id: &str, left_ankle: &str) -> Result<()> {
+    write_skin_with_clips(fixture, id, left_ankle, [("Idle", 1.0), ("Walk", 1.0)])
+}
+
+pub(super) fn write_skin_with_clips(
+    fixture: &Fixture,
+    id: &str,
+    left_ankle: &str,
+    clips: [(&str, f32); 2],
+) -> Result<()> {
     let parents = [None, Some(0), Some(1), Some(2), Some(0), Some(4), Some(5)];
     let offsets = [
         [0.0, 1.0, 0.0],
@@ -40,13 +49,13 @@ fn write_skin(fixture: &Fixture, id: &str, left_ankle: &str) -> Result<()> {
     ];
     let skin = SkinAsset::new_imported(
         joints,
-        vec![
-            AnimationClip {
-                duration: 1.0,
+        clips
+            .iter()
+            .map(|&(_, duration)| AnimationClip {
+                duration,
                 tracks: vec![Vec::new(); 7],
-            };
-            2
-        ],
+            })
+            .collect(),
         [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
             .into_iter()
             .map(|position| SkinVertex {
@@ -68,7 +77,7 @@ fn write_skin(fixture: &Fixture, id: &str, left_ankle: &str) -> Result<()> {
         positions
             .map(|position| Mat4::from_translation(-position).to_cols_array_2d())
             .to_vec(),
-        vec!["Idle".into(), "Walk".into()],
+        clips.iter().map(|&(name, _)| name.into()).collect(),
     )?
     .with_joint_names(names.map(|name| Some(name.into())).to_vec())?;
     let id = AssetId::parse(id)?;
@@ -149,6 +158,7 @@ fn legacy_foot_placement_survives_conversion_and_visual_history() -> Result<()> 
         property: EntityPropertyEdit::ReplaceLocomotionWithAnimationStateMachine {
             value: Box::new(AnimationStateMachine {
                 initial: "Rest".into(),
+                inputs: Default::default(),
                 states: vec![AnimationState {
                     name: "Rest".into(),
                     clip: "Idle".into(),

@@ -33,6 +33,7 @@ fn transition(
 fn machine() -> AnimationStateMachine {
     AnimationStateMachine {
         initial: "Latch glows".into(),
+        inputs: BTreeMap::new(),
         states: vec![
             state("Latch glows", "Slow Pulses", true),
             state("Ouvrir", "Turn Key", false),
@@ -61,6 +62,42 @@ fn resolve(clip: &str) -> Option<(usize, f32)> {
 
 fn advance(animator: &mut Animator, dt: f32, actions: &[Action]) {
     animator.step(dt, |action| actions.contains(&action), |_| None, None);
+}
+
+#[test]
+fn animation_input_conditions_require_declared_matching_finite_operands() {
+    let mut machine = machine();
+    machine.transitions[0].when = AnimationCondition::InputEquals {
+        input: "power".into(),
+        value: AnimationInputValue::Toggle(true),
+    };
+    assert!(machine.validate().is_err());
+    machine
+        .inputs
+        .insert("power".into(), AnimationInputValue::Number(0.25));
+    assert!(machine.validate().is_err());
+    machine.transitions[0].when = AnimationCondition::InputEquals {
+        input: "power".into(),
+        value: AnimationInputValue::Number(f32::INFINITY),
+    };
+    assert!(machine.validate().is_err());
+    machine.transitions[0].when = AnimationCondition::InputEquals {
+        input: "power".into(),
+        value: AnimationInputValue::Number(0.25),
+    };
+    machine.inputs.insert(
+        ANIMATION_STATE_FIELD.into(),
+        AnimationInputValue::Toggle(true),
+    );
+    assert!(machine.validate().is_err());
+    machine.inputs.remove(ANIMATION_STATE_FIELD);
+
+    let serialized = serde_json::to_string(&machine).unwrap();
+    let reloaded: AnimationStateMachine = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(reloaded, machine);
+    let mut animator = Animator::new(&machine, resolve).unwrap();
+    advance(&mut animator, 0.125, &[]);
+    assert_eq!(animator.snapshot().state, "Ouvrir");
 }
 
 #[test]
@@ -239,28 +276,25 @@ fn animation_machine_matches_all_controller_conditions_on_the_same_tick() {
         horizontal_speed,
         vertical_speed: -0.5,
     };
+    assert_eq!(animator.snapshot().controller, None);
     advance(&mut animator, 0.125, &[]);
-    animator.step(
-        0.125,
-        |_| false,
-        |_| None,
-        Some(AnimationControllerSample::Planar { speed: 2.0 }),
-    );
+    let planar = Some(AnimationControllerSample::Planar { speed: 2.0 });
+    animator.step(0.125, |_| false, |_| None, planar);
+    assert_eq!(animator.snapshot().controller, planar);
+    animator.step(0.0, |_| false, |_| None, Some(sample(false, 3.0)));
+    assert_eq!(animator.snapshot().controller, planar);
     animator.step(0.125, |_| false, |_| None, Some(sample(false, 1.0)));
     animator.step(0.125, |_| false, |_| None, Some(sample(true, 2.0)));
     assert_eq!(animator.snapshot().state, "Latch glows");
-    animator.step(
-        0.125,
-        |_| false,
-        |_| None,
-        Some(AnimationControllerSample::Spatial {
-            grounded: false,
-            auto_stepping: true,
-            horizontal_speed: 2.0,
-            vertical_speed: -0.5,
-        }),
-    );
+    let spatial = Some(AnimationControllerSample::Spatial {
+        grounded: false,
+        auto_stepping: true,
+        horizontal_speed: 2.0,
+        vertical_speed: -0.5,
+    });
+    animator.step(0.125, |_| false, |_| None, spatial);
     assert_eq!(animator.snapshot().state, "Ouvrir");
+    assert_eq!(animator.snapshot().controller, spatial);
 }
 
 #[test]

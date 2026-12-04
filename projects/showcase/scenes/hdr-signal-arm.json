@@ -1,0 +1,23 @@
+{
+  "id": "hdr-signal-arm",
+  "title": "HDR Signal Arm",
+  "background": [0.010, 0.020, 0.036],
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 2.4,
+    "local_lights": [
+      { "name": "Warm arm key", "position": [-1.25, 0.85, 1.4], "color": [1.0, 0.55, 0.3], "intensity": 12, "range": 4.0 },
+      { "name": "Cool arm fill", "position": [1.2, 0.35, 1.2], "color": [0.28, 0.64, 1.0], "intensity": 8, "range": 3.0 }
+    ],
+    "shadow_cascades": { "split_depth": 7.7, "blend_width": 2, "far_depth": 20 },
+    "ambient_occlusion": { "radius": 0.55, "intensity": 1.0 },
+    "bloom": { "threshold": 0.88, "intensity": 0.24 }
+  },
+  "geometry": {
+    "type": "skinned",
+    "asset": "anim/textured-signal-arm",
+    "clip": 0,
+    "blend_to": 1,
+    "blend_weight": 0.14
+  }
+}

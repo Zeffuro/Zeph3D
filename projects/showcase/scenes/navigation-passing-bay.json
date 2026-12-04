@@ -1,0 +1,27 @@
+{
+  "id": "navigation-passing-bay",
+  "title": "Crowd Navigation Passing Bay",
+  "background": [0.015, 0.029, 0.048],
+  "projection": "isometric",
+  "hdr": { "shadow_cascades": {} },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "deck", "name": "Corridor floor", "transform": { "translation": [0, -0.15, 0], "scale": [4.5, 0.15, 1.5] }, "visual": { "type": "cube" } },
+      { "id": "north-wall", "name": "North wall", "transform": { "translation": [0, 0.16, -1.0], "scale": [4.49, 0.16, 0.48] }, "visual": { "type": "cube" } },
+      { "id": "south-west", "name": "South west wall", "transform": { "translation": [-2.5, 0.16, 1.0], "scale": [1.99, 0.16, 0.48] }, "visual": { "type": "cube" } },
+      { "id": "south-east", "name": "South east wall", "transform": { "translation": [2.5, 0.16, 1.0], "scale": [1.99, 0.16, 0.48] }, "visual": { "type": "cube" } },
+      { "id": "bay-marker", "name": "Passing bay", "transform": { "translation": [0, 0.021, 1.0], "scale": [0.42, 0.021, 0.42] }, "visual": { "type": "cube" } },
+      { "id": "west-unit", "name": "West unit", "transform": { "translation": [-3.0, 0.25, 0], "scale": [0.23, 0.25, 0.23] }, "visual": { "type": "cube" } },
+      { "id": "east-unit", "name": "East unit", "transform": { "translation": [3.0, 0.38, 0], "scale": [0.21, 0.38, 0.21] }, "visual": { "type": "cube" } }
+    ],
+    "navigation": {
+      "grid": { "width": 9, "height": 3, "cell_size": 1.0, "origin": [-4.5, -1.5] },
+      "obstacles": ["north-wall", "south-west", "south-east"],
+      "units": ["west-unit", "east-unit"],
+      "speed": 4.0,
+      "seed": 301,
+      "crowd_avoidance": true
+    }
+  }
+}

@@ -185,14 +185,21 @@ impl<'a> Constraints<'a> {
 
     fn validate_texture_bindings(&self, project: &Project) -> Result<()> {
         let textures = &self.prepared.textures;
+        if project
+            .item_icon_textures
+            .iter()
+            .any(|id| textures.contains_key(id))
+        {
+            project.validate_item_icon_budget()?;
+        }
         for id in project.terrain_texture_ids() {
             if let Some((texture, _)) = textures.get(id) {
                 validate_terrain_texture(id, texture)?;
             }
         }
-        for id in project.decal_texture_ids() {
+        for (id, srgb) in project.decal_textures() {
             if let Some((texture, _)) = textures.get(id) {
-                validate_decal_color_space(id, texture)?;
+                validate_decal_color_space(id, texture, srgb)?;
             }
         }
         for root in project.authored_runtime_ui_roots() {
@@ -226,6 +233,7 @@ impl<'a> Constraints<'a> {
                 | Change::LinkedRuntimeUi(..)
                 | Change::GameplayValues(..)
                 | Change::GameVariables(..)
+                | Change::GameplayUiActions(..)
                 | Change::GameplayCatalog(..)
                 | Change::HudGameplayLabels(..)
                 | Change::GameplayVisibility(..)

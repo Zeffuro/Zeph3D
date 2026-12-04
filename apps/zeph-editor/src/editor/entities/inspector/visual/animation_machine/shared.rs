@@ -13,8 +13,8 @@ use zeph_render::{
 };
 
 use super::{
-    ConditionOptions, Controller, InspectorEdit, MachineDraft, SelectionView, inline_edit,
-    property_row,
+    ConditionOptions, Controller, InspectorEdit, MachineDraft, SelectionView, choose_clip_target,
+    inline_edit, property_row,
 };
 use crate::editor::{animation::DraggedAnimationGraph, scene_tabs::available_id};
 
@@ -171,7 +171,7 @@ impl SourceDraft {
             ui.weak(warning);
         }
         let changed = current != Some(&*binding);
-        let (apply, revert, remove) = ui
+        let (apply, revert) = ui
             .horizontal_wrapped(|ui| {
                 let apply = ui
                     .add_enabled(
@@ -182,12 +182,11 @@ impl SourceDraft {
                 let revert = ui
                     .add_enabled(changed, egui::Button::new("Revert bindings"))
                     .clicked();
-                let remove = current.is_some() && ui.small_button("Remove state machine").clicked();
-                (apply, revert, remove)
+                (apply, revert)
             })
             .inner;
-        if apply || remove {
-            let value = apply.then(|| Box::new(binding.clone()));
+        if apply {
+            let value = Some(Box::new(binding.clone()));
             return Some(InspectorEdit::Apply(
                 selection.edit(EntityPropertyEdit::AnimationGraphBinding { value }),
             ));
@@ -263,7 +262,7 @@ fn binding_fields(
     for &slot in &slots {
         let selected = binding.clips.get(slot).map(String::as_str);
         let chosen = ui.push_id(("clip", slot), |ui| {
-            choose_target(ui, slot, selected, clips.iter().map(|(_, name)| *name))
+            choose_clip_target(ui, slot, selected, clips.iter().map(|(_, name)| *name))
         });
         if let Some(choice) = chosen.inner {
             binding.clips.insert(slot.to_owned(), choice);
@@ -307,7 +306,9 @@ fn binding_fields(
             "Clip aliases",
             &mut binding.clips,
             |name| slots.contains(name),
-            &clips.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+            |ui, label, selected| {
+                choose_clip_target(ui, label, selected, clips.iter().map(|(_, name)| *name))
+            },
             |name| {
                 !name.trim().is_empty() && name.len() <= 255 && !name.chars().any(char::is_control)
             },
@@ -317,7 +318,9 @@ fn binding_fields(
             "Variable aliases",
             &mut binding.variables,
             |name| variables.contains_key(name),
-            &values.keys().map(String::as_str).collect::<Vec<_>>(),
+            |ui, label, selected| {
+                choose_target(ui, label, selected, values.keys().map(String::as_str))
+            },
             |name| valid_gameplay_name(name.strip_prefix("game/").unwrap_or(name).as_bytes()),
         );
     });
@@ -414,7 +417,7 @@ impl AliasDraft {
         title: &str,
         aliases: &mut BTreeMap<String, String>,
         required: impl Fn(&str) -> bool,
-        choices: &[&str],
+        pick_target: impl Fn(&mut egui::Ui, &str, Option<&str>) -> Option<String>,
         valid_slot: impl Fn(&str) -> bool,
     ) {
         ui.push_id(title, |ui| {
@@ -422,9 +425,7 @@ impl AliasDraft {
             let mut remove = None;
             for (slot, target) in aliases.iter_mut().filter(|(slot, _)| !required(slot)) {
                 ui.push_id(("alias", slot.as_str()), |ui| {
-                    if let Some(choice) =
-                        choose_target(ui, slot, Some(target), choices.iter().copied())
-                    {
+                    if let Some(choice) = pick_target(ui, slot, Some(target)) {
                         *target = choice;
                     }
                     if ui.small_button("Remove alias").clicked() {
@@ -438,12 +439,7 @@ impl AliasDraft {
             property_row(ui, "New slot", |ui, label| {
                 ui.text_edit_singleline(&mut self.slot).labelled_by(label);
             });
-            if let Some(choice) = choose_target(
-                ui,
-                "Target",
-                self.target.as_deref(),
-                choices.iter().copied(),
-            ) {
+            if let Some(choice) = pick_target(ui, "Target", self.target.as_deref()) {
                 self.target = Some(choice);
             }
             let slot = self.slot.trim();

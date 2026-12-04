@@ -1,7 +1,16 @@
 use anyhow::Result;
+use glam::Mat4;
+use zeph_rhi::MaterialDecalFrame;
 
 use super::{LINEAR_FORMAT, bind, fullscreen, pipeline, target, texture, uniform};
 use crate::{attachments::HDR_FORMAT, gpu_errors};
+
+mod decal_history;
+use decal_history::DecalHistory;
+#[cfg(windows)]
+mod decal_response;
+#[cfg(windows)]
+use decal_response::DecalResponse;
 
 pub(super) struct Inputs<'a> {
     pub source: &'a wgpu::TextureView,
@@ -9,12 +18,18 @@ pub(super) struct Inputs<'a> {
     pub depth: [&'a wgpu::TextureView; 2],
     pub color: [&'a wgpu::TextureView; 2],
     pub settings: &'a wgpu::Buffer,
+    pub material_decals: bool,
+    #[cfg(windows)]
+    pub decal_response: bool,
 }
 
 pub(super) struct HdrResolve {
     reprojection: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
     transform: wgpu::Buffer,
+    decal_history: Option<DecalHistory>,
+    #[cfg(windows)]
+    decal_response: Option<DecalResponse>,
     prepared: Option<Prepared>,
 }
 
@@ -31,6 +46,7 @@ struct Prepared {
 struct Groups {
     reprojection: wgpu::BindGroup,
     resolve: wgpu::BindGroup,
+    decal_resolve: Option<wgpu::BindGroup>,
     present: wgpu::BindGroup,
 }
 
@@ -77,6 +93,9 @@ impl HdrResolve {
                 reprojection,
                 present,
                 transform,
+                decal_history: None,
+                #[cfg(windows)]
+                decal_response: None,
                 prepared: None,
             }
         })
@@ -88,17 +107,41 @@ impl HdrResolve {
         resolve: &wgpu::RenderPipeline,
         input: Inputs<'_>,
     ) -> Result<()> {
-        if self.prepared.as_ref().is_some_and(|prepared| {
-            &prepared.source == input.source
-                && &prepared.motion == input.motion
-                && prepared.depth.each_ref() == input.depth
-                && prepared.color.each_ref() == input.color
-                && &prepared.settings == input.settings
-                && &prepared.resolve == resolve
-        }) {
+        #[cfg(windows)]
+        let response_ready = self.decal_response.is_some() == input.decal_response;
+        #[cfg(not(windows))]
+        let response_ready = true;
+        if response_ready
+            && self.prepared.as_ref().is_some_and(|prepared| {
+                &prepared.source == input.source
+                    && &prepared.motion == input.motion
+                    && prepared.depth.each_ref() == input.depth
+                    && prepared.color.each_ref() == input.color
+                    && &prepared.settings == input.settings
+                    && &prepared.resolve == resolve
+                    && (!input.material_decals || prepared.groups[0].decal_resolve.is_some())
+            })
+        {
             return Ok(());
         }
 
+        if input.material_decals && self.decal_history.is_none() {
+            self.decal_history = Some(DecalHistory::new(device)?);
+        }
+        #[cfg(windows)]
+        {
+            self.decal_response = if input.decal_response {
+                Some(DecalResponse::new(
+                    device,
+                    &input,
+                    self.decal_history
+                        .as_ref()
+                        .expect("prepared material decal history"),
+                )?)
+            } else {
+                None
+            };
+        }
         self.prepared = Some(gpu_errors(device, "binding HDR temporal inputs", || {
             let groups = std::array::from_fn(|write| {
                 let previous = write ^ 1;
@@ -125,6 +168,11 @@ impl HdrResolve {
                             uniform(3, input.settings),
                         ],
                     ),
+                    decal_resolve: self
+                        .decal_history
+                        .as_ref()
+                        .filter(|_| input.material_decals)
+                        .map(|decals| decals.bind(device, &input, write)),
                     present: bind(
                         device,
                         &self.present,
@@ -158,18 +206,53 @@ impl HdrResolve {
         );
     }
 
+    pub(super) fn write_decal_history(
+        &self,
+        queue: &wgpu::Queue,
+        cameras: [Mat4; 2],
+        frame: MaterialDecalFrame<'_>,
+        use_tiles: bool,
+        zero: bool,
+    ) {
+        self.decal_history
+            .as_ref()
+            .expect("prepared material decal temporal resolve")
+            .write(queue, cameras, frame, use_tiles, zero);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn decal_response(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        write: usize,
+    ) -> Option<&wgpu::Texture> {
+        self.decal_response
+            .as_ref()
+            .map(|response| response.encode(encoder, write))
+    }
+
     pub(super) fn resolve(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         resolve: &wgpu::RenderPipeline,
         write: usize,
+        material_decals: bool,
     ) {
         let prepared = self.prepared.as_ref().unwrap();
         let groups = &prepared.groups[write];
+        let (pipeline, group) = if material_decals {
+            let decals = self
+                .decal_history
+                .as_ref()
+                .expect("prepared material decal temporal resolve");
+            (&decals.pipeline, groups.decal_resolve.as_ref().unwrap())
+        } else {
+            (resolve, &groups.resolve)
+        };
         fullscreen(
             encoder,
             "HDR temporal resolve",
-            (resolve, &groups.resolve),
+            (pipeline, group),
             &prepared.color[write],
             None,
         );

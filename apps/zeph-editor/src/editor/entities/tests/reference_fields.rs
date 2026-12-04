@@ -245,17 +245,39 @@ fn luau_script_inspector_picks_a_stable_id_and_requests_creation() -> anyhow::Re
         matches!(create, Some(InspectorEdit::CreateScript { name }) if name == "second-motion")
     );
 
-    let (_, shapes) = draw(&scene, vec![]);
-    draw(&scene, pointer_click(script_icon_position(&shapes, false)));
-    let (_, shapes) = draw(&scene, vec![]);
-    let (remove, _) = draw(&scene, click(&shapes, "Remove Component"));
-    assert!(
-        matches!(remove, Some(InspectorEdit::Apply(EditCommand::SetEntityProperty {
+    let mut draw_header = |events| {
+        let mut edit = None;
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                (_, edit) = editor.inspector_header(
+                    ui,
+                    "workshop",
+                    &scene,
+                    InspectorMode::Idle,
+                    true,
+                    None,
+                );
+            },
+        );
+        (edit, output.shapes)
+    };
+    let (_, shapes) = draw_header(vec![]);
+    draw_header(click(&shapes, "Remove Component"));
+    let (_, shapes) = draw_header(vec![]);
+    let (remove, _) = draw_header(click(&shapes, "Luau Script"));
+    assert!(matches!(remove, Some(EditCommand::SetEntityProperty {
         entities,
         property: EntityPropertyEdit::ComponentPresence { component, present: false },
         ..
-    })) if entities == ["tip"] && component == LUAU_SCRIPT_ID)
-    );
+    }) if entities == ["tip"] && component == LUAU_SCRIPT_ID));
     Ok(())
 }
 

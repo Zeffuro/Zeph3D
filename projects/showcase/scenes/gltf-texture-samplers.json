@@ -1,0 +1,6 @@
+{
+  "id": "gltf-texture-samplers",
+  "title": "glTF Texture Samplers",
+  "background": [0.012, 0.018, 0.029],
+  "geometry": { "type": "mesh", "asset": "mesh/texture-sampler-panel", "spin_radians_per_second": 0.95 }
+}

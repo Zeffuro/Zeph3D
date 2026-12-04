@@ -30,6 +30,8 @@ impl SceneEditEffects {
             }
             Change::LightingSettings(index, ..) if scene == index => &mut self.lighting,
             Change::Entities(index, ..)
+            | Change::ScriptVisualPointerEvents(index, ..)
+            | Change::WorldSelection(index, ..)
             | Change::Transform(index, ..)
             | Change::ConvertedScene(index, ..)
                 if scene == index =>
@@ -77,13 +79,11 @@ impl SceneEditEffects {
                     .runtime_ui_id()
                     .and_then(|id| project.runtime_ui(id))
                     .is_some_and(|document| {
-                        crate::runtime_ui::item_lists::bindings(document).any(
-                            |(_, source, selection)| {
-                                source.into_iter().chain(selection).any(|name| {
-                                    name.starts_with(zeph_gameplay::GAME_VARIABLE_PREFIX)
-                                })
-                            },
-                        )
+                        crate::runtime_ui::item_lists::bindings(document).any(|binding| {
+                            binding
+                                .variables()
+                                .any(|name| name.starts_with(zeph_gameplay::GAME_VARIABLE_PREFIX))
+                        })
                     }) =>
             {
                 &mut self.runtime_ui

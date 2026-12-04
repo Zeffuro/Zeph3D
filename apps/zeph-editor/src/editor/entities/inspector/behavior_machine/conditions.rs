@@ -5,7 +5,8 @@ use eframe::egui;
 use zeph_input::{Action, ActionMap, Context};
 use zeph_render::{
     BehaviorCondition as Condition, BehaviorGraphSlots, BehaviorStateMachine, BehaviorTransition,
-    CharacterTriggerPhase as Phase, EntityScene, GameplayValue, MAX_BEHAVIOR_CONDITIONS,
+    CharacterTriggerPhase as Phase, EntityScene, GameplayValue, IntegerComparison,
+    MAX_BEHAVIOR_CONDITIONS,
 };
 
 use super::property_row;
@@ -17,6 +18,7 @@ pub(super) struct Options<'a> {
     pub(super) values: &'a BTreeMap<String, GameplayValue>,
     pub(super) input: &'a ActionMap,
     pointer_available: bool,
+    world_selectable: bool,
 }
 
 struct Sensor<'a> {
@@ -29,19 +31,30 @@ enum Kind {
     Sensor,
     Timer,
     Variable,
+    Integer(IntegerComparison),
     Action,
     PointerOver,
     PointerOutside,
+    WorldFocused,
+    WorldUnfocused,
+    WorldActivated,
 }
 
 impl Kind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 13] = [
         Self::Sensor,
         Self::Timer,
         Self::Variable,
+        Self::Integer(IntegerComparison::LessThan),
+        Self::Integer(IntegerComparison::AtMost),
+        Self::Integer(IntegerComparison::AtLeast),
+        Self::Integer(IntegerComparison::GreaterThan),
         Self::Action,
         Self::PointerOver,
         Self::PointerOutside,
+        Self::WorldFocused,
+        Self::WorldUnfocused,
+        Self::WorldActivated,
     ];
 
     fn of(condition: &Condition) -> Self {
@@ -49,9 +62,13 @@ impl Kind {
             Condition::Trigger { .. } => Self::Sensor,
             Condition::AfterTicks { .. } => Self::Timer,
             Condition::Equals { .. } => Self::Variable,
+            Condition::CompareInteger { comparison, .. } => Self::Integer(*comparison),
             Condition::Pressed { .. } => Self::Action,
             Condition::PointerOverVisual => Self::PointerOver,
             Condition::PointerOutsideVisual => Self::PointerOutside,
+            Condition::WorldFocused => Self::WorldFocused,
+            Condition::WorldUnfocused => Self::WorldUnfocused,
+            Condition::WorldActivated => Self::WorldActivated,
         }
     }
 
@@ -60,9 +77,16 @@ impl Kind {
             Self::Sensor => "Sensor event",
             Self::Timer => "Elapsed ticks",
             Self::Variable => "Variable equals",
+            Self::Integer(IntegerComparison::LessThan) => "Integer less than",
+            Self::Integer(IntegerComparison::AtMost) => "Integer at most",
+            Self::Integer(IntegerComparison::AtLeast) => "Integer at least",
+            Self::Integer(IntegerComparison::GreaterThan) => "Integer greater than",
             Self::Action => "Action pressed",
-            Self::PointerOver => "Pointer over this visual",
-            Self::PointerOutside => "Pointer outside this visual",
+            Self::PointerOver => "Pointer over this entity",
+            Self::PointerOutside => "Pointer outside this entity",
+            Self::WorldFocused => "World focus on this entity",
+            Self::WorldUnfocused => "World focus off this entity",
+            Self::WorldActivated => "World selection activated",
         }
     }
 }
@@ -77,6 +101,7 @@ impl<'a> Options<'a> {
         values: &'a BTreeMap<String, GameplayValue>,
         input: &'a ActionMap,
         pointer_available: bool,
+        world_selectable: bool,
     ) -> Self {
         let character_triggers: BTreeSet<_> = scene
             .character
@@ -106,6 +131,7 @@ impl<'a> Options<'a> {
             values,
             input,
             pointer_available,
+            world_selectable,
         }
     }
 
@@ -123,6 +149,7 @@ impl<'a> Options<'a> {
             values: &slots.variables,
             input,
             pointer_available: true,
+            world_selectable: true,
         }
     }
 
@@ -192,6 +219,7 @@ impl<'a> Options<'a> {
                 .truncate()
                 .selected_text(current.label())
                 .show_ui(ui, |ui| {
+                    let has_integers = self.integer_values().next().is_some();
                     for kind in Kind::ALL {
                         let unavailable = match kind {
                             Kind::Sensor if self.sensors.is_empty() => Some(if self.scene.is_some() {
@@ -204,15 +232,24 @@ impl<'a> Options<'a> {
                             } else {
                                 "This graph has no variable slots."
                             }),
+                            Kind::Integer(_) if !has_integers => Some(if self.is_shared() {
+                                "Add an Integer variable slot under Binding slots."
+                            } else {
+                                "Declare an Integer gameplay variable in Scene Settings or Project Settings."
+                            }),
                             Kind::PointerOver | Kind::PointerOutside if !self.pointer_available => {
-                                Some("Give this entity a visual first.")
+                                Some("Add a visual or Pointer Area to this entity.")
+                            }
+                            Kind::WorldFocused | Kind::WorldUnfocused | Kind::WorldActivated
+                                if !self.world_selectable => {
+                                Some("Add World Selectable to this entity.")
                             }
                             _ => None,
                         };
                         let response = ui.add_enabled(unavailable.is_none(), egui::Button::selectable(current == kind, kind.label()));
                         if let Some(reason) = unavailable {
                             response.on_disabled_hover_text(reason);
-                        } else if response.clicked() && current != kind && let Some(value) = self.default_condition(kind) {
+                        } else if response.clicked() && current != kind && let Some(value) = self.replacement_condition(kind, condition) {
                             *condition = value;
                         }
                     }
@@ -230,12 +267,21 @@ impl<'a> Options<'a> {
             Condition::Equals { variable, value } => {
                 typed_value_fields(ui, variable, value, self.values)
             }
+            Condition::CompareInteger {
+                variable, value, ..
+            } => {
+                self.integer_fields(ui, variable, value);
+            }
             Condition::Pressed { action } => action_field(ui, action, self.input),
-            Condition::PointerOverVisual | Condition::PointerOutsideVisual => {}
+            Condition::PointerOverVisual
+            | Condition::PointerOutsideVisual
+            | Condition::WorldFocused
+            | Condition::WorldUnfocused
+            | Condition::WorldActivated => {}
         }
     }
 
-    fn default_condition(&self, kind: Kind) -> Option<Condition> {
+    fn replacement_condition(&self, kind: Kind, current: &Condition) -> Option<Condition> {
         Some(match kind {
             Kind::Sensor => Condition::Trigger {
                 entity: self.sensors.first()?.id.into(),
@@ -243,10 +289,39 @@ impl<'a> Options<'a> {
             },
             Kind::Timer => Condition::AfterTicks { ticks: 60 },
             Kind::Variable => {
-                let (name, value) = self.values.first_key_value()?;
-                Condition::Equals {
-                    variable: name.clone(),
-                    value: value.clone(),
+                let (variable, value) = match current {
+                    Condition::CompareInteger {
+                        variable, value, ..
+                    } => (variable.clone(), GameplayValue::Integer(*value)),
+                    _ => {
+                        let (name, value) = self.values.first_key_value()?;
+                        (name.clone(), value.clone())
+                    }
+                };
+                Condition::Equals { variable, value }
+            }
+            Kind::Integer(comparison) => {
+                let current_integer = match current {
+                    Condition::Equals {
+                        variable,
+                        value: GameplayValue::Integer(value),
+                    }
+                    | Condition::CompareInteger {
+                        variable, value, ..
+                    } if matches!(self.values.get(variable), Some(GameplayValue::Integer(_))) => {
+                        Some((variable.as_str(), *value))
+                    }
+                    _ => None,
+                };
+                let (variable, value) = current_integer.or_else(|| {
+                    self.integer_values()
+                        .next()
+                        .and_then(|(name, initial)| Some((name.as_str(), initial.integer()?)))
+                })?;
+                Condition::CompareInteger {
+                    variable: variable.to_owned(),
+                    comparison,
+                    value,
                 }
             }
             Kind::Action => Condition::Pressed {
@@ -258,7 +333,37 @@ impl<'a> Options<'a> {
             },
             Kind::PointerOver => Condition::PointerOverVisual,
             Kind::PointerOutside => Condition::PointerOutsideVisual,
+            Kind::WorldFocused => Condition::WorldFocused,
+            Kind::WorldUnfocused => Condition::WorldUnfocused,
+            Kind::WorldActivated => Condition::WorldActivated,
         })
+    }
+
+    fn integer_values(&self) -> impl Iterator<Item = (&String, &GameplayValue)> {
+        self.values
+            .iter()
+            .filter(|(_, initial)| matches!(initial, GameplayValue::Integer(_)))
+    }
+
+    fn integer_fields(&self, ui: &mut egui::Ui, variable: &mut String, value: &mut i32) {
+        let title = if self.is_shared() {
+            "Variable slot"
+        } else {
+            "Variable"
+        };
+        if let Some((name, initial)) = choose_variable(ui, title, variable, self.integer_values())
+            && let Some(initial) = initial.integer()
+        {
+            variable.clone_from(name);
+            *value = initial;
+        }
+        property_row(ui, "Value", |ui, label| {
+            let mut field = GameplayValue::Integer(*value);
+            value_field(ui, &mut field).labelled_by(label);
+            if let Some(edited) = field.integer() {
+                *value = edited;
+            }
+        });
     }
 
     fn sensor_fields(&self, ui: &mut egui::Ui, entity: &mut String, phase: &mut Phase) {
@@ -320,6 +425,42 @@ impl<'a> Options<'a> {
     }
 }
 
+pub(super) fn summary(edge: &BehaviorTransition) -> Option<String> {
+    let conditions = || std::iter::once(&edge.when).chain(&edge.also);
+    conditions()
+        .any(|condition| matches!(condition, Condition::CompareInteger { .. }))
+        .then(|| {
+            conditions()
+                .map(|condition| match condition {
+                    Condition::CompareInteger {
+                        variable,
+                        comparison,
+                        value,
+                    } => {
+                        format!("{variable} {} {value}", comparison_symbol(*comparison))
+                    }
+                    Condition::Equals {
+                        variable,
+                        value: GameplayValue::Integer(value),
+                    } => {
+                        format!("{variable} = {value}")
+                    }
+                    _ => Kind::of(condition).label().to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("\nAND ")
+        })
+}
+
+fn comparison_symbol(comparison: IntegerComparison) -> &'static str {
+    match comparison {
+        IntegerComparison::LessThan => "<",
+        IntegerComparison::AtMost => "≤",
+        IntegerComparison::AtLeast => "≥",
+        IntegerComparison::GreaterThan => ">",
+    }
+}
+
 pub(super) fn phase_label(phase: Phase) -> &'static str {
     match phase {
         Phase::Entered => "On enter",
@@ -362,29 +503,42 @@ pub(super) fn typed_value_fields(
     value: &mut GameplayValue,
     values: &BTreeMap<String, GameplayValue>,
 ) {
-    property_row(ui, "Variable", |ui, label| {
-        egui::ComboBox::from_id_salt("variable")
-            .truncate()
-            .selected_text(variable.as_str())
-            .show_ui(ui, |ui| {
-                for (choice, initial) in values {
-                    if ui
-                        .selectable_label(
-                            variable.as_str() == choice,
-                            format!("{choice} ({})", initial.type_label()),
-                        )
-                        .clicked()
-                        && variable.as_str() != choice
-                    {
-                        variable.clone_from(choice);
-                        value.clone_from(initial);
-                    }
-                }
-            })
-            .response
-            .labelled_by(label);
-    });
+    if let Some((name, initial)) = choose_variable(ui, "Variable", variable, values.iter()) {
+        variable.clone_from(name);
+        value.clone_from(initial);
+    }
     property_row(ui, "Value", |ui, label| {
         value_field(ui, value).labelled_by(label)
     });
+}
+
+fn choose_variable<'a>(
+    ui: &mut egui::Ui,
+    title: &str,
+    variable: &str,
+    values: impl Iterator<Item = (&'a String, &'a GameplayValue)>,
+) -> Option<(&'a String, &'a GameplayValue)> {
+    property_row(ui, title, |ui, label| {
+        let response = egui::ComboBox::from_id_salt("variable")
+            .truncate()
+            .selected_text(variable)
+            .show_ui(ui, |ui| {
+                let mut selected = None;
+                for (choice, initial) in values {
+                    if ui
+                        .selectable_label(
+                            variable == choice,
+                            format!("{choice} ({})", initial.type_label()),
+                        )
+                        .clicked()
+                        && variable != choice
+                    {
+                        selected = Some((choice, initial));
+                    }
+                }
+                selected
+            });
+        response.response.labelled_by(label);
+        response.inner.flatten()
+    })
 }

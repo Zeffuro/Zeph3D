@@ -713,6 +713,8 @@ impl WidgetCreation<'_> {
                     rows: 4,
                     variable: None,
                     selection: None,
+                    filter: None,
+                    show_icons: false,
                 },
                 "",
                 Flow::Overlay,

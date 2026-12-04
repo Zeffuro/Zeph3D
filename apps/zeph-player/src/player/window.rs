@@ -321,7 +321,7 @@ impl Player {
             occluded: false,
             focused,
             cursor: None,
-            character_orbit: false,
+            character_orbit: Default::default(),
             shift_pressed: false,
             control_pressed: false,
             textures,

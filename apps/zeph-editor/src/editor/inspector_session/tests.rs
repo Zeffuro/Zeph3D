@@ -209,10 +209,10 @@ fn marker_apply_and_mixed_playback_each_commit_one_visual_edit() -> Result<()> {
     assert_eq!(replay.editor.session.manifest_json()?, with_marker);
     replay.editor.change_play(PlayCommand::Start)?;
     replay.editor.change_play(PlayCommand::Pause)?;
-    let report = replay.editor.inspect_play_frame()?;
+    let report = replay.editor.inspect_play_frame(None)?;
     assert_eq!(report["entity_animation_events"]["tracks"][0]["emitted"], 0);
     replay.editor.change_play(PlayCommand::Step)?;
-    let report = replay.editor.inspect_play_frame()?;
+    let report = replay.editor.inspect_play_frame(None)?;
     let events = &report["entity_animation_events"];
     assert_eq!(events["tick"], 1);
     let tracks = events["tracks"].as_array().unwrap();
@@ -220,7 +220,7 @@ fn marker_apply_and_mixed_playback_each_commit_one_visual_edit() -> Result<()> {
     assert_eq!(tracks[0]["entity"], ids[0]);
     assert_eq!(tracks[0]["emitted"], 1);
     assert_eq!(tracks[0]["recent"][0]["name"], "marker");
-    assert_eq!(replay.editor.inspect_play_frame()?, report);
+    assert_eq!(replay.editor.inspect_play_frame(None)?, report);
     Ok(())
 }
 

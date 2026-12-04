@@ -137,6 +137,94 @@ impl Fixture {
 }
 
 #[test]
+fn gltf_single_key_pose_imports_as_a_constant_clip() -> Result<()> {
+    let mut fixture = Fixture::new();
+    fixture.document["animations"][0]["channels"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    fixture.document["animations"][0]["samplers"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    fixture.document["accessors"][4]["count"] = 1.into();
+    fixture.document["accessors"][4]["min"] = json!([0]);
+    fixture.document["accessors"][4]["max"] = json!([0]);
+    fixture.document["accessors"][5]["count"] = 1.into();
+    let offset = fixture.document["bufferViews"][4]["byteOffset"]
+        .as_u64()
+        .unwrap() as usize;
+    fixture.buffer[offset..offset + 4].copy_from_slice(&0.0_f32.to_le_bytes());
+    let directory = tempfile::tempdir()?;
+    let path = fixture.write_glb(directory.path())?;
+    let bytes = cook(&path, &AssetId::parse("anim/pose")?)?;
+    let skin = SkinAsset::decode(&Asset::decode(&bytes)?)?;
+    let [clip] = skin.clips() else {
+        panic!("expected one pose")
+    };
+    assert_eq!(clip.duration, 1.0 / 60.0);
+    assert_eq!(clip.tracks[2].len(), 1);
+    assert_eq!(clip.tracks[2][0].time, 0.0);
+    Ok(())
+}
+
+#[test]
+fn gltf_shared_skin_preserves_primitives_from_separate_mesh_nodes() -> Result<()> {
+    let mut fixture = Fixture::new();
+    fixture.document["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "mesh": 1, "skin": 0, "translation": [-100, 0, 0]
+        }));
+    fixture.document["scenes"][0]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(4));
+    let mut mesh = fixture.document["meshes"][0].clone();
+    mesh["primitives"][0]["material"] = json!(1);
+    fixture.document["meshes"]
+        .as_array_mut()
+        .unwrap()
+        .push(mesh);
+    fixture.document["materials"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "pbrMetallicRoughness": {"metallicFactor": 0.1, "roughnessFactor": 0.8}
+        }));
+    let dir = tempfile::tempdir()?;
+    let path = fixture.write_gltf(dir.path())?;
+    let id = AssetId::parse("anim/shared-skin")?;
+    let bytes = animation::cook(&path, &id)?;
+    let skin = SkinAsset::decode(&Asset::decode(&bytes)?)?;
+    assert_eq!(skin.vertices().len(), 6);
+    assert_eq!(skin.indices(), &[0, 1, 2, 3, 4, 5]);
+    assert_eq!(skin.joints().len(), 3);
+    assert_eq!(skin.clips().len(), 1);
+    let surfaces = skin.surfaces().unwrap();
+    assert_eq!(surfaces.primitives.len(), 2);
+    assert_ne!(
+        surfaces.primitives[0].material,
+        surfaces.primitives[1].material
+    );
+    for (first, second) in skin.vertices()[..3].iter().zip(&skin.vertices()[3..]) {
+        assert_eq!(first.vertex.position, second.vertex.position);
+        assert_eq!(first.joints, second.joints);
+    }
+
+    let other_skin = fixture.document["skins"][0].clone();
+    fixture.document["skins"]
+        .as_array_mut()
+        .unwrap()
+        .push(other_skin);
+    fixture.document["nodes"][4]["skin"] = json!(1);
+    let error = animation::cook(&fixture.write_gltf(dir.path())?, &id).unwrap_err();
+    assert!(format!("{error:#}").contains("must share one skin"));
+    Ok(())
+}
+
+#[test]
 fn gltf_and_glb_preserve_joint_slots_bind_matrices_and_independent_key_times() -> Result<()> {
     let fixture = Fixture::new();
     let directory = tempfile::tempdir()?;

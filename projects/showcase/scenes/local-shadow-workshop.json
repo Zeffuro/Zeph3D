@@ -1,0 +1,36 @@
+{
+  "id": "local-shadow-workshop",
+  "title": "Local Shadow Workshop",
+  "background": [0.010, 0.017, 0.029],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 0.22,
+    "shadow_cascades": {},
+    "local_lights": [
+      { "name": "Warm point", "position": [-2.4, 1.65, 1.25], "color": [1.0, 0.41, 0.14],
+        "intensity": 24, "range": 6, "casts_shadows": true },
+      { "name": "Cool spotlight", "position": [2.15, 3.8, 0.55], "color": [0.23, 0.67, 1.0],
+        "intensity": 84, "range": 7, "casts_shadows": true,
+        "spot": { "direction": [0, -1, -0.15], "inner_degrees": 23, "outer_degrees": 34 } }
+    ]
+  },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "floor", "name": "Receiver floor", "visual": { "type": "cube" },
+        "transform": { "translation": [0, -0.16, 0], "scale": [4.1, 0.16, 2.45] } },
+      { "id": "block", "name": "Point light blocker", "visual": { "type": "cube" },
+        "transform": { "translation": [-2.2, 0.46, 0.18], "scale": [0.35, 0.46, 0.32],
+          "rotation_degrees": [0, 18, 0] } },
+      { "id": "rear-wall", "name": "Point light side receiver", "visual": { "type": "cube" },
+        "transform": { "translation": [-2.8, 0.48, -1.9], "scale": [1.14, 0.48, 0.1] } },
+      { "id": "grille", "name": "Cutout shadow caster",
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-gold-grille" },
+        "transform": { "translation": [2.08, 0.92, 0.08], "scale": [0.74, 0.74, 0.74],
+          "rotation_degrees": [-58, 0, 0] } },
+      { "id": "grille-foot", "name": "Grille support", "visual": { "type": "cube" },
+        "transform": { "translation": [2.63, 0.30, -0.17], "scale": [0.065, 0.30, 0.06] } }
+    ]
+  }
+}

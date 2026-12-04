@@ -33,6 +33,10 @@ Scroll over the UI canvas to zoom around the pointer. Drag with the middle mouse
 
 Select a widget and use **Search properties** in Inspector to find a layout control. Try **anchor offset**, or **columns** on a Grid. Search **layout** to show the whole Layout section. Clear the search to return to your previous section layout.
 
+For cards or inventory slots that should wrap when the screen narrows, give the panel a **Grid** child layout and set **Column sizing** to **Responsive**. **Minimum cell width** determines how many columns fit inside the panel's padding. **Shared gap** sets both spacings, and **Column gap** and **Row gap** can override each direction. Give the panel room to resize, then try the portrait and ultrawide presets. **Fixed** keeps an explicit column count.
+
+For a settings row, add a **Row** in Hierarchy and set its **Horizontal anchor** to **Stretch**. Under **Use fixed size**, enter the row height and set the **Gap** between children. Add a **Unicode label**, give it a fixed width with **Horizontal anchor → Start**, and give it enough height if **Wrap text** is on. Set the control's **Horizontal anchor** to **Stretch** so it fills the space after the label and gap. **Stretch** uses the available width on that axis even if **Use fixed size** also has a width. Try the narrowest canvas with the longest translation, then use **Test UI** to try both the control and keyboard navigation.
+
 ## Add a custom full-screen page
 
 1. In a **Third Person** project, press **F5** and try **Pause → Course Guide → Back to Pause**. Stop Play and open **Scene → Runtime UI editor**.
@@ -47,7 +51,7 @@ Select a widget and use **Search properties** in Inspector to find a layout cont
 3. Select the Section and use **Add UI** to add controls or another Section. To move an existing widget into the Section, select it and choose the Section under **Parent**. UI Design shows the contents so you can select and edit them.
 4. Switch between **Expand all sections** and **Initial section states** above the canvas. **Test UI** or Play lets you click individual headers or activate them with Enter or a controller. Closing a Section hides its contents, removes them from focus navigation, and frees their space. Use **Scrolling Column** for a long settings page and set its height to the visible area.
 
-Set a height or minimum height on any existing Panel, Row, Column or Grid you move into a Section so the Section can reserve space for it. Inspect controls below the visible design canvas by selecting them in the hierarchy. Scroll the page in **Test UI** to see them in place.
+Set a height or minimum height on any existing Panel, Row, Column or Grid you move into a Section so the Section can reserve space for it. In **UI Design**, use the wheel over a scrolling panel or drag its scrollbar to reach and select offscreen controls. **Ctrl+wheel** zooms the canvas. Design scroll positions stay with the document and page during the editing session. **Test UI** starts with its own scroll position.
 
 ## Reuse a group of widgets
 
@@ -73,7 +77,11 @@ Keep linked components outside other linked components and their source branches
 
 Use **Typography** in the Item List Inspector to style the row captions. Lists can share a named text style with labels and buttons. Fewer visible rows leave more of the UI drawing budget available for outlines, shadows, and other widgets.
 
+Choose a texture next to a record in **Edit items**, then turn on **Show item icons** in the Item List Inspector. Plain rows keep the same label alignment. Clicking the image selects the same record as clicking its label. Item icon textures share a 32 MiB budget for decoded textures. Reusing the same texture across records uses that budget once.
+
 Use project-wide values when the UI is shared across scenes. Only the configured visible rows are drawn, including for large lists. An empty list draws no rows. If a selected item disappears, the highlight clears and the Text variable keeps the last selected ID until another selection or script update. [Editing lists from scripts](gameplay.md#keep-an-inventory-or-quest-list) shows how to replace the records during Play.
+
+To filter an Item List, add a Text variable and choose it under **Item list → Filter variable**. Set it with a [gameplay button action](#make-a-button-change-a-gameplay-variable) or write to the same Text variable from a script. The list shows labels that contain the query, ignoring letter case and spaces around the query. An empty query shows all items. If the selected item is hidden by the filter, its highlight returns when it becomes visible. Its ID stays in **Selected ID** until a new item is chosen or gameplay updates the value.
 
 ## Control a widget from a script
 
@@ -106,6 +114,8 @@ Open **Runtime UI Unicode Labels** to see shaped text, monochrome emoji fallback
 Open **Display and Graphics Exhibit**, pause, and choose **Settings** for a fullscreen example. Its [UI document](../projects/showcase/assets/ui/player-settings.json) defines the tabs, scrolling settings rows, focus links, details, and Apply bar. Use **Scene → Runtime UI editor** to preview or adjust the layout. With a shaped font atlas, set a button's style to `shaped` to use proportional text. The player supplies values, hardware availability, saving, and display-change confirmation through the settings actions bound to the widgets.
 
 Open the Showcase **Title Screen** scene and select **Test UI** to start at **Signal Workshop**. The **Enter workshop** button loads Display and Graphics Exhibit. Use **Stop** to return to the title designer. Regular Play also follows scene actions. Record Play captures one scene at a time.
+
+In **Inspector → Behavior → Action**, choose **Restart scene** to restart the scene currently running. A Pause menu shared by several scenes can use the same Restart button in each one. Choose a named destination under **Start a scene** when the button should always open a specific scene. If a button from an older project shows a named destination, select **Restart scene** to make it follow the running scene.
 
 On an authored scene with no UI, **Scene → Runtime UI editor** offers **Blank**, **HUD Overlay**, **HUD with Controls**, and **Title Screen**. Choose a starter, optionally pick another scene for the Title Screen's Start button, and select **Create & Attach**. The editor previews the starter and installs its shaped font if needed. **HUD with Controls** adds a pause menu and a page for the standalone game's [input recorder](gameplay.md#let-players-record-a-binding).
 

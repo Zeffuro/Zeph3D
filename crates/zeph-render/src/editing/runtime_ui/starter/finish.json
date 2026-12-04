@@ -35,7 +35,7 @@
       "layout": {"size": [0, 42], "anchor": ["stretch", "start"]}
     },
     {
-      "id": 7, "parent": 4, "kind": {"type": "button", "intent": {"host_action": {"id": "scene/start/main"}}},
+      "id": 7, "parent": 4, "kind": {"type": "button", "intent": {"host_action": {"id": "scene/restart"}}},
       "text": "Restart", "text_style": "action", "navigation": {"up": 6},
       "layout": {"size": [0, 42], "anchor": ["stretch", "start"]}
     }

@@ -1,5 +1,7 @@
 use super::{BodyDesc, BodyState, Shape, Vector, World, quarter_turn, xy};
-use zeph_physics::{BodyHandle, BodyKind, CollisionLayers, ContactKind, PhysicsError, ShapeHandle};
+use zeph_physics::{
+    BodyHandle, BodyKind, CollisionLayers, ContactKind, PhysicsError, RayFilter, ShapeHandle,
+};
 
 const STEP: f32 = 1.0 / 60.0;
 const FLOOR: u32 = 1;
@@ -248,6 +250,73 @@ fn raycast_reports_live_world_units_before_and_after_steps() {
             .unwrap()
             .distance,
         0.0
+    );
+}
+
+#[test]
+fn filtered_ray_respects_body_exclusion_sensors_and_layers_on_both_query_paths() {
+    let mut world = World::new(Vector::ZERO, STEP).unwrap();
+    let (own, _) = spawn(
+        &mut world,
+        BodyKind::Static,
+        Vector::ZERO,
+        Shape::Ball { radius: 0.5 },
+        CollisionLayers::new(FLOOR, 0),
+    );
+    let sensor = world
+        .insert_body(BodyDesc {
+            kind: BodyKind::Static,
+            position: xy(2.0, 0.0),
+            ..Default::default()
+        })
+        .unwrap();
+    world
+        .insert_shape_with_sensor(
+            sensor,
+            Shape::Ball { radius: 0.5 },
+            CollisionLayers::new(FLOOR, 0),
+            true,
+        )
+        .unwrap();
+    let (solid, _) = spawn(
+        &mut world,
+        BodyKind::Static,
+        xy(4.0, 0.0),
+        Shape::Ball { radius: 0.5 },
+        CollisionLayers::new(BALL, 0),
+    );
+    let filter = RayFilter {
+        exclude_body: Some(own),
+        ..RayFilter::default()
+    };
+    for _ in 0..2 {
+        let cast = |filter| world.raycast_filtered(Vector::ZERO, Vector::X, 8.0, filter);
+        assert_eq!(cast(filter).unwrap().unwrap().body, sensor);
+        assert_eq!(
+            cast(RayFilter {
+                include_sensors: false,
+                ..filter
+            })
+            .unwrap()
+            .unwrap()
+            .body,
+            solid
+        );
+        assert!(
+            cast(RayFilter {
+                include_sensors: false,
+                mask: FLOOR,
+                ..filter
+            })
+            .unwrap()
+            .is_none()
+        );
+        world.step();
+    }
+    world.remove_body(own).unwrap();
+    assert_eq!(
+        world.raycast_filtered(Vector::ZERO, Vector::X, 8.0, filter),
+        Err(PhysicsError::StaleBody(own))
     );
 }
 

@@ -21,12 +21,16 @@ use crate::{
 
 use super::{SurfaceKind, SurfaceRange};
 
+mod decals;
 mod deformation;
 mod indices;
 mod pick;
+mod prefab;
+mod prefab_skin;
 mod reuse;
 mod rigid;
 mod runtime_motion;
+mod shared;
 mod singleton;
 mod skin;
 #[cfg(test)]
@@ -34,6 +38,7 @@ mod tests;
 mod translation;
 mod wind;
 
+pub(super) use decals::IndexedSkinReceiver;
 pub(super) use deformation::Deformation;
 pub(super) use reuse::GeometryReuse;
 pub(super) use skin::SkinInput;
@@ -70,7 +75,11 @@ pub(crate) struct AuthoredIndexed {
     wind: wind::WindMotion,
     runtime_motion: Option<runtime_motion::RuntimeMotion>,
     skins: Vec<skin::SkinPlacement>,
+    skin_picks: Vec<usize>,
     rigid_bodies: Vec<rigid::RigidPlacement>,
+    decal_rigid_revision: u64,
+    prefabs: Option<Box<prefab::Placements>>,
+    skinned_prefabs: Option<Box<prefab_skin::SkinnedPrefabs>>,
     translation: Option<translation::Translation>,
     bake: Option<reuse::Bake>,
 }
@@ -97,7 +106,7 @@ impl AuthoredIndexed {
         Self::with_skins(
             project,
             authored_materials,
-            (instances, None),
+            (instances, None, None),
             source_mesh_coordinates,
             reuse,
             foliage,
@@ -108,7 +117,11 @@ impl AuthoredIndexed {
     pub(super) fn with_skins(
         project: &Project,
         authored_materials: &[SurfaceMaterial],
-        (instances, mut skin_input): (&[DrawInstance], Option<SkinInput<'_>>),
+        (instances, mut skin_input, prefabs_input): (
+            &[DrawInstance],
+            Option<SkinInput<'_>>,
+            Option<&crate::entity_runtime::PrefabInstances>,
+        ),
         source_mesh_coordinates: bool,
         reuse: GeometryReuse<'_>,
         mut foliage: impl FnMut(EntityId) -> Foliage,
@@ -116,8 +129,8 @@ impl AuthoredIndexed {
     ) -> Result<Self> {
         zeph_profile::scope!("Pack authored indexed geometry");
         ensure!(
-            !instances.is_empty() && instances.len() <= MAX_RESIDENT_VISIBILITY_INSTANCES,
-            "authored indexed scene requires 1..={MAX_RESIDENT_VISIBILITY_INSTANCES} instances"
+            instances.len() <= MAX_RESIDENT_VISIBILITY_INSTANCES,
+            "authored indexed scene supports up to {MAX_RESIDENT_VISIBILITY_INSTANCES} instances"
         );
         let (previous, mut bake) = reuse.prepare(project, source_mesh_coordinates);
         let mut builder = Geometry {
@@ -128,6 +141,7 @@ impl AuthoredIndexed {
         let mut by_geometry = HashMap::new();
         let mut picks = Vec::with_capacity(instances.len());
         let mut skins = Vec::new();
+        let mut skin_picks = Vec::new();
         let mut rigid_bodies = Vec::new();
         let mut caster_bounds = Bounds::empty();
         for instance in instances {
@@ -141,9 +155,15 @@ impl AuthoredIndexed {
                 let input = skin_input
                     .as_mut()
                     .context("missing indexed skin sampler")?;
-                let (group, placement) =
-                    builder.append_skin(authored_materials, input, binding, instance.transform)?;
+                let (group, placement) = builder.append_skin(
+                    authored_materials,
+                    input,
+                    binding,
+                    None,
+                    instance.transform,
+                )?;
                 skin = Some(skins.len());
+                skin_picks.push(picks.len());
                 skins.push(placement);
                 let index = groups.len();
                 groups.push(group);
@@ -230,7 +250,27 @@ impl AuthoredIndexed {
                 },
             ));
         }
+        let prefabs = prefab::Placements::pack(
+            prefabs_input,
+            project,
+            authored_materials,
+            &mut builder,
+            &mut groups,
+            source_mesh_coordinates,
+        )?;
+        let skinned_prefabs = prefabs_input
+            .is_some_and(|prefabs| {
+                prefabs
+                    .indexed_visuals()
+                    .any(|(visual, _)| matches!(visual, Visual::SkinnedEntity(_)))
+            })
+            .then(|| Box::new(prefab_skin::SkinnedPrefabs::default()));
+        ensure!(
+            !groups.is_empty() || skinned_prefabs.is_some(),
+            "authored indexed scene needs geometry"
+        );
         let mut starts = Vec::with_capacity(groups.len());
+        let empty = groups.is_empty();
         let mut next = 0;
         let mut wind_slots = Vec::new();
         let mut distance_slots = Vec::new();
@@ -260,6 +300,8 @@ impl AuthoredIndexed {
                 groups,
                 wind_slots.iter().map(|&(slot, _)| slot),
             )?
+        } else if empty {
+            ResidentVisibilityInstances::empty_authored()
         } else {
             ResidentVisibilityInstances::new_authored_groups(groups)?
         };
@@ -277,9 +319,13 @@ impl AuthoredIndexed {
             bake.material_keys = builder.material_keys;
         }
         Ok(Self {
-            mesh: builder
-                .indices
-                .into_mesh(builder.vertices, builder.draw_groups)?,
+            mesh: if builder.draw_groups.is_empty() {
+                VisibilityMesh::empty_authored()
+            } else {
+                builder
+                    .indices
+                    .into_mesh(builder.vertices, builder.draw_groups)?
+            },
             instances,
             materials: builder.materials,
             ranges: builder.ranges,
@@ -294,14 +340,51 @@ impl AuthoredIndexed {
             wind,
             runtime_motion: None,
             skins,
+            skin_picks,
             rigid_bodies,
+            decal_rigid_revision: 0,
+            prefabs,
+            skinned_prefabs,
             translation: None,
             bake,
         })
     }
 
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) fn configure_prefab_packed_capacity(&self, runtime: &mut zeph_scene::Runtime) {
+        use zeph_rhi::MAX_AUTHORED_VERTEX_BYTES;
+        use zeph_scene::prefab_spawn::PrefabPackedBudget;
+
+        if self.has_skinned_prefabs() {
+            runtime.set_prefab_packed_capacity(PrefabPackedBudget {
+                vertices: MAX_AUTHORED_VERTEX_BYTES / size_of::<VisibilityMaterialVertex>()
+                    - self.mesh.material_vertex_count().unwrap_or_default(),
+                indices: MAX_AUTHORED_INDEX_COUNT - self.mesh.index_count(),
+                draws: MAX_AUTHORED_DRAW_COUNT - self.ranges.len(),
+                groups: MAX_AUTHORED_GROUPS - self.mesh.draw_group_ends().len(),
+            });
+        }
+    }
+
     pub(super) fn caster_bounds(&self) -> [Vec3; 2] {
-        self.caster_bounds
+        let [mut min, mut max] = self.caster_bounds;
+        for bounds in [
+            self.prefabs.as_deref().and_then(prefab::Placements::bounds),
+            self.skinned_prefabs
+                .as_deref()
+                .and_then(prefab_skin::SkinnedPrefabs::bounds),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            min = min.min(bounds.min);
+            max = max.max(bounds.max);
+        }
+        if min.is_finite() {
+            [min, max]
+        } else {
+            [Vec3::ZERO; 2]
+        }
     }
 
     pub(super) fn has_skins(&self) -> bool {
@@ -309,7 +392,12 @@ impl AuthoredIndexed {
     }
 
     pub(super) fn has_deforming_geometry(&self) -> bool {
-        self.has_skins() || !self.rigid_bodies.is_empty()
+        self.has_skins()
+            || !self.rigid_bodies.is_empty()
+            || self
+                .skinned_prefabs
+                .as_deref()
+                .is_some_and(prefab_skin::SkinnedPrefabs::active)
     }
 
     pub(super) fn set_camera_distance_filter(&mut self, enabled: bool) -> bool {

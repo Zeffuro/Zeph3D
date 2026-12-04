@@ -6,8 +6,8 @@ use zeph_rhi::{
 };
 
 use super::{
-    INDEXED_MATERIAL_BUFFERS, INDEXED_PLAIN_BUFFERS, IndexedCamera, buffer, index_count,
-    material::bind_textures, temporal_cull_view,
+    INDEXED_BASIS_BUFFERS, INDEXED_MATERIAL_BUFFERS, INDEXED_PLAIN_BUFFERS, IndexedCamera, buffer,
+    index_count, material::bind_textures, temporal_cull_view,
 };
 use crate::{
     attachments::{DEPTH_FORMAT, HDR_FORMAT},
@@ -24,15 +24,14 @@ struct Camera {
     previous: Matrix,
     eye: [f32; 4],
 }
-const STATIC_POSE: &str =
-    "fn indexed_prior_pose(current: vec4f, _slot: u32) -> vec4f { return current; }";
+const STATIC_POSE: &str = "fn indexed_prior_world(_local: vec3f, current: vec3f, _slot: u32) -> vec4f { return vec4f(current, 1.0); }";
 
 #[derive(Default)]
 pub(crate) struct IndexedTemporalPass {
     camera: Option<wgpu::Buffer>,
     shaders: [Option<wgpu::ShaderModule>; 2],
     inputs: [Option<Inputs>; 4],
-    pipelines: [[Option<wgpu::RenderPipeline>; 2]; 8],
+    pipelines: [[Option<wgpu::RenderPipeline>; 2]; 10],
     poses: Option<wgpu::Buffer>,
     moving: bool,
 }
@@ -73,6 +72,7 @@ impl IndexedTemporalPass {
         settings: &wgpu::Buffer,
         previous_depths: [&wgpu::TextureView; 2],
         visualize_motion: bool,
+        prior_bases: usize,
     ) -> Result<Option<IndexedTransparency>> {
         let mut batch = frame.visibility.unwrap();
         let texture = previous_depths[0].texture();
@@ -91,16 +91,16 @@ impl IndexedTemporalPass {
             },
             visualize_motion,
         )?;
-        self.moving = render.indexed_motion_supported(frame);
-        let storage = match render.indexed_geometry(frame).camera {
-            IndexedCamera::Indirect { storage, .. } => Some(storage),
-            IndexedCamera::Direct { .. } => None,
+        self.moving = render.indexed_pose_motion_supported(frame, prior_bases != 0);
+        let (storage, basis) = match render.indexed_geometry(frame).camera {
+            IndexedCamera::Indirect { storage, .. } => (Some(storage), false),
+            IndexedCamera::Direct { basis, .. } => (None, basis.is_some()),
             IndexedCamera::Empty => return Ok(mode),
         };
 
         let device = &render.device;
         if self.moving {
-            let capacity = temporal_pose_capacity(device, batch.instance_count())
+            let capacity = temporal_pose_capacity(device, batch.instance_count() + 3 * prior_bases)
                 .context("indexed temporal poses exceed wgpu limits")?;
             if self
                 .poses
@@ -153,7 +153,7 @@ impl IndexedTemporalPass {
         }
         let input = input.as_ref().unwrap();
         let textured = !frame.draws.is_empty();
-        let slots = &mut self.pipelines[pipeline_index(textured, indirect, self.moving)];
+        let slots = &mut self.pipelines[pipeline_index(textured, indirect, self.moving, basis)];
         let shader = &mut self.shaders[usize::from(self.moving)];
         for (masked, slot) in [false, true].into_iter().zip(slots) {
             let needed = (!textured && !masked)
@@ -218,7 +218,7 @@ impl IndexedTemporalPass {
                         device,
                         shader.as_ref().unwrap(),
                         &layout,
-                        (textured, indirect, masked),
+                        (textured, indirect, masked, basis),
                     )
                 },
             )?);
@@ -266,16 +266,21 @@ impl IndexedTemporalPass {
         previous: usize,
     ) {
         let geometry = render.indexed_geometry(frame);
-        let indirect = match geometry.camera {
-            IndexedCamera::Indirect { .. } => true,
-            IndexedCamera::Direct { instances, .. } => {
+        let (indirect, basis) = match geometry.camera {
+            IndexedCamera::Indirect { .. } => (true, false),
+            IndexedCamera::Direct {
+                instances, basis, ..
+            } => {
                 pass.set_vertex_buffer(1, instances.slice(..));
-                false
+                if let Some(basis) = basis {
+                    pass.set_vertex_buffer(2, basis.slice(..));
+                }
+                (false, basis.is_some())
             }
             IndexedCamera::Empty => return,
         };
         let textured = !frame.draws.is_empty();
-        let pipelines = &self.pipelines[pipeline_index(textured, indirect, self.moving)];
+        let pipelines = &self.pipelines[pipeline_index(textured, indirect, self.moving, basis)];
         let inputs = self.inputs[input_index(indirect, self.moving)]
             .as_ref()
             .unwrap();
@@ -309,8 +314,12 @@ fn input_index(indirect: bool, moving: bool) -> usize {
     2 * usize::from(moving) + usize::from(indirect)
 }
 
-fn pipeline_index(textured: bool, indirect: bool, moving: bool) -> usize {
-    4 * usize::from(textured) + input_index(indirect, moving)
+fn pipeline_index(textured: bool, indirect: bool, moving: bool, basis: bool) -> usize {
+    if basis {
+        8 + usize::from(moving)
+    } else {
+        4 * usize::from(textured) + input_index(indirect, moving)
+    }
 }
 
 struct Inputs {
@@ -429,13 +438,20 @@ fn pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
-    (textured, indirect, masked): (bool, bool, bool),
+    (textured, indirect, masked, basis): (bool, bool, bool, bool),
 ) -> wgpu::RenderPipeline {
-    let (vertex, buffers) = match (textured, indirect) {
-        (false, false) => ("vs_temporal_indexed_direct", &INDEXED_PLAIN_BUFFERS),
-        (false, true) => ("vs_temporal_indexed_indirect", &INDEXED_PLAIN_BUFFERS),
-        (true, false) => ("vs_temporal_material_direct", &INDEXED_MATERIAL_BUFFERS),
-        (true, true) => ("vs_temporal_material_indirect", &INDEXED_MATERIAL_BUFFERS),
+    let (vertex, buffers) = match (textured, indirect, basis) {
+        (_, _, true) => ("vs_temporal_material_basis", &INDEXED_BASIS_BUFFERS[..]),
+        (false, false, false) => ("vs_temporal_indexed_direct", &INDEXED_PLAIN_BUFFERS[..2]),
+        (false, true, false) => ("vs_temporal_indexed_indirect", &INDEXED_PLAIN_BUFFERS[..1]),
+        (true, false, false) => (
+            "vs_temporal_material_direct",
+            &INDEXED_MATERIAL_BUFFERS[..2],
+        ),
+        (true, true, false) => (
+            "vs_temporal_material_indirect",
+            &INDEXED_MATERIAL_BUFFERS[..1],
+        ),
     };
     let fragment = if textured {
         "fs_temporal_indexed_material"
@@ -450,7 +466,7 @@ fn pipeline(
             module: shader,
             entry_point: Some(vertex),
             compilation_options: Default::default(),
-            buffers: &buffers[..if indirect { 1 } else { 2 }],
+            buffers,
         },
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: Some(wgpu::DepthStencilState {

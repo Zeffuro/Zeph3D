@@ -11,7 +11,7 @@ use super::{
     AssetBrowser,
     import::prepare_parent,
     jobs::{project_root, require_absent},
-    runtime_move::lock_runtime_locations,
+    runtime_move::lock_asset_updates,
     watch::Changes,
 };
 
@@ -41,7 +41,7 @@ impl AssetBrowser {
     ) -> Result<()> {
         let root = project_root(&self.root)?;
         let directory = root.join("assets");
-        let _lock = lock_runtime_locations(&directory)?;
+        let _lock = lock_asset_updates(&directory)?;
         ensure!(
             RuntimeAssetDir::open(&directory)?.require(id)? == path,
             "Shader moved on disk. Reload its current location before saving."
@@ -155,7 +155,7 @@ impl AssetBrowser {
         text: &str,
     ) -> Result<()> {
         let _lock = if id.as_str().starts_with("script/") {
-            Some(lock_runtime_locations(
+            Some(lock_asset_updates(
                 &project_root(&self.root)?.join("assets"),
             )?)
         } else {
@@ -259,7 +259,7 @@ fn write_starter(root: &Path, name: &str) -> Result<(AssetId, PathBuf)> {
     let output = root.join(&destination);
 
     prepare_parent(&root, &destination, true)?;
-    let _lock = lock_runtime_locations(&assets)?;
+    let _lock = lock_asset_updates(&assets)?;
     let directory = RuntimeAssetDir::open(&assets)?;
     ensure!(
         directory.relative_path(&id)? == relative,

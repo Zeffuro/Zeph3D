@@ -17,6 +17,7 @@ use url::Url;
 
 use super::protocol::TOKEN_TYPES;
 
+mod luau_uri;
 mod rust;
 #[cfg(test)]
 mod tests;
@@ -79,6 +80,9 @@ pub(super) struct Server {
     pub(super) legend: Vec<String>,
     pub(super) diagnostic_provider: bool,
     pub(super) definition_provider: bool,
+    #[cfg(feature = "luau")]
+    pub(super) document_symbol_provider: bool,
+    pub(super) rename_provider: bool,
     pub(super) hover_provider: bool,
 }
 
@@ -117,6 +121,24 @@ impl Server {
         root: &Path,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Self> {
+        Self::start_luau(executable, root, cancelled, false)
+    }
+
+    #[cfg(feature = "luau")]
+    pub(super) fn start_read_only_checks(
+        executable: &Path,
+        root: &Path,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        Self::start_luau(executable, root, cancelled, true)
+    }
+
+    fn start_luau(
+        executable: &Path,
+        root: &Path,
+        cancelled: Arc<AtomicBool>,
+        read_only_checks: bool,
+    ) -> Result<Self> {
         let resources = tempfile::tempdir()?;
         let settings_path = resources.path().join("settings.json");
         #[cfg(feature = "luau")]
@@ -127,6 +149,7 @@ impl Server {
         let configuration = json!({
             "platform": {"type": "standard"},
             "sourcemap": {"enabled": false},
+            "index": {"enabled": !read_only_checks},
             "types": {"disabledGlobals": disabled_globals},
         });
         std::fs::write(
@@ -134,6 +157,7 @@ impl Server {
             serde_json::to_vec(&json!({
                 "luau-lsp.platform.type": configuration["platform"]["type"],
                 "luau-lsp.sourcemap.enabled": configuration["sourcemap"]["enabled"],
+                "luau-lsp.index.enabled": configuration["index"]["enabled"],
                 "luau-lsp.types.disabledGlobals": configuration["types"]["disabledGlobals"],
             }))?,
         )?;
@@ -142,14 +166,19 @@ impl Server {
             .args(["lsp", "--stdio", "--settings"])
             .arg(settings_path)
             .current_dir(root);
+        if read_only_checks {
+            command.args(["--flag", "LuauSolverV2=true"]);
+        }
         #[cfg(feature = "luau")]
         {
             let path = resources.path().join("zeph-entity.d.luau");
             let fields = zeph_render::components::documented_script_fields();
-            std::fs::write(
-                &path,
-                zeph_luau::authoring::entity_definitions_with_fields(fields),
-            )?;
+            let definitions = if read_only_checks {
+                zeph_luau::authoring::entity_definitions_with_read_only_fields(fields)
+            } else {
+                zeph_luau::authoring::entity_definitions_with_fields(fields)
+            };
+            std::fs::write(&path, definitions)?;
             let mut assignment = std::ffi::OsString::from("@zeph3d=");
             assignment.push(path);
             command.arg("--definitions").arg(assignment);
@@ -203,6 +232,9 @@ impl Server {
             legend: Vec::new(),
             diagnostic_provider: false,
             definition_provider: false,
+            #[cfg(feature = "luau")]
+            document_symbol_provider: false,
+            rename_provider: false,
             hover_provider: false,
         };
         server.reader = Some(
@@ -231,11 +263,16 @@ impl Server {
                 "capabilities": {
                     "experimental": {"serverStatusNotification": matches!(language, LanguageId::Rust)},
                     "general": {"positionEncodings": ["utf-16"]},
-                    "workspace": {"configuration": true},
+                    "workspace": {
+                        "configuration": true,
+                        "workspaceEdit": {"documentChanges": true}
+                    },
                     "textDocument": {
                         "completion": {"completionItem": {"snippetSupport": false}},
                         "definition": {"linkSupport": true},
+                        "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                         "hover": {"contentFormat": ["markdown", "plaintext"]},
+                        "rename": {"prepareSupport": false},
                         "diagnostic": {"relatedDocumentSupport": false},
                         "semanticTokens": {
                             "requests": {"full": true}, "formats": ["relative"],
@@ -264,6 +301,13 @@ impl Server {
         server.diagnostic_provider = capabilities["diagnosticProvider"].is_object();
         let definition = &capabilities["definitionProvider"];
         server.definition_provider = definition == true || definition.is_object();
+        #[cfg(feature = "luau")]
+        {
+            let symbols = &capabilities["documentSymbolProvider"];
+            server.document_symbol_provider = symbols == true || symbols.is_object();
+        }
+        let rename = &capabilities["renameProvider"];
+        server.rename_provider = rename == true || rename.is_object();
         let hover = &capabilities["hoverProvider"];
         server.hover_provider = hover == true || hover.is_object();
         server.notify("initialized", json!({}))?;
@@ -273,7 +317,10 @@ impl Server {
         Ok(server)
     }
 
-    fn send(&mut self, message: Value) -> Result<()> {
+    fn send(&mut self, mut message: Value) -> Result<()> {
+        if cfg!(windows) && matches!(self.language, LanguageId::Luau) {
+            luau_uri::normalize_message(&mut message);
+        }
         let body = serde_json::to_vec(&message)?;
         write!(self.input, "Content-Length: {}\r\n\r\n", body.len())?;
         self.input.write_all(&body)?;

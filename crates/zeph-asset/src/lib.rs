@@ -21,8 +21,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub use animation::{
-    AnimationClip, JointKeyframe, JointTransform, SkeletonJoint, SkinAsset, SkinPose,
-    SkinPrimitive, SkinSurfaces, SkinTangentFrame, SkinVertex,
+    AnimationClip, JointKeyframe, JointTransform, RetargetClipRecipe, RetargetFootContact,
+    RetargetGroundContact, RetargetJointMapping, RetargetProfile, RetargetTranslation,
+    SkeletonJoint, SkinAsset, SkinPose, SkinPrimitive, SkinSurfaces, SkinTangentFrame, SkinVertex,
 };
 pub use container::{Asset, AssetKind, Dependency, DependencyKind, encode};
 pub use environment::{EnvironmentMap, MAX_ENVIRONMENT_WIDTH};

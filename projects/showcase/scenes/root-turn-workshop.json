@@ -1,0 +1,22 @@
+{
+  "id": "root-turn-workshop",
+  "title": "Root Turn Workshop",
+  "background": [0.018, 0.029, 0.044],
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "actor", "name": "Turning actor", "transform": { "translation": [0.6, 0.02, 0.4], "rotation_degrees": [0, 15, 0] } },
+      { "id": "avatar", "name": "Stride robot", "parent": "actor" },
+      { "id": "floor", "name": "Turn deck", "transform": { "translation": [0, -0.22, 0], "scale": [3.7, 0.22, 3.3] }, "visual": { "type": "cube" } },
+      { "id": "forward", "name": "Start direction", "transform": { "translation": [0.16, 0.18, -1.45], "scale": [0.17, 0.18, 0.34] }, "visual": { "type": "cube" } },
+      { "id": "side", "name": "End direction", "transform": { "translation": [-1.66, 0.35, 1.0], "scale": [0.31, 0.35, 0.17] }, "visual": { "type": "cube" } }
+    ],
+    "character": {
+      "actor": "actor",
+      "motor": { "height": 1.5, "radius": 0.28, "step_height": 0.29, "speed": 0 },
+      "camera": { "distance": 4.7, "target_height": 0.9, "pitch": 0.53 },
+      "colliders": [{ "entity": "floor" }],
+      "root_motion": { "asset": "anim/root-stride", "clip": 1, "joint": 0, "speed": 1, "scale": 1, "looping": false, "extract_yaw": true, "avatar": "avatar" }
+    }
+  }
+}

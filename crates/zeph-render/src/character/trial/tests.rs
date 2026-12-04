@@ -166,3 +166,43 @@ fn hostile_contact_uses_fixed_cooldown_and_reset_clears_the_round() -> Result<()
     assert_eq!(inspect(&scene)?.0.health, 3);
     Ok(())
 }
+
+#[test]
+fn character_motor_shape_changes_trial_contact_at_the_box_edges() -> Result<()> {
+    use serde_json::json;
+
+    for (position, capsule_health, box_health) in
+        [([0.49, 0.45, 0.24], 6, 3), ([0.0, 0.45, 0.33], 3, 6)]
+    {
+        for (shape, expected) in [
+            (json!({"type":"capsule"}), capsule_health),
+            (json!({"type":"box", "width":1.0, "depth":0.5}), box_health),
+        ] {
+            let project = Project::read_manifest(json!({
+                "version":1,"title":"Contact shape","default_scene":"trial","scenes":[{
+                    "id":"trial","title":"Trial","background":[0,0,0],"geometry":{
+                        "type":"entities","entities":[{"id":"actor","name":"Actor"},
+                        {"id":"enemy","name":"Enemy","transform":{"translation":position}}],
+                        "character":{"actor":"actor","colliders":[],"motor":{"shape":shape,"height":0.9,"gravity":0.0},"trial":{
+                            "ability":{"targeting":{"kind":"burst","radius":2},"damage":6,"cooldown_ticks":3},
+                            "team":1,"health":6,"targets":[
+                                {"entity":"enemy","team":2,"health":6,"radius":0.04,
+                                 "contact":{"damage":3,"cooldown_ticks":3}}]
+                        }}
+                    }
+                }]
+            }).to_string().as_bytes())?;
+            let mut scene = SceneRenderer::new(&project, 0)?;
+            scene.apply_input(&Router::new(&ActionMap::default())?.next_tick().players[0])?;
+            let trial = scene
+                .character_snapshot()
+                .and_then(|state| state.trial)
+                .context("missing trial snapshot")?;
+            assert_eq!(
+                trial.summary.health, expected,
+                "shape {shape}, target {position:?}"
+            );
+        }
+    }
+    Ok(())
+}

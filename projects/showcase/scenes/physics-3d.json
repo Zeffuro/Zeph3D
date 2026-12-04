@@ -1,0 +1,19 @@
+{
+  "id": "physics-3d",
+  "title": "3D Rigid Bodies and Colliders",
+  "background": [0.010, 0.020, 0.036],
+  "projection": "isometric",
+  "geometry": {
+    "type": "physics_3d",
+    "gravity": [0, -9.81, 0],
+    "bodies": [
+      { "kind": "static", "position": [0, -1.65, 0], "collider": { "type": "box", "half_extents": [1.96, 0.21, 1.46] }, "color": [0.15, 0.24, 0.34] },
+      { "kind": "static", "position": [-0.91, -0.47, -0.31], "rotation": 0.25, "collider": { "type": "box", "half_extents": [0.89, 0.12, 0.57] }, "color": [0.24, 0.40, 0.57] },
+      { "position": [-1.22, 1.48, -0.50], "rotation": 0.32, "collider": { "type": "box", "half_extents": [0.31, 0.34, 0.30] }, "color": [0.86, 0.27, 0.18] },
+      { "position": [0.20, 1.50, -0.15], "rotation": -0.24, "collider": { "type": "box", "half_extents": [0.30, 0.40, 0.34] }, "color": [0.15, 0.40, 0.88] },
+      { "position": [0.83, 1.04, 0.84], "rotation": 0.10, "collider": { "type": "box", "half_extents": [0.27, 0.35, 0.28] }, "color": [0.45, 0.24, 0.83] },
+      { "position": [-0.53, 1.14, 0.57], "collider": { "type": "ball", "radius": 0.37 }, "color": [0.06, 0.70, 0.55] },
+      { "position": [1.25, 1.34, -0.78], "collider": { "type": "ball", "radius": 0.42 }, "color": [0.96, 0.64, 0.15] }
+    ]
+  }
+}

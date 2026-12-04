@@ -53,6 +53,7 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
     let sprite = project.scenes[index].texture_id();
     let mut temporal = History::new(args.graphics.anti_aliasing);
     let mut timings = Timings::new(args);
+    let bone_trigger_physics = scene.has_bone_trigger_physics();
     for frame_index in 0..count.get() {
         let (cpu, gpu, scopes) = {
             zeph_profile::scope!("Headless benchmark frame");
@@ -62,6 +63,7 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
             }
             let time = fixed_time(u64::from(frame_index));
             let camera = camera_path.as_ref().map(|path| path.pose(frame_index));
+            let fixed_pose = bone_trigger_physics || camera.is_some();
             if camera.is_some() {
                 scene.advance_simulation(time)?;
             }
@@ -75,7 +77,7 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
                     Sample {
                         extent,
                         time,
-                        fixed_pose: camera.is_some(),
+                        fixed_pose,
                         camera,
                     },
                     |frame, input, continuous| {
@@ -87,6 +89,8 @@ pub(super) fn run(args: &Args, project: &Project) -> Result<()> {
             } else {
                 let frame = if let Some(camera) = camera {
                     scene.frame_at_current_pose_with_camera(project, extent, time, camera)?
+                } else if fixed_pose {
+                    scene.frame_at_current_pose(project, extent, time)?
                 } else {
                     scene.frame(project, extent, time)?
                 };

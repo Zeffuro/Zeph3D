@@ -2,6 +2,9 @@ use anyhow::Result;
 
 use crate::{Project, SceneRenderer};
 
+#[cfg(feature = "wasm")]
+mod ray;
+
 const PROJECT: &str = r#"{
     "version":1,"title":"Rust script test","default_scene":"lab",
     "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{

@@ -1,0 +1,22 @@
+{
+  "id": "root-motion-course",
+  "title": "Root Motion Course",
+  "background": [0.018, 0.029, 0.044],
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "actor", "name": "Stride actor", "transform": { "translation": [0, 0.02, 2.2] } },
+      { "id": "avatar", "name": "Stride robot", "parent": "actor" },
+      { "id": "floor", "name": "Deck", "transform": { "translation": [0, -0.22, -1.6], "scale": [4.5, 0.22, 6] }, "visual": { "type": "cube" } },
+      { "id": "wall", "name": "Stride stop", "transform": { "translation": [0, 0.69, -2.55], "scale": [1.32, 0.69, 0.20] }, "visual": { "type": "cube" } },
+      { "id": "step", "name": "Side step", "transform": { "translation": [-2.2, 0.10, -1.75], "scale": [0.55, 0.10, 0.55] }, "visual": { "type": "cube" } }
+    ],
+    "character": {
+      "actor": "actor",
+      "motor": { "height": 1.5, "radius": 0.28, "step_height": 0.29, "speed": 3.6 },
+      "camera": { "distance": 5.2, "target_height": 1.0, "pitch": 0.51 },
+      "colliders": [{ "entity": "floor" }, { "entity": "wall" }, { "entity": "step" }],
+      "root_motion": { "asset": "anim/root-stride", "clip": 0, "joint": 0, "speed": 1.0, "scale": 1.0, "looping": true, "avatar": "avatar" }
+    }
+  }
+}

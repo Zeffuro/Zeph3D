@@ -1,0 +1,47 @@
+{
+  "id": "ability-trial",
+  "title": "Top-Down Ability Trial",
+  "background": [0.018, 0.040, 0.039],
+  "projection": "isometric",
+  "hdr": { "shadow_cascades": {} },
+  "runtime_ui": { "document": "ui/ability-trials", "font": "texture/canvas-font",
+    "trial_hud": { "heading": 3, "status": 4, "controls": 6 } },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "actor", "name": "Player avatar", "transform": { "translation": [0, 0.02, 1.9] } },
+      { "id": "field", "name": "Trial deck",
+        "transform": { "translation": [0, -0.25, -0.5], "scale": [4.4, 0.25, 5] }, "visual": { "type": "cube" } },
+      { "id": "screen", "name": "Left screen",
+        "transform": { "translation": [-2.65, 0.42, -1.35], "scale": [0.95, 0.42, 0.22] }, "visual": { "type": "cube" } },
+      { "id": "left-target", "name": "West target", "transform": { "translation": [-1.25, 0.8, 1.0] } },
+      { "id": "right-target", "name": "East target", "transform": { "translation": [1.25, 0.8, 0.9] } },
+      { "id": "guard", "name": "Contact sentinel", "transform": { "translation": [0, 0.8, -2.25] } },
+      { "id": "ally", "name": "Blue-team marker", "transform": { "translation": [0.12, 0.68, 0.34], "scale": [0.23, 0.23, 0.23] }, "visual": { "type": "cube" } }
+    ],
+    "prefab_instances": [
+      { "anchor": "actor", "prefab": "trial-avatar" },
+      { "anchor": "left-target", "prefab": "trial-target" },
+      { "anchor": "right-target", "prefab": "trial-target" },
+      { "anchor": "guard", "prefab": "trial-target" }
+    ],
+    "character": {
+      "actor": "actor",
+      "motor": { "height": 1.55, "radius": 0.28, "speed": 4.2 },
+      "camera": { "distance": 10.5, "target_height": 0.35, "pitch": 1.34 },
+      "respawn": { "kill_plane": -5.0 },
+      "colliders": [{ "entity": "field" }, { "entity": "screen" }],
+      "trial": {
+        "team": 1, "health": 100,
+        "ability": { "targeting": { "kind": "burst", "radius": 2.35 }, "damage": 45, "cooldown_ticks": 36 },
+        "targets": [
+          { "entity": "left-target", "team": 2, "health": 45, "radius": 0.56 },
+          { "entity": "right-target", "team": 2, "health": 45, "radius": 0.56 },
+          { "entity": "guard", "team": 2, "health": 45, "radius": 0.72,
+            "contact": { "damage": 30, "cooldown_ticks": 24 } },
+          { "entity": "ally", "team": 1, "health": 80, "radius": 0.38 }
+        ]
+      }
+    }
+  }
+}

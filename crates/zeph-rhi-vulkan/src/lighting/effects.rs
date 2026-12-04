@@ -33,10 +33,15 @@ impl Target {
         bindings: &Bindings,
         frame: LightingFrame<'_>,
         plan: &LightingPlan,
+        screen_edges: bool,
     ) -> Result<()> {
         let ao = frame.uses_ao();
         let bloom = frame.uses_bloom();
-        self.prepare_depth_msaa(gpu, ao, plan)?;
+        let surface = ao || screen_edges;
+        if !surface {
+            self.release_edge_only_surface();
+        }
+        self.prepare_depth_msaa(gpu, ao, surface, plan)?;
         if ao && bloom {
             match (plan.can_alias_ao_bloom(), self.ao_bloom) {
                 (true, AliasState::Untried) => {
@@ -70,15 +75,29 @@ impl Target {
             bindings.set_bloom(bloom.image.view);
             self.bloom = Some(bloom);
         }
-        if ao && self.ao_position.is_none() {
+        if surface && self.ao_position.is_none() {
             let position = self.create_ao_position(gpu)?;
             bindings.set_surface(position.view);
             self.ao_position = Some(position);
         }
+        self.surface_cached_for_ao |= ao;
         Ok(())
     }
 
-    fn prepare_depth_msaa(&mut self, gpu: &Rc<Gpu>, ao: bool, plan: &LightingPlan) -> Result<()> {
+    fn release_edge_only_surface(&mut self) {
+        if !self.surface_cached_for_ao {
+            self.ao_position = None;
+            self.ao_depth = None;
+        }
+    }
+
+    fn prepare_depth_msaa(
+        &mut self,
+        gpu: &Rc<Gpu>,
+        ao: bool,
+        surface: bool,
+        plan: &LightingPlan,
+    ) -> Result<()> {
         let msaa = plan.resolves_msaa();
         if ao && msaa {
             match (plan.can_alias_ao_depth_msaa(), self.ao_depth_msaa) {
@@ -119,7 +138,7 @@ impl Target {
                 _ => {}
             }
         }
-        if ao && self.ao_depth.is_none() {
+        if surface && self.ao_depth.is_none() {
             self.ao_depth = Some(
                 Image::new(
                     gpu.clone(),
@@ -128,7 +147,7 @@ impl Target {
                     DEPTH_USAGE,
                     subresource(vk::ImageAspectFlags::DEPTH),
                 )
-                .context("create Vulkan SSAO depth attachment")?,
+                .context("create Vulkan surface depth attachment")?,
             );
         }
         if msaa && self.multisampled_hdr.is_none() {
@@ -165,12 +184,26 @@ impl Target {
             COLOR_USAGE,
             subresource(vk::ImageAspectFlags::COLOR),
         )
-        .context("create Vulkan SSAO position attachment")
+        .context("create Vulkan surface position attachment")
+    }
+}
+
+impl super::Lighting {
+    pub(crate) fn release_edge_only_surface(&mut self) {
+        if let Some(target) = &mut self.target {
+            target.release_edge_only_surface();
+        }
     }
 }
 
 #[cfg(test)]
 impl super::Lighting {
+    pub(crate) fn has_surface_targets(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| target.ao_position.is_some() && target.ao_depth.is_some())
+    }
+
     pub(crate) fn ao_bloom_saved_bytes(&self) -> u64 {
         let Some(target) = self
             .target

@@ -20,7 +20,9 @@ mod hdr;
 mod hdr_frame;
 mod history;
 mod integration;
+mod layers;
 mod motion_display;
+mod sprite;
 mod surfaces;
 mod terrain;
 #[cfg(test)]
@@ -30,6 +32,7 @@ use hdr::HdrResolve;
 pub(super) use history::HdrReprojection;
 use history::{Geometry, IndexedPose, Sample};
 pub(crate) use integration::{PreparedTemporal, TemporalRequest};
+use layers::{DecalPass, HudPass, indexed_opaque};
 
 pub(crate) struct EncodedTemporal {
     pub(crate) samples: u8,
@@ -135,7 +138,9 @@ enum Raster {
         count: u32,
         offset: u64,
     },
-    Indexed,
+    Indexed {
+        stream_offset: u64,
+    },
 }
 
 struct History {
@@ -156,7 +161,10 @@ pub(crate) struct Temporal {
     settings: wgpu::Buffer,
     vertices: Option<wgpu::Buffer>,
     surfaces: Option<SurfacePass>,
+    sprites: Option<sprite::SpritePass>,
     terrain: Option<TerrainPass>,
+    decals: Option<DecalPass>,
+    hud: Option<HudPass>,
     indexed: Option<Box<IndexedTemporalPass>>,
     hdr: Option<Box<HdrResolve>>,
     motion_display: Option<MotionDisplay>,
@@ -324,7 +332,10 @@ impl Temporal {
                 settings,
                 vertices: None,
                 surfaces: None,
+                sprites: None,
                 terrain: None,
+                decals: None,
+                hud: None,
                 indexed: None,
                 hdr: None,
                 motion_display: None,
@@ -365,6 +376,7 @@ impl Temporal {
         render: &mut RenderDevice,
         frame: Frame<'_>,
         visualize_motion: bool,
+        prior_bases: usize,
     ) -> Result<Option<IndexedTransparency>> {
         self.indexed.get_or_insert_with(Default::default).prepare(
             render,
@@ -372,7 +384,15 @@ impl Temporal {
             &self.settings,
             [&self.history[0].depth, &self.history[1].depth],
             visualize_motion,
+            prior_bases,
         )
+    }
+
+    pub(super) fn prior_indexed_basis_count(&self, visualize_motion: bool) -> usize {
+        self.committed
+            .as_ref()
+            .filter(|sample| sample.visualize_motion == visualize_motion)
+            .map_or(0, Sample::indexed_basis_count)
     }
 
     pub(super) fn indexed_motion_active(&self) -> bool {
@@ -395,7 +415,11 @@ impl Temporal {
             visualize_motion,
         } = input;
         ensure!(
-            frame.vertices.len() == vertices.len() && vertices.len().is_multiple_of(3),
+            (frame.vertices.len() == vertices.len()
+                || frame.visibility.is_some()
+                    && vertices.is_empty()
+                    && !frame.stream_draws().iter().any(indexed_opaque))
+                && vertices.len().is_multiple_of(3),
             "temporal vertex streams must have matching complete triangles"
         );
         let blend = if visualize_motion {
@@ -418,18 +442,20 @@ impl Temporal {
         };
         let color_bytes = bytemuck::cast_slice(frame.vertices);
         let motion_bytes = bytemuck::cast_slice(vertices);
+        self.prepare_vertex_buffer(
+            &render.device,
+            (color_bytes.len() + motion_bytes.len()) as u64,
+        )?;
         let (geometry, raster) = if let Some(batch) = frame.visibility {
             let previous = self.committed.as_ref().and_then(Sample::indexed_pose);
             (
                 Geometry::Indexed(IndexedPose::new(batch, frame.draws, previous)),
-                Raster::Indexed,
+                Raster::Indexed {
+                    stream_offset: color_bytes.len() as u64,
+                },
             )
         } else {
             let count = u32::try_from(vertices.len())?;
-            self.prepare_vertex_buffer(
-                &render.device,
-                (color_bytes.len() + motion_bytes.len()) as u64,
-            )?;
             let textured = frame.is_textured();
             let raster_count = if blend.is_some() {
                 raster_draws().map(|draw| draw.vertex_count).sum()
@@ -446,9 +472,11 @@ impl Temporal {
             )
         };
         let terrain = self.terrain_appearance(frame);
+        let sprites = frame.visibility.and_then(|_| self.sprite_draws(frame));
         let previous = self.committed.as_ref().filter(|sample| {
             continuous
                 && sample.terrain == terrain
+                && sample.sprites == sprites
                 && sample.visualize_motion == visualize_motion
                 && match (&geometry, &sample.geometry) {
                     (Geometry::Stream(_), Geometry::Stream(_)) => true,
@@ -505,7 +533,15 @@ impl Temporal {
             }
             prior.is_some_and(|pose| {
                 pose.clip == current && &pose.eye == batch.view.eye() && now.same_geometry(pose)
-            })
+            }) && frame
+                .stream_draws()
+                .iter()
+                .filter(|draw| indexed_opaque(draw))
+                .flat_map(vertex_range)
+                .all(|i| {
+                    let (motion, vertex) = (vertices[i as usize], frame.vertices[i as usize]);
+                    motion.history_valid != 0 && vertex.clip_position == motion.previous_clip
+                })
         } else {
             previous.is_some_and(|sample| {
                 matches!((&sample.geometry, &geometry), (Geometry::Stream(a), Geometry::Stream(b)) if a == b)
@@ -559,7 +595,12 @@ impl Temporal {
                         )?;
                     }
                     if plan.streams().contains(zeph_rhi::VertexStream::Vertices) {
-                        self.write_vertices(&render.queue, color_bytes, motion_bytes)?;
+                        let motion = if plan.streams().contains(zeph_rhi::VertexStream::Motion) {
+                            motion_bytes
+                        } else {
+                            &[]
+                        };
+                        self.write_vertices(&render.queue, color_bytes, motion)?;
                     }
                     render.write_material_vertices(frame, plan.streams());
                 }
@@ -584,7 +625,13 @@ impl Temporal {
                     present_target,
                     self.timestamps(2),
                 ),
-                TemporalStage::Blend => self.encode_blend(render, encoder, output, frame, &raster),
+                TemporalStage::Blend => self.encode_blend(
+                    render,
+                    encoder,
+                    present_target,
+                    frame,
+                    (&raster, indexed_blend == Some(IndexedTransparency::Sorted)),
+                ),
                 TemporalStage::WeightedAccumulation => {
                     render.encode_weighted_accumulation(encoder, &current.depth, frame, true)
                 }
@@ -592,6 +639,7 @@ impl Temporal {
                     .weighted_targets()
                     .expect("prepared weighted targets")
                     .resolve(encoder, output, None),
+                TemporalStage::Overlay => self.encode_overlay(render, encoder, output, frame),
             }
         }
         self.pending = Some(Sample {
@@ -601,6 +649,7 @@ impl Temporal {
             visualize_motion,
             geometry,
             terrain,
+            sprites,
         });
         Ok(EncodedTemporal {
             samples,
@@ -653,7 +702,26 @@ impl Temporal {
             timestamp_writes: self.timestamps(0),
             ..Default::default()
         });
-        if let Raster::Indexed = raster {
+        if let Raster::Indexed { stream_offset } = *raster {
+            if frame.stream_draws().iter().any(indexed_opaque) {
+                self.bind_vertices(&mut pass, stream_offset);
+                let first = self.draw_terrain(render, &mut pass, frame);
+                for draw in frame
+                    .stream_draws()
+                    .iter()
+                    .filter(|draw| indexed_opaque(draw))
+                {
+                    if sprite::is_cutout(draw) {
+                        self.sprites
+                            .as_ref()
+                            .expect("prepared temporal Sprites")
+                            .draw(render, &mut pass, draw, self.write ^ 1);
+                    } else {
+                        let range = vertex_range(draw);
+                        self.draw_colored(&mut pass, range.start.max(first)..range.end);
+                    }
+                }
+            }
             self.indexed
                 .as_ref()
                 .unwrap()
@@ -666,13 +734,7 @@ impl Temporal {
             && count > 0
         {
             self.bind_vertices(&mut pass, offset);
-            let first = frame.terrain.map_or(0, |paint| {
-                self.terrain
-                    .as_ref()
-                    .expect("prepared Standard temporal terrain pipeline")
-                    .draw(render, &mut pass, self.write ^ 1, paint.vertices);
-                paint.vertices
-            });
+            let first = self.draw_terrain(render, &mut pass, frame);
             if textured {
                 let surfaces = self.surfaces.as_ref().unwrap();
                 for draw in frame
@@ -691,6 +753,21 @@ impl Temporal {
                 self.draw_colored(&mut pass, first..count);
             }
         }
+    }
+
+    fn draw_terrain(
+        &self,
+        render: &RenderDevice,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: Frame<'_>,
+    ) -> u32 {
+        frame.terrain.map_or(0, |paint| {
+            self.terrain
+                .as_ref()
+                .expect("prepared Standard temporal terrain pipeline")
+                .draw(render, pass, self.write ^ 1, paint.vertices);
+            paint.vertices
+        })
     }
 
     fn draw_colored(&self, pass: &mut wgpu::RenderPass<'_>, vertices: std::ops::Range<u32>) {
@@ -714,7 +791,7 @@ impl Temporal {
         encoder: &mut wgpu::CommandEncoder,
         output: &wgpu::TextureView,
         frame: Frame<'_>,
-        raster: &Raster,
+        (raster, sorted_indexed): (&Raster, bool),
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Viewport temporal transparency"),
@@ -735,7 +812,25 @@ impl Temporal {
             ..Default::default()
         });
         match *raster {
-            Raster::Indexed => render.draw_temporal_indexed_blend(&mut pass, frame),
+            Raster::Indexed { .. } => {
+                if let Some(decals) = &self.decals
+                    && let Some(vertices) = &self.vertices
+                {
+                    decals.draw(
+                        render,
+                        &mut pass,
+                        vertices,
+                        frame
+                            .stream_draws()
+                            .iter()
+                            .copied()
+                            .filter(|draw| draw.is_standard_world_blend()),
+                    );
+                }
+                if sorted_indexed {
+                    render.draw_temporal_indexed_blend(&mut pass, frame);
+                }
+            }
             Raster::Stream { offset, .. } => {
                 self.bind_vertices(&mut pass, offset);
                 let surfaces = self.surfaces.as_ref().unwrap();

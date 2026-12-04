@@ -156,9 +156,9 @@ impl Editor {
         let Some((scene, id, document)) = attached_document(&self.session, &self.selected) else {
             return Ok(None);
         };
-        let preview = self
-            .ui_authoring
-            .preview(document, scene_startup_page(scene, document))?;
+        let preview =
+            self.ui_authoring
+                .preview(id, document, scene_startup_page(scene, document))?;
         let dimensions = preview.settings.dimensions();
         let position = canvas_point(canvas, pointer, dimensions);
         Ok(

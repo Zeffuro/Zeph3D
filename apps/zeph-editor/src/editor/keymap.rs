@@ -390,14 +390,12 @@ impl Editor {
             || ctx.text_edit_focused()
             || self.navigation.capturing()
             || ctx.any_popup_open()
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
             || !ctx.input(super::input::window_focused)
     }
 
     pub(super) fn handle_play_shortcut_before_input(&mut self, ctx: &egui::Context) -> bool {
-        if self.shortcuts_blocked(ctx)
-            || self.input_binding.is_some()
-            || ctx.memory(|memory| memory.top_modal_layer().is_some())
-        {
+        if self.shortcuts_blocked(ctx) || self.input_binding.is_some() {
             return false;
         }
         let mut stepped = false;

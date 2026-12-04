@@ -54,6 +54,7 @@ fn native_indexed_hdr_composes_screen_overlay_after_resolve() -> Result<()> {
             lighting: Some(LightingFrame {
                 environment: None,
                 radiance_3d: None,
+                material_decals: None,
                 vertices: &[],
                 uniforms,
             }),
@@ -127,6 +128,7 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
             lighting: Some(LightingFrame {
                 environment: None,
                 radiance_3d: None,
+                material_decals: None,
                 vertices: &[],
                 uniforms,
             }),
@@ -347,7 +349,7 @@ fn draws(
     }))
 }
 
-fn lighting() -> LightingUniforms {
+pub(super) fn lighting() -> LightingUniforms {
     let identity = std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j)));
     let mut camera = identity;
     camera[2][0] = 10.;

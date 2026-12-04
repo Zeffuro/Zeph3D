@@ -97,6 +97,18 @@ impl SurfaceMaterial {
     }
 }
 
+pub(crate) fn imported_blend_draws(materials: &zeph_asset::MeshMaterials) -> usize {
+    materials
+        .primitive_materials
+        .iter()
+        .flatten()
+        .filter(|&&slot| {
+            materials.materials[usize::from(slot)].alpha_mode
+                == zeph_asset::ImportedAlphaMode::Blend
+        })
+        .count()
+}
+
 fn sampler_state(source: ImportedSampler) -> TextureSampler {
     use TextureFilter::{Linear, Nearest};
 
@@ -451,6 +463,7 @@ fn load<'a>(
 pub enum TextureSource<'a> {
     Cooked(&'a AssetId, &'a Texture),
     Environment(&'a EnvironmentMap),
+    Generated(TextureUpload<'a>),
     White,
 }
 
@@ -553,9 +566,50 @@ impl PreparedTexture {
 pub struct SceneTextureCache {
     handles: HashMap<AssetId, TextureHandle>,
     white: Option<TextureHandle>,
+    material_decals: Option<ResidentDecalAtlases>,
+    retired_material_atlases: Vec<TextureHandle>,
+}
+
+struct ResidentDecalAtlases {
+    sources: Vec<(AssetId, Texture)>,
+    handles: [TextureHandle; 2],
 }
 
 impl SceneTextureCache {
+    pub(crate) fn material_atlases(
+        &self,
+        sources: &[(AssetId, Texture)],
+    ) -> Option<[TextureHandle; 2]> {
+        let atlas = self.material_decals.as_ref()?;
+        (atlas.sources.len() == sources.len()
+            && atlas
+                .sources
+                .iter()
+                .zip(sources)
+                .all(|((left_id, left), (right_id, right))| {
+                    left_id == right_id && std::ptr::eq(left.ktx2(), right.ktx2())
+                }))
+        .then_some(atlas.handles)
+    }
+
+    pub(crate) fn set_material_atlases(
+        &mut self,
+        sources: &[(AssetId, Texture)],
+        handles: Option<[TextureHandle; 2]>,
+    ) {
+        if let Some(atlas) = self.material_decals.take() {
+            self.retired_material_atlases.extend(atlas.handles);
+        }
+        self.material_decals = handles.map(|handles| ResidentDecalAtlases {
+            sources: sources.to_vec(),
+            handles,
+        });
+    }
+
+    pub fn drain_retired_material_atlases(&mut self) -> impl Iterator<Item = TextureHandle> + '_ {
+        self.retired_material_atlases.drain(..)
+    }
+
     pub fn replace_resident(
         &mut self,
         id: &AssetId,
@@ -574,6 +628,13 @@ impl SceneTextureCache {
             .drain()
             .map(|(_, handle)| handle)
             .chain(self.white.take())
+            .chain(
+                self.material_decals
+                    .take()
+                    .into_iter()
+                    .flat_map(|atlas| atlas.handles),
+            )
+            .chain(self.retired_material_atlases.drain(..))
     }
 
     pub fn prepare_project(
@@ -681,7 +742,9 @@ fn project_texture_requests(project: &Project) -> (impl Iterator<Item = &AssetId
 
 impl SceneTextureCache {
     pub fn resident_count(&self) -> usize {
-        self.handles.len() + usize::from(self.white.is_some())
+        self.handles.len()
+            + usize::from(self.white.is_some())
+            + 2 * usize::from(self.material_decals.is_some())
     }
 
     pub(crate) fn resolve(&self, id: Option<&AssetId>) -> Result<TextureHandle> {

@@ -19,6 +19,14 @@ impl ViewportProjection {
         Self { extent, clip }
     }
 
+    pub(super) fn with_depth_scale(mut self, scale: f32) -> Self {
+        self.clip.x_axis.z *= scale;
+        self.clip.y_axis.z *= scale;
+        self.clip.z_axis.z *= scale;
+        self.clip.w_axis.z *= scale;
+        self
+    }
+
     pub fn extent(self) -> Extent {
         self.extent
     }
@@ -97,6 +105,7 @@ pub(super) struct AuthoredGeometry {
 
 struct PickDraw {
     entity: EntityId,
+    sprite: Option<u32>,
     flat: Range<usize>,
     material: Range<usize>,
 }
@@ -148,18 +157,22 @@ impl AuthoredGeometry {
         self.draws.clear();
     }
 
-    pub(super) fn append(&mut self, entity: EntityId, vertices: Range<usize>) {
-        self.append_hdr(entity, vertices, 0..0);
+    pub(super) fn append(&mut self, instance: &zeph_scene::DrawInstance, vertices: Range<usize>) {
+        self.append_hdr(instance, vertices, 0..0);
     }
 
     pub(super) fn append_hdr(
         &mut self,
-        entity: EntityId,
+        instance: &zeph_scene::DrawInstance,
         flat: Range<usize>,
         material: Range<usize>,
     ) {
         self.draws.push(PickDraw {
-            entity,
+            entity: instance.entity,
+            sprite: match instance.visual {
+                zeph_scene::Visual::Sprite(slot) => Some(slot),
+                _ => None,
+            },
             flat,
             material,
         });
@@ -228,13 +241,13 @@ impl<'a> AuthoredPickFrame<'a> {
     }
 
     fn pick_depth(&self, cursor: [f64; 2]) -> Option<(EntityId, f32)> {
-        self.closest_covered(cursor, |_| None)
+        self.closest_covered(cursor, |_, _| None)
     }
 
     pub(super) fn closest_covered<'mask>(
         &self,
         cursor: [f64; 2],
-        mask: impl Fn(EntityId) -> Option<&'mask crate::hybrid::SpriteTexture>,
+        mask: impl Fn(EntityId, u32) -> Option<&'mask crate::hybrid::SpriteTexture>,
     ) -> Option<(EntityId, f32)> {
         let mut selected = None;
         self.visit_hits(cursor, mask, |entity, depth| {
@@ -249,7 +262,7 @@ impl<'a> AuthoredPickFrame<'a> {
         let mut nearest = HashMap::<EntityId, f32>::new();
         let _ = self.visit_hits(
             cursor,
-            |_| None,
+            |_, _| None,
             |entity, depth| {
                 let best = nearest.entry(entity).or_default();
                 *best = best.max(depth);
@@ -268,13 +281,13 @@ impl<'a> AuthoredPickFrame<'a> {
     fn visit_hits<'mask>(
         &self,
         cursor: [f64; 2],
-        mask: impl Fn(EntityId) -> Option<&'mask crate::hybrid::SpriteTexture>,
+        mask: impl Fn(EntityId, u32) -> Option<&'mask crate::hybrid::SpriteTexture>,
         mut hit: impl FnMut(EntityId, f32),
     ) -> Option<()> {
         let point = cursor_ndc(self.view.extent, cursor)?;
         for draw in &self.geometry.draws {
             let mut best = 0.0;
-            let mask = mask(draw.entity);
+            let mask = draw.sprite.and_then(|slot| mask(draw.entity, slot));
             let mut record = |clip, vertices: Option<&[Vertex; 3]>| {
                 if let Some((depth, weights)) = triangle_hit(clip, point)
                     && depth > best

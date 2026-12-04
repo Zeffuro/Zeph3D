@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use glam::{DVec2, DVec3, Mat4, Vec3};
 use zeph_asset::AssetId;
 use zeph_rhi::{Extent, VisibilityMaterialVertex};
@@ -8,6 +10,7 @@ const TEXEL_REFERENCE: f64 = 2048.0;
 pub(super) struct DrawFootprint {
     pub(super) center: Vec3,
     pub(super) half: f32,
+    pub(super) vertices: Range<usize>,
     roles: Vec<(AssetId, f32)>,
 }
 
@@ -17,16 +20,22 @@ impl DrawFootprint {
         read: &mut impl FnMut(usize) -> &'a VisibilityMaterialVertex,
         roles: &[Role<'_>],
         samples: &mut Vec<(f64, f64)>,
+        position: impl Fn([f32; 3]) -> [f32; 3],
     ) -> Option<Self> {
         if roles.is_empty() || indices.is_empty() {
             return None;
         }
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut first = usize::MAX;
+        let mut end = 0;
         for &index in indices {
-            let position = Vec3::from_array(read(index as usize).position);
+            let index = index as usize;
+            let position = Vec3::from_array(position(read(index).position));
             min = min.min(position);
             max = max.max(position);
+            first = first.min(index);
+            end = end.max(index + 1);
         }
         let half = ((max - min) * 0.5).max_element();
         let measured = roles
@@ -40,7 +49,8 @@ impl DrawFootprint {
                         read(triangle[1] as usize),
                         read(triangle[2] as usize),
                     ];
-                    let positions = vertices.map(|v| Vec3::from_array(v.position).as_dvec3());
+                    let positions =
+                        vertices.map(|v| Vec3::from_array(position(v.position)).as_dvec3());
                     let uvs = vertices.map(|v| uv(v, role) * channels);
                     if let Some(sample) = triangle_footprint(positions, uvs, f64::from(anisotropy))
                     {
@@ -53,6 +63,7 @@ impl DrawFootprint {
         (!measured.is_empty()).then_some(Self {
             center: (min + max) * 0.5,
             half,
+            vertices: first..end,
             roles: measured,
         })
     }
@@ -218,6 +229,7 @@ mod tests {
         let footprint = DrawFootprint {
             center: Vec3::ZERO,
             half: 0.5,
+            vertices: 0..3,
             roles: vec![(AssetId::parse("texture/example")?, 2.0)],
         };
         let extent = Extent {

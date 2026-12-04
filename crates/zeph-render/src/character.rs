@@ -19,12 +19,17 @@ use zeph_physics::{
 };
 use zeph_scene::{EntityId, FIXED_HZ, Runtime};
 
+#[cfg(any(feature = "luau", feature = "wasm"))]
+use crate::physics_3d::{SpawnBoneTrigger3d, SpawnRigidBody3d};
 use crate::{
     CheckpointShotSettings, Entity, EntityScene, Project,
     animation_machine::AnimationMachinePose,
     behavior_machine_runtime::BehaviorMachines,
-    camera::ShotCamera,
-    physics_3d::{GRAVITY_3D, RigidBodies3d},
+    camera::{ObstacleBox, ShotCamera},
+    physics_3d::{
+        BoneTriggers, GRAVITY_3D, RigidBodies3d, ScriptRayBindings, ScriptRaySource,
+        bone_trigger_connections, has_entity_scripts,
+    },
     skinned::SkinSample,
 };
 
@@ -45,7 +50,8 @@ use checkpoint_shot::CheckpointShot;
 pub use collision::CharacterCollisionSettings;
 pub(crate) use foot_placement::FootPlacementPose;
 pub use foot_placement::{
-    FootContactSnapshot, FootPlacementJoint, FootPlacementSettings, FootPlacementSnapshot,
+    FootContactSnapshot, FootEdgeSnapshot, FootPlacementJoint, FootPlacementSettings,
+    FootPlacementSnapshot,
 };
 use foot_placement::{FootPlacement, FootPlacementPlayback};
 pub use foot_placement_binding::FootPlacementBinding;
@@ -356,6 +362,9 @@ struct Checkpoint {
 pub(super) struct CharacterScene {
     world: PhysicsWorld3d,
     pub(crate) rigid_bodies: Option<RigidBodies3d>,
+    rigid_triggers: crate::physics_3d::RigidTriggerEvents,
+    bone_triggers: BoneTriggers,
+    script_ray_bindings: ScriptRayBindings,
     terrain: Vec<Terrain>,
     heightfield: Option<BodyHandle>,
     targets: Vec<Checkpoint>,
@@ -394,6 +403,66 @@ pub(super) struct CharacterScene {
 impl CharacterScene {
     pub(crate) fn collision_world(&self) -> &PhysicsWorld3d {
         &self.world
+    }
+
+    pub(crate) fn script_ray_source(&self) -> Option<ScriptRaySource<'_>> {
+        self.script_ray_bindings.source(&self.world)
+    }
+
+    pub(crate) fn has_bone_triggers(&self) -> bool {
+        !self.bone_triggers.is_empty()
+    }
+
+    pub(crate) fn sync_bone_triggers(&mut self, poses: &[(EntityId, ObstacleBox)]) -> Result<()> {
+        self.bone_triggers.sync(&mut self.world, poses)
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn register_spawned_bone_triggers<'a>(
+        &mut self,
+        nodes: impl IntoIterator<Item = (EntityId, String, &'a SpawnBoneTrigger3d)>,
+    ) -> Result<()> {
+        self.bone_triggers.register_spawned(
+            &mut self.world,
+            &mut self.trigger_areas,
+            &mut self.script_ray_bindings,
+            &mut self.connections,
+            nodes,
+        )
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn register_spawned_bodies(
+        &mut self,
+        origin: Vec3,
+        nodes: impl IntoIterator<Item = (EntityId, String, SpawnRigidBody3d)>,
+    ) -> Result<()> {
+        RigidBodies3d::register_spawned(
+            &mut self.rigid_bodies,
+            &mut self.world,
+            &mut self.script_ray_bindings,
+            origin,
+            nodes,
+        )
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn retire_spawned_bodies(&mut self, nodes: &[EntityId]) -> Result<()> {
+        self.bone_triggers.retire_spawned(
+            &mut self.world,
+            &mut self.trigger_areas,
+            &mut self.script_ray_bindings,
+            &mut self.connections,
+            &mut self.rigid_triggers,
+            nodes,
+        )?;
+        RigidBodies3d::retire_spawned(
+            &mut self.rigid_bodies,
+            &mut self.world,
+            &mut self.script_ray_bindings,
+            &mut self.rigid_triggers,
+            nodes,
+        )
     }
 
     pub(crate) fn animation_controller_sample(
@@ -470,10 +539,14 @@ impl CharacterScene {
             .as_ref()
             .map(|settings| RootMotion::load(project, settings))
             .transpose()?;
+        let by_name: HashMap<_, _> = entities
+            .iter()
+            .map(|(&id, name)| (name.as_str(), id))
+            .collect();
         let handle_for = |name: &str| {
-            entities
-                .iter()
-                .find_map(|(&id, entity)| (entity == name).then_some(id))
+            by_name
+                .get(name)
+                .copied()
                 .with_context(|| format!("missing runtime entity {name:?}"))
         };
         let dt = 1.0 / FIXED_HZ as f32;
@@ -481,6 +554,8 @@ impl CharacterScene {
         let mut world = PhysicsWorld3d::new(GRAVITY_3D, dt)?;
         let mut trigger_areas = TriggerAreas::default();
         let mut terrain = Vec::with_capacity(settings.colliders.len());
+        let script_rays = has_entity_scripts(scene);
+        let mut script_ray_bindings = ScriptRayBindings::new(script_rays);
         for (spec, membership) in settings.colliders.iter().zip(collision.boxes) {
             let entity = root(scene, &spec.entity)?;
             let transform = entity.transform.local();
@@ -502,13 +577,17 @@ impl CharacterScene {
                 CollisionLayers::new(membership, ALL_COLLIDERS),
                 spec.trigger,
             )?;
+            let id = handle_for(&spec.entity)?;
             if spec.trigger {
-                trigger_areas.insert(body, &spec.entity);
+                trigger_areas.insert(body, &spec.entity, id);
+            }
+            if script_rays {
+                script_ray_bindings.insert(body, id);
             }
             terrain.push(Terrain {
                 name: spec.entity.clone(),
                 body,
-                entity: handle_for(&spec.entity)?,
+                entity: id,
                 origin: transform.translation,
                 motion: spec.motion,
             });
@@ -524,20 +603,35 @@ impl CharacterScene {
             scene,
             project.collision_layers(),
         )? {
+            let id = handle_for(&entity.id)?;
+            if script_rays {
+                script_ray_bindings.insert(body, id);
+            }
             if entity.components.box_trigger_3d().is_some() {
-                trigger_areas.insert(body, &entity.id);
+                trigger_areas.insert(body, &entity.id, id);
                 continue;
             }
             terrain.push(Terrain {
                 name: entity.id.clone(),
                 body,
-                entity: handle_for(&entity.id)?,
+                entity: id,
                 origin: entity.transform.local().translation,
                 motion: None,
             });
         }
+        let bone_triggers = BoneTriggers::insert(
+            &mut world,
+            scene,
+            entities,
+            project.collision_layers(),
+            &mut trigger_areas,
+            &mut script_ray_bindings,
+        )?;
         world.step();
         let rigid_bodies = RigidBodies3d::insert(&mut world, scene, entities)?;
+        if script_rays {
+            script_ray_bindings.bind_rigid_bodies(rigid_bodies.as_ref());
+        }
         let source = root(scene, &settings.actor)?;
         let authored_rotation = source.transform.local().rotation;
         let original_spawn = settings.authored_feet(source);
@@ -605,6 +699,9 @@ impl CharacterScene {
         Ok(Self {
             world,
             rigid_bodies,
+            rigid_triggers: Default::default(),
+            bone_triggers,
+            script_ray_bindings,
             terrain,
             heightfield,
             targets,
@@ -651,7 +748,8 @@ impl CharacterScene {
                         scene
                             .box_triggers_3d()
                             .map(|(id, trigger)| (id, trigger.connections.as_slice())),
-                    ),
+                    )
+                    .chain(bone_trigger_connections(scene)),
             ),
         })
     }
@@ -685,6 +783,12 @@ impl CharacterScene {
         self.triggers.events()
     }
 
+    pub(crate) fn rigid_bone_trigger_events(
+        &self,
+    ) -> impl Iterator<Item = (&str, CharacterTriggerPhase)> {
+        self.rigid_triggers.bone_events()
+    }
+
     pub(crate) fn dispatch_trigger_connections<'a>(
         &mut self,
         events: impl IntoIterator<Item = (&'a str, CharacterTriggerPhase)>,
@@ -699,6 +803,8 @@ impl CharacterScene {
         runtime: &mut Runtime,
         camera_heading: Option<Vec3>,
     ) -> Result<()> {
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        self.connections.begin_step();
         let dt = self.world.fixed_dt();
         let tick = self
             .tick
@@ -717,7 +823,12 @@ impl CharacterScene {
             }
         }
         self.world.step();
-        self.world.drain_contact_events().for_each(drop);
+        self.rigid_triggers.capture(
+            &mut self.world,
+            &self.trigger_areas,
+            self.rigid_bodies.as_ref(),
+            runtime,
+        );
         if let Some(bodies) = &self.rigid_bodies {
             bodies.publish(&self.world, runtime)?;
         }
@@ -957,18 +1068,14 @@ impl CharacterScene {
             self.triggers
                 .events()
                 .iter()
-                .map(|event| (event.trigger.as_ref(), event.phase)),
+                .map(|event| (event.trigger.as_ref(), event.phase))
+                .chain(self.rigid_triggers.bone_events()),
             runtime,
         )?;
-        #[cfg(feature = "luau")]
         if !self.triggers.events().is_empty() {
-            runtime.publish_script_trigger_events(
-                self.triggers
-                    .events()
-                    .iter()
-                    .map(|event| (event.trigger.as_ref(), event.phase.as_str())),
-            );
+            runtime.publish_runtime_trigger_events(self.triggers.script_events(self.actor));
         }
+        self.rigid_triggers.publish(runtime);
         self.tick = tick;
         #[cfg(feature = "luau")]
         if self.scripted_shots.enabled() {

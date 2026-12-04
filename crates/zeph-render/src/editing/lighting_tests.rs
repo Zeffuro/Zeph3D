@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::{EditCommand, EditSession};
-use crate::{FogSettings, HdrSettings, ParticleEmitterSettings, Project};
+use crate::{FogSettings, HdrSettings, ParticleEmitterSettings, Project, ScreenEdgeSettings};
 
 const SCENE: &str = "assembly";
 const LEGACY_GEOMETRY: &str = concat!(
@@ -44,6 +44,49 @@ fn set_particles(settings: Option<ParticleEmitterSettings>) -> EditCommand {
         entity: "cube".into(),
         emitter: settings,
     }
+}
+
+#[test]
+fn screen_edges_are_optional_and_validate_before_scene_history() -> Result<()> {
+    let mut session = EditSession::read_manifest(serde_json::to_vec(&manifest())?.as_slice())?;
+    let edges: EditCommand = serde_json::from_value(json!({
+        "command": "set_screen_edges", "scene": SCENE, "screen_edges": {"width": 3}
+    }))?;
+    assert!(session.execute(edges.clone()).is_err());
+    session.execute(set_hdr(Some(HdrSettings::default())))?;
+    let off = session.manifest_json()?;
+    assert!(session.project().scenes[0].screen_edges().is_none());
+    let revision = session.revision();
+    assert!(
+        session
+            .execute(EditCommand::SetScreenEdges {
+                scene: SCENE.into(),
+                screen_edges: Some(ScreenEdgeSettings {
+                    crease_angle: f32::NAN,
+                    ..Default::default()
+                }),
+            })
+            .is_err()
+    );
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.manifest_json()?, off);
+    session.execute(edges)?;
+    let on = session.manifest_json()?;
+    assert_eq!(
+        read(&serde_json::from_slice(&on)?)?.scenes[0]
+            .screen_edges()
+            .unwrap()
+            .width,
+        3
+    );
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, off);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, on);
+    let mut invalid: Value = serde_json::from_slice(&on)?;
+    invalid["scenes"][0]["hdr"]["screen_edges"]["width"] = json!(5);
+    assert!(read(&invalid).is_err());
+    Ok(())
 }
 
 #[test]
@@ -218,9 +261,14 @@ fn environment_only_hdr_edit_validates_the_asset_and_records_history() -> Result
 
 #[test]
 fn gameplay_scenes_round_trip_typed_hdr_edits() -> Result<()> {
-    let project: Value =
-        serde_json::from_str(include_str!("../../../../projects/showcase/project.json"))?;
-    let scenes = project["scenes"].as_array().unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+    let mut project: Value =
+        serde_json::from_slice(&std::fs::read(root.join(crate::PROJECT_MANIFEST))?)?;
+    let scene_files = project
+        .as_object_mut()
+        .unwrap()
+        .remove("scene_files")
+        .unwrap();
     for id in [
         "navigation-course",
         "lane-battle",
@@ -229,11 +277,15 @@ fn gameplay_scenes_round_trip_typed_hdr_edits() -> Result<()> {
         "arcade-range",
         "ability-trial",
     ] {
-        let mut scene = scenes
+        let path = scene_files
+            .as_array()
+            .unwrap()
             .iter()
             .find(|scene| scene["id"] == id)
-            .unwrap()
-            .clone();
+            .unwrap()["path"]
+            .as_str()
+            .unwrap();
+        let mut scene: Value = serde_json::from_slice(&std::fs::read(root.join(path))?)?;
         scene.as_object_mut().unwrap().remove("hdr");
         let mut document = project.clone();
         document["default_scene"] = json!(id);

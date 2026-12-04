@@ -439,3 +439,44 @@ fn luau_native_component_stages_roll_back_on_trap_invalid_assignment_and_host_re
         assert_eq!(frame.native_changes().count(), 0);
     });
 }
+
+#[test]
+fn luau_referenced_animation_reads_text_and_stages_typed_inputs() {
+    use zeph_gameplay::properties::{AnimationInputValue, EntityAnimationProperties};
+
+    let mut guest = script(
+        r#"
+        local door = entities.door
+        return function(tick)
+            local animator = door:component("zeph/animation-state-machine")
+            if tick == 2 then
+                assert(animator == nil)
+                return {}
+            end
+            assert(animator.state == "Éveil" and animator.armed == false and animator.speed == 0)
+            animator.armed = true
+            animator.speed = 2.5
+            assert(animator.state == "Éveil" and animator.armed == true and animator.speed == 2.5)
+            if tick == 1 then
+                animator.state = "Changed"
+            end
+            return {}
+        end"#,
+    )
+    .unwrap();
+    let properties = EntityAnimationProperties::new(
+        "Éveil".into(),
+        &[
+            ("armed".into(), AnimationInputValue::Toggle(false)),
+            ("speed".into(), AnimationInputValue::Number(0.0)),
+        ]
+        .into(),
+    );
+    guest.with_entity_references(|frame| frame.snapshot_animation(0, Some(&properties)));
+    let error = guest.step(1, &[]).unwrap_err();
+    assert!(error.to_string().contains("read-only"), "{error}");
+    guest.with_entity_references(|frame| frame.snapshot_animation(0, None));
+    guest.step(2, &[]).unwrap();
+    guest.with_entity_references(|frame| frame.snapshot_animation(0, Some(&properties)));
+    guest.step(3, &[]).unwrap();
+}

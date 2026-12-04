@@ -1,9 +1,38 @@
+use std::{fs, path::Path};
+
 use anyhow::Result;
+use eframe::egui;
 use serde_json::json;
+use zeph_asset::AssetId;
+use zeph_input::{Action, PlayerActions};
 use zeph_render::editing::EditSession;
 
 use super::super::{Command, Editor, Session};
-use crate::editor::profiler::LogLocation;
+use crate::{editor::profiler::LogLocation, preview::tick_time};
+
+#[cfg(feature = "luau")]
+mod spawned;
+
+fn inspector_text(context: &egui::Context, editor: &mut Editor) -> Vec<String> {
+    context
+        .run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 360.0),
+                )),
+                ..Default::default()
+            },
+            |ui| editor.inspector_header(ui),
+        )
+        .shapes
+        .into_iter()
+        .filter_map(|clipped| match clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
 
 #[test]
 fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()> {
@@ -58,6 +87,221 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
     assert_eq!(editor.selected, "north");
     assert_eq!(editor.entities.selected(), Some("second"));
     assert_eq!(editor.open_scene_tabs(), tabs);
+    assert!(!editor.session.is_dirty());
+    Ok(())
+}
+
+#[test]
+fn play_inspector_shows_clip_progress_and_only_the_selected_active_transition() -> Result<()> {
+    let visual = json!({"type":"skinned", "asset":"anim/gltf-signal-arm"});
+    let manifest = json!({
+        "version": 1, "title": "Signals", "default_scene": "signals",
+        "scenes": [{"id":"signals", "title":"Signals", "background":[0,0,0], "geometry": {
+            "type":"entities", "entities": [
+                {"id":"arm-a", "name":"Signal", "visual":visual, "components":[{
+                    "type":"zeph/animation-state-machine", "version":1, "fields":{
+                        "initial":"Standby", "inputs":{"armed": false, "power": 0.125},
+                        "states":[
+                            {"name":"Standby", "clip":"Wide Sweep", "looping":false,
+                             "playback_speed":10000.0},
+                            {"name":"Transmit", "clip":"Counter Signal", "looping":false}
+                        ], "transitions":[{"from":"Standby", "to":"Transmit",
+                            "when":{"type":"finished"}, "blend_seconds":0.2}]
+                    }
+                }]},
+                {"id":"arm-b", "name":"Signal", "visual":visual, "components":[{
+                    "type":"zeph/animation-state-machine", "version":1, "fields":{
+                        "initial":"Listening", "states":[
+                            {"name":"Listening", "clip":"Wide Sweep", "looping":true}
+                        ], "transitions":[]
+                    }
+                }]}
+            ]
+        }}]
+    });
+    let folder = tempfile::tempdir()?;
+    let assets = folder.path().join("assets/anim");
+    fs::create_dir_all(&assets)?;
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/showcase/assets/anim/gltf-signal-arm.zasset"),
+        assets.join("gltf-signal-arm.zasset"),
+    )?;
+    fs::write(
+        folder.path().join("project.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    let document = EditSession::load(folder.path())?;
+    let clip_duration = document
+        .project()
+        .animation_asset(&AssetId::parse("anim/gltf-signal-arm")?)
+        .unwrap()
+        .clips()[1]
+        .duration;
+    let mut editor = Editor::from_session(document, folder.path(), None);
+    let context = egui::Context::default();
+    let header = |editor: &mut Editor| inspector_text(&context, editor);
+
+    editor.change_play(Command::Start)?;
+    editor.change_play(Command::Pause)?;
+    editor.select_play_entity(Some("arm-a"), false)?;
+    let initial = header(&mut editor);
+    assert!(initial.iter().any(|text| text == "Standby · 0.00 s"));
+    assert!(initial.iter().any(|text| text == "Clip progress"));
+    assert!(initial.iter().any(|text| text == "0%"));
+    for text in ["Transition inputs", "armed", "Off", "power", "0.125"] {
+        assert!(initial.iter().any(|row| row == text), "missing {text:?}");
+    }
+    assert_eq!(header(&mut editor), initial);
+    assert!(!initial.iter().any(|text| text == "Active transition"));
+
+    editor.change_play(Command::Step)?;
+    let started = header(&mut editor);
+    assert!(
+        started
+            .iter()
+            .any(|text| text == "Standby to Transmit · 0%")
+    );
+    editor.change_play(Command::Advance { ticks: 6 })?;
+    let blending = header(&mut editor);
+    let expected_progress = format!("{:.0}%", 0.1 / clip_duration * 100.0);
+    assert!(blending.iter().any(|text| text == "Transmit · 0.10 s"));
+    assert!(blending.iter().any(|text| text == &expected_progress));
+    assert!(
+        blending
+            .iter()
+            .any(|text| text == "Standby to Transmit · 50%")
+    );
+    let frame = editor.inspect_play_frame(None)?;
+    let report = frame["animation_state_machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|machine| machine["entity"] == "arm-a")
+        .unwrap();
+    assert_eq!(report["previous"], "Standby");
+    assert!(report.get("clip_progress").is_none());
+    assert!(report.get("inputs").is_none());
+
+    editor.select_play_entity(Some("arm-b"), false)?;
+    let other = header(&mut editor);
+    assert!(other.iter().any(|text| text.starts_with("Listening ·")));
+    assert!(!other.iter().any(|text| text == "Active transition"));
+    assert!(!other.iter().any(|text| text == "Transition inputs"));
+    editor.select_play_entity(Some("arm-a"), false)?;
+    editor.change_play(Command::Advance { ticks: 7 })?;
+    let complete = header(&mut editor);
+    assert!(complete.iter().any(|text| text.starts_with("Transmit ·")));
+    assert!(!complete.iter().any(|text| text == "Active transition"));
+
+    editor.change_play(Command::Stop)?;
+    editor.change_play(Command::Start)?;
+    editor.select_play_entity(Some("arm-a"), false)?;
+    let restarted = header(&mut editor);
+    assert!(restarted.iter().any(|text| text == "Standby · 0.00 s"));
+    assert!(restarted.iter().any(|text| text == "0.125"));
+    assert!(!restarted.iter().any(|text| text == "Active transition"));
+    assert!(!editor.session.is_dirty());
+    Ok(())
+}
+
+#[test]
+fn play_inspector_shows_only_the_selected_visuals_fixed_controller_inputs() -> Result<()> {
+    let machine = |clip| {
+        json!({"type":"zeph/animation-state-machine","version":1,"fields":{
+            "initial":"Idle","states":[{"name":"Idle","clip":clip,"looping":true}]
+        }})
+    };
+    let skin = json!({"type":"skinned", "asset":"anim/gltf-signal-arm"});
+    let manifest = json!({"version":1,"title":"Controller inputs","default_scene":"room","scenes":[
+        {"id":"room","title":"Room","background":[0,0,0],"geometry":{"type":"entities","entities":[
+            {"id":"actor","name":"Actor"},
+            {"id":"model","name":"Model","parent":"actor","visual":skin,"components":[machine("Wide Sweep")]},
+            {"id":"prop","name":"Prop","visual":skin,"components":[machine("Wide Sweep")]},
+            {"id":"floor","name":"Floor","transform":{"translation":[0,-0.2,0],"scale":[5,0.2,5]}}
+        ],"character":{"actor":"actor","colliders":[{"entity":"floor"}]}}},
+        {"id":"board","title":"Board","background":[0,0,0],"projection":"orthographic",
+         "geometry":{"type":"entities","entities":[
+            {"id":"actor","name":"Actor","components":[
+                {"type":"zeph/character-body-2d","version":1},
+                {"type":"zeph/circle-collider-2d","version":1},
+                {"type":"zeph/top-down-movement","version":1,"fields":{"speed":3.25}}
+            ]},
+            {"id":"model","name":"Model","parent":"actor","visual":{"type":"sprite","texture":"texture/checker","size":[0.5,0.6]},
+             "components":[{"type":"zeph/sprite-animation","version":1,"fields":{
+                 "initial":"Idle","clips":[{"name":"Idle","fps":12,"frames":[[0,0,1,1]]}]
+             }},machine("Idle")]}
+        ]}}
+    ]});
+    let folder = tempfile::tempdir()?;
+    let showcase = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+    for asset in [
+        "assets/anim/gltf-signal-arm.zasset",
+        "assets/texture/checker.zasset",
+    ] {
+        let destination = folder.path().join(asset);
+        fs::create_dir_all(destination.parent().unwrap())?;
+        fs::copy(showcase.join(asset), destination)?;
+    }
+    fs::write(folder.path().join("project.json"), manifest.to_string())?;
+    let document = EditSession::load(folder.path())?;
+    let mut editor = Editor::from_session(document, folder.path(), None);
+    let context = egui::Context::default();
+    let header = |editor: &mut Editor| inspector_text(&context, editor);
+
+    editor.change_play(Command::Start)?;
+    editor.change_play(Command::Pause)?;
+    editor.select_play_entity(Some("model"), false)?;
+    assert!(
+        !header(&mut editor)
+            .iter()
+            .any(|text| text == "Ground contact")
+    );
+    editor.change_play(Command::Step)?;
+    let spatial = header(&mut editor);
+    for label in [
+        "Ground contact",
+        "Grounded",
+        "Horizontal speed",
+        "Vertical speed",
+    ] {
+        assert!(spatial.iter().any(|text| text == label), "{spatial:?}");
+    }
+    assert_eq!(spatial.iter().filter(|text| *text == "0.00 m/s").count(), 2);
+    let report = editor.inspect_play_frame(None)?;
+    let model = report["animation_state_machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|machine| machine["entity"] == "model")
+        .unwrap();
+    assert!(model.get("controller").is_none());
+
+    editor.select_play_entity(Some("prop"), false)?;
+    let prop = header(&mut editor);
+    assert!(prop.iter().any(|text| text.starts_with("Idle ·")));
+    assert!(
+        !prop
+            .iter()
+            .any(|text| text == "Ground contact" || text.ends_with("speed"))
+    );
+
+    editor.install_play_session(Session::new(editor.session.project(), 1, None)?);
+    editor.select_play_entity(Some("model"), false)?;
+    let movement: PlayerActions =
+        serde_json::from_value(json!({"held":[Action::MoveRight],"pressed":[],"released":[]}))?;
+    let renderer = &mut editor.play.session.as_mut().unwrap().renderer;
+    renderer.apply_input(&movement)?;
+    renderer.advance_simulation(tick_time(1))?;
+    let planar = header(&mut editor);
+    for label in ["Movement speed", "3.25 units/s"] {
+        assert!(planar.iter().any(|text| text == label), "{planar:?}");
+    }
+    assert!(
+        !planar
+            .iter()
+            .any(|text| text == "Ground contact" || text == "Vertical speed")
+    );
     assert!(!editor.session.is_dirty());
     Ok(())
 }

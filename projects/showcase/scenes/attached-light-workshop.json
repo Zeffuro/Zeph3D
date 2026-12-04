@@ -1,0 +1,37 @@
+{
+  "id": "attached-light-workshop",
+  "title": "Attached Light Workshop",
+  "background": [0.010, 0.017, 0.029],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 0.14,
+    "local_lights": [
+      { "name": "Rig spotlight", "attached_to": "spot-anchor", "position": [0, 0, 0],
+        "color": [0.23, 0.67, 1.0], "intensity": 82, "range": 8, "casts_shadows": true,
+        "spot": { "direction": [0, -1, -0.25], "inner_degrees": 18, "outer_degrees": 32 } },
+      { "name": "Rig point", "attached_to": "point-anchor", "position": [0, 0, 0],
+        "color": [1.0, 0.38, 0.15], "intensity": 12, "range": 5.5, "casts_shadows": true },
+      { "name": "World fill", "position": [2.4, 2.2, -1.6], "color": [0.62, 0.8, 1.0],
+        "intensity": 9, "range": 7 }
+    ]
+  },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "floor", "name": "Receiver floor", "visual": { "type": "cube" },
+        "transform": { "translation": [0, -0.12, 0], "scale": [4.1, 0.12, 2.6] } },
+      { "id": "post-left", "name": "Left caster", "visual": { "type": "cube" },
+        "transform": { "translation": [-1.25, 0.54, 0], "scale": [0.28, 0.54, 0.3],
+          "rotation_degrees": [0, 24, 0] } },
+      { "id": "post-right", "name": "Right caster", "visual": { "type": "cube" },
+        "transform": { "translation": [1.55, 0.36, -0.2], "scale": [0.36, 0.36, 0.36] } },
+      { "id": "light-rig", "name": "Light Rig",
+        "transform": { "translation": [-1.35, 0, 0] } },
+      { "id": "spot-anchor", "name": "Spot Anchor", "parent": "light-rig",
+        "transform": { "translation": [0, 2.9, 0.9] } },
+      { "id": "point-anchor", "name": "Point Anchor", "parent": "light-rig",
+        "transform": { "translation": [-0.75, 1.45, 0.6] } }
+    ]
+  }
+}

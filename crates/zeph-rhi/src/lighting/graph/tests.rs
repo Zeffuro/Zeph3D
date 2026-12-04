@@ -3,6 +3,82 @@ use bytemuck::Zeroable;
 use super::*;
 
 #[test]
+fn screen_edges_share_the_surface_pass_and_skip_diagnostics_and_temporal() {
+    let mut uniforms = crate::LightingUniforms::zeroed();
+    uniforms.sun[2] = 1.0;
+    uniforms.view_depth[2] = -1.0;
+    let mut frame = Frame {
+        clear: [0.0, 0.0, 0.0, 1.0],
+        vertices: &[],
+        material_details: &[],
+        material_uvs: &[],
+        draws: &[],
+        lighting: Some(crate::LightingFrame {
+            vertices: &[],
+            uniforms,
+            environment: None,
+            radiance_3d: None,
+            material_decals: None,
+        }),
+        project_surfaces: &[],
+        terrain: None,
+        radiance_2d: None,
+        visibility: None,
+    };
+    let plan = |destination, temporal, aa, frame| {
+        lighting_plan_with_visibility(
+            destination,
+            frame,
+            temporal,
+            IndexedFrameInputs::default(),
+            aa,
+        )
+    };
+    let surfaces = |plan: &LightingPlan| {
+        plan.steps()
+            .filter(|(stage, _)| *stage == LightingStage::Surface)
+            .count()
+    };
+    let readback = FrameOutput::Readback;
+    assert_eq!(surfaces(plan(readback, None, RasterAa::Off, frame)), 0);
+    let lighting = frame.lighting.as_mut().unwrap();
+    lighting.uniforms.screen_edges = crate::ScreenEdgeUniform {
+        color_opacity: [0.04, 0.08, 0.12, 0.75],
+        shape: [2.0, 0.03, 55.0, 0.0],
+    };
+    assert!(frame.validate().is_ok());
+    for aa in [RasterAa::Off, RasterAa::Fxaa, RasterAa::Msaa4x] {
+        let graph = plan(readback, None, aa, frame);
+        assert!(graph.supports_screen_edges());
+        assert_eq!(surfaces(graph), 1);
+        assert!(graph.steps().any(|(stage, transitions)| {
+            stage == LightingStage::Shade
+                && transitions.iter().any(|transition| {
+                    graph.resource(transition.resource) == Some(LightingResource::SurfacePosition)
+                        && transition.after == Usage::Sampled
+                })
+        }));
+    }
+
+    let ascii = plan(FrameOutput::AsciiReadback, None, RasterAa::Off, frame);
+    let temporal = plan(
+        readback,
+        Some(HdrTemporalInputs::Camera),
+        RasterAa::Off,
+        frame,
+    );
+    assert_eq!(surfaces(ascii), 0);
+    assert_eq!(surfaces(temporal), 0);
+    assert!(!ascii.supports_screen_edges() && !temporal.supports_screen_edges());
+
+    frame.lighting.as_mut().unwrap().uniforms.ao.settings = [1.0, 1.0, 0.0, 0.0];
+    assert_eq!(surfaces(plan(readback, None, RasterAa::Off, frame)), 1);
+    frame.lighting.as_mut().unwrap().uniforms.ao.settings = [0.0; 4];
+    frame.lighting.as_mut().unwrap().uniforms.settings[2] = 2.0;
+    assert_eq!(surfaces(plan(readback, None, RasterAa::Off, frame)), 0);
+}
+
+#[test]
 fn streamed_motion_plan_uses_read_only_depth_without_frame_inputs() {
     let plan = lighting_plan(
         FrameOutput::Color,
@@ -52,6 +128,7 @@ fn hdr_input_upload_separates_flat_fetch_from_tone_map_overlay() -> anyhow::Resu
         draws: &draws,
         lighting: Some(LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             vertices: &flat,
             uniforms,
             environment: None,
@@ -127,6 +204,7 @@ fn indexed_hdr_mixed_motion_uploads_flat_history_only_for_shading() -> anyhow::R
         draws: &[],
         lighting: Some(LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             uniforms: LightingUniforms {
                 camera_matrix: camera,
                 ..LightingUniforms::zeroed()
@@ -203,6 +281,7 @@ fn indexed_hdr_world_layers_use_a_distinct_plan() -> anyhow::Result<()> {
         draws: &[],
         lighting: Some(LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             uniforms: LightingUniforms {
                 camera_matrix: camera,
                 ..LightingUniforms::zeroed()
@@ -260,6 +339,23 @@ fn indexed_hdr_world_layers_use_a_distinct_plan() -> anyhow::Result<()> {
     let stages: Vec<_> = temporal.steps().map(|(stage, _)| stage).collect();
     assert!(stages.contains(&LightingStage::TemporalDepthCopy));
     assert!(stages.contains(&LightingStage::TemporalLayers));
+    let blends = [Draw {
+        texture: Some(DrawTexture::WorldSprite(textures.insert(()))),
+        alpha: AlphaMode::Blend,
+        ..draws[0]
+    }];
+    let temporal = plan(
+        Frame {
+            visibility: Some(visibility.with_stream_draws(&blends)),
+            ..mixed
+        },
+        Some(HdrTemporalInputs::Indexed {
+            upload_history: false,
+        }),
+    );
+    let stages: Vec<_> = temporal.steps().map(|(stage, _)| stage).collect();
+    assert!(stages.contains(&LightingStage::TemporalLayers));
+    assert!(!stages.contains(&LightingStage::TemporalDepthCopy));
     Ok(())
 }
 
@@ -382,6 +478,7 @@ fn cached_local_shadow_atlas_is_imported_only_for_sampling() -> anyhow::Result<(
         draws: &[],
         lighting: Some(LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             uniforms,
             vertices: &[],
             environment: None,
@@ -423,6 +520,7 @@ fn opaque_ao_frame(vertices: &[crate::LightingVertex]) -> Frame<'_> {
         draws: &[],
         lighting: Some(crate::LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             uniforms: crate::LightingUniforms {
                 ao: crate::AoUniform {
                     settings: [1., 1., 0., 0.],

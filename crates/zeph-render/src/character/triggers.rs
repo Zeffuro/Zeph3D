@@ -1,29 +1,13 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use zeph_physics::{BodyHandle, CharacterMotor3d, PhysicsError, PhysicsWorld3d};
+use zeph_scene::{EntityId, trigger_events::SceneTriggerEvent};
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CharacterTriggerPhase {
-    Entered,
-    Exited,
-    Interacted,
-}
-
-#[cfg(feature = "luau")]
-impl CharacterTriggerPhase {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Entered => "entered",
-            Self::Exited => "exited",
-            Self::Interacted => "interacted",
-        }
-    }
-}
+pub use zeph_gameplay::runtime_entities::TriggerPhase as CharacterTriggerPhase;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CharacterTriggerEvent {
@@ -31,21 +15,102 @@ pub struct CharacterTriggerEvent {
     pub phase: CharacterTriggerPhase,
 }
 
+impl CharacterTriggerEvent {
+    pub(crate) fn script_event(&self, entity: EntityId, actor: EntityId) -> SceneTriggerEvent<'_> {
+        SceneTriggerEvent {
+            trigger: &self.trigger,
+            phase: self.phase,
+            trigger_entity: Some(entity),
+            actor: Some(actor),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TriggerAreas {
-    ids: Vec<Box<str>>,
-    by_body: HashMap<BodyHandle, usize>,
+    by_body: HashMap<BodyHandle, TriggerArea>,
+    next_row: usize,
     first_hierarchy: usize,
+    bone_count: usize,
+}
+
+#[derive(Clone)]
+struct TriggerArea {
+    body: BodyHandle,
+    row: usize,
+    name: Arc<str>,
+    entity: EntityId,
+    bone_trigger: bool,
+}
+
+impl TriggerArea {
+    fn event(&self, phase: CharacterTriggerPhase) -> CharacterTriggerEvent {
+        CharacterTriggerEvent {
+            trigger: self.name.as_ref().into(),
+            phase,
+        }
+    }
 }
 
 impl TriggerAreas {
-    pub(crate) fn insert(&mut self, body: BodyHandle, id: &str) {
-        self.by_body.insert(body, self.ids.len());
-        self.ids.push(id.into());
+    pub(crate) fn insert(&mut self, body: BodyHandle, id: &str, entity: EntityId) {
+        self.insert_area(body, id, entity, false);
+    }
+
+    pub(crate) fn insert_bone_trigger(&mut self, body: BodyHandle, id: &str, entity: EntityId) {
+        self.insert_area(body, id, entity, true);
+        self.bone_count += 1;
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn remove_bone_trigger(
+        &mut self,
+        body: BodyHandle,
+    ) -> (CharacterTriggerEvent, EntityId) {
+        let area = self
+            .by_body
+            .remove(&body)
+            .expect("registered Bone Trigger 3D");
+        debug_assert!(area.bone_trigger);
+        self.bone_count -= 1;
+        (area.event(CharacterTriggerPhase::Exited), area.entity)
+    }
+
+    fn insert_area(&mut self, body: BodyHandle, id: &str, entity: EntityId, bone_trigger: bool) {
+        self.by_body.insert(
+            body,
+            TriggerArea {
+                body,
+                row: self.next_row,
+                name: id.into(),
+                entity,
+                bone_trigger,
+            },
+        );
+        self.next_row += 1;
+    }
+
+    pub(crate) fn has_triggers(&self) -> bool {
+        !self.by_body.is_empty()
+    }
+
+    pub(crate) fn event_for_body(
+        &self,
+        body: BodyHandle,
+        phase: CharacterTriggerPhase,
+        scripts_enabled: bool,
+    ) -> Option<(CharacterTriggerEvent, EntityId, bool)> {
+        let area = self.by_body.get(&body)?;
+        (scripts_enabled || area.bone_trigger)
+            .then(|| (area.event(phase), area.entity, area.bone_trigger))
+    }
+
+    pub(crate) fn has_bone_triggers(&self) -> bool {
+        self.bone_count != 0
     }
 
     pub(crate) fn finish_legacy_areas(&mut self) {
-        self.first_hierarchy = self.ids.len();
+        self.first_hierarchy = self.next_row;
     }
 
     pub(crate) fn hierarchy_tracker(&self) -> Triggers {
@@ -56,9 +121,10 @@ impl TriggerAreas {
 pub(crate) struct Triggers {
     mask: u32,
     first_row: usize,
-    previous: Vec<usize>,
-    current: Vec<usize>,
+    previous: Vec<TriggerArea>,
+    current: Vec<TriggerArea>,
     events: Vec<CharacterTriggerEvent>,
+    participants: Vec<EntityId>,
 }
 
 impl Triggers {
@@ -69,6 +135,7 @@ impl Triggers {
             previous: Vec::new(),
             current: Vec::new(),
             events: Vec::new(),
+            participants: Vec::new(),
         }
     }
 
@@ -80,45 +147,50 @@ impl Triggers {
         areas: &TriggerAreas,
     ) -> Result<(), PhysicsError> {
         self.events.clear();
-        if areas.ids.len() == self.first_row || self.mask == 0 {
+        self.participants.clear();
+        if self.mask == 0 || (areas.by_body.len() == self.first_row && self.previous.is_empty()) {
             return Ok(());
         }
         self.current.clear();
         motor.visit_sensor_overlaps(world, self.mask, |body| {
-            if let Some(&row) = areas
+            if let Some(area) = areas
                 .by_body
                 .get(&body)
-                .filter(|&&row| row >= self.first_row)
+                .filter(|area| area.row >= self.first_row)
             {
-                self.current.push(row);
+                self.current.push(area.clone());
             }
         })?;
         // Report exits before entries and keep each group ordered by the authored colliders.
-        self.current.sort_unstable();
-        self.current.dedup();
-        for &row in &self.previous {
-            if self.current.binary_search(&row).is_err() {
-                self.events.push(CharacterTriggerEvent {
-                    trigger: areas.ids[row].clone(),
-                    phase: CharacterTriggerPhase::Exited,
-                });
+        self.current.sort_unstable_by_key(|area| area.row);
+        self.current.dedup_by_key(|area| area.row);
+        for area in &self.previous {
+            if self
+                .current
+                .binary_search_by_key(&area.row, |area| area.row)
+                .is_err()
+            {
+                self.events.push(area.event(CharacterTriggerPhase::Exited));
+                self.participants.push(area.entity);
             }
         }
-        for &row in &self.current {
-            if self.previous.binary_search(&row).is_err() {
-                self.events.push(CharacterTriggerEvent {
-                    trigger: areas.ids[row].clone(),
-                    phase: CharacterTriggerPhase::Entered,
-                });
+        for area in &self.current {
+            if self
+                .previous
+                .binary_search_by_key(&area.row, |area| area.row)
+                .is_err()
+            {
+                self.events.push(area.event(CharacterTriggerPhase::Entered));
+                self.participants.push(area.entity);
             }
             if interact {
-                self.events.push(CharacterTriggerEvent {
-                    trigger: areas.ids[row].clone(),
-                    phase: CharacterTriggerPhase::Interacted,
-                });
+                self.events
+                    .push(area.event(CharacterTriggerPhase::Interacted));
+                self.participants.push(area.entity);
             }
         }
         std::mem::swap(&mut self.previous, &mut self.current);
+        self.current.clear();
         Ok(())
     }
 
@@ -126,7 +198,21 @@ impl Triggers {
         &self.events
     }
 
-    pub fn overlapping<'a>(&self, areas: &'a TriggerAreas) -> Vec<&'a str> {
-        self.previous.iter().map(|&row| &*areas.ids[row]).collect()
+    pub(crate) fn script_events(
+        &self,
+        actor: EntityId,
+    ) -> impl Iterator<Item = SceneTriggerEvent<'_>> {
+        self.events
+            .iter()
+            .zip(&self.participants)
+            .map(move |(event, &entity)| event.script_event(entity, actor))
+    }
+
+    pub fn overlapping(&self, areas: &TriggerAreas) -> Vec<&str> {
+        self.previous
+            .iter()
+            .filter(|area| areas.by_body.contains_key(&area.body))
+            .map(|area| area.name.as_ref())
+            .collect()
     }
 }

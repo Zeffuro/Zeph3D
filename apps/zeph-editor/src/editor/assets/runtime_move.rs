@@ -22,7 +22,7 @@ pub(super) fn install(
     stamp: Stamp,
 ) -> Result<Option<String>> {
     let assets = root.join("assets");
-    let _lock = lock_runtime_locations(&assets)?;
+    let _lock = lock_asset_updates(&assets)?;
     let mut locations = RuntimeAssetDir::open(&assets)?;
     ensure!(
         locations.require(id)? == source,
@@ -74,10 +74,10 @@ fn unlink(path: &Path, stamp: Stamp) -> Result<()> {
     Ok(fs::remove_file(path)?)
 }
 
-pub(super) fn lock_runtime_locations(assets: &Path) -> Result<File> {
+pub(super) fn lock_asset_updates(assets: &Path) -> Result<File> {
     ensure!(
         assets.symlink_metadata()?.is_dir() && assets.canonicalize()? == assets,
-        "Runtime assets must be in the ordinary project assets directory"
+        "Asset updates require an ordinary project assets directory"
     );
     let path = assets.join(".zeph-runtime-locations.lock");
     let open = || OpenOptions::new().read(true).write(true).open(&path);
@@ -92,9 +92,9 @@ pub(super) fn lock_runtime_locations(assets: &Path) -> Result<File> {
             check_regular(&path)?;
             open()?
         }
-        Err(error) => return Err(error).context("open runtime asset location lock"),
+        Err(error) => return Err(error).context("open asset update lock"),
     };
     file.try_lock()
-        .context("Another runtime asset change is in progress")?;
+        .context("Another asset update is in progress")?;
     Ok(file)
 }

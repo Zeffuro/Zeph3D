@@ -19,6 +19,7 @@ use controls::Drafts;
 pub(super) enum Reference<'a> {
     Entity(Option<&'a str>),
     Asset(ScriptAssetKind, Option<&'a AssetId>),
+    Prefab(Option<&'a str>),
 }
 
 #[derive(Default)]
@@ -47,6 +48,7 @@ impl UnusedReference<'_> {
     fn heading(&self) -> &'static str {
         match self.kind {
             ScriptPropertyKind::Asset => "Unused asset references",
+            ScriptPropertyKind::Prefab => "Unused prefab references",
             _ => "Unused entity references",
         }
     }
@@ -151,6 +153,7 @@ impl Inspector {
                         asset_kind,
                     )
                 }
+                ScriptValue::Prefab(target) => (ScriptPropertyKind::Prefab, target, None),
                 _ => return None,
             };
             let active = self.schema.as_ref().is_some_and(|schema| {
@@ -218,7 +221,11 @@ impl Inspector {
                 .unused_references(record)
                 .filter(|reference| matches(&reference.labels()))
                 .collect();
-            for kind in [ScriptPropertyKind::Entity, ScriptPropertyKind::Asset] {
+            for kind in [
+                ScriptPropertyKind::Entity,
+                ScriptPropertyKind::Asset,
+                ScriptPropertyKind::Prefab,
+            ] {
                 let mut heading = true;
                 for reference in unused.iter().filter(|reference| reference.kind == kind) {
                     if heading {
@@ -245,6 +252,7 @@ fn field_labels<'a>(schema: &CachedSchema, field: &'a ScriptProperty) -> [&'a st
         match field.kind {
             ScriptPropertyKind::Entity => "Entity reference",
             ScriptPropertyKind::Asset => "Asset reference",
+            ScriptPropertyKind::Prefab => "Prefab reference",
             _ => "",
         },
         field
@@ -363,6 +371,10 @@ fn property(
                 label.id,
             )
             .map(ComponentValue::Script),
+            ComponentValue::Script(ScriptValue::Prefab(value)) => {
+                choose_reference(ui, Reference::Prefab(value.as_deref()), label.id)
+                    .map(ComponentValue::Script)
+            }
             current => drafts.show(ui, field, current, stale, id, label.id),
         },
     );
@@ -407,6 +419,7 @@ fn typed_value(field: &ScriptProperty, text: &str) -> Result<ComponentValue, Str
 #[cfg(test)]
 mod tests {
     mod asset_reference;
+    mod prefab_reference;
 
     use std::fs;
 
@@ -448,13 +461,17 @@ return function() return {} end
         assert!(position(&output, "Luau Script").is_some());
         assert!(position(&output, "Enable steering").is_some());
         assert!(position(&output, "Script Properties").is_none());
-        assert!(position(&output, "Remove Component").is_none());
+        let add = position(&output, "Add Component").expect("Inspector component toolbar");
+        let remove = position(&output, "Remove Component").expect("Inspector removal action");
+        assert!(remove.x > add.x && (remove.y - add.y).abs() <= 2.0);
         assert!(position(&output, "Open Script").is_none());
         click(&context, &mut editor, "Luau Script");
         for _ in 0..20 {
             draw(&context, &mut editor, Vec::new());
         }
-        assert!(position(&draw(&context, &mut editor, vec![]), "Enable steering").is_none());
+        let collapsed = draw(&context, &mut editor, vec![]);
+        assert!(position(&collapsed, "Enable steering").is_none());
+        assert_eq!(position(&collapsed, "Remove Component"), Some(remove));
         click(&context, &mut editor, "Search properties");
         let search = draw(
             &context,

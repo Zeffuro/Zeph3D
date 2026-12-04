@@ -100,9 +100,9 @@ impl Variant {
     }
 }
 
-struct Inputs<const N: usize> {
-    layout: wgpu::BindGroupLayout,
-    groups: [wgpu::BindGroup; N],
+pub(super) struct Inputs<const N: usize> {
+    pub(super) layout: wgpu::BindGroupLayout,
+    pub(super) groups: [wgpu::BindGroup; N],
 }
 
 pub(super) struct SurfacePass {
@@ -239,7 +239,7 @@ impl SurfacePass {
 }
 
 impl Inputs<2> {
-    fn new(
+    pub(super) fn new(
         device: &wgpu::Device,
         settings: &wgpu::Buffer,
         depths: [&wgpu::TextureView; 2],
@@ -255,7 +255,7 @@ impl Inputs<2> {
             count: None,
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Viewport temporal material input layout"),
+            label: Some("Viewport temporal textured input layout"),
             entries: &[
                 depth_entry,
                 settings_entry(wgpu::ShaderStages::VERTEX_FRAGMENT),
@@ -263,7 +263,7 @@ impl Inputs<2> {
         });
         let groups = depths.map(|depth| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Viewport temporal material input"),
+                label: Some("Viewport temporal textured input"),
                 layout: &layout,
                 entries: &[texture(0, depth), uniform(SETTINGS_BINDING, settings)],
             })

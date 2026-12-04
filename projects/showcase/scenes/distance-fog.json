@@ -1,0 +1,19 @@
+{
+  "id": "distance-fog",
+  "title": "Distance Fog",
+  "background": [0.020, 0.032, 0.052],
+  "projection": "isometric",
+  "geometry": {
+    "type": "hdr_lighting",
+    "asset": "mesh/beacon",
+    "exposure_ev": -0.75,
+    "environment": "studio",
+    "sun_intensity": 2.4,
+    "fog": {
+      "color": [0.20, 0.32, 0.46],
+      "near": 6.1,
+      "far": 10.2,
+      "strength": 0.84
+    }
+  }
+}

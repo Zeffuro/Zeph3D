@@ -2,6 +2,76 @@ use super::*;
 
 use zeph_asset::RUNTIME_LOCATIONS_FILE;
 
+#[test]
+fn script_prefab_reference_exports_unplaced_nested_prefab_with_cooked_dependencies() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let manifest = r#"{
+        "version":1,"title":"Script prefab","default_scene":"lab",
+        "prefabs":{
+            "pickup":{"version":1,"entities":[{"id":"mounted","name":"Mounted"}],
+                "instances":[{"anchor":"mounted","prefab":"model"}]},
+            "model":{"version":1,"entities":[{"id":"shape","name":"Shape",
+                "visual":{"type":"mesh","asset":"mesh/pickup-model"}}]}
+        },
+        "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
+            "type":"entities","entities":[{"id":"beacon","name":"Beacon","components":[
+                {"type":"zeph/luau-script","version":1,"fields":{
+                    "source":"script/spawner",
+                    "script_property/script/spawner/pickup":{"type":"prefab","value":"pickup"}
+                }}
+            ]}]
+        }}]}"#;
+    let path = fixture.project.join(MANIFEST);
+    fs::write(
+        &path,
+        manifest.replace(r#""value":"pickup""#, r#""value":"unknown""#),
+    )?;
+    let error = fixture.pack().unwrap_err();
+    assert!(format!("{error:#}").contains("references unknown prefab \"unknown\""));
+    fixture.assert_absent()?;
+
+    fs::write(&path, manifest)?;
+    let script_path = fixture.project.join("assets/script/spawner.luau");
+    fs::create_dir_all(script_path.parent().unwrap())?;
+    let script = b"--@property {\"name\":\"pickup\",\"type\":\"prefab\",\"default\":null}\nreturn function() return {} end\n";
+    fs::write(&script_path, script)?;
+    let error = fixture.pack().unwrap_err();
+    assert!(format!("{error:#}").contains("cooked asset mesh/pickup-model is missing"));
+    fixture.assert_absent()?;
+
+    let dependent = mesh("mesh/runtime-only-dependency", &[], 1.0)?;
+    fixture.write_asset("mesh/runtime-only-dependency", &dependent)?;
+    let pickup = mesh(
+        "mesh/pickup-model",
+        &[dependency(&dependent, DependencyKind::Asset)?],
+        1.0,
+    )?;
+    fixture.write_asset("mesh/pickup-model", &pickup)?;
+    fixture.pack()?;
+    let relocated = fixture.root.path().join("relocated game");
+    fs::rename(&fixture.output, &relocated)?;
+    fs::rename(&fixture.project, fixture.root.path().join("parked source"))?;
+    let saved = Project::load(&relocated)?;
+    assert_eq!(saved.prefabs()["pickup"].instances[0].prefab, "model");
+    assert!(
+        saved.scenes[0]
+            .entities()
+            .unwrap()
+            .prefab_instances
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read(relocated.join("assets/script/spawner.luau"))?,
+        script
+    );
+    assert_eq!(
+        names(&relocated.join("assets/mesh"))?,
+        ["pickup-model.zasset", "runtime-only-dependency.zasset"]
+    );
+    assert!(!fixture.project.exists());
+    Ok(())
+}
+
 const MANIFEST_WITH_REFERENCES: &[u8] = br#"{
     "version":1,"title":"Script references","default_scene":"lab",
     "prefabs":{"template":{

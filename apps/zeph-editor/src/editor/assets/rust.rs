@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use zeph_asset::{AssetId, RuntimeAssetDir};
 
 use super::{
-    AssetBrowser, import::prepare_parent, jobs::project_root, runtime_move::lock_runtime_locations,
+    AssetBrowser, import::prepare_parent, jobs::project_root, runtime_move::lock_asset_updates,
     watch::Changes,
 };
 
@@ -65,7 +65,7 @@ impl AssetBrowser {
     ) -> Result<()> {
         let root = project_root(&self.root)?;
         prepare_parent(&root, &destination.path, true)?;
-        let _lock = lock_runtime_locations(&root.join("assets"))?;
+        let _lock = lock_asset_updates(&root.join("assets"))?;
         ensure!(
             PluginDestination::inspect(&root, id)? == destination,
             "{id} changed during the build. Build again to use the current asset location."

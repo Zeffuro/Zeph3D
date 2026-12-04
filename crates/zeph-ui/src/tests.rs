@@ -308,6 +308,151 @@ fn grid_compacts_hidden_children_and_places_anchors_with_safe_area() {
 }
 
 #[test]
+fn responsive_grid_reflows_at_the_padded_width_boundary_and_keeps_focus() -> anyhow::Result<()> {
+    let mut grid = panel(1, Layer::Hud, Flow::Grid);
+    grid.layout.min_cell_width = Some(90.0);
+    grid.layout.padding = [5.0, 8.0, 7.0, 12.0];
+    grid.layout.gap = 20.0;
+    grid.layout.column_gap = Some(15.0);
+    let mut nodes = vec![grid];
+    nodes.extend((2..=6).map(|id| {
+        let mut card = button(id, Some(1), Intent::Pause);
+        card.layout.anchor = [Anchor::Stretch; 2];
+        card
+    }));
+    let document = document(nodes);
+    let mut ui = Ui::new(document.clone())?;
+    let insets = [10.0, 0.0, 20.0, 0.0];
+    ui.layout([342.0, 220.0], 1.0, insets)?;
+    let third_card = rectangle(&ui, 4);
+    assert_eq!(
+        third_card,
+        Rect {
+            min: [225.0, 8.0],
+            max: [315.0, 98.0],
+        }
+    );
+    assert_eq!(rectangle(&ui, 5).min, [15.0, 118.0]);
+    assert_eq!(ui.hit_test([112.0, 20.0]), None);
+    assert_eq!(ui.hit_test([25.0, 108.0]), None);
+    ui.pointer_down(1, third_card.center());
+    assert_eq!(ui.pointer_up(1, third_card.center()), Some(Intent::Pause));
+    assert_eq!(ui.focus(), Some(4));
+
+    ui.layout([341.75, 220.0], 1.0, insets)?;
+    assert_eq!(ui.focus(), Some(4));
+    assert_eq!(rectangle(&ui, 4).min[0], 15.0);
+    assert!(rectangle(&ui, 4).min[1] > 8.0);
+    assert_eq!(ui.hit_test(rectangle(&ui, 4).center()), Some(4));
+    ui.navigate(Direction::Right);
+    assert_eq!(ui.focus(), Some(5));
+
+    let mut preview = Ui::new(document)?;
+    preview.layout_preview([341.75, 220.0], 1.0, insets, Layer::Hud, true, true)?;
+    assert_eq!(preview.items(), ui.items());
+
+    ui.set_hidden(2, true)?;
+    assert_eq!(ui.focus(), Some(5));
+    assert_eq!(rectangle(&ui, 3).min, [15.0, 8.0]);
+    ui.layout([80.0, 400.0], 1.0, insets)?;
+    assert!(
+        ui.items()[1..]
+            .iter()
+            .all(|item| item.rect.size()[0] == 38.0)
+    );
+    assert_eq!(ui.hit_test(rectangle(&ui, 5).center()), Some(5));
+    assert_eq!(ui.focus(), Some(5));
+    Ok(())
+}
+
+#[test]
+fn responsive_grid_caps_tracks_and_accepts_empty_content() -> anyhow::Result<()> {
+    let mut grid = panel(1, Layer::Hud, Flow::Grid);
+    grid.layout.min_cell_width = Some(1.0);
+    grid.layout.row_gap = Some(12.0);
+    grid.layout.column_gap = Some(0.0);
+    let mut nodes = vec![grid];
+    nodes.extend((2..=34).map(|id| button(id, Some(1), Intent::Pause)));
+    let mut ui = Ui::new(document(nodes))?;
+    ui.layout([320.0, 100.0], 1.0, [0.0; 4])?;
+    assert_eq!(rectangle(&ui, 33).min, [310.0, 0.0]);
+    assert_eq!(rectangle(&ui, 34).min, [0.0, 56.0]);
+    for id in 2..=34 {
+        ui.set_hidden(id, true)?;
+    }
+    assert_eq!(ui.items().len(), 1);
+    assert_eq!(ui.focus(), None);
+    assert_eq!(ui.hit_test([100.0, 20.0]), None);
+    Ok(())
+}
+
+#[test]
+fn fixed_grid_with_explicit_large_gap_keeps_child_slots_within_the_grid() -> anyhow::Result<()> {
+    let mut grid = panel(1, Layer::Hud, Flow::Grid);
+    grid.layout.size = Some([40.0, 100.0]);
+    grid.layout.columns = 3;
+    grid.layout.column_gap = Some(60.0);
+    let mut nodes = vec![grid];
+    nodes.extend((2..=4).map(|id| button(id, Some(1), Intent::Pause)));
+    let mut ui = Ui::new(document(nodes))?;
+    ui.layout([320.0, 100.0], 1.0, [0.0; 4])?;
+    assert_eq!(ui.items().len(), 1);
+    assert_eq!(ui.hit_test([120.0, 5.0]), None);
+    assert_eq!(ui.focus(), None);
+    Ok(())
+}
+
+#[test]
+fn grid_json_preserves_legacy_layout_and_validates_optional_dimensions() -> anyhow::Result<()> {
+    let source = br#"{
+        "schema_version": 1,
+        "nodes": [{"id": 1, "layer": "hud", "layout": {"flow": "grid", "columns": 3, "gap": 7}}]
+    }"#;
+    let legacy = Document::from_json(source)?;
+    let json = serde_json::to_value(&legacy)?;
+    let layout = &json["nodes"][0]["layout"];
+    assert_eq!(layout["columns"], 3);
+    assert_eq!(layout["gap"], 7.0);
+    assert!(
+        ["min_cell_width", "column_gap", "row_gap"]
+            .into_iter()
+            .all(|key| layout.get(key).is_none())
+    );
+    assert_eq!(Document::from_json(&serde_json::to_vec(&legacy)?)?, legacy);
+
+    let mut responsive = legacy;
+    responsive.nodes[0].layout.min_cell_width = Some(240.0);
+    responsive.nodes[0].layout.column_gap = Some(0.0);
+    responsive.nodes[0].layout.row_gap = Some(14.0);
+    assert_eq!(
+        Document::from_json(&serde_json::to_vec(&responsive)?)?,
+        responsive
+    );
+    let mut zero_gap = responsive.clone();
+    zero_gap.nodes[0].layout.column_gap = Some(-0.0);
+    assert!(!responsive.same_authored_values(&zero_gap));
+    zero_gap.nodes[0].layout.column_gap = Some(0.0);
+    zero_gap.nodes[0].layout.row_gap = Some(-0.0);
+    let mut positive_zero = zero_gap.clone();
+    positive_zero.nodes[0].layout.row_gap = Some(0.0);
+    assert!(!positive_zero.same_authored_values(&zero_gap));
+    for invalid in [0.0, f32::NAN, f32::INFINITY, Layout::MAX_SIZE + 1.0] {
+        let mut rejected = responsive.clone();
+        rejected.nodes[0].layout.min_cell_width = Some(invalid);
+        assert!(Ui::new(rejected).is_err());
+    }
+    for invalid in [-1.0, f32::NAN, f32::INFINITY, Layout::MAX_SIZE + 1.0] {
+        let mut rejected = responsive.clone();
+        rejected.nodes[0].layout.column_gap = Some(invalid);
+        assert!(Ui::new(rejected).is_err());
+        let mut rejected = responsive.clone();
+        rejected.nodes[0].layout.row_gap = Some(invalid);
+        assert!(Ui::new(rejected).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn serialization_round_trip_enforces_version_bounds_and_references() {
     let valid = br#"{
         "schema_version": 1,

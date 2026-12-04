@@ -41,46 +41,35 @@ fn indexed_world(position: vec3f, pose: vec4f) -> vec3f {
     return pose.xyz + position * pose.w;
 }
 
-fn indexed_previous_clip(position: vec3f, pose: vec4f) -> vec4f {
-    if pose.w <= 0.0 {
+fn indexed_previous_clip(local: vec3f, current: vec3f, slot: u32) -> vec4f {
+    if slot >= 0x80000000u {
         return vec4f(0.0);
     }
-    let clip = indexed_camera.previous * vec4f(indexed_world(position, pose), 1.0);
+    let clip = indexed_camera.previous * indexed_prior_world(local, current, slot);
     return jitter_clip(clip, indexed_settings.jitter.zw, indexed_settings.extent);
 }
 
 fn indexed_temporal_vertex(vertex_data: vec4f, instance: IndexedTemporalInstance, slot: u32) -> IndexedTemporalVertex {
     let world = indexed_world(vertex_data.xyz, instance.center_half_size);
-    let previous = indexed_history_pose(instance.center_half_size, slot);
     let clip = indexed_camera.current * vec4f(world, 1.0);
     return IndexedTemporalVertex(
         jitter_clip(clip, indexed_settings.jitter.xy, indexed_settings.extent),
         instance.color * vec4f(vec3f(vertex_data.w), 1.0),
-        indexed_previous_clip(vertex_data.xyz, previous),
+        indexed_previous_clip(vertex_data.xyz, world, slot),
     );
 }
 
 fn indexed_temporal_material_vertex(
     input: VisibilityMaterialInput,
-    instance: IndexedTemporalInstance,
-    slot: u32,
+    world: vec3f, local: vec3f, tint: vec4f, slot: u32,
 ) -> IndexedTemporalMaterialVertex {
-    let world = indexed_world(input.position, instance.center_half_size);
-    let previous = indexed_history_pose(instance.center_half_size, slot);
-    let material = indexed_material_vertex(input, world, instance.color, indexed_camera.current, indexed_camera.eye);
+    let material = indexed_material_vertex(input, world, tint, indexed_camera.current, indexed_camera.eye);
     return IndexedTemporalMaterialVertex(
         jitter_clip(material.position, indexed_settings.jitter.xy, indexed_settings.extent),
         material.color, material.normal_roughness, material.view_metallic, material.uv, material.tangent,
         material.emissive_occlusion, material.surface, material.metal_normal_uv, material.occlusion_emissive_uv,
-        indexed_previous_clip(input.position, previous),
+        indexed_previous_clip(local, world, slot),
     );
-}
-
-fn indexed_history_pose(current: vec4f, slot: u32) -> vec4f {
-    if slot >= 0x80000000u {
-        return vec4f(0.0);
-    }
-    return indexed_prior_pose(current, slot);
 }
 
 @vertex
@@ -109,7 +98,25 @@ fn vs_temporal_material_direct(
     @location(10) color: vec4f,
     @builtin(instance_index) index: u32,
 ) -> IndexedTemporalMaterialVertex {
-    return indexed_temporal_material_vertex(input, IndexedTemporalInstance(center_half_size, color), index);
+    return indexed_temporal_material_vertex(input, indexed_world(input.position, center_half_size),
+        input.position, color, index);
+}
+
+@vertex
+fn vs_temporal_material_basis(
+    input: VisibilityMaterialInput,
+    @location(9) center_half_size: vec4f,
+    @location(10) color: vec4f,
+    basis: IndexedBasisInput,
+    @builtin(instance_index) index: u32,
+) -> IndexedTemporalMaterialVertex {
+    if basis.x.w == 0.0 {
+        return indexed_temporal_material_vertex(input, indexed_world(input.position, center_half_size),
+            input.position, color, index);
+    }
+    let surface = indexed_basis_surface(input, basis);
+    return indexed_temporal_material_vertex(surface, center_half_size.xyz + surface.position,
+        input.position, color, index);
 }
 
 @vertex
@@ -118,7 +125,9 @@ fn vs_temporal_material_indirect(
     @builtin(instance_index) index: u32,
 ) -> IndexedTemporalMaterialVertex {
     let slot = indexed_visible[index];
-    return indexed_temporal_material_vertex(input, indexed_instances[slot & 0x7fffffffu], slot);
+    let instance = indexed_instances[slot & 0x7fffffffu];
+    return indexed_temporal_material_vertex(input, indexed_world(input.position, instance.center_half_size),
+        input.position, instance.color, slot);
 }
 
 @fragment

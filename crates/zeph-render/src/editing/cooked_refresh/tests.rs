@@ -11,6 +11,7 @@ use crate::{
 
 use super::*;
 
+mod bone_trigger;
 mod foot_placement;
 mod sprite_animation;
 mod terrain;

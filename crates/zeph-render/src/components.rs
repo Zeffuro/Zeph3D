@@ -1,3 +1,4 @@
+mod bone_trigger;
 mod camera_obstacle;
 mod decal;
 mod foliage;
@@ -7,9 +8,12 @@ mod luau;
 mod outline;
 mod physics_2d;
 mod physics_3d;
+mod pointer_area;
 mod project_shader;
 mod references;
+mod trail;
 mod wasm;
+mod world_selectable;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
@@ -19,9 +23,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use zeph_asset::AssetId;
+use zeph_gameplay::properties::references::NativeField;
 
 use crate::script_properties::{self, MAX_PROPERTIES, OVERRIDE_PREFIX, ScriptValue};
 
+pub use bone_trigger::{BONE_TRIGGER_3D_ID, BoneTrigger3d, BoneTriggerWindow};
 pub use camera_obstacle::CAMERA_OBSTACLE_ID;
 pub use decal::PROJECTED_DECAL_ID;
 pub(crate) use decal::ProjectedDecal;
@@ -43,14 +49,23 @@ pub use physics_3d::{
     BOX_COLLIDER_3D_ID, BOX_TRIGGER_3D_ID, BoxTrigger3d, CHARACTER_MOTOR_3D_ID,
     CharacterMotorSettings3d, RIGID_BODY_3D_ID, RigidBody3d,
 };
+pub use pointer_area::POINTER_AREA_ID;
 pub use project_shader::PROJECT_SHADER_ID;
 pub use references::SHARED_VISUAL_ID;
 pub(crate) use references::validate_entity_reference_path;
 use references::{SHARED_VISUAL_DESCRIPTOR, SHARED_VISUAL_V1, SharedVisual};
+pub use trail::MOVEMENT_TRAIL_ID;
+pub(crate) use trail::MovementTrail;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(crate) use trail::{MAX_SCENE_SEGMENTS, MovementTrailScriptFields};
 pub use wasm::WASM_SCRIPT_ID;
+pub use world_selectable::WORLD_SELECTABLE_ID;
+pub use zeph_physics::MotorShape3d;
+pub use zeph_scene::PointerArea;
 
 pub const VISUAL_OFFSET_ID: &str = "zeph/visual-offset";
-pub const ANIMATION_STATE_MACHINE_ID: &str = "zeph/animation-state-machine";
+pub const VISUAL_YAW_ID: &str = "zeph/visual-yaw";
+pub const ANIMATION_STATE_MACHINE_ID: &str = zeph_gameplay::properties::ANIMATION_COMPONENT_ID;
 pub const BEHAVIOR_STATE_MACHINE_ID: &str = "zeph/behavior-state-machine";
 const BEHAVIOR_STATE_MACHINE_LABEL: &str = "Gameplay State Machine";
 pub const SPRITE_ANIMATION_ID: &str = "zeph/sprite-animation";
@@ -80,6 +95,10 @@ pub enum ComponentFieldKind {
         min: f32,
         max: f32,
         units: &'static str,
+    },
+    Integer {
+        min: i16,
+        max: i16,
     },
     Asset {
         namespace: &'static str,
@@ -132,6 +151,17 @@ const VISUAL_OFFSET_FIELDS: [ComponentField; 4] = [
     axis("z", "Z"),
 ];
 
+const VISUAL_YAW_FIELD: ComponentField = ComponentField {
+    id: "yaw",
+    label: "Yaw",
+    kind: ComponentFieldKind::Number {
+        min: -180.0,
+        max: 180.0,
+        units: "degrees",
+    },
+    default: ComponentValue::Number(0.0),
+};
+
 static DESCRIPTORS: &[ComponentDescriptor] = &[
     ComponentDescriptor {
         id: VISUAL_OFFSET_ID,
@@ -141,10 +171,19 @@ static DESCRIPTORS: &[ComponentDescriptor] = &[
         decode: decode_visual_offset,
         migrate_from: None,
     },
+    ComponentDescriptor {
+        id: VISUAL_YAW_ID,
+        version: 1,
+        label: "Visual Yaw",
+        fields: &[VISUAL_YAW_FIELD],
+        decode: decode_visual_yaw,
+        migrate_from: None,
+    },
     SHARED_VISUAL_DESCRIPTOR,
     camera_obstacle::DESCRIPTOR,
     decal::DESCRIPTOR,
     outline::DESCRIPTOR,
+    trail::DESCRIPTOR,
     project_shader::DESCRIPTOR,
     foliage::DESCRIPTOR,
     foliage_density::DESCRIPTOR,
@@ -158,7 +197,10 @@ static DESCRIPTORS: &[ComponentDescriptor] = &[
     physics_3d::CHARACTER_MOTOR,
     physics_3d::BOX_COLLIDER,
     physics_3d::BOX_TRIGGER,
+    bone_trigger::DESCRIPTOR,
     physics_3d::RIGID_BODY,
+    pointer_area::DESCRIPTOR,
+    world_selectable::DESCRIPTOR,
     ComponentDescriptor {
         id: ANIMATION_STATE_MACHINE_ID,
         version: 1,
@@ -195,6 +237,9 @@ pub fn descriptor(id: &str) -> Option<&'static ComponentDescriptor> {
 
 pub fn field_description(id: &str, field: &str) -> Option<&'static str> {
     match (id, field) {
+        (VISUAL_YAW_ID, "yaw") => {
+            Some("Turn the model around its local Y axis. The character moves along local -Z.")
+        }
         (OUTLINE_ID, "enabled") => Some("Draw a contour around the attached visual."),
         (OUTLINE_ID, "width") => {
             Some("Sprites use source texels. Meshes use hundredths of the normalized model unit.")
@@ -204,6 +249,30 @@ pub fn field_description(id: &str, field: &str) -> Option<&'static str> {
         }
         (OUTLINE_ID, "pixelated") => Some("Use stepped edges for a Sprite outline."),
         (OUTLINE_ID, "red" | "green" | "blue") => Some("Linear color channel of the contour."),
+        (MOVEMENT_TRAIL_ID, "enabled") => Some("Record and draw the entity's movement trail."),
+        (MOVEMENT_TRAIL_ID, "camera_facing") => {
+            Some("Face the active camera in 3D. Turn off to draw the trail in the XY plane.")
+        }
+        (MOVEMENT_TRAIL_ID, "lifetime_ticks") => {
+            Some("Trail points expire after this many fixed ticks.")
+        }
+        (MOVEMENT_TRAIL_ID, "max_segments") => Some("Segments reserved for this entity's trail."),
+        (MOVEMENT_TRAIL_ID, "min_distance") => {
+            Some("Move at least this far before recording another trail point.")
+        }
+        (MOVEMENT_TRAIL_ID, "break_distance") => {
+            Some("Clear the trail when the entity moves this far in one fixed update.")
+        }
+        (POINTER_AREA_ID, "width") => Some("Full width along the entity's local X axis."),
+        (POINTER_AREA_ID, "height") => Some("Full height along the entity's local Y axis."),
+        (POINTER_AREA_ID, "depth") => {
+            Some("Full depth along the entity's local Z axis. Only used for a box.")
+        }
+        (POINTER_AREA_ID, "planar") => {
+            Some("Use a rectangle in the entity's local XY plane. Turn off to use a box.")
+        }
+        (WORLD_SELECTABLE_ID, "order") => Some("Lower values are visited first by Next."),
+        (CHARACTER_MOTOR_3D_ID, _) => physics_3d::motor_field_description(field),
         _ => game::field_description(id, field),
     }
 }
@@ -238,10 +307,12 @@ enum DecodedComponent {
     Opaque,
     Game,
     VisualOffset([f32; 3]),
+    VisualYaw(f32),
     SharedVisual(Arc<SharedVisual>),
     CameraObstacle(Option<glam::Vec3>),
     ProjectedDecal(Arc<ProjectedDecal>),
     Outline(Outline),
+    MovementTrail(MovementTrail),
     ProjectShader(Arc<crate::project_shaders::Binding>),
     FoliageWind(FoliageWind),
     FoliageDensity(FoliageDensity),
@@ -254,7 +325,10 @@ enum DecodedComponent {
     CharacterMotor3d(CharacterMotorSettings3d),
     BoxCollider3d,
     BoxTrigger3d(Arc<BoxTrigger3d>),
+    BoneTrigger3d(Arc<BoneTrigger3d>),
     RigidBody3d(RigidBody3d),
+    PointerArea(PointerArea),
+    WorldSelectable(i32),
     AnimationStateMachine(Arc<crate::AnimationStateMachine>),
     AnimationGraphBinding(Arc<crate::AnimationGraphBinding>),
     BehaviorStateMachine(Arc<crate::BehaviorStateMachine>),
@@ -381,6 +455,11 @@ impl ComponentRecord {
         versioned_descriptor(self.id(), self.version())
     }
 
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn is_game_component(&self) -> bool {
+        self.decoded == DecodedComponent::Game
+    }
+
     pub fn fields(&self) -> &Map<String, Value> {
         &self.authored.fields
     }
@@ -461,6 +540,16 @@ impl ComponentField {
                 );
                 Ok(ComponentValue::Number(rounded))
             }
+            ComponentFieldKind::Integer { min, max } => {
+                let number = value.as_f64().filter(|number| {
+                    number.fract() == 0.0 && (f64::from(min)..=f64::from(max)).contains(number)
+                });
+                number
+                    .map(|number| ComponentValue::Number(number as f32))
+                    .with_context(|| {
+                        format!("field {id:?} must be a whole number in {min}..={max}")
+                    })
+            }
             ComponentFieldKind::Asset { namespace } => Ok(self
                 .decode_asset(value, namespace)?
                 .map_or(ComponentValue::Unset, |asset| {
@@ -498,6 +587,21 @@ fn decode_visual_offset(fields: &Map<String, Value>) -> Result<DecodedComponent>
     } else {
         [0.0; 3]
     }))
+}
+
+fn decode_visual_yaw(fields: &Map<String, Value>) -> Result<DecodedComponent> {
+    for id in fields.keys() {
+        ensure!(id == VISUAL_YAW_FIELD.id, "unknown field {id:?}; use yaw");
+    }
+    let value = fields
+        .get(VISUAL_YAW_FIELD.id)
+        .map(|value| VISUAL_YAW_FIELD.decode(value))
+        .transpose()?
+        .unwrap_or(VISUAL_YAW_FIELD.default);
+    let ComponentValue::Number(yaw) = value else {
+        unreachable!("visual yaw schema has an invalid default type")
+    };
+    Ok(DecodedComponent::VisualYaw(yaw))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -710,6 +814,11 @@ impl ComponentSet {
         {
             bail!("{reason}");
         }
+        if self.bone_trigger_3d().is_some()
+            && let Some(reason) = self.bone_trigger_3d_conflict(BONE_TRIGGER_3D_ID)
+        {
+            bail!("{reason}");
+        }
         Ok(())
     }
 
@@ -766,6 +875,7 @@ impl ComponentSet {
             );
             if let Some(reason) = self
                 .box_trigger_3d_conflict(id)
+                .or_else(|| self.bone_trigger_3d_conflict(id))
                 .or_else(|| self.rigid_body_3d_conflict(id))
             {
                 bail!("{reason}");
@@ -912,6 +1022,15 @@ impl ComponentSet {
             })
             .unwrap_or([0.0; 3])
     }
+
+    pub fn visual_yaw(&self) -> f32 {
+        self.iter()
+            .find_map(|record| match record.decoded {
+                DecodedComponent::VisualYaw(yaw) => Some(yaw),
+                _ => None,
+            })
+            .unwrap_or(0.0)
+    }
 }
 
 fn decode_script_override_asset(
@@ -929,21 +1048,22 @@ fn decode_script_override_asset(
     decode().with_context(|| format!("script property {id:?}"))
 }
 
-pub(crate) use game::script_fields;
 pub(crate) use game::{attach_game_component, inspect_game_components};
-pub fn documented_script_fields() -> impl Iterator<
-    Item = (
-        zeph_gameplay::properties::references::NativeField,
-        Option<&'static str>,
-    ),
-> {
+pub(crate) fn script_fields(component: &str) -> Vec<(&'static ComponentField, NativeField)> {
+    match component {
+        MOVEMENT_TRAIL_ID => trail::script_fields().collect(),
+        _ => game::script_fields(component),
+    }
+}
+
+pub fn documented_script_fields() -> impl Iterator<Item = (NativeField, Option<&'static str>)> {
     descriptors()
         .iter()
-        .flat_map(|schema| game::script_fields(schema.id))
+        .flat_map(|schema| script_fields(schema.id))
         .map(|(_, field)| (field, field_description(field.component, field.id)))
 }
 #[cfg(any(feature = "luau", feature = "wasm"))]
-pub(crate) use game::bind_game_script_fields;
+pub(crate) use game::{bind_game_script_fields, prepare_spawn_game_component};
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {
     ensure!(

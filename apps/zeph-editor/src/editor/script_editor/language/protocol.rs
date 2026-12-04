@@ -6,7 +6,7 @@ use serde_json::Value;
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(super) struct Position {
     pub(super) line: usize,
-    character: usize,
+    pub(super) character: usize,
 }
 
 #[derive(Deserialize)]
@@ -26,6 +26,11 @@ impl<'a> Source<'a> {
             .chain(text.match_indices('\n').map(|(index, _)| index + 1))
             .collect();
         Self { text, starts }
+    }
+
+    #[cfg(feature = "luau")]
+    pub(super) fn text(&self) -> &'a str {
+        self.text
     }
 
     pub(super) fn position(&self, byte: usize) -> Option<Position> {
@@ -51,7 +56,7 @@ impl<'a> Source<'a> {
         ))
     }
 
-    fn byte(&self, position: Position) -> Option<usize> {
+    pub(super) fn byte(&self, position: Position) -> Option<usize> {
         let (start, line) = self.line(position.line)?;
         let mut units = 0;
         for (index, ch) in line.char_indices() {
@@ -188,10 +193,35 @@ pub(super) const TOKEN_TYPES: &[&str] = &[
 ];
 
 pub(super) fn tokens(source: &Source<'_>, legend: &[String], response: Value) -> Vec<Token> {
-    let Some(data) = response.get("data").and_then(Value::as_array) else {
-        return Vec::new();
-    };
     let mut spans = Vec::new();
+    visit_semantic_spans(source, &response, |bytes, kind| {
+        let kind = match legend.get(kind).map(String::as_str) {
+            Some("keyword" | "modifier") => Some(TokenKind::Keyword),
+            Some("type" | "class" | "typeParameter" | "enum" | "struct" | "interface") => {
+                Some(TokenKind::Type)
+            }
+            Some("function" | "method" | "property" | "parameter" | "enumMember") => {
+                Some(TokenKind::Name)
+            }
+            Some("number" | "string" | "regexp") => Some(TokenKind::Literal),
+            Some("comment") => Some(TokenKind::Comment),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            spans.push(Token { bytes, kind });
+        }
+    });
+    spans
+}
+
+pub(super) fn visit_semantic_spans(
+    source: &Source<'_>,
+    response: &Value,
+    mut visit: impl FnMut(Range<usize>, usize),
+) {
+    let Some(data) = response.get("data").and_then(Value::as_array) else {
+        return;
+    };
     let (mut line, mut units, mut offset) = (0usize, 0usize, 0usize);
     for token in data.as_chunks::<5>().0 {
         let Some([line_delta, start_delta, length, kind]) = token_values(token) else {
@@ -221,31 +251,13 @@ pub(super) fn tokens(source: &Source<'_>, legend: &[String], response: Value) ->
         if !advance_utf16(text, &mut offset, &mut units, end) {
             break;
         }
-        let kind = match legend.get(kind).map(String::as_str) {
-            Some("keyword" | "modifier") => Some(TokenKind::Keyword),
-            Some("type" | "class" | "typeParameter" | "enum" | "struct" | "interface") => {
-                Some(TokenKind::Type)
-            }
-            Some("function" | "method" | "property" | "parameter" | "enumMember") => {
-                Some(TokenKind::Name)
-            }
-            Some("number" | "string" | "regexp") => Some(TokenKind::Literal),
-            Some("comment") => Some(TokenKind::Comment),
-            _ => None,
-        };
-        if let Some(kind) = kind
-            && from < offset
-        {
-            spans.push(Token {
-                bytes: start + from..start + offset,
-                kind,
-            });
+        if from < offset {
+            visit(start + from..start + offset, kind);
         }
         // Deltas are relative to the preceding token's start.
         offset = from;
         units = column;
     }
-    spans
 }
 
 fn token_values(token: &[Value]) -> Option<[usize; 4]> {

@@ -4,19 +4,25 @@ use zeph_rhi::{
     BufferUpdate, Draw, Frame, IndexedBlend, IndexedBlendRun, IndexedTransparency, VisibilityView,
 };
 
-use super::{VisibilityRaster, buffer, material::MaterialPipelines};
+use super::{
+    VisibilityRaster,
+    basis_stream::BasisStream,
+    buffer,
+    material::{MaterialPass, MaterialPipelines},
+};
 use crate::{gpu_errors, texture::Textures};
 
 #[derive(Default)]
 pub(super) struct BlendInstances {
     batch: IndexedBlend,
     uploaded: Option<(u64, wgpu::Buffer)>,
+    basis: BasisStream,
     raster: Option<BlendRaster>,
 }
 
 struct BlendRaster {
     view: wgpu::Buffer,
-    pipelines: [Option<MaterialPipelines>; 2],
+    pipelines: [[Option<MaterialPipelines>; 2]; 2],
 }
 
 fn pipeline_index(mode: IndexedTransparency) -> usize {
@@ -25,6 +31,7 @@ fn pipeline_index(mode: IndexedTransparency) -> usize {
 
 pub(crate) struct BlendDraws<'a> {
     pub instances: &'a wgpu::Buffer,
+    pub basis: Option<&'a wgpu::Buffer>,
     pub runs: &'a [IndexedBlendRun],
 }
 
@@ -64,6 +71,8 @@ impl BlendInstances {
             .as_ref()
             .is_none_or(|(current, _)| *current != revision)
         {
+            self.basis
+                .write(device, queue, self.batch.basis_vertices())?;
             let bytes = bytemuck::cast_slice(self.batch.instances());
             let size = bytes.len() as u64;
             let replacement = gpu_errors(device, "uploading indexed blend instances", || {
@@ -100,19 +109,20 @@ impl BlendInstances {
                             size_of::<VisibilityView>() as u64,
                             Usage::UNIFORM | Usage::COPY_DST,
                         ),
-                        pipelines: [None, None],
+                        pipelines: Default::default(),
                     }
                 })?);
             }
             let raster = self.raster.as_mut().unwrap();
+            let basis = self.basis.get().is_some();
             MaterialPipelines::prepare(
-                &mut raster.pipelines[pipeline_index(mode)],
+                &mut raster.pipelines[pipeline_index(mode)][usize::from(basis)],
                 device,
                 textures,
                 (&raster.view, None),
                 target,
-                Some(mode),
-                false,
+                MaterialPass::Blend(mode),
+                basis,
             )?;
             if !temporal {
                 self.write_view(queue, frame.visibility.unwrap().view);
@@ -133,6 +143,7 @@ impl BlendInstances {
         let runs = self.batch.runs();
         (!runs.is_empty()).then(|| BlendDraws {
             instances: &self.uploaded.as_ref().unwrap().1,
+            basis: self.basis.get(),
             runs,
         })
     }
@@ -165,10 +176,15 @@ impl BlendInstances {
         mode: IndexedTransparency,
     ) {
         let Some(blend) = self.draws() else { return };
+        let basis = self.basis.get();
         let material = self.raster.as_ref().unwrap().pipelines[pipeline_index(mode)]
-            .as_ref()
-            .unwrap();
+            [usize::from(basis.is_some())]
+        .as_ref()
+        .unwrap();
         pass.set_vertex_buffer(1, blend.instances.slice(..));
+        if let Some(basis) = basis {
+            pass.set_vertex_buffer(2, basis.slice(..));
+        }
         pass.set_bind_group(3, &material.view, &[]);
         let mut active = None;
         for run in blend.runs {

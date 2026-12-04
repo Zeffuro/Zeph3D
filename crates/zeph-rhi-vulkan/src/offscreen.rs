@@ -232,7 +232,7 @@ impl VulkanOffscreen {
         let resources = &mut *self.resources;
         resources.commands.retire_texture(texture)?;
         if let Some(lighting) = &mut resources.lighting {
-            lighting.retire_texture(texture, array_view);
+            lighting.retire_texture(texture, array_view)?;
         }
         resources.textures.remove(texture);
         Ok(())
@@ -244,6 +244,11 @@ impl VulkanOffscreen {
 
     pub fn renderer_prepare_time(&self) -> Option<Duration> {
         self.renderer_prepare_time
+    }
+
+    /// Indexed mesh bytes copied from staging in the last submitted frame.
+    pub fn indexed_mesh_upload_bytes(&self) -> usize {
+        self.resources.commands.indexed_mesh_upload_bytes()
     }
 
     /// Returns tightly packed sRGB RGBA8 pixels in row order from the top left.
@@ -322,6 +327,7 @@ impl VulkanOffscreen {
                 self.scene_format,
                 frame,
                 environment_view,
+                &resources.textures,
             )?;
             self.renderer_prepare_time = prepare_start.map(|start| start.elapsed());
         }

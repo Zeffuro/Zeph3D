@@ -1,0 +1,33 @@
+{
+  "id": "editor-visibility-workshop",
+  "title": "Editor Visibility Workshop",
+  "background": [0.012, 0.021, 0.036],
+  "geometry": {
+    "type": "entities",
+    "editor_states": {
+      "front-beacon": { "locked": true },
+      "hidden-assembly": { "hidden": true }
+    },
+    "entities": [
+      {
+        "id": "rear-marker", "name": "Rear marker",
+        "transform": { "translation": [0, 0, -0.75], "scale": [0.68, 0.55, 0.32] },
+        "visual": { "type": "cube" }
+      },
+      {
+        "id": "front-beacon", "name": "Front beacon",
+        "transform": { "translation": [0, 0, 0.85], "rotation_degrees": [0, 24, 0], "scale": [0.52, 0.52, 0.52] },
+        "visual": { "type": "mesh", "asset": "mesh/beacon" }
+      },
+      {
+        "id": "hidden-assembly", "name": "Side assembly",
+        "transform": { "translation": [1.32, -0.15, 0.15] }
+      },
+      {
+        "id": "side-marker", "name": "Side marker", "parent": "hidden-assembly",
+        "transform": { "translation": [0, 0.12, 0], "rotation_degrees": [14, -25, 0], "scale": [0.34, 0.34, 0.34] },
+        "visual": { "type": "cube" }
+      }
+    ]
+  }
+}

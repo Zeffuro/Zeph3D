@@ -47,7 +47,14 @@ pub fn validate_trigger_connections(
     Ok(())
 }
 
-pub(crate) struct Connections(HashMap<String, Vec<Connection>>);
+#[derive(Default)]
+pub(crate) struct Connections {
+    by_trigger: HashMap<String, Vec<Connection>>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    retiring: Vec<Box<str>>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    expired: Vec<Box<str>>,
+}
 
 struct Connection {
     authored: TriggerConnection,
@@ -58,23 +65,42 @@ impl Connections {
     pub(crate) fn new<'a>(
         authored: impl IntoIterator<Item = (&'a str, &'a [TriggerConnection])>,
     ) -> Self {
-        Self(
-            authored
-                .into_iter()
-                .filter(|(_, connections)| !connections.is_empty())
-                .map(|(entity, connections)| {
-                    let connections = connections
-                        .iter()
-                        .cloned()
-                        .map(|authored| Connection {
-                            authored,
-                            fired: false,
-                        })
-                        .collect();
-                    (entity.to_owned(), connections)
-                })
-                .collect(),
-        )
+        let mut connections = Self::default();
+        for (entity, entries) in authored {
+            connections.insert(entity, entries);
+        }
+        connections
+    }
+
+    pub(crate) fn insert(&mut self, trigger: impl Into<String>, connections: &[TriggerConnection]) {
+        if connections.is_empty() {
+            return;
+        }
+        let entries = connections
+            .iter()
+            .cloned()
+            .map(|authored| Connection {
+                authored,
+                fired: false,
+            })
+            .collect();
+        self.by_trigger.insert(trigger.into(), entries);
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn retire(&mut self, trigger: &str) {
+        if self.by_trigger.contains_key(trigger) {
+            self.retiring.push(trigger.into());
+        }
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn begin_step(&mut self) {
+        for trigger in self.expired.drain(..) {
+            self.by_trigger.remove(trigger.as_ref());
+        }
+        // All motor and rigid exits can still dispatch during the first step after removal.
+        std::mem::swap(&mut self.retiring, &mut self.expired);
     }
 
     pub(crate) fn dispatch<'a>(
@@ -82,11 +108,11 @@ impl Connections {
         events: impl IntoIterator<Item = (&'a str, CharacterTriggerPhase)>,
         runtime: &mut Runtime,
     ) -> Result<()> {
-        if self.0.is_empty() {
+        if self.by_trigger.is_empty() {
             return Ok(());
         }
         for (trigger, phase) in events {
-            let Some(connections) = self.0.get_mut(trigger) else {
+            let Some(connections) = self.by_trigger.get_mut(trigger) else {
                 continue;
             };
             for connection in connections {

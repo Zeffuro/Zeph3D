@@ -7,9 +7,6 @@ use crate::geometry;
 const TRAVEL_PER_TICK: f32 = 0.045;
 const LIMIT: f32 = 2.2;
 const GRID_RADIUS: i32 = 2;
-const GRID_SIDE: usize = (2 * GRID_RADIUS + 1) as usize;
-pub(super) const VERTICES: usize =
-    GRID_SIDE * GRID_SIDE * geometry::QUAD_VERTICES + geometry::CUBE_VERTICES;
 
 #[derive(Default)]
 pub(super) struct Workshop {

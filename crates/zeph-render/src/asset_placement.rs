@@ -73,8 +73,14 @@ impl Project {
             .context("The actor has no assigned visual")?;
         let shape = self.asset_placement(scene, visual)?.load()?;
         let rotation = actor.transform.local().rotation;
-        let (bottom, top) = shape.vertical_range(rotation);
         let offset = (rotation * Vec3::from_array(actor.components.visual_offset())).y;
+        let yaw = visual.yaw_degrees(actor);
+        let visual_rotation = if yaw == 0.0 {
+            rotation
+        } else {
+            rotation * glam::Quat::from_rotation_y(yaw.to_radians())
+        };
+        let (bottom, top) = shape.vertical_range(visual_rotation);
         let height = top - bottom;
         anyhow::ensure!(
             height.is_finite() && height >= 0.1,

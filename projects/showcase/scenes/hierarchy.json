@@ -1,0 +1,6 @@
+{
+  "id": "hierarchy",
+  "title": "Parented Cube Transforms",
+  "background": [0.015, 0.019, 0.033],
+  "geometry": { "type": "hierarchy", "spin_radians_per_second": 0.57 }
+}

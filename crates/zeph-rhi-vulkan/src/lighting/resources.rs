@@ -16,6 +16,8 @@ use crate::{
     texture::{StagingBuffer, record_image_upload},
 };
 
+use super::material_decals::MaterialDecals;
+
 pub(super) const VERTEX_OFFSET: u64 = size_of::<LightingUniforms>() as u64;
 const SAMPLED_LAYOUT: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 
@@ -167,6 +169,7 @@ pub(super) struct Bindings {
     pub resolve: vk::DescriptorSet,
     pub bloom: vk::DescriptorSet,
     pub surface: vk::DescriptorSet,
+    pub material_decals: MaterialDecals,
     pool: vk::DescriptorPool,
     sampler: vk::Sampler,
     pub environment_view: vk::ImageView,
@@ -189,6 +192,7 @@ impl Bindings {
             resolve: vk::DescriptorSet::null(),
             bloom: vk::DescriptorSet::null(),
             surface: vk::DescriptorSet::null(),
+            material_decals: MaterialDecals::new(gpu.clone(), env.brdf.view)?,
             pool: vk::DescriptorPool::null(),
             sampler: vk::Sampler::null(),
             environment_view: env.map.view,
@@ -215,6 +219,11 @@ impl Bindings {
             binding(2, Type::SAMPLER, Stage::FRAGMENT),
             binding(3, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
             binding(4, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
+            binding(6, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
+            binding(7, Type::SAMPLED_IMAGE, Stage::FRAGMENT),
+            binding(8, Type::SAMPLER, Stage::FRAGMENT),
+            binding(9, Type::UNIFORM_BUFFER, Stage::FRAGMENT),
+            binding(10, Type::UNIFORM_BUFFER, Stage::FRAGMENT),
         ];
         let layout = |bindings| {
             let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
@@ -230,9 +239,9 @@ impl Bindings {
                 .descriptor_count(count)
         };
         let sizes = [
-            pool_size(Type::UNIFORM_BUFFER, 1),
-            pool_size(Type::SAMPLED_IMAGE, 8),
-            pool_size(Type::SAMPLER, 1),
+            pool_size(Type::UNIFORM_BUFFER, 3),
+            pool_size(Type::SAMPLED_IMAGE, 10),
+            pool_size(Type::SAMPLER, 2),
         ];
         result.pool = unsafe {
             device.create_descriptor_pool(
@@ -280,6 +289,7 @@ impl Bindings {
             descriptor(result.shade, 4, Type::SAMPLED_IMAGE).image_info(&brdf_info),
         ];
         unsafe { device.update_descriptor_sets(&writes, &[]) };
+        result.material_decals.bind(result.shade);
         Ok(result)
     }
 
@@ -358,13 +368,13 @@ impl Drop for Bindings {
     }
 }
 
-fn sampled(view: vk::ImageView) -> vk::DescriptorImageInfo {
+pub(super) fn sampled(view: vk::ImageView) -> vk::DescriptorImageInfo {
     vk::DescriptorImageInfo::default()
         .image_view(view)
         .image_layout(SAMPLED_LAYOUT)
 }
 
-fn descriptor<'a>(
+pub(super) fn descriptor<'a>(
     set: vk::DescriptorSet,
     binding: u32,
     ty: vk::DescriptorType,

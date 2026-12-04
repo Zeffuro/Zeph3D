@@ -124,23 +124,24 @@ impl WorldSprites {
         );
     }
 
-    pub(super) fn draw_cutouts(
+    pub(super) fn draw_mode(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         vertices: &wgpu::Buffer,
         textures: &Textures,
         draws: &[Draw],
+        mode: HdrWorldSpriteMode,
     ) {
-        let mut cutouts = draws
+        let mut sprites = draws
             .iter()
-            .filter(|draw| draw.hdr_world_sprite_mode() == Some(HdrWorldSpriteMode::Cutout))
+            .filter(|draw| draw.hdr_world_sprite_mode() == Some(mode))
             .peekable();
-        if cutouts.peek().is_none() {
+        if sprites.peek().is_none() {
             return;
         }
-        pass.set_pipeline(self.pipeline(HdrWorldSpriteMode::Cutout));
+        pass.set_pipeline(self.pipeline(mode));
         pass.set_vertex_buffer(0, vertices.slice(..));
-        for draw in cutouts {
+        for draw in sprites {
             Self::bind(pass, textures, draw, draw.hdr_world_sprite().unwrap());
             pass.draw(
                 draw.first_vertex..draw.first_vertex + draw.vertex_count,

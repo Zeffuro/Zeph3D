@@ -21,6 +21,15 @@ fn workflow_help_searches_bundled_topics_and_opens_the_matching_tool() {
         ("capture_prefab", Destination::CapturePrefab),
         ("place prefab", Destination::Panel(Panel::Prefabs)),
         ("paint a terrain path", Destination::Panel(Panel::Viewport)),
+        ("blank character move", Destination::Panel(Panel::Hierarchy)),
+        (
+            "camera follow character behind",
+            Destination::Panel(Panel::Hierarchy),
+        ),
+        (
+            "character walks backward",
+            Destination::Panel(Panel::Hierarchy),
+        ),
         ("instantiate_prefab", Destination::Panel(Panel::Prefabs)),
         ("HUD", Destination::RuntimeUi),
         ("set_hud_gameplay_label", Destination::HudBinding),

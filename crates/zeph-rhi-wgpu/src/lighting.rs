@@ -12,10 +12,12 @@ mod environment;
 mod indexed;
 mod indexed_motion;
 mod local_shadows;
+mod material_decals;
 mod materials;
 mod pipeline;
 mod radiance;
 mod ray_shadows;
+mod screen_edges;
 mod surface;
 mod terrain;
 mod velocity;
@@ -28,6 +30,7 @@ use indexed_motion::IndexedMotion;
 pub(super) use indexed_motion::IndexedMotionPrepare;
 use local_shadows::LocalShadows;
 pub(super) use local_shadows::supports_local_depth_copy;
+use material_decals::{DecalBindings, MaterialDecals};
 pub(super) use materials::DrawGeometry;
 use materials::{MaterialPass, MaterialPipelines, ShadePhase};
 use pipeline::pipeline;
@@ -60,6 +63,7 @@ pub(super) struct Lighting {
     scene_group: wgpu::BindGroup,
     shade_layout: wgpu::BindGroupLayout,
     shade_group: wgpu::BindGroup,
+    material_decals: Option<MaterialDecals>,
     environment: wgpu::TextureView,
     environment_brdf: wgpu::TextureView,
     environment_sampler: wgpu::Sampler,
@@ -79,6 +83,8 @@ pub(super) struct Lighting {
     tonemap: wgpu::ShaderModule,
     bloom: Option<Bloom>,
     surface: Option<Surface>,
+    screen_edges: Option<wgpu::RenderPipeline>,
+    screen_edges_only_surface: bool,
     materials: MaterialPipelines,
     indexed: IndexedLighting,
     indexed_motion: Option<IndexedMotion>,
@@ -174,6 +180,11 @@ impl Lighting {
                     wgpu::TextureViewDimension::D2,
                 ));
             }
+            let material_decals =
+                material_decals::supported(&device.limits(), ray_shadows.is_some()).then(|| {
+                    shade_entries.extend(material_decals::layout_entries());
+                    MaterialDecals::new(device)
+                });
             let shade_layout = bind_layout(device, "Lighting shade layout", &shade_entries);
             let environment = upload_environment(device, queue);
             let environment_brdf = upload_environment_brdf(device, queue);
@@ -190,10 +201,12 @@ impl Lighting {
                 device,
                 &shade_layout,
                 [&shadow_map, &shadow_map],
-                &environment,
+                [&environment, &environment_brdf],
                 &environment_sampler,
-                &environment_brdf,
                 ray_shadows.as_ref().map(|shadows| &shadows.mask),
+                material_decals
+                    .as_ref()
+                    .map(|decals| decals.disabled(&environment_brdf)),
             );
             let resolve_layout = bind_layout(
                 device,
@@ -210,7 +223,10 @@ impl Lighting {
             let targets = Targets::new(device, extent, &shadow_map, &resolve_layout);
             let geometry = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Lighting geometry shader"),
-                source: wgpu::ShaderSource::Wgsl(lighting_source(ray_shadows.is_some())),
+                source: wgpu::ShaderSource::Wgsl(lighting_source(
+                    ray_shadows.is_some(),
+                    material_decals.is_some(),
+                )),
             });
             let tonemap = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Lighting tone-map shader"),
@@ -251,6 +267,7 @@ impl Lighting {
                 scene_group,
                 shade_layout,
                 shade_group,
+                material_decals,
                 environment,
                 environment_brdf,
                 environment_sampler,
@@ -270,6 +287,8 @@ impl Lighting {
                 tonemap,
                 bloom: None,
                 surface: None,
+                screen_edges: None,
+                screen_edges_only_surface: false,
                 materials: MaterialPipelines::default(),
                 indexed: IndexedLighting::default(),
                 indexed_motion: None,
@@ -361,10 +380,10 @@ impl Lighting {
                         device,
                         &self.shade_layout,
                         [&view, &view],
-                        &self.environment,
+                        [&self.environment, &self.environment_brdf],
                         &self.environment_sampler,
-                        &self.environment_brdf,
                         self.ray_mask(),
+                        self.disabled_material_decals(),
                     );
                     let resolve_group =
                         resolve_textures(device, &self.resolve_layout, &self.targets.hdr, &view);
@@ -393,6 +412,12 @@ impl Lighting {
         if flat_vertices {
             queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(lighting.vertices));
         }
+    }
+
+    fn disabled_material_decals(&self) -> Option<DecalBindings<'_>> {
+        self.material_decals
+            .as_ref()
+            .map(|decals| decals.disabled(&self.environment_brdf))
     }
 
     pub(super) fn prepare_bloom(
@@ -468,7 +493,7 @@ impl Lighting {
         device: &wgpu::Device,
         material_layout: &wgpu::BindGroupLayout,
         lighting: LightingFrame<'_>,
-        samples: (u32, bool),
+        (samples, coverage, uses_surface): (u32, bool, bool),
         radiance: bool,
     ) -> Result<()> {
         let surface = lighting
@@ -486,7 +511,7 @@ impl Lighting {
             ],
             lighting.uses_cascaded_shadows(),
             lighting.uses_local_shadows(),
-            (samples.0, samples.1, ao, radiance),
+            (samples, coverage, ao, uses_surface, radiance),
         )
     }
 
@@ -584,22 +609,38 @@ fn shade_textures(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     [shadow, local]: [&wgpu::TextureView; 2],
-    environment: &wgpu::TextureView,
+    [environment, brdf]: [&wgpu::TextureView; 2],
     sampler: &wgpu::Sampler,
-    brdf: &wgpu::TextureView,
     ray_mask: Option<&wgpu::TextureView>,
+    decals: Option<DecalBindings<'_>>,
 ) -> wgpu::BindGroup {
-    let mut resources = vec![
-        wgpu::BindingResource::TextureView(shadow),
-        wgpu::BindingResource::TextureView(environment),
-        wgpu::BindingResource::Sampler(sampler),
-        wgpu::BindingResource::TextureView(local),
-        wgpu::BindingResource::TextureView(brdf),
-    ];
+    use wgpu::BindingResource::{Sampler, TextureView};
+    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+    let mut entries = Vec::with_capacity(11);
+    entries.extend([
+        entry(0, TextureView(shadow)),
+        entry(1, TextureView(environment)),
+        entry(2, Sampler(sampler)),
+        entry(3, TextureView(local)),
+        entry(4, TextureView(brdf)),
+    ]);
     if let Some(view) = ray_mask {
-        resources.push(wgpu::BindingResource::TextureView(view));
+        entries.push(entry(5, TextureView(view)));
     }
-    bind_group(device, "Lighting shade textures", layout, &resources)
+    if let Some(decals) = decals {
+        entries.extend([
+            entry(6, TextureView(decals.color)),
+            entry(7, TextureView(decals.data)),
+            entry(8, Sampler(decals.sampler)),
+            entry(9, decals.projectors.as_entire_binding()),
+            entry(10, decals.tiles.as_entire_binding()),
+        ]);
+    }
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Lighting shade textures"),
+        layout,
+        entries: &entries,
+    })
 }
 
 fn resolve_textures(

@@ -1,0 +1,42 @@
+{
+  "id": "physics-collision-layers",
+  "title": "3D Collision Layers and Sensors",
+  "background": [0.010, 0.020, 0.036],
+  "projection": "isometric",
+  "geometry": {
+    "type": "physics_3d",
+    "gravity": [0, -9.81, 0],
+    "bodies": [
+      {
+        "kind": "static", "position": [-1.2, -0.42, 1.0],
+        "collider": { "type": "box", "half_extents": [0.75, 0.14, 0.68] }, "color": [0.19, 0.48, 0.40],
+        "filter": { "membership": ["world/floor"], "mask": ["world/player"] }
+      },
+      {
+        "kind": "static", "position": [-1.2, 0.48, 0.43],
+        "collider": { "type": "box", "half_extents": [0.63, 0.10, 0.40] }, "color": [0.22, 0.52, 0.91],
+        "filter": { "membership": ["world/trigger"], "mask": ["world/player"], "sensor": true }
+      },
+      {
+        "position": [-1.2, 1.38, 1.0],
+        "collider": { "type": "ball", "radius": 0.26 }, "color": [0.20, 0.86, 0.67],
+        "filter": { "membership": ["world/player"], "mask": ["world/floor", "world/trigger"] }
+      },
+      {
+        "kind": "static", "position": [1.2, 0.07, -1.16],
+        "collider": { "type": "box", "half_extents": [0.75, 0.10, 0.53] }, "color": [0.87, 0.49, 0.20],
+        "filter": { "membership": ["world/floor"], "mask": ["world/trigger"] }
+      },
+      {
+        "kind": "static", "position": [1.2, -1.12, -0.77],
+        "collider": { "type": "box", "half_extents": [0.75, 0.14, 0.68] }, "color": [0.19, 0.48, 0.40],
+        "filter": { "membership": ["world/floor"], "mask": ["world/player"] }
+      },
+      {
+        "position": [1.2, 1.38, -0.77],
+        "collider": { "type": "ball", "radius": 0.26 }, "color": [1.0, 0.72, 0.28],
+        "filter": { "membership": ["world/player"], "mask": ["world/floor"] }
+      }
+    ]
+  }
+}

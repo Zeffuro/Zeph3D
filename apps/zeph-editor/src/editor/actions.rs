@@ -12,7 +12,7 @@ use super::document::DraftRecovery;
 use super::duel::SET_DUEL;
 use super::lighting::{
     SET_ALPHA_TO_COVERAGE, SET_AO, SET_BLOOM, SET_ENTITY_HDR, SET_FOG, SET_GRADE, SET_HEIGHT_FOG,
-    SET_LOCAL_LIGHTS, SET_SHADOW_CASCADES, SET_VISIBILITY_TRANSPARENCY,
+    SET_LOCAL_LIGHTS, SET_SCREEN_EDGES, SET_SHADOW_CASCADES, SET_VISIBILITY_TRANSPARENCY,
 };
 use super::material_sampling::SET_MATERIAL_ANISOTROPY;
 use super::packages::{INSTALL_RECIPE_PACKAGE, INSTALL_RECIPE_PACKAGES};
@@ -328,6 +328,20 @@ const ACTIONS: &[Action] = &[
         "Project",
         Document,
         "name, value",
+    ),
+    action(
+        "set_script_visual_pointer_events",
+        "Set script visual pointer events",
+        "Scene",
+        EntityScene,
+        "scene, enabled",
+    ),
+    action(
+        "set_world_selection",
+        "Set world selection",
+        "Scene",
+        EntityScene,
+        "scene, settings",
     ),
     action(
         "set_gameplay_saves",
@@ -692,6 +706,13 @@ const ACTIONS: &[Action] = &[
         "height_fog",
     ),
     action(SET_BLOOM, "Set bloom", "Scene", Scene, "bloom"),
+    action(
+        SET_SCREEN_EDGES,
+        "Set screen edges",
+        "Scene",
+        Scene,
+        "screen outline",
+    ),
     action(SET_GRADE, "Set color grade", "Scene", Scene, "grade"),
     action(
         SET_AO,
@@ -735,6 +756,8 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::EditRuntimeUi { .. } => EDIT_RUNTIME_UI,
         EditCommand::SetGameplayValue { .. } => "set_gameplay_value",
         EditCommand::SetGameVariable { .. } => "set_game_variable",
+        EditCommand::SetScriptVisualPointerEvents { .. } => "set_script_visual_pointer_events",
+        EditCommand::SetWorldSelection { .. } => "set_world_selection",
         EditCommand::SetGameplaySaves { .. } => "set_gameplay_saves",
         EditCommand::SetGameplayCatalog { .. } => "set_gameplay_catalog",
         EditCommand::SetGameplayUiAction { .. } => "set_gameplay_ui_action",
@@ -788,6 +811,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::SetFog { .. } => SET_FOG,
         EditCommand::SetHeightFog { .. } => SET_HEIGHT_FOG,
         EditCommand::SetBloom { .. } => SET_BLOOM,
+        EditCommand::SetScreenEdges { .. } => SET_SCREEN_EDGES,
         EditCommand::SetGrade { .. } => SET_GRADE,
         EditCommand::SetAmbientOcclusion { .. } => SET_AO,
         EditCommand::SetCharacter { .. } => SET_CHARACTER,
@@ -1050,7 +1074,7 @@ impl Editor {
                 return Some("Open a scene that supports HDR lighting authoring");
             }
             SET_LOCAL_LIGHTS | SET_SHADOW_CASCADES | SET_FOG | SET_HEIGHT_FOG | SET_BLOOM
-            | SET_GRADE | SET_AO
+            | SET_SCREEN_EDGES | SET_GRADE | SET_AO
                 if self.local_lights().is_none() =>
             {
                 return Some("Open a scene with HDR lighting");
@@ -1172,6 +1196,7 @@ impl Editor {
             SET_FOG => args["fog"] = json!(self.fog()),
             SET_HEIGHT_FOG => args["height_fog"] = json!(self.height_fog()),
             SET_BLOOM => args["bloom"] = json!(self.bloom()),
+            SET_SCREEN_EDGES => args["screen_edges"] = json!(self.screen_edges()),
             SET_GRADE => args["grade"] = json!(self.grade()),
             SET_AO => args["ambient_occlusion"] = json!(self.ambient_occlusion()),
             CREATE_RUNTIME_UI => {
@@ -1261,6 +1286,16 @@ impl Editor {
                     });
                 args["name"] = json!(name);
                 args["value"] = value;
+            }
+            "set_script_visual_pointer_events" => {
+                let world = scene_entities(&self.session, &self.selected)
+                    .context("Open an authored entity scene")?;
+                args["enabled"] = json!(!world.script_visual_pointer_events);
+            }
+            "set_world_selection" => {
+                let world = scene_entities(&self.session, &self.selected)
+                    .context("Open an authored entity scene")?;
+                args["settings"] = json!(world.world_selection);
             }
             "set_gameplay_saves" => {
                 let project = self.session.project();

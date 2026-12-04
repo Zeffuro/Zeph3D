@@ -166,7 +166,7 @@ fn runtime_effect_overrides_restore_authored_gpu_uniforms() -> Result<()> {
     let geometry = &mut definition["scenes"][0]["geometry"];
     geometry["fog"] = json!({"color": [0.2, 0.3, 0.4], "near": 1.0, "far": 10.0, "strength": 0.4});
     geometry["bloom"] = json!({"threshold": 1.2, "intensity": 0.5});
-    geometry["ambient_occlusion"] = json!({"radius": 1.0, "intensity": 1.2});
+    geometry["ambient_occlusion"] = json!({"radius": 1.0, "intensity": 1.2, "multi_bounce": true});
     let project =
         Project::read_with_assets(&showcase(), serde_json::to_vec(&definition)?.as_slice())?;
     let index = project.scene_index(Some(SCENE))?;
@@ -175,6 +175,7 @@ fn runtime_effect_overrides_restore_authored_gpu_uniforms() -> Result<()> {
     assert!(
         active.fog.color_strength[3] > 0.0 && active.bloom[1] > 0.0 && active.ao.settings[1] > 0.0
     );
+    assert_eq!(active.ao.settings, [1.0, 1.2, 1.0, 0.0]);
     let off = SettingsPatch {
         fog: Some(SceneEffect::Off),
         bloom: Some(SceneEffect::Off),
@@ -198,6 +199,38 @@ fn runtime_effect_overrides_restore_authored_gpu_uniforms() -> Result<()> {
     assert_eq!(restored.fog.color_strength, active.fog.color_strength);
     assert_eq!(restored.bloom, active.bloom);
     assert_eq!(restored.ao.settings, active.ao.settings);
+    Ok(())
+}
+
+#[test]
+fn ambient_occlusion_multi_bounce_edit_is_saved_and_undoable() -> Result<()> {
+    let mut definition = manifest();
+    definition["scenes"][0]["geometry"]["ambient_occlusion"] =
+        json!({"radius": 1.0, "intensity": 1.2});
+    let mut session = EditSession::read_manifest(serde_json::to_vec(&definition)?.as_slice())?;
+    let current = |session: &EditSession| -> Result<AmbientOcclusionSettings> {
+        let document: Value = serde_json::from_slice(&session.manifest_json()?)?;
+        Ok(serde_json::from_value(
+            document["scenes"][0]["geometry"]["ambient_occlusion"].clone(),
+        )?)
+    };
+    let original = current(&session)?;
+    assert!(!original.multi_bounce);
+    let enabled = AmbientOcclusionSettings {
+        multi_bounce: true,
+        ..original
+    };
+    session.execute(EditCommand::SetAmbientOcclusion {
+        scene: SCENE.to_owned(),
+        ambient_occlusion: Some(enabled),
+    })?;
+    assert_eq!(current(&session)?, enabled);
+    let reopened = EditSession::read_manifest(session.manifest_json()?.as_slice())?;
+    assert_eq!(current(&reopened)?, enabled);
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(current(&session)?, original);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(current(&session)?, enabled);
     Ok(())
 }
 

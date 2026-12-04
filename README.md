@@ -1,6 +1,6 @@
 # Zeph3D
 
-Zeph3D is a Rust game engine and editor with native Vulkan and portable wgpu renderers. The [Showcase](projects/showcase/project.json) includes working scenes for renderer features, gameplay and editor workflows.
+Zeph3D is a Rust game engine and editor with native Vulkan and portable wgpu renderers. The [Showcase](projects/showcase/project.zephproject) includes working scenes for renderer features, gameplay and editor workflows.
 
 Open **Zeph3D Editor** and choose **New project**, or open `projects/showcase` to try the examples. Open a scene from the **Scenes** panel and press **F5** to play. [Getting started](docs/getting-started.md)
 

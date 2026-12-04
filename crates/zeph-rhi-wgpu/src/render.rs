@@ -5,11 +5,12 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use zeph_rhi::{
-    AlphaMode, AntiAliasing, Extent, Frame, FrameOutput, IndexedFrameInputs, IndexedTransparency,
-    LocalShadowUpdate, MAX_VERTICES, MaterialDetailVertex, MaterialUvVertex, Options, RasterAa,
-    RasterStage, TextureFormat, TextureHandle, TextureUpload, Vertex, VertexStream, VertexStreams,
-    graph::CompiledGraph, lighting_motion_plan, lighting_plan_with_opaque_ao_depth,
-    lighting_plan_with_visibility, premultiplied_viewport_plan, raster_plan_with_visibility,
+    AlphaMode, AntiAliasing, Extent, Frame, FrameOutput, HdrWorldSpriteMode, IndexedFrameInputs,
+    IndexedTransparency, LocalShadowUpdate, MAX_FRAME_VERTICES, MaterialDetailVertex,
+    MaterialUvVertex, Options, RasterAa, RasterStage, TextureFormat, TextureHandle, TextureUpload,
+    Vertex, VertexStream, VertexStreams, graph::CompiledGraph, lighting_motion_plan,
+    lighting_plan_with_opaque_ao_depth, lighting_plan_with_visibility, premultiplied_viewport_plan,
+    raster_plan_with_visibility,
 };
 
 use crate::{
@@ -51,6 +52,13 @@ pub(super) struct FrameTarget<'a> {
     pub depth: &'a wgpu::TextureView,
     pub destination: FrameOutput,
     pub ascii: Option<AsciiResolve<'a>>,
+}
+
+#[derive(Default)]
+struct LightingPreparation {
+    composition_depth: bool,
+    opaque_ao_depth: bool,
+    screen_edges: bool,
 }
 
 impl<'a> FrameTarget<'a> {
@@ -170,6 +178,14 @@ impl RenderDevice {
             );
             required_features |=
                 feature | (available_features & wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+            if cfg!(windows)
+                && info.backend == wgpu::Backend::Vulkan
+                && info.vendor == 0x1002
+                && info.device_type == wgpu::DeviceType::IntegratedGpu
+            {
+                // The Radeon Vulkan transfer can read a partially updated timestamp resolve.
+                required_features |= available_features & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+            }
         }
         let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let candidate_storage = visibility::FUSED_TRANSLATION_STORAGE_BUFFERS;
@@ -260,7 +276,7 @@ impl RenderDevice {
                 let pipelines = Pipelines::new(&device, color_format, textures.layout(), samples);
                 let vertices = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Showcase vertices"),
-                    size: (MAX_VERTICES * size_of::<Vertex>()) as u64,
+                    size: (MAX_FRAME_VERTICES * size_of::<Vertex>()) as u64,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -305,7 +321,7 @@ impl RenderDevice {
             radiance_3d: RefCell::default(),
             local_depth_copy_supported,
             ray_shadows,
-            visibility: Visibility::new(ray_shadows),
+            visibility: Visibility::new(ray_shadows, info.backend),
             visibility_capacity,
             textures,
             vertices,
@@ -378,8 +394,7 @@ impl RenderDevice {
         frame: Frame<'_>,
         mode: IndexedTransparency,
         samples: u32,
-        composition_depth: bool,
-        opaque_ao_depth: bool,
+        effects: LightingPreparation,
     ) -> Result<()> {
         let scene = frame.lighting.context("missing wgpu lighting frame")?;
         let slot = usize::from(samples > 1);
@@ -392,6 +407,9 @@ impl RenderDevice {
         let bloom_source = extent;
         #[cfg(windows)]
         let bloom_source = self.upscale_output().unwrap_or(bloom_source);
+        if let Some(inactive) = &mut self.lighting[1 - slot] {
+            inactive.release_screen_edge_surface(false);
+        }
         let lighting = self.lighting[slot]
             .as_mut()
             .expect("lighting resources were prepared");
@@ -418,14 +436,19 @@ impl RenderDevice {
                 lighting.prepare_sky(&self.device, samples, false)?;
             }
         }
+        lighting.prepare_material_decals(&self.device, &self.queue, scene, &self.textures)?;
         if scene.uses_bloom() {
             lighting.prepare_bloom(&self.device, self.color_format, bloom_source)?;
         }
-        if scene.uses_ao() {
-            lighting.prepare_surface(&self.device, samples, opaque_ao_depth)?;
-        } else {
-            lighting.release_opaque_ao_depth();
-        }
+        let ao = scene.uses_ao();
+        lighting.prepare_surface_effects(
+            &self.device,
+            samples,
+            ao,
+            effects.opaque_ao_depth,
+            effects.screen_edges,
+        )?;
+        let uses_surface = ao || effects.screen_edges;
         let radiance = scene.radiance_3d.filter(|_| frame.uses_3d_radiance());
         let mut indexed_radiance = None;
         if let Some(plan) = radiance {
@@ -464,7 +487,7 @@ impl RenderDevice {
                     &self.device,
                     layout,
                     frame,
-                    (samples, coverage),
+                    (samples, coverage, uses_surface),
                     (camera, indexed_radiance),
                     self.visibility.has_indexed_blends().then_some(mode),
                 )?;
@@ -473,7 +496,7 @@ impl RenderDevice {
                     &self.device,
                     layout,
                     scene,
-                    (samples, coverage),
+                    (samples, coverage, uses_surface),
                     radiance.is_some_and(|plan| plan.material_vertex_count() != 0),
                 )?;
             }
@@ -503,7 +526,7 @@ impl RenderDevice {
             scene,
             (self.color_format, samples),
             composition_draws,
-            composition_depth,
+            effects.composition_depth,
         )
     }
 
@@ -519,18 +542,23 @@ impl RenderDevice {
         if visualize_motion && let Some(scene) = &mut frame.lighting {
             scene.radiance_3d = None;
         }
-        let composition_depth = !visualize_motion
+        let world_layers = !visualize_motion
             && frame
                 .lighting
-                .is_some_and(|lighting| lighting.shows_world_guides())
-            && frame
-                .hdr_composition_draws()
+                .is_some_and(|lighting| lighting.shows_world_guides());
+        let composition_draws = frame.hdr_composition_draws();
+        let composition_depth = world_layers
+            && composition_draws
                 .iter()
                 .any(|draw| draw.writes_hdr_composition_depth());
         let mode = if !composition_depth
             && frame
                 .visibility
                 .is_some_and(|batch| batch.transparency() == IndexedTransparency::Weighted)
+            && !(world_layers
+                && composition_draws
+                    .iter()
+                    .any(|draw| draw.hdr_world_sprite_mode() == Some(HdrWorldSpriteMode::Blend)))
             && weighted::supported(&self.adapter, &self.device, HDR_FORMAT, 1)
         {
             IndexedTransparency::Weighted
@@ -546,7 +574,16 @@ impl RenderDevice {
             1,
             mode == IndexedTransparency::Weighted && self.visibility.has_indexed_blends(),
         )?;
-        self.prepare_lighting(extent, frame, mode, 1, composition_depth, false)?;
+        self.prepare_lighting(
+            extent,
+            frame,
+            mode,
+            1,
+            LightingPreparation {
+                composition_depth,
+                ..Default::default()
+            },
+        )?;
         if self.ray_shadows && !visualize_motion {
             self.lighting[0]
                 .as_mut()
@@ -731,6 +768,7 @@ impl RenderDevice {
         }
         for lighting in self.lighting.iter_mut().flatten() {
             lighting.forget_environment(texture);
+            lighting.retire_material_decal_texture(texture);
             lighting.retire_local_shadow_texture(texture);
         }
         Ok(())
@@ -804,9 +842,25 @@ impl RenderDevice {
         if hdr {
             let opaque_ao_depth =
                 ao_depth::eligible(frame, destination, self.anti_aliasing, weighted);
-            return self.prepare_lighting(extent, frame, mode, samples, false, opaque_ao_depth);
+            let screen_edges = matches!(
+                destination,
+                FrameOutput::Color | FrameOutput::Surface | FrameOutput::Readback
+            ) && frame
+                .lighting
+                .is_some_and(|scene| scene.uses_screen_edges());
+            return self.prepare_lighting(
+                extent,
+                frame,
+                mode,
+                samples,
+                LightingPreparation {
+                    opaque_ao_depth,
+                    screen_edges,
+                    ..Default::default()
+                },
+            );
         }
-        self.release_opaque_ao_depth();
+        self.release_unused_hdr_depth();
         if weighted && let Some(lighting) = &mut self.lighting[usize::from(samples > 1)] {
             lighting.discard_multisampled_color();
         }
@@ -838,9 +892,12 @@ impl RenderDevice {
         Ok(())
     }
 
-    pub(super) fn release_opaque_ao_depth(&mut self) {
+    pub(super) fn release_unused_hdr_depth(&mut self) {
         if let Some(lighting) = &mut self.lighting[0] {
             lighting.release_opaque_ao_depth();
+        }
+        for lighting in self.lighting.iter_mut().flatten() {
+            lighting.release_screen_edge_surface(false);
         }
     }
 
@@ -1095,6 +1152,8 @@ impl RenderDevice {
                 &mut self.textures,
                 gpu,
             )?;
+        } else {
+            self.visibility.clear_affine_preparation();
         }
         Ok(())
     }
@@ -1175,7 +1234,7 @@ fn material_vertex_buffer<T>(device: &wgpu::Device, label: &str) -> Result<wgpu:
     gpu_errors(device, "creating wgpu material auxiliary vertices", || {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
-            size: (MAX_VERTICES * size_of::<T>()) as u64,
+            size: (MAX_FRAME_VERTICES * size_of::<T>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })

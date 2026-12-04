@@ -1,0 +1,7 @@
+{
+  "id": "input-workshop",
+  "title": "Action Input Workshop",
+  "background": [0.012, 0.021, 0.033],
+  "projection": "isometric",
+  "geometry": { "type": "input_workshop" }
+}

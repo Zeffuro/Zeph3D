@@ -10,6 +10,46 @@ use super::Editor;
 use crate::editor::{Document, scene_entities};
 
 #[test]
+fn scene_settings_property_rows_align_controls_at_both_widths() {
+    use crate::editor::workbench_inspector::property_row;
+
+    for (width, wide) in [(200.0, false), (480.0, true)] {
+        let context = egui::Context::default();
+        let mut controls = [Rect::NOTHING; 2];
+        let output = context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 300.0))),
+                ..Default::default()
+            },
+            |ui| {
+                controls[0] = property_row(ui, "Obstruction response", |ui, label| {
+                    egui::ComboBox::from_id_salt(label)
+                        .selected_text("Raise when close")
+                        .show_ui(ui, |_| {})
+                        .response
+                        .labelled_by(label)
+                        .rect
+                });
+                let mut distance = 4.5;
+                controls[1] = property_row(ui, "Distance", |ui, label| {
+                    ui.add(egui::DragValue::new(&mut distance))
+                        .labelled_by(label)
+                        .rect
+                });
+            },
+        );
+        assert_eq!(controls[0].left(), controls[1].left());
+        let title = position(&output, "Obstruction response").expect("property label");
+        if wide {
+            assert!(title.x < controls[0].left());
+            assert!(title.y < controls[0].bottom());
+        } else {
+            assert!(title.y < controls[0].top());
+        }
+    }
+}
+
+#[test]
 fn scene_settings_search_filters_effects_and_keeps_entity_selection() -> anyhow::Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
     let scene_id = "local-shadow-workshop";

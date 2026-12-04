@@ -1,0 +1,16 @@
+{
+  "id": "radiance-cascades-materials",
+  "title": "3D Radiance Materials",
+  "background": [0.010, 0.017, 0.032],
+  "projection": "isometric",
+  "alpha_to_coverage": true,
+  "geometry": {
+    "type": "hdr_lighting",
+    "asset": "mesh/radiance-lantern",
+    "exposure_ev": 0.25,
+    "environment": "studio",
+    "sun_intensity": 0.0,
+    "swatch_emission": [0.0, 0.0],
+    "radiance_cascades": {}
+  }
+}

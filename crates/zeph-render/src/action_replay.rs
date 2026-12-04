@@ -8,6 +8,7 @@ use zeph_ui::menu::{RecordedInput, Settings};
 
 use crate::{NavigationCommand, NavigationPointer, Project, SceneRenderer};
 
+mod spawned_scripts;
 #[cfg(test)]
 mod tests;
 
@@ -80,6 +81,10 @@ pub enum RuntimeInput {
     },
     VisualPointerTarget {
         target: Option<String>,
+    },
+    SpawnedVisualPointerTarget {
+        instance: u64,
+        member: u32,
     },
     Orbit {
         yaw: f32,
@@ -168,15 +173,22 @@ impl Recorder {
         if let Some(scene) = scene {
             let current = scene.gameplay_visual_pointer();
             if self.visual_pointer_target != current {
-                let target = current
-                    .map(|entity| {
-                        scene
-                            .gameplay_visual_pointer_name(entity)
-                            .context("gameplay visual pointer target has no authored ID")
-                            .map(str::to_owned)
-                    })
-                    .transpose()?;
-                self.live_event(RuntimeInput::VisualPointerTarget { target })?;
+                let event = match current {
+                    Some(entity) => match scene.gameplay_visual_pointer_name(entity) {
+                        Some(name) => RuntimeInput::VisualPointerTarget {
+                            target: Some(name.into()),
+                        },
+                        None => {
+                            let (instance, member) =
+                                scene.spawned_visual_pointer_address(entity).context(
+                                    "gameplay visual pointer target has no replay identity",
+                                )?;
+                            RuntimeInput::SpawnedVisualPointerTarget { instance, member }
+                        }
+                    },
+                    None => RuntimeInput::VisualPointerTarget { target: None },
+                };
+                self.live_event(event)?;
                 self.visual_pointer_target = current;
             }
         }
@@ -288,8 +300,11 @@ impl Recording {
                 "runtime event ticks must be ordered and inside the replay"
             );
             ensure!(
-                !matches!(event.input, RuntimeInput::VisualPointerTarget { .. })
-                    || event.tick < data.ticks,
+                !matches!(
+                    event.input,
+                    RuntimeInput::VisualPointerTarget { .. }
+                        | RuntimeInput::SpawnedVisualPointerTarget { .. }
+                ) || event.tick < data.ticks,
                 "recorded visual pointer target must precede a fixed tick"
             );
             previous = event.tick;
@@ -437,6 +452,9 @@ impl RuntimeInput {
             Self::RestoreDuel { snapshot } => scene.restore_duel(*snapshot),
             Self::NavigationPoint { point, intent } => scene.navigation_world_input(point, intent),
             Self::VisualPointerTarget { target } => scene.replay_visual_pointer(target.as_deref()),
+            Self::SpawnedVisualPointerTarget { instance, member } => {
+                scene.replay_spawned_visual_pointer(instance, member)
+            }
             Self::Orbit { yaw, pitch } => {
                 ensure!(
                     yaw.is_finite() && pitch.is_finite(),
@@ -499,6 +517,100 @@ pub fn advance_replay_tick(scene: &mut SceneRenderer, tick: u32) -> Result<()> {
 }
 
 fn scenario_hash(project: &Project, scene: &SceneRenderer, index: usize) -> Result<String> {
+    let mut base = authored_scenario_hash(project, scene, index)?;
+    let entities = project.scenes[index].entities();
+    if let Some(world) = entities
+        .filter(|world| world.script_visual_pointer_events || world.world_selection.is_some())
+    {
+        let (scripts, _) = spawned_scripts::fingerprint(project, world.entities.iter())?;
+        base = fingerprint(&(base, scripts, project.game_variables()))?;
+    }
+    let mut pending: std::collections::BTreeSet<_> = entities
+        .into_iter()
+        .flat_map(|scene| &scene.entities)
+        .flat_map(crate::script_properties::prefab_references)
+        .map(|(_, key)| key)
+        .collect();
+    if pending.is_empty() {
+        return Ok(base);
+    }
+    let prefabs = crate::prefab::ResolvedPrefabLibrary::new(project.prefabs())?;
+    let mut resolved = BTreeMap::new();
+    while let Some(key) = pending.pop_first() {
+        if resolved.contains_key(key) {
+            continue;
+        }
+        let members = prefabs.entities(key)?;
+        pending.extend(
+            members
+                .iter()
+                .flat_map(crate::script_properties::prefab_references)
+                .map(|(_, key)| key),
+        );
+        resolved.insert(key, members);
+    }
+    let templates = resolved.into_iter().collect::<Vec<_>>();
+    let mut linked_machines = Vec::new();
+    let mut machine_defaults = BTreeMap::new();
+    for (key, members) in &templates {
+        for entity in *members {
+            let Some(machine) = project.animation_machine(entity)? else {
+                continue;
+            };
+            for (variable, _) in machine.value_references() {
+                if let Some(name) = variable.strip_prefix(zeph_gameplay::GAME_VARIABLE_PREFIX)
+                    && let Some(value) = project.game_variables().get(name)
+                {
+                    machine_defaults.insert(name.to_owned(), value);
+                }
+            }
+            if entity.components.animation_graph_binding().is_some() {
+                linked_machines.push((*key, entity.id.as_str(), machine.into_owned()));
+            }
+        }
+    }
+    let (mut scripts, uses_luau) = spawned_scripts::fingerprint(
+        project,
+        templates.iter().flat_map(|(_, members)| members.iter()),
+    )?;
+    let has_game_components = templates.iter().any(|(_, members)| {
+        members
+            .iter()
+            .any(|entity| entity.components.game_components().next().is_some())
+    });
+    if !scripts.is_empty() || has_game_components {
+        let authored = project.scenes[index]
+            .entities()
+            .into_iter()
+            .flat_map(|scene| &scene.entities);
+        let (authored_scripts, authored_uses_luau) =
+            spawned_scripts::fingerprint(project, authored)?;
+        scripts.extend(authored_scripts);
+        let catalog = project.gameplay_catalog();
+        let catalog = ((uses_luau || (has_game_components && authored_uses_luau))
+            && !catalog.is_empty())
+        .then_some(catalog);
+        fingerprint(&(
+            base,
+            templates,
+            linked_machines,
+            machine_defaults,
+            scripts,
+            catalog,
+            project.game_variables(),
+        ))
+    } else if linked_machines.is_empty() && machine_defaults.is_empty() {
+        fingerprint(&(base, templates))
+    } else {
+        fingerprint(&(base, templates, linked_machines, machine_defaults))
+    }
+}
+
+fn authored_scenario_hash(
+    project: &Project,
+    scene: &SceneRenderer,
+    index: usize,
+) -> Result<String> {
     let definition = &project.scenes[index];
     let mut authored = serde_json::to_value(definition)?;
     if let Some(geometry) = authored["geometry"].as_object_mut() {
@@ -522,7 +634,7 @@ fn scenario_hash(project: &Project, scene: &SceneRenderer, index: usize) -> Resu
         && !catalog.is_empty())
     .then_some(catalog);
     let mut linked_machines = BTreeMap::new();
-    let mut linked_pointer_rules = BTreeMap::new();
+    let mut linked_interaction_rules = BTreeMap::new();
     if let Some(world) = definition.entities() {
         for entity in &world.entities {
             if let Some(binding) = entity.components.animation_graph_binding() {
@@ -533,9 +645,9 @@ fn scenario_hash(project: &Project, scene: &SceneRenderer, index: usize) -> Resu
             }
             if entity.components.behavior_graph_binding().is_some()
                 && let Some(machine) = entity.components.effective_behavior_state_machine()
-                && machine.uses_visual_pointer()
+                && (machine.uses_visual_pointer() || machine.uses_world_selection())
             {
-                linked_pointer_rules.insert(entity.id.as_str(), machine);
+                linked_interaction_rules.insert(entity.id.as_str(), machine);
             }
         }
     }
@@ -572,13 +684,13 @@ fn scenario_hash(project: &Project, scene: &SceneRenderer, index: usize) -> Resu
             }
         }
     }
-    if !linked_pointer_rules.is_empty() {
+    if !linked_interaction_rules.is_empty() {
         return fingerprint(&(
             scenario,
             script_catalog,
             machine_defaults,
             &linked_machines,
-            linked_pointer_rules,
+            linked_interaction_rules,
         ));
     }
     if !linked_machines.is_empty() {

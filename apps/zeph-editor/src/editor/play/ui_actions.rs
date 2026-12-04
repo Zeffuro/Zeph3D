@@ -68,23 +68,23 @@ impl Editor {
             self.preview_pending = true;
             return Ok(false);
         }
-        match next
+        let Some(action) = next
             .as_ref()
             .and_then(|id| SceneUiAction::from_id(id.as_str()))
-        {
-            Some(SceneUiAction::Quit) => self.stop_play(true)?,
-            Some(SceneUiAction::Start(target)) => {
-                let project = self.session.project();
-                let index = project.scene_index(Some(target))?;
-                let status = format!("Playing {}", project.scenes[index].title);
-                let mut next = Session::new(project, index, session.ui_test)?;
-                next.renderer.continue_gameplay_from(&session.renderer);
-                next.allow_scene_actions()?;
-                next.paused = session.paused;
-                self.install_play_session(next);
-                self.status = status;
-            }
-            None => return Ok(false),
+        else {
+            return Ok(false);
+        };
+        let project = self.session.project();
+        if let Some(index) = action.destination(project, session.renderer.scene_index())? {
+            let status = format!("Playing {}", project.scenes[index].title);
+            let mut next = Session::new(project, index, session.ui_test)?;
+            next.renderer.continue_gameplay_from(&session.renderer);
+            next.allow_scene_actions()?;
+            next.paused = session.paused;
+            self.install_play_session(next);
+            self.status = status;
+        } else {
+            self.stop_play(true)?;
         }
         Ok(true)
     }

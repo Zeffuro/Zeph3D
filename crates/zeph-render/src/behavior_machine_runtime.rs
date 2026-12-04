@@ -10,6 +10,7 @@ use crate::{
     CharacterTriggerPhase, EntityScene,
     behavior_machine::{
         BehaviorCondition, BehaviorMotion, BehaviorMotorAction, BehaviorStateMachine,
+        IntegerComparison,
     },
     character::CharacterJumpSource,
 };
@@ -27,6 +28,8 @@ pub(crate) struct BehaviorMachines {
     respawned_actor: Option<EntityId>,
     pointer_listeners: HashSet<EntityId>,
     pointer_target: Option<EntityId>,
+    world_focused: Option<EntityId>,
+    world_activated: Option<EntityId>,
 }
 
 struct Entry {
@@ -85,7 +88,11 @@ impl BehaviorMachines {
                     .motors_2d
                     .insert(runtime_id, machines.entries.len());
             }
-            if graph.uses_motor_3d() || (player_input && scene.is_character_actor(&entity.id)) {
+            if graph.uses_motor_3d()
+                || (player_input
+                    && (scene.is_character_actor(&entity.id)
+                        || entity.components.character_motor_3d().is_some()))
+            {
                 machines
                     .motors_3d
                     .insert(runtime_id, machines.entries.len());
@@ -145,6 +152,15 @@ impl BehaviorMachines {
         self.pointer_target
     }
 
+    pub(crate) fn set_world_selection(
+        &mut self,
+        focused: Option<EntityId>,
+        activated: Option<EntityId>,
+    ) {
+        self.world_focused = focused;
+        self.world_activated = activated;
+    }
+
     pub(crate) fn status(&self, entity: &str) -> Option<(String, u32)> {
         let entry = self.entries.iter().find(|entry| entry.name == entity)?;
         Some((entry.graph.states[entry.active].name.clone(), entry.elapsed))
@@ -160,12 +176,16 @@ impl BehaviorMachines {
     }
 
     pub(crate) fn motor_intent_3d(&self, entity: EntityId) -> Option<Vec2> {
-        let entry = &self.entries[*self.motors_3d.get(&entity)?];
-        Some(match entry.graph.states[entry.active].motion {
+        Some(match self.motor_motion_3d(entity)? {
             BehaviorMotion::PlayerInput => return None,
             BehaviorMotion::Motor3d { direction } => Vec2::from_array(direction),
             _ => Vec2::ZERO,
         })
+    }
+
+    pub(crate) fn motor_motion_3d(&self, entity: EntityId) -> Option<BehaviorMotion> {
+        let entry = &self.entries[*self.motors_3d.get(&entity)?];
+        Some(entry.graph.states[entry.active].motion)
     }
 
     pub(crate) fn take_motor_jump(runtime: &mut Runtime, entity: EntityId) -> bool {
@@ -204,6 +224,7 @@ impl BehaviorMachines {
         effects: &mut FixedGameplayEffects,
     ) {
         let respawned_actor = self.respawned_actor.take();
+        let world_activated = self.world_activated.take();
         for entry in &mut self.entries {
             entry.elapsed = entry.elapsed.saturating_add(1);
             let state = &entry.graph.states[entry.active];
@@ -218,6 +239,19 @@ impl BehaviorMachines {
                         BehaviorCondition::Equals { variable, value } => {
                             values.get(variable) == Some(value)
                         }
+                        BehaviorCondition::CompareInteger {
+                            variable,
+                            comparison,
+                            value,
+                        } => values
+                            .get(variable)
+                            .and_then(GameplayValue::integer)
+                            .is_some_and(|actual| match comparison {
+                                IntegerComparison::LessThan => actual < *value,
+                                IntegerComparison::AtMost => actual <= *value,
+                                IntegerComparison::AtLeast => actual >= *value,
+                                IntegerComparison::GreaterThan => actual > *value,
+                            }),
                         BehaviorCondition::Pressed { action } => actions.pressed(*action),
                         BehaviorCondition::PointerOverVisual => {
                             self.pointer_target == Some(entry.entity)
@@ -225,6 +259,11 @@ impl BehaviorMachines {
                         BehaviorCondition::PointerOutsideVisual => {
                             self.pointer_target != Some(entry.entity)
                         }
+                        BehaviorCondition::WorldFocused => self.world_focused == Some(entry.entity),
+                        BehaviorCondition::WorldUnfocused => {
+                            self.world_focused != Some(entry.entity)
+                        }
+                        BehaviorCondition::WorldActivated => world_activated == Some(entry.entity),
                     })
             });
             if let Some(transition) = transition {

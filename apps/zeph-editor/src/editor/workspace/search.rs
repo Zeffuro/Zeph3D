@@ -79,6 +79,7 @@ impl EditorApp {
             && !self.editor.terrain_tools.capturing()
             && !ctx.any_popup_open()
             && !ctx.text_edit_focused()
+            && ctx.memory(|memory| memory.top_modal_layer().is_none())
             && !self.editor.palette.is_open()
             && self.search.popup.is_none();
         self.search.taps.observe(ctx, enabled)

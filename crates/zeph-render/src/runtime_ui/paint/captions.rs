@@ -83,6 +83,13 @@ impl Batch<'_> {
         step: f32,
     ) -> Result<()> {
         let scale = ui.scale();
+        let show_icons = matches!(
+            node.kind,
+            Widget::ItemList {
+                show_icons: true,
+                ..
+            }
+        );
         let shaped = node.uses_proportional_text() && labels.is_shaped();
         self.quad(rows.bounds, rows.bounds, depth, PANEL, None)?;
         for (slot, entry) in rows.visible.iter().enumerate() {
@@ -102,6 +109,32 @@ impl Batch<'_> {
             let mut rect = fill;
             rect.min[0] += 8.0 * scale;
             rect.min[1] += (fill.size()[1] - glyph_size) * 0.5;
+            let clip = if show_icons {
+                let edge = (24.0 * scale)
+                    .min(fill.size()[1] - 4.0 * scale)
+                    .min(rect.size()[0] * 0.4)
+                    .max(0.0);
+                if edge > 0.0 {
+                    let top = f32::midpoint(fill.min[1], fill.max[1]) - edge * 0.5;
+                    let icon = Rect {
+                        min: [rect.min[0], top],
+                        max: [rect.min[0] + edge, top + edge],
+                    };
+                    if let Some(id) = entry.icon.as_deref() {
+                        images.push_item_icon(id, icon, clip, self.size, depth + step * 0.5)?;
+                    }
+                    rect.min[0] = (icon.max[0] + 8.0 * scale).min(rect.max[0]);
+                }
+                Rect {
+                    min: [clip.min[0].max(rect.min[0]), clip.min[1]],
+                    ..clip
+                }
+            } else {
+                clip
+            };
+            if rect.is_empty() || clip.is_empty() {
+                continue;
+            }
             let layers = text_effects::layers(node.text_effects, depth, step, foreground, scale);
             if shaped {
                 self.shaped_caption(
@@ -157,7 +190,7 @@ mod tests {
                     "variable":"inventory"}}
             ]}"#,
         )?;
-        validate_budget(&document, 0, |_| 0)?;
+        validate_budget(&document, |_| 0)?;
         let style = zeph_ui::TextStyle {
             font: zeph_ui::TextFace::Proportional,
             font_size: Some(18.0),
@@ -169,12 +202,12 @@ mod tests {
         };
         document.text_styles.insert("inventory-row".into(), style);
         document.nodes[0].text_style = Some("inventory-row".into());
-        assert!(validate_budget(&document, 0, |_| 0).is_err());
+        assert!(validate_budget(&document, |_| 0).is_err());
         let Widget::ItemList { rows, .. } = &mut document.nodes[0].kind else {
             unreachable!()
         };
         *rows = 4;
-        validate_budget(&document, 0, |_| 0)?;
+        validate_budget(&document, |_| 0)?;
         Ok(())
     }
 }

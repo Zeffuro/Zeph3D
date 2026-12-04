@@ -3,8 +3,8 @@ use std::{collections::HashSet, ops::Range};
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    AlphaMode, ResidentVisibilityInstances, VisibilityInstance, VisibilityMaterialVertex,
-    VisibilityMesh,
+    AlphaMode, ResidentVisibilityInstances, VisibilityBasis, VisibilityInstance,
+    VisibilityMaterialVertex, VisibilityMesh,
     radiance_geometry::{RadianceTriangle, RadianceVertex},
 };
 
@@ -113,7 +113,8 @@ fn prepare_indices<I: Copy + Into<u32>>(
                 "expected indexed radiance triangles"
             );
             for slot in (start..end).filter(|&slot| residents.slot_active(slot)) {
-                let instance = &residents.as_slice()[slot];
+                let instance = residents.instance(slot);
+                let basis = residents.basis(slot);
                 if tier == 0 {
                     ensure!(
                         flat_triangles + output.triangles.len() + source.len() / 3
@@ -128,7 +129,7 @@ fn prepare_indices<I: Copy + Into<u32>>(
                         "invalid indexed radiance vertex"
                     );
                     let vertices = ids.map(|id| read(id as usize));
-                    let corners = vertices.map(|vertex| vertex_in_world(vertex, instance));
+                    let corners = vertices.map(|vertex| vertex_in_world(vertex, instance, basis));
                     if tier == 0 {
                         output.triangles.push(MaterialTriangle {
                             triangle: RadianceTriangle {
@@ -149,7 +150,11 @@ fn prepare_indices<I: Copy + Into<u32>>(
                         });
                     }
                     for ((id, vertex), corner) in ids.into_iter().zip(vertices).zip(corners) {
-                        let key = key(instance.center_half_size, id);
+                        let key = if basis.is_some() {
+                            basis_key(slot, id)
+                        } else {
+                            key(instance.center_half_size, id)
+                        };
                         if seen.insert(key) {
                             ensure!(
                                 seen.len() <= MAX_CORNERS,
@@ -173,18 +178,21 @@ fn prepare_indices<I: Copy + Into<u32>>(
 fn vertex_in_world(
     vertex: &VisibilityMaterialVertex,
     instance: &VisibilityInstance,
+    basis: Option<&VisibilityBasis>,
 ) -> RadianceVertex {
     let [x, y, z, _] = vertex.normal_roughness;
     let [r, g, b, _] = vertex.emissive_occlusion;
-    let [cx, cy, cz, scale] = instance.center_half_size;
-    let [px, py, pz] = vertex.position;
     RadianceVertex {
-        position: [cx + px * scale, cy + py * scale, cz + pz * scale],
-        normal: [x, y, z],
+        position: instance.world_position(vertex.position, basis),
+        normal: basis.map_or([x, y, z], |basis| basis.normal([x, y, z])),
         color: std::array::from_fn(|lane| vertex.color[lane] * instance.color[lane]),
         emissive: [r, g, b],
         uv: vertex.uv,
     }
+}
+
+fn basis_key(slot: usize, vertex: u32) -> Key {
+    [f32::INFINITY.to_bits(), slot as u32, 0, 0, vertex]
 }
 
 fn key(center: [f32; 4], vertex: u32) -> Key {

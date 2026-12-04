@@ -7,6 +7,8 @@ pub struct AmbientOcclusionSettings {
     pub enabled: bool,
     pub radius: f32,
     pub intensity: f32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub multi_bounce: bool,
 }
 
 impl Default for AmbientOcclusionSettings {
@@ -15,6 +17,7 @@ impl Default for AmbientOcclusionSettings {
             enabled: true,
             radius: 1.2,
             intensity: 1.5,
+            multi_bounce: false,
         }
     }
 }
@@ -32,5 +35,6 @@ impl AmbientOcclusionSettings {
         self.enabled == other.enabled
             && self.radius.to_bits() == other.radius.to_bits()
             && self.intensity.to_bits() == other.intensity.to_bits()
+            && self.multi_bounce == other.multi_bounce
     }
 }

@@ -54,6 +54,10 @@ impl RigidPlacement {
         if linear == self.pose.linear {
             return Ok(None);
         }
+        if linear == self.rest.linear {
+            updates.restore_rigid(mesh, rest_mesh, self.vertices.clone())?;
+            return Ok(Some(self.rest));
+        }
         let basis = Basis::new(linear * self.inverse_rest)?;
         let mut read = rest_mesh
             .material_vertex_reader()

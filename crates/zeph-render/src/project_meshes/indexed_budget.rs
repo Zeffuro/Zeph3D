@@ -4,7 +4,7 @@ use glam::Mat3;
 use zeph_asset::{Mesh, MeshMaterials, SkinAsset};
 use zeph_rhi::{
     MAX_AUTHORED_DRAW_COUNT, MAX_AUTHORED_GROUPS, MAX_AUTHORED_VERTEX_BYTES,
-    VisibilityMaterialVertex,
+    MAX_INDEXED_BLEND_INSTANCES, VisibilityMaterialVertex,
 };
 
 use super::{
@@ -26,13 +26,20 @@ const MAX_INDEXED_VERTICES: usize =
 #[derive(Clone, Copy)]
 pub(super) struct EntityVertexBudget {
     pub indexed: usize,
+    pub blend_pairs: usize,
     pub streamed: usize,
     pub sprites: usize,
+    pub decals: usize,
+    pub trails: usize,
 }
 
 impl EntityVertexBudget {
     pub(super) fn total(self) -> usize {
-        self.indexed + self.streamed + self.sprites
+        self.indexed + self.streamed + self.sprites + self.decals + self.trails
+    }
+
+    fn indexed_stream(self, hdr: Option<&crate::HdrSettings>) -> usize {
+        self.sprites + self.decals + self.trails + if hdr.is_some() { 0 } else { self.streamed }
     }
 }
 
@@ -48,6 +55,69 @@ pub(super) fn indexed_submission_needed(
 }
 
 impl Project {
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn indexed_spawn_capacity(
+        &self,
+        scene: &EntityScene,
+        hdr: Option<&crate::HdrSettings>,
+    ) -> Result<zeph_scene::prefab_spawn::PrefabDrawBudget> {
+        let authored =
+            self.entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)?;
+        let streamed = authored
+            .indexed_stream(hdr)
+            .saturating_add(self.outline_vertex_reserve(scene));
+        Ok(zeph_scene::prefab_spawn::PrefabDrawBudget {
+            streamed_vertices: MAX_VERTICES.saturating_sub(streamed),
+            expanded_indices: MAX_INDEXED_DRAW_INDICES.saturating_sub(authored.indexed),
+            blend_pairs: MAX_INDEXED_BLEND_INSTANCES.saturating_sub(authored.blend_pairs),
+            ..Default::default()
+        })
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn indexed_spawn_cost(
+        &self,
+        scene: &EntityScene,
+        hdr: Option<&crate::HdrSettings>,
+    ) -> Result<zeph_scene::prefab_spawn::PrefabDrawBudget> {
+        let branch =
+            self.entity_vertex_count_with_pending(scene, &PendingEntityAssets::default(), None)?;
+        let mut packed = zeph_scene::prefab_spawn::PrefabPackedBudget::default();
+        let mut visual_for = scene.visual_resolver();
+        let mut geometry = HashMap::new();
+        for entity in &scene.entities {
+            let Some(EntityVisual::Skinned { asset, .. }) = visual_for(entity) else {
+                continue;
+            };
+            let counts = if let Some(counts) = geometry.get(asset) {
+                *counts
+            } else {
+                let skin = self
+                    .shared_animation_asset(asset)
+                    .ok_or_else(|| anyhow::anyhow!("unknown animation asset {asset}"))?;
+                let counts = (
+                    EntitySkins::indexed_vertex_count(skin),
+                    skin.indices().len(),
+                    skin.surfaces()
+                        .map_or(1, |surfaces| surfaces.primitives.len()),
+                );
+                geometry.insert(asset, counts);
+                counts
+            };
+            packed.vertices += counts.0;
+            packed.indices += counts.1;
+            packed.draws += counts.2;
+            packed.groups += 1;
+        }
+        Ok(zeph_scene::prefab_spawn::PrefabDrawBudget {
+            streamed_vertices: branch.indexed_stream(hdr) + self.outline_vertex_reserve(scene),
+            expanded_indices: branch.indexed,
+            blend_pairs: branch.blend_pairs,
+            packed,
+            ..Default::default()
+        })
+    }
+
     pub(super) fn check_entity_submission(
         &self,
         definition: &crate::Scene,
@@ -80,7 +150,8 @@ impl Project {
         );
         match blocker {
             None if indexed_submission_needed(definition, scene, budget.total()) => {
-                self.check_indexed_submission(scene, hdr, budget, pending)
+                let changing = scene.changing_mesh_bases(std::iter::empty())?;
+                self.check_indexed_submission(scene, hdr, budget, pending, &changing)
             }
             _ => {
                 check_entity_vertex_count(budget.total(), blocker)?;
@@ -95,10 +166,15 @@ impl Project {
         hdr: Option<&crate::HdrSettings>,
         budget: EntityVertexBudget,
         pending: &PendingEntityAssets,
+        rotating: &HashSet<&str>,
     ) -> Result<usize> {
-        let streamed = budget.sprites + if hdr.is_some() { 0 } else { budget.streamed };
+        let streamed = budget.indexed_stream(hdr);
         check_entity_vertex_count(streamed, None)?;
-        self.check_indexed_budget(scene, pending, budget.indexed)?;
+        ensure!(
+            budget.blend_pairs <= MAX_INDEXED_BLEND_INSTANCES,
+            "indexed blend batch exceeds the {MAX_INDEXED_BLEND_INSTANCES} instance-range limit"
+        );
+        self.check_indexed_budget(scene, pending, budget.indexed, rotating)?;
         Ok(streamed)
     }
 
@@ -107,13 +183,13 @@ impl Project {
         scene: &EntityScene,
         pending: &PendingEntityAssets,
         expanded_indices: usize,
+        rotating: &HashSet<&str>,
     ) -> Result<()> {
         ensure!(
             expanded_indices <= MAX_INDEXED_DRAW_INDICES,
             "authored indexed scene exceeds the expanded draw limit of {MAX_INDEXED_DRAW_INDICES} indices"
         );
         let count_vertices = expanded_indices > MAX_INDEXED_VERTICES;
-        let rotating = scene.changing_mesh_bases()?;
         if !count_vertices
             && expanded_indices <= MAX_AUTHORED_INDEX_COUNT
             && expanded_indices <= MAX_AUTHORED_DRAW_COUNT * 3
@@ -444,7 +520,10 @@ mod tests {
                 project.authored_batching(0, entities)?,
                 AuthoredBatching::Indexed
             );
-            assert_eq!(project.entity_ui_world_vertices(scene, entities)?, streamed);
+            assert_eq!(
+                project.checked_streamed_vertices(scene, entities)?,
+                streamed
+            );
         }
         let legacy = SkinnedScene::new(id, AnimationPlayback::default());
         assert!(
@@ -486,7 +565,7 @@ mod tests {
             AuthoredBatching::AnimationBursts
         );
         assert_eq!(
-            project.entity_ui_world_vertices(&project.scenes[0], &small)?,
+            project.checked_streamed_vertices(&project.scenes[0], &small)?,
             2_100 + 24 * crate::geometry::QUAD_VERTICES
         );
         let large = entities(vec![marked, skin_actor(1)])?;
@@ -671,6 +750,94 @@ mod tests {
     }
 
     #[test]
+    fn indexed_budget_counts_effective_blended_draws_per_placement() -> Result<()> {
+        let draws = 8_192;
+        let mut project = Project::read_manifest(
+            br#"{
+            "version":1,"title":"Blend budget","default_scene":"world",
+            "materials":{"glass":{"version":1,"alpha_mode":"blend","opacity":0.5},
+                         "solid":{"version":1}},
+            "scenes":[{"id":"world","title":"World","background":[0,0,0],
+                "geometry":{"type":"entities","entities":[]}}]
+            }"#
+            .as_slice(),
+        )?;
+        let triangle = || MeshPrimitive {
+            vertices: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
+                .map(|position| MeshVertex {
+                    position,
+                    normal: [0., 0., 1.],
+                    uv: [0.; 2],
+                    color: [1.; 4],
+                })
+                .to_vec(),
+            indices: vec![0, 1, 2],
+            material: Default::default(),
+            sidedness: MeshSidedness::Front,
+            uv_sets: None,
+        };
+        let asset =
+            Mesh::new((0..draws).map(|_| triangle()).collect())?.with_materials(MeshMaterials {
+                primitive_materials: (0..draws)
+                    .map(|index| (index < draws / 2).then_some(0))
+                    .collect(),
+                materials: vec![ImportedMaterial {
+                    name: None,
+                    base_color: [1., 1., 1., 0.5],
+                    metallic: 0.,
+                    roughness: 1.,
+                    base_color_texture: None,
+                    metallic_roughness_texture: None,
+                    normal_texture: None,
+                    normal_scale: 1.,
+                    occlusion_texture: None,
+                    occlusion_strength: 1.,
+                    emissive: [0.; 3],
+                    emissive_texture: None,
+                    alpha_mode: ImportedAlphaMode::Blend,
+                    alpha_cutoff: 0.5,
+                    samplers: [None; 5],
+                }],
+                textures: Default::default(),
+            })?;
+        project.register_mesh(AssetId::parse("mesh/window")?, asset);
+        let scene = |glasses, imports, solids| -> Result<EntityScene> {
+            let entities = std::iter::repeat_n(Some("glass"), glasses)
+                .chain(std::iter::repeat_n(None, imports))
+                .chain(std::iter::repeat_n(Some("solid"), solids))
+                .enumerate()
+                .map(|(index, material)| {
+                    json!({
+                        "id":format!("window-{index}"),"name":"Window",
+                        "visual":{"type":"mesh","asset":"mesh/window","material":material}
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(serde_json::from_value(json!({"entities":entities}))?)
+        };
+        let exact = scene(MAX_INDEXED_BLEND_INSTANCES / draws - 1, 2, 1)?;
+        project.validate_entity_assets(0, &exact)?;
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        {
+            assert_eq!(project.indexed_spawn_capacity(&exact, None)?.blend_pairs, 0);
+            assert_eq!(
+                project
+                    .indexed_spawn_cost(&scene(1, 1, 1)?, None)?
+                    .blend_pairs,
+                draws + draws / 2
+            );
+        }
+
+        let overflow = scene(MAX_INDEXED_BLEND_INSTANCES / draws - 1, 3, 0)?;
+        let error = project.validate_entity_assets(0, &overflow).unwrap_err();
+        assert!(
+            error.to_string().contains("indexed blend batch exceeds"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn large_standard_entities_keep_terrain_in_the_streamed_budget() -> Result<()> {
         let entities: Vec<_> = (0..(zeph_rhi::MAX_VERTICES / CUBE_VERTICES + 1))
             .map(|index| {
@@ -700,7 +867,7 @@ mod tests {
             AuthoredBatching::Indexed
         );
         assert_eq!(
-            project.entity_ui_world_vertices(scene, entities)?,
+            project.checked_streamed_vertices(scene, entities)?,
             terrain.vertex_budget()
         );
         session.execute(EditCommand::Undo {})?;

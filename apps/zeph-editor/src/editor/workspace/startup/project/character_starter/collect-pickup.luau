@@ -1,7 +1,7 @@
 --!strict
---@property {"name":"trigger_id","label":"Trigger ID","type":"string","default":""}
+--@property {"name":"trigger_id","label":"Pickup trigger","type":"entity","default":null}
 
-type Settings = { trigger_id: string }
+type Settings = { trigger_id: string? }
 type Gameplay = {
     triggers: {{ trigger: string, phase: string }},
 }

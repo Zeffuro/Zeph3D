@@ -336,6 +336,9 @@ pub(super) trait PreviewTarget {
     fn clear_motion(&mut self) {}
     fn supports_texture_format(&self, format: TextureFormat) -> bool;
     fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>>;
+    fn unload_material_atlas(&mut self, _texture: TextureHandle) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl PreviewTarget for ViewportTarget {
@@ -441,6 +444,10 @@ impl PreviewTarget for ViewportTarget {
 
     fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>> {
         self.viewport.upload_textures(uploads)
+    }
+
+    fn unload_material_atlas(&mut self, texture: TextureHandle) -> Result<()> {
+        self.viewport.unload_texture(texture)
     }
 }
 
@@ -617,6 +624,7 @@ impl<T: PreviewTarget> ScenePreview<T> {
         &mut self,
         settings: Option<PreviewSettings>,
         initial_section_states: bool,
+        scroll: Option<zeph_ui::PreviewScrollState>,
     ) -> Result<()> {
         let menu = self.scene.as_mut().and_then(SceneRenderer::menu_mut);
         if let Some(settings) = settings {
@@ -624,6 +632,7 @@ impl<T: PreviewTarget> ScenePreview<T> {
             let menu = menu.context("scene has no runtime UI")?;
             menu.set_preview_expanded_sections(!initial_section_states);
             menu.set_preview(Some(settings.menu_preview()));
+            menu.set_preview_scroll(scroll.unwrap_or_default());
         } else if let Some(menu) = menu {
             menu.set_preview(None);
         }
@@ -764,6 +773,9 @@ impl<T: PreviewTarget> ScenePreview<T> {
             })?;
             target.upload_textures(&prepared.uploads())
         })?;
+        for atlas in textures.drain_retired_material_atlases() {
+            target.unload_material_atlas(atlas)?;
+        }
         let extent = sample.extent;
         let sprite = project.scenes[index].texture_id();
         let frame = if let Some(motion) = motion {
@@ -793,12 +805,11 @@ impl<T: PreviewTarget> ScenePreview<T> {
                         .and_then(|vectors| vectors.hdr.map(|hdr| (hdr, vectors.continuous)))
                     {
                         Some((TemporalInput::Hdr(hdr), continuous))
-                    } else if frame.visibility.is_some() || frame.lighting.is_some() {
-                        Some((TemporalInput::Clip(&[]), previous_temporal))
+                    } else if let Some(vectors) = &vectors {
+                        Some((TemporalInput::Clip(vectors.vertices), vectors.continuous))
                     } else {
-                        vectors.as_ref().map(|vectors| {
-                            (TemporalInput::Clip(vectors.vertices), vectors.continuous)
-                        })
+                        (frame.visibility.is_some() || frame.lighting.is_some())
+                            .then_some((TemporalInput::Clip(&[]), previous_temporal))
                     };
                     if let Some((input, continuous)) = input
                         && let Some((output, samples)) =

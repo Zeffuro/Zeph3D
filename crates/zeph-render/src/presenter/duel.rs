@@ -196,6 +196,7 @@ impl super::SceneRenderer {
             || self.has_navigation()
             || self.has_duel()
             || self.animation_machines
+            || self.has_bone_trigger_physics()
     }
 
     pub fn has_duel(&self) -> bool {

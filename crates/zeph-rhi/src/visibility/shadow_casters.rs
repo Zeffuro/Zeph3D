@@ -32,6 +32,7 @@ pub struct IndexedShadowCastersTile<'a> {
     pub revision: u64,
     pub instances: &'a [VisibilityInstance],
     pub all_resident: bool,
+    pub source_slots: Option<&'a [u32]>,
     pub group_ranges: Option<&'a VisibilityGroupRanges>,
 }
 
@@ -224,6 +225,7 @@ impl IndexedShadowCasters {
                 &tile.instances
             },
             all_resident: tile.all_resident,
+            source_slots: (!tile.all_resident).then_some(tile.ids.as_slice()),
             group_ranges: tile.groups.as_ref(),
         })
     }
@@ -235,6 +237,7 @@ impl IndexedShadowCasters {
             revision: tile.revision,
             instances: &tile.instances,
             all_resident: false,
+            source_slots: Some(&tile.ids),
             group_ranges: tile.groups.as_ref(),
         })
     }

@@ -7,7 +7,7 @@ use zeph_render::{
     components::{ComponentRecord, ComponentValue, LUAU_SCRIPT_ID, WASM_SCRIPT_ID},
 };
 
-use super::{InspectorEdit, SelectionView, presence_edit};
+use super::{InspectorEdit, SelectionView};
 
 pub(super) fn source(selection: &SelectionView<'_>, component: &str) -> Option<AssetId> {
     if selection.entities.len() != 1 {
@@ -131,11 +131,8 @@ fn header(
 }
 
 pub(super) struct Actions<'a> {
-    pub(super) selection: &'a SelectionView<'a>,
-    pub(super) component: &'static str,
     pub(super) source: Option<&'a AssetId>,
     pub(super) editable: bool,
-    pub(super) removable: bool,
     pub(super) create: bool,
     pub(super) create_conflict: Option<&'static str>,
     pub(super) rust: bool,
@@ -146,6 +143,7 @@ pub(super) fn actions(
     name: &mut String,
     actions: Actions<'_>,
 ) -> Option<InspectorEdit> {
+    let source = actions.source?;
     let response = icon_button(ui, actions.editable, Icon::More, "Script component actions");
     let popup = egui::Popup::from_toggle_button_response(&response);
     let id = popup.get_id();
@@ -162,9 +160,6 @@ pub(super) fn actions(
         .gap(4.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            let Some(source) = actions.source else {
-                return remove(ui, &actions);
-            };
             let labels = creation_labels(actions.rust);
             if actions.create {
                 let creating = ui
@@ -194,7 +189,7 @@ pub(super) fn actions(
                 ui.close();
                 return Some(InspectorEdit::OpenScript(source.clone()));
             }
-            remove(ui, &actions)
+            None
         })
         .and_then(|response| response.inner)
 }
@@ -254,16 +249,6 @@ fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: Icon, label: &str) -> egu
         }
     }
     response
-}
-
-fn remove(ui: &mut egui::Ui, actions: &Actions<'_>) -> Option<InspectorEdit> {
-    ui.add_enabled(actions.removable, egui::Button::new("Remove Component"))
-        .on_disabled_hover_text("An unavailable version uses this component ID.")
-        .clicked()
-        .then(|| {
-            ui.close();
-            InspectorEdit::Apply(presence_edit(actions.selection, actions.component, false))
-        })
 }
 
 pub(super) fn create_edit(name: String, create: bool, rust: bool) -> InspectorEdit {

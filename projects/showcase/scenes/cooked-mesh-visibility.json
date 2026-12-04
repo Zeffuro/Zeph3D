@@ -1,0 +1,7 @@
+{
+  "id": "cooked-mesh-visibility",
+  "title": "Cooked Mesh Visibility",
+  "background": [0.012, 0.019, 0.034],
+  "projection": "isometric",
+  "geometry": { "type": "mesh_visibility", "mesh": "mesh/beacon", "side": 128, "orbit_radians_per_second": 0.18 }
+}

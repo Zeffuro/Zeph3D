@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use zeph_asset::{AssetId, MAX_SCRIPT_SOURCE_BYTES, RuntimeAssetDir, runtime_relative_path};
 
 use super::{
-    import::prepare_parent, jobs::check_regular, runtime_move::lock_runtime_locations, source,
+    import::prepare_parent, jobs::check_regular, runtime_move::lock_asset_updates, source,
 };
 use crate::editor::script_editor::ScriptFile;
 
@@ -245,7 +245,7 @@ impl Prepared {
         if let Some(source) = self.source {
             prepare_parent(root, &self.relative, true)?;
             let assets = root.join("assets");
-            let _registry = lock_runtime_locations(&assets)?;
+            let _registry = lock_asset_updates(&assets)?;
             let dir = RuntimeAssetDir::open(&assets)?;
             let relative = dir.relative_path(&self.file.id)?;
             ensure!(

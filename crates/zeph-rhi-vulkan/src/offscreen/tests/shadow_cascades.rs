@@ -38,6 +38,7 @@ fn native_shadow_cascades_render_both_tiles_across_resize_and_reuse() -> Result<
         lighting: Some(LightingFrame {
             radiance_3d: None,
             environment: None,
+            material_decals: None,
             vertices: &vertices,
             uniforms: LightingUniforms {
                 camera_matrix: identity,
@@ -58,6 +59,7 @@ fn native_shadow_cascades_render_both_tiles_across_resize_and_reuse() -> Result<
                 sky_matrix: Default::default(),
                 environment_irradiance: Default::default(),
                 grade_ranges: Default::default(),
+                screen_edges: Default::default(),
             },
         }),
         project_surfaces: &[],

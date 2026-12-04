@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use anyhow::{Context, Result};
 use eframe::egui;
 use zeph_render::{
@@ -24,6 +26,16 @@ use preview::Probe;
 struct PlacementPoint {
     position: [f32; 3],
     on_ground: bool,
+}
+
+struct PlacedEntity {
+    id: String,
+    name: String,
+}
+
+pub(super) struct ModelPlacementNotice {
+    message: String,
+    until: Instant,
 }
 
 impl Editor {
@@ -74,7 +86,7 @@ impl Editor {
         let target = self
             .editor_camera()
             .map_or([0.0; 3], |camera| camera.target());
-        self.place_asset(asset, target, false)
+        self.place_asset(asset, target, false).map(|_| ())
     }
 
     fn asset_placement_disabled(&self, asset: &DraggedAsset) -> Option<&'static str> {
@@ -146,6 +158,7 @@ impl Editor {
             placement
                 .context("No placement point under the cursor")
                 .and_then(|(point, _)| self.place_asset(&asset, point.position, point.on_ground))
+                .map(|_| ())
         } else {
             Ok(())
         };
@@ -221,7 +234,7 @@ impl Editor {
         asset: &DraggedAsset,
         mut translation: [f32; 3],
         on_ground: bool,
-    ) -> Result<()> {
+    ) -> Result<PlacedEntity> {
         if let Some(reason) = self.asset_placement_disabled(asset) {
             anyhow::bail!("{reason}");
         }
@@ -246,11 +259,16 @@ impl Editor {
             visual: Some(visual(asset)),
             components: Default::default(),
         };
+        let placed = PlacedEntity {
+            id: entity.id.clone(),
+            name: entity.name.clone(),
+        };
         self.apply_edit(if on_ground && asset.kind == BrowserKind::Mesh {
             EditCommand::PlaceMeshOnGround { scene, entity }
         } else {
             EditCommand::CreateEntity { scene, entity }
-        })
+        })?;
+        Ok(placed)
     }
 
     fn xy_sprite_drop_position(

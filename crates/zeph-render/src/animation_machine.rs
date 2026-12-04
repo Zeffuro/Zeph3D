@@ -1,23 +1,36 @@
-use std::{collections::BTreeMap, mem::discriminant};
+use std::{collections::BTreeMap, mem::discriminant, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use zeph_gameplay::{GameplayValue, valid_gameplay_reference};
+use zeph_gameplay::{
+    GameplayValue,
+    properties::{
+        ANIMATION_STATE_FIELD, AnimationInputValue, EntityAnimationProperties, MAX_ANIMATION_INPUTS,
+    },
+    valid_gameplay_name, valid_gameplay_reference,
+};
 use zeph_input::{Action, ActionMap};
 
 mod conditions;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use conditions::AnimationControllerSample;
 use conditions::ConditionFrame;
-pub use conditions::{AnimationControllerSpeed, AnimationSpeedComparison};
+pub use conditions::{
+    AnimationControllerSample, AnimationControllerSpeed, AnimationSpeedComparison,
+};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnimationStateMachine {
     pub initial: String,
     pub states: Vec<AnimationState>,
+    #[serde(
+        default,
+        deserialize_with = "crate::recipe::deserialize_unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub inputs: BTreeMap<String, AnimationInputValue>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transitions: Vec<AnimationTransition>,
 }
@@ -70,6 +83,10 @@ pub enum AnimationCondition {
     Equals {
         variable: String,
         value: GameplayValue,
+    },
+    InputEquals {
+        input: String,
+        value: AnimationInputValue,
     },
     ControllerGrounded {
         grounded: bool,
@@ -136,7 +153,49 @@ impl AnimationStateMachine {
         Ok(())
     }
 
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn validate_spawned(&self) -> Result<()> {
+        ensure!(
+            !self
+                .transitions
+                .iter()
+                .flat_map(AnimationTransition::conditions)
+                .any(|condition| {
+                    matches!(
+                        condition,
+                        AnimationCondition::ControllerGrounded { .. }
+                            | AnimationCondition::ControllerAirborneOutsideStep
+                            | AnimationCondition::ControllerSpeed { .. }
+                    )
+                }),
+            "spawned animation graphs need transitions independent of a character controller"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn uses_spawned_action_input(&self) -> bool {
+        self.transitions
+            .iter()
+            .flat_map(AnimationTransition::conditions)
+            .any(|condition| matches!(condition, AnimationCondition::Pressed { .. }))
+    }
+
     fn validated_indices(&self) -> Result<BTreeMap<&str, usize>> {
+        ensure!(
+            self.inputs.len() <= MAX_ANIMATION_INPUTS,
+            "an animation graph can declare up to {MAX_ANIMATION_INPUTS} script inputs"
+        );
+        for (input, value) in &self.inputs {
+            ensure!(
+                valid_gameplay_name(input.as_bytes()) && input != ANIMATION_STATE_FIELD,
+                "invalid animation input ID {input:?}"
+            );
+            ensure!(
+                value.is_valid(),
+                "invalid default for animation input {input:?}"
+            );
+        }
         let mut indices = BTreeMap::new();
         for (index, state) in self.states.iter().enumerate() {
             ensure!(
@@ -189,6 +248,16 @@ impl AnimationStateMachine {
                         valid_gameplay_reference(variable.as_bytes()) && value.is_valid(),
                         "animation transition has an invalid gameplay operand for {variable:?}"
                     ),
+                    AnimationCondition::InputEquals { input, value } => {
+                        let initial = self.inputs.get(input).with_context(|| {
+                            format!("transition references undeclared animation input {input:?}")
+                        })?;
+                        ensure!(
+                            discriminant(initial) == discriminant(value) && value.is_valid(),
+                            "animation input {input:?} requires a valid {} operand",
+                            initial.type_label()
+                        );
+                    }
                     AnimationCondition::ControllerSpeed {
                         speed,
                         meters_per_second,
@@ -253,12 +322,16 @@ pub(crate) struct AnimationMachineClip {
 pub struct AnimationMachineSnapshot<'a> {
     pub state: &'a str,
     pub seconds: f32,
+    #[serde(skip)]
+    pub clip_progress: f32,
+    #[serde(skip)]
+    pub controller: Option<AnimationControllerSample>,
     pub previous: Option<&'a str>,
     pub blend: f32,
 }
 
 struct State {
-    name: String,
+    name: Arc<str>,
     clip: usize,
     duration: f32,
     looping: bool,
@@ -319,9 +392,13 @@ struct Blend {
 }
 
 pub(crate) struct Animator {
-    states: Vec<State>,
+    states: Arc<[State]>,
+    initial_properties: Option<Arc<EntityAnimationProperties>>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    initial: usize,
     current: Playback,
     blend: Option<Blend>,
+    last_controller: Option<AnimationControllerSample>,
 }
 
 impl Animator {
@@ -344,7 +421,7 @@ impl Animator {
                 state.clip
             );
             states.push(State {
-                name: state.name.clone(),
+                name: Arc::from(state.name.as_str()),
                 clip,
                 duration,
                 looping: state.looping,
@@ -364,29 +441,79 @@ impl Animator {
                     blend_seconds: f64::from(transition.blend_seconds),
                 });
         }
+        let initial = indices[machine.initial.as_str()];
+        let initial_properties =
+            EntityAnimationProperties::new(Arc::clone(&states[initial].name), &machine.inputs);
         Ok(Self {
-            states,
-            current: Playback::new(indices[machine.initial.as_str()]),
+            states: states.into(),
+            initial_properties: Some(Arc::new(initial_properties)),
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            initial,
+            current: Playback::new(initial),
             blend: None,
+            last_controller: None,
         })
     }
 
-    pub(crate) fn step<'v>(
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            states: Arc::clone(&self.states),
+            initial_properties: self.initial_properties.clone(),
+            initial: self.initial,
+            current: Playback::new(self.initial),
+            blend: None,
+            last_controller: None,
+        }
+    }
+
+    pub(crate) fn without_script_properties(mut self) -> Self {
+        self.initial_properties = None;
+        self
+    }
+
+    pub(crate) fn initial_properties(&self) -> Option<&EntityAnimationProperties> {
+        self.initial_properties.as_deref()
+    }
+
+    pub(crate) fn state_name(&self) -> &Arc<str> {
+        &self.states[self.current.state].name
+    }
+
+    pub(crate) fn state_index(&self) -> usize {
+        self.current.state
+    }
+
+    #[cfg(test)]
+    fn step<'v>(
         &mut self,
         dt: f32,
         pressed: impl Fn(Action) -> bool,
         value: impl Fn(&str) -> Option<&'v GameplayValue>,
         controller: Option<AnimationControllerSample>,
     ) {
+        self.step_with_properties(dt, pressed, value, controller, None);
+    }
+
+    pub(crate) fn step_with_properties<'v>(
+        &mut self,
+        dt: f32,
+        pressed: impl Fn(Action) -> bool,
+        value: impl Fn(&str) -> Option<&'v GameplayValue>,
+        controller: Option<AnimationControllerSample>,
+        properties: Option<&EntityAnimationProperties>,
+    ) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        self.last_controller = controller;
         let dt = f64::from(dt);
         let state = &self.states[self.current.state];
         self.current.advance(state, dt);
         let frame = ConditionFrame {
             pressed,
             value,
+            animation: properties.or(self.initial_properties.as_deref()),
             controller,
             finished: self.current.seconds >= f64::from(state.duration),
         };
@@ -441,13 +568,16 @@ impl Animator {
 
     pub(crate) fn snapshot(&self) -> AnimationMachineSnapshot<'_> {
         let state = &self.states[self.current.state];
+        let seconds = self.current.pose(state).seconds;
         AnimationMachineSnapshot {
             state: &state.name,
-            seconds: self.current.pose(state).seconds,
+            seconds,
+            clip_progress: seconds / state.duration,
+            controller: self.last_controller,
             previous: self
                 .blend
                 .as_ref()
-                .map(|blend| self.states[blend.previous.state].name.as_str()),
+                .map(|blend| self.states[blend.previous.state].name.as_ref()),
             blend: self.blend_weight(),
         }
     }

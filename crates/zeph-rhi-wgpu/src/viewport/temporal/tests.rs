@@ -5,9 +5,11 @@ use zeph_rhi::{AlphaMode, Draw, Vertex};
 
 use super::{super::WgpuViewport, *};
 
+mod affine;
 mod hdr;
 mod indexed;
 mod materials;
+mod sprite_outline;
 mod standalone;
 mod terrain;
 
@@ -310,7 +312,7 @@ pub(in crate::viewport) fn display(viewport: &WgpuViewport) -> Result<Vec<u8>> {
     readback(viewport, viewport.display_view(), 4)
 }
 
-fn readback(
+pub(super) fn readback(
     viewport: &WgpuViewport,
     view: &wgpu::TextureView,
     bytes_per_pixel: u32,

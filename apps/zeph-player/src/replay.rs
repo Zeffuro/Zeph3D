@@ -131,14 +131,14 @@ pub(super) fn run(args: &Args, project: &Project, path: &Path) -> Result<Playbac
             "Input replay {}: tick={} position=[{x},{z}]",
             definition.id, ticks
         );
-    } else {
-        ensure!(
-            definition.has_game_components()
-                || definition.has_luau_scripts()
-                || scene.requires_input_tick_simulation(),
-            "missing input actor"
-        );
+    } else if definition.has_game_components()
+        || definition.has_luau_scripts()
+        || scene.requires_input_tick_simulation()
+    {
         println!("Game component replay {}: tick={ticks}", definition.id);
+    } else {
+        ensure!(scene.menu().is_some(), "missing input actor");
+        println!("UI replay {}: tick={ticks}", definition.id);
     }
     if let Some(character) = scene.character_snapshot() {
         println!("Character {}", serde_json::to_string(&character)?);
@@ -276,6 +276,76 @@ impl Replay {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn replay_opens_settings_in_a_ui_only_project() -> Result<()> {
+        let project = Project::read_manifest(
+            br#"{
+                "version":1,"title":"Menu replay","default_scene":"main",
+                "scenes":[{"id":"main","title":"Menu","background":[0,0,0],
+                    "geometry":{"type":"entities","entities":[]},
+                    "runtime_ui":{"document":"ui/menu","font":"texture/canvas-font"}}],
+                "runtime_ui_overrides":{"ui/menu":{"schema_version":3,"startup_layer":"title",
+                    "layers":[{"layer":"title","focus":1},{"layer":"settings","focus":2}],
+                    "nodes":[
+                        {"id":1,"layer":"title","text":"Settings",
+                            "kind":{"type":"button","intent":"open_settings"}},
+                        {"id":2,"layer":"settings","text":"Cancel",
+                            "kind":{"type":"button","intent":"cancel_settings"}}
+                    ]}}
+            }"#
+            .as_slice(),
+        )?;
+        let dir = tempfile::tempdir()?;
+        let physical = dir.path().join("physical.json");
+        let actions = dir.path().join("actions.json");
+        fs::write(
+            &physical,
+            br#"{"ticks":2,"events":[
+                {"tick":0,"event":{"type":"button","device":{"kind":"keyboard","id":0},
+                    "control":{"keyboard":"enter"},"pressed":true}},
+                {"tick":1,"event":{"type":"button","device":{"kind":"keyboard","id":0},
+                    "control":{"keyboard":"enter"},"pressed":false}}
+                ]}"#,
+        )?;
+        let args = Args::parse(
+            [
+                OsString::from("--scene"),
+                OsString::from("main"),
+                OsString::from("--input-replay"),
+                physical.clone().into_os_string(),
+                OsString::from("--record-action-replay"),
+                actions.clone().into_os_string(),
+            ]
+            .into_iter(),
+        )?
+        .unwrap();
+        let playback = run(&args, &project, &physical)?;
+        assert_eq!(playback.ticks, 0);
+        assert!(playback.scene.input_position().is_none());
+        assert_eq!(
+            playback.scene.menu().unwrap().snapshot().layer,
+            zeph_ui::Layer::Settings
+        );
+
+        let recorded_args = Args::parse(
+            [
+                OsString::from("--scene"),
+                OsString::from("main"),
+                OsString::from("--input-replay"),
+                actions.clone().into_os_string(),
+            ]
+            .into_iter(),
+        )?
+        .unwrap();
+        let recorded = run(&recorded_args, &project, &actions)?;
+        assert_eq!(recorded.ticks, playback.ticks);
+        assert_eq!(
+            recorded.scene.menu().unwrap().snapshot().layer,
+            zeph_ui::Layer::Settings
+        );
+        Ok(())
+    }
 
     #[test]
     fn replay_rejects_reordered_and_out_of_range_events() {

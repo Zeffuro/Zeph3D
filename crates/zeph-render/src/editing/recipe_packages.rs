@@ -126,7 +126,7 @@ fn plan(
     }
     let mut pending = PendingEntityAssets::default();
     let entities = || change.prefabs.values().flat_map(|prefab| &prefab.entities);
-    pending.prepare_decals(project, entities().filter_map(Entity::decal_texture))?;
+    pending.prepare_decals(project, entities().flat_map(Entity::decal_textures))?;
     pending.prepare_skins(project, entities().filter_map(Entity::skin_id))?;
     pending.prepare_sprites(project, entities().flat_map(Entity::sprite_texture_ids))?;
     project.validate_prefab_skins(&change.prefabs, &pending)?;
@@ -236,12 +236,23 @@ fn validate_bindings(
     catalog: &RecipeCatalog<'_>,
     resolved: &ResolvedPrefabLibrary,
 ) -> Result<()> {
-    let prefab_refs = package.recipes.values().map(|recipe| &recipe.prefab).chain(
-        package
-            .prefabs
-            .values()
-            .flat_map(|prefab| prefab.instances.iter().map(|instance| &instance.prefab)),
-    );
+    let prefab_refs = package
+        .recipes
+        .values()
+        .map(|recipe| recipe.prefab.as_str())
+        .chain(package.prefabs.values().flat_map(|prefab| {
+            prefab
+                .instances
+                .iter()
+                .map(|instance| instance.prefab.as_str())
+                .chain(
+                    prefab
+                        .entities
+                        .iter()
+                        .flat_map(crate::script_properties::prefab_references)
+                        .map(|(_, id)| id),
+                )
+        }));
     for prefab in prefab_refs {
         for (id, pin) in pins {
             if id != &package.id && pin.prefabs.contains_key(prefab) {
@@ -265,7 +276,9 @@ fn validate_bindings(
         Ok(())
     };
     for prefab in package.prefabs.keys() {
-        for entity in resolved.entities(prefab)? {
+        let entities = resolved.entities(prefab)?;
+        crate::script_properties::validate_prefab_references(entities, catalog.prefabs)?;
+        for entity in entities {
             if let Some(EntityVisual::Mesh { asset, .. } | EntityVisual::Skinned { asset, .. }) =
                 &entity.visual
             {

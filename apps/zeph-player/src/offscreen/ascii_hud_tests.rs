@@ -63,6 +63,7 @@ fn panel(target: &mut Offscreen) -> Result<Vec<u8>> {
     });
     let lighting = Some(LightingFrame {
         radiance_3d: None,
+        material_decals: None,
         vertices: &[],
         environment: None,
         uniforms: LightingUniforms {
@@ -84,6 +85,7 @@ fn panel(target: &mut Offscreen) -> Result<Vec<u8>> {
             sky_matrix: [[0.0; 4]; 4],
             environment_irradiance: [[0.0; 4]; 9],
             grade_ranges: Default::default(),
+            screen_edges: Default::default(),
         },
     });
     target.draw_rgba8(Frame {

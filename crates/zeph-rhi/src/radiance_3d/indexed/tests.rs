@@ -1,4 +1,4 @@
-use crate::{VisibilityLod, radiance_3d::Plan};
+use crate::{VisibilityBasisUpdate, VisibilityLod, radiance_3d::Plan};
 
 use super::*;
 
@@ -89,5 +89,60 @@ fn indexed_radiance_maps_cooked_detail_vertices_and_resident_placements() -> Res
     assert!(find(&revised, other, 4).is_none());
     assert!(find(&revised, moved[1].center_half_size, 4).is_some());
     assert_eq!(find(&revised, first, 4), Some(near));
+    Ok(())
+}
+
+#[test]
+fn shared_basis_radiance_keeps_receivers_with_matching_bounds_distinct() -> Result<()> {
+    let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|position| {
+        VisibilityMaterialVertex {
+            position,
+            color: [1.0; 4],
+            normal_roughness: [1.0, 0.0, 0.0, 1.5],
+            ..Default::default()
+        }
+    });
+    let mesh = VisibilityMesh::new_authored(vertices.to_vec(), vec![0, 1, 2], vec![vec![3]])?;
+    let bounds = [0.0, 0.0, 0.0, 2.0];
+    let instance = VisibilityInstance {
+        center_half_size: bounds,
+        color: [1.0; 4],
+    };
+    let residents = ResidentVisibilityInstances::new_partitioned_authored_groups(
+        vec![vec![instance; 2]],
+        [0, 1],
+    )?;
+    let basis = |sign: f32| {
+        VisibilityBasis::from_columns([[0.0, 2.0 * sign, 0.0], [-sign, 0.0, 0.0], [0.0, 0.0, 0.5]])
+    };
+    let residents = residents.with_rest_basis_updates(&[
+        VisibilityBasisUpdate {
+            slot: 0,
+            bounds,
+            basis: Some(basis(1.0)?),
+        },
+        VisibilityBasisUpdate {
+            slot: 1,
+            bounds,
+            basis: Some(basis(-1.0)?),
+        },
+    ])?;
+    let surface = IndexedSurface {
+        indices: 0..3,
+        alpha: AlphaMode::Opaque,
+        solid: false,
+        mask: None,
+        emissive: None,
+    };
+    let geometry = prepare(&mesh, &residents, &[surface], 0)?;
+    assert_eq!(geometry.triangles.len(), 2);
+    assert_eq!(geometry.receivers.len(), 6);
+    assert_eq!(geometry.receivers[1].key, basis_key(0, 1));
+    assert_eq!(geometry.receivers[4].key, basis_key(1, 1));
+    assert_eq!(geometry.receivers[1].position, [0.0, 2.0, 0.0]);
+    assert_eq!(geometry.receivers[4].position, [0.0, -2.0, 0.0]);
+    assert_eq!(geometry.receivers[1].normal, [0.0, 1.0, 0.0]);
+    assert_eq!(geometry.receivers[4].normal, [0.0, -1.0, 0.0]);
+    assert_eq!(residents.basis_vertex_columns(1)[0][3], 2.0);
     Ok(())
 }

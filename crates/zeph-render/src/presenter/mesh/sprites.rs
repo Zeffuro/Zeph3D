@@ -1,14 +1,16 @@
+#[cfg(any(feature = "luau", feature = "wasm"))]
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec3};
 use zeph_asset::AssetId;
 use zeph_rhi::{SPRITE_OUTLINE, Vertex};
-use zeph_scene::{DrawInstance, Runtime, Visual};
+use zeph_scene::{DrawInstance, EntityId, Runtime, Visual};
 
 use crate::{
     Project, SpriteAnimation, SpriteAnimationFrame,
-    animation_machine::{AnimationMachineClip, AnimationStateMachine},
+    animation_machine::{AnimationMachineClip, AnimationStateMachine, Animator},
     animation_machine_runtime::{self, AnimationMachines, AnimationTarget},
     components::Outline,
     materials::View,
@@ -17,6 +19,18 @@ use crate::{
 
 use super::{EntitySprite, MeshSurfaces, SurfaceKind, SurfaceRange};
 
+#[cfg(all(test, any(feature = "luau", feature = "wasm")))]
+mod tests;
+
+#[cfg(any(feature = "luau", feature = "wasm"))]
+#[derive(Default)]
+pub(super) struct SpawnedSprites {
+    first_instance_slot: Option<usize>,
+    slots: HashMap<EntityId, usize>,
+    free: Vec<usize>,
+}
+
+#[derive(Clone)]
 pub(super) struct SpriteFrames {
     animation: Arc<SpriteAnimation>,
     dimensions: [f32; 2],
@@ -110,7 +124,7 @@ impl EntitySprite {
         }
     }
 
-    pub(in crate::presenter) fn append_quad(
+    fn append_quad(
         &self,
         index: usize,
         instance: &DrawInstance,
@@ -157,9 +171,7 @@ impl MeshSurfaces {
         dimensions: [u32; 2],
         runtime_entity: Option<&str>,
     ) -> Result<Visual> {
-        animation.validate_texture(dimensions)?;
-        let animator = animation_machine_runtime::resolve_sprite(&animation, graph)?;
-        let current = animator.pose().current;
+        let (frames, animator) = Self::prepare_animation(animation, graph, dimensions)?;
         if let Some(entity) = runtime_entity {
             self.sprite_machines.add(
                 AnimationTarget::Sprite(self.sprites.len() as u32),
@@ -167,12 +179,36 @@ impl MeshSurfaces {
                 animator,
             );
         }
+        Ok(self.add_sprite(texture, placement, Some(frames)))
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn register_spawnable_animated_sprite(
+        &mut self,
+        texture: AssetId,
+        placement: SpritePlacement,
+        animation: Arc<SpriteAnimation>,
+        graph: Option<&AnimationStateMachine>,
+        dimensions: [u32; 2],
+    ) -> Result<(Visual, Animator)> {
+        let (frames, animator) = Self::prepare_animation(animation, graph, dimensions)?;
+        let visual = self.add_sprite(texture, placement, Some(frames));
+        Ok((visual, animator))
+    }
+
+    fn prepare_animation(
+        animation: Arc<SpriteAnimation>,
+        graph: Option<&AnimationStateMachine>,
+        dimensions: [u32; 2],
+    ) -> Result<(SpriteFrames, Animator)> {
+        animation.validate_texture(dimensions)?;
+        let animator = animation_machine_runtime::resolve_sprite(&animation, graph)?;
         let frames = SpriteFrames {
             animation,
             dimensions: dimensions.map(|value| value as f32),
-            current,
+            current: animator.pose().current,
         };
-        Ok(self.add_sprite(texture, placement, Some(frames)))
+        Ok((frames, animator))
     }
 
     fn add_sprite(
@@ -181,17 +217,75 @@ impl MeshSurfaces {
         placement: SpritePlacement,
         frames: Option<SpriteFrames>,
     ) -> Visual {
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        assert!(
+            self.spawned_sprites.first_instance_slot.is_none(),
+            "sprite appearances must be registered before spawning"
+        );
         let index = self.sprites.len() as u32;
-        self.sprites.push(EntitySprite {
+        self.sprites.push(Some(EntitySprite {
             texture,
             placement,
             frames,
-        });
+        }));
         Visual::Sprite(index)
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn bind_spawned_sprite(&mut self, template: u32, entity: EntityId) {
+        assert!(
+            !self.spawned_sprites.slots.contains_key(&entity),
+            "spawned sprite has already been bound"
+        );
+        let sprite = self.sprites[template as usize]
+            .as_ref()
+            .expect("spawnable sprite template")
+            .clone();
+        self.spawned_sprites
+            .first_instance_slot
+            .get_or_insert(self.sprites.len());
+        let slot = if let Some(slot) = self.spawned_sprites.free.pop() {
+            self.sprites[slot] = Some(sprite);
+            slot
+        } else {
+            let slot = self.sprites.len();
+            self.sprites.push(Some(sprite));
+            slot
+        };
+        self.spawned_sprites.slots.insert(entity, slot);
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn set_spawned_sprite_pose(
+        &mut self,
+        entity: EntityId,
+        current: AnimationMachineClip,
+    ) {
+        if let Some(&slot) = self.spawned_sprites.slots.get(&entity) {
+            self.set_sprite_pose(slot as u32, current);
+        }
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn retire_spawned_sprite(&mut self, entity: EntityId) {
+        if let Some(slot) = self.spawned_sprites.slots.remove(&entity) {
+            self.sprites[slot] = None;
+            self.spawned_sprites.free.push(slot);
+        }
     }
 
     pub(in crate::presenter) fn take_sprite_machines(&mut self) -> AnimationMachines {
         std::mem::take(&mut self.sprite_machines)
+    }
+
+    pub(in crate::presenter) fn sprite_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
+        let count = self.sprites.len();
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        let count = self.spawned_sprites.first_instance_slot.unwrap_or(count);
+        self.sprites[..count]
+            .iter()
+            .flatten()
+            .flat_map(EntitySprite::texture_ids)
     }
 
     pub(in crate::presenter) fn set_sprite_pose(
@@ -199,9 +293,46 @@ impl MeshSurfaces {
         slot: u32,
         current: AnimationMachineClip,
     ) {
-        if let Some(sprite) = self.sprites[slot as usize].frames.as_mut() {
+        let sprite = self.sprites[slot as usize]
+            .as_mut()
+            .expect("active sprite appearance");
+        if let Some(sprite) = sprite.frames.as_mut() {
             sprite.current = current;
         }
+    }
+
+    pub(in crate::presenter) fn sprite_appearance(
+        &self,
+        slot: usize,
+        entity: EntityId,
+    ) -> Result<(usize, &EntitySprite)> {
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        let slot = self
+            .spawned_sprites
+            .slots
+            .get(&entity)
+            .copied()
+            .unwrap_or(slot);
+        #[cfg(not(any(feature = "luau", feature = "wasm")))]
+        let _ = entity;
+        let appearance = self
+            .sprites
+            .get(slot)
+            .and_then(Option::as_ref)
+            .context("missing entity sprite appearance")?;
+        Ok((slot, appearance))
+    }
+
+    pub(in crate::presenter) fn draw_sprite(
+        &self,
+        slot: usize,
+        instance: &DrawInstance,
+        view: View,
+        runtime: &Runtime,
+        vertices: &mut Vec<Vertex>,
+    ) -> Result<SurfaceRange> {
+        let (slot, appearance) = self.sprite_appearance(slot, instance.entity)?;
+        Ok(appearance.append_quad(slot, instance, view, runtime, vertices))
     }
 
     pub(in crate::presenter) fn append_sprite(
@@ -212,13 +343,8 @@ impl MeshSurfaces {
         runtime: &Runtime,
         vertices: &mut Vec<Vertex>,
     ) -> Result<()> {
-        let sprite = self
-            .sprites
-            .get(index)
-            .context("missing entity sprite appearance")?;
-        self.frame
-            .ranges
-            .push(sprite.append_quad(index, instance, view, runtime, vertices));
+        let range = self.draw_sprite(index, instance, view, runtime, vertices)?;
+        self.frame.ranges.push(range);
         Ok(())
     }
 }

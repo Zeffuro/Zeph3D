@@ -58,11 +58,15 @@ mod native_local_lights_test;
 #[cfg(test)]
 mod native_material_alpha_test;
 #[cfg(test)]
+mod native_material_decals_test;
+#[cfg(test)]
 mod native_material_detail_test;
 #[cfg(test)]
 mod native_msaa_test;
 #[cfg(test)]
 mod native_radiance_2d_test;
+#[cfg(test)]
+mod native_screen_edges_test;
 #[cfg(test)]
 mod native_texture_test;
 
@@ -156,6 +160,7 @@ impl Drop for WgpuRenderer {
     fn drop(&mut self) {
         // Join before the native upscalers drain the queue they share with wgpu.
         let _ = self.texture_uploads.join_worker();
+        self.render.visibility.join_affine_preparation();
         let vulkan_dlss = self.render.native.vulkan_dlss.get_mut().is_some();
         if vulkan_dlss {
             if let Err(error) = self.render.device.poll(wgpu::PollType::wait_indefinitely()) {

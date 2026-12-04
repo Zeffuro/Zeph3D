@@ -117,8 +117,14 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
             playback.scene
         } else {
             let mut scene = args.make_scene(project, index)?;
+            let fixed_pose = scene.has_bone_trigger_physics();
             for step in 0..tick {
-                scene.frame(project, canvas, fixed_time(step))?;
+                let time = fixed_time(step);
+                if fixed_pose {
+                    scene.frame_at_current_pose(project, canvas, time)?;
+                } else {
+                    scene.frame(project, canvas, time)?;
+                }
                 if scene.has_fixed_actor_input() {
                     scene.apply_input(&Default::default())?;
                 }
@@ -128,6 +134,9 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
         scene.prepare_textures_batched(project, &mut textures, |sources| {
             upload_offscreen(&mut output, sources, args.texture_rgba8)
         })?;
+        for atlas in textures.drain_retired_material_atlases() {
+            output.unload_texture(atlas)?;
+        }
         let time = fixed_time(tick);
         let pixels = if let Some(history) = &mut temporal {
             history.invalidate();
@@ -289,24 +298,28 @@ fn timed_lighting_capture(output: &mut Offscreen, frame: Frame<'_>) -> Result<Ve
     println!("HDR GPU timings after {WARMUP} warmup frames and {SAMPLES} measured fixed frames");
     let bloom = frame.lighting.is_some_and(|lighting| lighting.uses_bloom());
     let ao = frame.lighting.is_some_and(|lighting| lighting.uses_ao());
+    let edges = frame
+        .lighting
+        .is_some_and(|lighting| lighting.uses_screen_edges())
+        && times[4].iter().any(|&time| time > 0.0);
+    let surface = match (ao, edges) {
+        (_, false) => "AO geometry",
+        (false, true) => "Screen edge surface",
+        (true, true) => "Shared AO and screen edge surface",
+    };
     let local_shadows = frame
         .lighting
         .is_some_and(|lighting| lighting.uses_local_shadows());
-    for (name, mut series) in [
-        "Shadow",
-        "Shade",
-        "Tone map",
-        "Bloom",
-        "AO geometry",
-        "Local shadow",
-    ]
-    .into_iter()
-    .zip(times)
-    {
-        if (name == "Bloom" && !bloom)
-            || (name == "AO geometry" && !ao)
-            || (name == "Local shadow" && !local_shadows)
-        {
+    let passes = [
+        ("Shadow", true),
+        ("Shade", true),
+        ("Tone map", true),
+        ("Bloom", bloom),
+        (surface, ao || edges),
+        ("Local shadow", local_shadows),
+    ];
+    for ((name, active), mut series) in passes.into_iter().zip(times) {
+        if !active {
             continue;
         }
         series.sort_unstable_by(f64::total_cmp);

@@ -28,7 +28,7 @@ pub use button_appearance::{
     ButtonAppearance, ButtonFills, ButtonFrame, ButtonSounds, MAX_BUTTON_APPEARANCES,
 };
 pub use button_audio::MAX_BUTTON_SOUND_EVENTS;
-pub use choices::{ChoiceRows, ItemRows, MAX_VISIBLE_ITEM_ROWS, Rows};
+pub use choices::{ChoiceRows, ItemRows, MAX_VISIBLE_ITEM_ROWS, Rows, item_matches_filter};
 pub use document::{
     Anchor, Choice, Direction, Document, Flow, Image, ImageAlpha, ImageFit, Intent, Layer,
     LayerConfig, LayerPolicy, Layout, MAX_BUTTON_ACTIONS, MAX_CHOICES, MAX_DOCUMENT_BYTES,
@@ -39,7 +39,7 @@ pub use item_scroll::ItemScrollbar;
 pub use layout::{Item, Rect};
 mod progress;
 pub use progress::{FillDirection, ProgressBar};
-pub use scroll::ScrollPanel;
+pub use scroll::{PreviewScrollDrag, PreviewScrollState, ScrollPanel};
 pub use text_effects::{TextEffects, TextOutline, TextShadow};
 pub use text_entry::{MAX_ENTRY_BYTES, TextEdit, TextMotion, TextView, entry_char, entry_prefix};
 pub use text_format::{TextAlignment, TextFormat};
@@ -237,6 +237,7 @@ impl Ui {
         insets: [f32; 4],
         layer: Layer,
         expand_sections: bool,
+        reveal_focus: bool,
     ) -> Result<()> {
         ensure!(
             self.document.has_layer(layer),
@@ -260,7 +261,7 @@ impl Ui {
             self.focus.clear();
             self.clear_pointers();
             self.reflow();
-            if let Some(id) = self.focus() {
+            if reveal_focus && let Some(id) = self.focus() {
                 self.reveal_focus(id);
             }
         }

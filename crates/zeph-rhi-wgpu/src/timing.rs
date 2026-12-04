@@ -13,9 +13,10 @@ const _: () = assert!(query_bytes(MAX_TIMED_PASSES) <= VIEWPORT_OFFSET);
 pub(crate) struct Timing {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
-    readback: wgpu::Buffer,
+    readback: Option<wgpu::Buffer>,
     ns_per_tick: f64,
     local_atlas_reused: Cell<bool>,
+    hdr_screen_edges: Cell<bool>,
 }
 
 impl Timing {
@@ -30,17 +31,27 @@ impl Timing {
             ty: wgpu::QueryType::Timestamp,
             count: QUERY_COUNT,
         });
+        let direct_map = device
+            .features()
+            .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let resolve_access = if direct_map {
+            wgpu::BufferUsages::MAP_READ
+        } else {
+            wgpu::BufferUsages::COPY_SRC
+        };
         let resolve = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Showcase timestamp resolve"),
             size: QUERY_BYTES,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | resolve_access,
             mapped_at_creation: false,
         });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Showcase timestamp readback"),
-            size: QUERY_BYTES,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        let readback = (!direct_map).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Showcase timestamp readback"),
+                size: QUERY_BYTES,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
         });
         Ok(Self {
             queries,
@@ -48,6 +59,7 @@ impl Timing {
             readback,
             ns_per_tick,
             local_atlas_reused: Cell::new(false),
+            hdr_screen_edges: Cell::new(false),
         })
     }
 
@@ -106,14 +118,24 @@ impl Timing {
 
     pub(crate) fn end_interval(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.write_timestamp(&self.queries, INTERVAL_START + 1);
-        encoder.resolve_query_set(&self.queries, INTERVAL_START..QUERY_COUNT, &self.resolve, 0);
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, query_bytes(1));
+        self.resolve_queries(encoder, INTERVAL_START..QUERY_COUNT, 0);
     }
 
     fn resolve_passes(&self, encoder: &mut wgpu::CommandEncoder, passes: usize) {
-        let queries = (passes * 2) as u32;
-        encoder.resolve_query_set(&self.queries, 0..queries, &self.resolve, 0);
-        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, query_bytes(passes));
+        self.resolve_queries(encoder, 0..(passes * 2) as u32, 0);
+    }
+
+    fn resolve_queries(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        queries: Range<u32>,
+        offset: u64,
+    ) {
+        let bytes = queries.len() as u64 * u64::from(wgpu::QUERY_SIZE);
+        encoder.resolve_query_set(&self.queries, queries, &self.resolve, offset);
+        if let Some(readback) = &self.readback {
+            encoder.copy_buffer_to_buffer(&self.resolve, offset, readback, offset, bytes);
+        }
     }
 
     pub(crate) fn resolve_lighting(
@@ -136,19 +158,7 @@ impl Timing {
     ) {
         if viewport {
             encoder.write_timestamp(&self.queries, INTERVAL_START + 1);
-            encoder.resolve_query_set(
-                &self.queries,
-                INTERVAL_START..QUERY_COUNT,
-                &self.resolve,
-                VIEWPORT_OFFSET,
-            );
-            encoder.copy_buffer_to_buffer(
-                &self.resolve,
-                VIEWPORT_OFFSET,
-                &self.readback,
-                VIEWPORT_OFFSET,
-                query_bytes(1),
-            );
+            self.resolve_queries(encoder, INTERVAL_START..QUERY_COUNT, VIEWPORT_OFFSET);
         }
         self.resolve_lighting(encoder, lighting, gpu_visibility);
     }
@@ -203,6 +213,10 @@ impl Timing {
         self.local_atlas_reused.set(reused);
     }
 
+    pub(crate) fn set_hdr_screen_edges(&self, active: bool) {
+        self.hdr_screen_edges.set(active);
+    }
+
     pub(crate) fn lighting_visibility_index(&self, lighting: LightingFrame<'_>) -> u32 {
         self.lighting_query_indices(lighting)
             .into_iter()
@@ -219,7 +233,7 @@ impl Timing {
             true,
             true,
             lighting.uses_bloom(),
-            lighting.uses_ao(),
+            lighting.uses_ao() || self.hdr_screen_edges.get(),
             lighting.uses_local_shadows() && !self.local_atlas_reused.get(),
         ];
         let mut next = 0;
@@ -272,7 +286,8 @@ impl Timing {
         decode: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         zeph_profile::scope!("wgpu timestamp completion wait");
-        let slice = self.readback.slice(range);
+        let buffer = self.readback.as_ref().unwrap_or(&self.resolve);
+        let slice = buffer.slice(range);
         let (sender, receiver) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
@@ -291,7 +306,7 @@ impl Timing {
             let mapped = slice.get_mapped_range();
             decode(&mapped)
         })();
-        self.readback.unmap();
+        buffer.unmap();
         result
     }
 }

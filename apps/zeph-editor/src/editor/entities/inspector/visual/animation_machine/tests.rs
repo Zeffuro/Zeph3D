@@ -156,12 +156,20 @@ fn animation_state_machine_is_added_through_the_visual_inspector_in_one_edit() -
         );
     };
     let history = editor.session.undo_history().len();
+    assert!(click(&mut editor, "Counter Signal").is_none());
+    draw(&mut editor, Vec::new(), false);
+    let (edit, output) = draw(&mut editor, vec![egui::Event::Text("wide".into())], false);
+    assert!(edit.is_none());
+    assert!(position(&output, "Wide Sweep").is_some());
+    assert!(click(&mut editor, "Wide Sweep").is_none());
+    assert_eq!(read_machine(&editor.session).as_ref(), Some(&machine));
     set_speed(&mut editor, "0.5");
     let Some(InspectorEdit::Apply(edit)) = click(&mut editor, "Apply state machine") else {
         panic!("expected one Inspector edit for changing playback speed");
     };
     editor.apply_edit(edit)?;
     let mut slower = machine.clone();
+    slower.states[0].clip = "Wide Sweep".into();
     slower.states[0].playback_speed = 0.5;
     assert_eq!(read_machine(&editor.session).as_ref(), Some(&slower));
     assert_eq!(editor.session.undo_history().len(), history + 1);
@@ -261,6 +269,22 @@ fn animation_state_machine_is_added_through_the_visual_inspector_in_one_edit() -
     assert!(click(&mut editor, "Apply bindings").is_none());
     assert_eq!(editor.session.undo_history().len(), history);
     assert!(click(&mut editor, "Choose…").is_none());
+    draw(&mut editor, Vec::new(), false);
+    let (edit, output) = draw(&mut editor, vec![egui::Event::Text("sweepx".into())], false);
+    assert!(edit.is_none());
+    assert!(position(&output, "No matching clips").is_some());
+    let (_, output) = draw(
+        &mut editor,
+        vec![egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        false,
+    );
+    assert!(position(&output, "No matching clips").is_none());
     assert!(click(&mut editor, "Wide Sweep").is_none());
     let Some(InspectorEdit::Apply(edit)) = click(&mut editor, "Apply bindings") else {
         panic!("expected one Inspector edit after mapping the shared clip slot");
@@ -543,7 +567,7 @@ fn animation_graph_actions_are_visible_before_fields_and_validate_the_current_dr
     draft.names[0] = "Standby".into();
     draw(&mut draft, Vec::new());
     draw(&mut draft, Vec::new());
-    let Some(Some(saved)) = click(&mut draft, apply) else {
+    let Some(saved) = click(&mut draft, apply) else {
         panic!("valid draft should produce one animation machine edit");
     };
     assert_eq!(saved.initial, "Standby");
@@ -636,7 +660,7 @@ fn animation_state_machine_inspector_keeps_controller_conditions_without_a_contr
                 events,
                 ..Default::default()
             },
-            |ui| options.show(ui, transition),
+            |ui| options.show(ui, transition, false, &BTreeMap::new()),
         )
     };
     let click = |transition: &mut AnimationTransition, options: &ConditionOptions<'_>, label| {

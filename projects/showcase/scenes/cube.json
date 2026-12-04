@@ -1,0 +1,6 @@
+{
+  "id": "cube",
+  "title": "Depth-Tested Cube",
+  "background": [0.009, 0.014, 0.027],
+  "geometry": { "type": "cube", "spin_radians_per_second": 0.72 }
+}

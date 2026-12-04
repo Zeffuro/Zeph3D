@@ -1,0 +1,18 @@
+{
+  "id": "radiance-cascades-3d",
+  "title": "3D Radiance Cascades",
+  "background": [0.010, 0.017, 0.032],
+  "projection": "isometric",
+  "geometry": {
+    "type": "hdr_lighting",
+    "asset": "mesh/beacon",
+    "exposure_ev": -0.75,
+    "environment": "studio",
+    "sun_intensity": 0.0,
+    "swatch_emission": [5.0, 0.40],
+    "radiance_cascades": { "rays_per_receiver": 256 },
+    "boxes": [
+      { "min": [-0.91, -1.04, -0.19], "max": [-0.82, 0.1, 1.24], "color": [0.15, 0.21, 0.30] }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "id": "radiance-cascades-indexed",
+  "title": "3D Radiance Indexed",
+  "background": [0.010, 0.017, 0.032],
+  "projection": "perspective",
+  "alpha_to_coverage": true,
+  "hdr": {
+    "exposure_ev": 0.25,
+    "environment": "studio",
+    "sun_intensity": 0.0,
+    "radiance_cascades": {}
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/radiance-indexed-lantern",
+    "side": 2, "cooked_materials": true, "lods": true, "orbit_radians_per_second": 0.18
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "id": "runtime-ui-text",
+  "title": "Runtime UI Text Entry",
+  "background": [0.012, 0.021, 0.033],
+  "projection": "isometric",
+  "runtime_ui": { "document": "ui/text-entry", "font": "texture/canvas-font" },
+  "geometry": { "type": "input_workshop" }
+}

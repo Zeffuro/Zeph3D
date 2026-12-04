@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use eframe::egui;
 use zeph_render::{GameplayNumber, GameplayValue, editing::EditCommand};
 
-use super::value_field;
-use crate::editor::Editor;
+use super::value_field_with_assets;
+use crate::editor::{Editor, assets::AssetBrowser};
 
 #[derive(Clone)]
 struct Drafts {
@@ -54,7 +54,7 @@ impl Editor {
             ui.weak("Stop Play to edit initial values.");
         }
         let edit = ui
-            .add_enabled_ui(editable, |ui| drafts.show(ui, variables))
+            .add_enabled_ui(editable, |ui| drafts.show(ui, variables, &self.assets))
             .inner;
         if let Some(edit) = edit {
             let adding = matches!(edit, Edit::Add);
@@ -106,6 +106,7 @@ impl Drafts {
         &mut self,
         ui: &mut egui::Ui,
         variables: &BTreeMap<String, GameplayValue>,
+        assets: &AssetBrowser,
     ) -> Option<Edit> {
         let width = ui.available_width();
         let label_width = (width * 0.39).clamp(72.0, 170.0);
@@ -127,7 +128,7 @@ impl Drafts {
             let label = egui::Label::new(egui::RichText::new(name).monospace()).truncate();
             ui.push_id(name, |ui| {
                 row(ui, wide, label_width, label, |ui| {
-                    value_field(ui, &mut value);
+                    value_field_with_assets(ui, &mut value, Some(assets));
                     if ui
                         .add_enabled(&value != initial, egui::Button::new("Apply"))
                         .clicked()
@@ -175,7 +176,8 @@ impl Drafts {
                 })
                 .response
                 .on_hover_text("New variable type");
-            value_field(ui, &mut self.initial).on_hover_text("New variable's initial value");
+            value_field_with_assets(ui, &mut self.initial, Some(assets))
+                .on_hover_text("New variable's initial value");
             let mut add = ui.add_enabled(can_add, egui::Button::new("Add variable"));
             if duplicate {
                 add = add.on_disabled_hover_text("This variable already exists");

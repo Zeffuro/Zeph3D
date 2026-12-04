@@ -1,0 +1,28 @@
+{
+  "id": "skin-playback-workshop",
+  "title": "Skin Playback Workshop",
+  "background": [0.010, 0.020, 0.036],
+  "hdr": { "exposure_ev": -0.3, "sun_intensity": 2.4, "shadow_cascades": {} },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "deck", "name": "Workshop deck", "transform": { "translation": [0, -0.98, 0], "scale": [2.4, 0.12, 1.4] }, "visual": { "type": "cube" } },
+      { "id": "mount", "name": "Arm mount", "transform": { "translation": [-1.12, 0, 0], "rotation_degrees": [0, 12, 0] } },
+      { "id": "slow-arm", "name": "Slow signal arm", "parent": "mount", "transform": { "scale": [0.76, 0.76, 0.76] },
+        "visual": { "type": "skinned", "asset": "anim/textured-signal-arm", "playback": { "clip": 0, "speed": 0.55 },
+          "markers": [
+            { "clip": 0, "time_ms": 220, "name": "slow_signal", "burst": { "joint": 4, "count": 24, "lifetime_ticks": 44, "speed": 1.65, "size": 0.15, "color": [0.10, 0.72, 1, 0.95] } },
+            { "clip": 1, "time_ms": 50, "name": "alternate_signal" }
+          ] } },
+      { "id": "blend-arm", "name": "Blended signal arm", "transform": { "translation": [1.01, 0, 0], "scale": [0.76, 0.76, 0.76] },
+        "visual": { "type": "skinned", "asset": "anim/textured-signal-arm", "playback": { "clip": 1, "blend_to": 0, "blend_weight": 0.30 },
+          "markers": [
+            { "clip": 1, "time_ms": 300, "name": "blend_signal", "burst": { "joint": 4, "count": 18, "lifetime_ticks": 38, "speed": 1.4, "size": 0.17, "color": [1, 0.42, 0.09, 0.95] } },
+            { "clip": 0, "time_ms": 100, "name": "blend_target_only" }
+          ] } },
+      { "id": "robot", "name": "Stride robot", "transform": { "translation": [0.05, -0.86, 0.85], "scale": [0.72, 0.72, 0.72] },
+        "visual": { "type": "skinned", "asset": "anim/root-stride", "playback": { "clip": 0, "speed": 0 },
+          "markers": [{ "clip": 0, "time_ms": 200, "name": "frozen_signal" }] } }
+    ]
+  }
+}

@@ -101,6 +101,38 @@ fn imported_material_metadata_survives_roundtrip_and_rejects_bad_bindings() -> R
     );
     assert_eq!(Mesh::decode(&asset)?, mesh);
 
+    let mut emitting = imported();
+    emitting.materials[0].emissive = [0.0, 4.5, 16.25];
+    emitting.materials[0].emissive_texture = Some(color_id.clone());
+    let emitting = decode_mesh()?.with_materials(emitting)?;
+    assert_eq!(emitting.schema_version(), mesh.schema_version());
+    let bytes = encode(
+        &id,
+        AssetKind::Mesh,
+        emitting.schema_version(),
+        &[],
+        &emitting.encode_payload(),
+    )?;
+    assert_eq!(Mesh::decode(&Asset::decode(&bytes)?)?, emitting);
+
+    for invalid in [-0.125, f32::NAN, f32::INFINITY] {
+        let mut malformed = imported();
+        malformed.materials[0].emissive[1] = invalid;
+        assert!(
+            decode_mesh()?
+                .with_materials(malformed)
+                .unwrap_err()
+                .to_string()
+                .contains("emissive factor")
+        );
+    }
+    let mut overbright_base = imported();
+    overbright_base.materials[0].base_color[1] = 4.5;
+    assert!(decode_mesh()?.with_materials(overbright_base).is_err());
+    let mut invalid_occlusion = imported();
+    invalid_occlusion.materials[0].occlusion_strength = 4.5;
+    assert!(decode_mesh()?.with_materials(invalid_occlusion).is_err());
+
     let sampler = ImportedSampler {
         wrap_u: ImportedWrap::Repeat,
         wrap_v: ImportedWrap::MirrorRepeat,

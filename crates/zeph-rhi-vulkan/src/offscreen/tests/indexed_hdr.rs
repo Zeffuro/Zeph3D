@@ -79,6 +79,7 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
         grade_ranges: Default::default(),
+        screen_edges: Default::default(),
     };
     let extent = Extent {
         width: 120,
@@ -142,6 +143,7 @@ fn native_indexed_hdr_preserves_cutouts_and_casts_outside_the_camera() -> Result
             lighting: Some(LightingFrame {
                 radiance_3d: None,
                 environment: None,
+                material_decals: None,
                 vertices: &[],
                 uniforms,
             }),

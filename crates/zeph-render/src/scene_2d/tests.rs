@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::{Geometry, Project, SceneRenderer};
 
-const SHOWCASE: &str = include_str!("../../../../projects/showcase/project.json");
+const SPRITE_TILES: &str = include_str!("../../../../projects/showcase/scenes/sprite-tiles.json");
 const SHOWCASE_EXTENT: Extent = Extent {
     width: 960,
     height: 600,
@@ -58,14 +58,11 @@ fn manifest_rejects_bad_atlas_or_scene_data() {
             "exceeds the",
         ),
     ] {
-        let mut manifest: Value = serde_json::from_str(SHOWCASE).unwrap();
-        let scene = manifest["scenes"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|scene| scene["id"] == "sprite-tiles")
-            .unwrap();
+        let mut scene: Value = serde_json::from_str(SPRITE_TILES).unwrap();
         *scene["geometry"].pointer_mut(field).unwrap() = invalid;
+        let manifest = json!({
+            "version": 1, "title": "Sprite tiles", "default_scene": "sprite-tiles", "scenes": [scene],
+        });
         let bytes = serde_json::to_vec(&manifest).unwrap();
         let error = Project::read_manifest(bytes.as_slice()).unwrap_err();
         let details = format!("{error:#}");
@@ -78,7 +75,7 @@ fn manifest_rejects_bad_atlas_or_scene_data() {
 
 #[test]
 fn manifest_atlas_size_must_match_cooked_texture() -> Result<()> {
-    let project = Project::read_manifest(SHOWCASE.as_bytes())?;
+    let project = crate::read_showcase_manifest()?;
     let index = project.scene_index(Some("sprite-tiles"))?;
     let Geometry::SpriteTiles(definition) = &project.scenes[index].geometry else {
         unreachable!()

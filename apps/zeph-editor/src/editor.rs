@@ -150,6 +150,7 @@ pub(super) struct Editor {
     fog_draft: lighting::Draft<Option<FogSettings>>,
     height_fog_draft: lighting::Draft<Option<HeightFogSettings>>,
     bloom_draft: lighting::Draft<Option<BloomSettings>>,
+    screen_edge_draft: lighting::Draft<zeph_render::ScreenEdgeSettings>,
     grade_draft: lighting::Draft<Option<GradeSettings>>,
     ao_draft: lighting::Draft<Option<AmbientOcclusionSettings>>,
     lighting_preview: Option<LightingView>,
@@ -290,6 +291,7 @@ impl Editor {
             fog_draft: lighting::Draft::default(),
             height_fog_draft: lighting::Draft::default(),
             bloom_draft: lighting::Draft::default(),
+            screen_edge_draft: lighting::Draft::default(),
             grade_draft: lighting::Draft::default(),
             ao_draft: lighting::Draft::default(),
             lighting_preview: None,
@@ -647,6 +649,7 @@ impl Editor {
             .then(|| (self.profiler.next_id(), std::time::Instant::now()));
         let ui_preview = self.runtime_ui_preview();
         let ui_section_defaults = self.ui_preview_section_defaults();
+        let ui_scroll = self.ui_preview_scroll().cloned();
         let ui_text = self
             .ui_preview_text()
             .map(|(id, text)| (id, text.to_owned()));
@@ -696,6 +699,9 @@ impl Editor {
             let project = self.session.project();
             if let Some(session) = &mut self.play.session {
                 session.renderer.set_collider_debug(self.collider_view);
+                session
+                    .renderer
+                    .capture_viewport_projection(capture_projection);
                 return preview.render_play(
                     project,
                     session.scene,
@@ -744,7 +750,7 @@ impl Editor {
             {
                 preview.set_lighting_view(view)?;
             }
-            preview.set_ui_preview(ui_preview, ui_section_defaults)?;
+            preview.set_ui_preview(ui_preview, ui_section_defaults, ui_scroll)?;
             preview.set_collider_view(self.collider_view);
             if let Some(renderer) = preview.scene_renderer_mut() {
                 renderer
@@ -853,14 +859,15 @@ impl Editor {
         if self.session.has_active_transaction() {
             ui.colored_label(theme::editing(ui), "Editing");
         }
-        match self.play.mode() {
-            play::Mode::Playing => {
-                ui.colored_label(theme::play(ui), "Playing");
-            }
-            play::Mode::Paused => {
-                ui.colored_label(theme::play(ui), "Play paused");
-            }
-            play::Mode::Editing => {}
+        if let Some(play) = &self.play.session {
+            let scene = &self.session.project().scenes[play.scene];
+            let label = if self.play.mode() == play::Mode::Paused {
+                format!("Paused in {}", scene.title)
+            } else {
+                format!("Playing {}", scene.title)
+            };
+            ui.add(egui::Label::new(RichText::new(&label).color(theme::play(ui))).truncate())
+                .on_hover_text(label);
         }
         if viewport_focused || self.navigation.focused(ui.ctx()) {
             ui.colored_label(theme::accent(ui), "Focused viewport");
@@ -919,6 +926,7 @@ impl Editor {
                 HierarchyOptions {
                     create_ui_document,
                     script_drop_root,
+                    ..Default::default()
                 },
             );
             if matches!(

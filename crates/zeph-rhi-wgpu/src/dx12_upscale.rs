@@ -1,4 +1,8 @@
-use std::{ffi::c_void, ptr::NonNull, time::Instant};
+use std::{
+    ffi::c_void,
+    ptr::{NonNull, null_mut},
+    time::Instant,
+};
 
 use anyhow::{Context, Result, ensure};
 use windows::core::Interface;
@@ -13,6 +17,15 @@ type OpenFsr = unsafe extern "C" fn(*const u16, *mut c_void, *mut c_void) -> *mu
 type OpenXess = unsafe extern "C" fn(*const u16, *mut c_void, *mut c_void, u32, u32) -> *mut c_void;
 type Resize = unsafe extern "C" fn(*mut c_void, u32, u32, &mut u32, &mut u32, &mut i32) -> bool;
 type Dispatch = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut c_void,
+    &Frame,
+) -> bool;
+type DispatchResponse = unsafe extern "C" fn(
+    *mut c_void,
     *mut c_void,
     *mut c_void,
     *mut c_void,
@@ -79,12 +92,13 @@ struct Native {
     session: NonNull<c_void>,
     resize: Resize,
     dispatch: Dispatch,
+    dispatch_response: Option<DispatchResponse>,
     close: Close,
     _library: Library,
 }
 
 impl Native {
-    fn new(render: &RenderDevice, provider: Provider) -> Result<Self> {
+    fn new(render: &RenderDevice, provider: Provider, allow_response: bool) -> Result<Self> {
         let device = unsafe { render.device.as_hal::<wgpu::hal::api::Dx12>() }
             .context("native upscaling requires wgpu Direct3D 12")?;
         let mut directory = std::env::current_exe().context("locate the player executable")?;
@@ -108,6 +122,11 @@ impl Native {
         );
         let library = Library::open(&directory.join(bridge))?;
         macro_rules! function {
+            ($name:expr, $signature:ty, optional) => {{
+                library.address($name).ok().map(|address| unsafe {
+                    std::mem::transmute::<*mut c_void, $signature>(address)
+                })
+            }};
             ($name:expr, $signature:ty) => {{
                 let address = library.address($name)?;
                 unsafe { std::mem::transmute::<*mut c_void, $signature>(address) }
@@ -141,6 +160,7 @@ impl Native {
         let loader = dlss::native::wide(&loader);
         let device_ptr = device.raw_device().as_raw();
         let queue_ptr = device.raw_queue().as_raw();
+        let mut dispatch_response = None;
         let session = match provider {
             Provider::Fsr => {
                 let open = function!(c"zeph_fsr_open", OpenFsr);
@@ -151,7 +171,7 @@ impl Native {
                 requested_percent,
             } => {
                 let open = function!(c"zeph_xess_open", OpenXess);
-                unsafe {
+                let open_session = |open: OpenXess| unsafe {
                     open(
                         loader.as_ptr(),
                         device_ptr,
@@ -159,6 +179,22 @@ impl Native {
                         mode.bridge_mode(),
                         u32::from(requested_percent.unwrap_or(0)),
                     )
+                };
+                let mut session = null_mut();
+                if allow_response
+                    && let Some(open) = function!(c"zeph_xess_open_responsive", OpenXess, optional)
+                    && let Some(dispatch) =
+                        function!(c"zeph_xess_dispatch_responsive", DispatchResponse, optional)
+                {
+                    session = open_session(open);
+                    if !session.is_null() {
+                        dispatch_response = Some(dispatch);
+                    }
+                }
+                if session.is_null() {
+                    open_session(open)
+                } else {
+                    session
                 }
             }
         };
@@ -168,6 +204,7 @@ impl Native {
             session,
             resize,
             dispatch,
+            dispatch_response,
             close,
             _library: library,
         })
@@ -211,21 +248,41 @@ pub(crate) struct Dx12Upscaler {
     convert: wgpu::RenderPipeline,
     output: Extent,
     buffers: Option<(Buffers, usize)>,
+    active_mask: Option<wgpu::Texture>,
+    zero_mask: Option<wgpu::Texture>,
+    zero_response: bool,
     evaluations: u32,
     previous: Option<Instant>,
 }
 
 impl Dx12Upscaler {
     pub(crate) fn new(render: &RenderDevice, output: Extent, provider: Provider) -> Result<Self> {
-        let mut native = Native::new(render, provider)?;
-        let buffers = native.configure(render, output)?;
+        let mut native = Native::new(render, provider, true)?;
+        let buffers = match native.configure(render, output) {
+            Err(error) if native.dispatch_response.is_some() => {
+                eprintln!("XeSS responsive initialization failed: {error:#}");
+                drop(native);
+                native = Native::new(render, provider, false)?;
+                native.configure(render, output)?
+            }
+            result => result?,
+        };
         Self::report_extent(provider, buffers.0.input, output);
+        let zero_response = native.dispatch_response.is_some()
+            && std::env::var_os("ZEPH_LOCAL_DECAL_RESPONSE_ZERO").is_some_and(|value| value == "1");
+        if native.dispatch_response.is_some() {
+            let mode = if zero_response { "zero" } else { "selective" };
+            eprintln!("Decal response mode: {mode}");
+        }
         Ok(Self {
             provider,
             native,
             convert: dlss::convert_pipeline(&render.device),
             output,
             buffers: Some(buffers),
+            active_mask: None,
+            zero_mask: None,
+            zero_response,
             evaluations: 0,
             previous: None,
         })
@@ -238,6 +295,8 @@ impl Dx12Upscaler {
             self.previous = None;
             self.buffers = match self.native.configure(render, output) {
                 Ok(buffers) => {
+                    self.active_mask = None;
+                    self.zero_mask = None;
                     Self::report_extent(self.provider, buffers.0.input, output);
                     Some(buffers)
                 }
@@ -298,18 +357,47 @@ impl Dx12Upscaler {
             .buffers
             .as_mut()
             .context("missing native upscaling resources")?;
+        let active_mask = inputs
+            .decal_response
+            .filter(|_| self.native.dispatch_response.is_some());
+        if active_mask.is_none()
+            && self.native.dispatch_response.is_some()
+            && self.zero_mask.is_none()
+        {
+            self.zero_mask = Some(zero_mask(&render.device, encoder, buffers.input));
+        }
+        let mask = active_mask.or(self.zero_mask.as_ref());
+        if let Some(mask) = mask {
+            encoder.transition_resources(
+                std::iter::empty(),
+                std::iter::once(wgpu::TextureTransition {
+                    texture: mask,
+                    state: wgpu::TextureUses::RESOURCE,
+                    selector: None,
+                }),
+            );
+        }
         buffers.prepare(&render.device, encoder, &self.convert, &inputs);
         let ready = std::mem::replace(
             encoder,
             render.device.create_command_encoder(&Default::default()),
         );
         render.queue.submit([ready.finish()]);
+        // The wgpu submission follows prior native use of the retained mask.
+        if let Some(mask) = active_mask
+            && self.active_mask.as_ref() != Some(mask)
+            && let Some(previous) = self.active_mask.replace(mask.clone())
+        {
+            render.queue.on_submitted_work_done(move || drop(previous));
+        }
 
         // The shared Direct3D 12 queue orders the dispatch between wgpu submissions.
         let [color, depth, motion, output] =
             buffers.textures(inputs.color).map(dlss::dx12_resource);
         let textures = [color?, depth?, motion?, output?];
         let [color, depth, motion, output] = textures.each_ref().map(Interface::as_raw);
+        let response = mask.map(dlss::dx12_resource).transpose()?;
+        let response = response.as_ref().map_or_else(null_mut, Interface::as_raw);
         let now = Instant::now();
         let previous = self.previous.replace(now);
         let frame = Frame {
@@ -321,23 +409,53 @@ impl Dx12Upscaler {
                 .clamp(0.01, 1000.0),
             reset: inputs.camera.reset | u32::from(previous.is_none()),
         };
-        ensure!(
-            unsafe {
-                (self.native.dispatch)(
-                    self.native.session.as_ptr(),
-                    color,
-                    depth,
-                    motion,
-                    output,
-                    &frame,
-                )
-            },
-            "evaluate {} frame",
-            self.provider.label()
-        );
+        let session = self.native.session.as_ptr();
+        let evaluated = unsafe {
+            if let Some(dispatch) = self.native.dispatch_response {
+                dispatch(session, color, depth, motion, output, response, &frame)
+            } else {
+                (self.native.dispatch)(session, color, depth, motion, output, &frame)
+            }
+        };
+        ensure!(evaluated, "evaluate {} frame", self.provider.label());
         self.evaluations = self.evaluations.wrapping_add(1);
         Ok(buffers.hdr.create_view(&Default::default()))
     }
+}
+
+fn zero_mask(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    input: Extent,
+) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("XeSS zero responsive mask"),
+        size: wgpu::Extent3d {
+            width: input.width,
+            height: input.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    }));
+    texture
 }
 
 fn halton(mut index: usize, base: usize) -> f32 {
@@ -352,6 +470,24 @@ fn halton(mut index: usize, base: usize) -> f32 {
 }
 
 impl RenderDevice {
+    pub(crate) fn supports_decal_response(&self) -> bool {
+        self.native
+            .dx12_upscaler
+            .borrow()
+            .as_ref()
+            .is_some_and(|upscaler| {
+                upscaler.native.dispatch_response.is_some() && upscaler.buffers.is_some()
+            })
+    }
+
+    pub(crate) fn decal_response_uses_zero(&self) -> bool {
+        self.native
+            .dx12_upscaler
+            .borrow()
+            .as_ref()
+            .is_some_and(|upscaler| upscaler.zero_response)
+    }
+
     pub(crate) fn upscale_input(&self) -> Option<Extent> {
         if let Some(dlss) = self.native.vulkan_dlss.borrow().as_ref() {
             return Some(dlss.input());

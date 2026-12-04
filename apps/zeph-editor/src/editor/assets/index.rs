@@ -15,7 +15,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use zeph_asset::{
-    Asset, AssetId, ContentHash, Dependency, DependencyKind, RuntimeAssetDir, read_file,
+    Asset, AssetId, ContentHash, Dependency, DependencyKind, RuntimeAssetDir, Texture,
+    is_shared_gltf_texture_id, read_file,
 };
 use zeph_render::script_properties::ScriptAssetKind;
 
@@ -47,6 +48,8 @@ pub(super) struct Index {
     pub shaders: Arc<[AssetId]>,
     pub environments: Arc<[AssetId]>,
     pub textures: Arc<[AssetId]>,
+    pub decal_textures: Arc<[AssetId]>,
+    pub decal_data_textures: Arc<[AssetId]>,
     pub fonts: Arc<[AssetId]>,
     audio: Arc<[AssetId]>,
     pub problems: Vec<usize>,
@@ -100,6 +103,7 @@ pub(super) struct IndexedFile {
     pub error: Option<String>,
     pub searchable: String,
     pub stamp: Stamp,
+    decal_texture_srgb: Option<bool>,
     gltf_paths: Vec<(source::GltfInput, PathBuf)>,
 }
 
@@ -537,6 +541,7 @@ pub(super) fn scan(
                         hash: None,
                         dependencies: Vec::new(),
                         gltf_paths: Vec::new(),
+                        decal_texture_srgb: None,
                         error: None,
                         searchable: String::new(),
                     };
@@ -613,6 +618,8 @@ impl Index {
         let mut shaders = Vec::new();
         let mut environments = Vec::new();
         let mut textures = Vec::new();
+        let mut decal_textures = Vec::new();
+        let mut decal_data_textures = Vec::new();
         let mut fonts = Vec::new();
         let mut audio = Vec::new();
         for (row, file) in self.files.iter().enumerate() {
@@ -651,6 +658,11 @@ impl Index {
                         }
                         if file.kind == BrowserKind::Texture && id.as_str().starts_with("texture/") {
                             textures.push(id.clone());
+                            match file.decal_texture_srgb {
+                                Some(true) => decal_textures.push(id.clone()),
+                                Some(false) => decal_data_textures.push(id.clone()),
+                                None => {}
+                            }
                         }
                         if file.kind == BrowserKind::Font && id.as_str().starts_with("font/") {
                             fonts.push(id.clone());
@@ -686,6 +698,10 @@ impl Index {
         self.environments = environments.into();
         textures.sort_unstable();
         self.textures = textures.into();
+        decal_textures.sort_unstable();
+        self.decal_textures = decal_textures.into();
+        decal_data_textures.sort_unstable();
+        self.decal_data_textures = decal_data_textures.into();
         fonts.sort_unstable();
         self.fonts = fonts.into();
         audio.sort_unstable();
@@ -760,6 +776,12 @@ fn read_indexed(
             file.id = Some(asset.id.clone());
             file.kind = asset.kind.into();
             file.hash = Some(asset.hash);
+            if file.kind == BrowserKind::Texture
+                && asset.id.as_str().starts_with("texture/")
+                && !is_shared_gltf_texture_id(&asset.id)
+            {
+                file.decal_texture_srgb = Texture::asset_srgb(&asset).ok();
+            }
             file.dependencies = asset.dependencies;
         } else {
             file.id = Some(identity.expect("runtime identity")?);
@@ -868,7 +890,8 @@ fn retained_estimate(file: &IndexedFile) -> usize {
                     | BrowserKind::Animation
                     | BrowserKind::Script
                     | BrowserKind::Audio
-            ) {
+            ) || file.decal_texture_srgb.is_some()
+            {
                 bytes + size_of::<AssetId>() + id.as_str().len()
             } else {
                 bytes

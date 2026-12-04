@@ -1,0 +1,44 @@
+{
+  "id": "projected-decals",
+  "title": "Projected Decals",
+  "background": [0.010, 0.020, 0.035],
+  "projection": "isometric",
+  "hdr": { "exposure_ev": -0.5, "sun_intensity": 2.4 },
+  "geometry": {
+    "type": "entities",
+    "terrain": {
+      "origin": [-2.4, -0.80, -1.60], "cell_size": 0.80, "width": 7, "depth": 5,
+      "low_color": [0.17, 0.22, 0.28], "high_color": [0.31, 0.38, 0.43],
+      "heights": [
+        0.00, 0.00, 0.02, 0.06, 0.12, 0.11, 0.11,
+        0.00, 0.00, 0.03, 0.12, 0.18, 0.17, 0.13,
+        0.00, 0.00, 0.02, 0.13, 0.25, 0.21, 0.13,
+        0.00, 0.00, 0.02, 0.10, 0.29, 0.20, 0.13,
+        0.00, 0.00, 0.01, 0.06, 0.19, 0.15, 0.09
+      ]
+    },
+    "entities": [
+      { "id": "wall", "name": "Bulkhead receiver", "visual": { "type": "cube" },
+        "transform": { "translation": [-1.0, -0.05, -0.66], "scale": [0.88, 0.69, 0.22] } },
+      { "id": "panel", "name": "Curved enamel receiver", "visual": { "type": "mesh", "asset": "mesh/lod-panel" },
+        "transform": { "translation": [1.12, -0.02, -0.70], "scale": [0.61, 0.61, 0.61] } },
+      { "id": "occluder", "name": "Foreground depth occluder", "visual": { "type": "cube" },
+        "transform": { "translation": [0.21, -0.35, 0.88], "scale": [0.16, 0.38, 0.17] } },
+      {
+        "id": "wall-stencil", "name": "Clipped bulkhead stencil",
+        "transform": { "translation": [-0.66, 0.05, -0.44], "rotation_degrees": [0, 0, -11], "scale": [0.70, 0.55, 0.23] },
+        "components": [{ "type": "zeph/projected-decal", "version": 1, "fields": { "texture": "texture/landing-stencil" } }]
+      },
+      {
+        "id": "ramp-stencil", "name": "Terrain landing marker",
+        "transform": { "translation": [0.44, -0.62, 0.71], "rotation_degrees": [-90, 0, 12], "scale": [0.82, 0.72, 0.27] },
+        "components": [{ "type": "zeph/projected-decal", "version": 1, "fields": { "texture": "texture/landing-stencil", "opacity": 0.94 } }]
+      },
+      {
+        "id": "panel-stencil", "name": "Curved panel stencil",
+        "transform": { "translation": [1.12, -0.02, -0.66], "scale": [0.43, 0.39, 0.18] },
+        "components": [{ "type": "zeph/projected-decal", "version": 1, "fields": { "texture": "texture/landing-stencil", "opacity": 0.78 } }]
+      }
+    ]
+  }
+}

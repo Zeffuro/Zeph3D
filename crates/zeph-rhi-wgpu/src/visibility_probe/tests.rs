@@ -5,6 +5,7 @@ use zeph_rhi::{
 };
 
 mod coverage;
+mod indexed_basis;
 mod indexed_blend;
 mod indexed_hdr;
 mod material;

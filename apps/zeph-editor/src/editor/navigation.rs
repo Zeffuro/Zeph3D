@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
-use eframe::egui::{self, Event, Key, PointerButton, Pos2, Vec2};
+use eframe::egui::{self, Event, Key, PointerButton, Pos2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeph_render::{EditorAxisView, EditorCamera, EditorProjection};
@@ -11,7 +11,7 @@ use crate::preview::SIZE;
 
 pub(super) mod axis_picker;
 pub(super) mod cursor;
-use cursor::CursorGrab;
+use cursor::{CursorGrab, pointer_motion};
 
 const FLY_BOOST: f32 = 3.0;
 
@@ -138,36 +138,13 @@ impl Capture {
         rect: egui::Rect,
         speed: f32,
     ) -> (Option<CameraCommand>, bool) {
-        let button = self.kind.button();
-        let mut position = None;
-        let mut relative = None;
-        let release = input.events[first_motion..]
-            .iter()
-            .find_map(|event| match *event {
-                Event::PointerMoved(pointer) => {
-                    position = Some(pointer);
-                    None
-                }
-                Event::MouseMoved(delta) if self.grab.is_some() => {
-                    *relative.get_or_insert(Vec2::ZERO) += delta;
-                    None
-                }
-                Event::PointerButton {
-                    pos,
-                    button: released,
-                    pressed: false,
-                    ..
-                } if released == button => Some(pos),
-                _ => None,
-            });
-        let held = release.is_none() && input.pointer.button_down(button);
-        if release.is_none() && !held {
-            return (None, false);
-        }
-        let absolute = release.or(position).map_or(Vec2::ZERO, |pointer| {
-            pointer - std::mem::replace(&mut self.last, pointer)
-        });
-        let delta = relative.unwrap_or(absolute);
+        let (delta, held) = pointer_motion(
+            input,
+            self.kind.button(),
+            first_motion,
+            self.grab.is_some(),
+            &mut self.last,
+        );
         let seconds = (input.time - self.time).clamp(0.0, 0.05) as f32;
         self.time = input.time;
 

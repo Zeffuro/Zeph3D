@@ -261,7 +261,7 @@ impl Editor {
     }
 
     fn begin_transform_preview(&mut self, tool: TransformTool) -> Result<GesturePreview> {
-        if self.restart_preview.is_some() {
+        if self.restart_preview.is_some() || self.selection_uses_bone_trigger() {
             return Ok(GesturePreview::Rebuild);
         }
         let guide_only = self.extensions.current().fast_indexed_drag();

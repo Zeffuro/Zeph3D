@@ -1,0 +1,15 @@
+{
+  "id": "hdr-bloom",
+  "title": "HDR Bloom",
+  "background": [0.010, 0.017, 0.032],
+  "projection": "isometric",
+  "geometry": {
+    "type": "hdr_lighting",
+    "asset": "mesh/beacon",
+    "exposure_ev": -0.75,
+    "environment": "studio",
+    "sun_intensity": 0.0,
+    "swatch_emission": [5.0, 0.40],
+    "bloom": { "threshold": 1.5, "intensity": 0.75 }
+  }
+}

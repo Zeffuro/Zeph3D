@@ -45,13 +45,14 @@ impl Pipelines {
         Self::with_samples(device, format, texture_layout, Some(samples))
     }
 
-    pub(crate) fn new_ascii_overlay(
+    pub(crate) fn new_overlay(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         texture_layout: &wgpu::BindGroupLayout,
+        samples: Option<u32>,
     ) -> Self {
-        let mut pipelines = Self::with_samples(device, format, texture_layout, None);
-        pipelines.blended_sprite = Some(pipelines.create_blended_sprite(device, format, None));
+        let mut pipelines = Self::with_samples(device, format, texture_layout, samples);
+        pipelines.blended_sprite = Some(pipelines.create_blended_sprite(device, format, samples));
         pipelines
     }
 

@@ -1,0 +1,12 @@
+{
+  "id": "signal-arm",
+  "title": "Skinned Signal Arm",
+  "background": [0.010, 0.020, 0.036],
+  "geometry": {
+    "type": "skinned",
+    "asset": "anim/signal-arm",
+    "clip": 0,
+    "blend_to": 1,
+    "blend_weight": 0.14
+  }
+}

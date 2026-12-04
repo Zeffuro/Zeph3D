@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use zeph_render_graph::{CompiledGraph, PassId, RenderGraph, ResourceKind, Transition, Usage};
 
 use crate::{
-    Frame, IndexedFrameInputs, IndexedTransparency, VertexStream, VertexStreams, VisibilityInputs,
-    motion_graph::add_motion_display, weighted_graph::WeightedAttachments,
+    AlphaMode, Frame, IndexedFrameInputs, IndexedTransparency, VertexStream, VertexStreams,
+    VisibilityInputs, motion_graph::add_motion_display, weighted_graph::WeightedAttachments,
 };
 
 pub const TEMPORAL_SAMPLES: u8 = 8;
@@ -60,6 +60,7 @@ pub enum TemporalStage {
     Blend,
     WeightedAccumulation,
     WeightedResolve,
+    Overlay,
     MotionDisplay,
 }
 
@@ -80,6 +81,7 @@ pub struct TemporalPlan {
     resolve: Option<PassId>,
     blend: Option<PassId>,
     weighted: Option<(PassId, PassId)>,
+    overlay: Option<PassId>,
 }
 
 pub fn temporal_steps() -> impl Iterator<Item = (TemporalStage, &'static [Transition])> {
@@ -114,6 +116,7 @@ pub fn temporal_plan(blend: Option<IndexedTransparency>, cull: bool) -> &'static
         None,
         false,
         IndexedFrameInputs::default(),
+        MixedLayers::default(),
     )
 }
 
@@ -123,12 +126,11 @@ pub fn temporal_plan_for_frame(
     frame: Frame<'_>,
     history: TemporalIndexedHistory,
 ) -> &'static TemporalPlan {
-    plan(
+    plan_for_frame(
         TemporalOutput::Color(blend),
         cull,
-        VertexStreams::for_temporal(frame),
-        Some(history),
-        blend.is_some() && frame.visibility.is_some(),
+        frame,
+        history,
         IndexedFrameInputs::default(),
     )
 }
@@ -139,14 +141,7 @@ pub fn temporal_plan_with_visibility(
     history: TemporalIndexedHistory,
     indexed: IndexedFrameInputs,
 ) -> &'static TemporalPlan {
-    plan(
-        TemporalOutput::Color(blend),
-        false,
-        VertexStreams::for_temporal(frame),
-        Some(history),
-        blend.is_some() && frame.visibility.is_some(),
-        indexed,
-    )
+    plan_for_frame(TemporalOutput::Color(blend), false, frame, history, indexed)
 }
 
 pub fn ldr_motion_plan(
@@ -154,13 +149,30 @@ pub fn ldr_motion_plan(
     history: TemporalIndexedHistory,
     indexed: IndexedFrameInputs,
 ) -> &'static TemporalPlan {
+    plan_for_frame(TemporalOutput::Motion, false, frame, history, indexed)
+}
+
+fn plan_for_frame(
+    output: TemporalOutput,
+    cull: bool,
+    frame: Frame<'_>,
+    history: TemporalIndexedHistory,
+    indexed: IndexedFrameInputs,
+) -> &'static TemporalPlan {
+    let mixed = MixedLayers::for_frame(frame, matches!(output, TemporalOutput::Color(_)));
+    let streams = VertexStreams::for_temporal(
+        frame,
+        frame.visibility.is_none() || mixed.opaque,
+        mixed.blend || mixed.overlay,
+    );
     plan(
-        TemporalOutput::Motion,
-        false,
-        VertexStreams::for_temporal(frame),
+        output,
+        cull,
+        streams,
         Some(history),
-        false,
+        frame.visibility.is_some() && matches!(output, TemporalOutput::Color(Some(_))),
         indexed,
+        mixed,
     )
 }
 
@@ -170,6 +182,37 @@ enum TemporalOutput {
     Motion,
 }
 
+#[derive(Clone, Copy, Default)]
+struct MixedLayers {
+    opaque: bool,
+    blend: bool,
+    overlay: bool,
+}
+
+impl MixedLayers {
+    const VARIANTS: usize = 7;
+
+    fn for_frame(frame: Frame<'_>, color: bool) -> Self {
+        let mut layers = Self::default();
+        if frame.visibility.is_some() {
+            for draw in frame.stream_draws().iter().copied() {
+                if draw.is_screen_overlay() {
+                    layers.overlay |= color;
+                } else if draw.is_standard_world_blend() {
+                    layers.blend |= color;
+                } else if draw.alpha == AlphaMode::Opaque {
+                    layers.opaque = true;
+                }
+            }
+        }
+        layers
+    }
+
+    fn key(self) -> usize {
+        usize::from(self.opaque) + 2 * usize::from(self.blend) + 4 * usize::from(self.overlay)
+    }
+}
+
 fn plan(
     output: TemporalOutput,
     cull: bool,
@@ -177,30 +220,29 @@ fn plan(
     history: Option<TemporalIndexedHistory>,
     indexed_blend: bool,
     indexed: IndexedFrameInputs,
+    mixed: MixedLayers,
 ) -> &'static TemporalPlan {
     const BASE: usize = 6 * VertexStreams::VARIANTS;
     const STREAM_VARIANTS: usize = 10 * BASE;
     const INDEXED: usize = VisibilityInputs::VARIANTS * 3;
     const VARIANTS: usize = STREAM_VARIANTS + 30 * (INDEXED - 1);
-    static PLANS: [[OnceLock<Box<TemporalPlan>>; VARIANTS]; 2] =
-        [const { [const { OnceLock::new() }; VARIANTS] }; 2];
+    const MATERIAL_LAYOUTS: usize = 4;
+    const MIXED_VARIANTS: usize = 30 * MixedLayers::VARIANTS;
+    type Slot = OnceLock<Box<TemporalPlan>>;
+    static PLANS: [[Slot; VARIANTS]; 2] = [const { [const { OnceLock::new() }; VARIANTS] }; 2];
+    static MIXED_PLANS: [[OnceLock<Box<[Slot]>>; INDEXED * MATERIAL_LAYOUTS]; 2] =
+        [const { [const { OnceLock::new() }; INDEXED * MATERIAL_LAYOUTS] }; 2];
     let mode = match output {
         TemporalOutput::Color(Some(IndexedTransparency::Sorted)) => 1,
         TemporalOutput::Color(Some(IndexedTransparency::Weighted)) => 2,
         _ => 0,
     };
     let history_key = history.map_or(0, |history| history as usize + 1);
-    let history_key = history_key + 5 * usize::from(indexed_blend);
+    let output_key = usize::from(matches!(output, TemporalOutput::Motion));
     debug_assert_eq!(indexed.shadows, Default::default());
     debug_assert!(!indexed.blend_camera_uploaded);
     let indexed_key = indexed.camera.index() + VisibilityInputs::VARIANTS * indexed.blend as usize;
-    let key = if indexed_key == 0 {
-        mode + 3 * usize::from(cull) + 6 * streams.index() + BASE * history_key
-    } else {
-        debug_assert_eq!(streams.index(), 0);
-        STREAM_VARIANTS + 30 * (indexed_key - 1) + mode + 3 * history_key
-    };
-    PLANS[usize::from(matches!(output, TemporalOutput::Motion))][key].get_or_init(|| {
+    let build = || {
         Box::new(build(
             output,
             cull,
@@ -208,8 +250,30 @@ fn plan(
             history,
             indexed_blend,
             indexed,
+            mixed,
         ))
-    })
+    };
+    let layer_key = mixed.key();
+    if layer_key != 0 {
+        let material_key = usize::from(streams.contains(VertexStream::MaterialDetails))
+            + 2 * usize::from(streams.contains(VertexStream::MaterialUvs));
+        let key = mode + 3 * history_key + 15 * usize::from(cull) + 30 * (layer_key - 1);
+        let row = MIXED_PLANS[output_key][indexed_key * MATERIAL_LAYOUTS + material_key]
+            .get_or_init(|| {
+                std::iter::repeat_with(OnceLock::new)
+                    .take(MIXED_VARIANTS)
+                    .collect()
+            });
+        return row[key].get_or_init(build);
+    }
+    let history_key = history_key + 5 * usize::from(indexed_blend);
+    let key = if indexed_key == 0 {
+        mode + 3 * usize::from(cull) + 6 * streams.index() + BASE * history_key
+    } else {
+        debug_assert_eq!(streams.index(), 0);
+        STREAM_VARIANTS + 30 * (indexed_key - 1) + mode + 3 * history_key
+    };
+    PLANS[output_key][key].get_or_init(build)
 }
 
 impl TemporalPlan {
@@ -233,6 +297,8 @@ impl TemporalPlan {
                 TemporalStage::Resolve
             } else if Some(pass.id()) == self.blend {
                 TemporalStage::Blend
+            } else if Some(pass.id()) == self.overlay {
+                TemporalStage::Overlay
             } else if self
                 .weighted
                 .is_some_and(|(accumulate, _)| accumulate == pass.id())
@@ -260,6 +326,7 @@ fn build(
     indexed_history: Option<TemporalIndexedHistory>,
     indexed_blend: bool,
     indexed: IndexedFrameInputs,
+    mixed: MixedLayers,
 ) -> TemporalPlan {
     let mut graph = RenderGraph::default();
     let color = graph.transient_resource("jittered color", ResourceKind::ColorTexture);
@@ -312,11 +379,14 @@ fn build(
     raster_reads.extend(camera);
     raster_reads.extend(poses);
     visibility_inputs.reads(&mut raster_reads, false);
-    raster_reads.extend(
-        inputs
-            .iter()
-            .map(|&(_, resource)| (resource, Usage::Vertex)),
-    );
+    let has_mixed_layers = mixed.key() != 0;
+    if !has_mixed_layers || mixed.opaque {
+        raster_reads.extend(
+            inputs
+                .iter()
+                .map(|&(_, resource)| (resource, Usage::Vertex)),
+        );
+    }
     let cull = visibility_inputs.cull(&mut graph).or_else(|| {
         cull.then(|| {
             let instances = graph.import_resource(
@@ -362,6 +432,7 @@ fn build(
             resolve: None,
             blend: None,
             weighted: None,
+            overlay: None,
         };
     };
     let previous_color = graph.import_resource(
@@ -383,38 +454,66 @@ fn build(
     );
     let weighted = (blend == Some(IndexedTransparency::Weighted))
         .then(|| WeightedAttachments::new(&mut graph));
+    let present_color = weighted.map_or(output, |targets| targets.opaque);
     graph.add_pass(
         TEMPORAL_PASSES[2],
         &[(history, Usage::Sampled)],
-        &[(
-            weighted.map_or(output, |targets| targets.opaque),
-            Usage::ColorAttachment,
-        )],
+        &[(present_color, Usage::ColorAttachment)],
     );
-    let mut sorted = None;
-    let mut weighted_passes = None;
+    let vertices = inputs
+        .iter()
+        .find(|(stream, _)| *stream == VertexStream::Vertices)
+        .map(|&(_, resource)| (resource, Usage::Vertex));
+    let mut blend_inputs = Vec::new();
     if blend.is_some() {
-        let mut blend_inputs: Vec<_> = inputs
-            .iter()
-            .filter(|(stream, _)| *stream != VertexStream::Motion)
-            .map(|&(_, resource)| (resource, Usage::Vertex))
-            .collect();
+        if !has_mixed_layers {
+            blend_inputs.extend(
+                inputs
+                    .iter()
+                    .filter(|(stream, _)| *stream != VertexStream::Motion)
+                    .map(|&(_, resource)| (resource, Usage::Vertex)),
+            );
+        }
         blend_inputs.extend(blend_camera.or(settings));
         visibility_inputs.blend_reads(&mut blend_inputs);
-        if let Some(targets) = weighted {
-            weighted_passes =
-                Some(targets.add_passes(&mut graph, blend_inputs, next_depth, output));
-        } else {
-            sorted = Some(graph.add_pass(
-                SORTED_PASS,
-                &blend_inputs,
-                &[
-                    (output, Usage::ColorAttachment),
-                    (next_depth, Usage::DepthAttachment),
-                ],
-            ));
-        }
     }
+    let sorted = (blend == Some(IndexedTransparency::Sorted) || mixed.blend).then(|| {
+        let mut reads = if weighted.is_some() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut blend_inputs)
+        };
+        if mixed.blend {
+            reads.extend(vertices);
+            reads.extend(settings);
+        }
+        let mut writes = vec![(present_color, Usage::ColorAttachment)];
+        if has_mixed_layers {
+            reads.push((next_depth, Usage::DepthTest));
+        } else {
+            writes.push((next_depth, Usage::DepthAttachment));
+        }
+        graph.add_pass(SORTED_PASS, &reads, &writes)
+    });
+    let weighted_passes = weighted.map(|targets| {
+        let passes = targets.add_passes(&mut graph, blend_inputs, next_depth, output);
+        if let Some(sorted) = sorted {
+            graph.add_dependency(sorted, passes.0);
+        }
+        passes
+    });
+    let overlay = mixed.overlay.then(|| {
+        let depth =
+            graph.transient_resource("temporal screen overlay depth", ResourceKind::DepthTexture);
+        graph.add_pass(
+            "Temporal screen overlays",
+            vertices.as_slice(),
+            &[
+                (output, Usage::ColorAttachment),
+                (depth, Usage::DepthAttachment),
+            ],
+        )
+    });
     TemporalPlan {
         graph: graph.compile(output).expect("valid temporal frame graph"),
         upload,
@@ -424,6 +523,7 @@ fn build(
         resolve: Some(resolve),
         blend: sorted,
         weighted: weighted_passes,
+        overlay,
     }
 }
 
@@ -488,6 +588,7 @@ mod tests {
                 weighted: true,
                 ..Default::default()
             },
+            MixedLayers::default(),
         );
         assert_eq!(
             plan.steps().last().unwrap().0,

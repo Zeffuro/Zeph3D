@@ -285,23 +285,38 @@ impl RenderDevice {
             }),
             ..Default::default()
         });
+        let indexed = frame.visibility.is_some();
+        let draws = frame.stream_draws();
         self.draw_stream(
             &mut pass,
             &self.pipelines,
             frame,
-            frame
-                .stream_draws()
-                .iter()
-                .filter(|draw| !overlays || !draw.is_screen_overlay()),
+            &self.vertices,
+            draws.iter().filter(|draw| {
+                (!overlays || !draw.is_screen_overlay())
+                    && (!indexed || !draw.is_standard_world_blend())
+            }),
         );
-        if frame.visibility.is_some() {
-            self.visibility.draw(
-                &mut pass,
-                frame,
-                &self.textures,
-                gpu_visibility,
-                weighted.is_none(),
-            );
+        if indexed {
+            self.visibility
+                .draw_opaque(&mut pass, frame, &self.textures, gpu_visibility);
+            if !draws.is_empty() {
+                self.draw_stream(
+                    &mut pass,
+                    &self.pipelines,
+                    frame,
+                    &self.vertices,
+                    draws.iter().filter(|draw| draw.is_standard_world_blend()),
+                );
+            }
+            if weighted.is_none() && self.visibility.has_indexed_blends() {
+                self.visibility.draw_blend(
+                    &mut pass,
+                    frame,
+                    &self.textures,
+                    IndexedTransparency::Sorted,
+                );
+            }
         }
     }
 
@@ -391,6 +406,7 @@ impl RenderDevice {
             &mut pass,
             &self.pipelines,
             frame,
+            &self.vertices,
             frame
                 .stream_draws()
                 .iter()
@@ -412,6 +428,26 @@ impl RenderDevice {
             &mut pass,
             pipelines,
             frame,
+            &self.vertices,
+            frame
+                .stream_draws()
+                .iter()
+                .filter(|draw| draw.is_screen_overlay()),
+        );
+    }
+
+    pub(crate) fn draw_temporal_hud(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipelines: &Pipelines,
+        frame: Frame<'_>,
+        vertices: &wgpu::Buffer,
+    ) {
+        self.draw_stream(
+            pass,
+            pipelines,
+            frame,
+            vertices,
             frame
                 .stream_draws()
                 .iter()
@@ -424,13 +460,14 @@ impl RenderDevice {
         pass: &mut wgpu::RenderPass<'_>,
         pipelines: &Pipelines,
         frame: Frame<'_>,
+        vertices: &wgpu::Buffer,
         draws: impl Iterator<Item = &'a Draw>,
     ) {
         let mut draws = draws.peekable();
         if draws.peek().is_none() {
             return;
         }
-        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_vertex_buffer(0, vertices.slice(..));
         let material_uvs = (!frame.material_uvs.is_empty()).then(|| self.material_uv_buffer());
         if material_uvs.is_none() && !frame.material_details.is_empty() {
             pass.set_vertex_buffer(1, self.detail_buffer().slice(..));

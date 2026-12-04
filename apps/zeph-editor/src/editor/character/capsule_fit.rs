@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use zeph_render::{
     EntityScene, Project,
-    components::{CHARACTER_MOTOR_3D_ID, ComponentValue},
+    components::{CHARACTER_MOTOR_3D_ID, ComponentValue, MotorShape3d},
     editing::{EditCommand, EntityPropertyEdit},
 };
 
@@ -20,58 +20,14 @@ pub(in crate::editor) fn choose_visual<'a>(
     scene: &'a EntityScene,
     actor: &str,
 ) -> Option<&'a str> {
-    let response = ui.button(LABEL).on_hover_text(
+    super::visual_picker::choose(
+        ui,
+        LABEL,
         "Set the capsule height and feet offset from a model on this actor or its children. The capsule stays centered on the actor.",
-    );
-    let popup_id = egui::Popup::default_response_id(&response);
-    if !response.enabled() {
-        egui::Popup::close_id(ui.ctx(), popup_id);
-        return None;
-    }
-    if !response.clicked() && !egui::Popup::is_id_open(ui.ctx(), popup_id) {
-        return None;
-    }
-    let choices = scene.character_fit_visuals(actor);
-    if response.clicked()
-        && let Ok(rows) = &choices
-        && let [only] = rows.as_slice()
-    {
-        egui::Popup::close_id(ui.ctx(), popup_id);
-        return Some(&only.id);
-    }
-    let mut selected = None;
-    egui::Popup::menu(&response).show(|ui| match choices {
-        Ok(rows) if rows.is_empty() => {
-            ui.label("Add a cube or model to this actor or one of its children.");
-        }
-        Ok(rows) => {
-            ui.strong("Choose the body visual");
-            egui::ScrollArea::vertical()
-                .max_height(240.0)
-                .show(ui, |ui| {
-                    for entity in rows {
-                        let label = if entity.name.is_empty() {
-                            &entity.id
-                        } else {
-                            &entity.name
-                        };
-                        if ui
-                            .push_id(&entity.id, |ui| {
-                                ui.button(label).on_hover_text(&entity.id).clicked()
-                            })
-                            .inner
-                        {
-                            selected = Some(entity.id.as_str());
-                            ui.close();
-                        }
-                    }
-                });
-        }
-        Err(error) => {
-            ui.label(format!("{error:#}"));
-        }
-    });
-    selected
+        "Add a cube or model to this actor or one of its children.",
+        || scene.character_fit_visuals(actor),
+    )
+    .map(|entity| entity.id.as_str())
 }
 
 pub(super) struct Dimensions {
@@ -139,6 +95,10 @@ impl Editor {
             .and_then(|scene| scene.entities.iter().find(|entity| entity.id == actor))
             .and_then(|entity| entity.components.character_motor_3d())
             .context("The selected actor needs a Character Motor 3D.")?;
+        ensure!(
+            settings.motor.shape == MotorShape3d::Capsule,
+            "Choose Capsule under Shape before fitting the motor to a visual."
+        );
         let fit = self.capsule_fit_dimensions(
             &actor,
             visual,

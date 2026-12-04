@@ -72,6 +72,10 @@ pub(crate) fn validate_triggers(
         validate_trigger_connections(&trigger.connections, values)
             .with_context(|| format!("connections for Box Trigger 3D {id:?}"))?;
     }
+    for (id, trigger) in scene.bone_triggers_3d() {
+        validate_trigger_connections(&trigger.connections, values)
+            .with_context(|| format!("connections for Bone Trigger 3D {id:?}"))?;
+    }
     for (id, machine) in scene.animation_machines() {
         machine
             .validate_values(values)

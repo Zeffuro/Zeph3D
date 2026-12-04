@@ -11,7 +11,7 @@ const PLAYER_INPUT_LABEL: &str = "Player input";
 pub(super) const MOTOR_REQUIREMENTS: &str = "To move with a 2D body, add or enable Character Body 2D, add Top-Down Movement, and use a Box or Circle Collider 2D with Sensor off on this entity.";
 pub(super) const MOTOR_3D_REQUIREMENTS: &str =
     "Use the scene's Character Controller actor or add Character Motor 3D to this entity.";
-pub(super) const PLAYER_INPUT_REQUIREMENTS: &str = "Player input requires the scene's Character Controller actor or a 2D body set up for Top-Down Movement.";
+pub(super) const PLAYER_INPUT_REQUIREMENTS: &str = "Player input requires Character Motor 3D, the scene's Character Controller actor, or a 2D body set up for Top-Down Movement.";
 
 #[derive(Clone, Copy)]
 pub(super) enum Motor {
@@ -23,10 +23,6 @@ pub(super) enum Motor {
 impl Motor {
     pub(super) fn supports_3d_motor(self) -> bool {
         matches!(self, Self::Spatial(_) | Self::CharacterController)
-    }
-
-    pub(super) fn supports_player_input(self) -> bool {
-        matches!(self, Self::Planar(_) | Self::CharacterController)
     }
 }
 
@@ -48,7 +44,7 @@ pub(super) fn fields(ui: &mut egui::Ui, motion: &mut BehaviorMotion, motor: Opti
             .selected_text(name)
             .show_ui(ui, |ui| {
                 ui.selectable_value(motion, BehaviorMotion::Hold, "Hold");
-                if motor.is_some_and(Motor::supports_player_input) {
+                if motor.is_some() {
                     ui.selectable_value(motion, BehaviorMotion::PlayerInput, PLAYER_INPUT_LABEL);
                 }
                 match motor {
@@ -89,7 +85,9 @@ pub(super) fn fields(ui: &mut egui::Ui, motion: &mut BehaviorMotion, motor: Opti
     match motion {
         BehaviorMotion::Hold => {}
         BehaviorMotion::PlayerInput => {
-            if motor.is_some_and(Motor::supports_player_input) {
+            if matches!(motor, Some(Motor::Spatial(_))) {
+                ui.weak("Move actions use world X and Z. Jump uses the Jump action when enabled on the motor.");
+            } else if motor.is_some() {
                 ui.weak("Uses the project's Move actions while this state is active.");
             } else {
                 ui.colored_label(ui.visuals().error_fg_color, PLAYER_INPUT_REQUIREMENTS);

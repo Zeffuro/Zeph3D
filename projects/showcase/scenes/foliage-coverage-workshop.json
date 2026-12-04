@@ -1,0 +1,17 @@
+{
+  "id": "foliage-coverage-workshop",
+  "title": "Foliage Coverage Workshop",
+  "background": [0.014, 0.025, 0.043],
+  "projection": "isometric",
+  "alpha_to_coverage": true,
+  "hdr": {
+    "exposure_ev": -0.15,
+    "sun_intensity": 1.65,
+    "shadow_cascades": {},
+    "ambient_occlusion": { "radius": 0.5, "intensity": 0.7 }
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/coverage-foliage", "side": 4,
+    "orbit_radians_per_second": 0.18, "cooked_materials": true
+  }
+}

@@ -141,9 +141,19 @@ mod tests {
             record.advance(&mut input, &mut scene, fixed_time(92), false)?,
             fixed_time(6)
         );
+        input.set_scene_active(&mut scene, false, fixed_time(92));
+        assert_eq!(
+            record.advance(&mut input, &mut scene, fixed_time(93), false)?,
+            fixed_time(7)
+        );
         record.finish(&path)?;
-        let tape = Recording::parse(&std::fs::read(&path)?)?;
-        assert_eq!(tape.ticks, 6);
+        let bytes = std::fs::read(&path)?;
+        let normalized: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let frame = normalized["frames"].as_array().unwrap().last().unwrap();
+        assert_eq!(frame["tick"], 6);
+        assert_eq!(frame["input"]["context"], "menu");
+        let tape = Recording::parse(&bytes)?;
+        assert_eq!(tape.ticks, 7);
         let mut playback = SceneRenderer::new(&project, 0)?;
         tape.run(&project, 0, &mut playback, [960.0, 600.0])?;
         assert_eq!(state(&scene), state(&playback));

@@ -36,6 +36,7 @@ pub struct IndexedBlend {
     visible: Vec<u32>,
     order: Vec<BlendEntry>,
     instances: Vec<VisibilityInstance>,
+    basis_vertices: Vec<[[f32; 4]; 3]>,
     runs: Vec<IndexedBlendRun>,
     revision: u64,
 }
@@ -86,6 +87,7 @@ impl IndexedBlend {
         if draws.clone().next().is_none() {
             if self.projection.take().is_some() || !self.runs.is_empty() {
                 self.instances.clear();
+                self.basis_vertices.clear();
                 self.runs.clear();
                 self.revision = self.revision.wrapping_add(1);
             }
@@ -134,7 +136,6 @@ impl IndexedBlend {
             self.update_ranges(mesh, draws, same_ranges)?;
         }
 
-        let instances = resident.as_slice();
         let pairs = batch.blend_pairs(frame.draws, self.ranges.len());
         ensure!(
             pairs <= MAX_INDEXED_BLEND_INSTANCES,
@@ -143,20 +144,16 @@ impl IndexedBlend {
         batch.select_camera(&mut self.visible);
         self.runs.clear();
         self.instances.clear();
+        self.basis_vertices.clear();
         let groups = {
             zeph_profile::scope!("Compact indexed blend groups");
             resident.group_ranges(Some(&self.visible))
         };
         match mode {
             IndexedTransparency::Sorted => {
-                self.order_by_depth(
-                    clip,
-                    instances,
-                    groups.as_ref(),
-                    resident.group_ends().len(),
-                )?;
+                self.order_by_depth(clip, resident, groups.as_ref(), resident.group_ends().len())?;
             }
-            IndexedTransparency::Weighted => self.batch_by_range(instances, groups.as_ref())?,
+            IndexedTransparency::Weighted => self.batch_by_range(resident, groups.as_ref())?,
         }
         self.projection = Some((resident.clone(), batch.view, mode));
         self.revision = self.revision.wrapping_add(1);
@@ -203,7 +200,7 @@ impl IndexedBlend {
 
     fn batch_by_range(
         &mut self,
-        instances: &[VisibilityInstance],
+        instances: &ResidentVisibilityInstances,
         groups: Option<&VisibilityGroupRanges>,
     ) -> Result<()> {
         if self.visible.is_empty() {
@@ -212,8 +209,21 @@ impl IndexedBlend {
         self.instances
             .try_reserve(self.visible.len())
             .context("allocate weighted blend instances")?;
-        self.instances
-            .extend(self.visible.iter().map(|&id| instances[id as usize]));
+        self.instances.extend(
+            self.visible
+                .iter()
+                .map(|&id| *instances.instance(id as usize)),
+        );
+        if !instances.bases().is_empty() {
+            self.basis_vertices
+                .try_reserve(self.visible.len())
+                .context("allocate weighted blend bases")?;
+            self.basis_vertices.extend(
+                self.visible
+                    .iter()
+                    .map(|&id| instances.basis_vertex_columns(id as usize)),
+            );
+        }
         self.runs.extend(self.ranges.iter().filter_map(|range| {
             let instances = groups.map_or(0..self.instances.len() as u32, |groups| {
                 groups.range(range.group)
@@ -230,7 +240,7 @@ impl IndexedBlend {
     fn order_by_depth(
         &mut self,
         clip: &Matrix,
-        instances: &[VisibilityInstance],
+        instances: &ResidentVisibilityInstances,
         groups: Option<&VisibilityGroupRanges>,
         group_count: usize,
     ) -> Result<()> {
@@ -247,14 +257,24 @@ impl IndexedBlend {
         let forward = depth_direction(clip);
         let mut append = |ids: &[u32], ranges: Range<usize>| {
             for &id in ids {
-                let [x, y, z, half] = instances[id as usize].center_half_size.map(f64::from);
+                let [x, y, z, half] = instances
+                    .instance(id as usize)
+                    .center_half_size
+                    .map(f64::from);
                 let origin = dot([x, y, z], forward);
+                let basis = instances.basis(id as usize);
                 self.order.extend(
                     ranges
                         .clone()
                         .map(|range| (range, &self.ranges[range]))
                         .map(|(range, primitive)| BlendEntry {
-                            depth: origin + half * dot(primitive.geometry.center, forward),
+                            depth: origin
+                                + match basis {
+                                    Some(basis) => {
+                                        dot(basis.offset_f64(primitive.geometry.center), forward)
+                                    }
+                                    None => half * dot(primitive.geometry.center, forward),
+                                },
                             instance: id,
                             range: range as u32,
                         }),
@@ -286,6 +306,12 @@ impl IndexedBlend {
         self.instances
             .try_reserve(entries)
             .context("allocate sorted indexed blend instances")?;
+        let affine = !instances.bases().is_empty();
+        if affine {
+            self.basis_vertices
+                .try_reserve(entries)
+                .context("allocate sorted blend bases")?;
+        }
         for entry in &self.order {
             let draw_index = self.ranges[entry.range as usize].draw_index;
             if let Some(run) = self
@@ -301,7 +327,12 @@ impl IndexedBlend {
                     instance_count: 1,
                 });
             }
-            self.instances.push(instances[entry.instance as usize]);
+            self.instances
+                .push(*instances.instance(entry.instance as usize));
+            if affine {
+                self.basis_vertices
+                    .push(instances.basis_vertex_columns(entry.instance as usize));
+            }
         }
         Ok(())
     }
@@ -312,6 +343,10 @@ impl IndexedBlend {
 
     pub fn instances(&self) -> &[VisibilityInstance] {
         &self.instances
+    }
+
+    pub fn basis_vertices(&self) -> &[[[f32; 4]; 3]] {
+        &self.basis_vertices
     }
 
     pub fn runs(&self) -> &[IndexedBlendRun] {

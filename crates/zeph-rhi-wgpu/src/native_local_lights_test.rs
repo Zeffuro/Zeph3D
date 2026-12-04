@@ -73,6 +73,7 @@ fn check_lights(target: &mut WgpuOffscreen) -> Result<()> {
         sky_matrix: Default::default(),
         environment_irradiance: Default::default(),
         grade_ranges: Default::default(),
+        screen_edges: Default::default(),
     };
     let frame = |uniforms| Frame {
         clear: [0.01, 0.02, 0.03, 1.0],
@@ -83,6 +84,7 @@ fn check_lights(target: &mut WgpuOffscreen) -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &vertices,
             uniforms,
         }),

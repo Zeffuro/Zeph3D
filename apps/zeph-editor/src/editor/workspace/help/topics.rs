@@ -191,6 +191,23 @@ pub(super) const TOPICS: &[Topic] = &[
     )
     .actions(&[SET_CHARACTER, PLAY_START]),
     Topic::new(
+        "Make a 3D character move",
+        "blank player walking controllable model controller capsule collider solid ground",
+        Some(Destination::Panel(Panel::Hierarchy)),
+    ),
+    Topic::new(
+        "Make a camera follow a character",
+        "third person behind player tracking chase follow target",
+        Some(Destination::Panel(Panel::Hierarchy)),
+    )
+    .manual_section("editor.html#follow-a-target-or-animate-a-camera-path"),
+    Topic::new(
+        "Make a character walk and face movement",
+        "locomotion walking animation facing backwards wrong direction model forward button",
+        Some(Destination::Panel(Panel::Hierarchy)),
+    )
+    .manual_section("editor.html#set-up-idle-and-walk"),
+    Topic::new(
         "Make a finish marker",
         "goal objective sensor finish status restart 2d 3d",
         Some(Destination::Panel(Panel::Inspector)),

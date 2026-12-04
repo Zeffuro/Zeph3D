@@ -321,6 +321,8 @@ pub(crate) struct BasicPipelines {
     visibility: OnceCell<Pipeline>,
     visibility_material: MaterialPipelines,
     visibility_weighted: OnceCell<Pipeline>,
+    visibility_basis_material: MaterialPipelines,
+    visibility_basis_weighted: OnceCell<Pipeline>,
     texture: Pipeline,
     blended_sprite: OnceCell<Pipeline>,
     material: MaterialPipelines,
@@ -396,6 +398,8 @@ impl BasicPipelines {
             visibility: OnceCell::new(),
             visibility_material: MaterialPipelines::default(),
             visibility_weighted: OnceCell::new(),
+            visibility_basis_material: MaterialPipelines::default(),
+            visibility_basis_weighted: OnceCell::new(),
             texture: Self::make_pipeline(
                 gpu.clone(),
                 format,
@@ -551,12 +555,14 @@ impl BasicPipelines {
         alpha: AlphaMode,
         textures: &TextureBindings,
         weighted: bool,
+        basis: bool,
     ) -> Result<&Pipeline> {
         let alpha = alpha.for_samples(multisample::samples(self.anti_aliasing).as_raw());
-        let cell = if weighted {
-            &self.visibility_weighted
-        } else {
-            self.visibility_material.variant(alpha)
+        let cell = match (basis, weighted) {
+            (false, true) => &self.visibility_weighted,
+            (true, true) => &self.visibility_basis_weighted,
+            (false, false) => self.visibility_material.variant(alpha),
+            (true, false) => self.visibility_basis_material.variant(alpha),
         };
         if cell.get().is_none() {
             ensure!(
@@ -574,6 +580,7 @@ impl BasicPipelines {
                 &layouts,
                 alpha,
                 weighted,
+                basis,
             )?;
             assert!(cell.set(pipeline).is_ok());
         }

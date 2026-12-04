@@ -1,0 +1,8 @@
+{
+  "id": "runtime-ui-scroll",
+  "title": "Runtime UI Scroll Panels",
+  "background": [0.012, 0.021, 0.033],
+  "projection": "isometric",
+  "runtime_ui": { "document": "ui/scroll-panels", "font": "texture/canvas-font" },
+  "geometry": { "type": "input_workshop" }
+}

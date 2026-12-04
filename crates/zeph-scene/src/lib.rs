@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
@@ -18,7 +18,11 @@ mod entity_wasm;
 mod gameplay;
 pub mod physics;
 mod plugin_motion;
+mod pointer_areas;
 mod pose_tracking;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub mod prefab_spawn;
+pub mod raycasts;
 #[cfg(feature = "luau")]
 mod script_camera;
 #[cfg(any(feature = "luau", feature = "wasm"))]
@@ -26,12 +30,22 @@ mod script_properties;
 mod script_state;
 mod scripted_motion;
 mod static_transforms;
+pub mod trigger_events;
+mod visual_changes;
+mod visual_pointer_events;
+mod visual_transform;
+mod world_selectables;
+pub use visual_transform::VisualTransform;
+pub use world_selectables::WorldSelectable;
 
+#[cfg(feature = "luau")]
+pub use entity_luau::SpawnedLuauRecipe;
 #[cfg(feature = "wasm")]
-pub use entity_wasm::{EntityWasmModule, validate_entity_wasm};
+pub use entity_wasm::{EntityWasmModule, SpawnedWasmRecipe, validate_entity_wasm};
+pub use pointer_areas::PointerArea;
 #[cfg(feature = "luau")]
 pub use script_camera::CameraRequest;
-pub use script_state::{FixedGameplayEffects, validate_gameplay_values};
+pub use script_state::{AnimationProperties, FixedGameplayEffects, validate_gameplay_values};
 pub use static_transforms::StaticTransformEdit;
 pub use zeph_ecs::EntityId;
 #[cfg(feature = "luau")]
@@ -42,7 +56,7 @@ pub use zeph_wasm::PropertyValue as WasmPropertyValue;
 
 pub const MAX_ENTITY_SCRIPTS: usize = 16;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalTransform {
     pub translation: Vec3,
     pub rotation: Quat,
@@ -155,23 +169,33 @@ impl RenderWorld {
     }
 }
 
+pub struct SpawnedHierarchyNode<'a> {
+    pub entity: EntityId,
+    pub parent: Option<EntityId>,
+    pub instance: u64,
+    pub name: &'a str,
+    pub source: &'a str,
+}
+
 struct Node {
     entity: EntityId,
     parent: Option<usize>,
     visual: Option<Visual>,
-    visual_offset: Vec3,
+    local_visual: VisualTransform,
     global: Mat4,
     visible: bool,
+    managed_by_prefab: bool,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    runtime_transform_writable: bool,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    indexed_prefab_rest: Option<std::sync::Arc<(Visual, glam::Mat3)>>,
     extracted_visible: bool,
+    tracked_visual: Option<NonZeroUsize>,
 }
 
 impl Node {
     fn visual_transform(&self, global: Mat4) -> Mat4 {
-        if self.visual_offset == Vec3::ZERO {
-            global
-        } else {
-            global * Mat4::from_translation(self.visual_offset)
-        }
+        self.local_visual.apply(global)
     }
 }
 
@@ -179,12 +203,44 @@ impl Node {
 struct Extraction {
     nodes: Vec<Node>,
     indices: HashMap<EntityId, usize>,
+    local_samples: Vec<Option<Mat4>>,
+    visible_nodes: usize,
     render_world: RenderWorld,
     current_pose: bool,
     sampled_alpha: Option<f32>,
+    visual_changes: visual_changes::VisualChanges,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    script_visual_constraint: Option<script_properties::VisualTransformConstraint>,
 }
 
 impl Extraction {
+    fn push_node(
+        &mut self,
+        entity: EntityId,
+        parent: Option<usize>,
+        visual: Option<Visual>,
+        local_visual: VisualTransform,
+        visible: bool,
+        managed_by_prefab: bool,
+    ) {
+        self.indices.insert(entity, self.nodes.len());
+        self.nodes.push(Node {
+            entity,
+            parent,
+            visual,
+            local_visual,
+            global: Mat4::IDENTITY,
+            visible,
+            managed_by_prefab,
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            runtime_transform_writable: false,
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            indexed_prefab_rest: None,
+            extracted_visible: false,
+            tracked_visual: None,
+        });
+    }
+
     fn set_subtree_visible(&mut self, entity: EntityId, visible: bool) -> Result<()> {
         let index = *self
             .indices
@@ -200,9 +256,16 @@ pub struct Runtime {
     property_topology: script_properties::TopologyState,
     #[cfg(any(feature = "luau", feature = "wasm"))]
     native_properties: native_properties::NativeProperties,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    prefab_spawn_enabled: bool,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    prefab_commit_observer: Option<script_state::PrefabCommitObserver>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    spawned_script_names: prefab_spawn::ScriptNames,
     world: World,
     resources: Resources,
     schedule: Schedule,
+    fixed_position_observers: Vec<pose_tracking::FixedPositionObserver>,
     #[cfg(feature = "luau")]
     entity_luau: entity_luau::EntityLuau,
     #[cfg(feature = "wasm")]
@@ -233,8 +296,15 @@ impl Default for Runtime {
             property_topology: Default::default(),
             #[cfg(any(feature = "luau", feature = "wasm"))]
             native_properties: Default::default(),
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            prefab_spawn_enabled: false,
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            prefab_commit_observer: None,
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            spawned_script_names: prefab_spawn::ScriptNames::default(),
             resources,
             schedule,
+            fixed_position_observers: Vec::new(),
             #[cfg(feature = "luau")]
             entity_luau: entity_luau::EntityLuau::default(),
             #[cfg(feature = "wasm")]
@@ -289,11 +359,16 @@ impl Runtime {
             .expect("extraction resource");
         let parent = parent
             .map(|id| {
-                extraction
+                let index = extraction
                     .indices
                     .get(&id)
                     .copied()
-                    .context("parent is outside this scene")
+                    .context("parent is outside this scene")?;
+                ensure!(
+                    !extraction.nodes[index].managed_by_prefab,
+                    "cannot attach a host entity beneath a script-spawned prefab"
+                );
+                Ok::<_, anyhow::Error>(index)
             })
             .transpose()?;
         let offset = local.rotation;
@@ -317,17 +392,14 @@ impl Runtime {
             Some(spin) => self.world.spawn((pose, spin)),
             None => self.world.spawn((pose,)),
         };
-        let index = extraction.nodes.len();
-        extraction.indices.insert(entity, index);
-        extraction.nodes.push(Node {
+        extraction.push_node(
             entity,
             parent,
             visual,
-            visual_offset: Vec3::ZERO,
-            global: Mat4::IDENTITY,
-            visible: true,
-            extracted_visible: false,
-        });
+            VisualTransform::default(),
+            true,
+            false,
+        );
         #[cfg(any(feature = "luau", feature = "wasm"))]
         self.property_topology.node_added();
         Ok(entity)
@@ -335,6 +407,13 @@ impl Runtime {
 
     pub fn advance(&mut self, elapsed: Duration) -> Result<FrameTiming> {
         self.advance_sampled(elapsed, false)
+    }
+
+    pub fn has_prefab_spawning(&self) -> bool {
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        return self.prefab_spawn_enabled;
+        #[cfg(not(any(feature = "luau", feature = "wasm")))]
+        false
     }
 
     pub fn local_translation(&self, entity: EntityId) -> Option<Vec3> {
@@ -367,20 +446,6 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn set_visual_offset(&mut self, entity: EntityId, offset: Vec3) -> Result<()> {
-        ensure!(offset.is_finite(), "invalid visual offset");
-        let mut extraction = self
-            .resources
-            .get_mut::<Extraction>()
-            .expect("extraction resource");
-        let index = *extraction
-            .indices
-            .get(&entity)
-            .context("visual offset entity is outside this scene")?;
-        extraction.nodes[index].visual_offset = offset;
-        Ok(())
-    }
-
     /// Hide or restore a subtree at extraction, preserving each descendant's visibility choice.
     pub fn set_subtree_visible(&mut self, entity: EntityId, visible: bool) -> Result<()> {
         self.resources
@@ -401,11 +466,72 @@ impl Runtime {
             .get_mut::<Extraction>()
             .expect("extraction resource")
             .current_pose = current_pose;
-        let result = self
-            .schedule
-            .advance(elapsed, &mut self.world, &mut self.resources);
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        let result = if self.prefab_spawn_enabled {
+            let topology = &mut self.property_topology;
+            let observe = self.prefab_commit_observer.as_ref();
+            let positions = &self.fixed_position_observers;
+            let mut owners = prefab_spawn::ScriptOwners {
+                native: &self.native_properties,
+                names: &mut self.spawned_script_names,
+                #[cfg(feature = "luau")]
+                luau: &mut self.entity_luau,
+                #[cfg(feature = "wasm")]
+                wasm: &mut self.entity_wasm,
+            };
+            self.schedule.advance_with_fixed_commit(
+                elapsed,
+                &mut self.world,
+                &mut self.resources,
+                |world, resources, time| {
+                    let (events, result) =
+                        prefab_spawn::commit(world, resources, &mut owners, time.tick);
+                    if let Some(events) = events {
+                        topology.node_added();
+                        topology.refresh(resources);
+                        if !events.is_empty()
+                            && let Some(observe) = observe
+                        {
+                            observe(resources, events);
+                        }
+                    }
+                    result.map_err(|error| SystemError::Execution(error.into_boxed_dyn_error()))?;
+                    for observe in positions {
+                        observe(world, resources, time.tick);
+                    }
+                    Ok(())
+                },
+            )
+        } else {
+            self.advance_without_prefabs(elapsed)
+        };
+        #[cfg(not(any(feature = "luau", feature = "wasm")))]
+        let result = self.advance_without_prefabs(elapsed);
         self.fixed_started |= result.as_ref().map_or(true, |timing| timing.time.tick > 0);
         Ok(result?)
+    }
+
+    fn advance_without_prefabs(
+        &mut self,
+        elapsed: Duration,
+    ) -> Result<FrameTiming, zeph_schedule::ScheduleError> {
+        let positions = &self.fixed_position_observers;
+        if positions.is_empty() {
+            return self
+                .schedule
+                .advance(elapsed, &mut self.world, &mut self.resources);
+        }
+        self.schedule.advance_with_fixed_commit(
+            elapsed,
+            &mut self.world,
+            &mut self.resources,
+            |world, resources, time| {
+                for observe in positions {
+                    observe(world, resources, time.tick);
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn with_render_world<T>(&self, read: impl FnOnce(&RenderWorld) -> T) -> T {
@@ -435,6 +561,12 @@ impl Runtime {
         let node = &extraction.nodes[*extraction.indices.get(&entity)?];
         (node.extracted_visible && node.visual.is_some())
             .then(|| node.visual_transform(node.global))
+    }
+
+    pub fn extracted_local_transform(&self, entity: EntityId) -> Option<Mat4> {
+        let alpha = self.resources.get::<Extraction>()?.sampled_alpha?;
+        let pose = self.world.get::<Pose>(entity).ok()?;
+        Some(pose.previous.interpolated_matrix(pose.current, alpha))
     }
 
     /// Rotation in the authored local basis at the current extraction sample.
@@ -496,9 +628,13 @@ fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
     let mut resource = context.resources.get_mut::<Extraction>()?;
     let Extraction {
         nodes,
+        indices,
+        local_samples,
+        visible_nodes,
         render_world,
         current_pose,
         sampled_alpha,
+        visual_changes,
         ..
     } = &mut *resource;
     let alpha = if *current_pose {
@@ -514,6 +650,21 @@ fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
     } else {
         (time.tick.saturating_sub(1) as f64 + f64::from(alpha)) / f64::from(FIXED_HZ)
     };
+    local_samples.clear();
+    // Keep individual reads for tiny or mostly hidden scenes.
+    if *visible_nodes >= nodes.len().div_ceil(2).max(8) {
+        local_samples.resize(nodes.len(), None);
+        for (entity, pose) in context.components.query::<Pose>()?.iter() {
+            if let Some(&index) = indices.get(&entity)
+                && nodes
+                    .get(index)
+                    .is_some_and(|node| node.entity == entity && node.extracted_visible)
+            {
+                local_samples[index] = Some(pose.previous.interpolated_matrix(pose.current, alpha));
+            }
+        }
+    }
+    *visible_nodes = 0;
     for index in 0..nodes.len() {
         let (parent_global, parent_visible) = nodes[index]
             .parent
@@ -523,14 +674,28 @@ fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         let node = &mut nodes[index];
         node.extracted_visible = node.visible && parent_visible;
         if !node.extracted_visible {
+            if let Some(slot) = node.tracked_visual {
+                visual_changes.sample(slot, node.entity, None);
+            }
             continue;
         }
-        let pose = context.components.get::<Pose>(node.entity)?;
-        node.global = parent_global * pose.previous.interpolated_matrix(pose.current, alpha);
+        *visible_nodes += 1;
+        let local = match local_samples.get(index).copied().flatten() {
+            Some(local) => local,
+            None => {
+                let pose = context.components.get::<Pose>(node.entity)?;
+                pose.previous.interpolated_matrix(pose.current, alpha)
+            }
+        };
+        node.global = parent_global * local;
         if let Some(visual) = node.visual {
+            let transform = node.visual_transform(node.global);
+            if let Some(slot) = node.tracked_visual {
+                visual_changes.sample(slot, node.entity, Some(transform));
+            }
             render_world.instances.push(DrawInstance {
                 entity: node.entity,
-                transform: node.visual_transform(node.global),
+                transform,
                 visual,
             });
         }
@@ -651,6 +816,9 @@ mod tests {
             Some(Visual::Cube),
         )?;
         let other = runtime.spawn(None, LocalTransform::default(), None, Some(Visual::Cube))?;
+        for _ in 0..6 {
+            runtime.spawn(None, LocalTransform::default(), None, None)?;
+        }
 
         runtime.set_subtree_visible(leaf, false)?;
         runtime.set_subtree_visible(root, false)?;
@@ -673,6 +841,28 @@ mod tests {
                 Vec3::X + Vec3::Y
             );
             assert_eq!(world.instances()[1].entity, other);
+        });
+
+        runtime.publish_translation(leaf, Vec3::Z)?;
+        runtime.set_subtree_visible(leaf, true)?;
+        runtime.advance_current_pose(Duration::ZERO)?;
+        assert_eq!(
+            runtime
+                .resources
+                .get::<Extraction>()
+                .unwrap()
+                .local_samples
+                .len(),
+            10
+        );
+        runtime.with_render_world(|world| {
+            assert_eq!(world.instances().len(), 3);
+            let restored_leaf = &world.instances()[1];
+            assert_eq!(restored_leaf.entity, leaf);
+            assert_eq!(
+                restored_leaf.transform.transform_point3(Vec3::ZERO),
+                Vec3::X + Vec3::Y + Vec3::Z
+            );
         });
 
         let mut unrelated = Runtime::default();

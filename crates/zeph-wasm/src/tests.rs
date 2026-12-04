@@ -5,6 +5,9 @@ mod entity_properties;
 mod entity_references;
 mod input;
 mod outline;
+mod runtime_entities;
+mod trigger_events;
+mod visual_pointer_events;
 
 const MOVES: Capabilities = Capabilities {
     read_positions: false,

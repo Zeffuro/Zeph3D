@@ -1,0 +1,340 @@
+{
+  "version": 1,
+  "title": "Zeph3D Feature Showcase",
+  "default_scene": "cube",
+  "collision_layers": [
+    { "id": "world/floor", "name": "Floor" },
+    { "id": "world/player", "name": "Player" },
+    { "id": "world/trigger", "name": "Trigger" },
+    { "id": "world/camera", "name": "Camera obstruction" }
+  ],
+  "materials": {
+    "flag-run-floor": { "version": 1, "base_color": [0.032, 0.068, 0.082], "roughness": 1.0 },
+    "flag-run-wall": { "version": 1, "base_color": [0.11, 0.28, 0.34], "roughness": 1.0 },
+    "sky-polished": { "version": 1, "base_color": [0.86, 0.88, 0.90], "metallic": 1, "roughness": 0.10 },
+    "sky-brushed": { "version": 1, "base_color": [0.86, 0.88, 0.90], "metallic": 1, "roughness": 0.66 },
+    "sky-ceramic": { "version": 1, "base_color": [0.77, 0.83, 0.86], "metallic": 0, "roughness": 0.88 },
+    "swatch-both": {
+      "version": 1,
+      "base_color": [0.86, 0.86, 0.86],
+      "metallic": 1,
+      "roughness": 1,
+      "base_color_texture": "texture/swatch-base-color",
+      "metallic_roughness_texture": "texture/swatch-metallic-roughness"
+    },
+    "swatch-base-only": {
+      "version": 1,
+      "base_color": [0.86, 0.86, 0.86],
+      "metallic": 1,
+      "roughness": 1,
+      "base_color_texture": "texture/swatch-base-color"
+    },
+    "swatch-data-only": {
+      "version": 1,
+      "base_color": [0.86, 0.86, 0.86],
+      "metallic": 1,
+      "roughness": 1,
+      "metallic_roughness_texture": "texture/swatch-metallic-roughness"
+    },
+    "swatch-constant": {
+      "version": 1,
+      "base_color": [0.86, 0.86, 0.86],
+      "metallic": 1,
+      "roughness": 1
+    },
+    "detail-normal": {
+      "version": 1,
+      "base_color": [0.30, 0.45, 0.53],
+      "metallic": 0.63,
+      "roughness": 0.57,
+      "normal_texture": "texture/swatch-normal",
+      "normal_scale": 0.88
+    },
+    "detail-occlusion": {
+      "version": 1,
+      "base_color": [0.30, 0.45, 0.53],
+      "metallic": 0.63,
+      "roughness": 0.57,
+      "occlusion_texture": "texture/swatch-occlusion"
+    },
+    "detail-emissive": {
+      "version": 1,
+      "base_color": [0.30, 0.45, 0.53],
+      "metallic": 0.63,
+      "roughness": 0.57,
+      "emissive_texture": "texture/swatch-emissive",
+      "emissive": [0.85, 0.85, 0.85]
+    },
+    "detail-combined": {
+      "version": 1,
+      "base_color": [0.83, 0.83, 0.83],
+      "metallic": 0.63,
+      "roughness": 0.57,
+      "base_color_texture": "texture/swatch-base-color",
+      "metallic_roughness_texture": "texture/swatch-metallic-roughness",
+      "normal_texture": "texture/swatch-normal",
+      "normal_scale": 0.88,
+      "occlusion_texture": "texture/swatch-occlusion",
+      "emissive_texture": "texture/swatch-emissive",
+      "emissive": [0.85, 0.85, 0.85]
+    },
+    "alpha-blue-plate": {
+      "version": 1,
+      "base_color": [0.035, 0.29, 0.43],
+      "metallic": 0.16,
+      "roughness": 0.63
+    },
+    "alpha-gold-grille": {
+      "version": 1,
+      "base_color": [0.90, 0.51, 0.10],
+      "metallic": 0.22,
+      "roughness": 0.53,
+      "base_color_texture": "texture/alpha-grille",
+      "alpha_mode": "mask",
+      "alpha_cutoff": 0.5
+    },
+    "alpha-cyan-glass": {
+      "version": 1,
+      "base_color": [0.035, 0.65, 0.83],
+      "metallic": 0,
+      "roughness": 0.64,
+      "alpha_mode": "blend",
+      "opacity": 0.52
+    },
+    "alpha-amber-glass": {
+      "version": 1,
+      "base_color": [0.88, 0.36, 0.055],
+      "metallic": 0,
+      "roughness": 0.64,
+      "alpha_mode": "blend",
+      "opacity": 0.58
+    },
+    "alpha-violet-glass": {
+      "version": 1,
+      "base_color": [0.62, 0.16, 0.42],
+      "metallic": 0,
+      "roughness": 0.66,
+      "alpha_mode": "blend",
+      "opacity": 0.62
+    },
+    "alpha-dark-plate": {
+      "version": 1,
+      "base_color": [0.032, 0.069, 0.083],
+      "metallic": 0.10,
+      "roughness": 0.60
+    },
+    "alpha-lime-glass": {
+      "version": 1,
+      "base_color": [0.37, 0.86, 0.25],
+      "metallic": 0,
+      "roughness": 0.66,
+      "alpha_mode": "blend",
+      "opacity": 0.57
+    },
+    "alpha-emissive-glass": {
+      "version": 1,
+      "base_color": [0.12, 0.25, 0.31],
+      "metallic": 0.35,
+      "roughness": 0.60,
+      "normal_texture": "texture/swatch-normal",
+      "normal_scale": 0.70,
+      "emissive_texture": "texture/swatch-emissive",
+      "emissive": [0.80, 0.80, 0.80],
+      "alpha_mode": "blend",
+      "opacity": 0.69
+    }
+  },
+  "prefabs": {
+    "beacon-stand": {
+      "version": 1,
+      "entities": [
+        {
+          "id": "pedestal", "name": "Pedestal",
+          "transform": { "translation": [0, -0.5, 0], "scale": [0.65, 0.18, 0.65] },
+          "visual": { "type": "cube" }
+        },
+        {
+          "id": "beacon", "name": "Beacon",
+          "transform": { "translation": [0, 0.22, 0], "scale": [0.58, 0.58, 0.58] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon" }
+        }
+      ]
+    },
+    "trial-avatar": {
+      "version": 1,
+      "entities": [
+        { "id": "torso", "name": "Avatar torso",
+          "transform": { "translation": [0, 0.54, 0], "scale": [0.24, 0.51, 0.24] },
+          "visual": { "type": "cube" } },
+        { "id": "head", "name": "Avatar head",
+          "transform": { "translation": [0, 1.23, 0], "scale": [0.24, 0.24, 0.24] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon" } }
+      ]
+    },
+    "trial-target": {
+      "version": 1,
+      "entities": [
+        { "id": "base", "name": "Target base",
+          "transform": { "translation": [0, -0.65, 0], "scale": [0.35, 0.13, 0.35] },
+          "visual": { "type": "cube" } },
+        { "id": "core", "name": "Target core",
+          "transform": { "scale": [0.36, 0.36, 0.36] },
+          "visual": { "type": "mesh", "asset": "mesh/beacon" } }
+      ]
+    },
+    "signal-display": {
+      "version": 1,
+      "entities": [
+        { "id": "stand", "name": "Beacon Stand" },
+        {
+          "id": "marker", "name": "Marker",
+          "transform": { "translation": [0.95, -0.46, 0.23], "scale": [0.16, 0.16, 0.16] },
+          "visual": { "type": "cube" }
+        }
+      ],
+      "instances": [{ "anchor": "stand", "prefab": "beacon-stand" }]
+    }
+  },
+  "recipes": {
+    "trial-target": {
+      "version": 1,
+      "revision": 1,
+      "title": "Ability Trial Target",
+      "prefab": "trial-target",
+      "requires": ["engine.entities", "engine.prefabs"],
+      "parameters": {
+        "core_size": {
+          "type": "number", "default": 0.36, "min": 0.2, "max": 0.6,
+          "targets": [{ "field": "uniform_scale", "member": "core" }]
+        }
+      }
+    },
+    "signal-display": {
+      "version": 1,
+      "revision": 1,
+      "title": "Signal Display",
+      "prefab": "signal-display",
+      "requires": ["engine.entities", "engine.prefabs"],
+      "assets": ["mesh/beacon"],
+      "parameters": {
+        "beacon_height": {
+          "type": "number", "default": 0.32, "min": 0.15, "max": 0.95,
+          "targets": [{ "field": "translation", "member": "stand/beacon", "axis": "y" }]
+        },
+        "beacon_name": {
+          "type": "text", "default": "Signal Beacon",
+          "targets": [{ "field": "name", "member": "stand/beacon" }]
+        },
+        "marker_scale": {
+          "type": "number", "default": 0.18, "min": 0.08, "max": 0.5,
+          "targets": [{ "field": "uniform_scale", "member": "marker" }]
+        }
+      }
+    }
+  },
+  "scene_files": [
+    {"id": "clear", "path": "scenes/clear.json"},
+    {"id": "triangle", "path": "scenes/triangle.json"},
+    {"id": "cube", "path": "scenes/cube.json"},
+    {"id": "hierarchy", "path": "scenes/hierarchy.json"},
+    {"id": "beacon", "path": "scenes/beacon.json"},
+    {"id": "checker", "path": "scenes/checker.json"},
+    {"id": "materials", "path": "scenes/materials.json"},
+    {"id": "normals", "path": "scenes/normals.json"},
+    {"id": "sprite-tiles", "path": "scenes/sprite-tiles.json"},
+    {"id": "radiance-cascades-2d", "path": "scenes/radiance-cascades-2d.json"},
+    {"id": "bitmap-text", "path": "scenes/bitmap-text.json"},
+    {"id": "hybrid", "path": "scenes/hybrid.json"},
+    {"id": "world-sprite-blend", "path": "scenes/world-sprite-blend.json"},
+    {"id": "hdr-world-sprites", "path": "scenes/hdr-world-sprites.json"},
+    {"id": "physics-2d", "path": "scenes/physics-2d.json"},
+    {"id": "physics-3d", "path": "scenes/physics-3d.json"},
+    {"id": "physics-collision-layers", "path": "scenes/physics-collision-layers.json"},
+    {"id": "physics-hinges-2d", "path": "scenes/physics-hinges-2d.json"},
+    {"id": "physics-hinge-3d", "path": "scenes/physics-hinge-3d.json"},
+    {"id": "physics-capsules-2d", "path": "scenes/physics-capsules-2d.json"},
+    {"id": "physics-primitives-3d", "path": "scenes/physics-primitives-3d.json"},
+    {"id": "physics-rail-2d", "path": "scenes/physics-rail-2d.json"},
+    {"id": "physics-lift-3d", "path": "scenes/physics-lift-3d.json"},
+    {"id": "signal-arm", "path": "scenes/signal-arm.json"},
+    {"id": "spatial-audio", "path": "scenes/spatial-audio.json"},
+    {"id": "gameplay-reload", "path": "scenes/gameplay-reload.json"},
+    {"id": "hdr-lighting", "path": "scenes/hdr-lighting.json"},
+    {"id": "local-lighting", "path": "scenes/local-lighting.json"},
+    {"id": "local-shadow-workshop", "path": "scenes/local-shadow-workshop.json"},
+    {"id": "distance-fog", "path": "scenes/distance-fog.json"},
+    {"id": "height-fog", "path": "scenes/height-fog.json"},
+    {"id": "hdr-bloom", "path": "scenes/hdr-bloom.json"},
+    {"id": "radiance-cascades-3d", "path": "scenes/radiance-cascades-3d.json"},
+    {"id": "radiance-cascades-materials", "path": "scenes/radiance-cascades-materials.json"},
+    {"id": "radiance-cascades-indexed", "path": "scenes/radiance-cascades-indexed.json"},
+    {"id": "hdr-color-grade", "path": "scenes/hdr-color-grade.json"},
+    {"id": "directional-shadow-cascades", "path": "scenes/directional-shadow-cascades.json"},
+    {"id": "screen-space-ao", "path": "scenes/screen-space-ao.json"},
+    {"id": "ambient-occlusion-bounce", "path": "scenes/ambient-occlusion-bounce.json"},
+    {"id": "scripted-motion", "path": "scenes/scripted-motion.json"},
+    {"id": "entity-script-workshop", "path": "scenes/entity-script-workshop.json"},
+    {"id": "plugin-motion", "path": "scenes/plugin-motion.json"},
+    {"id": "visibility-grid", "path": "scenes/visibility-grid.json"},
+    {"id": "cooked-mesh-visibility", "path": "scenes/cooked-mesh-visibility.json"},
+    {"id": "indexed-textured-materials", "path": "scenes/indexed-textured-materials.json"},
+    {"id": "indexed-mesh-lods", "path": "scenes/indexed-mesh-lods.json"},
+    {"id": "mixed-indexed-materials", "path": "scenes/mixed-indexed-materials.json"},
+    {"id": "mixed-indexed-lods", "path": "scenes/mixed-indexed-lods.json"},
+    {"id": "indexed-hdr-workshop", "path": "scenes/indexed-hdr-workshop.json"},
+    {"id": "indexed-glass-workshop", "path": "scenes/indexed-glass-workshop.json"},
+    {"id": "crossing-glass-workshop", "path": "scenes/crossing-glass-workshop.json"},
+    {"id": "foliage-coverage-workshop", "path": "scenes/foliage-coverage-workshop.json"},
+    {"id": "edge-quality-workshop", "path": "scenes/edge-quality-workshop.json"},
+    {"id": "entity-workshop", "path": "scenes/entity-workshop.json"},
+    {"id": "camera-motion", "path": "scenes/camera-motion.json"},
+    {"id": "editor-visibility-workshop", "path": "scenes/editor-visibility-workshop.json"},
+    {"id": "prefab-workshop", "path": "scenes/prefab-workshop.json"},
+    {"id": "input-workshop", "path": "scenes/input-workshop.json"},
+    {"id": "character-course", "path": "scenes/character-course.json"},
+    {"id": "root-motion-course", "path": "scenes/root-motion-course.json"},
+    {"id": "root-turn-workshop", "path": "scenes/root-turn-workshop.json"},
+    {"id": "arcade-range", "path": "scenes/arcade-range.json"},
+    {"id": "traveling-pulse-range", "path": "scenes/traveling-pulse-range.json"},
+    {"id": "ability-trial", "path": "scenes/ability-trial.json"},
+    {"id": "navigation-course", "path": "scenes/navigation-course.json"},
+    {"id": "navigation-passing-bay", "path": "scenes/navigation-passing-bay.json"},
+    {"id": "lane-battle", "path": "scenes/lane-battle.json"},
+    {"id": "lane-battle-crowd", "path": "scenes/lane-battle-crowd.json"},
+    {"id": "duel-lab", "path": "scenes/duel-lab.json"},
+    {"id": "runtime-ui", "path": "scenes/runtime-ui.json"},
+    {"id": "title-screen", "path": "scenes/title-screen.json"},
+    {"id": "player-settings", "path": "scenes/player-settings.json"},
+    {"id": "runtime-ui-presets", "path": "scenes/runtime-ui-presets.json"},
+    {"id": "runtime-ui-images", "path": "scenes/runtime-ui-images.json"},
+    {"id": "runtime-ui-scroll", "path": "scenes/runtime-ui-scroll.json"},
+    {"id": "runtime-ui-text", "path": "scenes/runtime-ui-text.json"},
+    {"id": "runtime-ui-shaped-text", "path": "scenes/runtime-ui-shaped-text.json"},
+    {"id": "textured-materials", "path": "scenes/textured-materials.json"},
+    {"id": "material-details", "path": "scenes/material-details.json"},
+    {"id": "imported-gltf-materials", "path": "scenes/imported-gltf-materials.json"},
+    {"id": "gltf-texture-samplers", "path": "scenes/gltf-texture-samplers.json"},
+    {"id": "anisotropy-runway", "path": "scenes/anisotropy-runway.json"},
+    {"id": "gltf-mixed-uvs", "path": "scenes/gltf-mixed-uvs.json"},
+    {"id": "projected-decals", "path": "scenes/projected-decals.json"},
+    {"id": "projected-materials", "path": "scenes/projected-materials.json"},
+    {"id": "mesh-lod-gallery", "path": "scenes/mesh-lod-gallery.json"},
+    {"id": "hdr-textured-materials", "path": "scenes/hdr-textured-materials.json"},
+    {"id": "hdr-entity-workshop", "path": "scenes/hdr-entity-workshop.json"},
+    {"id": "gltf-surface-sidedness", "path": "scenes/gltf-surface-sidedness.json"},
+    {"id": "material-transparency", "path": "scenes/material-transparency.json"},
+    {"id": "gltf-signal-arm", "path": "scenes/gltf-signal-arm.json"},
+    {"id": "textured-signal-arm", "path": "scenes/textured-signal-arm.json"},
+    {"id": "hdr-signal-arm", "path": "scenes/hdr-signal-arm.json"},
+    {"id": "skin-playback-workshop", "path": "scenes/skin-playback-workshop.json"},
+    {"id": "signal-burst-workshop", "path": "scenes/signal-burst-workshop.json"},
+    {"id": "particle-foundry", "path": "scenes/particle-foundry.json"},
+    {"id": "hdr-composition-workshop", "path": "scenes/hdr-composition-workshop.json"},
+    {"id": "terrain-survey", "path": "scenes/terrain-survey.json"},
+    {"id": "baked-navigation", "path": "scenes/baked-navigation.json"},
+    {"id": "attached-light-workshop", "path": "scenes/attached-light-workshop.json"},
+    {"id": "imported-hdr-environment", "path": "scenes/imported-hdr-environment.json"},
+    {"id": "moving-indexed-hdr", "path": "scenes/moving-indexed-hdr.json"},
+    {"id": "flag-run", "path": "scenes/flag-run.json"}
+  ]
+}

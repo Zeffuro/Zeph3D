@@ -55,6 +55,24 @@ impl ResolvedPrefabLibrary {
             .with_context(|| format!("unknown prefab {prefab:?}"))
     }
 
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn instantiate(&self, prefab: &str, anchor: Entity) -> Result<EntityScene> {
+        let members = self.entities(prefab)?;
+        let mut entities = Vec::with_capacity(members.len() + 1);
+        for source in members {
+            let member = remap(
+                source,
+                |path| generated_id(&anchor.id, path),
+                Some(&anchor.id),
+            )?;
+            entities.push(member);
+        }
+        entities.insert(0, anchor);
+        let scene = EntityScene::new(entities);
+        scene.validate()?;
+        Ok(scene)
+    }
+
     pub(crate) fn validate_behavior_graphs(
         &self,
         graphs: &BTreeMap<AssetId, BehaviorStateMachine>,

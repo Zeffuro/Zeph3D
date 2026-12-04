@@ -375,7 +375,7 @@ impl ViewportSubmission {
             render.indexed_shadow_work(frame),
             None,
             AntiAliasing::Off,
-            (false, gpu_sampled),
+            (false, gpu_sampled, false),
         );
         report.indexed_visibility = render.indexed_visibility(frame, None);
         report.graph = graph;

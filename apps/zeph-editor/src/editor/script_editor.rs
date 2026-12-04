@@ -23,6 +23,7 @@ mod language;
 #[cfg(feature = "wasm")]
 mod module_creation;
 mod reference;
+mod rename;
 mod snippets;
 mod source_import;
 mod toolbar;
@@ -42,6 +43,7 @@ pub(super) struct ScriptEditor {
     hide_sidebar: bool,
     show_outline: bool,
     reference: Option<reference::Reference>,
+    rename: rename::Rename,
     snippets: snippets::PersonalSnippets,
     pending: Option<(usize, FileAction)>,
     files: files::Catalog,
@@ -49,6 +51,7 @@ pub(super) struct ScriptEditor {
     rust_language: language::Language,
     shader_language: language::Language,
     shader_changed: bool,
+    luau_overlays_changed: bool,
     rust_overlays_changed: bool,
     error: Option<String>,
     #[cfg(feature = "wasm")]
@@ -96,12 +99,20 @@ struct ScriptDocument {
 }
 
 impl ScriptDocument {
+    fn read(
+        assets: &AssetBrowser,
+        id: &AssetId,
+        _module: Option<&Path>,
+    ) -> Result<(PathBuf, String)> {
+        #[cfg(feature = "wasm")]
+        if let Some(module) = _module {
+            return assets.read_rust_module(id, module);
+        }
+        assets.read_script(id)
+    }
+
     fn load(assets: &AssetBrowser, id: AssetId, module: Option<PathBuf>) -> Result<Self> {
-        let (path, text) = match module.as_deref() {
-            #[cfg(feature = "wasm")]
-            Some(module) => assets.read_rust_module(&id, module)?,
-            _ => assets.read_script(&id)?,
-        };
+        let (path, text) = Self::read(assets, &id, module.as_deref())?;
         #[cfg(feature = "luau")]
         let syntax_error = if id.as_str().starts_with("script/") {
             Self::syntax_error(&text)
@@ -152,6 +163,16 @@ impl ScriptDocument {
 
     fn is_dirty(&self) -> bool {
         self.text != self.saved
+    }
+
+    fn replace_text(&mut self, text: String, revision: Option<u64>) {
+        self.text = text;
+        self.save_error = None;
+        self.revision = revision.unwrap_or_else(|| NEXT_BUFFER.fetch_add(1, Ordering::Relaxed));
+        #[cfg(feature = "luau")]
+        if self.is_luau() {
+            self.defer_syntax(Instant::now());
+        }
     }
 
     fn is_luau(&self) -> bool {
@@ -305,8 +326,13 @@ impl ScriptEditor {
             self.focus_source = index.is_some();
             self.language.invalidate(true);
             self.rust_language.invalidate(true);
-            self.rust_overlays_changed = true;
+            self.invalidate_source_overlays();
         }
+    }
+
+    fn invalidate_source_overlays(&mut self) {
+        self.luau_overlays_changed = true;
+        self.rust_overlays_changed = true;
     }
 
     pub(super) fn take_focus_request(&mut self) -> bool {
@@ -331,7 +357,7 @@ impl ScriptEditor {
         }
         doc.save_error = None;
         self.shader_changed |= shader_changed;
-        self.rust_overlays_changed = true;
+        self.invalidate_source_overlays();
         self.error = None;
         Ok(())
     }
@@ -353,7 +379,7 @@ impl ScriptEditor {
 
     fn save_all(&mut self, assets: &mut AssetBrowser, session: &mut EditSession) -> Result<()> {
         let mut errors = Vec::new();
-        self.rust_overlays_changed = true;
+        self.invalidate_source_overlays();
         for index in 0..self.documents.len() {
             if let Err(error) = self.save(assets, session, index) {
                 errors.push(format!("{}: {error:#}", self.documents[index].title()));
@@ -417,7 +443,7 @@ impl ScriptEditor {
         if let Some(root) = discard_rust {
             self.rust_language.discard_rust_overlay(&root);
         }
-        self.rust_overlays_changed = true;
+        self.invalidate_source_overlays();
         self.error = None;
         Ok(())
     }
@@ -466,8 +492,13 @@ impl Editor {
             ),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
-            self.script_editor
-                .show(ui, &mut self.assets, root, &mut self.session);
+            self.script_editor.show(
+                ui,
+                &mut self.assets,
+                root,
+                &mut self.session,
+                &self.selected,
+            );
         });
         if let Some(index) = self.script_editor.active {
             let document = &self.script_editor.documents[index];

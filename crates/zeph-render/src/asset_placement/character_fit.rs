@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DQuat, DVec3, Mat4, Vec3};
 
 use crate::{
     Entity, EntityScene, EntityVisual, Project, animation_machine_runtime,
@@ -76,6 +76,12 @@ impl Project {
         let world_y = world_y_axis(world);
         let offset = DVec3::from_array(entity.components.visual_offset().map(f64::from));
         let origin_y = relative_y + world_y.dot(offset);
+        let yaw = f64::from(visual.yaw_degrees(entity)).to_radians();
+        let world_y = if yaw == 0.0 {
+            world_y
+        } else {
+            DQuat::from_rotation_y(-yaw) * world_y
+        };
         let (bottom, top) = match visual {
             EntityVisual::Cube => projected_range(world_y, CUBE_CORNERS),
             EntityVisual::Mesh { asset, .. } => {

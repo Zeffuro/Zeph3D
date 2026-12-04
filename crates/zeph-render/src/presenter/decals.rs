@@ -15,7 +15,18 @@ use crate::{
     terrain::TerrainMesh,
 };
 
-use super::{SurfaceKind, SurfaceRange};
+use super::{SurfaceKind, SurfaceRange, authored_indexed::AuthoredIndexed};
+
+mod atlas;
+mod indexed;
+mod material;
+mod skin;
+mod tiles;
+pub(in crate::presenter) use indexed::IndexedReceiver;
+use indexed::{IndexedReceivers, ReceiverView};
+pub(super) use material::MaterialDecalScene;
+use skin::IndexedSkins;
+pub(in crate::presenter) use skin::StreamedSkins;
 
 pub(crate) const MAX_PROJECTORS: usize = 12;
 pub(crate) const DECAL_VERTEX_RESERVE: usize = 768;
@@ -28,6 +39,7 @@ const SIDES: [(usize, f32); 6] = [
     (2, -1.0),
 ];
 const MAX_POLYGON: usize = SIDES.len() + 3;
+type ProjectReceiver<'a> = dyn FnMut([Vec3; 3], f32, bool) -> bool + 'a;
 
 struct Projector {
     world: Mat4,
@@ -41,6 +53,50 @@ struct ProjectedVertex {
     uv: [f32; 2],
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ProjectedTriangle {
+    vertices: [ProjectedVertex; 3],
+    front_only: bool,
+}
+
+#[derive(Default, PartialEq)]
+struct ProjectedGeometry {
+    triangles: Vec<ProjectedTriangle>,
+    overflow: bool,
+}
+
+impl ProjectedGeometry {
+    fn clear(&mut self) {
+        self.triangles.clear();
+        self.overflow = false;
+    }
+
+    fn clip(
+        &mut self,
+        projector: &Projector,
+        points: [Vec3; 3],
+        winding: f32,
+        front_only: bool,
+    ) -> bool {
+        if !self.overflow {
+            projector.clip(points, winding, |vertices| {
+                if self.triangles.len() == DECAL_VERTEX_RESERVE / 3 {
+                    self.overflow = true;
+                } else {
+                    self.triangles.push(ProjectedTriangle {
+                        vertices,
+                        front_only,
+                    });
+                }
+            });
+            if self.overflow {
+                self.triangles.clear();
+            }
+        }
+        !self.overflow
+    }
+}
+
 pub(super) struct DecalScene {
     settings: Vec<(EntityId, f32)>,
     textures: Vec<AssetId>,
@@ -48,9 +104,15 @@ pub(super) struct DecalScene {
     prior_poses: Vec<Option<Mat4>>,
     receivers: Vec<DrawInstance>,
     prior_receivers: Vec<DrawInstance>,
-    vertices: Vec<ProjectedVertex>,
+    indexed_receivers: Option<IndexedReceivers>,
+    indexed_skins: IndexedSkins,
+    pub(super) streamed_skins: StreamedSkins,
+    base_geometry: Vec<ProjectedGeometry>,
+    triangles: Vec<ProjectedTriangle>,
     ranges: Vec<(usize, Range<usize>, Vec3)>,
     skipped_budget: usize,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -58,15 +120,22 @@ pub struct DecalReport {
     pub projectors: usize,
     pub triangles: usize,
     pub skipped_budget: usize,
+    pub material_projectors: usize,
+    pub material_mip_limit: Option<u32>,
 }
 
 impl super::SceneRenderer {
     pub fn decal_report(&self) -> Option<DecalReport> {
-        let decals = self.decals.as_deref()?;
-        Some(DecalReport {
-            projectors: decals.settings.len(),
-            triangles: decals.vertices.len() / 3,
-            skipped_budget: decals.skipped_budget,
+        let decals = self.decals.as_deref();
+        let material = self.material_decals.as_deref();
+        (decals.is_some() || material.is_some()).then(|| DecalReport {
+            projectors: decals.map_or(0, |decals| decals.settings.len())
+                + material.map_or(0, MaterialDecalScene::projectors),
+            triangles: decals.map_or(0, |decals| decals.triangles.len()),
+            skipped_budget: decals.map_or(0, |decals| decals.skipped_budget)
+                + material.map_or(0, |scene| scene.skipped),
+            material_projectors: material.map_or(0, MaterialDecalScene::projectors),
+            material_mip_limit: material.map(|scene| scene.atlas.mip_limit),
         })
     }
 }
@@ -76,10 +145,15 @@ impl DecalScene {
         scene: &EntityScene,
         geometry: &AuthoredGeometry,
         hidden: &HashSet<&str>,
+        hdr_material_decals: bool,
     ) -> Option<Self> {
         let projectors = scene.entities.iter().filter_map(|entity| {
             let decal = entity.components.projected_decal()?;
-            if !decal.enabled || decal.opacity == 0.0 || hidden.contains(entity.id.as_str()) {
+            if !decal.enabled
+                || decal.opacity == 0.0
+                || hidden.contains(entity.id.as_str())
+                || (hdr_material_decals && decal.affect_material)
+            {
                 return None;
             }
             let texture = decal.texture.as_ref()?;
@@ -96,9 +170,15 @@ impl DecalScene {
             prior_poses: Vec::new(),
             receivers: Vec::new(),
             prior_receivers: Vec::new(),
-            vertices: Vec::new(),
+            indexed_receivers: None,
+            indexed_skins: IndexedSkins::default(),
+            streamed_skins: StreamedSkins::default(),
+            base_geometry: Vec::new(),
+            triangles: Vec::new(),
             ranges: Vec::new(),
             skipped_budget: 0,
+            #[cfg(test)]
+            rebuilds: 0,
         })
     }
 
@@ -115,62 +195,183 @@ impl DecalScene {
         }
     }
 
+    pub(super) fn begin_skin_frame(&mut self, runtime: &Runtime) {
+        self.collect_poses(runtime);
+        self.streamed_skins.begin(&self.poses);
+    }
+
     pub(super) fn update(
         &mut self,
-        runtime: &Runtime,
         project: &Project,
         terrain: Option<&TerrainMesh>,
         materials: &[SurfaceMaterial],
     ) {
+        let skin_changed = self.streamed_skins.finish();
+        let base_changed = self.poses != self.prior_poses || self.receivers != self.prior_receivers;
+        if base_changed {
+            let receivers = std::mem::take(&mut self.receivers);
+            self.reclip_base(terrain, None, |_, emit| {
+                for receiver in &receivers {
+                    receiver_triangles(receiver, project, materials, |triangle, winding| {
+                        emit(triangle, winding, false);
+                    });
+                }
+            });
+            self.receivers = std::mem::replace(&mut self.prior_receivers, receivers);
+        }
+        if base_changed || skin_changed {
+            self.compose();
+        }
+        self.receivers.clear();
+    }
+
+    pub(super) fn update_indexed(
+        &mut self,
+        runtime: &Runtime,
+        indexed: &AuthoredIndexed,
+        terrain: Option<&TerrainMesh>,
+        eye: [f32; 4],
+    ) {
+        self.collect_poses(runtime);
+        let instances = indexed.decal_instances();
+        let rigid_revision = indexed.decal_rigid_revision();
+        let streamed_skin_changed = self.streamed_skins.finish();
+        let indexed_skin_changed = self.indexed_skins.update(indexed, &self.poses, eye);
+        let filtered_eye = (eye[3] != 0.0 && instances.has_camera_distances()).then_some(eye);
+        let same_poses = self.poses == self.prior_poses;
+        if same_poses
+            && self.indexed_receivers.as_ref().is_some_and(|prior| {
+                prior.eye == filtered_eye
+                    && prior.rigid_revision == rigid_revision
+                    && prior.wind_rest_revision == indexed.decal_wind_rest_revision()
+                    && prior.instances.same_snapshot(instances)
+            })
+        {
+            if streamed_skin_changed || indexed_skin_changed {
+                self.compose();
+            }
+            return;
+        }
+        let geometry_changed = self
+            .indexed_receivers
+            .as_ref()
+            .is_none_or(|prior| prior.rigid_revision != rigid_revision);
+        let current = ReceiverView {
+            instances,
+            eye: filtered_eye.as_ref(),
+        };
+        let mut receivers = self
+            .indexed_receivers
+            .take()
+            .unwrap_or_else(|| IndexedReceivers::new(current, filtered_eye, self.poses.len()));
+        let rigid_changed = receivers.match_projectors(
+            indexed,
+            &self.prior_poses,
+            &self.poses,
+            current,
+            geometry_changed,
+        );
+        if rigid_changed {
+            self.reclip_base(terrain, Some(&receivers.dirty), |projector, emit| {
+                indexed.visit_decal_triangles(
+                    receivers.projectors[projector]
+                        .in_order()
+                        .filter(|receiver| current.visible(receiver)),
+                    instances,
+                    |triangle, front_only| emit(triangle, 1.0, front_only),
+                );
+            });
+        }
+        if rigid_changed || streamed_skin_changed || indexed_skin_changed {
+            self.compose();
+        }
+        receivers.rigid_revision = rigid_revision;
+        receivers.instances = instances.clone();
+        receivers.eye = filtered_eye;
+        self.indexed_receivers = Some(receivers);
+    }
+
+    fn collect_poses(&mut self, runtime: &Runtime) {
         self.poses.clear();
         self.poses.extend(
             self.settings
                 .iter()
                 .map(|(id, _)| runtime.extracted_transform(*id)),
         );
-        if self.poses != self.prior_poses || self.receivers != self.prior_receivers {
-            zeph_profile::scope!("Project decal geometry");
-            self.vertices.clear();
-            self.ranges.clear();
-            self.skipped_budget = 0;
-            for (index, pose) in self.poses.iter().enumerate() {
-                let Some(projector) = pose.and_then(Projector::new) else {
-                    continue;
-                };
-                let start = self.vertices.len();
-                let mut overflow = false;
-                let mut accept = |triangle| {
-                    if self.vertices.len() + 3 <= DECAL_VERTEX_RESERVE {
-                        self.vertices.extend(triangle);
-                    } else {
-                        overflow = true;
+    }
+
+    fn reclip_base(
+        &mut self,
+        terrain: Option<&TerrainMesh>,
+        dirty: Option<&[bool]>,
+        mut visit: impl FnMut(usize, &mut ProjectReceiver<'_>),
+    ) {
+        zeph_profile::scope!("Project decal geometry");
+        self.base_geometry
+            .resize_with(self.poses.len(), ProjectedGeometry::default);
+        for (index, (&pose, geometry)) in self.poses.iter().zip(&mut self.base_geometry).enumerate()
+        {
+            if dirty.is_some_and(|dirty| !dirty[index]) {
+                continue;
+            }
+            geometry.clear();
+            let Some(projector) = pose.and_then(Projector::new) else {
+                continue;
+            };
+            if let Some(terrain) = terrain {
+                for triangle in terrain.world_triangles() {
+                    if !geometry.clip(&projector, triangle, 1.0, false) {
+                        break;
                     }
-                };
-                if let Some(terrain) = terrain {
-                    for triangle in terrain.world_triangles() {
-                        projector.clip(triangle, 1.0, &mut accept);
-                    }
-                }
-                for receiver in &self.receivers {
-                    receiver_triangles(receiver, project, materials, |triangle, winding| {
-                        projector.clip(triangle, winding, &mut accept);
-                    });
-                }
-                if overflow {
-                    self.vertices.truncate(start);
-                    self.skipped_budget += 1;
-                } else if start != self.vertices.len() {
-                    self.ranges.push((
-                        index,
-                        start..self.vertices.len(),
-                        projector.world.w_axis.truncate(),
-                    ));
                 }
             }
-            std::mem::swap(&mut self.poses, &mut self.prior_poses);
-            std::mem::swap(&mut self.receivers, &mut self.prior_receivers);
+            if !geometry.overflow {
+                visit(index, &mut |triangle, winding, front_only| {
+                    geometry.clip(&projector, triangle, winding, front_only)
+                });
+            }
         }
-        self.receivers.clear();
+    }
+
+    fn compose(&mut self) {
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+        self.triangles.clear();
+        self.ranges.clear();
+        self.skipped_budget = 0;
+        for (index, pose) in self.poses.iter().enumerate() {
+            let Some(pose) = pose else {
+                continue;
+            };
+            let start = self.triangles.len();
+            let mut overflow = false;
+            for geometry in [
+                self.base_geometry.get(index),
+                self.streamed_skins.triangles(index),
+                self.indexed_skins.triangles(index),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if geometry.overflow
+                    || self.triangles.len() + geometry.triangles.len() > DECAL_VERTEX_RESERVE / 3
+                {
+                    overflow = true;
+                    break;
+                }
+                self.triangles.extend_from_slice(&geometry.triangles);
+            }
+            if overflow {
+                self.triangles.truncate(start);
+                self.skipped_budget += 1;
+            } else if start != self.triangles.len() {
+                self.ranges
+                    .push((index, start..self.triangles.len(), pose.w_axis.truncate()));
+            }
+        }
+        std::mem::swap(&mut self.poses, &mut self.prior_poses);
     }
 
     pub(super) fn append(
@@ -189,17 +390,28 @@ impl DecalScene {
         for (index, range, center) in &self.ranges {
             let start = vertices.len() as u32;
             let opacity = self.settings[*index].1;
-            vertices.extend(self.vertices[range.clone()].iter().map(|vertex| {
-                let mut clip = view.clip * vertex.position.extend(1.0);
-                // Offset a few depth ULPs so coplanar receiver fragments pass reverse-Z.
-                clip.z += clip.z.abs() * (f32::EPSILON * 16.0);
-                Vertex {
-                    clip_position: clip.to_array(),
-                    color: [1.0, 1.0, 1.0, opacity],
-                    uv: vertex.uv,
-                    ..Vertex::default()
-                }
-            }));
+            let visible = self.triangles[range.clone()].iter().filter(|triangle| {
+                !triangle.front_only
+                    || view.front_face(triangle.vertices.map(|vertex| vertex.position))
+            });
+            vertices.extend(
+                visible
+                    .flat_map(|triangle| triangle.vertices)
+                    .map(|vertex| {
+                        let mut clip = view.clip * vertex.position.extend(1.0);
+                        // Offset a few depth ULPs so coplanar receiver fragments pass reverse-Z.
+                        clip.z += clip.z.abs() * (f32::EPSILON * 16.0);
+                        Vertex {
+                            clip_position: clip.to_array(),
+                            color: [1.0, 1.0, 1.0, opacity],
+                            uv: vertex.uv,
+                            ..Vertex::default()
+                        }
+                    }),
+            );
+            if vertices.len() as u32 == start {
+                continue;
+            }
             let depth = if hdr {
                 view.view_depth.dot(center.extend(1.0))
             } else {
@@ -276,6 +488,14 @@ impl Projector {
         })
     }
 
+    fn bounds(&self) -> (Vec3, Vec3) {
+        (
+            self.world.w_axis.truncate(),
+            (self.world.x_axis.abs() + self.world.y_axis.abs() + self.world.z_axis.abs())
+                .truncate(),
+        )
+    }
+
     fn clip(
         &self,
         points: [Vec3; 3],
@@ -348,37 +568,4 @@ fn clip_plane(polygon: &[Vec3], output: &mut [Vec3; MAX_POLYGON], axis: usize, s
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn projection_clips_on_the_receiver_plane_and_rejects_backfaces() {
-        let pose = Mat4::from_scale_rotation_translation(
-            Vec3::new(1.5, 0.75, 0.4),
-            glam::Quat::from_rotation_x(0.75),
-            Vec3::new(2.0, 1.0, -3.0),
-        );
-        let projector = Projector::new(pose).unwrap();
-        let world =
-            |local: [[f32; 3]; 3]| local.map(|point| pose.transform_point3(Vec3::from(point)));
-        let points = world([[-2.0, -1.0, -1.5], [2.0, -1.0, 1.5], [0.0, 2.0, 0.0]]);
-        let mut triangles = Vec::new();
-        projector.clip(points, 1.0, |face| triangles.push(face));
-        assert!(triangles.len() >= 2);
-        for vertex in triangles.iter().flatten() {
-            let local = projector.local.transform_point3(vertex.position);
-            assert!(local.abs().max_element() <= 1.00001);
-            assert!((local.z - 0.75 * local.x).abs() < 1e-5);
-            let [u, v] = vertex.uv;
-            assert!((u - (0.5 + 0.5 * local.x)).abs() < 1e-5);
-            assert!((v - (0.5 - 0.5 * local.y)).abs() < 1e-5);
-        }
-        let [a, b, c] = points;
-        projector.clip([a, c, b], 1.0, |_| panic!("backface projected"));
-        projector.clip(
-            world([[-1.0, -1.0, -2.0], [1.0, -1.0, -2.0], [0.0, 1.0, -2.0]]),
-            1.0,
-            |_| panic!("receiver beyond the projection depth"),
-        );
-    }
-}
+mod tests;

@@ -44,7 +44,7 @@ fn text_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
 }
 
 #[test]
-fn component_inspector_previews_mixed_drags_and_rejects_out_of_range_text() -> anyhow::Result<()> {
+fn component_inspector_previews_drags_and_validates_numeric_edits() -> anyhow::Result<()> {
     let mut scene = scene();
     for (index, value) in [(0, 1.0), (3, 2.0)] {
         let components = &mut scene.entities[index].components;
@@ -143,13 +143,14 @@ fn component_inspector_previews_mixed_drags_and_rejects_out_of_range_text() -> a
     ));
     assert!(draw(vec![]).0.is_none());
 
-    let press = |key| egui::Event::Key {
+    let key_event = |key, pressed| egui::Event::Key {
         key,
         physical_key: None,
-        pressed: true,
+        pressed,
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     };
+    let press = |key| key_event(key, true);
     assert!(draw(pointer_down()).0.is_none());
     assert!(matches!(
         draw(vec![egui::Event::PointerMoved(first)]).0,
@@ -161,6 +162,23 @@ fn component_inspector_previews_mixed_drags_and_rejects_out_of_range_text() -> a
     assert!(draw(vec![press(egui::Key::Escape)]).0.is_none());
     assert!(draw(vec![egui::Event::PointerMoved(moved)]).0.is_none());
     assert!(draw(vec![button(moved, false)]).0.is_none());
+    assert!(draw(vec![key_event(egui::Key::Escape, false)]).0.is_none());
+
+    assert!(draw(pointer_down()).0.is_none());
+    assert!(draw(vec![button(origin, false)]).0.is_none());
+    let (draft, shapes) = draw(vec![egui::Event::Text("2.5".into())]);
+    assert!(draft.is_none());
+    assert!(
+        shapes
+            .iter()
+            .any(|shape| text_position(&shape.shape, "2.5").is_some())
+    );
+    assert!(draw(vec![press(egui::Key::Escape)]).0.is_none());
+    assert!(
+        draw(vec![key_event(egui::Key::Escape, false)]).0.is_none(),
+        "Escape must discard valid numeric text after focus is lost"
+    );
+    assert!(draw(vec![]).0.is_none());
 
     assert!(draw(pointer_down()).0.is_none());
     assert!(draw(vec![button(origin, false)]).0.is_none());
@@ -170,6 +188,29 @@ fn component_inspector_previews_mixed_drags_and_rejects_out_of_range_text() -> a
     assert!(shapes.iter().any(|shape| {
         text_position(&shape.shape, "Enter a number between -64 and 64").is_some()
     }));
+
+    assert!(draw(vec![key_event(egui::Key::Enter, false)]).0.is_none());
+    assert!(draw(pointer_down()).0.is_none());
+    assert!(draw(vec![button(origin, false)]).0.is_none());
+    assert!(draw(vec![egui::Event::Text("3.5".into())]).0.is_none());
+    let Some(InspectorEdit::Apply(EditCommand::SetEntityProperty {
+        entities,
+        property:
+            EntityPropertyEdit::Component {
+                component,
+                property,
+                value: Some(ComponentValue::Number(value)),
+            },
+        ..
+    })) = draw(vec![press(egui::Key::Enter)]).0
+    else {
+        panic!("Enter should commit the typed component value");
+    };
+    assert_eq!(entities, ["tip", "second"]);
+    assert_eq!(component, VISUAL_OFFSET_ID);
+    assert_eq!(property, "x");
+    assert_eq!(value, 3.5);
+    assert!(draw(vec![key_event(egui::Key::Enter, false)]).0.is_none());
     Ok(())
 }
 

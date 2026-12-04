@@ -24,6 +24,10 @@ fn indexed_radiance_mix(hash: u32, word: u32) -> u32 {
 
 fn indexed_hdr_radiance(surface: HdrMaterialVertex, center: vec4f, index: u32) -> HdrMaterialVertex {
     let key = select(bitcast<vec4u>(center), vec4u(0), center == vec4f(0.0));
+    return indexed_hdr_radiance_key(surface, key, index);
+}
+
+fn indexed_hdr_radiance_key(surface: HdrMaterialVertex, key: vec4u, index: u32) -> HdrMaterialVertex {
     var hash = indexed_radiance_mix(0x9e3779b9u, key.x);
     hash = indexed_radiance_mix(hash, key.y);
     hash = indexed_radiance_mix(hash, key.z);
@@ -52,6 +56,29 @@ fn indexed_hdr_radiance(surface: HdrMaterialVertex, center: vec4f, index: u32) -
     return surface;
 }
 
+fn indexed_hdr_basis_surface(
+    input: VisibilityMaterialInput, center: vec4f, tint: vec4f, basis: IndexedBasisInput, mode: f32,
+) -> HdrMaterialVertex {
+    if basis.x.w == 0.0 {
+        return indexed_hdr_surface(input, center, tint, mode);
+    }
+    return indexed_hdr_surface(
+        indexed_basis_surface(input, basis), vec4f(center.xyz, 1.0), tint, mode,
+    );
+}
+
+fn indexed_hdr_basis_radiance(
+    input: VisibilityMaterialInput, center: vec4f, tint: vec4f, basis: IndexedBasisInput,
+    index: u32, mode: f32,
+) -> HdrMaterialVertex {
+    let surface = indexed_hdr_basis_surface(input, center, tint, basis, mode);
+    if basis.x.w == 0.0 {
+        return indexed_hdr_radiance(surface, center, index);
+    }
+    let key = vec4u(0x7f800000u, u32(basis.x.w) - 1u, 0u, 0u);
+    return indexed_hdr_radiance_key(surface, key, index);
+}
+
 fn indexed_hdr_shadow(
     input: VisibilityMaterialInput, center_half_size: vec4f, tint: vec4f, matrix: mat4x4f,
 ) -> HdrShadowVertex {
@@ -60,6 +87,17 @@ fn indexed_hdr_shadow(
         matrix * vec4f(world, 1.0), input.uv, input.color.a * tint.a,
         vec3f(input.surface.w, 0.0, input.surface.z),
     );
+}
+
+fn indexed_hdr_basis_shadow(
+    input: VisibilityMaterialInput, center: vec4f, tint: vec4f, basis: IndexedBasisInput, matrix: mat4x4f,
+) -> HdrShadowVertex {
+    if basis.x.w == 0.0 {
+        return indexed_hdr_shadow(input, center, tint, matrix);
+    }
+    var surface = input;
+    surface.position = indexed_basis_offset(input.position, basis);
+    return indexed_hdr_shadow(surface, vec4f(center.xyz, 1.0), tint, matrix);
 }
 
 @vertex
@@ -99,12 +137,50 @@ fn vs_hdr_indexed_blend(
     return indexed_hdr_surface(input, center_half_size, tint, 2.0);
 }
 
+@vertex
+fn vs_hdr_indexed_material_basis(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> HdrMaterialVertex {
+    return indexed_hdr_basis_surface(input, center, tint, basis, 0.0);
+}
+
+@vertex
+fn vs_hdr_indexed_mask_basis(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> HdrMaterialVertex {
+    return indexed_hdr_basis_surface(input, center, tint, basis, 1.0);
+}
+
+@vertex
+fn vs_hdr_indexed_radiance_basis(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f,
+    basis: IndexedBasisInput, @builtin(vertex_index) index: u32,
+) -> HdrMaterialVertex {
+    return indexed_hdr_basis_radiance(input, center, tint, basis, index, 0.0);
+}
+
+@vertex
+fn vs_hdr_indexed_radiance_mask_basis(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f,
+    basis: IndexedBasisInput, @builtin(vertex_index) index: u32,
+) -> HdrMaterialVertex {
+    return indexed_hdr_basis_radiance(input, center, tint, basis, index, 1.0);
+}
+
+@vertex
+fn vs_hdr_indexed_blend_basis(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> HdrMaterialVertex {
+    return indexed_hdr_basis_surface(input, center, tint, basis, 2.0);
+}
+
 fn hdr_shade_solid(vertex: HdrMaterialVertex, front: bool, ambient: f32) -> vec4f {
-    let normal = hdr_normal_direction(vertex, front) * unit(vertex.normal_roughness.xyz);
+    let geometric = unit(vertex.normal_roughness.xyz);
+    let normal = hdr_normal_direction(vertex, front) * geometric;
     let albedo = vec4f(vertex.color.rgb, vertex.flags_metallic.z);
     let radiance = select(vertex.radiance_front, vertex.radiance_back, hdr_normal_direction(vertex, front) < 0.0);
     let surface = LitVertex(vertex.clip, vertex.position, normal, albedo, vertex.normal_roughness.w - 1.0, 0.0, radiance);
-    let color = shade_surface(surface, ambient, 1.0, vertex.emissive_occlusion.rgb, normal);
+    let color = shade_projected_surface(surface, ambient, 1.0, vertex.emissive_occlusion.rgb, normal, geometric);
     return vec4f(color.rgb, 1.0);
 }
 
@@ -145,6 +221,20 @@ fn vs_hdr_indexed_shadow_far(
     input: VisibilityMaterialInput, @location(9) center_half_size: vec4f, @location(10) tint: vec4f,
 ) -> HdrShadowVertex {
     return indexed_hdr_shadow(input, center_half_size, tint, lighting.shadow_cascades.far_matrix);
+}
+
+@vertex
+fn vs_hdr_indexed_shadow_basis(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> HdrShadowVertex {
+    return indexed_hdr_basis_shadow(input, center, tint, basis, lighting.light_matrix);
+}
+
+@vertex
+fn vs_hdr_indexed_shadow_far_basis(
+    input: VisibilityMaterialInput, @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> HdrShadowVertex {
+    return indexed_hdr_basis_shadow(input, center, tint, basis, lighting.shadow_cascades.far_matrix);
 }
 
 @fragment

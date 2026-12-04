@@ -1,0 +1,14 @@
+{
+  "id": "indexed-mesh-lods",
+  "title": "Indexed Mesh Detail Levels",
+  "background": [0.010, 0.020, 0.036],
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 2.8,
+    "environment": "studio"
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/lod-panel", "side": 64,
+    "cooked_materials": true, "lods": true, "orbit_radians_per_second": 0.13
+  }
+}

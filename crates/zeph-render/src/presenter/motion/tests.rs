@@ -12,6 +12,8 @@ use crate::{
 
 use super::*;
 
+mod indexed_sprites;
+
 const SIZE: Extent = Extent {
     width: 960,
     height: 600,
@@ -71,9 +73,7 @@ fn authored_id(renderer: &SceneRenderer, name: &str) -> EntityId {
 
 #[test]
 fn hierarchy_motion_uses_only_committed_samples_from_its_own_view() -> Result<()> {
-    let project = Project::read_manifest(
-        include_bytes!("../../../../../projects/showcase/project.json").as_slice(),
-    )?;
+    let project = crate::read_showcase_manifest()?;
     let index = project.scene_index(Some("hierarchy"))?;
     let mut renderer = SceneRenderer::new(&project, index)?;
     let mut history = MotionHistory::default();

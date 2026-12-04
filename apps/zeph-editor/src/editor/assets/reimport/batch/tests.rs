@@ -48,6 +48,7 @@ fn source_reimport_review_identifies_a_broken_model_and_keeps_other_edits_availa
         super::super::ReimportRequest {
             source: broken.into(),
             cooker: None,
+            recook_current: false,
         },
         &JobProgress::default(),
     )

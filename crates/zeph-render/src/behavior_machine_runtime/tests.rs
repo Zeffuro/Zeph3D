@@ -6,7 +6,10 @@ use zeph_input::{Action, Key, PlayerActions, Router};
 use zeph_rhi::Extent;
 use zeph_ui::menu::Command as MenuCommand;
 
-use crate::{GameplayValue, Project, SceneRenderer, action_replay::advance_replay_tick};
+use crate::{
+    GameplayValue, Project, SceneRenderer,
+    action_replay::{Recorder, Recording, advance_replay_tick},
+};
 
 fn component(fields: Value) -> Value {
     json!({"type":"zeph/behavior-state-machine","version":1,"fields":fields})
@@ -34,6 +37,115 @@ fn translation(play: &SceneRenderer, entity: &str) -> [f32; 3] {
         .find(|(id, _)| *id == entity)
         .unwrap()
         .1
+}
+
+#[test]
+fn pointer_area_uses_hierarchy_depth_and_replaces_its_own_visual_coverage() -> Result<()> {
+    check_pointer_area_camera("perspective", false)?;
+    check_pointer_area_camera("orthographic", false)?;
+    check_pointer_area_camera("orthographic", true)
+}
+
+fn check_pointer_area_camera(projection: &str, with_ui: bool) -> Result<()> {
+    let behavior = component(json!({
+        "initial":"Ready","states":[{"name":"Ready"},{"name":"Over"}],
+        "transitions":[{"from":"Ready","to":"Over","when":{"type":"pointer_over_visual"}},
+                       {"from":"Over","to":"Ready","when":{"type":"pointer_outside_visual"}}]
+    }));
+    let area = |width: f32, height: f32, planar| {
+        json!({
+            "type":"zeph/pointer-area","version":1,"fields":{"width":width,"height":height,"planar":planar}
+        })
+    };
+    let mut source = manifest(json!({"type":"entities","entities":[
+        {"id":"parent","name":"Parent","transform":{"translation":[-0.8,0.0,0.0]}},
+        {"id":"box","name":"Box Hotspot","parent":"parent","components":[area(1.5, 0.6, false), behavior.clone()]},
+        {"id":"rect","name":"Rectangular Hotspot","parent":"parent","transform":{"translation":[0,-1.25,0]},
+         "components":[area(0.5, 0.4, true), behavior.clone()]},
+        {"id":"cover","name":"Cover","visual":{"type":"cube"},
+         "transform":{"translation":[-0.35,0,0.7],"scale":[0.25,0.6,0.12]}},
+        {"id":"button","name":"Button","visual":{"type":"cube"},"transform":{"translation":[0.9,0,0]},
+         "components":[area(0.22, 0.4, true), behavior]}
+    ]}));
+    source["scenes"][0]["cameras"] = json!({"play":"front","views":[
+        {"id":"front","name":"Front","pose":{
+            "target":[0,0,0],"yaw":0,"pitch":0,"distance":4,"projection":projection,
+            "orthographic_depth":0,"fov_y_degrees":50,"orthographic_height":4
+        }}
+    ]});
+    let extent = Extent {
+        width: 640,
+        height: 480,
+    };
+    let project = if with_ui {
+        source["scenes"][0]["runtime_ui"] =
+            json!({"document":"ui/workshop","font":"texture/canvas-font"});
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+        Project::read_with_assets(&assets, serde_json::to_vec(&source)?.as_slice())?
+    } else {
+        load(&source)?
+    };
+    let mut play = SceneRenderer::new(&project, 0)?;
+    let menu_dimensions = [extent.width as f32, extent.height as f32];
+    if let Some(menu) = play.menu_mut() {
+        menu.layout(menu_dimensions, [0.0; 4])?;
+    }
+    let mut recorder = Recorder::live(&project, &play, 0)?;
+    play.frame_at_current_pose(&project, extent, Duration::ZERO)?;
+    let view = play.authored_pick_frame(extent).unwrap().view();
+    let box_center = view.project([-1.0, 0.0, 0.0]).unwrap();
+    let blocked = view.project([-0.35, 0.0, 0.7]).unwrap();
+    let rect = view.project([-0.8, -1.25, 0.0]).unwrap();
+    let button = view.project([0.9, 0.0, 0.0]).unwrap();
+    let button_art_only = view.project([1.18, 0.0, 0.5]).unwrap();
+    assert_eq!(
+        play.authored_pick_frame(extent)
+            .unwrap()
+            .pick(button_art_only),
+        Some("button")
+    );
+    assert_eq!(
+        play.authored_pick_frame(extent).unwrap().pick(blocked),
+        Some("cover"),
+        "{projection}"
+    );
+
+    for (tick, (point, expected)) in [
+        (box_center, Some("box")),
+        (blocked, None),
+        (rect, Some("rect")),
+        (button, Some("button")),
+        (button_art_only, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        play.update_visual_pointer(extent, Some(point));
+        advance_replay_tick(&mut play, tick as u32)?;
+        recorder.live_scene_step(Default::default(), &play)?;
+        for id in ["rect", "box", "button"] {
+            let state = play.behavior_machine_status(id).unwrap().0;
+            assert_eq!(
+                state,
+                if expected == Some(id) {
+                    "Over"
+                } else {
+                    "Ready"
+                },
+                "{projection}, HUD={with_ui}, {tick}: {id}"
+            );
+        }
+    }
+    let tape = recorder.finish().encode()?;
+    let mut replay = SceneRenderer::new(&project, 0)?;
+    Recording::parse(&tape)?.run(&project, 0, &mut replay, menu_dimensions)?;
+    for id in ["rect", "box", "button"] {
+        assert_eq!(
+            play.behavior_machine_status(id),
+            replay.behavior_machine_status(id)
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -241,6 +353,65 @@ fn behavior_inputs_timers_and_entry_writes_use_one_snapshot_per_tick() -> Result
     status(&play, "a", "Ready", 1);
     assert_eq!(translation(&play, "a"), [11.0, 1.0, 0.0]);
     Ok(())
+}
+
+#[test]
+fn behavior_integer_comparison_handles_below_equal_and_overshoot_in_play() -> Result<()> {
+    for (score, expected) in [
+        (1, [true, true, false, false, false]),
+        (2, [false, true, true, false, true]),
+        (3, [false, false, true, true, false]),
+    ] {
+        let comparisons = ["less_than", "at_most", "at_least", "greater_than", "equals"];
+        let entities: Vec<_> = comparisons
+            .into_iter()
+            .map(|comparison| {
+                let condition = if comparison == "equals" {
+                    json!({"type":"equals","variable":"score","value":2})
+                } else {
+                    json!({"type":"compare_integer","comparison":comparison,"variable":"score","value":2})
+                };
+                json!({"id":comparison,"name":comparison,"components":[component(json!({
+                    "initial":"Waiting","states":[{"name":"Waiting"},{"name":"Reached"}],
+                    "transitions":[{"from":"Waiting","to":"Reached","when":condition}]
+                }))]})
+            })
+            .collect();
+        let source = manifest(json!({
+            "type":"entities","gameplay_values":{"score":score},"entities":entities
+        }));
+        let project = load(&source)?;
+        let mut play = SceneRenderer::new(&project, 0)?;
+        advance_replay_tick(&mut play, 0)?;
+        for (comparison, passed) in comparisons.into_iter().zip(expected) {
+            if passed {
+                status(&play, comparison, "Reached", 0);
+            } else {
+                status(&play, comparison, "Waiting", 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn behavior_integer_comparison_rejects_non_integer_scene_variables() {
+    let behavior = component(json!({
+        "initial":"Waiting","states":[{"name":"Waiting"},{"name":"Reached"}],
+        "transitions":[{"from":"Waiting","to":"Reached",
+            "when":{"type":"compare_integer","comparison":"at_least","variable":"score","value":2}}]
+    }));
+    let mut source = manifest(json!({
+        "type":"entities","entities":[{"id":"actor","name":"Actor","components":[behavior]}]
+    }));
+    for (value, label) in [(json!(2.0), "Number"), (json!(true), "Toggle")] {
+        source["scenes"][0]["geometry"]["gameplay_values"] = json!({"score":value});
+        let error = format!("{:#}", load(&source).unwrap_err());
+        assert!(
+            error.contains(&format!("operand for \"score\" must be {label}")),
+            "{error}"
+        );
+    }
 }
 
 #[test]

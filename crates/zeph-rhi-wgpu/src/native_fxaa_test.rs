@@ -163,6 +163,7 @@ fn native_fxaa_filters_camera_edges_and_preserves_overlays() -> Result<()> {
     let lighting = LightingFrame {
         environment: None,
         radiance_3d: None,
+        material_decals: None,
         vertices: &lit,
         uniforms: LightingUniforms {
             camera_matrix: identity,

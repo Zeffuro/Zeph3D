@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 use zeph_asset::AssetId;
-use zeph_physics::MotorConfig3d;
+use zeph_physics::{MotorConfig3d, MotorShape3d};
 
 use crate::{
     CollisionLayer, MAX_TRIGGER_CONNECTIONS, TriggerConnection, scene_physics::layer_mask,
@@ -68,10 +68,18 @@ const fn distance(id: &'static str, label: &'static str, min: f32, default: f32)
     number(id, label, min, 100_000.0, "scene units", default)
 }
 
-const MOTOR_FIELDS: [ComponentField; 13] = [
+const MOTOR_FIELDS: [ComponentField; 16] = [
+    ComponentField {
+        id: "box",
+        label: "Shape",
+        kind: ComponentFieldKind::Bool,
+        default: ComponentValue::Bool(false),
+    },
     number("speed", "Speed", 0.0, 10_000.0, "scene units/s", 5.0),
     distance("radius", "Capsule radius", 0.001, 0.35),
-    distance("height", "Capsule height", 0.002, 1.7),
+    distance("width", "Width", 0.002, 0.7),
+    distance("height", "Height", 0.002, 1.7),
+    distance("depth", "Depth", 0.002, 0.7),
     distance("feet_offset", "Feet offset Y", -100_000.0, 0.0),
     number("gravity", "Gravity", 0.0, 10_000.0, "scene units/s²", 19.62),
     number(
@@ -156,9 +164,12 @@ fn decode_motor(fields: &Map<String, Value>) -> Result<DecodedComponent> {
         values[index] = MOTOR_FIELDS[index].decode(value)?;
     }
     let [
+        ComponentValue::Bool(box_shape),
         ComponentValue::Number(speed),
         ComponentValue::Number(radius),
+        ComponentValue::Number(width),
         ComponentValue::Number(height),
+        ComponentValue::Number(depth),
         ComponentValue::Number(feet_offset),
         ComponentValue::Number(gravity),
         ComponentValue::Number(slope),
@@ -173,11 +184,23 @@ fn decode_motor(fields: &Map<String, Value>) -> Result<DecodedComponent> {
     else {
         unreachable!("invalid Character Motor 3D schema");
     };
-    ensure!(
-        height >= radius * 2.0 && radius > skin,
-        "capsule height must be at least twice the radius, and radius must exceed skin"
-    );
+    let shape = if box_shape {
+        ensure!(
+            [width, height, depth]
+                .into_iter()
+                .all(|dimension| dimension * 0.5 > skin),
+            "box width, height and depth must each exceed twice the skin"
+        );
+        MotorShape3d::Box { width, depth }
+    } else {
+        ensure!(
+            height >= radius * 2.0 && radius > skin,
+            "capsule height must be at least twice the radius, and radius must exceed skin"
+        );
+        MotorShape3d::Capsule
+    };
     let motor = MotorConfig3d {
+        shape,
         radius,
         height,
         speed,
@@ -201,6 +224,22 @@ fn decode_motor(fields: &Map<String, Value>) -> Result<DecodedComponent> {
             face_movement,
         },
     ))
+}
+
+pub(super) fn motor_field_description(field: &str) -> Option<&'static str> {
+    match field {
+        "box" => Some(
+            "Use a capsule or a box. A box stays upright and aligned to the world axes as the visual turns.",
+        ),
+        "width" => Some("Full box width along world X."),
+        "height" => Some("Full height of the collision shape along world Y."),
+        "depth" => Some("Full box depth along world Z."),
+        "radius" => Some("Radius of the capsule. Used only for the Capsule shape."),
+        "feet_offset" => {
+            Some("World Y offset from the actor origin to the bottom of the collision shape.")
+        }
+        _ => None,
+    }
 }
 
 fn decode_box(fields: &Map<String, Value>) -> Result<DecodedComponent> {

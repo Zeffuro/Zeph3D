@@ -33,8 +33,13 @@ impl Editor {
                 }
             }
             Some(InspectorEdit::BindClips(source)) if !self.inspector_drag => {
-                if let Err(error) = self.start_clip_binding(&source) {
+                if let Err(error) = self.start_clip_binding(&source, None) {
                     self.error = Some(format!("Add clips: {error:#}"));
+                }
+            }
+            Some(InspectorEdit::RetargetClip { source, recipe }) if !self.inspector_drag => {
+                if let Err(error) = self.start_clip_binding(source.as_str(), Some(recipe)) {
+                    self.error = Some(format!("Retarget clip: {error:#}"));
                 }
             }
             Some(InspectorEdit::Apply(command)) if !self.inspector_drag => self.execute(command),

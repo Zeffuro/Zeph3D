@@ -1,4 +1,6 @@
 use eframe::egui;
+use zeph_asset::AssetId;
+use zeph_render::EntityVisual;
 
 use super::{InspectorAssets, InspectorEdit, property_row};
 use crate::editor::{
@@ -6,10 +8,13 @@ use crate::editor::{
     workbench_inspector::property_section,
 };
 
+mod retarget;
+
 #[derive(Default)]
 pub(super) struct Inspector {
     source: String,
     picker: AssetPicker,
+    retarget: Option<Box<retarget::Dialog>>,
     #[cfg(windows)]
     browse_error: Option<String>,
 }
@@ -19,6 +24,7 @@ impl Inspector {
         &mut self,
         ui: &mut egui::Ui,
         assets: &InspectorAssets<'_>,
+        visual: &Option<EntityVisual>,
         searching: bool,
     ) -> Option<InspectorEdit> {
         let animation = assets.animation.as_ref()?;
@@ -26,7 +32,7 @@ impl Inspector {
         if animation.playing {
             return None;
         }
-        property_section(ui, "External animation clips", false, searching, |ui| {
+        let binding = property_section(ui, "External animation clips", false, searching, |ui| {
             ui.weak("Add named clips from a matching rig to a new copy of this visual's animation asset.");
             property_row(ui, "Clip source", |ui, label| {
                 let field = ui.add(egui::TextEdit::singleline(&mut self.source)
@@ -59,10 +65,34 @@ impl Inspector {
             if let Some(error) = &self.browse_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
-            ui.add_enabled(!self.source.trim().is_empty(),
-                    egui::Button::new("Add clips"))
-                .on_hover_text("Keep the current playback and state bindings. Choose the added clips in Playback, Locomotion or an Animation State Machine.")
-                .clicked().then(|| InspectorEdit::BindClips(self.source.trim().to_owned()))
-        }).flatten()
+            let donor = AssetId::parse(self.source.trim()).ok()
+                .filter(|id| animation.catalog.contains(id));
+            let target = match visual {
+                Some(EntityVisual::Skinned { asset, .. }) => animation.project.animation_asset(asset),
+                _ => None,
+            };
+            ui.horizontal_wrapped(|ui| {
+                let bind = ui.add_enabled(!self.source.trim().is_empty(), egui::Button::new("Add clips"))
+                    .on_hover_text("Keep the current playback and state bindings. Choose the added clips in Playback, Locomotion or an Animation State Machine.")
+                    .clicked();
+                if ui.add_enabled(donor.is_some() && target.is_some(), egui::Button::new("Retarget clip…"))
+                    .on_disabled_hover_text("Choose an imported donor animation with From Assets.")
+                    .clicked()
+                    && let (Some(donor), Some(target)) = (donor, target)
+                {
+                    self.retarget = Some(Box::new(retarget::Dialog::new(ui.ctx().clone(), root, donor, target)));
+                }
+                bind.then(|| InspectorEdit::BindClips(self.source.trim().to_owned()))
+            }).inner
+        }).flatten();
+        let mut retargeted = None;
+        if let Some(dialog) = &mut self.retarget {
+            let (open, edit) = dialog.show(ui.ctx());
+            retargeted = edit;
+            if !open {
+                self.retarget = None;
+            }
+        }
+        retargeted.or(binding)
     }
 }

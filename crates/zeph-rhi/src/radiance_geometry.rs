@@ -217,7 +217,6 @@ impl IndexedGeometry<'_> {
         active
             .try_reserve_exact(self.residents.len().min(indexed_count))
             .context("reserve radiance geometry placements")?;
-        let instances = self.residents.as_slice();
         for (draws, slots) in self.groups() {
             active.clear();
             active.extend(slots.filter(|&slot| self.residents.slot_active(slot)));
@@ -226,7 +225,8 @@ impl IndexedGeometry<'_> {
                     .get(draw_range(draw))
                     .context("invalid radiance index range")?;
                 for &slot in &active {
-                    let instance = instances[slot];
+                    let instance = self.residents.instance(slot);
+                    let basis = self.residents.basis(slot);
                     for triangle in triangles.as_chunks::<3>().0 {
                         let triangle = triangle.map(|index| Into::<u32>::into(index) as usize);
                         ensure!(
@@ -238,11 +238,11 @@ impl IndexedGeometry<'_> {
                         let double_sided =
                             draw.is_solid_hdr_material() || vertices[0].surface[3] != 1.0;
                         let vertices = vertices.map(|vertex| RadianceVertex {
-                            position: std::array::from_fn(|axis| {
-                                instance.center_half_size[axis]
-                                    + vertex.position[axis] * instance.center_half_size[3]
-                            }),
-                            normal: position_lanes(vertex.normal_roughness),
+                            position: instance.world_position(vertex.position, basis),
+                            normal: basis.map_or_else(
+                                || position_lanes(vertex.normal_roughness),
+                                |basis| basis.normal(position_lanes(vertex.normal_roughness)),
+                            ),
                             color: std::array::from_fn(|channel| {
                                 vertex.color[channel] * instance.color[channel]
                             }),

@@ -3589,6 +3589,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
+name = "scoped-tls-hkt"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9603871ffe5df3ac39cb624790c296dbd47a400d202f56bf3e414045099524d"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4914,8 +4920,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "29.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97ace1c17727311c22a46e4e3faf56ea6de81af99dcc839bdfb54857b94d448d"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -5588,6 +5592,7 @@ version = "0.1.0"
 dependencies = [
  "glam 0.27.0",
  "libloading",
+ "scoped-tls-hkt",
  "serde",
  "tempfile",
 ]
@@ -5659,6 +5664,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
  "winit",
  "zeph-asset",
  "zeph-audio",
@@ -5763,6 +5769,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "glam 0.27.0",
+ "rayon",
+ "scoped-tls-hkt",
  "serde_json",
  "wat",
  "zeph-ecs",

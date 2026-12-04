@@ -6,7 +6,7 @@ Import assets in the editor or cook them with `zeph-cook`. Scene references use 
 
 ## Import in the editor
 
-Drop one glTF or GLB from your file manager directly onto the editable **Viewport** to import it and place it where you release. Extract ZIP downloads to a folder and keep the model's buffers and textures in their original relative folders. The editor selects the new entity after placement. If the active scene changes or receives another edit during import, the model stays available in **Assets**. Drop the unchanged file again to place another instance using the cooked asset. Undo removes the placed entity and keeps the asset.
+Drop one glTF or GLB from your file manager directly onto the editable **Viewport** to import it and place it where you release. Extract ZIP downloads to a folder and keep the model's buffers and textures in their original relative folders. The viewport and Console report the imported or reused asset ID and the new entity, which the editor selects in the Hierarchy. If the active scene changes or receives another edit during import, the model stays available in **Assets**. Drop the unchanged file again to place another instance using the cooked asset. Undo removes the placed entity and keeps the asset.
 
 Drop files from your file manager onto the **Assets** dock. On Windows, **Import files…** also opens a picker for one or more files. Zeph3D copies supported sources and their dependencies into the project and cooks them in the background. Different files with the same name get separate IDs such as `mesh/model` and `mesh/model-2`. An unchanged re-drop selects the matching cooked asset. Choose any asset in the import result menu to reveal it.
 
@@ -41,6 +41,8 @@ Select an asset in **Assets** and choose **Move or rename…**. Enter an unused 
 ## Cook a static mesh
 
 The cooker accepts static triangle meshes from glTF or GLB and writes a `.zasset` containing geometry, bounds, and source fingerprints. Open **Imported glTF Materials** in the showcase to see a panel with textured enamel, a cutout grille, and blended glass. The cooker preserves primitive material assignments and embeds mipmapped KTX2 textures for base color, metallic/roughness, normals, occlusion, and emissive. It accepts PNG and JPEG images from relative files, data URIs, and GLB buffer views. Each map can select its own TEXCOORD set.
+
+Static and skinned glTF imports preserve `KHR_materials_emissive_strength`. Values above 1 increase the material’s emitted light in HDR. Enable bloom in the scene to turn sufficiently bright emission into a visible glow. To upgrade a previously imported model, select its file under **Assets → Sources**, then choose **Recook dependents** in its details. [glTF emissive strength extension](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_emissive_strength)
 
 Open **glTF Texture Samplers** and use **Step** or **Play** to rotate the panel. The top row compares clamp, repeat, and mirrored repeat. The bottom row compares base-level nearest sampling, linear sampling within one mip level, and trilinear filtering. Each texture binding preserves its glTF wrap and filter settings, even when several bindings share an image. Older cooked meshes and authored materials keep nearest filtering with clamp addressing.
 

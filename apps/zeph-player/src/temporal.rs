@@ -83,13 +83,13 @@ fn input<'a>(
         motion.and_then(|motion| motion.hdr.map(|hdr| (hdr, motion.continuous)))
     {
         (Some(TemporalInput::Hdr(hdr)), continuous)
-    } else if frame.visibility.is_some() || frame.lighting.is_some() {
-        (Some(TemporalInput::Clip(&[])), previous_temporal)
     } else if let Some(motion) = motion {
         (
             Some(TemporalInput::Clip(motion.vertices)),
             motion.continuous,
         )
+    } else if frame.visibility.is_some() || frame.lighting.is_some() {
+        (Some(TemporalInput::Clip(&[])), previous_temporal)
     } else {
         (None, false)
     }
@@ -103,9 +103,7 @@ mod tests {
 
     #[test]
     fn a_skipped_draw_and_a_resize_reseed_the_player_history() -> Result<()> {
-        let project = Project::read_manifest(
-            include_bytes!("../../../projects/showcase/project.json").as_slice(),
-        )?;
+        let project = crate::test_showcase::project()?;
         let mut scene = SceneRenderer::new(&project, project.scene_index(Some("hierarchy"))?)?;
         let textures = SceneTextureCache::default();
         let mut history = History::new(AntiAliasing::Taa).unwrap();

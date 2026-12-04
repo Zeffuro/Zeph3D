@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{Arc, OnceLock},
 };
 
@@ -18,22 +18,56 @@ use crate::{
     script_state::ScriptState,
 };
 
+mod spawned;
+pub use spawned::SpawnedLuauRecipe;
+
 const SELF_ACTOR: u32 = 1;
+const ENTITY_GRANTS: Capabilities = Capabilities {
+    read_positions: true,
+    move_actors: true,
+};
 
 type Fault = Arc<OnceLock<String>>;
 
 #[derive(Default)]
 pub(super) struct EntityLuau {
-    faults: HashMap<EntityId, Fault>,
-    uses_properties: bool,
+    faults: BTreeMap<EntityId, Fault>,
+    property_users: usize,
+    system_installed: bool,
+    spawned_enabled: bool,
 }
 
 pub(super) struct Attachment {
-    entity: EntityId,
+    pub(super) entity: EntityId,
     speed: f32,
     pub(super) script: Script,
     pub(super) references: crate::entity_references::ReferenceBindings,
     fault: Fault,
+    spawned: bool,
+}
+
+impl Attachment {
+    fn new(entity: EntityId, speed: f32, script: Script, spawned: bool) -> Self {
+        Self {
+            entity,
+            speed,
+            script,
+            references: Default::default(),
+            fault: Fault::default(),
+            spawned,
+        }
+    }
+}
+
+impl EntityLuau {
+    fn install(&mut self, attachments: &mut Vec<Attachment>, attachment: Attachment) {
+        let previous = self
+            .faults
+            .insert(attachment.entity, attachment.fault.clone());
+        debug_assert!(previous.is_none());
+        self.property_users += usize::from(attachment.script.uses_entity_properties());
+        attachments.push(attachment);
+    }
 }
 
 impl Runtime {
@@ -108,48 +142,44 @@ impl Runtime {
             "entity already has a Rust Script attachment"
         );
         ensure!(speed.is_finite(), "Luau speed must be finite");
-        let grants = Capabilities {
-            read_positions: true,
-            move_actors: true,
-        };
         let script = if declared.is_some() {
-            Script::new_with_declared_properties(name, source, grants, declared)?
+            Script::new_with_declared_properties(name, source, ENTITY_GRANTS, declared)?
         } else {
-            Script::new_with_properties(name, source, grants, properties)?
+            Script::new_with_properties(name, source, ENTITY_GRANTS, properties)?
         };
-        if self.entity_luau.faults.is_empty() {
+        self.install_luau_system();
+        if script.uses_entity_properties() {
+            self.property_topology.enable();
+        }
+        let mut state = self
+            .resources
+            .get_mut::<ScriptState>()
+            .expect("entity Luau attachments");
+        self.entity_luau.install(
+            &mut state.luau,
+            Attachment::new(entity, speed, script, false),
+        );
+        state.prefab_spawns.reserve_authored_script(0);
+        Ok(())
+    }
+
+    fn install_luau_system(&mut self) {
+        if !self.entity_luau.system_installed {
             self.ensure_script_state();
-            let access = self.native_properties.script_access();
+            let (access, native) = self.native_properties.script_access();
             self.add_fixed_system(
                 "entity Luau",
                 access
                     .write::<Pose>()
                     .write_resource::<ScriptState>()
                     .write_resource::<Extraction>(),
-                step,
+                move |context| step(context, &native),
             );
+            self.entity_luau.system_installed = true;
         }
-        let fault = Fault::default();
-        if script.uses_entity_properties() {
-            self.property_topology.enable();
-        }
-        self.entity_luau.uses_properties |= script.uses_entity_properties();
-        self.resources
-            .get_mut::<ScriptState>()
-            .expect("entity Luau attachments")
-            .luau
-            .push(Attachment {
-                entity,
-                speed,
-                script,
-                references: Default::default(),
-                fault: fault.clone(),
-            });
-        self.entity_luau.faults.insert(entity, fault);
-        Ok(())
     }
 
-    /// The first fixed-update fault, which disables this attachment for the runtime's lifetime.
+    /// The first fixed-update fault, which disables the attachment until removal.
     pub fn luau_fault(&self, entity: EntityId) -> Option<&str> {
         self.entity_luau
             .faults
@@ -170,13 +200,16 @@ impl Runtime {
     }
 
     pub fn has_luau_scripts(&self) -> bool {
-        !self.entity_luau.faults.is_empty()
+        self.entity_luau.supports_spawned() || !self.entity_luau.faults.is_empty()
     }
 
     pub fn has_luau_gameplay(&self) -> bool {
         self.has_luau_scripts()
             && self.resources.get::<ScriptState>().is_some_and(|state| {
-                self.entity_luau.uses_properties
+                self.entity_luau.property_users != 0
+                    || state.trigger_events.enabled
+                    || state.visual_pointer_events.is_some()
+                    || state.world_selection.is_some()
                     || !state.values.is_empty()
                     || !state.widgets.states.is_empty()
                     || state.ui_events.enabled
@@ -192,7 +225,10 @@ impl Runtime {
     }
 }
 
-fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
+fn step(
+    context: &mut SystemContext<'_>,
+    native: &crate::native_properties::NativeGroups,
+) -> Result<(), SystemError> {
     let tick = context.time().tick;
     let mut visibility = Vec::new();
     let mut state = context.resources.get_mut::<ScriptState>()?;
@@ -207,19 +243,42 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         camera,
         hierarchy,
         reference_updates,
+        runtime_entities,
+        trigger_events,
+        visual_pointer_events,
+        world_selection,
+        prefab_spawns,
         outlines,
+        animation,
         luau,
         ..
     } = &mut *state;
-    let use_gameplay = !values.is_empty()
+    let runtime_events = trigger_events.at_tick(tick);
+    let pointer_events = visual_pointer_events
+        .as_mut()
+        .map(|events| events.at_tick(tick));
+    let world_selection = world_selection
+        .as_mut()
+        .map(|selection| selection.at_tick(tick));
+    let use_gameplay = runtime_events.is_some()
+        || pointer_events.is_some()
+        || world_selection.is_some()
+        || !values.is_empty()
         || !widgets.states.is_empty()
         || ui_events.enabled
         || input.is_some()
         || catalog.is_some()
         || camera.is_some();
     let events = ui_events.at_tick(tick);
+    let queries_available = runtime_events.is_some()
+        || pointer_events.is_some()
+        || world_selection.is_some()
+        || crate::raycasts::has_source();
     reference_updates.begin(tick, &mut context.components);
     for attachment in luau {
+        let entity_source = queries_available
+            || prefab_spawns.enabled_for(attachment.entity)
+            || runtime_entities.has_handles(attachment.entity);
         let referenced = attachment.references.is_active();
         let mut pose = context.components.get_mut::<Pose>(attachment.entity)?;
         if attachment.script.uses_entity_properties() || referenced {
@@ -238,55 +297,67 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         let outline = outlines.get(attachment.entity);
         let entity = (attachment.script.uses_entity_properties() || referenced)
             .then(|| pose.script_properties(outline));
+        let before = entity.or_else(|| entity_source.then(|| pose.script_properties(outline)));
         drop(pose);
         if referenced {
             attachment.script.with_entity_references(|frame| {
                 attachment
                     .references
-                    .sample(frame, &mut context.components, outlines)
+                    .sample(frame, &mut context.components, (outlines, animation))
             });
         }
-        let result = if !use_gameplay && outline.is_none() && entity.is_none() {
-            attachment
-                .script
-                .step_with_speed(tick, &[actor], attachment.speed)
-                .map(|moves| (moves, GameplayWrites::default()))
-        } else {
-            let has_target = |name: &str| {
-                camera
-                    .as_ref()
-                    .is_some_and(|camera| camera.targets.contains_key(name))
-            };
-            attachment.script.step_with_gameplay_extensions(
-                tick,
-                &[actor],
-                attachment.speed,
-                GameplayInput {
-                    triggers,
-                    values,
-                    ui: &widgets.states,
-                    ui_events: events,
-                    actions: input.as_ref(),
-                },
-                GameplayExtensions {
-                    entity,
-                    outline,
-                    catalog: catalog.as_ref(),
-                    camera: camera.as_ref().map(|camera| CameraInput {
-                        views: &camera.views,
-                        has_target: &has_target,
-                        active: camera.active,
-                        scripted: camera.scripted,
-                        can_request: camera.accepts_requests && camera.pending.is_none(),
-                    }),
-                },
-            )
-        };
+        let spawn_checkpoint = prefab_spawns.checkpoint();
+        let result = runtime_entities.run(
+            entity_source.then_some(attachment.entity),
+            &mut context.components,
+            (outlines, animation, hierarchy, native),
+            (runtime_events, pointer_events, world_selection),
+            prefab_spawns,
+            || {
+                if !use_gameplay && outline.is_none() && entity.is_none() {
+                    attachment
+                        .script
+                        .step_with_speed(tick, &[actor], attachment.speed)
+                        .map(|moves| (moves, GameplayWrites::default()))
+                } else {
+                    let has_target = |name: &str| {
+                        camera
+                            .as_ref()
+                            .is_some_and(|camera| camera.targets.contains_key(name))
+                    };
+                    attachment.script.step_with_gameplay_extensions(
+                        tick,
+                        &[actor],
+                        attachment.speed,
+                        GameplayInput {
+                            triggers,
+                            values,
+                            ui: &widgets.states,
+                            ui_events: events,
+                            actions: input.as_ref(),
+                        },
+                        GameplayExtensions {
+                            entity,
+                            outline,
+                            catalog: catalog.as_ref(),
+                            camera: camera.as_ref().map(|camera| CameraInput {
+                                views: &camera.views,
+                                has_target: &has_target,
+                                active: camera.active,
+                                scripted: camera.scripted,
+                                can_request: camera.accepts_requests && camera.pending.is_none(),
+                            }),
+                        },
+                    )
+                }
+            },
+        );
         match result {
             Ok((commands, writes)) => {
                 let movement = commands.first().map(|command| command.position);
-                if referenced {
-                    let before = entity.expect("reference owner snapshot");
+                let transaction = referenced || !runtime_entities.writes().is_empty();
+                if transaction {
+                    let before = before.expect("reference owner snapshot");
                     let mut after = writes.entity.unwrap_or(before);
                     if let Some(position) = movement {
                         after.translation = position;
@@ -297,14 +368,15 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                     let result = attachment.script.with_entity_references(|frame| {
                         reference_updates.commit(
                             &attachment.references,
-                            frame,
+                            (frame, runtime_entities.writes(), native),
                             (attachment.entity, before, after),
                             hierarchy,
                             &mut context.components,
-                            outlines,
+                            (outlines, animation),
                         )
                     });
                     if let Err(error) = result {
+                        prefab_spawns.rollback(spawn_checkpoint);
                         attachment.script.finish_declared_properties(false);
                         let _ = attachment.fault.set(error.to_string());
                         continue;
@@ -317,6 +389,7 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                         &after,
                         movement,
                     ) {
+                        prefab_spawns.rollback(spawn_checkpoint);
                         attachment.script.finish_declared_properties(false);
                         let _ = attachment.fault.set(error.to_string());
                         continue;
@@ -333,7 +406,7 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                         .current
                         .translation = Vec3::from_array(position);
                 }
-                if !referenced && let Some(style) = writes.outline {
+                if !transaction && let Some(style) = writes.outline {
                     outlines.update(attachment.entity, style);
                 }
                 if let Some(visible) = writes.visible {
@@ -352,6 +425,7 @@ fn step(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
                 attachment.script.finish_declared_properties(true);
             }
             Err(error) => {
+                prefab_spawns.rollback(spawn_checkpoint);
                 attachment.script.finish_declared_properties(false);
                 let _ = attachment.fault.set(error.to_string());
             }

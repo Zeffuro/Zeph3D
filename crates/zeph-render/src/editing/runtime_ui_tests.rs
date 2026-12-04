@@ -6,6 +6,8 @@ use zeph_ui::{
 
 use super::*;
 
+mod grid;
+
 fn showcase() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase")
 }
@@ -721,13 +723,69 @@ fn invalid_runtime_ui_preview_preserves_the_prior_candidate() -> Result<()> {
         )
     });
     let error = session.preview_transaction(oversized).unwrap_err();
-    assert!(format!("{error:#}").contains("exceed the vertex submission limit"));
+    assert!(format!("{error:#}").contains("runtime UI exceeds the vertex submission limit"));
     assert_eq!(session.manifest_json()?, prior);
     session.preview_transaction([text(&id, "CANDIDATE"), text(&id, "INPUT LAB")])?;
     assert!(!session.commit_transaction()?);
     assert_eq!(session.manifest_json()?, initial);
     assert!(!session.can_undo());
     Ok(())
+}
+
+#[test]
+fn linked_hud_and_full_streamed_world_keep_independent_budgets() -> Result<()> {
+    let world = (0..113)
+        .map(|index| {
+            json!({
+                "id":format!("cube-{index}"),"name":format!("Cube {index}"),"visual":{"type":"cube"}
+            })
+        })
+        .collect::<Vec<_>>();
+    let document = AssetId::parse("ui/shared")?;
+    let manifest = serde_json::to_vec(&json!({
+        "version":1,"title":"Full world with HUD","default_scene":"menu",
+        "scenes":[
+            {"id":"menu","title":"Menu","background":[0,0,0],
+             "geometry":{"type":"entities","entities":[]},
+             "runtime_ui":{"document":document,"font":"texture/canvas-font"}},
+            {"id":"world","title":"World","background":[0,0,0],
+             "geometry":{"type":"entities","entities":world}}
+        ],
+        "runtime_ui_overrides":{"ui/shared":{"schema_version":3,"nodes":[
+            {"id":1,"kind":{"type":"label"},"text":"WORLD AND HUD ARE VISIBLE","layout":{"size":[300,32]}}
+        ]}}
+    }))?;
+    let mut session = EditSession::read_manifest(manifest.as_slice())?;
+    session.execute(EditCommand::LinkRuntimeUi {
+        scene: "world".into(),
+        source_scene: "menu".into(),
+    })?;
+    let project = session.project();
+    let mut scene = crate::SceneRenderer::new(project, 1)?;
+    let texture = zeph_rhi::TextureSlots::default().insert(());
+    let size = zeph_rhi::Extent {
+        width: 640,
+        height: 480,
+    };
+    scene
+        .frame_at_current_pose(project, size, std::time::Duration::ZERO)?
+        .with_frame(Some(texture), |frame| {
+            frame.validate()?;
+            assert!(frame.visibility.is_none());
+            let overlay = frame
+                .draws
+                .iter()
+                .filter(|draw| draw.is_screen_overlay())
+                .map(|draw| draw.vertex_count as usize)
+                .sum::<usize>();
+            assert!(overlay > 0);
+            assert_eq!(
+                frame.vertices.len() - overlay,
+                113 * crate::geometry::CUBE_VERTICES
+            );
+            assert!(frame.vertices.len() > zeph_rhi::MAX_VERTICES);
+            Ok(())
+        })
 }
 
 #[test]

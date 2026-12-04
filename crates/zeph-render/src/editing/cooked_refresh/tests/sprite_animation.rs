@@ -112,6 +112,7 @@ fn sprite_animation_edit_validates_linked_graph_and_pending_texture() -> Result<
 
     let mut machine = AnimationStateMachine {
         initial: "Idle".into(),
+        inputs: Default::default(),
         states: vec![AnimationState {
             name: "Idle".into(),
             clip: "Missing".into(),

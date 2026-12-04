@@ -179,6 +179,7 @@ fn verify_mixed(viewport: &mut WgpuViewport, gpu: bool) -> Result<[Vec<u8>; 5]> 
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &[],
             uniforms,
         }),

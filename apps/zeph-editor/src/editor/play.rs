@@ -72,6 +72,7 @@ pub(super) struct Session {
     pub scene: usize,
     pub renderer: SceneRenderer,
     pub(super) visiting_hierarchy: Option<Box<super::EntityEditor>>,
+    spawned_hierarchy: super::entities::SpawnedHierarchy,
     pub tick: u32,
     paused: bool,
     clock: Option<Instant>,
@@ -81,6 +82,7 @@ pub(super) struct Session {
     instance: u64,
     position_dialog: Option<positions::PositionDialog>,
     pub(super) input: Option<super::input::RuntimeInput>,
+    camera_drag: Option<Box<view_input::CameraDrag>>,
     recording: Option<recording::Capture>,
     reported_script_faults: HashSet<String>,
 }
@@ -149,6 +151,7 @@ impl Session {
             scene,
             renderer,
             visiting_hierarchy: None,
+            spawned_hierarchy: Default::default(),
             tick: 0,
             paused: false,
             clock: None,
@@ -160,6 +163,7 @@ impl Session {
             recording: None,
             reported_script_faults: HashSet::new(),
             input,
+            camera_drag: None,
         })
     }
 
@@ -526,9 +530,12 @@ impl Editor {
                     if let Some(rows) = ui.item_rows(item.id) {
                         let visible = rows.visible.iter().enumerate().filter_map(|(slot, entry)| {
                             let rect = rows.content_row_bounds(slot, ui.scale()).intersect(rows.bounds);
-                            (!rect.is_empty()).then(|| json!({"id": entry.id, "label": entry.label, "rect": [rect.min, rect.max]}))
+                            (!rect.is_empty()).then(|| json!({"id": entry.id, "label": entry.label,
+                                "icon": entry.icon, "rect": [rect.min, rect.max]}))
                         }).collect::<Vec<_>>();
-                        value["item_list"] = json!({"total": rows.total, "first": rows.first,
+                        let show_icons = matches!(ui.document().nodes[item.node_index].kind,
+                            zeph_ui::Widget::ItemList { show_icons: true, .. });
+                        value["item_list"] = json!({"total": rows.total, "first": rows.first, "show_icons": show_icons,
                             "active": ui.data_item(item.id, rows.active).map(|entry| &entry.id),
                             "selected": rows.selected.and_then(|index| ui.data_item(item.id, index)).map(|entry| &entry.id),
                             "visible": visible,
@@ -606,7 +613,7 @@ impl Editor {
         });
     }
 
-    pub(super) fn inspect_play_frame(&mut self) -> Result<Value> {
+    pub(super) fn inspect_play_frame(&mut self, skin_pose_for: Option<&str>) -> Result<Value> {
         let session = self
             .play
             .session
@@ -675,6 +682,9 @@ impl Editor {
         }
         if let Some(values) = session.renderer.gameplay_values() {
             report["gameplay_values"] = serde_json::to_value(&*values)?;
+        }
+        if let Some(entity) = skin_pose_for {
+            report["skin_pose"] = serde_json::to_value(session.renderer.fixed_skin_pose(entity)?)?;
         }
         Ok(report)
     }

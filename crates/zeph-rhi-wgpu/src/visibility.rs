@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use wgpu::BufferUsages as Usage;
 use zeph_rhi::{
     AlphaMode, BufferUpdate, Draw, Extent, Frame, IndexedFrameInputs, IndexedTransparency,
@@ -9,9 +9,12 @@ use zeph_rhi::{
 
 use crate::{attachments::DEPTH_FORMAT, gpu_errors, texture::Textures, timing::Timing};
 
+mod affine_preparation;
+mod basis_stream;
 mod blend;
 mod cull;
 mod diagnostics;
+mod direct_selection;
 mod indexed_hdr;
 mod lod_cull;
 mod material;
@@ -23,6 +26,8 @@ mod temporal;
 mod translation;
 mod upload;
 
+use affine_preparation::AffinePreparation;
+use basis_stream::CameraBasisStream;
 use blend::BlendInstances;
 pub(super) use blend::{IndexedBlendWork, draw_run};
 use cull::InstanceUpdate;
@@ -30,9 +35,10 @@ pub(super) use cull::UploadDiagnostic;
 pub(super) use cull::{Culler, DRAW_BYTES};
 pub(super) use cull::{capacity, supports_draw_count};
 pub use diagnostics::{IndexedShadeSubmission, IndexedVisibility, VisibilityComputeLimit};
+use direct_selection::{DirectSelection, same_selection_view};
 pub(super) use indexed_hdr::{IndexedCamera, IndexedGeometry};
-pub(super) use material::INDEXED_MATERIAL_BUFFERS;
-use material::MaterialPipelines;
+pub(super) use material::{INDEXED_BASIS_BUFFERS, INDEXED_MATERIAL_BUFFERS};
+use material::{MaterialPass, MaterialPipelines};
 pub(crate) use mixed_lod_cull::FUSED_TRANSLATION_STORAGE_BUFFERS;
 pub(super) use shadows::IndexedShadowWork;
 use shadows::ShadowInstances;
@@ -117,25 +123,43 @@ pub(super) struct Visibility {
     pub(super) upload_diagnostic: Option<UploadDiagnostic>,
     culler: Option<Culler>,
     indirect: [DrawPipelines; 3],
-    direct: Option<CpuBatch>,
+    direct: Option<Box<CpuBatch>>,
     cube: Option<MeshBuffers>,
     mesh: Option<(VisibilityMesh, MeshBuffers)>,
     pub(super) mesh_upload_bytes: usize,
     mesh_copy_bytes: usize,
     shadows: ShadowInstances,
     blend: BlendInstances,
+    affine_preparation: AffinePreparation,
+    shared_affine_material: bool,
 }
 
 impl Visibility {
-    pub(super) fn new(ray_shadows: bool) -> Self {
+    pub(super) fn new(ray_shadows: bool, backend: wgpu::Backend) -> Self {
         Self {
             ray_shadows,
+            affine_preparation: AffinePreparation::new(backend),
+            shared_affine_material: backend == wgpu::Backend::Dx12,
             ..Self::default()
         }
     }
 
     pub(super) fn frame_inputs(&self) -> IndexedFrameInputs {
         self.frame_inputs
+    }
+
+    pub(super) fn clear_affine_preparation(&mut self) {
+        self.affine_preparation.retain_request(None);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn join_affine_preparation(&mut self) {
+        self.affine_preparation.join();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn affine_preparation_counts(&self) -> (usize, usize) {
+        self.affine_preparation.counts()
     }
 
     pub(super) fn prepare(
@@ -152,6 +176,13 @@ impl Visibility {
             diagnostic.sample = None;
         }
         let batch = frame.visibility.unwrap();
+        let basis = batch
+            .resident_instances()
+            .is_some_and(|resident| !resident.bases().is_empty());
+        ensure!(
+            !basis || !gpu,
+            "indexed instance bases require direct raster"
+        );
         self.prepare_mesh(device, queue, batch.mesh())?;
 
         if frame.lighting.is_none() {
@@ -163,6 +194,14 @@ impl Visibility {
             )?;
         }
         let target = (!raster.temporal && frame.lighting.is_none()).then_some(raster.target);
+        let rest_basis = self.shared_affine_material
+            && !gpu
+            && target.is_some()
+            && !frame.draws.is_empty()
+            && batch.may_use_script_bases();
+        let affine =
+            self.affine_preparation
+                .observe(batch, frame.draws, target.filter(|_| !rest_basis));
         self.frame_inputs.blend = self.blend.prepare(device, queue, frame, raster, textures)?;
         self.frame_inputs.blend_camera_uploaded = self.frame_inputs.blend != BufferUpdate::None
             && !raster.temporal
@@ -208,6 +247,7 @@ impl Visibility {
                     (view, Some(storage)),
                     target,
                     frame.draws,
+                    false,
                 )?;
             }
             let index_count_uploaded = index_count_uploaded || recreated;
@@ -231,22 +271,31 @@ impl Visibility {
                 self.direct = Some(gpu_errors(
                     device,
                     "creating wgpu CPU visibility resources",
-                    || CpuBatch::new(device),
+                    || Box::new(CpuBatch::new(device)),
                 )?);
             }
             if let Some(target) = target {
                 let direct = self.direct.as_mut().unwrap();
+                if let Some(request) = affine.filter(|_| basis) {
+                    self.affine_preparation.adopt(request, device, direct)?;
+                }
                 direct.pipelines.prepare(
                     device,
                     textures,
                     (&direct.view, None),
                     target,
                     frame.draws,
+                    basis || rest_basis,
                 )?;
             }
             let direct = self.direct.as_mut().unwrap();
             let visible = raster.mode.and_then(|_| self.blend.visible_ids());
             self.frame_inputs.camera = direct.write(device, queue, batch, visible)?;
+            direct.prepare_rest_basis(device, rest_basis)?;
+        }
+        if let Some(request) = affine.filter(|_| !basis) {
+            self.affine_preparation
+                .start(request, device, textures, self.direct.as_deref())?;
         }
         if let Some(lighting) = frame.lighting {
             self.frame_inputs.shadows = self.shadows.prepare(
@@ -377,21 +426,16 @@ impl Visibility {
         self.blend.draws().is_some()
     }
 
-    pub(super) fn draw(
+    pub(super) fn draw_opaque(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         frame: Frame<'_>,
         textures: &Textures,
         gpu: bool,
-        sorted: bool,
     ) {
-        self.geometry(frame.visibility.unwrap()).bind(pass);
         if has_solid_ranges(frame.draws) {
+            self.geometry(frame.visibility.unwrap()).bind(pass);
             self.draw_solid(pass, frame, textures, gpu);
-        }
-        if sorted {
-            self.blend
-                .draw_raster(pass, textures, frame.draws, IndexedTransparency::Sorted);
         }
     }
 
@@ -430,19 +474,27 @@ impl Visibility {
         gpu: bool,
     ) {
         let camera = self.indexed_camera(frame, gpu);
+        let mut basis = None;
         let pipelines = match camera {
             IndexedCamera::Empty => return,
             IndexedCamera::Indirect { ranges, .. } => &self.indirect[ranges.pipeline_index()],
             IndexedCamera::Direct { instances, .. } => {
                 pass.set_vertex_buffer(1, instances.slice(..));
-                &self.direct.as_ref().unwrap().pipelines
+                let direct = self.direct.as_ref().unwrap();
+                basis = direct.raster_basis();
+                if let Some(basis) = basis {
+                    pass.set_vertex_buffer(2, basis.slice(..));
+                }
+                &direct.pipelines
             }
         };
         if frame.draws.is_empty() {
             pipelines.plain.as_ref().unwrap().bind(pass);
             camera.draw(pass, 0, 0, index_count(frame.visibility.unwrap()) as u32);
         } else {
-            let material = pipelines.material.as_ref().unwrap();
+            let material = pipelines.material[usize::from(basis.is_some())]
+                .as_ref()
+                .unwrap();
             pass.set_bind_group(3, &material.view, &[]);
             for (range, &draw) in frame.draws.iter().enumerate() {
                 if draw.alpha == AlphaMode::Blend {
@@ -458,7 +510,7 @@ impl Visibility {
 #[derive(Default)]
 struct DrawPipelines {
     plain: Option<Pipeline>,
-    material: Option<MaterialPipelines>,
+    material: [Option<MaterialPipelines>; 2],
 }
 
 impl DrawPipelines {
@@ -469,20 +521,19 @@ impl DrawPipelines {
         buffers: DrawBuffers<'_>,
         target: (wgpu::TextureFormat, u32),
         draws: &[Draw],
+        basis: bool,
     ) -> Result<()> {
         if draws.is_empty() {
             Pipeline::prepare(&mut self.plain, device, target, buffers)
         } else {
-            let coverage =
-                target.1 == 4 && draws.iter().any(|draw| draw.alpha == AlphaMode::Coverage);
             MaterialPipelines::prepare(
-                &mut self.material,
+                &mut self.material[usize::from(basis)],
                 device,
                 textures,
                 buffers,
                 target,
-                None,
-                coverage,
+                MaterialPass::Solid(draws),
+                basis,
             )
         }
     }
@@ -494,7 +545,11 @@ struct CpuBatch {
     instances: Option<wgpu::Buffer>,
     visible: Vec<VisibilityInstance>,
     source_slots: Vec<u32>,
-    resident: Option<(ResidentVisibilityInstances, VisibilityView)>,
+    resident: Option<(ResidentVisibilityInstances, VisibilityView, bool)>,
+    selection: DirectSelection,
+    basis: CameraBasisStream,
+    rest_basis: Option<wgpu::Buffer>,
+    use_rest_basis: bool,
     lod_key: Option<(VisibilityLodView, VisibilityMesh)>,
     lod_bins: VisibilityLodBins,
     tiers: Option<VisibilityLodRanges>,
@@ -515,11 +570,44 @@ impl CpuBatch {
             visible: Vec::new(),
             source_slots: Vec::new(),
             resident: None,
+            selection: DirectSelection::default(),
+            basis: CameraBasisStream::default(),
+            rest_basis: None,
+            use_rest_basis: false,
             lod_key: None,
             lod_bins: VisibilityLodBins::default(),
             tiers: None,
             groups: None,
         }
+    }
+
+    fn prepare_rest_basis(&mut self, device: &wgpu::Device, enabled: bool) -> Result<()> {
+        self.use_rest_basis = enabled && self.basis.get().is_none() && !self.visible.is_empty();
+        if self.use_rest_basis {
+            let size = (self.visible.len() * size_of::<[[f32; 4]; 3]>()) as u64;
+            if self
+                .rest_basis
+                .as_ref()
+                .is_none_or(|buffer| buffer.size() < size)
+            {
+                self.rest_basis = Some(gpu_errors(device, "creating indexed rest basis", || {
+                    // wgpu zero-initializes the unused basis columns.
+                    buffer(
+                        device,
+                        "Zero indexed basis columns",
+                        size.next_power_of_two(),
+                        Usage::VERTEX,
+                    )
+                })?);
+            }
+        }
+        Ok(())
+    }
+
+    fn raster_basis(&self) -> Option<&wgpu::Buffer> {
+        self.basis
+            .get()
+            .or(self.rest_basis.as_ref().filter(|_| self.use_rest_basis))
     }
 
     fn write(
@@ -530,7 +618,6 @@ impl CpuBatch {
         ids: Option<&[u32]>,
     ) -> Result<VisibilityInputs> {
         let resident = batch.resident_instances();
-        let clip = batch.view.clip_from_world();
         let lod = batch.lod_view().zip(batch.mesh());
         let same_lod = match (&self.lod_key, lod) {
             (None, None) => true,
@@ -539,12 +626,15 @@ impl CpuBatch {
             }
             _ => false,
         };
-        if let Some((_, view)) = self.resident.as_mut().filter(|(current, view)| {
-            resident.is_some_and(|incoming| current.same_allocation(incoming))
-                && view.clip_from_world() == clip
-                && resident.is_none_or(|resident| {
-                    !resident.has_camera_distances() || view.eye() == batch.view.eye()
-                })
+        if let Some((_, view, _)) = self.resident.as_mut().filter(|(current, view, borrowed)| {
+            resident.is_some_and(|incoming| {
+                current.same_allocation(incoming)
+                    && current.has_motion_slots() == incoming.has_motion_slots()
+                    && (current.shares_static_poses(incoming)
+                        || (current.motion_partition().is_none()
+                            && incoming.motion_partition().is_none()))
+                    && same_selection_view(incoming, *view, batch.view)
+            }) && *borrowed == ids.is_some()
                 && same_lod
         }) {
             let camera = if view.eye() != batch.view.eye() {
@@ -561,10 +651,62 @@ impl CpuBatch {
             };
             return Ok(VisibilityInputs::Direct { instances, camera });
         }
-        self.resident = None;
+        let previous = self.resident.take();
+        let sparse = lod.is_none()
+            && ids.is_none()
+            && batch
+                .mesh()
+                .is_some_and(|mesh| mesh.wide_indices().is_some())
+            && resident.is_some_and(|resident| {
+                resident.motion_partition().is_some_and(|partition| {
+                    partition.moving_slots().len() <= 1024.min(resident.len() / 4)
+                })
+            });
+        if !sparse {
+            self.selection.invalidate();
+            self.source_slots.clear();
+        }
+        if sparse && self.selection.select(batch, &mut self.source_slots) {
+            let changed = self
+                .selection
+                .patch(batch, &self.source_slots, &mut self.visible);
+            let mut instances = if self.visible.is_empty() {
+                BufferUpdate::None
+            } else if changed.is_empty() {
+                BufferUpdate::Resident
+            } else {
+                let buffer = self.instances.as_ref().unwrap();
+                if changed.len() > 8 {
+                    queue.write_buffer(buffer, 0, bytemuck::cast_slice(&self.visible));
+                } else {
+                    for range in changed {
+                        let offset = (range.start * size_of::<VisibilityInstance>()) as u64;
+                        let bytes = bytemuck::cast_slice(&self.visible[range.clone()]);
+                        queue.write_buffer(buffer, offset, bytes);
+                    }
+                }
+                BufferUpdate::Upload
+            };
+            if self
+                .basis
+                .write(device, queue, resident, Some(&self.source_slots))
+                .inspect_err(|_| self.selection.invalidate())?
+            {
+                instances = BufferUpdate::Upload;
+            }
+            let old_view = previous.unwrap().1;
+            let camera = if old_view.eye() != batch.view.eye() {
+                queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&batch.view));
+                BufferUpdate::Upload
+            } else {
+                BufferUpdate::Resident
+            };
+            self.resident = resident
+                .cloned()
+                .map(|resident| (resident, batch.view, false));
+            return Ok(VisibilityInputs::Direct { instances, camera });
+        }
         self.visible.clear();
-        self.source_slots.clear();
-        let instances = batch.instances();
         self.lod_key = lod.map(|(view, mesh)| (view, mesh.clone()));
         self.tiers = None;
         self.groups = None;
@@ -578,21 +720,27 @@ impl CpuBatch {
         } else if resident.is_some_and(|resident| {
             resident.has_motion_slots() || !resident.group_ends().is_empty()
         }) {
-            if let Some(ids) = ids {
-                self.source_slots.extend_from_slice(ids);
-            } else {
-                batch.select_camera(&mut self.source_slots);
+            if !sparse {
+                if let Some(ids) = ids {
+                    self.source_slots.extend_from_slice(ids);
+                } else {
+                    batch.select_camera(&mut self.source_slots);
+                }
             }
-            self.visible
-                .extend(self.source_slots.iter().map(|&id| instances[id as usize]));
+            self.visible.extend(
+                self.source_slots
+                    .iter()
+                    .map(|&id| *batch.instance(id as usize)),
+            );
             self.groups =
                 resident.and_then(|resident| resident.group_ranges(Some(&self.source_slots)));
         } else if let Some(ids) = ids {
             self.visible
-                .extend(ids.iter().map(|&id| instances[id as usize]));
+                .extend(ids.iter().map(|&id| *batch.instance(id as usize)));
         } else {
             self.visible.extend(
-                instances
+                batch
+                    .instances()
                     .iter()
                     .copied()
                     .filter(|instance| batch.view.contains(instance)),
@@ -606,23 +754,25 @@ impl CpuBatch {
                 .as_ref()
                 .is_none_or(|instances| instances.size() < size)
             {
-                self.instances = Some(gpu_errors(
-                    device,
-                    "creating CPU visibility instances",
-                    || {
-                        buffer(
-                            device,
-                            "CPU visibility instances",
-                            size,
-                            Usage::VERTEX | Usage::COPY_DST,
-                        )
-                    },
-                )?);
+                let created = gpu_errors(device, "creating CPU visibility instances", || {
+                    buffer(
+                        device,
+                        "CPU visibility instances",
+                        size,
+                        Usage::VERTEX | Usage::COPY_DST,
+                    )
+                });
+                self.instances = Some(created.inspect_err(|_| self.selection.invalidate())?);
             }
             queue.write_buffer(self.instances.as_ref().unwrap(), 0, bytes);
         }
+        self.basis
+            .write(device, queue, resident, Some(&self.source_slots))
+            .inspect_err(|_| self.selection.invalidate())?;
         queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&batch.view));
-        self.resident = resident.cloned().map(|resident| (resident, batch.view));
+        self.resident = resident
+            .cloned()
+            .map(|resident| (resident, batch.view, ids.is_some()));
         let instances = if bytes.is_empty() {
             BufferUpdate::None
         } else {

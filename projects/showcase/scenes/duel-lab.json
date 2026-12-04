@@ -1,0 +1,41 @@
+{
+  "id": "duel-lab",
+  "title": "Duel Lab",
+  "background": [0.015, 0.026, 0.042],
+  "projection": "isometric",
+  "hdr": { "shadow_cascades": {} },
+  "runtime_ui": {
+    "document": "ui/duel-lab",
+    "font": "texture/canvas-font",
+    "duel_hud": { "heading": 3, "status": 4 }
+  },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "ring", "name": "Ring floor",
+        "transform": { "translation": [0, -0.125, 0], "scale": [4.48, 0.125, 0.72] }, "visual": { "type": "cube" } },
+      { "id": "ring-left", "name": "Left ring post",
+        "transform": { "translation": [-4.4, 0.63, -0.58], "scale": [0.05, 0.63, 0.05] }, "visual": { "type": "cube" } },
+      { "id": "ring-right", "name": "Right ring post",
+        "transform": { "translation": [4.4, 0.63, -0.58], "scale": [0.05, 0.63, 0.05] }, "visual": { "type": "cube" } },
+      { "id": "fighter-one", "name": "Player One",
+        "transform": { "translation": [-2.3, 0.74, 0], "scale": [0.26, 0.72, 0.26] }, "visual": { "type": "cube" } },
+      { "id": "fighter-two", "name": "Player Two",
+        "transform": { "translation": [2.3, 0.74, 0], "scale": [0.26, 0.72, 0.26] }, "visual": { "type": "cube" } }
+    ],
+    "duel": {
+      "fighters": ["fighter-one", "fighter-two"],
+      "units_per_world": 1000,
+      "show_boxes": true,
+      "rules": {
+        "max_health": 100, "arena_half_width": 4400, "spawn_distance": 2300,
+        "walk_speed": 72, "push_half_width": 280, "input_buffer_ticks": 8, "round_ticks": 3600,
+        "hurtbox": { "x": 0, "y": 740, "half_width": 320, "half_height": 720 },
+        "strike": {
+          "startup": 6, "active": 3, "recovery": 14, "hitstop": 5, "hitstun": 16, "damage": 25,
+          "hitbox": { "x": 630, "y": 760, "half_width": 420, "half_height": 230 }
+        }
+      }
+    }
+  }
+}

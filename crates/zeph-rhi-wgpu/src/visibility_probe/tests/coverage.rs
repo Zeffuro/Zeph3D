@@ -151,11 +151,22 @@ fn capture(
     masked_draws: [Draw; 3],
 ) -> Result<Vec<u8>> {
     let draw_frame = |draws| Frame { draws, ..frame };
-    let masked = target.draw_rgba8(draw_frame(&masked_draws))?;
+    let mut opaque_draws = masked_draws;
+    opaque_draws[0].alpha = AlphaMode::Opaque;
+    let opaque = if frame.visibility.is_some() && frame.lighting.is_none() {
+        Some(target.draw_rgba8(draw_frame(&opaque_draws))?)
+    } else {
+        None
+    };
     let mut draws = masked_draws;
     draws[0].alpha = AlphaMode::Coverage;
     let covered = target.draw_rgba8(draw_frame(&draws))?;
+    let masked = target.draw_rgba8(draw_frame(&masked_draws))?;
     assert_eq!(target.draw_rgba8(draw_frame(&draws))?, covered);
+    if let Some(opaque) = opaque {
+        assert_ne!(pixel(&opaque, 23, 24), pixel(&masked, 23, 24));
+        assert_eq!(target.draw_rgba8(draw_frame(&opaque_draws))?, opaque);
+    }
     if target.anti_aliasing() == AntiAliasing::Off {
         assert_eq!(covered, masked, "AA Off fallback");
     } else {
@@ -277,6 +288,7 @@ fn lighting(ao: bool) -> LightingFrame<'static> {
     LightingFrame {
         environment: None,
         radiance_3d: None,
+        material_decals: None,
         vertices: &[],
         uniforms: LightingUniforms {
             camera_matrix: IDENTITY,

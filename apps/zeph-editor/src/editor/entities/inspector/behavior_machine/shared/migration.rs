@@ -103,7 +103,7 @@ fn scene_fields(
         .entities()
         .context("This binding needs a scene with Hierarchy entities.")?;
     let values = project.gameplay_variables_for(Some(scene));
-    let options = Options::new(scene, &values, project.input_map(), false);
+    let options = Options::new(scene, &values, project.input_map(), false, false);
     let validate = |binding: &BehaviorGraphBinding| -> Result<()> {
         let graph = retained_bindings(binding, slots).resolve(graph)?;
         if matches!(owner, BehaviorGraphOwner::RecipeGenerated { .. }) {

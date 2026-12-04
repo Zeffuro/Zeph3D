@@ -1,0 +1,33 @@
+{
+  "id": "mesh-lod-gallery",
+  "title": "Static Mesh Detail Levels",
+  "background": [0.012, 0.021, 0.036],
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 2.8,
+    "local_lights": [
+      { "name": "Panel key", "position": [-1.4, 1.8, 2.4], "color": [0.78, 0.90, 1.0], "intensity": 15, "range": 5.2 },
+      { "name": "Warm edge", "position": [1.8, 0.35, 0.8], "color": [1.0, 0.59, 0.35], "intensity": 10, "range": 4.0 }
+    ]
+  },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {
+        "id": "near-panel", "name": "Near enamel panel",
+        "transform": { "translation": [-1.34, 0.10, 0.38], "rotation_degrees": [0, 17, -4], "scale": [1.06, 1.06, 1.06] },
+        "visual": { "type": "mesh", "asset": "mesh/lod-panel" }
+      },
+      {
+        "id": "middle-panel", "name": "Middle enamel panel",
+        "transform": { "translation": [0.72, 0.0, -0.33], "rotation_degrees": [0, 17, -4], "scale": [0.59, 0.59, 0.59] },
+        "visual": { "type": "mesh", "asset": "mesh/lod-panel" }
+      },
+      {
+        "id": "far-panel", "name": "Far enamel panel",
+        "transform": { "translation": [1.95, -0.08, -0.78], "rotation_degrees": [0, 17, -4], "scale": [0.31, 0.31, 0.31] },
+        "visual": { "type": "mesh", "asset": "mesh/lod-panel" }
+      }
+    ]
+  }
+}

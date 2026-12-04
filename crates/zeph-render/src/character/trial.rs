@@ -7,7 +7,7 @@ use zeph_gameplay::ability::{
     AbilityClock, AbilityConfig, AbilityHit, AbilityTarget, Combatant, DamageRequest, Health,
     Targeting, resolve_targets,
 };
-use zeph_physics::{MotorConfig3d, PhysicsError, PhysicsWorld3d};
+use zeph_physics::{MotorConfig3d, MotorShape3d, PhysicsError, PhysicsWorld3d};
 use zeph_scene::{EntityId, Runtime};
 
 use super::{ALL_COLLIDERS, EntityScene, feet, root};
@@ -425,7 +425,6 @@ impl Trial {
         motor: MotorConfig3d,
         world: &PhysicsWorld3d,
     ) -> Result<()> {
-        let half_axis = motor.height * 0.5 - motor.radius;
         for (index, (target, spec)) in self
             .targets
             .iter_mut()
@@ -439,13 +438,20 @@ impl Trial {
             {
                 continue;
             }
-            let offset = (target.position.y - center.y).clamp(-half_axis, half_axis);
-            let origin = center + Vec3::Y * offset;
+            let (origin, radius) = match motor.shape {
+                MotorShape3d::Capsule => {
+                    let half_axis = motor.height * 0.5 - motor.radius;
+                    let offset = (target.position.y - center.y).clamp(-half_axis, half_axis);
+                    (center + Vec3::Y * offset, motor.radius)
+                }
+                MotorShape3d::Box { width, depth } => {
+                    let half = Vec3::new(width, motor.height, depth) * 0.5;
+                    (target.position.clamp(center - half, center + half), 0.0)
+                }
+            };
             let delta = target.position - origin;
             let distance = delta.length();
-            if distance > spec.radius + motor.radius
-                || terrain_blocks(world, origin, delta, distance)?
-            {
+            if distance > spec.radius + radius || terrain_blocks(world, origin, delta, distance)? {
                 continue;
             }
             clock.try_use(tick);

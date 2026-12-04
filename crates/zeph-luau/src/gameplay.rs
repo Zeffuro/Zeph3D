@@ -3,11 +3,15 @@ use std::collections::BTreeMap;
 use mlua::{Lua, Table, Value};
 use zeph_gameplay::{
     GameplayCatalog, GameplayItems, GameplayNumber, GameplayValue, UiActivation, UiWidgetPatch,
-    UiWidgetPatches, UiWidgetStates, valid_gameplay_text,
+    UiWidgetPatches, UiWidgetStates,
+    runtime_entities::{WorldSelection, host, visual_pointer_events},
+    valid_gameplay_text,
 };
 use zeph_input::InputFrame;
 
-use crate::{CameraCommand, CameraInput, Error, gameplay_camera, vm_error};
+use crate::{
+    CameraCommand, CameraInput, Error, gameplay_camera, runtime_entities::Entity, vm_error,
+};
 
 pub struct TriggerEvent {
     pub trigger: Box<str>,
@@ -41,28 +45,86 @@ pub struct GameplayWrites {
 }
 
 #[derive(Default)]
-pub(super) struct ItemSnapshots(BTreeMap<String, (GameplayItems, Table)>);
+pub(super) struct Snapshots {
+    items: BTreeMap<String, (GameplayItems, Table)>,
+    empty: Option<(Option<WorldSelection>, Table)>,
+    empty_visual_pointer_events: Option<Table>,
+    world_selection: Option<(WorldSelection, Table)>,
+}
 
-impl ItemSnapshots {
+impl Snapshots {
     fn retain(&mut self, values: &BTreeMap<String, GameplayValue>) {
-        self.0.retain(|name, (prior, _)| matches!(values.get(name), Some(GameplayValue::Items(current)) if prior == current));
+        self.items.retain(|name, (prior, _)| matches!(values.get(name), Some(GameplayValue::Items(current)) if prior == current));
     }
 
-    fn table(&mut self, lua: &Lua, name: &str, items: &GameplayItems) -> mlua::Result<Table> {
-        if let Some((_, table)) = self.0.get(name) {
+    fn item_table(&mut self, lua: &Lua, name: &str, items: &GameplayItems) -> mlua::Result<Table> {
+        if let Some((_, table)) = self.items.get(name) {
             return Ok(table.clone());
         }
         let table = lua.create_table_with_capacity(items.as_slice().len(), 0)?;
         for (index, item) in items.as_slice().iter().enumerate() {
-            let row = lua.create_table_with_capacity(0, 2)?;
+            let row = lua.create_table_with_capacity(0, 2 + usize::from(item.icon.is_some()))?;
             row.raw_set("id", item.id.as_str())?;
             row.raw_set("label", item.label.as_str())?;
+            if let Some(icon) = &item.icon {
+                row.raw_set("icon", icon.as_str())?;
+            }
             row.set_readonly(true);
             table.raw_set(index + 1, row)?;
         }
         table.set_readonly(true);
-        self.0
+        self.items
             .insert(name.to_owned(), (items.clone(), table.clone()));
+        Ok(table)
+    }
+
+    fn visual_pointer_events(
+        &mut self,
+        lua: &Lua,
+        first: Option<visual_pointer_events::Event>,
+    ) -> mlua::Result<Table> {
+        let Some(first) = first else {
+            if let Some(empty) = &self.empty_visual_pointer_events {
+                return Ok(empty.clone());
+            }
+            let empty = lua.create_table()?;
+            empty.set_readonly(true);
+            self.empty_visual_pointer_events = Some(empty.clone());
+            return Ok(empty);
+        };
+        let rows = lua.create_table_with_capacity(2, 0)?;
+        let events = std::iter::once(first).chain((1..).map_while(host::visual_pointer_event));
+        for (index, event) in events.enumerate() {
+            let row = lua.create_table_with_capacity(0, 2)?;
+            row.raw_set("phase", event.phase.as_str())?;
+            if let Some(entity) = event.entity {
+                row.raw_set("entity", Entity(entity))?;
+            }
+            row.set_readonly(true);
+            rows.raw_set(index + 1, row)?;
+        }
+        rows.set_readonly(true);
+        Ok(rows)
+    }
+
+    fn world_selection(&mut self, lua: &Lua, selection: WorldSelection) -> mlua::Result<Table> {
+        if let Some((previous, table)) = &self.world_selection
+            && *previous == selection
+        {
+            return Ok(table.clone());
+        }
+        let table = lua.create_table_with_capacity(
+            0,
+            usize::from(selection.focused.is_some()) + usize::from(selection.activated.is_some()),
+        )?;
+        if let Some(entity) = selection.focused {
+            table.raw_set("focused", Entity(entity))?;
+        }
+        if let Some(entity) = selection.activated {
+            table.raw_set("activated", Entity(entity))?;
+        }
+        table.set_readonly(true);
+        self.world_selection = Some((selection, table.clone()));
         Ok(table)
     }
 }
@@ -70,20 +132,35 @@ impl ItemSnapshots {
 pub(super) fn snapshot(
     lua: &Lua,
     input: &GameplayInput<'_>,
-    item_snapshots: &mut ItemSnapshots,
+    snapshots: &mut Snapshots,
     catalog: Option<Table>,
     extensions: &GameplayExtensions<'_>,
 ) -> mlua::Result<Table> {
-    item_snapshots.retain(input.values);
-    let triggers = lua.create_table_with_capacity(input.triggers.len(), 0)?;
-    for (index, event) in input.triggers.iter().enumerate() {
-        let row = lua.create_table_with_capacity(0, 2)?;
-        row.raw_set("trigger", event.trigger.as_ref())?;
-        row.raw_set("phase", event.phase)?;
-        row.set_readonly(true);
-        triggers.raw_set(index + 1, row)?;
+    snapshots.retain(input.values);
+    let native_count = host::trigger_event_count();
+    let first_pointer_event = host::visual_pointer_event(0);
+    let world_selection = host::world_selection();
+    let cache_empty = native_count == 0
+        && first_pointer_event.is_none()
+        && input.triggers.is_empty()
+        && input.values.is_empty()
+        && input.ui.is_empty()
+        && input.ui_events.is_empty()
+        && input.actions.is_none()
+        && catalog.is_none()
+        && extensions.entity.is_none()
+        && extensions.camera.is_none()
+        && extensions.outline.is_none()
+        && (world_selection.is_some()
+            || host::has_trigger_source()
+            || host::has_visual_pointer_source());
+    if cache_empty
+        && let Some((cached_selection, empty)) = &snapshots.empty
+        && *cached_selection == world_selection
+    {
+        return Ok(empty.clone());
     }
-    triggers.set_readonly(true);
+    let triggers = snapshot_triggers(lua, input.triggers, native_count)?;
 
     let integers = input
         .values
@@ -103,7 +180,7 @@ pub(super) fn snapshot(
             GameplayValue::Number(value) => Value::Number(value.get()),
             GameplayValue::Toggle(value) => Value::Boolean(*value),
             GameplayValue::Text(value) => Value::String(lua.create_string(value)?),
-            GameplayValue::Items(value) => Value::Table(item_snapshots.table(lua, name, value)?),
+            GameplayValue::Items(value) => Value::Table(snapshots.item_table(lua, name, value)?),
         };
         values.raw_set(name.as_str(), value)?;
     }
@@ -131,7 +208,8 @@ pub(super) fn snapshot(
     }
     ui_events.set_readonly(true);
 
-    let fields = 6
+    let fields = 7
+        + usize::from(world_selection.is_some())
         + usize::from(catalog.is_some())
         + usize::from(extensions.camera.is_some())
         + usize::from(extensions.outline.is_some());
@@ -141,7 +219,17 @@ pub(super) fn snapshot(
     context.raw_set("values", values)?;
     context.raw_set("ui", ui)?;
     context.raw_set("ui_events", ui_events)?;
+    context.raw_set(
+        "visual_pointer_events",
+        snapshots.visual_pointer_events(lua, first_pointer_event)?,
+    )?;
     context.raw_set("actions", snapshot_actions(lua, input.actions)?)?;
+    if let Some(selection) = world_selection {
+        context.raw_set(
+            "world_selection",
+            snapshots.world_selection(lua, selection)?,
+        )?;
+    }
     if let Some(catalog) = catalog {
         context.raw_set("catalog", catalog)?;
     }
@@ -152,7 +240,48 @@ pub(super) fn snapshot(
         context.raw_set("camera", gameplay_camera::snapshot(lua, camera)?)?;
     }
     context.set_readonly(true);
+    if cache_empty {
+        snapshots.empty = Some((world_selection, context.clone()));
+    }
     Ok(context)
+}
+
+fn snapshot_triggers(
+    lua: &Lua,
+    legacy: &[TriggerEvent],
+    native_count: usize,
+) -> mlua::Result<Table> {
+    let triggers = lua.create_table_with_capacity(native_count + legacy.len(), 0)?;
+    for index in 0..native_count {
+        let event = host::trigger_event(index)
+            .ok_or_else(|| mlua::Error::runtime("missing native trigger event"))?;
+        let fields =
+            2 + usize::from(event.trigger_entity.is_some()) + usize::from(event.actor.is_some());
+        let row = lua.create_table_with_capacity(0, fields)?;
+        host::with_trigger_id(index, |trigger| {
+            let trigger =
+                trigger.ok_or_else(|| mlua::Error::runtime("missing native trigger ID"))?;
+            row.raw_set("trigger", trigger)
+        })?;
+        row.raw_set("phase", event.phase.as_str())?;
+        if let Some(entity) = event.trigger_entity {
+            row.raw_set("trigger_entity", Entity(entity))?;
+        }
+        if let Some(actor) = event.actor {
+            row.raw_set("actor", Entity(actor))?;
+        }
+        row.set_readonly(true);
+        triggers.raw_set(index + 1, row)?;
+    }
+    for (index, event) in legacy.iter().enumerate() {
+        let row = lua.create_table_with_capacity(0, 2)?;
+        row.raw_set("trigger", event.trigger.as_ref())?;
+        row.raw_set("phase", event.phase)?;
+        row.set_readonly(true);
+        triggers.raw_set(native_count + index + 1, row)?;
+    }
+    triggers.set_readonly(true);
+    Ok(triggers)
 }
 
 fn snapshot_actions(lua: &Lua, frame: Option<&InputFrame>) -> mlua::Result<Table> {
@@ -325,3 +454,8 @@ pub(super) fn plain_table(value: Value) -> Result<Table, Error> {
         )),
     }
 }
+
+#[cfg(test)]
+mod trigger_tests;
+#[cfg(test)]
+mod visual_pointer_tests;

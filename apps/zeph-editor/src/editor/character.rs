@@ -4,15 +4,22 @@ use zeph_render::{
     AbilityConfig, CameraObstruction, CameraRigConfig, CharacterCollider, CharacterSettings,
     CheckpointTarget, Entity, EntityScene, EntityVisual, MovementBasis, PlatformMotion, Project,
     RootMotionSettings, Targeting, TrialContactSettings, TrialDelivery, TrialSettings,
-    TrialTargetSettings, editing::EditCommand,
+    TrialTargetSettings, components::MotorShape3d, editing::EditCommand,
 };
 
-use super::{Editor, physics_colliders::edit_layer_selection, scene_entities};
+use super::{
+    Editor, physics_colliders::edit_layer_selection, scene_entities,
+    workbench_inspector::property_row,
+};
 
 pub(super) mod capsule_fit;
 mod controller;
 mod foot_placement;
 mod locomotion;
+pub(in crate::editor) mod model_facing;
+mod visual_picker;
+
+pub(in crate::editor) use controller::motor_shape_picker;
 
 pub(super) const SET_CHARACTER: &str = "set_character";
 pub(super) const MAKE_FINISH_MARKER: &str = "make_finish_marker";
@@ -157,7 +164,7 @@ impl Editor {
             } else {
                 "Character collider"
             })
-            .on_hover_text("Edit this volume under Scene Settings → Character → World colliders.");
+            .on_hover_text("Edit in Scene Settings / Character / World colliders. Remove it from the Inspector toolbar.");
             return;
         }
         if self.play.active()
@@ -222,7 +229,6 @@ impl Editor {
         let Some(current) = &scene.character else {
             return;
         };
-        ui.weak("Movement bindings are in Project → Input Map.");
         let draft = self
             .character_draft
             .value(&self.selected, self.session.revision(), || current.clone());
@@ -231,6 +237,7 @@ impl Editor {
         let selected_animation = self.assets.selected_animation();
         let mut apply = None;
         ui.collapsing("Character", |ui| {
+            Self::input_map_link(ui);
             Self::collision_layer_settings_link(ui);
             if current.colliders.iter().any(|collider| collider.trigger)
                 && let Some(snapshot) = self
@@ -326,25 +333,24 @@ fn edit_settings(
     selected_animation: Option<&AssetId>,
     draft: &mut CharacterSettings,
 ) {
-    let actor = ui.add_enabled_ui(
-        draft.locomotion.is_none() && draft.foot_placement.is_none(),
-        |ui| entity_choice(ui, "Actor root", scene, &mut draft.actor),
-    );
-    actor.response.on_disabled_hover_text(
-        "Clear Locomotion and Foot Placement in the Character Controller Inspector before changing the actor.",
-    );
-    if actor.inner
-        && let Some(motion) = &mut draft.root_motion
-    {
-        motion.avatar = None;
-    }
+    actor_root_picker(ui, scene, draft);
     controller::movement_basis(ui, draft);
     controller::facing(ui, draft);
     ui.collapsing("Motor", |ui| {
+        controller::motor_shape(ui, draft);
         let motor = &mut draft.motor;
+        match &mut motor.shape {
+            MotorShape3d::Capsule => {
+                number(ui, "Capsule radius", &mut motor.radius);
+                number(ui, "Capsule height", &mut motor.height);
+            }
+            MotorShape3d::Box { width, depth } => {
+                number(ui, "Width (world X)", width);
+                number(ui, "Height (world Y)", &mut motor.height);
+                number(ui, "Depth (world Z)", depth);
+            }
+        }
         for (label, field) in [
-            ("Capsule radius", &mut motor.radius),
-            ("Capsule height", &mut motor.height),
             ("Move speed", &mut motor.speed),
             ("Gravity", &mut motor.gravity),
             ("Max slope (rad)", &mut motor.max_slope_angle),
@@ -373,7 +379,7 @@ fn edit_settings(
             edit_layer_selection(
                 ui,
                 "Collision mask",
-                "Layer memberships the character capsule tests for solid contact.",
+                "Layer memberships the character motor tests for solid contact.",
                 project.collision_layers(),
                 &mut draft.collision.motor,
             );
@@ -397,40 +403,7 @@ fn edit_settings(
         }
     });
     ui.collapsing("Camera rig", |ui| {
-        let camera = &mut draft.camera;
-        let response_name = |mode| match mode {
-            CameraObstruction::PullIn => "Pull in",
-            CameraObstruction::RaiseCamera => "Raise when close",
-        };
-        super::workbench_inspector::property_row(ui, "Obstruction response", |ui, label| {
-            egui::ComboBox::from_id_salt("camera-obstruction-response")
-                .selected_text(response_name(camera.obstruction))
-                .show_ui(ui, |ui| {
-                    for mode in [CameraObstruction::PullIn, CameraObstruction::RaiseCamera] {
-                        ui.selectable_value(&mut camera.obstruction, mode, response_name(mode));
-                    }
-                })
-                .response
-                .labelled_by(label)
-                .on_hover_text("Try a higher angle if an obstacle would pull the camera in close.");
-        });
-        for (label, field) in [
-            ("Distance", &mut camera.distance),
-            ("Target height", &mut camera.target_height),
-            ("Pitch (rad)", &mut camera.pitch),
-            ("Yaw (rad)", &mut camera.yaw),
-            ("Collision radius", &mut camera.collision_radius),
-            ("Return damping", &mut camera.return_damping),
-        ] {
-            number(ui, label, field);
-        }
-        edit_layer_selection(
-            ui,
-            "Obstruction mask",
-            "Layer memberships the camera checks for obstruction.",
-            project.collision_layers(),
-            &mut draft.collision.camera,
-        );
+        camera_rig_fields(ui, &mut draft.camera, project, &mut draft.collision.camera);
     });
     ui.collapsing("Interaction and respawn", |ui| {
         number(ui, "Interaction range", &mut draft.interaction.range);
@@ -735,9 +708,8 @@ fn trial_settings(ui: &mut egui::Ui, scene: &EntityScene, draft: &mut CharacterS
 }
 
 fn integer(ui: &mut egui::Ui, label: &str, value: &mut impl egui::emath::Numeric) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value));
+    property_row(ui, label, |ui, label| {
+        ui.add(egui::DragValue::new(value)).labelled_by(label);
     });
 }
 
@@ -750,33 +722,129 @@ fn movement_basis_name(basis: MovementBasis) -> &'static str {
 }
 
 fn number(ui: &mut egui::Ui, label: &str, value: &mut f32) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value).speed(0.01));
+    property_row(ui, label, |ui, label| {
+        ui.add(egui::DragValue::new(value).speed(0.01))
+            .labelled_by(label);
     });
 }
 
-fn entity_choice(ui: &mut egui::Ui, label: &str, scene: &EntityScene, value: &mut String) -> bool {
-    let selected = scene.entities.iter().find(|entity| entity.id == *value);
-    ui.label(label);
-    egui::ComboBox::from_id_salt(label)
-        .selected_text(selected.map_or("Select root", |entity| &entity.name))
-        .show_ui(ui, |ui| {
-            let mut changed = false;
-            for entity in scene
-                .entities
-                .iter()
-                .filter(|entity| entity.parent.is_none())
-            {
-                changed |= ui
-                    .selectable_value(value, entity.id.clone(), &entity.name)
-                    .on_hover_text(&entity.id)
-                    .changed();
-            }
-            changed
+fn camera_rig_fields(
+    ui: &mut egui::Ui,
+    camera: &mut CameraRigConfig,
+    project: &Project,
+    layer_mask: &mut Option<Vec<AssetId>>,
+) {
+    let response_name = |mode| match mode {
+        CameraObstruction::PullIn => "Pull in",
+        CameraObstruction::RaiseCamera => "Raise when close",
+    };
+    property_row(ui, "Obstruction response", |ui, label| {
+        egui::ComboBox::from_id_salt("camera-obstruction-response")
+            .selected_text(response_name(camera.obstruction))
+            .width(ui.available_width())
+            .truncate()
+            .show_ui(ui, |ui| {
+                for mode in [CameraObstruction::PullIn, CameraObstruction::RaiseCamera] {
+                    ui.selectable_value(&mut camera.obstruction, mode, response_name(mode));
+                }
+            })
+            .response
+            .labelled_by(label)
+            .on_hover_text("Try a higher angle when an obstacle brings the camera close.");
+    });
+    for (label, field) in [
+        ("Distance", &mut camera.distance),
+        ("Target height", &mut camera.target_height),
+        ("Pitch (rad)", &mut camera.pitch),
+        ("Yaw (rad)", &mut camera.yaw),
+        ("Collision radius", &mut camera.collision_radius),
+        ("Return damping", &mut camera.return_damping),
+    ] {
+        number(ui, label, field);
+    }
+    property_row(ui, "Auto orbit speed", |ui, label| {
+        ui.add(
+            egui::DragValue::new(&mut camera.auto_orbit_degrees_per_second)
+                .range(-360.0..=360.0)
+                .speed(0.5)
+                .suffix(" °/s"),
+        )
+        .labelled_by(label)
+        .on_hover_text("Rotate around the actor during Play. Zero disables automatic rotation.");
+    });
+    edit_layer_selection(
+        ui,
+        "Obstruction mask",
+        "Layers checked for camera obstruction.",
+        project.collision_layers(),
+        layer_mask,
+    );
+}
+
+fn actor_root_picker(ui: &mut egui::Ui, scene: &EntityScene, character: &mut CharacterSettings) {
+    let can_change = character.locomotion.is_none() && character.foot_placement.is_none();
+    let response = ui.add_enabled_ui(can_change, |ui| {
+        entity_picker(ui, "Actor root", scene, &mut character.actor, |entity| {
+            character_controller_unavailable(entity, 1).or_else(|| {
+                scene
+                    .editor_state(&entity.id)
+                    .locked
+                    .then_some("Entity is locked.")
+            })
         })
-        .inner
-        .unwrap_or_default()
+    });
+    response
+        .response
+        .on_disabled_hover_text("Disable Locomotion and Foot Placement before changing the actor.");
+    if response.inner
+        && let Some(motion) = &mut character.root_motion
+    {
+        motion.avatar = None;
+    }
+}
+
+fn entity_choice(ui: &mut egui::Ui, label: &str, scene: &EntityScene, value: &mut String) -> bool {
+    entity_picker(ui, label, scene, value, |_| None)
+}
+
+fn entity_picker(
+    ui: &mut egui::Ui,
+    label: &str,
+    scene: &EntityScene,
+    value: &mut String,
+    unavailable: impl Fn(&Entity) -> Option<&'static str>,
+) -> bool {
+    let selected = scene.entities.iter().find(|entity| entity.id == *value);
+    property_row(ui, label, |ui, label| {
+        let response = egui::ComboBox::from_id_salt(label)
+            .selected_text(selected.map_or("Select root", |entity| &entity.name))
+            .width(ui.available_width())
+            .truncate()
+            .show_ui(ui, |ui| {
+                let mut changed = false;
+                for entity in scene
+                    .entities
+                    .iter()
+                    .filter(|entity| entity.parent.is_none())
+                {
+                    let reason = unavailable(entity);
+                    let option = ui.add_enabled(
+                        reason.is_none(),
+                        egui::Button::selectable(*value == entity.id, &entity.name),
+                    );
+                    if option.clicked() && *value != entity.id {
+                        value.clone_from(&entity.id);
+                        changed = true;
+                    }
+                    option
+                        .on_hover_text(&entity.id)
+                        .on_disabled_hover_text(reason.unwrap_or_default());
+                }
+                changed
+            });
+        response.response.labelled_by(label);
+        response.inner.unwrap_or_default()
+    })
 }
 
 #[cfg(test)]

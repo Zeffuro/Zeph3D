@@ -11,6 +11,7 @@ use super::creation::{Availability, CatalogChoice, Preset};
 mod pointer;
 pub(in crate::editor) use pointer::DraggedEntity;
 mod row;
+mod spawned;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ use row::RowFrame;
 pub(in crate::editor) use row::{
     hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, selectable_hierarchy_row,
 };
+pub(in crate::editor) use spawned::SpawnedHierarchy;
 
 enum RowAction {
     Select(String),
@@ -56,6 +58,7 @@ enum RowAction {
 
 enum Navigation {
     Entity,
+    Spawned(usize),
     Widget(usize),
 }
 
@@ -81,6 +84,7 @@ pub(in crate::editor) enum HierarchyAction {
 pub(in crate::editor) struct HierarchyOptions<'a> {
     pub create_ui_document: bool,
     pub script_drop_root: Option<&'a Path>,
+    pub spawned: Option<&'a mut SpawnedHierarchy>,
 }
 
 impl HierarchyAction {
@@ -224,6 +228,7 @@ impl EntityEditor {
         }
         self.hierarchy_focus = None;
         self.ensure_scene(scene_id, scene);
+        let mut spawned = options.spawned;
         let drag = self.hierarchy_drag.take();
         let mut pointer =
             availability.and_then(|_| PointerFrame::read(ui, drag, &self.tree.drag_scope));
@@ -300,7 +305,12 @@ impl EntityEditor {
             });
         }
 
-        if scene.entities.is_empty() && widgets.is_none() {
+        if scene.entities.is_empty()
+            && widgets.is_none()
+            && spawned
+                .as_ref()
+                .is_none_or(|spawned| !spawned.has_entries())
+        {
             ui.weak("No entities");
             return self
                 .hierarchy_background(
@@ -364,8 +374,17 @@ impl EntityEditor {
                 }
             }
         }
+        if let Some(spawned) = &mut spawned {
+            spawned.set_filter(self.tree.filter_mut());
+            if let Some(collapsed) = collapse_widgets {
+                spawned.set_all_collapsed(collapsed);
+            }
+        }
         let widget_rows = widgets.as_ref().map_or(0, |widgets| widgets.len());
-        if self.tree.rows().is_empty() && widget_rows == 0 {
+        if self.tree.rows().is_empty()
+            && widget_rows == 0
+            && spawned.as_ref().is_none_or(|spawned| spawned.len() == 0)
+        {
             ui.weak("No matching items");
             return self
                 .hierarchy_background(
@@ -386,23 +405,50 @@ impl EntityEditor {
         self.hierarchy_focus = ui.is_enabled().then_some(focus.id);
         let navigation = focus
             .has_focus()
-            .then(|| self.navigate(ui, &focus, scene, availability.and(widgets.as_ref())))
+            .then(|| {
+                self.navigate(
+                    ui,
+                    &focus,
+                    scene,
+                    availability.and(widgets.as_ref()),
+                    spawned.as_deref_mut(),
+                )
+            })
             .flatten();
-        let selection_changed = matches!(navigation, Some(Navigation::Entity));
+        let selection_changed = matches!(
+            navigation,
+            Some(Navigation::Entity | Navigation::Spawned(_))
+        );
+        if let Some(spawned) = &mut spawned {
+            match navigation {
+                Some(Navigation::Spawned(index)) => {
+                    self.clear_selection();
+                    spawned.select(index);
+                    ui.ctx().request_repaint();
+                }
+                Some(Navigation::Entity) => spawned.clear_selection(),
+                _ => {}
+            }
+        }
         let widget_navigation = match navigation {
             Some(Navigation::Widget(index)) => Some(index),
             _ => None,
         };
         let entity_rows = self.tree.rows().len();
-        let row_count = entity_rows + widget_rows;
-        let reveal = widget_navigation
-            .or_else(|| {
-                reveal_widget
-                    .then(|| widgets.as_ref()?.active_index())
-                    .flatten()
-            })
-            .map(|index| entity_rows + index)
-            .or_else(|| self.reveal.take().and_then(|id| self.tree.row_index(&id)));
+        let world_rows = entity_rows + spawned.as_ref().map_or(0, |spawned| spawned.len());
+        let row_count = world_rows + widget_rows;
+        let reveal = if let Some(Navigation::Spawned(index)) = navigation {
+            Some(entity_rows + index)
+        } else {
+            widget_navigation
+                .or_else(|| {
+                    reveal_widget
+                        .then(|| widgets.as_ref()?.active_index())
+                        .flatten()
+                })
+                .map(|index| world_rows + index)
+                .or_else(|| self.reveal.take().and_then(|id| self.tree.row_index(&id)))
+        };
         let row_height = hierarchy_row_height(ui);
         let mut rename = self
             .rename
@@ -430,6 +476,7 @@ impl EntityEditor {
             let drawn = visible.clone();
             let mut action = None;
             let mut widget_action = None;
+            let mut spawned_event = None;
             let mut frame = RowFrame {
                 height: row_height,
                 rename: &mut rename,
@@ -442,11 +489,17 @@ impl EntityEditor {
                     if let Some(event) = self.show_row(ui, scene, row, &mut frame, availability) {
                         action = Some(event);
                     }
+                } else if index < world_rows {
+                    if let Some(spawned) = &spawned {
+                        spawned_event = spawned
+                            .show_row(ui, index - entity_rows, row_height)
+                            .or(spawned_event);
+                    }
                 } else if let Some(widgets) = &widgets {
                     if availability.is_some() {
-                        widget_action = widgets.show_row(ui, index - entity_rows).or(widget_action);
+                        widget_action = widgets.show_row(ui, index - world_rows).or(widget_action);
                     } else {
-                        ui.add_enabled_ui(false, |ui| widgets.show_row(ui, index - entity_rows));
+                        ui.add_enabled_ui(false, |ui| widgets.show_row(ui, index - world_rows));
                     }
                 }
             }
@@ -454,11 +507,23 @@ impl EntityEditor {
             {
                 self.rows_drawn = drawn;
             }
-            (action, frame.paints, widget_action)
+            (action, frame.paints, widget_action, spawned_event)
         });
         let mut blank = focus.rect;
         blank.min.y = output.inner_rect.top() + output.content_size.y - output.state.offset.y;
-        let (row_action, paints, widget_action) = output.inner;
+        let (row_action, paints, widget_action, spawned_event) = output.inner;
+        let spawned_selected = matches!(spawned_event, Some(spawned::RowEvent::Select(_)));
+        if let (Some(spawned), Some(event)) = (&mut spawned, spawned_event) {
+            focus.request_focus();
+            ui.ctx().request_repaint();
+            match event {
+                spawned::RowEvent::Select(index) => {
+                    self.clear_selection();
+                    spawned.select(index);
+                }
+                spawned::RowEvent::Toggle(node) => spawned.toggle(node),
+            }
+        }
         self.rename = rename;
         let action = if let Some(frame) = pointer {
             let result = frame.finish(ui, &self.tree, scene_id, scene);
@@ -476,6 +541,9 @@ impl EntityEditor {
         };
         match &action {
             Some(RowAction::Select(id)) => {
+                if let Some(spawned) = &mut spawned {
+                    spawned.clear_selection();
+                }
                 let modifiers = ui.input(|input| input.modifiers);
                 self.select_row(scene, id, modifiers.command, modifiers.shift);
             }
@@ -488,7 +556,8 @@ impl EntityEditor {
         for row in paints {
             row.paint(self);
         }
-        let selection_changed = selection_changed
+        let selection_changed = spawned_selected
+            || selection_changed
             || matches!(
                 &action,
                 Some(RowAction::Select(_) | RowAction::BeginRename(_))
@@ -615,6 +684,7 @@ impl EntityEditor {
         focus: &egui::Response,
         scene: &EntityScene,
         widgets: Option<&crate::editor::ui_authoring::HierarchyWidgets<'_>>,
+        spawned: Option<&mut SpawnedHierarchy>,
     ) -> Option<Navigation> {
         use egui::Key;
 
@@ -655,10 +725,17 @@ impl EntityEditor {
 
         let rows = self.tree.rows();
         let entity_rows = rows.len();
-        let row_count = entity_rows + widgets.map_or(0, |widgets| widgets.len());
+        let world_rows = entity_rows + spawned.as_ref().map_or(0, |spawned| spawned.len());
+        let row_count = world_rows + widgets.map_or(0, |widgets| widgets.len());
         let active = widgets
             .and_then(|widgets| widgets.active_index())
-            .map(|index| entity_rows + index)
+            .map(|index| world_rows + index)
+            .or_else(|| {
+                spawned
+                    .as_ref()?
+                    .active_index()
+                    .map(|index| entity_rows + index)
+            })
             .or_else(|| self.selected().and_then(|id| self.tree.row_index(id)));
         let selectable = |&index: &usize| {
             rows.get(index)
@@ -671,9 +748,15 @@ impl EntityEditor {
             }
             (Key::ArrowUp, Some(index)) => (0..index).rev().find(selectable),
             (Key::ArrowDown, Some(index)) => (index + 1..row_count).find(selectable),
-            (Key::ArrowLeft | Key::ArrowRight, Some(index)) if index >= entity_rows => widgets?
-                .navigate_branch(ui, index - entity_rows, key == Key::ArrowRight)
-                .map(|widget| entity_rows + widget),
+            (Key::ArrowLeft | Key::ArrowRight, Some(index)) if index >= world_rows => widgets?
+                .navigate_branch(ui, index - world_rows, key == Key::ArrowRight)
+                .map(|widget| world_rows + widget),
+            (Key::ArrowLeft | Key::ArrowRight, Some(index)) if index >= entity_rows => {
+                ui.ctx().request_repaint();
+                spawned?
+                    .navigate_branch(index - entity_rows, key == Key::ArrowRight)
+                    .map(|index| entity_rows + index)
+            }
             (Key::ArrowLeft | Key::ArrowRight, Some(index)) => {
                 let node = rows[index].node;
                 let right = key == Key::ArrowRight;
@@ -702,8 +785,11 @@ impl EntityEditor {
             _ => None,
         };
         let position = position?;
+        if position >= world_rows {
+            return Some(Navigation::Widget(position - world_rows));
+        }
         if position >= entity_rows {
-            return Some(Navigation::Widget(position - entity_rows));
+            return Some(Navigation::Spawned(position - entity_rows));
         }
         let id = self.tree.id(rows[position].node).to_owned();
         self.select_row(scene, &id, false, modifiers.shift);

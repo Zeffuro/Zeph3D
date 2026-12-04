@@ -91,9 +91,6 @@ impl Editor {
                         if ui.small_button("Detach camera").on_hover_text("Keep its current view as a saved camera and leave the entity in place").clicked() {
                             change = Some(Change::Detach(view.id.clone()));
                         }
-                        if ui.small_button("Remove camera").on_hover_text("Remove the camera and leave the entity in place").clicked() {
-                            change = Some(Change::Remove(view.id.clone()));
-                        }
                     });
                     let mut motion = motion::settings(ui, scene, view, capture, seconds, layers);
                     if change.is_some() {

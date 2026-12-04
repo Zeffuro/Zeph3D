@@ -87,6 +87,7 @@ fn native_hdr_world_sprite_cutout_preserves_depth_and_atlas_mip() -> Result<()> 
                     uniforms,
                     environment: None,
                     radiance_3d: None,
+                    material_decals: None,
                 }),
                 project_surfaces: &[],
                 terrain: None,
@@ -148,6 +149,7 @@ fn check_world_guides(target: &mut WgpuOffscreen, textured: bool) -> Result<()> 
     let mut lighting = LightingFrame {
         environment: None,
         radiance_3d: None,
+        material_decals: None,
         vertices: &legacy,
         uniforms: LightingUniforms {
             camera_matrix: identity,
@@ -398,6 +400,7 @@ fn check_composition(target: &mut WgpuOffscreen) -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &legacy,
             uniforms,
         }),

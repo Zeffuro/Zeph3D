@@ -1,0 +1,16 @@
+{
+  "id": "indexed-glass-workshop",
+  "title": "Indexed Glass Workshop",
+  "background": [0.019, 0.027, 0.043],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": -0.15,
+    "sun_intensity": 1.65,
+    "shadow_cascades": {},
+    "ambient_occlusion": { "radius": 0.48, "intensity": 0.75 }
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/indexed-glass-panel", "side": 10,
+    "orbit_radians_per_second": 0.55, "cooked_materials": true
+  }
+}

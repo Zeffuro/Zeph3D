@@ -6,7 +6,7 @@ use zeph_rhi::{
     ResidentVisibilityInstances, VisibilityGroupRanges, VisibilityView,
 };
 
-use super::buffer;
+use super::{basis_stream::CameraBasisStream, buffer};
 use crate::gpu_errors;
 
 #[derive(Default)]
@@ -15,7 +15,22 @@ pub(crate) struct ShadowInstances {
     compact: [Option<(u64, wgpu::Buffer)>; INDEXED_SHADOW_TILES],
     static_local: [Option<(u64, wgpu::Buffer)>; MAX_LOCAL_SHADOW_FACES],
     resident: Option<(ResidentVisibilityInstances, wgpu::Buffer)>,
+    basis: Option<Box<ShadowBasisStreams>>,
+    affine_active: bool,
     local_update: LocalShadowUpdate,
+}
+
+#[derive(Default)]
+struct ShadowBasisStreams {
+    compact: [CameraBasisStream; INDEXED_SHADOW_TILES],
+    full: CameraBasisStream,
+}
+
+pub(super) struct ShadowDraw<'a> {
+    pub(super) instances: &'a wgpu::Buffer,
+    pub(super) basis: Option<&'a wgpu::Buffer>,
+    pub(super) count: u32,
+    pub(super) groups: Option<&'a VisibilityGroupRanges>,
 }
 
 #[derive(Default)]
@@ -39,6 +54,10 @@ impl ShadowInstances {
         gpu: bool,
     ) -> Result<IndexedShadowInputs> {
         self.local_update = local_update;
+        self.affine_active = !resident.bases().is_empty();
+        let mut basis = self
+            .affine_active
+            .then(|| self.basis.get_or_insert_with(Default::default));
         self.casters
             .prepare_with_local_update(resident, lighting, camera, local_update);
         zeph_profile::scope!("wgpu indexed shadow uploads");
@@ -60,7 +79,12 @@ impl ShadowInstances {
                 inputs.record_full(index);
                 continue;
             }
-            inputs.record_compact(index, upload_compact(device, queue, compact, tile)?);
+            let mut uploaded = upload_compact(device, queue, compact, tile)?;
+            if let Some(basis) = basis.as_mut() {
+                uploaded |=
+                    basis.compact[index].write(device, queue, Some(resident), tile.source_slots)?;
+            }
+            inputs.record_compact(index, uploaded);
         }
         if local_update == LocalShadowUpdate::Seed {
             for (face, compact) in self.static_local.iter_mut().enumerate() {
@@ -76,14 +100,23 @@ impl ShadowInstances {
         if !inputs.uses_full() {
             return Ok(inputs);
         }
+        let basis_uploaded = if let Some(basis) = basis {
+            basis.full.write(device, queue, Some(resident), None)?
+        } else {
+            false
+        };
         inputs.full = if gpu {
             FullShadowBuffer::Candidates
         } else if self
             .resident
             .as_ref()
-            .is_some_and(|(current, _)| current.same_allocation(resident))
+            .is_some_and(|(current, _)| current.same_packed_poses(resident))
         {
-            FullShadowBuffer::Resident
+            if basis_uploaded {
+                FullShadowBuffer::Upload
+            } else {
+                FullShadowBuffer::Resident
+            }
         } else {
             let buffer = gpu_errors(device, "uploading indexed HDR shadow instances", || {
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -98,12 +131,12 @@ impl ShadowInstances {
         Ok(inputs)
     }
 
-    pub(crate) fn draw_buffer<'a>(
+    pub(super) fn draw_buffer<'a>(
         &'a self,
         index: usize,
         gpu_resident: Option<&'a wgpu::Buffer>,
         static_seed: bool,
-    ) -> Option<(&'a wgpu::Buffer, u32, Option<&'a VisibilityGroupRanges>)> {
+    ) -> Option<ShadowDraw<'a>> {
         let (tile, compact) = if static_seed {
             let face = index - 2;
             (
@@ -122,7 +155,21 @@ impl ShadowInstances {
         } else {
             &compact.as_ref().unwrap().1
         };
-        Some((buffer, count, tile.group_ranges))
+        let basis = self.basis.as_ref().and_then(|basis| {
+            if static_seed || !self.affine_active {
+                None
+            } else if tile.all_resident {
+                basis.full.get()
+            } else {
+                basis.compact[index].get()
+            }
+        });
+        Some(ShadowDraw {
+            instances: buffer,
+            basis,
+            count,
+            groups: tile.group_ranges,
+        })
     }
 
     pub(super) fn work(&self) -> IndexedShadowWork {

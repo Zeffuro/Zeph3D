@@ -36,6 +36,7 @@ fn ascii_graphs_composite_hud_at_output_resolution_before_readback() {
     let hdr = Frame {
         lighting: Some(LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             vertices: &[],
             uniforms,
             environment: None,

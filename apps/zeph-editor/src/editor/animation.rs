@@ -18,6 +18,7 @@ pub(super) const CREATE_SKINNED_SCENE: &str = "create_skinned_scene";
 pub(super) const SET_ANIMATION_PLAYBACK: &str = "set_animation_playback";
 pub(super) const SET_ANIMATION_MARKERS: &str = "set_animation_markers";
 
+pub(super) mod clip_picker;
 #[cfg(test)]
 mod tests;
 
@@ -541,53 +542,51 @@ pub(super) fn edit_playback(
     let cancelled = escape || ui.data(|data| data.get_temp::<bool>(cancel_id).unwrap_or_default());
     ui.data_mut(|data| data.insert_temp(cancel_id, cancelled && pointer_held));
     let indexes = 0..asset.clips().len() as u16;
-    let selected_clip = egui::ComboBox::from_label("Clip")
-        .truncate()
-        .selected_text(clip_label(asset, usize::from(draft.clip)))
-        .show_ui(ui, |ui| {
-            let mut selected = false;
-            for index in indexes.clone() {
-                selected |= ui
-                    .selectable_value(
-                        &mut draft.clip,
-                        index,
-                        clip_label(asset, usize::from(index)),
-                    )
-                    .clicked();
-            }
-            selected
-        })
-        .inner
-        .unwrap_or_default();
+    let selected_clip = clip_picker::show(
+        ui,
+        "Clip",
+        &clip_label(asset, usize::from(draft.clip)),
+        indexes.clone().map(|index| {
+            clip_picker::Choice::new(
+                index,
+                clip_label(asset, usize::from(index)),
+                draft.clip == index,
+            )
+        }),
+    );
+    if let Some(clip) = selected_clip {
+        draft.clip = clip;
+    }
     if let Some(clip) = asset.clips().get(usize::from(draft.clip)) {
         ui.weak(format!("{:.2} s", clip.duration));
     }
-    let selected_blend = egui::ComboBox::from_label("Blend to")
-        .truncate()
-        .selected_text(draft.blend_to.map_or_else(
-            || "None".to_owned(),
-            |index| clip_label(asset, usize::from(index)),
+    let blend_label = draft.blend_to.map_or_else(
+        || "None".into(),
+        |index| clip_label(asset, usize::from(index)),
+    );
+    let selected_blend = clip_picker::show(
+        ui,
+        "Blend to",
+        &blend_label,
+        std::iter::once(clip_picker::Choice::new(
+            None,
+            "None",
+            draft.blend_to.is_none(),
         ))
-        .show_ui(ui, |ui| {
-            let mut selected = ui
-                .selectable_value(&mut draft.blend_to, None, "None")
-                .clicked();
-            if selected {
-                draft.blend_weight = 0.0;
-            }
-            for index in indexes {
-                selected |= ui
-                    .selectable_value(
-                        &mut draft.blend_to,
-                        Some(index),
-                        clip_label(asset, usize::from(index)),
-                    )
-                    .clicked();
-            }
-            selected
-        })
-        .inner
-        .unwrap_or_default();
+        .chain(indexes.map(|index| {
+            clip_picker::Choice::new(
+                Some(index),
+                clip_label(asset, usize::from(index)),
+                draft.blend_to == Some(index),
+            )
+        })),
+    );
+    if let Some(clip) = selected_blend {
+        draft.blend_to = clip;
+        if clip.is_none() {
+            draft.blend_weight = 0.0;
+        }
+    }
     let blend = ui
         .add_enabled_ui(draft.blend_to.is_some(), |ui| {
             playback_number(ui, "Blend weight", &mut draft.blend_weight, 1.0, "")
@@ -604,8 +603,8 @@ pub(super) fn edit_playback(
         .any(|response| response.enabled() && (response.dragged() || response.has_focus()));
     (ui.is_enabled()
         && !pending
-        && (*draft != current || mixed && (selected_clip || selected_blend)))
-        .then_some(*draft)
+        && (*draft != current || mixed && (selected_clip.is_some() || selected_blend.is_some())))
+    .then_some(*draft)
 }
 
 fn playback_number(

@@ -2,12 +2,13 @@ use std::f64::consts::{PI, TAU};
 
 use eframe::egui::{self, Rect, Stroke};
 use glam::{DVec3, Mat4, Vec3};
+use zeph_render::components::{MotorShape3d, PointerArea};
 
 use super::{Editor, Preview, scene_entities};
 use crate::editor::theme;
 
 impl Editor {
-    pub(super) fn character_guide_selection(&self) -> Option<(DVec3, f64, f64)> {
+    pub(super) fn character_guide_selection(&self) -> Option<(Vec3, f32, f32, MotorShape3d)> {
         if self.play.active()
             || self.showing_recipe_preview()
             || self.runtime_ui_preview().is_some()
@@ -28,9 +29,10 @@ impl Editor {
         {
             let (origin, _) = scene.world_rigid_transform(id).ok().flatten()?;
             return Some((
-                (origin + Vec3::Y * motor.feet_offset).as_dvec3(),
-                f64::from(motor.motor.radius),
-                f64::from(motor.motor.height),
+                origin + Vec3::Y * motor.feet_offset,
+                motor.motor.radius,
+                motor.motor.height,
+                motor.motor.shape,
             ));
         }
         if !self.inspecting_player() {
@@ -45,14 +47,15 @@ impl Editor {
             .iter()
             .find(|entity| entity.id == player.actor)?;
         Some((
-            player.authored_feet(actor).as_dvec3(),
-            f64::from(player.motor.radius),
-            f64::from(player.motor.height),
+            player.authored_feet(actor),
+            player.motor.radius,
+            player.motor.height,
+            player.motor.shape,
         ))
     }
 
     pub(super) fn draw_character_guide(&self, ui: &egui::Ui, rect: Rect) {
-        let Some((feet, radius, height)) = self.character_guide_selection() else {
+        let Some((feet, radius, height, shape)) = self.character_guide_selection() else {
             return;
         };
         let Some(projection) = self
@@ -62,6 +65,19 @@ impl Editor {
         else {
             return;
         };
+        if let MotorShape3d::Box { width, depth } = shape {
+            let half_size = Vec3::new(width, height, depth) * 0.5;
+            super::pointer_area::draw_area(
+                ui,
+                rect,
+                projection,
+                Mat4::from_translation(feet + Vec3::Y * half_size.y),
+                PointerArea::Box { half_size },
+                theme::accent(ui),
+            );
+            return;
+        }
+        let (feet, radius, height) = (feet.as_dvec3(), f64::from(radius), f64::from(height));
         let matrix = Mat4::from_cols_array_2d(&projection.clip_from_world()).as_dmat4();
         let painter = ui.painter().with_clip_rect(rect);
         let stroke = Stroke::new(1.25, theme::accent(ui));

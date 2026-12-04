@@ -1,7 +1,10 @@
 use eframe::egui;
 use zeph_render::{
-    Entity,
-    components::{BOX_COLLIDER_3D_ID, BOX_TRIGGER_3D_ID, CHARACTER_MOTOR_3D_ID, RIGID_BODY_3D_ID},
+    Entity, EntityVisual,
+    components::{
+        BONE_TRIGGER_3D_ID, BOX_COLLIDER_3D_ID, BOX_TRIGGER_3D_ID, CHARACTER_MOTOR_3D_ID,
+        MotorShape3d, RIGID_BODY_3D_ID,
+    },
 };
 
 use super::super::{InspectorEdit, SelectionView, matches_filter};
@@ -21,7 +24,7 @@ pub(super) fn description(id: &str) -> &'static str {
             "Detects characters inside a box. The entity's scale sets the box half extents."
         }
         CHARACTER_MOTOR_3D_ID => {
-            "Move this actor along floors and slopes from a Gameplay State Machine. Jump starts disabled and can be requested on state entry."
+            "Move this actor along floors and slopes using a capsule or a world-aligned box. Connect movement and jump through a Gameplay State Machine."
         }
         RIGID_BODY_3D_ID => {
             "Simulates gravity and collisions during Play. Add a Box Collider 3D for its shape."
@@ -35,9 +38,49 @@ pub(super) fn add_conflict(selection: &SelectionView<'_>, id: &str) -> Option<&'
         entity
             .components
             .box_trigger_3d_conflict(id)
+            .or_else(|| entity.components.bone_trigger_3d_conflict(id))
             .or_else(|| entity.components.rigid_body_3d_conflict(id))
     }) {
         return Some(reason);
+    }
+    if id == BONE_TRIGGER_3D_ID {
+        return selection.entities.iter().find_map(|entity| {
+            if entity.visual.is_some()
+                || entity.components.shared_visual_override().is_some()
+                || entity.components.shared_visual_source().is_some()
+            {
+                return Some("Add Bone Trigger 3D to an empty entity.");
+            }
+            if entity
+                .parent
+                .as_deref()
+                .and_then(|id| selection.entity(id))
+                .is_none_or(|parent| {
+                    !matches!(parent.visual, Some(EntityVisual::Skinned { .. }))
+                        || parent.components.shared_visual_override().is_some()
+                        || parent.components.shared_visual_source().is_some()
+                })
+            {
+                return Some("Make the empty entity a direct child of a skinned visual.");
+            }
+            if selection
+                .authored
+                .character
+                .as_ref()
+                .is_some_and(|character| {
+                    character.actor == entity.id
+                        || character
+                            .colliders
+                            .iter()
+                            .any(|collider| collider.entity == entity.id)
+                })
+            {
+                return Some(
+                    "Choose an entity without a Character Controller actor or scene collider.",
+                );
+            }
+            None
+        });
     }
     if !contains(id) {
         return None;
@@ -84,7 +127,29 @@ pub(super) fn add_conflict(selection: &SelectionView<'_>, id: &str) -> Option<&'
     None
 }
 
+pub(super) fn motor_shapes(selection: &SelectionView<'_>) -> (bool, bool) {
+    let mut capsule = false;
+    let mut box_shape = false;
+    for settings in selection
+        .entities
+        .iter()
+        .filter_map(|entity| entity.components.character_motor_3d())
+    {
+        match settings.motor.shape {
+            MotorShape3d::Capsule => capsule = true,
+            MotorShape3d::Box { .. } => box_shape = true,
+        }
+    }
+    (capsule, box_shape)
+}
+
 pub(super) fn hint(entity: &Entity, id: &str) -> Option<&'static str> {
+    if id == CHARACTER_MOTOR_3D_ID
+        && let Some(settings) = entity.components.character_motor_3d()
+        && matches!(settings.motor.shape, MotorShape3d::Box { .. })
+    {
+        return Some("The box stays upright and aligned to the world axes as the visual turns.");
+    }
     (id == BOX_COLLIDER_3D_ID && entity.components.rigid_body_3d().is_none())
         .then_some("This collider is fixed. Add Rigid Body 3D to let gravity move it.")
 }

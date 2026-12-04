@@ -1,0 +1,44 @@
+{
+  "id": "navigation-course",
+  "title": "Navigation and Formations",
+  "background": [0.015, 0.029, 0.048],
+  "projection": "isometric",
+  "hdr": { "shadow_cascades": {} },
+  "runtime_ui": { "document": "ui/navigation-board", "font": "texture/canvas-font" },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "deck", "name": "Board",
+        "transform": { "translation": [0, -0.17, 0], "scale": [8, 0.17, 6] }, "visual": { "type": "cube" } },
+      { "id": "divider", "name": "Main divider",
+        "transform": { "translation": [-0.5, 0.45, -1.5], "scale": [0.45, 0.45, 4.5] }, "visual": { "type": "cube" } },
+      { "id": "pocket-north", "name": "Pocket north",
+        "transform": { "translation": [5.5, 0.32, -4.5], "scale": [0.44, 0.32, 0.44] }, "visual": { "type": "cube" } },
+      { "id": "pocket-south", "name": "Pocket south",
+        "transform": { "translation": [5.5, 0.32, -2.5], "scale": [0.44, 0.32, 0.44] }, "visual": { "type": "cube" } },
+      { "id": "pocket-east", "name": "Pocket east",
+        "transform": { "translation": [6.5, 0.32, -3.5], "scale": [0.44, 0.32, 0.44] }, "visual": { "type": "cube" } },
+      { "id": "pocket-west", "name": "Pocket west",
+        "transform": { "translation": [4.5, 0.32, -3.5], "scale": [0.44, 0.32, 0.44] }, "visual": { "type": "cube" } },
+      { "id": "unit-one", "name": "Unit one",
+        "transform": { "translation": [-5.5, 0.25, -3.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+      { "id": "unit-two", "name": "Unit two",
+        "transform": { "translation": [-4.5, 0.25, -3.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+      { "id": "unit-three", "name": "Unit three",
+        "transform": { "translation": [-5.5, 0.25, -2.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+      { "id": "unit-four", "name": "Unit four",
+        "transform": { "translation": [-4.5, 0.25, -2.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+      { "id": "unit-five", "name": "Unit five",
+        "transform": { "translation": [-5.5, 0.25, -1.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } },
+      { "id": "unit-six", "name": "Unit six",
+        "transform": { "translation": [-4.5, 0.25, -1.5], "scale": [0.21, 0.25, 0.21] }, "visual": { "type": "cube" } }
+    ],
+    "navigation": {
+      "grid": { "width": 16, "height": 12, "cell_size": 1.0, "origin": [-8, -6] },
+      "obstacles": ["divider", "pocket-north", "pocket-south", "pocket-east", "pocket-west"],
+      "units": ["unit-one", "unit-two", "unit-three", "unit-four", "unit-five", "unit-six"],
+      "speed": 5.0,
+      "seed": 4815162342
+    }
+  }
+}

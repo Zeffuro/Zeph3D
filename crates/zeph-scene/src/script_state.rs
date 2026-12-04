@@ -1,19 +1,30 @@
-use std::{collections::BTreeMap, ops::Deref};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Deref,
+};
 
 use anyhow::{Result, ensure};
 use zeph_gameplay::{
     GAME_VARIABLE_PREFIX, GameplayValue, GameplayValueAction, MAX_GAMEPLAY_TEXT_BYTES,
-    UiWidgetState, UiWidgetStates, qualified_game_variables, valid_gameplay_name,
+    UiWidgetState, UiWidgetStates, properties::EntityAnimationProperties, qualified_game_variables,
+    valid_gameplay_name,
 };
 
-use crate::Runtime;
+use crate::{EntityId, Runtime};
 
 mod fixed_gameplay;
 mod outlines;
 #[cfg(any(feature = "luau", feature = "wasm"))]
 pub(super) use outlines::ScriptOutlines;
 mod ui_events;
+mod world_selection;
 pub use fixed_gameplay::FixedGameplayEffects;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(crate) use fixed_gameplay::PrefabCommitObserver;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(crate) use world_selection::WorldSelectionIds;
+
+pub type AnimationProperties = HashMap<EntityId, EntityAnimationProperties>;
 
 #[derive(Default)]
 pub(super) struct ScriptState {
@@ -21,7 +32,18 @@ pub(super) struct ScriptState {
     pub(super) hierarchy: crate::script_properties::TransformHierarchy,
     #[cfg(any(feature = "luau", feature = "wasm"))]
     pub(super) reference_updates: crate::entity_references::ReferenceUpdates,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) runtime_entities: crate::raycasts::RuntimeEntityState,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) prefab_spawns: crate::prefab_spawn::SpawnState,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) trigger_events: crate::trigger_events::TriggerEvents,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) visual_pointer_events: Option<crate::visual_pointer_events::PointerEvents>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(super) world_selection: Option<world_selection::WorldSelectionState>,
     pub(super) outlines: outlines::ScriptOutlines,
+    pub(super) animation: AnimationProperties,
     pub(super) values: BTreeMap<String, GameplayValue>,
     pub(super) widgets: ScriptWidgets,
     pub(super) ui_events: ui_events::UiEvents,
@@ -111,6 +133,31 @@ pub fn validate_gameplay_values(values: &BTreeMap<String, GameplayValue>) -> Res
 }
 
 impl Runtime {
+    pub fn script_basis_owners(&self) -> Vec<EntityId> {
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        if let Some(state) = self.resources.get::<ScriptState>() {
+            let mut owners = Vec::new();
+            #[cfg(feature = "luau")]
+            owners.extend(
+                state
+                    .luau
+                    .iter()
+                    .filter(|attachment| attachment.script.may_write_entity_basis())
+                    .map(|attachment| attachment.entity),
+            );
+            #[cfg(feature = "wasm")]
+            owners.extend(
+                state
+                    .wasm
+                    .iter()
+                    .filter(|attachment| attachment.plugin.may_write_entity_basis())
+                    .map(|attachment| attachment.entity),
+            );
+            return owners;
+        }
+        Vec::new()
+    }
+
     #[cfg(any(feature = "luau", feature = "wasm"))]
     pub fn set_script_catalog(&mut self, catalog: zeph_gameplay::GameplayCatalog) {
         if !catalog.is_empty() {

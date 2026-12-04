@@ -43,7 +43,7 @@ pub(super) fn paint(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MAX_VERTICES, QUAD_VERTICES, validate_budget};
+    use super::super::{MAX_UI_VERTICES, QUAD_VERTICES, validate_budget};
     use super::*;
 
     #[test]
@@ -55,10 +55,10 @@ mod tests {
                 "nodes":[{"id":1,"kind":{"type":"button","intent":"pause"}}]
             }"#,
         )?;
-        let world = MAX_VERTICES - QUAD_VERTICES;
-        validate_budget(&document, world, |_| 0)?;
+        let glyphs = MAX_UI_VERTICES / QUAD_VERTICES - 1;
+        validate_budget(&document, |_| glyphs)?;
         document.nodes[0].button_appearance = Some("menu".into());
-        validate_budget(&document, world, |_| 0)?;
+        validate_budget(&document, |_| glyphs)?;
         document
             .button_appearances
             .get_mut("menu")
@@ -66,7 +66,7 @@ mod tests {
             .fills
             .frame
             .width = 1.0;
-        assert!(validate_budget(&document, world, |_| 0).is_err());
-        validate_budget(&document, world - QUAD_VERTICES, |_| 0)
+        assert!(validate_budget(&document, |_| glyphs).is_err());
+        validate_budget(&document, |_| glyphs - 1)
     }
 }

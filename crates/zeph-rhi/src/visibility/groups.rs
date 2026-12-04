@@ -45,6 +45,17 @@ impl MeshGroups {
 }
 
 impl VisibilityMesh {
+    pub fn empty_authored() -> Self {
+        Self(Arc::new(MeshData {
+            vertices: MeshVertices::Authored(Default::default()),
+            indices: Vec::new(),
+            authored_indices: Some(Arc::new(Vec::new())),
+            retained_vertices: None,
+            lods: MeshLodLayout::default(),
+            groups: None,
+        }))
+    }
+
     pub fn new_authored(
         vertices: Vec<VisibilityMaterialVertex>,
         indices: Vec<u32>,
@@ -302,6 +313,13 @@ impl VisibilityMesh {
 }
 
 impl ResidentVisibilityInstances {
+    pub fn empty_authored() -> Self {
+        Self {
+            group_ends: Some(Arc::new(Vec::new())),
+            ..Self::new(Vec::new()).expect("empty visibility instances")
+        }
+    }
+
     pub fn new_grouped(groups: Vec<Vec<VisibilityInstance>>, moving: bool) -> Result<Self> {
         validate_group_count(groups.len())?;
         Self::pack_groups(groups, moving)
@@ -343,6 +361,13 @@ impl ResidentVisibilityInstances {
 
     pub fn group_ends(&self) -> &[u32] {
         self.group_ends.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    pub fn shares_authored_slot_order(&self, other: &Self) -> bool {
+        self.group_ends
+            .as_ref()
+            .zip(other.group_ends.as_ref())
+            .is_some_and(|(current, previous)| Arc::ptr_eq(current, previous))
     }
 
     pub fn group_for_slot(&self, slot: u32) -> usize {

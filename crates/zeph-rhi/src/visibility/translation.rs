@@ -2,29 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 
-use super::{ResidentVisibilityInstances, VisibilityInstance};
-
-#[derive(Debug)]
-pub(super) enum InstanceValues {
-    Dense(Box<[VisibilityInstance]>),
-    Translated(TranslatedValues),
-}
-
-impl InstanceValues {
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Dense(values) => values.len(),
-            Self::Translated(values) => values.source.base().len(),
-        }
-    }
-
-    pub(super) fn as_slice(&self) -> &[VisibilityInstance] {
-        match self {
-            Self::Dense(values) => values,
-            Self::Translated(values) => values.as_slice(),
-        }
-    }
-}
+use super::{InstanceValues, ResidentVisibilityInstances, VisibilityInstance};
 
 #[derive(Debug)]
 pub(super) struct TranslatedValues {
@@ -34,7 +12,7 @@ pub(super) struct TranslatedValues {
 }
 
 impl TranslatedValues {
-    fn as_slice(&self) -> &[VisibilityInstance] {
+    pub(super) fn as_slice(&self) -> &[VisibilityInstance] {
         let base = self.source.base().as_slice();
         if self.displacement == [0.0; 3] {
             return base;
@@ -81,6 +59,7 @@ impl VisibilityTranslationSource {
             base.has_motion_slots()
                 && base.translation().is_none()
                 && !base.has_camera_distances()
+                && base.bases().is_empty()
                 && base.inactive_slots().is_empty(),
             "translation source requires dense moving visibility instances"
         );
@@ -149,6 +128,7 @@ impl VisibilityTranslationSource {
                 displacement,
                 resolved: OnceLock::new(),
             })),
+            bases: None,
             has_nonopaque: base.has_nonopaque,
             motion_slots: base.motion_slots.clone(),
             motion_partition: None,

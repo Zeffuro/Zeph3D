@@ -54,6 +54,7 @@ impl PlayerControls {
                     Widget::ItemList {
                         variable: None,
                         selection: None,
+                        filter: None,
                         ..
                     }
                 ) && enabled(document, node);

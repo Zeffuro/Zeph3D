@@ -31,7 +31,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>]\n  zeph-cook texture <source.png|source.jpg|source.jpeg|source.ktx2> <asset-id> <output.zasset> [--linear] [--ktx <executable>]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook font <source.ttf|source.otf> <font-id> <output.zasset>\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook bind-clips <donor.gltf|donor.glb|donor.zasset> <asset-id> <output.zasset> --target <target.zasset>\n  zeph-cook environment <source.hdr|source.png|source.jpg> <asset-id> <output.zasset>\n\nTexture options:\n  --linear uses linear instead of sRGB for PNG or JPEG.\n  --ktx (or KTX) selects UASTC encoding for PNG. PNG and JPEG otherwise use built-in RGBA8.";
+    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>]\n  zeph-cook texture <source.png|source.jpg|source.jpeg|source.ktx2> <asset-id> <output.zasset> [--linear] [--ktx <executable>]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook font <source.ttf|source.otf> <font-id> <output.zasset>\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook bind-clips <donor.gltf|donor.glb|donor.zasset> <asset-id> <output.zasset> --target <target.zasset>\n  zeph-cook bind-clips <donor.zasset> <asset-id> <output.zasset> --target <target.zasset> --retarget <mapping.json>\n  zeph-cook environment <source.hdr|source.png|source.jpg> <asset-id> <output.zasset>\n\nTexture options:\n  --linear uses linear instead of sRGB for PNG or JPEG.\n  --ktx (or KTX) selects UASTC encoding for PNG. PNG and JPEG otherwise use built-in RGBA8.";
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     if command.is_none() || command.as_deref().is_some_and(|arg| arg == "--help") {
@@ -83,8 +83,14 @@ fn run() -> Result<()> {
         Some("bind-clips") => {
             ensure!(args.next().is_some_and(|flag| flag == "--target"), "{HELP}");
             let target = PathBuf::from(args.next().context(HELP)?);
-            ensure!(args.next().is_none(), "{HELP}");
-            gltf_skin::bind_clips(&source, &id, &target)?
+            if let Some(flag) = args.next() {
+                ensure!(flag == "--retarget", "{HELP}");
+                let recipe = PathBuf::from(args.next().context(HELP)?);
+                ensure!(args.next().is_none(), "{HELP}");
+                gltf_skin::retarget_clip(&source, &id, &target, &recipe)?
+            } else {
+                gltf_skin::bind_clips(&source, &id, &target)?
+            }
         }
         Some("environment") => {
             ensure!(args.next().is_none(), "{HELP}");

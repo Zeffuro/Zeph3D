@@ -103,7 +103,10 @@ pub(super) fn import(
             }
             tracks.push(track);
         }
-        ensure!(duration > 0.0, "glTF animation {name:?} has zero duration");
+        if duration == 0.0 {
+            // A glTF pose can have a single key at zero. Playback requires a positive duration.
+            duration = 1.0 / 60.0;
+        }
         clips.push(AnimationClip { duration, tracks });
         names.push(name);
     }

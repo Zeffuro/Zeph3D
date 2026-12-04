@@ -11,21 +11,32 @@ use zeph_asset::{AssetId, RuntimeAssetDir, Texture, runtime_relative_path};
 use zeph_input::{Action, ActionMap};
 #[cfg(test)]
 use zeph_input::{Context as InputContext, Control, Key};
-use zeph_rhi::{Extent, MAX_VERTICES, Vertex};
+use zeph_rhi::{Extent, MAX_UI_VERTICES, Vertex};
 use zeph_ui::{Document, Layer, MAX_DOCUMENT_BYTES, Widget, WidgetId, menu::Menu};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneUiAction<'a> {
     Start(&'a str),
+    Restart,
     Quit,
 }
 
 impl<'a> SceneUiAction<'a> {
+    pub const RESTART_ID: &str = "scene/restart";
+
     pub fn from_id(id: &'a str) -> Option<Self> {
-        if id == "scene/quit" {
-            Some(Self::Quit)
-        } else {
-            Some(Self::Start(id.strip_prefix("scene/start/")?))
+        match id {
+            "scene/quit" => Some(Self::Quit),
+            Self::RESTART_ID => Some(Self::Restart),
+            _ => id.strip_prefix("scene/start/").map(Self::Start),
+        }
+    }
+
+    pub fn destination(self, project: &crate::Project, current: usize) -> Result<Option<usize>> {
+        match self {
+            Self::Start(target) => project.scene_index(Some(target)).map(Some),
+            Self::Restart => Ok(Some(current)),
+            Self::Quit => Ok(None),
         }
     }
 
@@ -418,18 +429,17 @@ pub(super) fn validate_menu_actions(
 
 pub(super) fn validate_document(id: &AssetId, document: &Document) -> Result<()> {
     Menu::validate_document(document).with_context(|| format!("validate runtime menu {id}"))?;
-    validate_world_budget(document, crate::input_workshop::VERTICES, None, None)
+    validate_ui_budget(document, None, None)
         .with_context(|| format!("validate runtime UI document {id}"))?;
     Ok(())
 }
 
-pub(super) fn validate_world_budget(
+pub(super) fn validate_ui_budget(
     document: &Document,
-    world_vertices: usize,
     combat: Option<TrialHud>,
     ui: Option<(&UiRoot, &BTreeMap<String, crate::GameplayValue>)>,
 ) -> Result<()> {
-    paint::validate_budget(document, world_vertices, |id| {
+    paint::validate_budget(document, |id| {
         combat
             .map_or(0, |labels| labels.glyph_reserve(id))
             .max(ui.map_or(0, |(ui, values)| ui.gameplay_glyph_reserve(id, values)))
@@ -455,7 +465,7 @@ pub(super) fn validate_font(font: &AssetId, dimensions: [u32; 2], shaped: bool) 
 
 pub(super) struct RuntimeUi {
     pub menu: Menu,
-    cached: Option<(Extent, u64, usize)>,
+    cached: Option<(Extent, u64)>,
     opaque: Vec<Vertex>,
     glyphs: Vec<Vertex>,
     text_effects: bool,
@@ -774,36 +784,19 @@ impl RuntimeUi {
         Ok(())
     }
 
-    pub fn append(&mut self, extent: Extent, world: &mut Vec<Vertex>) -> Result<usize> {
-        let world_end = world.len();
-        let glyph_start = self.append_overlay(extent, world)?;
-        if extent.has_area() {
-            // Reserve the highest reverse-Z depths for UI painter order.
-            for vertex in &mut world[..world_end] {
-                vertex.clip_position[2] *= 0.98;
-            }
-        }
-        Ok(glyph_start)
-    }
-
     pub fn append_overlay(&mut self, extent: Extent, vertices: &mut Vec<Vertex>) -> Result<usize> {
         if !extent.has_area() {
             return Ok(vertices.len());
         }
         let size = [extent.width as f32, extent.height as f32];
         self.menu.layout(size, [0.0; 4])?;
-        let world_vertices = vertices.len();
-        let key = (
-            extent,
-            self.menu.ui().paint_revision(),
-            self.preview_text.as_ref().map_or(0, |_| world_vertices),
-        );
+        let key = (extent, self.menu.ui().paint_revision());
         if self.cached != Some(key) {
             self.cached = None;
             if let Some((id, text)) = self.preview_text.take() {
                 let draft = self.compose_overlay(size, Some((id, &text)));
                 self.preview_text = Some((id, text));
-                if draft.is_err() || !self.overlay_fits(world_vertices) {
+                if draft.is_err() || !self.overlay_fits() {
                     self.compose_overlay(size, None)?;
                 }
             } else {
@@ -812,8 +805,8 @@ impl RuntimeUi {
             self.cached = Some(key);
         }
         ensure!(
-            self.overlay_fits(world_vertices),
-            "runtime UI and scene exceed the vertex submission limit"
+            self.overlay_fits(),
+            "runtime UI exceeds the vertex submission limit of {MAX_UI_VERTICES}"
         );
         vertices.extend_from_slice(&self.opaque);
         let textured_start = vertices.len();
@@ -840,9 +833,8 @@ impl RuntimeUi {
         )
     }
 
-    fn overlay_fits(&self, world_vertices: usize) -> bool {
-        world_vertices + self.opaque.len() + self.glyphs.len() + self.images.vertices().len()
-            <= MAX_VERTICES
+    fn overlay_fits(&self) -> bool {
+        self.opaque.len() + self.glyphs.len() + self.images.vertices().len() <= MAX_UI_VERTICES
     }
 }
 
@@ -908,11 +900,11 @@ mod tests {
             }
         }
         map.validate()?;
-        let world_limit = (0..=MAX_VERTICES)
-            .rev()
-            .find(|&world| validate_world_budget(&document, world, None, None).is_ok())
-            .expect("valid authored display");
-        assert!(validate_world_budget(&document, world_limit, Some(labels), None).is_err());
+        assert!(
+            paint::required_vertices(&document, |id| labels.glyph_reserve(id))?
+                > paint::required_vertices(&document, |_| 0)?
+        );
+        validate_ui_budget(&document, Some(labels), None)?;
         let mut ui = RuntimeUi::new(document, &std::collections::HashMap::new(), false)?;
         ui.bind_combat_actions(labels, &map)?;
         let won = crate::TrialSummary {
@@ -959,7 +951,7 @@ mod tests {
     }
 }
 #[test]
-fn preview_caption_renders_with_selected_font_and_recovers_at_the_vertex_limit() -> Result<()> {
+fn preview_caption_keeps_its_font_and_fits_after_a_full_world() -> Result<()> {
     let document = Document::from_json(
         br#"{
           "schema_version": 2,
@@ -980,9 +972,10 @@ fn preview_caption_renders_with_selected_font_and_recovers_at_the_vertex_limit()
     ui.append_overlay(extent, &mut draft)?;
     assert!(draft.len() > authored.len());
     assert_eq!(ui.menu.ui().document().nodes[0].text, "Short");
-    let mut full = vec![Vertex::default(); MAX_VERTICES - authored.len()];
+    let world_vertices = zeph_rhi::MAX_VERTICES / 3 * 3;
+    let mut full = vec![Vertex::default(); world_vertices];
     ui.append_overlay(extent, &mut full)?;
-    assert_eq!(full.len(), MAX_VERTICES);
+    assert_eq!(&full[world_vertices..], draft);
     ui.set_preview_text(None);
     draft.clear();
     ui.append_overlay(extent, &mut draft)?;

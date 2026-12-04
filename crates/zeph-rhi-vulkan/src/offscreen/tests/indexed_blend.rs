@@ -149,6 +149,7 @@ fn native_indexed_blend_orders_primitives_and_instances_across_aa_modes() -> Res
             let lighting = LightingFrame {
                 radiance_3d: None,
                 environment: None,
+                material_decals: None,
                 vertices: &[],
                 uniforms: LightingUniforms {
                     camera_matrix: matrix,
@@ -267,6 +268,7 @@ fn native_weighted_indexed_blend_composites_intersections_per_sample() -> Result
     let lighting = LightingFrame {
         radiance_3d: None,
         environment: None,
+        material_decals: None,
         vertices: &[],
         uniforms: LightingUniforms {
             camera_matrix: identity,

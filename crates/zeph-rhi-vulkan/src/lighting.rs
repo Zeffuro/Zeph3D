@@ -1,6 +1,7 @@
 mod composition;
 mod effects;
 mod geometry;
+mod material_decals;
 mod materials;
 mod radiance_3d;
 mod resources;
@@ -13,7 +14,7 @@ use anyhow::{Context, Result};
 use ash::vk;
 use zeph_rhi::{
     AntiAliasing, Frame, HdrWorldSpriteMode, LightingFrame, LightingInputs, LightingPlan,
-    LightingResource, LightingStage, TextureHandle, Transition, Usage,
+    LightingResource, LightingStage, TextureHandle, TextureSlots, Transition, Usage,
 };
 
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
     presentation::subresource,
     screen_overlay::RuntimeOverlays,
     target::{DrawTarget, fullscreen_attachment, needs_srgb_encoding},
+    texture::Texture,
 };
 
 pub(crate) use composition::DrawStreams;
@@ -48,6 +50,7 @@ struct Target {
     ao_depth: Option<Image>,
     ao_bloom: AliasState,
     ao_depth_msaa: AliasState,
+    surface_cached_for_ao: bool,
     overlays: RuntimeOverlays,
 }
 
@@ -58,7 +61,7 @@ pub(crate) struct Lighting {
     terrain_pipelines: [[Option<Pipeline>; 2]; 2],
     radiance: Option<Radiance>,
     sky_pipeline: Option<Pipeline>,
-    surface_pipelines: Option<SurfacePipelines>,
+    surface_pipelines: SurfacePipelines,
     world_guide_pipeline: Option<Pipeline>,
     particle_pipeline: Option<Pipeline>,
     sprite_pipelines: [Option<Pipeline>; HdrWorldSpriteMode::ALL.len()],
@@ -89,7 +92,7 @@ impl Lighting {
             terrain_pipelines: Default::default(),
             radiance: None,
             sky_pipeline: None,
-            surface_pipelines: None,
+            surface_pipelines: SurfacePipelines::default(),
             world_guide_pipeline: None,
             particle_pipeline: None,
             sprite_pipelines: Default::default(),
@@ -123,11 +126,18 @@ impl Lighting {
         format: vk::SurfaceFormatKHR,
         frame: LightingFrame<'_>,
         environment_view: Option<vk::ImageView>,
+        textures: &TextureSlots<Texture>,
     ) -> Result<()> {
         self.shadows
             .prepare(&self.gpu, &mut self.bindings, &frame)?;
         self.bindings
             .set_environment(environment_view.unwrap_or(self.environment.map.view));
+        self.bindings.material_decals.prepare(
+            self.bindings.shade,
+            extent,
+            frame.material_decals,
+            textures,
+        )?;
         if frame.shows_sky() && self.sky_pipeline.is_none() {
             self.sky_pipeline = Some(
                 Pipeline::without_depth_access(
@@ -175,6 +185,7 @@ impl Lighting {
                 ao_depth: None,
                 ao_bloom: AliasState::Untried,
                 ao_depth_msaa: AliasState::Untried,
+                surface_cached_for_ao: false,
                 overlays: RuntimeOverlays::default(),
             });
         }
@@ -191,17 +202,12 @@ impl Lighting {
                 .expect("allocated 3D radiance resources")
                 .prepare(&self.gpu, &self.bindings, frame, self.anti_aliasing)?;
         }
-        if frame.uses_ao() && self.surface_pipelines.is_none() {
-            self.surface_pipelines = Some(SurfacePipelines::new(
-                self.gpu.clone(),
-                &self.bindings,
-                self.anti_aliasing,
-            )?);
-        }
+        let screen_edges = plan.supports_screen_edges() && frame.uses_screen_edges();
+        self.prepare_surface_pipelines(frame.uses_ao(), screen_edges)?;
         self.target
             .as_mut()
             .expect("lighting target was prepared")
-            .prepare_effects(&self.gpu, &self.bindings, frame, plan)
+            .prepare_effects(&self.gpu, &self.bindings, frame, plan, screen_edges)
     }
 
     pub fn prepare_terrain(
@@ -252,7 +258,14 @@ impl Lighting {
         self.shadows.local_cache.commit();
     }
 
-    pub fn retire_texture(&mut self, texture: TextureHandle, array_view: Option<vk::ImageView>) {
+    pub fn retire_texture(
+        &mut self,
+        texture: TextureHandle,
+        array_view: Option<vk::ImageView>,
+    ) -> Result<()> {
+        self.bindings
+            .material_decals
+            .retire_texture(self.bindings.shade, texture)?;
         self.shadows.local_cache.retire_texture(texture);
         if array_view == Some(self.bindings.environment_view) {
             self.bindings.set_environment(self.environment.map.view);
@@ -260,6 +273,7 @@ impl Lighting {
         if let Some(materials) = &mut self.materials {
             materials.remove(texture);
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -291,16 +305,13 @@ impl Lighting {
         let bloom = lighting
             .uses_bloom()
             .then(|| target.bloom.as_ref().expect("bloom target was prepared"));
-        let surface = lighting.uses_ao().then(|| {
+        let ao = lighting.uses_ao();
+        let screen_edges = streams.plan.supports_screen_edges() && lighting.uses_screen_edges();
+        let surface = (ao || screen_edges).then(|| {
             target
                 .ao_position
                 .as_ref()
-                .expect("SSAO positions were prepared")
-        });
-        let surface_pipelines = surface.map(|_| {
-            self.surface_pipelines
-                .as_ref()
-                .expect("SSAO pipelines were prepared")
+                .expect("surface positions were prepared")
         });
         let materials = streams.material_streams.map(|buffers| {
             (
@@ -314,7 +325,7 @@ impl Lighting {
             .plan
             .uses_radiance_3d()
             .then(|| self.radiance.as_ref().expect("prepared 3D radiance"));
-        let radiance_shade = radiance.map(|lighting| lighting.shade(surface.is_some()));
+        let radiance_shade = radiance.map(|lighting| lighting.shade(ao));
         let radiance_materials = radiance_shade
             .zip(lighting.radiance_3d)
             .filter(|(_, plan)| plan.material_vertex_count() != 0)
@@ -398,20 +409,21 @@ impl Lighting {
                     continue;
                 }
                 LightingStage::Surface => {
-                    let surface = surface.expect("SSAO graph requires a surface target");
+                    let surface = surface.expect("surface graph requires a position target");
                     (
                         // Keep the query range contiguous when bloom is disabled.
                         3 + u32::from(bloom.is_some()),
-                        &surface_pipelines
-                            .expect("SSAO graph requires a surface pipeline")
-                            .surface,
+                        self.surface_pipelines
+                            .surface
+                            .as_ref()
+                            .expect("surface pipeline was prepared"),
                         output.extent,
                         Some(multisample::color_attachment(surface.view, None, [0.0; 4])),
                         Some(multisample::depth_attachment(
                             target
                                 .ao_depth
                                 .as_ref()
-                                .expect("SSAO depth was prepared")
+                                .expect("surface depth was prepared")
                                 .view,
                             vk::AttachmentStoreOp::DONT_CARE,
                         )),
@@ -422,8 +434,14 @@ impl Lighting {
                     1,
                     radiance_shade.map_or_else(
                         || {
-                            surface_pipelines
-                                .map_or(&self.shade_pipeline, |pipelines| &pipelines.shade)
+                            if ao {
+                                self.surface_pipelines
+                                    .shade_ao
+                                    .as_ref()
+                                    .expect("SSAO lighting pipeline was prepared")
+                            } else {
+                                &self.shade_pipeline
+                            }
                         },
                         |(pipeline, _)| pipeline,
                     ),
@@ -462,11 +480,11 @@ impl Lighting {
                         self.bindings.shade,
                         self.bindings.surface,
                     ];
-                    let count = 2 + usize::from(surface.is_some());
+                    let count = 2 + usize::from(ao);
                     oit.accumulate(device, cmd, &output.raster.depth, || {
                         self.record_indexed_blend(
                             cmd,
-                            GeometryPass::shade(surface.is_some()),
+                            GeometryPass::shade(ao),
                             &sets[..count],
                             indexed,
                             true,
@@ -568,7 +586,7 @@ impl Lighting {
                 info = info.depth_attachment(depth);
             }
             let extra_sampled = match stage {
-                LightingStage::Shade if surface.is_some() => Some(self.bindings.surface),
+                LightingStage::Shade if ao => Some(self.bindings.surface),
                 LightingStage::ToneMap if bloom.is_some() => Some(self.bindings.bloom),
                 _ => None,
             };
@@ -580,7 +598,7 @@ impl Lighting {
             let set_count =
                 1 + usize::from(sampled.is_some()) + usize::from(extra_sampled.is_some());
             let fullscreen = matches!(stage, LightingStage::Bloom | LightingStage::ToneMap);
-            let shade = GeometryPass::shade(surface.is_some());
+            let shade = GeometryPass::shade(ao);
             if stage != LightingStage::Shade || radiance.is_none() {
                 timer.start(index);
             }
@@ -635,7 +653,7 @@ impl Lighting {
                     if stage == LightingStage::Shade
                         && let Some((paint, terrain)) = frame.terrain.zip(streams.terrain)
                     {
-                        let pipeline = self.terrain_pipelines[usize::from(surface.is_some())]
+                        let pipeline = self.terrain_pipelines[usize::from(ao)]
                             [usize::from(radiance_shade.is_some())]
                         .as_ref()
                         .expect("terrain pipeline was prepared");
@@ -681,8 +699,14 @@ impl Lighting {
                     self.record_indexed(cmd, pass, &sets[..set_count], &streams, 0);
                 }
                 if stage == LightingStage::Shade {
+                    if screen_edges {
+                        self.record_screen_edges(cmd);
+                    }
                     self.record_opaque_sprites(cmd, frame.hdr_composition_draws(), &streams);
                     self.record_world_guides(cmd, frame.draws, &streams);
+                    if streams.indexed.is_some() {
+                        self.record_blend_sprites(cmd, frame.hdr_composition_draws(), &streams);
+                    }
                     if streams.oit.is_none() {
                         self.record_blended(cmd, shade, frame.draws, &sets[..set_count], &streams);
                     }
@@ -742,7 +766,7 @@ impl Lighting {
                 target
                     .ao_position
                     .as_ref()
-                    .expect("SSAO graph requires a surface target")
+                    .expect("surface graph requires a position target")
                     .handle,
                 Aspect::COLOR,
             ),
@@ -750,7 +774,7 @@ impl Lighting {
                 target
                     .ao_depth
                     .as_ref()
-                    .expect("SSAO graph requires a surface target")
+                    .expect("surface graph requires a depth target")
                     .handle,
                 Aspect::DEPTH,
             ),

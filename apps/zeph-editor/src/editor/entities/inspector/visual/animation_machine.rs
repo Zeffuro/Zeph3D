@@ -12,9 +12,12 @@ use zeph_render::{
 };
 
 use super::{AnimationAssets, InspectorEdit, SelectionView, property_row};
-use crate::editor::{lighting::Draft, workbench_inspector::property_section};
+use crate::editor::{
+    animation::clip_picker, lighting::Draft, workbench_inspector::property_section,
+};
 
 mod conditions;
+mod inputs;
 mod locomotion;
 mod shared;
 #[cfg(test)]
@@ -41,6 +44,7 @@ impl InitialClip<'_> {
                 playback_speed: 1.0,
             }],
             transitions: Vec::new(),
+            inputs: BTreeMap::new(),
         }
     }
 }
@@ -192,7 +196,7 @@ impl Inspector {
                     .value(selection.scene, assets.revision, || source.clone().into());
                 let (change, changed) = controls(ui, draft, source, &clips.choices, &options);
                 change
-                    .map(|value| inline_edit(selection, value))
+                    .map(|value| inline_edit(selection, Some(value)))
                     .or_else(|| shared.share_inline(ui, selection, assets.project, !changed))
             },
         )
@@ -335,6 +339,7 @@ struct MachineDraft {
     graph: AnimationStateMachine,
     names: Vec<String>,
     transition_rows: transitions::Rows,
+    new_input: inputs::NewInput,
     status: DraftStatus,
 }
 
@@ -350,6 +355,7 @@ impl From<AnimationStateMachine> for MachineDraft {
             graph,
             names,
             transition_rows,
+            new_input: inputs::NewInput::default(),
             status: DraftStatus::default(),
         }
     }
@@ -533,6 +539,7 @@ impl MachineDraft {
             &self.graph.states,
             &self.names,
         );
+        self.input_fields(ui);
         ui.separator();
         self.transition_fields(ui, options, clips.is_none());
     }
@@ -595,7 +602,7 @@ fn controls(
     source: &AnimationStateMachine,
     clips: &[(usize, &str)],
     options: &ConditionOptions<'_>,
-) -> (Option<Option<AnimationStateMachine>>, bool) {
+) -> (Option<AnimationStateMachine>, bool) {
     let (apply, revert) = draft.status.buttons(ui, "Apply state machine", "Revert");
     draft.fields(ui, Some(clips), options);
     if revert {
@@ -604,36 +611,31 @@ fn controls(
     }
     let definition = draft.definition(clips, options.values, options.input);
     let changed = draft.status.update(ui, source, &definition);
-    let remove = ui
-        .small_button("Remove state machine")
-        .on_hover_text("Return to direct clip playback.")
-        .clicked();
-    let change = if apply && changed {
-        definition.ok().map(Some)
-    } else {
-        remove.then_some(None)
-    };
+    let change = (apply && changed).then(|| definition.ok()).flatten();
     (change, changed)
 }
 
 fn choose_clip(ui: &mut egui::Ui, clip: &mut String, clips: &[(usize, &str)]) {
-    property_row(ui, "Clip", |ui, label| {
-        egui::ComboBox::from_id_salt("clip")
-            .truncate()
-            .selected_text(clip.as_str())
-            .show_ui(ui, |ui| {
-                for &(_, choice) in clips {
-                    if ui
-                        .selectable_label(clip.as_str() == choice, choice)
-                        .clicked()
-                    {
-                        *clip = choice.to_owned();
-                    }
-                }
-            })
-            .response
-            .labelled_by(label);
-    });
+    if let Some(choice) =
+        choose_clip_target(ui, "Clip", Some(clip), clips.iter().map(|(_, name)| *name))
+    {
+        *clip = choice;
+    }
+}
+
+fn choose_clip_target<'a>(
+    ui: &mut egui::Ui,
+    title: &str,
+    selected: Option<&str>,
+    choices: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    clip_picker::show(
+        ui,
+        title,
+        selected.unwrap_or("Choose…"),
+        choices.map(|name| clip_picker::Choice::new(name, name, selected == Some(name))),
+    )
+    .map(str::to_owned)
 }
 
 fn choose_state(

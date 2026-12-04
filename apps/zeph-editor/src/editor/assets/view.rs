@@ -11,6 +11,7 @@ use super::{
     PreviewRefresh,
     browse::Area,
     index::{DependencyState, IndexedFile},
+    reimport::SourceReimportActions,
     row_actions::SceneCreation,
     source, thumbnail_texture,
 };
@@ -432,34 +433,46 @@ impl AssetBrowser {
 
     fn show_reimport(&mut self, ui: &mut egui::Ui, number: usize) {
         let file = &self.index.files[number];
-        let path = if file.source {
-            Some(file.path.clone())
+        let (path, changed, recook) = if file.source {
+            let actions = self.source_reimport_actions.filter(|actions| {
+                actions.generation == self.scan_generation && actions.row == number
+            });
+            let actions = actions.unwrap_or_else(|| {
+                SourceReimportActions::new(&self.index, self.scan_generation, number)
+            });
+            self.source_reimport_actions = Some(actions);
+            (Some(file.path.clone()), actions.changed, actions.recook)
         } else if file.kind.is_cooked() {
-            self.index.detail(number).find_map(|dependency| {
+            let path = self.index.detail(number).find_map(|dependency| {
                 (dependency.source && dependency.state == DependencyState::Changed)
                     .then_some(dependency.path)
                     .flatten()
-            })
-        } else {
-            None
-        };
-        if let Some(path) = path
-            && ui
-                .add_enabled(
-                    !self.is_busy(),
-                    egui::Button::new("Reimport changed dependents"),
-                )
-                .on_hover_text(path.display().to_string())
-                .clicked()
-        {
-            let result = source::portable_path(&path).and_then(|source| {
-                self.start_reimport(super::ReimportRequest {
-                    source,
-                    cooker: self.form.cooker_path(),
-                })
             });
-            if let Err(error) = result {
-                self.failure(error);
+            (path, true, false)
+        } else {
+            return;
+        };
+        let Some(path) = path else { return };
+        for (available, label, recook_current) in [
+            (changed, "Reimport changed dependents", false),
+            (recook, "Recook dependents", true),
+        ] {
+            if available
+                && ui
+                    .add_enabled(!self.is_busy(), egui::Button::new(label))
+                    .on_hover_text(path.display().to_string())
+                    .clicked()
+            {
+                let result = source::portable_path(&path).and_then(|source| {
+                    self.start_reimport(super::ReimportRequest {
+                        source,
+                        cooker: self.form.cooker_path(),
+                        recook_current,
+                    })
+                });
+                if let Err(error) = result {
+                    self.failure(error);
+                }
             }
         }
     }

@@ -6,6 +6,7 @@ exclude = [
     "vendor/smithay-client-toolkit",
     "vendor/smithay-clipboard",
     "vendor/wayland-client",
+    "vendor/wgpu-hal-29.0.4",
     "vendor/winit-0.30.13",
 ]
 resolver = "3"
@@ -87,4 +88,5 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 smithay-client-toolkit = { path = "vendor/smithay-client-toolkit" }
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
 wayland-client = { path = "vendor/wayland-client" }
+wgpu-hal = { path = "vendor/wgpu-hal-29.0.4" }
 winit = { path = "vendor/winit-0.30.13" }

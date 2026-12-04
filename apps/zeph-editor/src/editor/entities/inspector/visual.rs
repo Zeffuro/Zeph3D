@@ -76,7 +76,13 @@ impl Fields {
                 && skinned
                 && matches_filter(
                     query,
-                    &["external animation clips", "clip source", "add clips"],
+                    &[
+                        "external animation clips",
+                        "clip source",
+                        "add clips",
+                        "retarget clip",
+                        "joint mapping",
+                    ],
                 ),
             machine: (skinned || sprite)
                 && single
@@ -212,7 +218,10 @@ impl VisualInspector {
             .flatten();
         let external = fields
             .external_clips
-            .then(|| self.external_clips.show(ui, assets, fields.searching))
+            .then(|| {
+                self.external_clips
+                    .show(ui, assets, &selection.active.visual, fields.searching)
+            })
             .flatten();
         let machine = assets
             .animation

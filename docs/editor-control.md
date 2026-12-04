@@ -49,6 +49,8 @@ Save the commands in a JSON file and run `zeph-edit apply PROJECT COMMANDS.json`
 
 Run `zeph-edit inspect-properties PROJECT` to discover registered component IDs and the field types, defaults and ranges. Run `zeph-edit inspect-properties PROJECT SCENE ENTITY` for that entity's effective values, including defaults and linked prefab values. The response includes the revision and the schema version of each attached component. The matching editor requests work in both `--control-live` and `--control-stdio`.
 
+For a registered game component, the entity response includes `referenced_fields` with the names, types and read or write access available through entity references in Play. For example, Patrol lists writable `speed` and read-only `distance`. Authored values are under `fields`. Computed values such as Patrol's current distance are available during Play.
+
 ```jsonl
 {"version":1,"id":1,"command":{"kind":"inspect_properties"}}
 {"version":1,"id":2,"command":{"kind":"inspect_properties","target":{"scene":"main","entity":"beacon"}}}
@@ -81,7 +83,7 @@ Animation State Machine, Gameplay State Machine, Sprite Animation, Surface Shade
 
 ## Connect an MCP client
 
-Configure the client to launch `zeph-edit mcp PROJECT` over stdio. The server opens an authoring session for a project directory or manifest. Its tools discover scenes and entities, list property schemas, read effective values, apply property batches, and run other typed edits. Use the revision returned by inspection when submitting changes.
+Configure the client to launch `zeph-edit mcp PROJECT` over stdio. The server opens an authoring session for a project directory or manifest. Its tools discover scenes and entities, list property schemas, read effective values and script access, apply property batches, and run other typed edits. Use the revision returned by inspection when submitting changes.
 
 The server also lists two read-only resources, `zeph://reference/editor-control` and `zeph://reference/script-api`. Clients can read the command examples and script reference shipped with the running executable. For a stdio client configured with `command` and `args`, use the absolute path to `zeph-edit` as the command and `["mcp", "/absolute/path/to/project.json"]` as the arguments.
 
@@ -107,7 +109,7 @@ Use `{"kind":"preview_demo_conversion","scene":"hierarchy","tick":30}` to review
 
 Use `inspect_recipe_packages` for installed versions and `preview_recipe_package` with a `package` object to validate one manifest. `preview_recipe_package_file` accepts a `path` relative to the project. Invoke `install_recipe_package` with the typed `{"command":"install_recipe_package","package":…}` edit to install or upgrade one package. For a coordinated upgrade, `preview_recipe_package_files` and `install_recipe_package_files` take a `paths` array. Use `preview_recipe_packages` with a `packages` array or invoke `install_recipe_packages` with the matching edit to submit manifests directly. `zeph-edit apply` accepts both edit forms and can open a project directory or a saved manifest.
 
-On HDR scenes, invoke `set_ambient_occlusion` with a `scene` and an `ambient_occlusion` object containing `enabled`, `radius` and `intensity`. Use null to remove the settings. Send `set_lighting_preview` with `view` set to `ambient_occlusion` or `linear_depth` and an `enabled` flag to toggle diagnostics.
+On HDR scenes, invoke `set_ambient_occlusion` with a `scene` and an `ambient_occlusion` object containing `enabled`, `radius`, `intensity` and optional `multi_bounce`. Multi-bounce defaults to `false` and brightens diffuse ambient contact shading based on the surface color. Use null to remove the settings. Send `set_lighting_preview` with `view` set to `ambient_occlusion` or `linear_depth` and an `enabled` flag to toggle diagnostics.
 
 Invoke `set_height_fog` with a `scene` and `height_fog` settings containing `enabled`, `color`, `density`, `base_height` and `half_height`, or null to remove them. Use `set_fog_preview` to toggle the fog-factor diagnostic.
 
@@ -144,6 +146,8 @@ Use `inspect_recipes` with an optional `recipe` ID to read recipe parameters and
 
 Send `{"kind":"play","command":{"operation":"start"}}` to start play. The same command accepts `pause`, `resume`, `step`, `advance` with `ticks`, and `stop`. The windowless session advances through explicit steps while paused. Use `inspect_play_frame` to sample projected geometry and read `indexed_instance_pose_hash` for indexed scenes. Use `game_view` for runtime camera changes.
 
+Send `{"kind":"inspect_play_frame","skin_pose_for":"actor-visual"}` to read the authored skinned entity's fixed Play pose. The `skin_pose` result contains its world `model` matrix and model-space skinning `palette` in cooked joint order. Each matrix is a flat, column-major array. The result is `null` when the entity has no live skin.
+
 Use `{"kind":"inspect_play_audio"}` to read the live audio state, applied emitter position, and device frame count. While `pending` is true, the last applied sample may precede the requested transport change. Send `{"kind":"set_play_audio_muted","muted":true}` to mute Play audio. Windowless editor control opens no audio device.
 
 While paused, send `{"kind":"inspect_play_positions"}` to review changed local positions by entity ID. Pass the returned `sample` and the desired entity IDs in `{"kind":"apply_play_positions","sample":"SAMPLE","entities":["actor"]}`. A stale sample requires a fresh inspection. Successful apply returns to Edit.
@@ -158,7 +162,11 @@ A recording covers one run of one scene. **Pause → Restart** resets the scene 
 
 To record a standalone run, launch an action-input scene with `--scene character-course --record-action-replay ACTIONS.json` and close its window normally to save. Launch the same scene with `--input-replay ACTIONS.json` to replay it.
 
+Menu-only scenes also support `--input-replay`. Send the same input you would use in Play to open and operate the menu. The player prints the final menu snapshot with the `Runtime UI` prefix. Add `--capture` to save a PNG of the resulting screen.
+
 For `character-course`, `inspect_play_frame` includes the actor, ground, camera, and checkpoint state. The same replay format drives the standalone player, which prints a `Character` snapshot. Invoke `set_character` with a scene ID and the desired `character` settings from `inspect` to edit the authored configuration.
+
+For Foot Placement, contact `clearance` is the minimum signed distance of the sampled boot geometry from the probed ground plane, in world units. Negative values indicate penetration. A separate `left_edge` or `right_edge` can report a raised surface and the additional upward target shift. Edge clearance is `null` if the solved boot moved clear of the surface's footprint.
 
 Define collision layers in **Project Settings → Collision Layers**. Under **Character**, assign memberships to boxes and terrain in **World colliders**. The **Motor → Collision mask** selects surfaces the capsule can stand on or hit. **Camera rig → Obstruction mask** selects surfaces that can push the camera closer. The Showcase course assigns the wall behind the spawn to the camera alone. A custom selection with every checkbox clear matches no layers.
 
@@ -176,9 +184,13 @@ For `duel-lab`, `set_duel` applies the scene's authored `duel` settings from `in
 
 Use `inspect_runtime_ui` to read the scene's UI document, active layer, focus, bounds, and scale settings. Send `runtime_ui` with a `command` such as `{"operation":"navigate","direction":"down"}`. The control also accepts `pause`, `back`, `activate`, `set_scale` with a `value`, and `pointer` with `id`, `phase`, and render-pixel `position`. Send `game_input` to drive the same menu through the project's action map. Runtime UI documents are versioned JSON assets under `assets/ui` and travel with a standalone export.
 
-For an Item list, `inspect_runtime_ui` includes `item_list` with the total record count, first row position, active and selected IDs, and visible record bounds. Its `scrollbar` gives the track, thumb, and clipping rectangle when needed. Scroll with pointer input on the track or thumb, or use `{"operation":"scroll","position":[240,160],"rows":3}`. Runtime game values appear in `inspect_play_frame`. Item list values use `{"items":[{"id":"relay-key","label":"Relay key"}]}`.
+For an Item list, `inspect_runtime_ui` includes `item_list` with the total record count, first row position, active and selected IDs, and visible record bounds. It also reports `show_icons` on the list and the optional `icon` ID for each visible record. Its `scrollbar` gives the track, thumb, and clipping rectangle when needed. Scroll with pointer input on the track or thumb, or use `{"operation":"scroll","position":[240,160],"rows":3}`. Runtime game values appear in `inspect_play_frame`. Item list values use `{"items":[{"id":"relay-key","label":"Relay key","icon":"texture/relay-key"}]}`.
 
 Use `inspect_ui_authoring` to read the effective UI document, editor selection, clipped bounds, and directional focus links. Use `select_ui_widget` with a `selection` containing the `document` asset ID and `widget` ID, or use `pick_ui_widget` with a render-pixel `position`. Set the preview through `set_ui_preview` with `settings` containing `width`, `height`, `insets` in left/top/right/bottom order, and `layer`. Enable overlays through `set_ui_focus_guides`, or invoke `test_runtime_ui` to run a menu test at the chosen dimensions. Invoke the `edit_runtime_ui` action with a typed edit. For example, `{"command":"edit_runtime_ui","document":"ui/workshop","operation":{"operation":"set_text","widget":24,"text":"KEEP SCALE"}}`.
+
+For Grid layouts, `set_layout` accepts `min_cell_width`, `column_gap`, and `row_gap` in logical pixels. Omit `min_cell_width` to use the fixed `columns` count. An omitted axis gap uses `gap`. Read the existing layout first to preserve its other settings when submitting the edit.
+
+Use `scroll_ui_preview` with `position` in preview pixels and signed `rows` to scroll a panel in UI Design. Positive rows scroll down. `inspect_ui_authoring` exposes the resulting panel offsets and clipping under `preview.scroll_panels`. Design scroll positions leave the authored layout and Test UI startup state unchanged.
 
 For a selected widget, `inspect_ui_authoring` includes its `script_widget_name`. Set this through the `set_script_widget` action with `{"command":"set_script_widget","scene":"main","widget":24,"name":"inventory-panel"}`. Pass `null` as the name to clear the reference before deleting the widget.
 

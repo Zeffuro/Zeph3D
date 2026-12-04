@@ -24,8 +24,8 @@ pub struct PrimitiveSurfaces {
     pub slots: Vec<Option<u16>>,
 }
 
-pub fn import(
-    mesh: gltf::Mesh<'_>,
+pub fn import<'a>(
+    meshes: impl IntoIterator<Item = gltf::Mesh<'a>>,
     document: &gltf::Document,
     buffers: &[Vec<u8>],
     skin_slots: &[u16],
@@ -38,30 +38,32 @@ pub fn import(
         material: MeshMaterial::default(),
         surfaces: None,
     };
-    ensure!(
-        mesh.primitives().len() > 0,
-        "glTF skinned mesh contains no primitives"
-    );
     let mut surfaces = PrimitiveSurfaces {
         primitives: Vec::new(),
         slots: Vec::new(),
     };
     let mut needs_surfaces = false;
-    for (index, primitive) in mesh.primitives().enumerate() {
-        let context = || format!("glTF skinned mesh {} primitive {index}", mesh.index());
-        let source_material = primitive.material();
-        let material = materials
-            .select(source_material, document.as_json())
-            .with_context(context)?;
-        let surface = geometry
-            .append(primitive, document, buffers, skin_slots, material, budget)
-            .with_context(context)?;
-        needs_surfaces |= material.slot.is_some()
-            || surface.sidedness == MeshSidedness::Double
-            || (index > 0 && geometry.material != surface.material);
-        geometry.material = surface.material;
-        surfaces.primitives.push(surface);
-        surfaces.slots.push(material.slot);
+    for mesh in meshes {
+        ensure!(
+            mesh.primitives().len() > 0,
+            "glTF skinned mesh contains no primitives"
+        );
+        for (index, primitive) in mesh.primitives().enumerate() {
+            let context = || format!("glTF skinned mesh {} primitive {index}", mesh.index());
+            let source_material = primitive.material();
+            let material = materials
+                .select(source_material, document.as_json())
+                .with_context(context)?;
+            let surface = geometry
+                .append(primitive, document, buffers, skin_slots, material, budget)
+                .with_context(context)?;
+            needs_surfaces |= material.slot.is_some()
+                || surface.sidedness == MeshSidedness::Double
+                || (!surfaces.primitives.is_empty() && geometry.material != surface.material);
+            geometry.material = surface.material;
+            surfaces.primitives.push(surface);
+            surfaces.slots.push(material.slot);
+        }
     }
     if needs_surfaces {
         reserve_bytes(budget, 9 + 18 * surfaces.primitives.len())?;

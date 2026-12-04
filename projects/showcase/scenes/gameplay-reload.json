@@ -1,0 +1,6 @@
+{
+  "id": "gameplay-reload",
+  "title": "Fixed-Tick Gameplay",
+  "background": [0.009, 0.023, 0.040],
+  "geometry": { "type": "gameplay_reload" }
+}

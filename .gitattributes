@@ -1,2 +1,5 @@
 # Cooked Showcase dependencies record hashes of the original source bytes.
 /projects/showcase/source/** -text
+
+# These embedded shader inputs are compared byte for byte with generated HLSL.
+/vendor/wgpu-hal-29.0.4/src/dx12/indexed_material_dxil/*.hlsl -text

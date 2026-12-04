@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Vec3, Vec4};
 use zeph_asset::AssetId;
 use zeph_rhi::{
@@ -38,20 +38,46 @@ impl super::SceneRenderer {
         &self,
         project: &Project,
         cache: &mut SceneTextureCache,
-        upload: impl FnMut(TextureSource<'_>) -> Result<TextureHandle>,
+        mut upload: impl FnMut(TextureSource<'_>) -> Result<TextureHandle>,
     ) -> Result<()> {
         let (assets, white) = self.texture_requests(project);
-        cache.prepare(project, assets, white, upload)
+        cache.prepare(project, assets, white, &mut upload)?;
+        self.prepare_material_decals(cache, |sources| {
+            sources.iter().copied().map(&mut upload).collect()
+        })
     }
 
-    pub fn prepare_textures_batched<'a>(
-        &'a self,
-        project: &'a Project,
+    pub fn prepare_textures_batched(
+        &self,
+        project: &Project,
         cache: &mut SceneTextureCache,
-        upload: impl FnMut(&[TextureSource<'a>]) -> Result<Vec<TextureHandle>>,
+        mut upload: impl FnMut(&[TextureSource<'_>]) -> Result<Vec<TextureHandle>>,
     ) -> Result<()> {
         let (assets, white) = self.texture_requests(project);
-        cache.prepare_batched(project, assets, white, upload)
+        cache.prepare_batched(project, assets, white, &mut upload)?;
+        self.prepare_material_decals(cache, upload)
+    }
+
+    pub fn prepare_material_decals(
+        &self,
+        cache: &mut SceneTextureCache,
+        mut upload: impl FnMut(&[TextureSource<'_>]) -> Result<Vec<TextureHandle>>,
+    ) -> Result<()> {
+        let Some(scene) = self.material_decals.as_deref() else {
+            cache.set_material_atlases(&[], None);
+            return Ok(());
+        };
+        let atlas = &scene.atlas;
+        if cache.material_atlases(&atlas.sources).is_none() {
+            let pixels = atlas.assemble()?;
+            let sources = pixels.uploads().map(TextureSource::Generated);
+            let handles = upload(&sources)?
+                .try_into()
+                .ok()
+                .context("material decal upload must return two atlas handles")?;
+            cache.set_material_atlases(&atlas.sources, Some(handles));
+        }
+        Ok(())
     }
 
     fn texture_requests<'a>(
@@ -63,7 +89,10 @@ impl super::SceneRenderer {
         let indexed = self
             .authored_indexed
             .as_ref()
-            .map(|batch| (batch.materials.as_slice(), batch.ranges.as_slice()))
+            .map(|batch| {
+                let (_, materials, ranges) = batch.draw_data();
+                (materials, ranges)
+            })
             .or_else(|| {
                 self.mesh_visibility
                     .as_ref()
@@ -80,7 +109,12 @@ impl super::SceneRenderer {
             .filter(move |_| complete_materials || scene.style == ViewStyle::Standard);
         let terrain = self.terrain.as_ref().and_then(TerrainMesh::surface);
         let needs_white = scene.hdr().is_some()
+            || self.movement_trails
             || terrain.is_some()
+            || self
+                .authored_indexed
+                .as_ref()
+                .is_some_and(|batch| batch.has_skinned_prefabs())
             || materials.clone().any(|material| {
                 if complete_materials {
                     material.needs_complete_white()
@@ -95,12 +129,8 @@ impl super::SceneRenderer {
             .chain(scene.environment_asset())
             .chain(terrain.into_iter().flat_map(TerrainSurface::texture_ids))
             .chain(self.decals.iter().flat_map(|decals| decals.textures()))
-            .chain(
-                self.surfaces
-                    .sprites
-                    .iter()
-                    .flat_map(|sprite| sprite.texture_ids()),
-            )
+            .chain(self.surfaces.sprite_texture_ids())
+            .chain(self.entity_skins.prefab_texture_ids())
             .chain(materials.flat_map(AuthoredMaterial::texture_ids));
         (assets, needs_white)
     }
@@ -120,6 +150,7 @@ pub(crate) enum SurfaceKind {
     Material(usize),
     Decal(usize),
     Particle,
+    Trail,
     Sprite(AlphaMode),
     EntitySprite(usize),
     MeshOutline,
@@ -149,10 +180,12 @@ pub struct SceneFrame<'a> {
     pub(super) guide_end: Option<u32>,
     pub(super) materials: &'a [SurfaceMaterial],
     pub(super) decal_textures: &'a [AssetId],
-    pub(super) entity_sprites: &'a [super::mesh::EntitySprite],
+    pub(super) material_decals: Option<&'a super::decals::MaterialDecalScene>,
+    pub(super) entity_sprites: &'a [Option<super::mesh::EntitySprite>],
     pub(super) surface_ranges: &'a [SurfaceRange],
     pub(super) project_shaders: &'a [super::project_shader::Span],
     pub(super) blend_order: &'a [(usize, f32)],
+    pub(super) movement_trail_draws: bool,
     pub(super) draws: &'a mut Vec<Draw>,
     pub(super) indexed_stream_draws: Option<&'a mut Vec<Draw>>,
     pub(super) indexed_sprite_ranges: &'a [SurfaceRange],
@@ -180,10 +213,12 @@ impl<'a> SceneFrame<'a> {
             guide_end: None,
             materials: &[],
             decal_textures: &[],
+            material_decals: None,
             entity_sprites: &[],
             surface_ranges: &[],
             project_shaders: &[],
             blend_order: &[],
+            movement_trail_draws: false,
             draws,
             indexed_stream_draws: None,
             indexed_sprite_ranges: &[],
@@ -287,6 +322,10 @@ impl<'a> SceneFrame<'a> {
             self.terrain.is_none_or(|terrain| !terrain.is_painted()),
             "terrain paint requires the scene texture cache"
         );
+        ensure!(
+            self.material_decals.is_none(),
+            "material decals require the scene texture cache"
+        );
         self.with_draws(
             texture,
             None,
@@ -304,6 +343,15 @@ impl<'a> SceneFrame<'a> {
         use_frame: impl FnOnce(Frame<'_>) -> Result<T>,
     ) -> Result<T> {
         let sprite = sprite.map(|asset| cache.resolve(Some(asset))).transpose()?;
+        if let Some(scene) = self.material_decals.filter(|scene| scene.has_projectors()) {
+            let atlases = cache
+                .material_atlases(&scene.atlas.sources)
+                .context("projected material atlases were not uploaded")?;
+            self.lighting
+                .as_mut()
+                .context("projected materials require HDR lighting")?
+                .material_decals = Some(scene.frame(atlases));
+        }
         if let (Some(lighting), Some(asset)) = (&mut self.lighting, self.environment_asset) {
             lighting.environment = Some(cache.resolve(Some(asset))?);
             if lighting.shows_sky() && lighting.uniforms.eye[3] == 0.0 {
@@ -313,7 +361,11 @@ impl<'a> SceneFrame<'a> {
         }
         let complete_materials = self.lighting.is_some() || self.visibility.is_some();
         let anisotropy = self.material_anisotropy;
-        let white = self.lighting.and_then(|_| cache.resolve(None).ok());
+        let white = if self.movement_trail_draws {
+            Some(cache.resolve(None)?)
+        } else {
+            self.lighting.and_then(|_| cache.resolve(None).ok())
+        };
         let terrain = self
             .terrain
             .filter(|terrain| terrain.is_painted())
@@ -424,8 +476,7 @@ impl<'a> SceneFrame<'a> {
         );
         self.draws.clear();
         let entity_sprites = self.entity_sprites;
-        let entity_sprite =
-            |index: usize| entity_sprite_texture(&entity_sprites[index], hdr, &image);
+        let entity_sprite = |index| entity_sprite_texture(entity_sprites, index, hdr, &image);
         let mut start = 0;
         for range in self.surface_ranges {
             append(self.draws, start, range.start, None, AlphaMode::Opaque);
@@ -449,7 +500,10 @@ impl<'a> SceneFrame<'a> {
                 SurfaceKind::MeshOutline => {
                     Some((mesh_outline_texture(hdr, white)?, AlphaMode::Opaque))
                 }
-                SurfaceKind::Particle | SurfaceKind::Sprite(_) | SurfaceKind::Decal(_) => None,
+                SurfaceKind::Particle
+                | SurfaceKind::Trail
+                | SurfaceKind::Sprite(_)
+                | SurfaceKind::Decal(_) => None,
             };
             if let Some((texture, mode)) = binding {
                 append(self.draws, range.start, range.end, texture, mode);
@@ -508,6 +562,9 @@ impl<'a> SceneFrame<'a> {
                     Some(world_sprite(image(&self.decal_textures[index])?))
                 }
                 SurfaceKind::Particle => None,
+                SurfaceKind::Trail => Some(world_sprite(
+                    white.context("the white texture for movement trails was not uploaded")?,
+                )),
                 SurfaceKind::MeshOutline => unreachable!("mesh outlines are opaque"),
             };
             append(
@@ -659,11 +716,16 @@ fn mesh_outline_texture(hdr: bool, white: Option<TextureHandle>) -> Result<Optio
 }
 
 fn entity_sprite_texture(
-    sprite: &super::mesh::EntitySprite,
+    sprites: &[Option<super::mesh::EntitySprite>],
+    index: usize,
     hdr: bool,
     image: impl Fn(&AssetId) -> Result<TextureHandle>,
 ) -> Result<DrawTexture> {
-    let (texture, atlas) = sprite.current_texture();
+    let (texture, atlas) = sprites
+        .get(index)
+        .and_then(Option::as_ref)
+        .context("missing entity sprite appearance")?
+        .current_texture();
     let handle = image(texture)?;
     Ok(match (hdr, atlas) {
         (true, true) => DrawTexture::WorldAtlasSprite(handle),

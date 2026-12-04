@@ -8,6 +8,8 @@ use zeph_render::components::{
 use zeph_scene::{FIXED_HZ, Pose, Runtime};
 use zeph_schedule::{Access, SystemError};
 
+mod countdown;
+
 #[cfg(test)]
 mod tests;
 
@@ -56,7 +58,10 @@ const fn speed_field(default: f32) -> ComponentField {
     }
 }
 
-static REGISTRATIONS: [GameComponentRegistration; 1] = [GameComponentRegistration::of::<Patrol>()];
+static REGISTRATIONS: [GameComponentRegistration; 2] = [
+    GameComponentRegistration::of::<Patrol>(),
+    GameComponentRegistration::of::<countdown::Countdown>(),
+];
 
 pub fn register() -> Result<()> {
     register_game_components(&REGISTRATIONS)
@@ -91,6 +96,8 @@ impl GameComponent for Patrol {
 
     fn field_description(field: &str) -> Option<&'static str> {
         match field {
+            "enabled" => Some("Enable automatic movement along the patrol path."),
+            "distance" => Some("Current local X displacement from the starting point."),
             "range" => Some("Distance from the starting point to the end of the patrol."),
             "speed" => Some("Travel speed along the patrol path."),
             _ => None,

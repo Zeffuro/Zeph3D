@@ -9,8 +9,11 @@ use zeph_render::{
 
 use super::*;
 
+mod countdown;
 #[cfg(any(feature = "luau", feature = "wasm"))]
 mod patrol_scripts;
+#[cfg(feature = "luau")]
+mod spawned_patrol;
 
 const SAMPLE: &[u8] = include_bytes!("../../patrol.project.json");
 

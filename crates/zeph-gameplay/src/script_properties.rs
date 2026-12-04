@@ -13,6 +13,7 @@ pub enum Value {
     Vector3([f32; 3]),
     Entity(Option<String>),
     Asset(Option<String>),
+    Prefab(Option<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,6 +25,7 @@ pub enum ValueRef<'a> {
     Vector3([f32; 3]),
     Entity(Option<&'a str>),
     Asset(Option<&'a str>),
+    Prefab(Option<&'a str>),
 }
 
 impl Value {
@@ -36,6 +38,7 @@ impl Value {
             Self::Vector3(value) => ValueRef::Vector3(*value),
             Self::Entity(value) => ValueRef::Entity(value.as_deref()),
             Self::Asset(value) => ValueRef::Asset(value.as_deref()),
+            Self::Prefab(value) => ValueRef::Prefab(value.as_deref()),
         }
     }
 }
@@ -49,11 +52,12 @@ pub enum Rule {
     Vector3,
     Entity,
     Asset,
+    Prefab,
 }
 
 impl Rule {
     pub fn writable(self) -> bool {
-        !matches!(self, Self::Entity | Self::Asset)
+        !matches!(self, Self::Entity | Self::Asset | Self::Prefab)
     }
 
     pub fn accepts(self, value: ValueRef<'_>) -> bool {
@@ -68,7 +72,8 @@ impl Rule {
             (Self::Vector3, ValueRef::Vector3(value)) => value.into_iter().all(f32::is_finite),
             (Self::Bool, ValueRef::Bool(_))
             | (Self::Entity, ValueRef::Entity(_))
-            | (Self::Asset, ValueRef::Asset(_)) => true,
+            | (Self::Asset, ValueRef::Asset(_))
+            | (Self::Prefab, ValueRef::Prefab(_)) => true,
             _ => false,
         }
     }
@@ -94,6 +99,15 @@ pub struct Instance {
 }
 
 impl Instance {
+    pub fn fresh(&self) -> Self {
+        Self {
+            fields: Arc::clone(&self.fields),
+            values: self.values.clone(),
+            staged: Vec::new(),
+            revision: 0,
+        }
+    }
+
     /// Definition-level reference validation takes place when the attachment is built.
     pub fn new(fields: Arc<[Field]>, values: Vec<Value>) -> Result<Self, &'static str> {
         if fields.len() != values.len()

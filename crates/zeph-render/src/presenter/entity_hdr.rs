@@ -56,6 +56,9 @@ impl SceneRenderer {
             }
         }
         let terrain = start..flat.len();
+        if let Some(decals) = &mut self.decals {
+            decals.begin_skin_frame(runtime);
+        }
         let time = runtime.with_render_world(|world| -> Result<(u64, f64)> {
             for instance in world.instances() {
                 let start = flat.len();
@@ -112,6 +115,9 @@ impl SceneRenderer {
                             (flat, textured),
                             motion.as_deref_mut().map(MotionHistory::hdr_corners),
                         )?;
+                        if let Some(decals) = &mut self.decals {
+                            input.record_decals(&mut decals.streamed_skins, &textured.materials);
+                        }
                     }
                     Visual::Sprite(_) => continue,
                     _ => anyhow::bail!("unsupported visual in entity HDR"),
@@ -122,7 +128,7 @@ impl SceneRenderer {
                     "entity HDR scene exceeds the vertex submission limit"
                 );
                 authored.append_hdr(
-                    instance.entity,
+                    instance,
                     start..flat.len(),
                     material_start..textured.vertices.len(),
                 );
@@ -163,21 +169,15 @@ impl SceneRenderer {
             runtime.with_render_world(|world| -> Result<()> {
                 for instance in world.instances() {
                     if let Visual::Sprite(slot) = instance.visual {
-                        let index = slot as usize;
-                        let sprite = self
-                            .surfaces
-                            .sprites
-                            .get(index)
-                            .context("missing entity sprite appearance")?;
-                        let range = sprite.append_quad(
-                            index,
+                        let range = self.surfaces.draw_sprite(
+                            slot as usize,
                             instance,
                             camera,
                             runtime,
                             &mut mesh.vertices,
-                        );
+                        )?;
                         authored.append_hdr(
-                            instance.entity,
+                            instance,
                             0..0,
                             range.start as usize..range.end as usize,
                         );
@@ -188,7 +188,7 @@ impl SceneRenderer {
             })?;
         }
         if let Some(decals) = &mut self.decals {
-            decals.update(runtime, project, self.terrain.as_ref(), &mesh.materials);
+            decals.update(project, self.terrain.as_ref(), &mesh.materials);
             decals.append(
                 camera,
                 true,
@@ -199,6 +199,16 @@ impl SceneRenderer {
         if let Some(particles) = &mut self.particles {
             particles.append_hdr((runtime, &self.entity_skins.events), time, camera, mesh);
         }
+        let movement_trail_draws = self.movement_trails
+            && super::trails::append(
+                runtime,
+                camera,
+                true,
+                (&mut mesh.vertices, &mut mesh.ranges, &mut mesh.blend_order),
+            );
+        if movement_trail_draws {
+            mesh.sort_transparency();
+        }
         let outline_start = mesh.vertices.len();
         gameplay_draw::append_guides(
             character,
@@ -207,14 +217,7 @@ impl SceneRenderer {
             || camera.clip,
             &mut mesh.vertices,
         );
-        let guide_end = mesh.vertices.len() as u32;
-        let textured_start = if let Some(ui) = &mut self.runtime_ui {
-            gameplay_draw::update_hud(ui, scene, character, navigation, duel, Some(runtime))?;
-            ui.append_overlay(extent, &mut mesh.vertices)?
-        } else {
-            mesh.vertices.len()
-        };
-        let outline_count = if self.surfaces.has_outlines() {
+        if self.surfaces.has_outlines() {
             runtime.with_render_world(|world| {
                 self.surfaces.insert_outlines(
                     project,
@@ -233,16 +236,22 @@ impl SceneRenderer {
                         )
                     },
                 )
-            })?
-        } else {
-            0
-        } as u32;
+            })?;
+        }
         ensure!(
             mesh.vertices.len() <= MAX_VERTICES,
             "entity HDR scene exceeds the vertex submission limit"
         );
+        let guide_end = mesh.vertices.len() as u32;
+        let textured_start = if let Some(ui) = &mut self.runtime_ui {
+            gameplay_draw::update_hud(ui, scene, character, navigation, duel, Some(runtime))?;
+            ui.append_overlay(extent, &mut mesh.vertices)?
+        } else {
+            mesh.vertices.len()
+        };
         let mut frame =
             SceneFrame::from_lighting(scene, lighting, camera, elapsed, &mut self.draws);
+        frame.movement_trail_draws = movement_trail_draws;
         frame.entity_sprites = &self.surfaces.sprites;
         frame.terrain = self
             .terrain
@@ -252,8 +261,12 @@ impl SceneRenderer {
             .decals
             .as_deref()
             .map_or(&[], super::DecalScene::textures);
-        frame.guide_end = Some(guide_end + outline_count);
-        frame.textured_start = textured_start as u32 + outline_count;
+        if let Some(decals) = &mut self.material_decals {
+            decals.update(runtime, camera.clip, extent);
+            frame.material_decals = Some(decals);
+        }
+        frame.guide_end = Some(guide_end);
+        frame.textured_start = textured_start as u32;
         frame.font_blend = scene.uses_shaped_ui_font();
         frame.font_effects = self
             .runtime_ui

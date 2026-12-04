@@ -26,9 +26,15 @@ mod definition;
 mod diagnostics;
 mod hover;
 mod protocol;
+#[cfg(feature = "luau")]
+mod read_only;
+mod rename;
 mod transport;
 mod view;
 pub(super) use definition::Location;
+#[cfg(test)]
+pub(super) use rename::RenameRange;
+pub(super) use rename::{RenameFileEdits, RenamePosition, RenameTextEdit};
 #[cfg(feature = "wasm")]
 pub(super) use view::snippet_layout;
 pub(super) use view::{char_to_byte, source_id};
@@ -64,6 +70,7 @@ pub(super) struct Language {
     property_reply: Option<Analysis>,
     property_catalog: view::PropertyCatalog,
     diagnostics: Option<Diagnostics>,
+    shader_diagnostics: view::ShaderDiagnostics,
     revision: u64,
     caret: Option<usize>,
     token_revision: Option<u64>,
@@ -80,6 +87,8 @@ pub(super) struct Language {
     rust_enabled: Option<bool>,
     rust_crate: Option<PathBuf>,
     overlays: Vec<Overlay>,
+    rename: rename::Rename,
+    rename_supported: bool,
     navigation: view::Navigation,
     outline: view::Outline,
     definition: definition::Definition,
@@ -112,6 +121,7 @@ impl Language {
         self.diagnostics = None;
         self.close_completions();
         self.definition.clear();
+        self.cancel_rename();
         self.hover.clear();
         let now = Instant::now();
         self.pending_at = Some(
@@ -146,6 +156,7 @@ impl Language {
         }
         self.worker = None;
         self.reset_hover_worker();
+        self.rename_supported = false;
         self.error = None;
         self.diagnostics_error = None;
         self.rust_crate = Some(root.to_owned());
@@ -163,6 +174,7 @@ impl Language {
             // rust-analyzer reloads the disk version asynchronously after didClose.
             self.worker = None;
             self.reset_hover_worker();
+            self.rename_supported = false;
             self.rust_crate = None;
             self.refresh_analysis();
         }
@@ -191,6 +203,7 @@ impl Language {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.reset_hover_worker();
+                self.rename_supported = false;
                 self.error = None;
                 self.diagnostics_error = None;
                 self.token_revision = None;
@@ -229,11 +242,23 @@ impl Language {
                 {
                     self.diagnostics = Some(diagnostics);
                 }
+                #[cfg(feature = "luau")]
+                Ok(WorkerReply::ReadOnlyDiagnostics(checks))
+                    if checks.revision == self.revision =>
+                {
+                    if let Some(primary) = &mut self.diagnostics {
+                        primary.extend(checks);
+                    }
+                }
                 Ok(WorkerReply::DiagnosticsUnavailable(error)) => {
                     self.diagnostics_error = Some(error)
                 }
                 Ok(WorkerReply::Definition { request, result }) => {
                     self.definition.receive(request, result);
+                }
+                Ok(WorkerReply::RenameSupported) => self.rename_supported = true,
+                Ok(WorkerReply::Rename { request, result }) => {
+                    self.rename.receive(request, result);
                 }
                 Ok(WorkerReply::HoverSupported) => self.hover_supported = true,
                 Ok(WorkerReply::Hover(result)) => self.hover.receive(result),
@@ -244,10 +269,12 @@ impl Language {
         if let Some(error) = failure {
             self.worker = None;
             self.reset_hover_worker();
+            self.rename_supported = false;
             self.reply = None;
             self.diagnostics = None;
             self.close_completions();
             self.definition.worker_stopped();
+            self.rename.worker_stopped();
             self.error = Some(error);
         }
     }
@@ -261,6 +288,7 @@ impl Language {
             return;
         }
         self.update_definition(path, text, ctx);
+        self.update_rename(path, text, ctx);
         let mut diagnostics_at = self
             .pending_diagnostics
             .as_ref()
@@ -336,8 +364,10 @@ impl Language {
                 if self.worker.is_some() {
                     self.worker = None;
                     self.reset_hover_worker();
+                    self.rename_supported = false;
                     self.close_completions();
                     self.definition.worker_stopped();
+                    self.rename.worker_stopped();
                     self.error = Some("Script language server stopped".into());
                 }
                 false
@@ -393,7 +423,15 @@ struct Overlay {
 enum Work {
     Analyze(Job),
     Diagnose(u64),
-    Define { request: u64, job: Job },
+    Define {
+        request: u64,
+        job: Job,
+    },
+    Rename {
+        request: u64,
+        job: Job,
+        new_name: String,
+    },
     Hover(hover::Probe),
 }
 
@@ -408,10 +446,17 @@ struct Analysis {
 enum WorkerReply {
     Analysis(Analysis),
     Diagnostics(Diagnostics),
+    #[cfg(feature = "luau")]
+    ReadOnlyDiagnostics(Diagnostics),
     DiagnosticsUnavailable(String),
     Definition {
         request: u64,
         result: Result<Vec<Location>>,
+    },
+    RenameSupported,
+    Rename {
+        request: u64,
+        result: Result<Vec<RenameFileEdits>>,
     },
     HoverSupported,
     Hover(Vec<hover::Section>),
@@ -475,12 +520,24 @@ fn run(
     results: &mpsc::Sender<Result<WorkerReply, String>>,
     ctx: &egui::Context,
 ) -> Result<()> {
+    #[cfg(feature = "luau")]
+    let read_only = match &project {
+        ServerProject::Luau { executable, root } => {
+            read_only::start(executable, root, &cancelled, results, ctx)
+        }
+        ServerProject::Rust(_) => None,
+    };
     let mut server = project.connect(cancelled.clone())?;
-    if server.hover_provider {
-        if results.send(Ok(WorkerReply::HoverSupported)).is_err() {
+    for (supported, reply) in [
+        (server.hover_provider, WorkerReply::HoverSupported),
+        (server.rename_provider, WorkerReply::RenameSupported),
+    ] {
+        if supported && results.send(Ok(reply)).is_err() {
             return Ok(());
         }
-        ctx.request_repaint();
+        if supported {
+            ctx.request_repaint();
+        }
     }
     let mut open = OpenDocuments::default();
     let mut analyzed_source = None;
@@ -498,6 +555,14 @@ fn run(
                 let result = definition::lookup(&mut server, &mut open, job);
                 WorkerReply::Definition { request, result }
             }
+            Work::Rename {
+                request,
+                job,
+                new_name,
+            } => {
+                let result = rename::lookup(&mut server, &mut open, job, new_name);
+                WorkerReply::Rename { request, result }
+            }
             Work::Hover(probe) => WorkerReply::Hover(hover::lookup(&mut server, &open, probe)?),
             Work::Diagnose(revision) => {
                 let (Some((uri, current)), Some(source)) = (&open.active, &analyzed_source) else {
@@ -513,7 +578,18 @@ fn run(
                     }),
                 ) {
                     Ok(report) => {
-                        WorkerReply::Diagnostics(Diagnostics::parse(revision, source, report))
+                        let reply =
+                            WorkerReply::Diagnostics(Diagnostics::parse(revision, source, report));
+                        if results.send(Ok(reply)).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                        #[cfg(feature = "luau")]
+                        if let Some(read_only) = &read_only {
+                            let _ =
+                                read_only.send(read_only::Check::new(uri, source, revision, &open));
+                        }
+                        continue;
                     }
                     Err(error) => {
                         server.diagnostic_provider = false;
@@ -536,6 +612,7 @@ fn run(
 struct OpenDocuments {
     active: Option<(Url, u64)>,
     sources: HashMap<Url, Arc<str>>,
+    versions: HashMap<Url, u64>,
 }
 
 impl OpenDocuments {
@@ -561,26 +638,45 @@ impl OpenDocuments {
                 "textDocument/didClose",
                 json!({"textDocument": {"uri": previous.as_str()}}),
             )?;
+            self.versions.remove(previous);
         }
         for (path, contents) in &wanted {
             let Some(previous) = self.sources.get(path) else {
                 server.notify("textDocument/didOpen", json!({
                     "textDocument": {"uri": path.as_str(), "version": revision, "text": contents.as_ref(), "languageId": server.document_language()},
                 }))?;
+                self.versions.insert(path.clone(), revision);
                 continue;
             };
             if previous != contents {
-                server.notify(
-                    "textDocument/didChange",
-                    json!({
-                        "textDocument": {"uri": path.as_str(), "version": revision},
-                        "contentChanges": [{"text": contents.as_ref()}],
-                    }),
-                )?;
+                self.change(server, path, contents, revision)?;
             }
         }
         self.sources = wanted;
         self.active = Some((uri.clone(), revision));
+        Ok(())
+    }
+
+    fn change(
+        &mut self,
+        server: &mut Server,
+        uri: &Url,
+        text: &Arc<str>,
+        revision: u64,
+    ) -> Result<()> {
+        let version = self
+            .versions
+            .get(uri)
+            .map_or(revision, |&version| revision.max(version.saturating_add(1)));
+        server.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": uri.as_str(), "version": version},
+                "contentChanges": [{"text": text.as_ref()}],
+            }),
+        )?;
+        self.versions.insert(uri.clone(), version);
+        self.sources.insert(uri.clone(), Arc::clone(text));
         Ok(())
     }
 }

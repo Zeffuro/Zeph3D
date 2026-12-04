@@ -472,6 +472,7 @@ fn rows(map: &ActionMap) -> Result<GameplayItems> {
             GameplayItem {
                 id: format!("binding-{index}"),
                 label: format!("{action} - {chord}"),
+                icon: None,
             }
         })
         .collect::<Vec<_>>();

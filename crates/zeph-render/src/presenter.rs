@@ -22,6 +22,11 @@ use crate::{
 };
 
 pub(crate) mod authored_indexed;
+mod bone_triggers;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(crate) use bone_triggers::{
+    BoneTriggerPoses, SpawnedBoneTrigger, Window as SpawnedBoneTriggerWindow,
+};
 mod decals;
 mod duel;
 mod entity_hdr;
@@ -33,8 +38,12 @@ mod motion;
 mod navigation;
 mod particles;
 mod project_shader;
+mod skin_pose_readout;
 mod skinning;
+mod spawned_hierarchy;
+pub use spawned_hierarchy::SpawnedClipSnapshot;
 mod submit;
+mod trails;
 mod visual_pointer;
 pub(crate) use submit::{SurfaceKind, SurfaceRange};
 #[cfg(all(test, feature = "luau"))]
@@ -43,6 +52,7 @@ mod scripted_shot_tests;
 #[cfg(test)]
 mod character_fit_tests;
 mod world;
+mod world_selection;
 pub use decals::DecalReport;
 use decals::DecalScene;
 pub(crate) use decals::{DECAL_VERTEX_RESERVE, MAX_PROJECTORS};
@@ -58,6 +68,7 @@ pub(crate) use navigation::BLOCKER_GUIDE_BUDGET as NAVIGATION_BLOCKER_GUIDE_BUDG
 pub use navigation::NavigationPointer;
 pub(crate) use navigation::guide_budget as navigation_guide_budget;
 use particles::ParticleScene;
+pub use skin_pose_readout::SkinPoseSnapshot;
 pub(crate) use skinning::EntitySkins;
 use skinning::{Avatar, SkinnedDraw};
 pub use submit::{IndexedTextureDemand, SceneFrame};
@@ -88,6 +99,7 @@ pub struct SceneRenderer {
     motion_source: OnceLock<u64>,
     runtime: Option<Runtime>,
     script_action_input: bool,
+    world_selection: Option<Box<world_selection::WorldSelection>>,
     vertices: Vec<Vertex>,
     surfaces: MeshSurfaces,
     mesh_lod_samples: Vec<mesh_lod::Sample>,
@@ -108,9 +120,13 @@ pub struct SceneRenderer {
     collider_debug: bool,
     skinning: Option<SkinnedDraw>,
     entity_skins: EntitySkins,
+    bone_trigger_poses: Option<Box<bone_triggers::BoneTriggerPoses>>,
     animation_machines: bool,
     behavior_machines: bool,
     behavior_visual_pointer: bool,
+    script_visual_pointer: bool,
+    script_pointer_target: Option<zeph_scene::EntityId>,
+    script_pointer_spawned_address: Option<(u64, u32)>,
     avatar: Option<Avatar>,
     animation_events: Option<Box<crate::skinned::EventTrack>>,
     lighting: Option<PreparedLighting>,
@@ -126,6 +142,7 @@ pub struct SceneRenderer {
     character: Option<Box<CharacterScene>>,
     physics_2d: Option<Box<PhysicsScene2d>>,
     standalone_physics_3d: Option<Box<StandalonePhysics3d>>,
+    prefab_instances: crate::entity_runtime::PrefabInstances,
     spatial_motors: Option<Box<crate::spatial_motors::SpatialMotors>>,
     navigation: Option<Box<NavigationScene>>,
     board_view: Option<Box<navigation::BoardView>>,
@@ -133,7 +150,9 @@ pub struct SceneRenderer {
     duel: Option<Box<duel::DuelScene>>,
     runtime_ui: Option<RuntimeUi>,
     particles: Option<ParticleScene>,
+    movement_trails: bool,
     decals: Option<Box<DecalScene>>,
+    material_decals: Option<Box<decals::MaterialDecalScene>>,
     terrain: Option<TerrainMesh>,
     terrain_pick: Option<(ViewportProjection, Range<usize>)>,
 }
@@ -187,6 +206,7 @@ impl SceneRenderer {
             character,
             physics_2d,
             standalone_physics_3d,
+            prefab_instances,
             spatial_motors,
             navigation,
             board_view,
@@ -196,7 +216,9 @@ impl SceneRenderer {
             animation_machines,
             behavior_machines,
             behavior_visual_pointer,
+            script_visual_pointer,
             particles,
+            movement_trails,
         } = if matches!(
             geometry,
             Geometry::SpriteTiles(_)
@@ -209,6 +231,15 @@ impl SceneRenderer {
             WorldParts::default()
         } else {
             world::build(definition, project, entities, play)?
+        };
+        let world_selection = if play {
+            definition
+                .entities()
+                .and_then(|scene| scene.world_selection)
+                .map(world_selection::WorldSelection::new)
+                .map(Box::new)
+        } else {
+            None
         };
         if let Some((runtime, geometry)) = runtime.as_mut().zip(authored_geometry.as_ref()) {
             world::attach_camera_tracking(
@@ -235,11 +266,21 @@ impl SceneRenderer {
             runtime = Some(state);
         }
         let camera = Camera::for_scene(definition);
-        let decals = entities
+        let decal_scene = entities
             .or_else(|| definition.entities())
-            .zip(authored_geometry.as_ref())
-            .and_then(|(scene, geometry)| DecalScene::new(scene, geometry, &hidden))
+            .zip(authored_geometry.as_ref());
+        let hdr_material_decals = definition.hdr().is_some();
+        let decals = decal_scene
+            .and_then(|(scene, geometry)| {
+                DecalScene::new(scene, geometry, &hidden, hdr_material_decals)
+            })
             .map(Box::new);
+        let material_decals =
+            if let Some((scene, geometry)) = decal_scene.filter(|_| hdr_material_decals) {
+                decals::MaterialDecalScene::new(project, scene, geometry, &hidden)?.map(Box::new)
+            } else {
+                None
+            };
         let terrain = entities
             .or_else(|| definition.entities())
             .and_then(|scene| scene.terrain.as_ref())
@@ -262,6 +303,7 @@ impl SceneRenderer {
                     &project.ui_typefaces,
                     root.shaped_font(),
                 )?;
+                ui.bind_item_icon_textures(project);
                 if play {
                     if !root.script_widgets.is_empty()
                         && let Some(runtime) = &mut runtime
@@ -326,19 +368,30 @@ impl SceneRenderer {
                 )
             });
         let authored_entities = entities.or_else(|| definition.entities());
-        let mut authored_batching = authored_entities
-            .map(|entities| project.authored_batching(scene, entities))
-            .transpose()?;
+        let (mut authored_batching, rotating) = match authored_entities {
+            Some(entities) => {
+                let script_owners = if play {
+                    runtime
+                        .as_ref()
+                        .map(Runtime::script_basis_owners)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let names = script_owners
+                    .into_iter()
+                    .filter_map(|entity| authored_geometry.as_ref()?.name(entity));
+                let (batching, rotating) =
+                    project.authored_batching_with_bases(scene, entities, names)?;
+                (Some(batching), rotating)
+            }
+            None => (None, Default::default()),
+        };
         let authored_indexed = if authored_batching == Some(AuthoredBatching::Indexed)
             && let Some(entities) = authored_entities
             && let Some(runtime) = &mut runtime
         {
             let foliage = authored_indexed::scene_foliage(entities);
-            let rotating = if play {
-                entities.changing_mesh_bases()?
-            } else {
-                Default::default()
-            };
             {
                 zeph_profile::scope!("Extract initial indexed pose");
                 runtime.advance_current_pose(Duration::ZERO)?;
@@ -358,7 +411,7 @@ impl SceneRenderer {
                 } else {
                     world.instances()
                 };
-                (!instances.is_empty())
+                (!instances.is_empty() || prefab_instances.indexed_visuals().next().is_some())
                     .then(|| {
                         let skin_input = authored_indexed::SkinInput {
                             sampler: &mut entity_skins,
@@ -369,7 +422,7 @@ impl SceneRenderer {
                         let mut batch = authored_indexed::AuthoredIndexed::with_skins(
                             project,
                             &surfaces.materials,
-                            (instances, Some(skin_input)),
+                            (instances, Some(skin_input), Some(&prefab_instances)),
                             definition.source_mesh_coordinates,
                             if allows_indexed_translation {
                                 authored_indexed::GeometryReuse::Retain(previous)
@@ -385,7 +438,7 @@ impl SceneRenderer {
                                     .unwrap_or_default()
                             },
                             |entity| {
-                                !rotating.is_empty()
+                                play && !rotating.is_empty()
                                     && authored_geometry
                                         .as_ref()
                                         .and_then(|geometry| geometry.name(entity))
@@ -396,6 +449,8 @@ impl SceneRenderer {
                             batch.prepare_runtime_motion(
                                 entities,
                                 authored_geometry.as_ref().expect("authored entities"),
+                                instances,
+                                play && crate::physics_3d::has_entity_scripts(entities),
                             )?;
                         }
                         Ok::<_, anyhow::Error>(batch)
@@ -405,8 +460,25 @@ impl SceneRenderer {
         } else {
             None
         };
+        if let Some((batch, runtime)) = authored_indexed.as_ref().zip(runtime.as_mut()) {
+            batch.track_indexed_visual_changes(runtime)?;
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            batch.configure_prefab_packed_capacity(runtime);
+        }
         if authored_batching == Some(AuthoredBatching::Indexed) && authored_indexed.is_none() {
             authored_batching = Some(AuthoredBatching::NoVisibleCompatibleGeometry);
+        }
+        #[cfg(any(feature = "luau", feature = "wasm"))]
+        if play
+            && let Some(runtime) = &mut runtime
+            && let Some(entities) = authored_entities
+            && let Some(geometry) = &authored_geometry
+        {
+            crate::entity_runtime::configure_runtime_transform_writes(
+                runtime,
+                entities,
+                geometry.entities(),
+            )?;
         }
         let settings = crate::settings::SettingsLayers {
             project: Some(project.default_settings()),
@@ -472,9 +544,10 @@ impl SceneRenderer {
         let script_action_input = play && project.scene_uses_named_input(scene);
         #[cfg(feature = "luau")]
         let script_action_input = script_action_input
-            || runtime
-                .as_ref()
-                .is_some_and(zeph_scene::Runtime::script_camera_enabled);
+            || runtime.as_ref().is_some_and(|runtime| {
+                runtime.script_camera_enabled()
+                    || (!project.input_map().named_actions.is_empty() && runtime.has_luau_scripts())
+            });
         #[cfg(feature = "wasm")]
         let script_action_input = script_action_input
             || (play
@@ -484,16 +557,24 @@ impl SceneRenderer {
         if script_action_input && let Some(runtime) = &mut runtime {
             runtime.set_script_input(Some(zeph_input::InputFrame::default()));
         }
-        Ok(Self {
+        let bone_trigger_poses =
+            authored_entities
+                .zip(authored_geometry.as_ref())
+                .and_then(|(scene, geometry)| {
+                    bone_triggers::BoneTriggerPoses::prepare(scene, geometry, &entity_skins)
+                });
+        let mut renderer = Self {
             scene,
             collision_layers: project.collision_layers().to_vec(),
             motion_source: OnceLock::new(),
             runtime,
             script_action_input,
+            world_selection,
             vertices: Vec::new(),
             surfaces,
             mesh_lod_samples: Vec::new(),
             decals,
+            material_decals,
             draws: Vec::new(),
             indexed_stream_draws: Vec::new(),
             radiance_2d_blocks: Vec::new(),
@@ -514,9 +595,13 @@ impl SceneRenderer {
             collider_debug: false,
             skinning,
             entity_skins,
+            bone_trigger_poses,
             animation_machines,
             behavior_machines,
             behavior_visual_pointer,
+            script_visual_pointer,
+            script_pointer_target: None,
+            script_pointer_spawned_address: None,
             avatar,
             animation_events,
             lighting,
@@ -535,6 +620,7 @@ impl SceneRenderer {
             character,
             physics_2d,
             standalone_physics_3d,
+            prefab_instances,
             spatial_motors,
             navigation,
             board_view,
@@ -542,9 +628,15 @@ impl SceneRenderer {
             duel,
             runtime_ui,
             particles,
+            movement_trails,
             terrain,
             terrain_pick: None,
-        })
+        };
+        if play && renderer.bone_trigger_poses.is_some() {
+            renderer.advance_time(Duration::ZERO, true)?;
+            renderer.update_bone_trigger_physics()?;
+        }
+        Ok(renderer)
     }
 
     pub fn scene_index(&self) -> usize {
@@ -1068,6 +1160,7 @@ impl SceneRenderer {
             FramePose::Current => self.advance_frame_pose(elapsed, true)?,
             FramePose::Sampled => {}
         }
+        self.sample_authored_bone_triggers(elapsed.as_secs_f64())?;
         self.vertices.clear();
         self.mesh_lod_samples.clear();
         self.surfaces.frame.clear();
@@ -1151,6 +1244,7 @@ impl SceneRenderer {
         });
         let view = || captured.unwrap_or_else(resolve_view);
         let mut authored_view = None;
+        let mut movement_trail_draws = false;
         if extent.has_area() {
             if self.authored_indexed.is_some() {
                 return self.frame_authored_indexed(project, extent, view(), elapsed, motion);
@@ -1180,6 +1274,7 @@ impl SceneRenderer {
             let mut motion = if MOTION
                 && self.lighting.is_none()
                 && self.runtime_ui.is_none()
+                && !self.movement_trails
                 && self
                     .particles
                     .as_ref()
@@ -1236,6 +1331,9 @@ impl SceneRenderer {
                 }
                 if matches!(scene.geometry, Geometry::PluginMotion { .. }) {
                     scene_plugin::tracks(view, &mut self.vertices);
+                }
+                if let Some(decals) = &mut self.decals {
+                    decals.begin_skin_frame(runtime);
                 }
                 runtime.with_render_world(|world| -> Result<()> {
                     for instance in world.instances() {
@@ -1337,6 +1435,14 @@ impl SceneRenderer {
                                         motion.as_deref_mut().map(MotionHistory::corners),
                                     ),
                                 )?;
+                                if let Some(decals) = &mut self.decals
+                                    && view.style == crate::ViewStyle::Standard
+                                {
+                                    input.record_decals(
+                                        &mut decals.streamed_skins,
+                                        &self.surfaces.materials,
+                                    );
+                                }
                             }
                             Visual::Sprite(index)
                                 if matches!(scene.geometry, Geometry::Entities(_)) =>
@@ -1374,7 +1480,7 @@ impl SceneRenderer {
                         if let Some(authored) = &mut self.authored_geometry
                             && start < self.vertices.len()
                         {
-                            authored.append(instance.entity, start..self.vertices.len());
+                            authored.append(instance, start..self.vertices.len());
                         }
                         if !self.surfaces.project_shaders.is_empty()
                             && view.style == crate::ViewStyle::Standard
@@ -1414,12 +1520,7 @@ impl SceneRenderer {
                         }
                     }
                     if let Some(decals) = &mut self.decals {
-                        decals.update(
-                            runtime,
-                            project,
-                            self.terrain.as_ref(),
-                            &self.surfaces.materials,
-                        );
+                        decals.update(project, self.terrain.as_ref(), &self.surfaces.materials);
                         decals.append(
                             view,
                             false,
@@ -1470,6 +1571,18 @@ impl SceneRenderer {
                             &mut self.surfaces.frame.blend_order,
                         );
                     }
+                    if self.movement_trails {
+                        movement_trail_draws = trails::append(
+                            runtime,
+                            view,
+                            false,
+                            (
+                                &mut self.vertices,
+                                &mut self.surfaces.frame.ranges,
+                                &mut self.surfaces.frame.blend_order,
+                            ),
+                        );
+                    }
                     Ok(())
                 })?;
             }
@@ -1484,26 +1597,17 @@ impl SceneRenderer {
             );
         }
         let outline_start = self.vertices.len();
-        let mut screen_overlay_start = self.runtime_ui.as_ref().map(|_| outline_start as u32);
-        let mut textured_start = if let Some(ui) = &mut self.runtime_ui {
-            if extent.has_area() {
-                gameplay_draw::update_hud(
-                    ui,
-                    scene,
-                    self.character.as_deref(),
-                    self.navigation.as_deref(),
-                    duel,
-                    self.runtime.as_ref(),
-                )?;
+        if self.runtime_ui.is_some() && extent.has_area() {
+            // Reserve the highest reverse-Z depths for UI painter order.
+            let depth_scale = 0.98;
+            for vertex in &mut self.vertices {
+                vertex.clip_position[2] *= depth_scale;
             }
-            ui.append(extent, &mut self.vertices)?
-        } else if self.pick_geometry.is_some() {
-            self.vertices.len()
-        } else if scene.texture_id().is_some() {
-            0
-        } else {
-            self.vertices.len()
-        };
+            authored_view = authored_view.map(|view| view.with_depth_scale(depth_scale));
+            if let Some((projection, _)) = &mut self.terrain_pick {
+                *projection = projection.with_depth_scale(depth_scale);
+            }
+        }
         if extent.has_area()
             && self.surfaces.has_outlines()
             && let Some(runtime) = &self.runtime
@@ -1534,12 +1638,6 @@ impl SceneRenderer {
                 )
             })?;
             self.surfaces.frame.ranges.extend(ranges);
-            if let Some(start) = &mut screen_overlay_start {
-                *start += added as u32;
-            }
-            if textured_start >= outline_start {
-                textured_start += added;
-            }
             if MOTION && let Some(history) = &mut motion {
                 history.record_unpaired(
                     outline_start,
@@ -1551,6 +1649,24 @@ impl SceneRenderer {
             self.vertices.len() <= zeph_rhi::MAX_VERTICES,
             "scene exceeds the vertex submission limit"
         );
+        let screen_overlay_start = self.runtime_ui.as_ref().map(|_| self.vertices.len() as u32);
+        let textured_start = if let Some(ui) = &mut self.runtime_ui {
+            if extent.has_area() {
+                gameplay_draw::update_hud(
+                    ui,
+                    scene,
+                    self.character.as_deref(),
+                    self.navigation.as_deref(),
+                    duel,
+                    self.runtime.as_ref(),
+                )?;
+            }
+            ui.append_overlay(extent, &mut self.vertices)?
+        } else if self.pick_geometry.is_some() || scene.texture_id().is_none() {
+            self.vertices.len()
+        } else {
+            0
+        };
         self.surfaces
             .frame
             .finish(&mut self.vertices, textured_start);
@@ -1629,10 +1745,12 @@ impl SceneRenderer {
             guide_end: None,
             materials: surface_data.map_or(&self.surfaces.materials, |(materials, _)| materials),
             decal_textures: self.decals.as_deref().map_or(&[], DecalScene::textures),
+            material_decals: None,
             entity_sprites: &self.surfaces.sprites,
             surface_ranges: surface_data.map_or(&self.surfaces.frame.ranges, |(_, ranges)| ranges),
             project_shaders: &self.surfaces.frame.project_shaders,
             blend_order: &self.surfaces.frame.blend_order,
+            movement_trail_draws,
             draws: &mut self.draws,
             indexed_stream_draws: None,
             indexed_sprite_ranges: &[],

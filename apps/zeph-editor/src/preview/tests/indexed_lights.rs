@@ -6,16 +6,9 @@ const SCENE: &str = "attached-light-workshop";
 #[test]
 #[ignore = "requires a native wgpu adapter"]
 fn indexed_light_move_reseeds_native_temporal_preview() -> Result<()> {
-    let mut manifest: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../../../projects/showcase/project.json"
+    let mut scene: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../../projects/showcase/scenes/attached-light-workshop.json"
     ))?;
-    let mut scene = manifest["scenes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|scene| scene["id"] == SCENE)
-        .unwrap()
-        .take();
     scene["source_mesh_coordinates"] = true.into();
     let bytes = serde_json::to_vec(&serde_json::json!({
         "version": 1, "title": "Indexed lighting", "default_scene": SCENE, "scenes": [scene],

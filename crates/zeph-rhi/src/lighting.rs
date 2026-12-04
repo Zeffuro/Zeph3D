@@ -9,14 +9,24 @@ pub const LIGHTING_SHADER: &str = concat!(
     include_str!("../shaders/geometry/coverage.wgsl"),
     include_str!("../shaders/lighting/lighting.wgsl"),
     include_str!("../shaders/lighting/local_shadow.wgsl"),
+    include_str!("../shaders/lighting/material_decals.wgsl"),
+);
+pub const LIGHTING_BASE_SHADER: &str = concat!(
+    include_str!("../shaders/geometry/coverage.wgsl"),
+    include_str!("../shaders/lighting/lighting.wgsl"),
+    include_str!("../shaders/lighting/local_shadow.wgsl"),
+    include_str!("../shaders/lighting/material_decals_disabled.wgsl"),
 );
 pub const TONEMAP_SHADER: &str = include_str!("../shaders/post_process/tonemap.wgsl");
+pub const SCREEN_EDGES_SHADER: &str = include_str!("../shaders/post_process/screen_edges.wgsl");
 pub const HDR_OVERLAY_SHADER: &str = concat!(
     include_str!("../shaders/composition/glyph_outline.wgsl"),
     include_str!("../shaders/composition/hdr_overlay.wgsl")
 );
 
 mod cascades;
+mod material_decals;
+pub use material_decals::*;
 mod environment;
 mod graph;
 mod inputs;
@@ -63,22 +73,51 @@ pub struct LightingUniforms {
     pub sky_matrix: [[f32; 4]; 4],
     pub environment_irradiance: [[f32; 4]; 9],
     pub grade_ranges: [[f32; 4]; 3],
+    pub screen_edges: ScreenEdgeUniform,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct ScreenEdgeUniform {
+    pub color_opacity: [f32; 4],
+    // Pixel width, relative depth threshold, crease angle in degrees, padding.
+    pub shape: [f32; 4],
+}
+
+impl ScreenEdgeUniform {
+    pub fn validate(self) -> Result<()> {
+        if self == Self::default() {
+            return Ok(());
+        }
+        let [width, depth, crease, pad] = self.shape;
+        ensure!(
+            self.color_opacity.iter().all(|n| (0.0..=1.0).contains(n))
+                && (1.0..=4.0).contains(&width)
+                && width.fract() == 0.0
+                && (0.001..=1.0).contains(&depth)
+                && (crease == 0.0 || (1.0..=89.0).contains(&crease))
+                && pad == 0.0,
+            "screen edges need a color and opacity in 0..=1, width in 1..=4 pixels, depth threshold in 0.001..=1, and a crease angle of 0 or 1..=89 degrees"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 #[repr(C)]
 pub struct AoUniform {
-    // World-space radius, intensity, then padding.
+    // World-space radius, intensity, multi-bounce flag, then padding.
     pub settings: [f32; 4],
 }
 
 impl AoUniform {
     fn validate(&self) -> Result<()> {
-        let [radius, intensity, pad0, pad1] = self.settings;
+        let [radius, intensity, multi_bounce, padding] = self.settings;
         ensure!(
             (0.0..=4.0).contains(&intensity)
                 && ((intensity == 0.0 && radius == 0.0) || (0.1..=4.0).contains(&radius))
-                && [pad0, pad1] == [0.0; 2],
+                && matches!(multi_bounce, 0.0 | 1.0)
+                && padding == 0.0,
             "invalid ambient occlusion uniforms"
         );
         Ok(())
@@ -220,6 +259,7 @@ pub struct LightingFrame<'a> {
     pub uniforms: LightingUniforms,
     pub environment: Option<crate::TextureHandle>,
     pub radiance_3d: Option<&'a std::sync::Arc<crate::radiance_3d::Plan>>,
+    pub material_decals: Option<MaterialDecalFrame<'a>>,
 }
 
 impl LightingFrame<'_> {
@@ -265,6 +305,10 @@ impl LightingFrame<'_> {
 
     pub fn uses_bloom(&self) -> bool {
         self.uniforms.bloom[1] > 0.0 && matches!(self.uniforms.settings[2], 0.0 | 3.0 | 7.0 | 8.0)
+    }
+
+    pub fn uses_screen_edges(&self) -> bool {
+        self.uniforms.settings[2] == 0.0 && self.uniforms.screen_edges.color_opacity[3] > 0.0
     }
 
     pub fn uses_grade(&self) -> bool {
@@ -377,9 +421,14 @@ impl LightingFrame<'_> {
             "invalid tonal range color filters or levels"
         );
         u.ao.validate()?;
+        u.screen_edges.validate()?;
         u.height_fog.validate()?;
         u.shadow_cascades.validate(&u.light_matrix)?;
-        if debug == 10.0 || self.uses_height_fog() || self.uses_cascaded_shadows() {
+        if debug == 10.0
+            || self.uses_height_fog()
+            || self.uses_cascaded_shadows()
+            || self.uses_screen_edges()
+        {
             let [x, y, z, offset] = u.view_depth;
             ensure!(
                 offset.is_finite() && (0.98..=1.02).contains(&(x * x + y * y + z * z)),
@@ -443,6 +492,7 @@ mod tests {
         }; 3];
         let mut frame = LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             environment: None,
             vertices: &vertices,
             uniforms: LightingUniforms::zeroed(),
@@ -505,6 +555,7 @@ mod tests {
         uniforms.settings[2] = 6.0;
         let frame = |fog| LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             environment: None,
             vertices: &vertices,
             uniforms: LightingUniforms { fog, ..uniforms },
@@ -585,7 +636,7 @@ mod tests {
             1552
         );
         assert_eq!(std::mem::offset_of!(LightingUniforms, grade_ranges), 1696);
-        assert_eq!(size_of::<LightingUniforms>(), 1744);
+        assert_eq!(size_of::<LightingUniforms>(), 1776);
 
         let spot = LocalLightUniform {
             position_range: [1.0, 0.0, 0.0, 2.0],
@@ -611,6 +662,7 @@ mod tests {
         let validate = |uniforms| {
             LightingFrame {
                 radiance_3d: None,
+                material_decals: None,
                 environment: None,
                 vertices: &vertices,
                 uniforms,
@@ -684,6 +736,7 @@ mod tests {
         uniforms.bloom[1] = 1.0;
         let mut frame = LightingFrame {
             radiance_3d: None,
+            material_decals: None,
             environment: None,
             vertices: &vertices,
             uniforms,

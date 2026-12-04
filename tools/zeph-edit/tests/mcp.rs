@@ -13,12 +13,22 @@ mod transport;
 #[test]
 fn property_mcp_session_discovers_edits_recovers_and_saves_a_reopenable_copy() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let source = json!({"version":1,"title":"Studio","default_scene":"main","scenes":[{
-        "id":"main","title":"Main","background":[0,0,0],"geometry":{"type":"entities",
-        "entities":[{"id":"actor","name":"Actor","visual":{"type":"cube"}}]}}]})
+    let source = json!({"version":1,"title":"Studio","default_scene":"main",
+    "prefabs":{"health-pickup":{"version":1,"entities":[{"id":"shape","name":"Shape"}]}},
+    "scenes":[{
+    "id":"main","title":"Main","background":[0,0,0],"geometry":{"type":"entities",
+    "entities":[{"id":"actor","name":"Actor","visual":{"type":"cube"},"components":[
+        {"type":"zeph/luau-script","version":1,"fields":{"source":"script/spawner"}}
+    ]}]}}]})
     .to_string();
     let manifest = directory.path().join("project.json");
     fs::write(&manifest, &source)?;
+    let scripts = directory.path().join("assets/script");
+    fs::create_dir_all(&scripts)?;
+    fs::write(
+        scripts.join("spawner.luau"),
+        "--@property {\"name\":\"pickup\",\"type\":\"prefab\",\"default\":null}\nreturn function() return {} end\n",
+    )?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_zeph-edit"))
         .arg("mcp")
         .arg(&manifest)
@@ -83,15 +93,48 @@ fn property_mcp_session_discovers_edits_recovers_and_saves_a_reopenable_copy() -
         )
     };
     let target = json!({"scene":"main","entity":"actor"});
+    let project = call("inspect_project", json!({}))?;
+    assert_eq!(
+        project["structuredContent"]["project"]["prefabs"],
+        json!(["health-pickup"])
+    );
     let initial = call("inspect_properties", target.clone())?;
     assert_eq!(initial["structuredContent"]["revision"], 0);
-    let patch = json!({"revision":0,"edits":[{"scene":"main","entities":["actor"],
-        "component":"zeph/transform","fields":{"translation":[2,1,3]}}]});
+    let field = "script_property/script/spawner/pickup";
+    let snapshot = |report: &Value| {
+        report["structuredContent"]["components"]["zeph/luau-script"]["fields"][field].clone()
+    };
+    assert_eq!(snapshot(&initial)["schema"]["kind"], "prefab");
+    assert_eq!(snapshot(&initial)["schema"]["runtime"]["write"], false);
+    let make_patch = |prefab| {
+        json!({"revision":0,"edits":[
+            {"scene":"main","entities":["actor"],"component":"zeph/transform","fields":{"translation":[2,1,3]}},
+            {"scene":"main","entities":["actor"],"component":"zeph/luau-script",
+                "fields":{ (field):{"type":"prefab","value":prefab}} }
+        ]})
+    };
+    let bad = call("set_properties", make_patch("missing"))?;
+    assert_eq!(bad["isError"], true);
+    assert!(
+        bad["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown prefab")
+    );
+    assert_eq!(
+        call("inspect_properties", target.clone())?["structuredContent"],
+        initial["structuredContent"]
+    );
+    let patch = make_patch("health-pickup");
     let changed = call("set_properties", patch.clone())?;
     let rev = &changed["structuredContent"]["revision"];
     assert_eq!(rev, 1);
     assert_eq!(call("set_properties", patch)?["isError"], true);
     let after = call("inspect_properties", target)?;
+    assert_eq!(
+        snapshot(&after)["value"],
+        json!({"type":"prefab","value":"health-pickup"})
+    );
     assert_eq!(
         after["structuredContent"]["components"]["zeph/transform"]["fields"]["translation"]["value"],
         json!([2.0, 1.0, 3.0])

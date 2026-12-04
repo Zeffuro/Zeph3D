@@ -1,11 +1,12 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 
-use super::{Editor, draw_placement};
+use super::{Editor, ModelPlacementNotice, draw_placement};
 use crate::editor::assets::{
-    DraggedAsset, ImportDestination, ImportPlacement, file_drop_target, is_model_source,
+    ImportDestination, ImportPlacement, PlacementIntake, file_drop_target, is_model_source,
 };
 
 impl Editor {
@@ -77,6 +78,7 @@ impl Editor {
         )?;
         self.error = None;
         self.status = "Importing model for viewport placement".into();
+        self.viewport_tools.model_placement_notice = None;
         ui.ctx().request_repaint();
         Ok(true)
     }
@@ -86,10 +88,17 @@ impl Editor {
         ui: &egui::Ui,
         rect: egui::Rect,
     ) {
-        if !self.assets.placing_import() {
-            return;
+        if self.assets.placing_import() {
+            Self::draw_placement_import_status(ui, rect, "Importing model…");
+        } else if let Some(notice) = self.viewport_tools.model_placement_notice.as_ref()
+            && self.error.is_none()
+            && !self.play.active()
+            && notice.message == self.status
+            && let Some(remaining) = notice.until.checked_duration_since(Instant::now())
+        {
+            Self::draw_placement_import_status(ui, rect, &notice.message);
+            ui.ctx().request_repaint_after(remaining);
         }
-        Self::draw_placement_import_status(ui, rect, "Importing model…");
     }
 
     pub(in crate::editor) fn draw_placement_import_status(
@@ -98,12 +107,13 @@ impl Editor {
         label: &str,
     ) {
         let painter = ui.painter().with_clip_rect(rect);
-        let text = painter.layout_no_wrap(
+        let padding = egui::vec2(8.0, 4.0);
+        let text = painter.layout(
             label.into(),
             egui::TextStyle::Body.resolve(ui.style()),
             ui.visuals().text_color(),
+            (rect.width() - 2.0 * (padding.x + 8.0)).max(1.0),
         );
-        let padding = egui::vec2(8.0, 4.0);
         let background = egui::Rect::from_min_size(
             rect.left_bottom() + egui::vec2(8.0, -8.0 - text.size().y - padding.y * 2.0),
             text.size() + padding * 2.0,
@@ -119,9 +129,9 @@ impl Editor {
         self.finish_clip_binding();
         let mut revealed_image = false;
         match self.assets.take_imported_placement() {
-            Some(Ok((placement, asset))) => {
+            Some(Ok((placement, intake))) => {
                 let before = placement.revision;
-                match self.finish_imported_drop(placement, &asset) {
+                match self.finish_imported_drop(placement, &intake) {
                     Ok(image) => {
                         revealed_image = image;
                         if let Some(document) = &self.document {
@@ -136,7 +146,7 @@ impl Editor {
                     Err(error) => {
                         self.error = Some(format!(
                             "{} is in Assets. Placement failed. {error:#}",
-                            asset.id
+                            intake.asset.id
                         ));
                     }
                 }
@@ -167,8 +177,9 @@ impl Editor {
     pub(in crate::editor) fn finish_imported_drop(
         &mut self,
         target: ImportPlacement,
-        asset: &DraggedAsset,
+        intake: &PlacementIntake,
     ) -> Result<bool> {
+        let asset = &intake.asset;
         let model = matches!(&target.destination, ImportDestination::Model { .. });
         let context_changed = if model {
             "The placement context changed. Drag the model from Assets to place it."
@@ -188,7 +199,18 @@ impl Editor {
         match target.destination {
             ImportDestination::Model { point, on_ground } => {
                 ensure!(self.can_place_asset(), context_changed);
-                self.place_asset(asset, point, on_ground)?;
+                let placed = self.place_asset(asset, point, on_ground)?;
+                self.status = format!(
+                    "{} asset {}. Placed entity \"{}\" ({}) in the Hierarchy.",
+                    intake.disposition.label(),
+                    asset.id,
+                    placed.name,
+                    placed.id,
+                );
+                self.viewport_tools.model_placement_notice = Some(ModelPlacementNotice {
+                    message: self.status.clone(),
+                    until: Instant::now() + Duration::from_secs(5),
+                });
                 Ok(false)
             }
             ImportDestination::UiImage {
@@ -215,7 +237,11 @@ mod tests {
     use zeph_render::editing::EditCommand;
 
     use super::*;
-    use crate::editor::{assets::BrowserKind, document::Document, scene_entities};
+    use crate::editor::{
+        assets::{BrowserKind, DraggedAsset, IntakeDisposition},
+        document::Document,
+        scene_entities,
+    };
 
     #[test]
     fn model_drop_uses_captured_point_and_rejects_stale_scene_edits() -> Result<()> {
@@ -247,10 +273,13 @@ mod tests {
         )?;
         let (document, session) = Document::load(&manifest)?;
         let document_path = document.path().to_owned();
-        let model = DraggedAsset {
-            id,
-            kind: BrowserKind::Mesh,
-            project_root: document.root().to_owned(),
+        let mut model = PlacementIntake {
+            asset: DraggedAsset {
+                id,
+                kind: BrowserKind::Mesh,
+                project_root: document.root().to_owned(),
+            },
+            disposition: IntakeDisposition::Imported,
         };
         let mut editor = Editor::new(&egui::Context::default(), None, document, session, root);
         let revision = editor.session.revision();
@@ -292,10 +321,39 @@ mod tests {
         assert_eq!(entity.transform.translation, point);
         assert!(editor.terrain_tools.enabled);
         assert_eq!(editor.entities.selected(), Some(entity.id.as_str()));
+        assert_eq!(
+            editor.status,
+            "Imported asset mesh/beacon. Placed entity \"beacon\" (beacon) in the Hierarchy."
+        );
+        assert_eq!(
+            editor
+                .viewport_tools
+                .model_placement_notice
+                .as_ref()
+                .unwrap()
+                .message,
+            editor.status
+        );
         assert!(
             editor
                 .finish_imported_drop(target(revision), &model)
                 .is_err()
+        );
+        model.disposition = IntakeDisposition::Reused;
+        editor.terrain_tools.mode = crate::editor::terrain::BrushMode::Paint;
+        editor.finish_imported_drop(target(editor.session.revision()), &model)?;
+        assert_eq!(editor.entities.selected(), Some("beacon-2"));
+        assert_eq!(
+            editor.status,
+            "Reused asset mesh/beacon. Placed entity \"beacon\" (beacon-2) in the Hierarchy."
+        );
+        editor.apply_edit(EditCommand::Undo {})?;
+        assert_eq!(
+            scene_entities(&editor.session, "main")
+                .unwrap()
+                .entities
+                .len(),
+            1
         );
         editor.apply_edit(EditCommand::Undo {})?;
         assert!(

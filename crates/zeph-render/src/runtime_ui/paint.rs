@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
-use zeph_rhi::{MAX_VERTICES, Vertex};
+use zeph_rhi::{MAX_UI_VERTICES, Vertex};
 use zeph_ui::{
     ChoiceRows, Document, ImageFit, Layer, MAX_ENTRY_BYTES, Node, Rect, ScrollPanel, TextView, Ui,
     Widget, WidgetId,
@@ -26,9 +26,19 @@ const MUTED: [f32; 4] = [0.49, 0.64, 0.74, 1.0];
 
 pub(super) fn validate_budget(
     document: &Document,
-    world_vertices: usize,
     glyph_reserve: impl Fn(WidgetId) -> usize,
 ) -> Result<()> {
+    ensure!(
+        required_vertices(document, glyph_reserve)? <= MAX_UI_VERTICES,
+        "runtime UI exceeds the vertex submission limit of {MAX_UI_VERTICES}"
+    );
+    Ok(())
+}
+
+pub(super) fn required_vertices(
+    document: &Document,
+    glyph_reserve: impl Fn(WidgetId) -> usize,
+) -> Result<usize> {
     let mut legacy_quads = 0;
     let mut page_quads = BTreeMap::<Layer, usize>::new();
     document.visit_widgets(|node, layer| {
@@ -42,12 +52,7 @@ pub(super) fn validate_budget(
             legacy_quads += quads;
         }
     })?;
-    let quads = page_quads.into_values().fold(legacy_quads, usize::max);
-    ensure!(
-        world_vertices + quads * QUAD_VERTICES <= MAX_VERTICES,
-        "runtime UI and scene exceed the vertex submission limit"
-    );
-    Ok(())
+    Ok(page_quads.into_values().fold(legacy_quads, usize::max) * QUAD_VERTICES)
 }
 
 fn widget_quads(node: &Node, glyph_reserve: &impl Fn(WidgetId) -> usize) -> usize {
@@ -82,9 +87,12 @@ fn widget_quads(node: &Node, glyph_reserve: &impl Fn(WidgetId) -> usize) -> usiz
                 .unwrap_or(0);
             return 3 + visible * (1 + longest);
         }
-        Widget::ItemList { rows, .. } => {
+        Widget::ItemList {
+            rows, show_icons, ..
+        } => {
             return 3 + usize::from(rows)
-                * (1 + crate::MAX_GAMEPLAY_TEXT_BYTES * node.text_effects.draw_layers());
+                * (1 + usize::from(show_icons)
+                    + crate::MAX_GAMEPLAY_TEXT_BYTES * node.text_effects.draw_layers());
         }
         Widget::Label => 0,
         Widget::ShapedLabel { .. } => return 2 * node.text.len() * node.text_effects.draw_layers(),
@@ -642,7 +650,7 @@ impl Batch<'_> {
             return Ok(());
         }
         ensure!(
-            self.opaque.len() + self.glyphs.len() + QUAD_VERTICES <= MAX_VERTICES,
+            self.opaque.len() + self.glyphs.len() + QUAD_VERTICES <= MAX_UI_VERTICES,
             "runtime UI exceeds the vertex submission limit"
         );
         let [left, top] = clipped.min;
@@ -712,9 +720,9 @@ mod tests {
             ]
         });
         let mut document = Document::from_json(&serde_json::to_vec(&pages)?)?;
-        validate_budget(&document, 0, |_| 0)?;
+        validate_budget(&document, |_| 0)?;
         document.nodes[2].layer = Some(Layer::named("inventory")?);
-        assert!(validate_budget(&document, 0, |_| 0).is_err());
+        assert!(validate_budget(&document, |_| 0).is_err());
         Ok(())
     }
 

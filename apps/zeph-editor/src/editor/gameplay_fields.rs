@@ -6,6 +6,8 @@ use zeph_render::{
     GameplayValueAction as Action, MAX_GAMEPLAY_TEXT_BYTES,
 };
 
+use super::assets::AssetBrowser;
+
 mod items;
 mod variables;
 
@@ -107,10 +109,14 @@ pub(super) fn action_value_label(action: &Action) -> &'static str {
     operation_labels(action).1
 }
 
-pub(super) fn action_value_field(ui: &mut egui::Ui, action: &mut Action) {
+pub(super) fn action_value_field(
+    ui: &mut egui::Ui,
+    action: &mut Action,
+    assets: Option<&AssetBrowser>,
+) {
     let zero = match action {
         Action::Set { value } => {
-            value_field(ui, value);
+            value_field_with_assets(ui, value, assets);
             false
         }
         Action::AddInteger { amount }
@@ -145,6 +151,14 @@ fn number_field(ui: &mut egui::Ui, number: &mut GameplayNumber) -> egui::Respons
 }
 
 pub(super) fn value_field(ui: &mut egui::Ui, value: &mut GameplayValue) -> egui::Response {
+    value_field_with_assets(ui, value, None)
+}
+
+fn value_field_with_assets(
+    ui: &mut egui::Ui,
+    value: &mut GameplayValue,
+    assets: Option<&AssetBrowser>,
+) -> egui::Response {
     match value {
         GameplayValue::Integer(value) => ui.add_sized(
             [86.0, ui.spacing().interact_size.y],
@@ -158,6 +172,6 @@ pub(super) fn value_field(ui: &mut egui::Ui, value: &mut GameplayValue) -> egui:
                 .char_limit(MAX_GAMEPLAY_TEXT_BYTES)
                 .hint_text("Text"),
         ),
-        GameplayValue::Items(value) => items::field(ui, value),
+        GameplayValue::Items(value) => items::field(ui, value, assets),
     }
 }

@@ -122,6 +122,7 @@ pub struct LightingPlan {
     inputs: LightingInputs,
     resolves_msaa: bool,
     samples_opaque_ao_depth: bool,
+    supports_screen_edges: bool,
     can_alias_ao_bloom: bool,
     can_alias_ao_depth_msaa: bool,
 }
@@ -197,6 +198,10 @@ impl LightingPlan {
 
     pub fn samples_opaque_ao_depth(&self) -> bool {
         self.samples_opaque_ao_depth
+    }
+
+    pub fn supports_screen_edges(&self) -> bool {
+        self.supports_screen_edges
     }
 
     pub fn can_alias_ao_bloom(&self) -> bool {
@@ -368,7 +373,9 @@ fn lighting_frame_plan(
         )
         && !indexed.weighted
         && !indexed.ray_shadows;
-    indexed.ray_shadows &= frame.visibility.is_some();
+    indexed.ray_shadows &= ao && frame.visibility.is_some();
+    let screen_edges =
+        supports_screen_edges(destination, temporal.is_some()) && lighting.uses_screen_edges();
     let mode = match temporal {
         None => LightingTemporal::Off,
         Some(HdrTemporalInputs::Indexed { .. } | HdrTemporalInputs::Mixed { .. }) => {
@@ -385,7 +392,7 @@ fn lighting_frame_plan(
         destination,
         LightingEffects {
             bloom: lighting.uses_bloom(),
-            ao,
+            ao: ao || screen_edges,
             local_shadows: lighting.uses_local_shadows(),
             opaque_ao_depth,
             radiance_3d: frame.uses_3d_radiance(),
@@ -436,6 +443,10 @@ struct LightingEffects {
     local_shadows: bool,
     opaque_ao_depth: bool,
     radiance_3d: bool,
+}
+
+fn supports_screen_edges(destination: FrameOutput, temporal: bool) -> bool {
+    !temporal && !destination.is_ascii()
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -585,7 +596,7 @@ fn cached_plan(
             let positions = graph.transient_resource("AO positions", ResourceKind::ColorTexture);
             let surface_depth = graph.transient_resource("AO depth", ResourceKind::DepthTexture);
             let surface = graph.add_pass(
-                "record visible surfaces for ambient occlusion",
+                "record visible HDR surfaces",
                 &buffers.reads(LightingStage::Surface, mode),
                 &[
                     (positions, Usage::ColorAttachment),
@@ -701,6 +712,7 @@ fn cached_plan(
                     inputs,
                     resolves_msaa,
                     samples_opaque_ao_depth: false,
+                    supports_screen_edges: false,
                     can_alias_ao_bloom: false,
                     can_alias_ao_depth_msaa: false,
                 });
@@ -825,6 +837,7 @@ fn cached_plan(
             inputs,
             resolves_msaa,
             samples_opaque_ao_depth: opaque_ao_depth,
+            supports_screen_edges: supports_screen_edges(destination, temporal),
             can_alias_ao_bloom,
             can_alias_ao_depth_msaa,
         })

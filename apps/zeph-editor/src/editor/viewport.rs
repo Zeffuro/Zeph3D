@@ -19,6 +19,7 @@ mod light_guide;
 mod orientation;
 mod overlap;
 mod player_guide;
+mod pointer_area;
 mod resolution;
 mod tool_icons;
 mod transform;
@@ -51,6 +52,7 @@ pub(super) struct Tools {
     pub(super) inspector_requested_by_pick: bool,
     overlap: Option<overlap::Selection>,
     asset_placement: asset_drop::Guide,
+    model_placement_notice: Option<asset_drop::ModelPlacementNotice>,
     #[cfg(windows)]
     window: Option<isize>,
 }
@@ -355,6 +357,8 @@ impl Editor {
             self.draw_light_guide(ui, response.rect);
             self.draw_character_guide(ui, response.rect);
             self.draw_collider_2d(ui, response.rect);
+            self.draw_pointer_area(ui, response.rect);
+            self.draw_bone_trigger(ui, response.rect);
         }
         let orientation_owns_pointer = response
             .as_ref()
@@ -366,16 +370,23 @@ impl Editor {
             self.draw_model_import_status(ui, response.rect);
         }
         if !(orientation_owns_pointer || monitor_owns_pointer) {
-            if let Some(response) = response.filter(|_| drag_in_progress || !self.preview_pending) {
+            if let Some(response) = response.filter(|_| {
+                drag_in_progress
+                    || self.navigation.capturing()
+                    || self.game_camera_dragging()
+                    || !self.preview_pending
+            }) {
                 if let Err(error) = self.interact_in_viewport(ui, &response) {
                     self.cancel_gesture();
                     self.cancel_ui_canvas_drag();
+                    self.cancel_game_camera_drag();
                     self.error = Some(format!("Viewport: {error:#}"));
                 }
             } else {
                 self.cancel_gesture();
                 self.cancel_ui_canvas_drag();
                 self.navigation.abandon_capture();
+                self.cancel_game_camera_drag();
             }
         }
         if drag_in_progress
@@ -725,6 +736,7 @@ impl Editor {
         if let Some(view) = view
             && tool != TransformTool::Select
             && self.entities.selected().is_some()
+            && self.bone_trigger_selection_sampled()
             && !self
                 .entities
                 .selected_ids()
@@ -776,12 +788,14 @@ impl Editor {
 
     fn refresh_transform_target(&mut self) -> Result<()> {
         let settings = self.transform_settings();
-        if self.viewport_tools.target.as_ref().is_none_or(|target| {
-            target.scene != self.selected
-                || target.revision != self.session.revision()
-                || target.settings != settings
-                || !target.matches(&self.entities)
-        }) {
+        if self.selection_uses_bone_trigger()
+            || self.viewport_tools.target.as_ref().is_none_or(|target| {
+                target.scene != self.selected
+                    || target.revision != self.session.revision()
+                    || target.settings != settings
+                    || !target.matches(&self.entities)
+            })
+        {
             self.viewport_tools.target = Some(self.selection_target()?);
         }
         Ok(())
@@ -809,7 +823,13 @@ impl Editor {
             "Show the entities before using the transform tool"
         );
         let settings = self.transform_settings();
-        let authored = transform::Target::new(scene, &active, &members, settings)?;
+        let renderer = (!self.preview_pending && self.restart_preview.is_none())
+            .then(|| self.preview.as_ref().and_then(Preview::scene_renderer))
+            .flatten();
+        let authored =
+            transform::Target::with_attachments(scene, &active, &members, settings, |id| {
+                renderer?.bone_trigger_transform(id)
+            })?;
         Ok(SelectionTarget {
             scene: self.selected.clone(),
             revision: self.session.revision(),

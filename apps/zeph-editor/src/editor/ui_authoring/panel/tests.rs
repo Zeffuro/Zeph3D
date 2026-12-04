@@ -469,7 +469,7 @@ fn runtime_ui_widget_action_picker_authors_a_restart_and_undoes_it() -> Result<(
         panel.saved().kind,
         zeph_ui::Widget::Button {
             intent: zeph_ui::Intent::HostAction {
-                id: zeph_asset::AssetId::parse("scene/start/title-screen")?
+                id: zeph_asset::AssetId::parse("scene/restart")?
             }
         }
     );

@@ -51,6 +51,7 @@ impl MaterialCooker {
             return Ok(*selected);
         }
         let (factors, base_color) = read_factors(&material)?;
+        let emissive = read_emissive(&material)?;
         let pbr = material.pbr_metallic_roughness();
         let normal = material.normal_texture();
         let occlusion = material.occlusion_texture();
@@ -87,7 +88,6 @@ impl MaterialCooker {
             AlphaMode::Mask => ImportedAlphaMode::Mask,
             AlphaMode::Blend => ImportedAlphaMode::Blend,
         };
-        let emissive = material.emissive_factor();
         let mut selected = PrimitiveMaterial {
             factors,
             vertex_color: base_color,
@@ -292,4 +292,18 @@ fn read_factors(material: &gltf::Material<'_>) -> Result<(MeshMaterial, Vec4)> {
         "glTF base color factor outside 0..=1"
     );
     Ok((mesh_material, Vec4::from_array(base_color)))
+}
+
+fn read_emissive(material: &gltf::Material<'_>) -> Result<[f32; 3]> {
+    let factor = material.emissive_factor();
+    ensure!(
+        factor.iter().all(|value| (0.0..=1.0).contains(value)),
+        "glTF emissiveFactor outside 0..=1"
+    );
+    let strength = material.emissive_strength().unwrap_or(1.0);
+    ensure!(
+        strength.is_finite() && strength >= 0.0,
+        "glTF KHR_materials_emissive_strength.emissiveStrength must be finite and nonnegative"
+    );
+    Ok(factor.map(|value| value * strength))
 }

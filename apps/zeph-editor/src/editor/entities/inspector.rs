@@ -19,6 +19,7 @@ use crate::editor::{
 mod behavior_machine;
 mod components;
 mod number_drag;
+mod remove_component;
 #[cfg(test)]
 mod tests;
 mod transform;
@@ -331,7 +332,9 @@ impl EntityEditor {
             .draft
             .as_ref()
             .map_or(&[][..], |draft| draft.selection.as_slice());
-        let button_width = components::add_button_width(ui);
+        let button_width = components::add_button_width(ui)
+            + remove_component::button_width(ui)
+            + ui.spacing().item_spacing.x;
         let add_query = if !editable {
             self.inspector.add_component_query = None;
             None
@@ -347,12 +350,18 @@ impl EntityEditor {
             editable,
             button_width,
             |ui| {
-                ui.push_id((&active.id, selected), |ui| {
-                    self.inspector
-                        .components
-                        .picker(ui, editable, project, add_query, || {
-                            SelectionView::new(scene_id, scene, active, &self.tree, selected)
-                        })
+                ui.horizontal_wrapped(|ui| {
+                    ui.push_id((&active.id, selected), |ui| {
+                        let selection =
+                            || SelectionView::new(scene_id, scene, active, &self.tree, selected);
+                        let add = self
+                            .inspector
+                            .components
+                            .picker(ui, editable, project, add_query, selection);
+                        let remove = remove_component::show(ui, editable, project, selection);
+                        add.or(remove)
+                    })
+                    .inner
                 })
                 .inner
             },
@@ -505,7 +514,7 @@ impl EntityEditor {
                     .behavior
                     .show(ui, &selection, assets.project, &filter, previewing)
                     .or(components);
-                let triggers = matches_filter(
+                let trigger_match = matches_filter(
                     &filter,
                     &[
                         "trigger",
@@ -519,17 +528,24 @@ impl EntityEditor {
                         "variable",
                         "action",
                     ],
-                )
-                .then(|| {
-                    self.inspector.triggers.show(
-                        ui,
-                        &selection,
-                        assets.project,
-                        &filter,
-                        previewing,
-                    )
-                })
-                .flatten();
+                ) || (selection.active.components.bone_trigger_3d().is_some()
+                    && matches_filter(&filter, &["bone trigger 3d", "joint"]));
+                let triggers = trigger_match
+                    .then(|| {
+                        self.inspector.triggers.show(
+                            ui,
+                            &selection,
+                            assets.project,
+                            assets
+                                .script_details
+                                .as_ref()
+                                .map(|details| details.assets)
+                                .or(assets.previews),
+                            &filter,
+                            previewing,
+                        )
+                    })
+                    .flatten();
                 triggers.or(behavior)
             })
             .inner;

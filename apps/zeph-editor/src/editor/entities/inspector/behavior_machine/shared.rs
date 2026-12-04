@@ -159,7 +159,7 @@ impl SourceDraft {
         });
         show_error(ui, &resolved);
         let changed = self.source.as_ref() != Some(&*binding);
-        let (apply, revert, remove) = ui
+        let (apply, revert) = ui
             .horizontal_wrapped(|ui| {
                 (
                     ui.add_enabled(
@@ -169,13 +169,11 @@ impl SourceDraft {
                     .clicked(),
                     ui.add_enabled(changed, egui::Button::new("Revert bindings"))
                         .clicked(),
-                    self.source.is_some()
-                        && ui.small_button("Remove Gameplay State Machine").clicked(),
                 )
             })
             .inner;
-        if apply || remove {
-            return Some(binding_edit(selection, apply.then(|| binding.clone())));
+        if apply {
+            return Some(binding_edit(selection, Some(binding.clone())));
         }
         if revert {
             self.revert();
@@ -224,14 +222,13 @@ impl SourceDraft {
             .context("The assigned gameplay graph is missing.")
             .and_then(|graph| resolve_binding(graph, binding, options, motor));
         show_error(ui, &resolved);
-        let (copy, revert, remove) = ui
+        let (copy, revert) = ui
             .horizontal_wrapped(|ui| {
                 (
                     ui.add_enabled(resolved.is_ok(), egui::Button::new("Make inline copy"))
                         .on_hover_text("Copy the assigned graph using this actor's bindings.")
                         .clicked(),
                     ui.button("Revert bindings").clicked(),
-                    ui.small_button("Remove Gameplay State Machine").clicked(),
                 )
             })
             .inner;
@@ -243,7 +240,7 @@ impl SourceDraft {
         if revert {
             self.revert();
         }
-        remove.then(|| binding_edit(selection, None))
+        None
     }
 
     pub(super) fn share_inline(

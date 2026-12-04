@@ -74,6 +74,7 @@ fn native_local_shadows_sample_spot_and_point_tiles_after_resize() -> Result<()>
             sky_matrix: Default::default(),
             environment_irradiance: Default::default(),
             grade_ranges: Default::default(),
+            screen_edges: Default::default(),
         }
     };
     let extent = Extent {
@@ -122,6 +123,7 @@ fn native_local_shadows_sample_spot_and_point_tiles_after_resize() -> Result<()>
             lighting: Some(LightingFrame {
                 radiance_3d: None,
                 environment: None,
+                material_decals: None,
                 vertices: if textured { &receiver } else { &opaque },
                 uniforms: make_uniforms(spot, casts),
             }),

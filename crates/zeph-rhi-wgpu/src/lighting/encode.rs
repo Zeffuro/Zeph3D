@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use zeph_rhi::{
-    Draw, Frame, HdrTemporalInputs, IndexedTransparency, LightingPlan, LightingStage, SHADOW_SIZE,
-    graph::CompiledGraph,
+    Draw, Frame, HdrTemporalInputs, HdrWorldSpriteMode, IndexedTransparency, LightingPlan,
+    LightingStage, SHADOW_SIZE, graph::CompiledGraph,
 };
 
 use super::{
@@ -114,11 +114,10 @@ impl Lighting {
         } else {
             None
         };
-        let surface = if lighting.uses_ao() {
-            Some(self.surface.as_ref().expect("AO resources were prepared"))
-        } else {
-            None
-        };
+        let screen_edges = plan.supports_screen_edges() && lighting.uses_screen_edges();
+        let opaque_surface = (lighting.uses_ao() || screen_edges)
+            .then(|| self.surface.as_ref().expect("prepared opaque surface"));
+        let surface = opaque_surface.filter(|_| lighting.uses_ao());
         let opaque_ao_depth = plan.samples_opaque_ao_depth();
         let ao = match (surface, opaque_ao_depth) {
             (Some(_), true) => AoShade::OpaqueDepth,
@@ -133,12 +132,21 @@ impl Lighting {
                 .as_ref()
                 .expect("local shadow atlas was prepared")
         });
-        let shade_group = if let Some(environment) = lighting.environment {
+        let decal_group = self
+            .material_decals
+            .as_ref()
+            .and_then(super::MaterialDecals::group);
+        let shade_group = if let Some(group) = decal_group {
+            group
+        } else if let Some(environment) = lighting.environment {
             self.environment_shade_group(&lighting, environment)
         } else {
             local.map_or(shade_group, |local| local.shade_group(atlas.is_some()))
         };
-        let timing = frame_timing.map(|timing| (timing, timing.lighting_query_indices(lighting)));
+        let timing = frame_timing.map(|timing| {
+            timing.set_hdr_screen_edges(screen_edges);
+            (timing, timing.lighting_query_indices(lighting))
+        });
         let shade_weighted = weighted.filter(|_| temporal.is_none());
         let world_guides = self
             .world_guides
@@ -170,6 +178,7 @@ impl Lighting {
                 upscaled_resolve.as_ref().unwrap_or(resolve_group)
             };
             let composing = stage == LightingStage::TemporalLayers;
+            let draw_edges = screen_edges && stage == LightingStage::Shade;
             let (label, index, pipeline, color, depth_stencil, group) = match stage {
                 LightingStage::Upload => {
                     if let Some(temporal) = temporal {
@@ -384,9 +393,9 @@ impl Lighting {
                     )
                 }
                 LightingStage::Surface => {
-                    let surface = surface.expect("surface stage has prepared resources");
+                    let surface = opaque_surface.expect("surface stage has prepared resources");
                     (
-                        "AO geometry",
+                        "HDR opaque surface",
                         4,
                         Some(&surface.fill),
                         Some(color_attachment(
@@ -580,16 +589,19 @@ impl Lighting {
                         velocity_shade,
                         phase: if composing {
                             ShadePhase::Composition
-                        } else if temporal.is_some() {
+                        } else if temporal.is_some() || draw_edges {
                             ShadePhase::Opaque
                         } else {
                             ShadePhase::Combined
                         },
-                        world_guides: world_guides.filter(|_| temporal.is_none() || composing),
+                        world_guides: world_guides
+                            .filter(|_| !draw_edges && (temporal.is_none() || composing)),
                         world_sprites: (lighting.shows_world_guides()
+                            && !draw_edges
                             && (temporal.is_none() || composing))
                             .then_some(&self.world_sprites),
-                        particles: particles.filter(|_| temporal.is_none() || composing),
+                        particles: particles
+                            .filter(|_| !draw_edges && (temporal.is_none() || composing)),
                     },
                     _ => unreachable!("expected an HDR geometry stage"),
                 };
@@ -615,15 +627,44 @@ impl Lighting {
                     );
                 }
             }
+            if draw_edges {
+                self.draw_screen_edges(&mut pass, opaque_surface.unwrap());
+                pass.set_bind_group(1, shade_group, &[]);
+                if let Some(surface) = surface {
+                    pass.set_bind_group(2, surface.shade_group(ao), &[]);
+                }
+                if let Some(FrameGeometry::Stream(geometry)) = &geometry {
+                    self.materials.draw(
+                        &mut pass,
+                        geometry,
+                        frame.draws,
+                        MaterialPass::Shade {
+                            ao,
+                            radiance: None,
+                            indexed_radiance: false,
+                            velocity_shade: None,
+                            phase: ShadePhase::Composition,
+                            world_guides,
+                            world_sprites: lighting
+                                .shows_world_guides()
+                                .then_some(&self.world_sprites),
+                            particles,
+                        },
+                    );
+                }
+            }
             if (composing || (stage == LightingStage::Shade && temporal.is_none()))
                 && let Some((vertices, textures)) = indexed_sprites
             {
-                self.world_sprites.draw_cutouts(
-                    &mut pass,
-                    vertices,
-                    textures,
-                    frame.hdr_composition_draws(),
-                );
+                for mode in [HdrWorldSpriteMode::Cutout, HdrWorldSpriteMode::Blend] {
+                    self.world_sprites.draw_mode(
+                        &mut pass,
+                        vertices,
+                        textures,
+                        frame.hdr_composition_draws(),
+                        mode,
+                    );
+                }
             }
             if (composing
                 || (stage == LightingStage::Shade

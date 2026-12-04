@@ -33,6 +33,7 @@ fn native_radiance_reuses_buffers_when_site_occupancy_shrinks() -> Result<()> {
         vertices,
         uniforms: LightingUniforms::zeroed(),
         environment: None,
+        material_decals: None,
         radiance_3d: Some(plan),
     };
     cache.prepare(

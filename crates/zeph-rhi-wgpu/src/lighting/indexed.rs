@@ -13,7 +13,8 @@ use super::{
 use crate::{
     gpu_errors,
     visibility::{
-        INDEXED_MATERIAL_BUFFERS, IndexedCamera, IndexedGeometry, IndexedShadeSubmission, draw_run,
+        INDEXED_BASIS_BUFFERS, INDEXED_MATERIAL_BUFFERS, IndexedCamera, IndexedGeometry,
+        IndexedShadeSubmission, draw_run,
     },
     weighted,
 };
@@ -27,9 +28,9 @@ pub(super) struct IndexedLighting {
     shader: Option<wgpu::ShaderModule>,
     indirect: Option<IndexedScene>,
     local: Option<LocalScene>,
-    shadows: [Option<Pipelines>; 3],
-    cameras: [CameraPipelines; 2],
-    blends: [[Option<wgpu::RenderPipeline>; 2]; 2],
+    shadows: [[Option<Pipelines>; 3]; 2],
+    cameras: [CameraPipelines; 3],
+    blends: [[[Option<wgpu::RenderPipeline>; 2]; 2]; 2],
 }
 
 #[derive(Default)]
@@ -65,7 +66,7 @@ impl Lighting {
         device: &wgpu::Device,
         material_layout: &wgpu::BindGroupLayout,
         frame: Frame<'_>,
-        (samples, coverage): (u32, bool),
+        (samples, coverage, uses_surface): (u32, bool, bool),
         (camera, radiance): (IndexedCamera<'_>, Option<&wgpu::Buffer>),
         blend: Option<IndexedTransparency>,
     ) -> Result<()> {
@@ -77,7 +78,11 @@ impl Lighting {
                     label: Some("Indexed HDR shader"),
                     source: wgpu::ShaderSource::Wgsl(
                         [
-                            lighting_source(self.ray_shadows.is_some()).as_ref(),
+                            lighting_source(
+                                self.ray_shadows.is_some(),
+                                self.material_decals.is_some(),
+                            )
+                            .as_ref(),
                             INDEXED_HDR_WGSL,
                             include_str!("../../shaders/visibility/indexed_hdr.wgsl"),
                         ]
@@ -97,9 +102,14 @@ impl Lighting {
             AoShade::Positions => "fs_hdr_material_ao",
             AoShade::OpaqueDepth => "fs_hdr_material_ao_depth",
         };
+        let uses_basis = frame
+            .visibility
+            .and_then(|batch| batch.resident_instances())
+            .is_some_and(|resident| !resident.bases().is_empty());
         if let Some(mode) = blend {
             debug_assert!(ao_mode != AoShade::OpaqueDepth);
-            let blend = &mut indexed.blends[usize::from(ao)][blend_index(mode)];
+            let blend =
+                &mut indexed.blends[usize::from(uses_basis)][usize::from(ao)][blend_index(mode)];
             if blend.is_none() {
                 let layouts = [
                     Some(&self.scene_layout),
@@ -107,7 +117,12 @@ impl Lighting {
                     surface,
                     Some(material_layout),
                 ];
-                let vertex = ("vs_hdr_indexed_blend", &INDEXED_MATERIAL_BUFFERS[..]);
+                let entry = if uses_basis {
+                    "vs_hdr_indexed_blend_basis"
+                } else {
+                    "vs_hdr_indexed_blend"
+                };
+                let vertex = (entry, material_buffers(uses_basis));
                 let depth = Some(AlphaMode::Blend);
                 *blend = Some(gpu_errors(
                     device,
@@ -150,40 +165,52 @@ impl Lighting {
             )?);
         }
         let shadow_entries = [
-            ("vs_hdr_indexed_shadow", Some(&self.scene_layout)),
             (
-                "vs_hdr_indexed_shadow_far",
+                ["vs_hdr_indexed_shadow", "vs_hdr_indexed_shadow_basis"],
+                Some(&self.scene_layout),
+            ),
+            (
+                [
+                    "vs_hdr_indexed_shadow_far",
+                    "vs_hdr_indexed_shadow_far_basis",
+                ],
                 lighting
                     .uses_cascaded_shadows()
                     .then_some(&self.scene_layout),
             ),
             (
-                "vs_hdr_indexed_local_shadow",
+                [
+                    "vs_hdr_indexed_local_shadow",
+                    "vs_hdr_indexed_local_shadow_basis",
+                ],
                 indexed.local.as_ref().map(|local| &local.layout),
             ),
         ];
-        let buffers = &INDEXED_MATERIAL_BUFFERS;
-        for (slot, (entry, layout)) in indexed.shadows.iter_mut().zip(shadow_entries) {
-            if let Some(layout) = layout
-                && slot.is_none()
+        for variant in 0..=usize::from(uses_basis) {
+            let buffers = material_buffers(variant != 0);
+            for (slot, (entries, layout)) in indexed.shadows[variant].iter_mut().zip(shadow_entries)
             {
-                *slot = Some(gpu_errors(
-                    device,
-                    "creating indexed HDR shadow pipelines",
-                    || {
-                        ["fs_hdr_shadow", "fs_hdr_indexed_shadow_mask"].map(|fragment| {
-                            geometry_pipeline(
-                                device,
-                                shader,
-                                &[Some(layout), None, None, Some(material_layout)],
-                                (entry, buffers),
-                                Some((fragment, None)),
-                                Some(AlphaMode::Opaque),
-                                1,
-                            )
-                        })
-                    },
-                )?);
+                if let Some(layout) = layout
+                    && slot.is_none()
+                {
+                    *slot = Some(gpu_errors(
+                        device,
+                        "creating indexed HDR shadow pipelines",
+                        || {
+                            ["fs_hdr_shadow", "fs_hdr_indexed_shadow_mask"].map(|fragment| {
+                                geometry_pipeline(
+                                    device,
+                                    shader,
+                                    &[Some(layout), None, None, Some(material_layout)],
+                                    (entries[variant], buffers),
+                                    Some((fragment, None)),
+                                    Some(AlphaMode::Opaque),
+                                    1,
+                                )
+                            })
+                        },
+                    )?);
+                }
             }
         }
 
@@ -200,18 +227,24 @@ impl Lighting {
             None
         };
         let indirect = storage.is_some();
-        let camera_pipelines = &mut indexed.cameras[usize::from(indirect)];
+        let camera_pipelines = &mut indexed.cameras[camera_variant(camera)];
         let (scene, entries, buffers) = if indirect {
             (
                 &indexed.indirect.as_ref().unwrap().layout,
                 ["vs_hdr_indexed_indirect", "vs_hdr_indexed_indirect_mask"],
-                &buffers[..1],
+                &INDEXED_MATERIAL_BUFFERS[..1],
+            )
+        } else if camera.has_basis() {
+            (
+                &self.scene_layout,
+                ["vs_hdr_indexed_material_basis", "vs_hdr_indexed_mask_basis"],
+                &INDEXED_BASIS_BUFFERS[..],
             )
         } else {
             (
                 &self.scene_layout,
                 ["vs_hdr_indexed_material", "vs_hdr_indexed_mask"],
-                &buffers[..],
+                &INDEXED_MATERIAL_BUFFERS[..],
             )
         };
         let create = |scene, vertex, fragment, shade, surface, samples| {
@@ -225,10 +258,10 @@ impl Lighting {
                 samples,
             )
         };
-        if ao && camera_pipelines.surface.is_none() {
+        if uses_surface && camera_pipelines.surface.is_none() {
             camera_pipelines.surface = Some(gpu_errors(
                 device,
-                "creating indexed HDR AO fill pipelines",
+                "creating indexed HDR surface fill pipelines",
                 || entries.map(|vertex| create(scene, vertex, "fs_hdr_surface", None, None, 1)),
             )?);
         }
@@ -240,6 +273,11 @@ impl Lighting {
                 [
                     "vs_hdr_indexed_indirect_radiance",
                     "vs_hdr_indexed_indirect_radiance_mask",
+                ]
+            } else if camera.has_basis() {
+                [
+                    "vs_hdr_indexed_radiance_basis",
+                    "vs_hdr_indexed_radiance_mask_basis",
                 ]
             } else {
                 ["vs_hdr_indexed_radiance", "vs_hdr_indexed_radiance_mask"]
@@ -334,12 +372,16 @@ impl Lighting {
         let Some(blend) = &geometry.blend else { return };
         geometry.bind_mesh(pass);
         pass.set_pipeline(
-            self.indexed.blends[usize::from(ao)][blend_index(mode)]
-                .as_ref()
-                .unwrap(),
+            self.indexed.blends[usize::from(blend.basis.is_some())][usize::from(ao)]
+                [blend_index(mode)]
+            .as_ref()
+            .unwrap(),
         );
         pass.set_bind_group(0, &self.scene_group, &[]);
         pass.set_vertex_buffer(1, blend.instances.slice(..));
+        if let Some(basis) = blend.basis {
+            pass.set_vertex_buffer(2, basis.slice(..));
+        }
         let mut active = None;
         for run in blend.runs {
             let draw = draws[run.draw_index];
@@ -354,6 +396,19 @@ impl Lighting {
 
 fn blend_index(mode: IndexedTransparency) -> usize {
     usize::from(mode == IndexedTransparency::Weighted)
+}
+
+fn material_buffers(basis: bool) -> &'static [wgpu::VertexBufferLayout<'static>] {
+    if basis {
+        &INDEXED_BASIS_BUFFERS
+    } else {
+        &INDEXED_MATERIAL_BUFFERS
+    }
+}
+
+fn camera_variant(camera: IndexedCamera<'_>) -> usize {
+    usize::from(matches!(camera, IndexedCamera::Indirect { .. }))
+        + 2 * usize::from(camera.has_basis())
 }
 
 impl IndexedLighting {
@@ -383,8 +438,7 @@ impl IndexedLighting {
             return;
         }
         geometry.bind_mesh(pass);
-        let indirect = matches!(instances, IndexedCamera::Indirect { .. });
-        let camera = &self.cameras[usize::from(indirect)];
+        let camera = &self.cameras[camera_variant(instances)];
         let radiance = matches!(
             stage,
             MaterialPass::Shade {
@@ -396,12 +450,13 @@ impl IndexedLighting {
         if radiance {
             pass.set_bind_group(0, &camera.radiance_scene.as_ref().unwrap().group, &[]);
         }
+        let shadows = &self.shadows[usize::from(instances.has_basis())];
         let pipelines = match stage {
-            MaterialPass::Shadow { far } => &self.shadows[usize::from(far)],
+            MaterialPass::Shadow { far } => &shadows[usize::from(far)],
             MaterialPass::LocalShadow { face, .. } => {
                 let local = self.local.as_ref().unwrap();
                 pass.set_bind_group(0, &local.group, &[face * local.stride]);
-                &self.shadows[2]
+                &shadows[2]
             }
             MaterialPass::Surface => &camera.surface,
             MaterialPass::Shade { ao, .. } => &shades.shades[ao.index()],
@@ -411,8 +466,13 @@ impl IndexedLighting {
                 pass.set_bind_group(0, &self.indirect.as_ref().unwrap().group, &[]);
             }
             IndexedCamera::Indirect { .. } => {}
-            IndexedCamera::Direct { instances, .. } => {
+            IndexedCamera::Direct {
+                instances, basis, ..
+            } => {
                 pass.set_vertex_buffer(1, instances.slice(..));
+                if let Some(basis) = basis {
+                    pass.set_vertex_buffer(2, basis.slice(..));
+                }
             }
             IndexedCamera::Empty => unreachable!("checked empty indexed geometry"),
         }

@@ -13,6 +13,8 @@ use super::{
 const MAX_TEXTURES: usize = 16;
 const DECODED_BYTES_TARGET: u64 = 64 * 1024 * 1024;
 
+mod prewarm;
+
 enum PreparedSource<'a> {
     Cooked(PreparedTexture),
     Borrowed(TextureUpload<'a>),
@@ -45,6 +47,7 @@ impl<'a> PreparedTextureBatch<'a> {
                     TextureSource::Environment(map) => {
                         PreparedSource::Borrowed(TextureSource::environment_upload(map))
                     }
+                    TextureSource::Generated(upload) => PreparedSource::Borrowed(*upload),
                     TextureSource::Cooked(id, texture) => PreparedSource::Cooked(
                         PreparedTexture::from_mip(texture, first_level(id), force_rgba8, &supports)
                             .with_context(|| format!("prepare cooked texture {id}"))?,
@@ -73,7 +76,13 @@ impl SceneTextureCache {
         upload: impl FnMut(&[TextureSource<'a>]) -> Result<Vec<TextureHandle>>,
     ) -> Result<()> {
         let (assets, white) = project_texture_requests(project);
-        self.prepare_batched(project, assets, white, upload)
+        let atlas_only = prewarm::atlas_only(project);
+        self.prepare_batched(
+            project,
+            assets.filter(|id| !atlas_only.contains(id)),
+            white,
+            upload,
+        )
     }
 
     pub(crate) fn prepare_batched<'a>(
@@ -144,6 +153,7 @@ fn estimated_decoded_bytes(source: TextureSource<'_>) -> u64 {
     match source {
         TextureSource::White => 4,
         TextureSource::Environment(map) => map.mips().iter().map(|mip| mip.len() as u64).sum(),
+        TextureSource::Generated(upload) => upload.mips.iter().map(|mip| mip.len() as u64).sum(),
         TextureSource::Cooked(_, texture) => {
             let [width, height] = texture.dimensions();
             // Even a one-dimensional mip chain fits within twice the base RGBA8 allocation.

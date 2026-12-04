@@ -14,7 +14,8 @@ use crate::{
     gpu_errors,
     render::{radiance_3d::VERTEX_STRIDE, temporal_pose_capacity},
     visibility::{
-        INDEXED_MATERIAL_BUFFERS, IndexedCamera, IndexedGeometry, IndexedShadeSubmission,
+        INDEXED_BASIS_BUFFERS, INDEXED_MATERIAL_BUFFERS, IndexedCamera, IndexedGeometry,
+        IndexedShadeSubmission,
     },
 };
 
@@ -58,7 +59,7 @@ pub(super) struct IndexedMotion {
     poses: wgpu::Buffer,
     previous_clip: wgpu::Buffer,
     flat_vertices: Option<wgpu::Buffer>,
-    cameras: [Option<Camera>; 4],
+    cameras: [Option<Camera>; 6],
 }
 
 struct Camera {
@@ -97,7 +98,14 @@ impl Lighting {
             self.indexed_motion = Some(gpu_errors(
                 device,
                 "creating indexed HDR motion resources",
-                || IndexedMotion::new(device, capacity, self.ray_shadows.is_some()),
+                || {
+                    IndexedMotion::new(
+                        device,
+                        capacity,
+                        self.ray_shadows.is_some(),
+                        self.material_decals.is_some(),
+                    )
+                },
             )?);
         }
         let motion = self.indexed_motion.as_mut().unwrap();
@@ -125,8 +133,9 @@ impl Lighting {
         }
 
         let indirect = storage.is_some();
+        let basis = matches!(input.camera, IndexedCamera::Direct { basis: Some(_), .. });
         let radiance = input.radiance.is_some();
-        let camera = &mut motion.cameras[camera_index(indirect, radiance)];
+        let camera = &mut motion.cameras[camera_index(indirect, radiance, basis)];
         if camera.is_none() {
             *camera = Some(gpu_errors(
                 device,
@@ -156,25 +165,37 @@ impl Lighting {
         }
         let ao = usize::from(input.ao);
         let surface = input.ao.then(|| &self.surface.as_ref().unwrap().layout);
-        let vertices = match (indirect, radiance) {
-            (true, false) => [
+        let vertices = match (indirect, radiance, basis) {
+            (_, false, true) => [
+                "vs_hdr_indexed_motion_basis",
+                "vs_hdr_indexed_motion_basis_mask",
+            ],
+            (_, true, true) => [
+                "vs_hdr_indexed_motion_basis_radiance",
+                "vs_hdr_indexed_motion_basis_radiance_mask",
+            ],
+            (true, false, false) => [
                 "vs_hdr_indexed_motion_indirect",
                 "vs_hdr_indexed_motion_indirect_mask",
             ],
-            (false, false) => [
+            (false, false, false) => [
                 "vs_hdr_indexed_motion_direct",
                 "vs_hdr_indexed_motion_direct_mask",
             ],
-            (true, true) => [
+            (true, true, false) => [
                 "vs_hdr_indexed_motion_indirect_radiance",
                 "vs_hdr_indexed_motion_indirect_radiance_mask",
             ],
-            (false, true) => [
+            (false, true, false) => [
                 "vs_hdr_indexed_motion_direct_radiance",
                 "vs_hdr_indexed_motion_direct_radiance_mask",
             ],
         };
-        let buffers = &INDEXED_MATERIAL_BUFFERS[..if indirect { 1 } else { 2 }];
+        let buffers = if basis {
+            &INDEXED_BASIS_BUFFERS[..]
+        } else {
+            &INDEXED_MATERIAL_BUFFERS[..if indirect { 1 } else { 2 }]
+        };
         let create = |vertex, fragment| {
             geometry_pipeline_targets(
                 device,
@@ -319,11 +340,12 @@ impl Lighting {
         explicit_flat: bool,
     ) {
         let indirect = matches!(camera, IndexedCamera::Indirect { .. });
+        let basis = matches!(camera, IndexedCamera::Direct { basis: Some(_), .. });
         let motion = self
             .indexed_motion
             .as_ref()
             .expect("prepared mixed HDR motion");
-        let camera = motion.cameras[camera_index(indirect, radiance.is_some())]
+        let camera = motion.cameras[camera_index(indirect, radiance.is_some(), basis)]
             .as_ref()
             .unwrap();
         let pipeline = camera.flat_shades[usize::from(explicit_flat)][usize::from(ao)]
@@ -370,24 +392,29 @@ impl Lighting {
         (previous_slot, radiance): (usize, bool),
         mut submission: Option<&mut IndexedShadeSubmission>,
     ) {
-        let indirect = match geometry.camera {
+        let (indirect, basis) = match geometry.camera {
             IndexedCamera::Empty => {
                 if let Some(submission) = submission {
                     submission.record_empty_camera(draws);
                 }
                 return;
             }
-            IndexedCamera::Direct { instances, .. } => {
+            IndexedCamera::Direct {
+                instances, basis, ..
+            } => {
                 pass.set_vertex_buffer(1, instances.slice(..));
-                false
+                if let Some(basis) = basis {
+                    pass.set_vertex_buffer(2, basis.slice(..));
+                }
+                (false, basis.is_some())
             }
-            IndexedCamera::Indirect { .. } => true,
+            IndexedCamera::Indirect { .. } => (true, false),
         };
         let motion = self
             .indexed_motion
             .as_ref()
             .expect("prepared indexed HDR motion");
-        let camera = motion.cameras[camera_index(indirect, radiance)]
+        let camera = motion.cameras[camera_index(indirect, radiance, basis)]
             .as_ref()
             .unwrap();
         let pipelines = camera.shades[usize::from(ao)].as_ref().unwrap();
@@ -426,12 +453,12 @@ impl Lighting {
 }
 
 impl IndexedMotion {
-    fn new(device: &wgpu::Device, capacity: u64, ray_shadows: bool) -> Self {
+    fn new(device: &wgpu::Device, capacity: u64, ray_shadows: bool, material_decals: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Indexed HDR motion shader"),
             source: wgpu::ShaderSource::Wgsl(
                 [
-                    super::lighting_source(ray_shadows).as_ref(),
+                    super::lighting_source(ray_shadows, material_decals).as_ref(),
                     INDEXED_HDR_WGSL,
                     concat!(
                         include_str!("../../shaders/viewport/reprojection.wgsl"),
@@ -537,8 +564,12 @@ impl Camera {
     }
 }
 
-fn camera_index(indirect: bool, radiance: bool) -> usize {
-    usize::from(indirect) + 2 * usize::from(radiance)
+fn camera_index(indirect: bool, radiance: bool, basis: bool) -> usize {
+    if basis {
+        4 + usize::from(radiance)
+    } else {
+        usize::from(indirect) + 2 * usize::from(radiance)
+    }
 }
 
 fn buffer_binding(

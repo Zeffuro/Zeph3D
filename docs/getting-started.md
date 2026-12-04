@@ -15,7 +15,7 @@ Use **+ New scene** in the **Scenes** panel to add another scene. **Scene → Sc
 
 ## Try the Showcase
 
-Choose **Open project** and open the `projects/showcase` folder or its `project.json` in the source checkout. In an open project, use **File → Open Project…**. Search the **Scenes** panel for a scene to try.
+Choose **Open project** and open the `projects/showcase` folder or its `project.zephproject` file in the source checkout. In an open project, use **File → Open Project…**. Search the **Scenes** panel for a scene to try.
 
 New projects use `project.zephproject` for project settings and an index of the JSON scene files under `scenes/`. Open the project folder or drop its `.zephproject` file onto the editor.
 

@@ -150,6 +150,7 @@ pub(crate) struct Inputs<'a> {
     pub color: &'a wgpu::Texture,
     pub depth: &'a wgpu::TextureView,
     pub motion: &'a wgpu::TextureView,
+    pub decal_response: Option<&'a wgpu::Texture>,
     pub camera: &'a Camera,
     pub exposure_ev: f32,
 }

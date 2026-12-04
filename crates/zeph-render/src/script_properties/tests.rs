@@ -4,6 +4,44 @@ use super::*;
 use crate::components::{ComponentSet, LUAU_SCRIPT_ID, WASM_SCRIPT_ID};
 
 #[test]
+fn script_prefab_property_schemas_keep_project_keys_distinct_from_asset_and_entity_ids()
+-> Result<()> {
+    let declaration = r#"@property {"name":"pickup","type":"prefab","default":null}"#;
+    let schema = ScriptProperties::parse(&format!("--{declaration}"))?;
+    let rust = ScriptProperties::parse_rust(&format!("//{declaration}"))?;
+    assert_eq!(schema, ScriptProperties::decode_rust(&rust.encode_rust()?)?);
+    let field = &schema.fields()[0];
+    assert_eq!(field.kind, ScriptPropertyKind::Prefab);
+    assert_eq!(
+        field.default,
+        ComponentValue::Script(ScriptValue::Prefab(None))
+    );
+    assert!(!field.runtime_writable());
+    let value = json!({"type":"prefab","value":"health-pickup"});
+    let decoded = decode_value(&value)?;
+    assert_eq!(
+        decoded,
+        ComponentValue::Script(ScriptValue::Prefab(Some("health-pickup".into())))
+    );
+    assert!(field.accepts(&decoded));
+    assert!(
+        !field.accepts(&ComponentValue::Script(ScriptValue::Entity(Some(
+            "health-pickup".into()
+        ))))
+    );
+    for invalid in [
+        json!({"type":"prefab","value":"prefab/pickup"}),
+        json!({"type":"prefab"}),
+        json!({"type":"prefab","value":""}),
+    ] {
+        assert!(decode_value(&invalid).is_err(), "{invalid}");
+    }
+    let nonnull = declaration.replace("null", "\"health-pickup\"");
+    assert!(ScriptProperties::parse(&format!("--{nonnull}")).is_err());
+    Ok(())
+}
+
+#[test]
 fn property_help_uses_adjacent_documentation_and_survives_plugin_packaging() -> Result<()> {
     let declarations = r#"/// Speed across the floor.
 //@property {"name":"speed","default":1}

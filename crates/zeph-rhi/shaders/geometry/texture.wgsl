@@ -22,15 +22,19 @@ fn vs_main(
 
 @fragment
 fn fs_main(vertex: RasterVertex) -> @location(0) vec4<f32> {
-    let dx = dpdx(vertex.uv);
-    let dy = dpdy(vertex.uv);
-    if vertex.outline.z == -2.0 {
-        if !sprite_outline(albedo_texture, albedo_sampler, vertex.uv, vertex.bounds, vertex.outline.x, vertex.outline.y != 0.0, dx, dy) {
+    return sprite_opaque(vertex.color, vertex.uv, vertex.outline, vertex.bounds);
+}
+
+fn sprite_opaque(tint: vec4f, uv: vec2f, outline: vec3f, bounds: vec4f) -> vec4f {
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    if outline.z == -2.0 {
+        if !sprite_outline(albedo_texture, albedo_sampler, uv, bounds, outline.x, outline.y != 0.0, dx, dy) {
             discard;
         }
-        return vertex.color;
+        return tint;
     }
-    let color = vertex.color * textureSampleGrad(albedo_texture, albedo_sampler, vertex.uv, dx, dy);
+    let color = tint * textureSampleGrad(albedo_texture, albedo_sampler, uv, dx, dy);
     if color.a < 0.5 {
         discard;
     }

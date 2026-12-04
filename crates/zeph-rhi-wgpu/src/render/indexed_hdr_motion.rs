@@ -10,21 +10,40 @@ impl RenderDevice {
         &self,
         frame: Frame<'_>,
         explicit_flat: bool,
+        has_prior_basis: bool,
     ) -> bool {
         let Some(lighting) = frame.lighting else {
             return false;
         };
         let limits = self.device.limits();
         let indirect = self.uses_visibility_compute(frame);
-        self.indexed_pose_motion_supported(frame, explicit_flat)
+        let basis = frame
+            .visibility
+            .and_then(|batch| batch.resident_instances())
+            .is_some_and(|resident| !resident.bases().is_empty());
+        self.indexed_pose_motion_supported(frame, explicit_flat || has_prior_basis)
             && limits.max_bindings_per_bind_group >= 10
             && limits.max_bind_groups >= 4
             && limits.max_uniform_buffers_per_shader_stage >= 3
             && limits.max_sampled_textures_per_shader_stage >= 9 + u32::from(lighting.uses_ao())
             && limits.max_samplers_per_shader_stage >= 6
             && limits.max_inter_stage_shader_variables >= 14
-            && limits.max_vertex_attributes >= if indirect { 9 } else { 11 }
-            && limits.max_vertex_buffers >= if indirect && !explicit_flat { 1 } else { 2 }
+            && limits.max_vertex_attributes
+                >= if basis {
+                    14
+                } else if indirect {
+                    9
+                } else {
+                    11
+                }
+            && limits.max_vertex_buffers
+                >= if basis {
+                    3
+                } else if indirect && !explicit_flat {
+                    1
+                } else {
+                    2
+                }
     }
 
     pub(crate) fn prepare_temporal_indexed_hdr_motion(
@@ -34,6 +53,7 @@ impl RenderDevice {
         depths: [&wgpu::TextureView; 2],
         explicit_flat: bool,
         visualize_motion: bool,
+        prior_bases: usize,
     ) -> Result<()> {
         let camera = self
             .visibility
@@ -59,7 +79,7 @@ impl RenderDevice {
                 radiance,
                 settings,
                 depths,
-                candidates: frame.visibility.unwrap().instance_count(),
+                candidates: frame.visibility.unwrap().instance_count() + 3 * prior_bases,
                 ao: scene.uses_ao(),
                 has_solid: frame.draws.iter().copied().any(Draw::is_solid_hdr_material),
                 has_flat: !scene.vertices.is_empty(),

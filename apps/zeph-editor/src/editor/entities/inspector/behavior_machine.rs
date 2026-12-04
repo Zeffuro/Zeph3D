@@ -107,6 +107,10 @@ impl Inspector {
                 "variable",
                 "transition",
                 "condition",
+                "integer less than",
+                "integer at most",
+                "integer at least",
+                "integer greater than",
                 "sensor",
                 "timer",
                 "input",
@@ -143,7 +147,9 @@ impl Inspector {
                 selection.authored,
                 &values,
                 input,
-                selection.authored.visual_resolver()(selection.active).is_some(),
+                selection.authored.visual_resolver()(selection.active).is_some()
+                    || components.pointer_area().is_some(),
+                components.world_selection_order().is_some(),
             );
             ui.add_enabled_ui(!previewing, |ui| {
                 if let Some(project) = project {
@@ -154,7 +160,7 @@ impl Inspector {
                 }
                 let draft = self.draft.as_mut()?;
                 if let Some(change) = draft.controls(ui, &options, motor) {
-                    return Some(inline_edit(selection, change));
+                    return Some(inline_edit(selection, Some(change)));
                 }
                 self.shared
                     .share_inline(ui, selection, project?, !draft.changed())
@@ -200,7 +206,7 @@ fn validate_on_actor(
         motion::MOTOR_3D_REQUIREMENTS
     );
     ensure!(
-        motor.is_some_and(motion::Motor::supports_player_input) || !graph.uses_player_input(),
+        motor.is_some() || !graph.uses_player_input(),
         "{}",
         motion::PLAYER_INPUT_REQUIREMENTS
     );
@@ -274,7 +280,7 @@ impl Draft {
         ui: &mut egui::Ui,
         options: &Options<'_>,
         motor: Option<motion::Motor>,
-    ) -> Option<Option<BehaviorStateMachine>> {
+    ) -> Option<BehaviorStateMachine> {
         let changed = self.changed();
         let definition = changed.then(|| -> Result<_> {
             let graph = self.definition(options.input)?;
@@ -292,15 +298,11 @@ impl Draft {
                 let revert = ui
                     .add_enabled(changed, egui::Button::new("Revert behavior changes"))
                     .clicked();
-                let remove = ui.small_button("Remove Gameplay State Machine").clicked();
-                (apply, revert, remove)
+                (apply, revert)
             })
             .inner;
-        if buttons.2 {
-            return Some(None);
-        }
         if buttons.0 {
-            return definition.and_then(Result::ok).map(Some);
+            return definition.and_then(Result::ok);
         }
         if buttons.1 {
             *self = Self::new(self.source.clone());
@@ -332,10 +334,7 @@ impl Draft {
             Some(motion::Motor::CharacterController) => self.graph.uses_motor_3d(),
             _ => false,
         };
-        if motor.is_some_and(motion::Motor::supports_player_input)
-            && !takes_motor_input
-            && !self.graph.uses_player_input()
-        {
+        if motor.is_some() && !takes_motor_input && !self.graph.uses_player_input() {
             ui.weak("This actor keeps its usual movement until the graph has a Player input or motor movement state. Then Hold stops planar movement.");
         }
         let show_motor_actions =
@@ -423,7 +422,7 @@ impl Draft {
         for (index, edge) in self.graph.transitions.iter_mut().enumerate() {
             let from = state_name(&edge.from, &self.graph.states, &self.names);
             let to = state_name(&edge.to, &self.graph.states, &self.names);
-            egui::CollapsingHeader::new(format!("{from} to {to}"))
+            let response = egui::CollapsingHeader::new(format!("{from} to {to}"))
                 .id_salt(("behavior-transition", index))
                 .default_open(index == 0)
                 .show(ui, |ui| {
@@ -448,6 +447,9 @@ impl Draft {
                         }
                     });
                 });
+            if let Some(summary) = conditions::summary(edge) {
+                response.header_response.on_hover_text(summary);
+            }
         }
         match edit {
             Some((from, Some(to))) => self.graph.transitions.swap(from, to),

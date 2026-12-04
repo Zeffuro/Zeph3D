@@ -1,0 +1,7 @@
+{
+  "id": "normals",
+  "title": "Cooked Mesh World Normals",
+  "background": [0.013, 0.019, 0.037],
+  "style": "world_normals",
+  "geometry": { "type": "mesh", "asset": "mesh/beacon", "spin_radians_per_second": 0.61 }
+}

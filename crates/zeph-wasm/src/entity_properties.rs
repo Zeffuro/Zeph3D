@@ -10,6 +10,7 @@ use super::{
 };
 
 pub(super) const NAMESPACE: &str = "zeph_entity_properties_v1";
+pub(super) const WRITE_IMPORT: &str = "write";
 
 const BOOL: u32 = 1;
 const NUMBER: u32 = 2;
@@ -18,6 +19,7 @@ const INTEGER: u32 = 4;
 const STRING: u32 = 5;
 const ENTITY: u32 = 6;
 const ASSET: u32 = 7;
+const PREFAB: u32 = 8;
 pub(super) const MAX_ID_BYTES: u32 = 64;
 
 #[derive(Default)]
@@ -33,7 +35,7 @@ enum Address {
 
 pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
     linker.func_wrap(NAMESPACE, "read", read)?;
-    linker.func_wrap(NAMESPACE, "write", write)?;
+    linker.func_wrap(NAMESPACE, WRITE_IMPORT, write)?;
     Ok(())
 }
 
@@ -80,6 +82,7 @@ fn read(
         ValueRef::String(value) => (STRING, text_words(Some(value))),
         ValueRef::Entity(value) => (ENTITY, text_words(value)),
         ValueRef::Asset(value) => (ASSET, text_words(value)),
+        ValueRef::Prefab(value) => (PREFAB, text_words(value)),
     };
     write_output(&mut caller, output, words)?;
     Ok(tag)

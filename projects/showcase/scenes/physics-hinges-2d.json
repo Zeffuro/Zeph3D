@@ -1,0 +1,19 @@
+{
+  "id": "physics-hinges-2d",
+  "title": "2D Double Pendulum",
+  "background": [0.010, 0.020, 0.036],
+  "geometry": {
+    "type": "physics_2d",
+    "gravity": [0, -9.81],
+    "bodies": [
+      { "kind": "static", "position": [0, -2.35], "collider": { "type": "box", "half_extents": [3.15, 0.15] }, "color": [0.17, 0.27, 0.39] },
+      { "kind": "static", "position": [-1.7, -0.3], "collider": { "type": "box", "half_extents": [0.20, 1.90] }, "color": [0.24, 0.37, 0.50] },
+      { "position": [-0.8, 1.6], "collider": { "type": "box", "half_extents": [0.9, 0.17] }, "color": [0.90, 0.41, 0.14] },
+      { "position": [0.75, 1.6], "collider": { "type": "box", "half_extents": [0.65, 0.14] }, "color": [0.11, 0.67, 0.62] }
+    ],
+    "joints": [
+      { "bodies": [1, 2], "local_anchors": [[0, 1.9, 0], [-0.9, 0, 0]] },
+      { "bodies": [2, 3], "local_anchors": [[0.9, 0, 0], [-0.65, 0, 0]] }
+    ]
+  }
+}

@@ -125,12 +125,19 @@ pub(super) fn property_row<T>(
     ui.push_id(title, |ui| {
         if wide {
             ui.horizontal_top(|ui| {
+                let width = (ui.available_width() * 0.42).clamp(112.0, 170.0);
+                let height = ui.spacing().interact_size.y;
                 let label = ui
-                    .add_sized(
-                        [108.0, ui.spacing().interact_size.y],
-                        egui::Label::new(title).truncate(),
+                    .allocate_ui_with_layout(
+                        egui::vec2(width, height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_width(width);
+                            ui.set_min_height(height);
+                            ui.add(egui::Label::new(title).truncate())
+                        },
                     )
-                    .on_hover_text(title);
+                    .inner;
                 ui.vertical(|ui| contents(ui, label.id)).inner
             })
             .inner
@@ -172,6 +179,7 @@ impl Editor {
 
     pub(super) fn inspector_header(&mut self, ui: &mut egui::Ui) {
         if self.play.active() {
+            self.prepare_play_hierarchy();
             self.play_inspector_header(ui);
             return;
         }
@@ -209,7 +217,13 @@ impl Editor {
 
     pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
         self.prepare_play_hierarchy();
+        if self.inspecting_spawned_entity() {
+            return;
+        }
         ui.visuals_mut().indent_has_left_vline = false;
+        if !self.play.active() && self.inspecting_player() {
+            self.character_controller_inspector(ui);
+        }
         let mode = self.inspector_mode();
         let project = self.session.project();
         let (definition, hierarchy, renderer) = match self.play.session.as_mut() {
@@ -271,7 +285,7 @@ impl Editor {
             }
             self.update_inspector(edit);
             if self.entities.selected().is_some() {
-                if self.inspecting_player() {
+                if self.play.active() && self.inspecting_player() {
                     self.character_controller_inspector(ui);
                 }
                 self.placed_camera_inspector(ui);

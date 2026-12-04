@@ -152,20 +152,41 @@ impl Schedule {
         world: &mut World,
         resources: &mut Resources,
     ) -> Result<FrameTiming, ScheduleError> {
+        self.advance_with_fixed_commit(elapsed, world, resources, |_, _, _| Ok(()))
+    }
+
+    /// Apply structural changes after each completed fixed update, before the next tick or extraction.
+    pub fn advance_with_fixed_commit(
+        &mut self,
+        elapsed: Duration,
+        world: &mut World,
+        resources: &mut Resources,
+        mut commit: impl FnMut(&mut World, &mut Resources, SystemTime) -> Result<(), SystemError>,
+    ) -> Result<FrameTiming, ScheduleError> {
         zeph_profile::scope!("ECS schedule advance");
         if self.interrupted {
             return Err(ScheduleError::Interrupted);
         }
         self.interrupted = true;
-        let world = world.shared_access();
-        let resources = resources.share();
         let fixed_steps = self.clock.accumulate(elapsed);
         for _ in 0..fixed_steps {
             zeph_profile::scope!("ECS fixed update");
             let time = self.clock.step();
-            self.run_phase(Phase::FixedUpdate, &world, &resources, time)?;
+            self.run_phase(
+                Phase::FixedUpdate,
+                &world.shared_access(),
+                &resources.share(),
+                time,
+            )?;
+            commit(world, resources, time).map_err(|cause| ScheduleError::System {
+                phase: Phase::FixedUpdate,
+                name: "fixed commit".into(),
+                cause,
+            })?;
         }
         let frame = self.clock.frame_timing(fixed_steps, elapsed);
+        let world = world.shared_access();
+        let resources = resources.share();
         for phase in Phase::FRAME_PHASES {
             self.run_phase(phase, &world, &resources, frame.time)?;
         }

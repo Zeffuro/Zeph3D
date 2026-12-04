@@ -1,10 +1,15 @@
 use std::{
     cell::OnceCell,
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
 use serde_json::Value;
-use zeph_render::script_properties::{RUNTIME_COMPONENT_ID, ScriptProperties};
+use zeph_render::{
+    ANIMATION_COMPONENT_ID,
+    editing::{EditSession, animation_state_field},
+    script_properties::{RUNTIME_COMPONENT_ID, ScriptProperties},
+};
 
 use super::{
     Analysis, Language, ScriptDocument,
@@ -17,6 +22,15 @@ pub(in crate::editor::script_editor::language) struct Catalog {
     registered: OnceCell<Vec<Group>>,
     declarations: Option<(u64, Group)>,
     disk_refresh: Option<Instant>,
+    animation: AnimationCatalog,
+}
+
+#[derive(Default)]
+struct AnimationCatalog {
+    scope: Option<(u64, String, zeph_asset::AssetId)>,
+    state: OnceCell<Field>,
+    assigned: BTreeMap<String, Vec<Field>>,
+    all: Vec<Field>,
 }
 
 struct Group {
@@ -114,6 +128,35 @@ fn registered() -> Vec<Group> {
 }
 
 impl Language {
+    pub(in crate::editor::script_editor) fn set_animation_scope(
+        &mut self,
+        session: &EditSession,
+        scene: &str,
+        script: &zeph_asset::AssetId,
+    ) {
+        let catalog = &mut self.property_catalog.animation;
+        if catalog
+            .scope
+            .as_ref()
+            .is_some_and(|(revision, id, source)| {
+                (*revision, id.as_str(), source) == (session.revision(), scene, script)
+            })
+        {
+            return;
+        }
+        let fields = session.assigned_animation_fields(scene, script);
+        catalog.all = merge_fields(fields.values().flatten());
+        catalog.assigned = fields
+            .iter()
+            .map(|(name, fields)| (name.clone(), merge_fields(fields)))
+            .collect();
+        catalog.scope = Some((session.revision(), scene.to_owned(), script.clone()));
+        if self.property_reply.is_some() {
+            self.close_completions();
+        }
+        self.hover.clear();
+    }
+
     fn property_groups(&mut self, open: &ScriptDocument) -> impl Iterator<Item = &Group> {
         let now = Instant::now();
         if self.property_catalog.declarations.as_ref().map(|(r, _)| *r) != Some(self.revision)
@@ -179,7 +222,14 @@ impl Language {
             return false;
         };
         let prefix = &open.text[arg.range.start..caret];
-        let completions = candidates(self.property_groups(open), &arg, prefix);
+        let completions = if arg.referenced {
+            self.property_catalog.animation.candidates(&arg, prefix)
+        } else {
+            candidates(self.property_groups(open), &arg, prefix)
+        };
+        if arg.referenced && arg.component.is_none() && completions.is_empty() {
+            return false;
+        }
         self.close_completions();
         if !completions.is_empty() {
             self.completion_menu = true;
@@ -197,7 +247,15 @@ impl Language {
 
     pub(super) fn property_at(&mut self, open: &ScriptDocument, caret: usize) -> Option<&str> {
         let arg = argument(&open.text, caret, open.is_luau())?;
-        let id = &open.text[arg.range];
+        let id = &open.text[arg.range.clone()];
+        if arg.referenced {
+            let catalog = &self.property_catalog.animation;
+            return if arg.component.is_none() {
+                (id == ANIMATION_COMPONENT_ID).then_some("Animation State Machine")
+            } else {
+                Some(&catalog.fields(&arg).find(|field| field.id == id)?.detail)
+            };
+        }
         let group = self
             .property_groups(open)
             .find(|g| g.id == arg.component.unwrap_or(id))?;
@@ -216,6 +274,80 @@ impl Language {
     }
 }
 
+fn merge_fields<'a>(schemas: impl IntoIterator<Item = &'a Value>) -> Vec<Field> {
+    let mut fields = BTreeMap::<String, Field>::new();
+    for schema in schemas {
+        let Some(id) = schema["id"].as_str() else {
+            continue;
+        };
+        let field = Field::new(id, schema, schema["read"] == true, schema["write"] == true);
+        if let Some(known) = fields.get_mut(id) {
+            if !known.detail.contains(&field.detail) {
+                known.detail.push_str("\n\n");
+                known.detail.push_str(&field.detail);
+            }
+        } else {
+            fields.insert(id.to_owned(), field);
+        }
+    }
+    fields.into_values().collect()
+}
+
+impl AnimationCatalog {
+    fn fields(&self, arg: &Argument<'_>) -> impl Iterator<Item = &Field> {
+        let state = self.state.get_or_init(|| {
+            let state = animation_state_field();
+            Field::new(
+                state["id"].as_str().expect("state field ID"),
+                &state,
+                true,
+                false,
+            )
+        });
+        let inputs = match arg.assigned_field {
+            Some(field) => self.assigned.get(field).map_or(&[][..], Vec::as_slice),
+            None => &self.all,
+        };
+        std::iter::once(state).chain(inputs)
+    }
+
+    fn candidates(&self, arg: &Argument<'_>, prefix: &str) -> Vec<Completion> {
+        if arg.component.is_none() {
+            return candidate(
+                arg,
+                prefix,
+                ANIMATION_COMPONENT_ID,
+                "Animation State Machine",
+            )
+            .into_iter()
+            .collect();
+        }
+        self.fields(arg)
+            .filter(|field| field.available(arg))
+            .filter_map(|field| candidate(arg, prefix, &field.id, &field.detail))
+            .collect()
+    }
+}
+
+fn candidate(arg: &Argument<'_>, prefix: &str, id: &str, detail: &str) -> Option<Completion> {
+    if !id.starts_with(prefix) {
+        return None;
+    }
+    let bracket = arg
+        .dot
+        .filter(|_| id.contains('-') || super::lexical::reserved_word(id));
+    Some(Completion {
+        label: id.into(),
+        detail: Some(detail.into()),
+        text: if bracket.is_some() {
+            format!("[\"{id}\"]")
+        } else {
+            id.into()
+        },
+        range: bracket.unwrap_or(arg.range.start)..arg.range.end,
+    })
+}
+
 fn candidates<'a>(
     groups: impl Iterator<Item = &'a Group>,
     arg: &Argument<'_>,
@@ -223,19 +355,7 @@ fn candidates<'a>(
 ) -> Vec<Completion> {
     let mut items = Vec::new();
     let mut add = |id: &str, detail: &str| {
-        if id.starts_with(prefix) {
-            let bracket = arg.dot.filter(|_| super::lexical::reserved_word(id));
-            items.push(Completion {
-                label: id.into(),
-                detail: Some(detail.into()),
-                text: if bracket.is_some() {
-                    format!("[\"{id}\"]")
-                } else {
-                    id.into()
-                },
-                range: bracket.unwrap_or(arg.range.start)..arg.range.end,
-            });
-        }
+        items.extend(candidate(arg, prefix, id, detail));
     };
     for group in groups {
         if let Some(component) = arg.component {

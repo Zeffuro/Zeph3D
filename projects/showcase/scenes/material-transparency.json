@@ -1,0 +1,58 @@
+{
+  "id": "material-transparency",
+  "title": "Material Cutout and Transparency",
+  "background": [0.012, 0.018, 0.029],
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {
+        "id": "alpha-back-blue",
+        "name": "Blue grille backing",
+        "transform": { "translation": [-1.02, 0.83, 0.03], "scale": [0.66, 0.66, 0.66] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-blue-plate" }
+      },
+      {
+        "id": "alpha-front-grille",
+        "name": "Gold cutout grille",
+        "transform": { "translation": [-1.02, 0.83, 0.23], "scale": [0.615, 0.615, 0.615] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-gold-grille" }
+      },
+      {
+        "id": "alpha-front-cyan",
+        "name": "Near cyan glass",
+        "transform": { "translation": [1.15, 0.93, 0.32], "scale": [0.52, 0.52, 0.52] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-cyan-glass" }
+      },
+      {
+        "id": "alpha-rear-amber",
+        "name": "Far amber glass",
+        "transform": { "translation": [0.87, 0.72, 0.02], "scale": [0.59, 0.59, 0.59] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-amber-glass" }
+      },
+      {
+        "id": "alpha-rear-violet",
+        "name": "Violet glass behind the plate",
+        "transform": { "translation": [-1.04, -0.83, -0.02], "scale": [0.65, 0.65, 0.65] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-violet-glass" }
+      },
+      {
+        "id": "alpha-depth-occluder",
+        "name": "Opaque depth test plate",
+        "transform": { "translation": [-1.04, -0.84, 0.24], "scale": [0.225, 0.44, 0.36] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-dark-plate" }
+      },
+      {
+        "id": "alpha-front-lime",
+        "name": "Lime glass in front of the plate",
+        "transform": { "translation": [-0.82, -0.69, 0.39], "scale": [0.36, 0.24, 0.64] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-lime-glass" }
+      },
+      {
+        "id": "alpha-lit-panel",
+        "name": "Glass with a lit trace and normal map",
+        "transform": { "translation": [1.04, -0.83, 0.08], "scale": [0.64, 0.64, 0.64] },
+        "visual": { "type": "mesh", "asset": "mesh/alpha-plate", "material": "alpha-emissive-glass" }
+      }
+    ]
+  }
+}

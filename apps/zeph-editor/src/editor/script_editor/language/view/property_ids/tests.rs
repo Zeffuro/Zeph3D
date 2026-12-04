@@ -1,6 +1,80 @@
 use super::argument;
 
 #[test]
+fn animation_property_arguments_resolve_real_reference_calls_and_members() {
+    let component = zeph_render::ANIMATION_COMPONENT_ID;
+    for (source, marker, assigned, write, is_luau) in [
+        (
+            format!("entities.target:component(\"{component}\").state"),
+            "state",
+            Some("target"),
+            false,
+            true,
+        ),
+        (
+            format!("entities[\"target\"]:component('{component}')['move-speed'] = 1"),
+            "move-speed",
+            Some("target"),
+            true,
+            true,
+        ),
+        (
+            format!(
+                "local animator = entities.target:component(\"{component}\")\nanimator.armed = true"
+            ),
+            "armed",
+            Some("target"),
+            true,
+            true,
+        ),
+        (
+            format!(
+                "local animator = assert(entities.target:component(\"{component}\"))\nreturn animator.state"
+            ),
+            "state",
+            Some("target"),
+            false,
+            true,
+        ),
+        (
+            format!("entities::get(\"guard\")?.field(\"{component}\", \"armed\")?"),
+            "armed",
+            Some("guard"),
+            false,
+            false,
+        ),
+    ] {
+        let at = source.rfind(marker).unwrap() + marker.len();
+        let arg = argument(&source, at, is_luau).unwrap_or_else(|| panic!("{source}"));
+        assert_eq!(arg.component, Some(component));
+        assert_eq!(arg.assigned_field, assigned);
+        assert_eq!(&source[arg.range], marker);
+        assert_eq!(arg.write, write);
+        assert!(arg.referenced);
+    }
+
+    for (source, is_luau) in [
+        ("return target:component(\"zeph/anim", true),
+        ("return target.field(\"zeph/anim", false),
+    ] {
+        let arg = argument(source, source.len(), is_luau).unwrap();
+        assert_eq!(arg.component, None);
+        assert!(arg.referenced);
+    }
+    for source in [
+        format!("-- target:component(\"{component}\").armed"),
+        format!("local animator = target:component(\"{component}\")\nprint('animator.armed')"),
+        format!(
+            "local animator = target:component(\"{component}\")\nanimator = {}\nanimator.armed",
+            "{}"
+        ),
+    ] {
+        let at = source.rfind("armed").unwrap() + 2;
+        assert!(argument(&source, at, true).is_none(), "{source}");
+    }
+}
+
+#[test]
 fn property_id_arguments_follow_real_calls_and_keep_the_rest_of_the_literal() {
     let input = "local π = property(\n 'zeph/outline', \"width\")";
     let at = input.find("width").unwrap() + 2;

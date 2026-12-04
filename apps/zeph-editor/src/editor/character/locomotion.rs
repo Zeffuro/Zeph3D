@@ -5,7 +5,9 @@ use zeph_render::{
     CharacterSettings, Entity, EntityScene, EntityVisual, LocomotionSettings, Project,
 };
 
-use crate::editor::workbench_inspector::property_row;
+use crate::editor::{
+    animation::clip_picker as searchable_clips, workbench_inspector::property_row,
+};
 
 const JUMP_SUGGESTIONS: &[&str] = &["Jump_Start", "Jump"];
 const FALL_SUGGESTIONS: &[&str] = &["Fall_Loop", "Fall", "Jump_Loop"];
@@ -108,27 +110,11 @@ pub(super) fn show(
         ui.weak("Disable root motion in Scene Settings → Character to enable Locomotion.");
         return;
     }
-    ui.weak("Optional playback preset for in-place clips.");
-    if config.locomotion.is_none() {
-        ui.weak("For your own states, select the visual and choose Add Component → Animation State Machine.");
-    }
     let key = ui.make_persistent_id("locomotion-draft");
-    if let Some(locomotion) = &config.locomotion {
-        if let Some(visual) = scene
-            .entities
-            .iter()
-            .find(|entity| entity.id == locomotion.visual)
-        {
-            ui.weak(format!(
-                "For custom states, select {} in the Hierarchy and open Visual → Animation State Machine.",
-                visual.name
-            ));
-        }
-        if ui.button("Disable Locomotion").clicked() {
-            super::foot_placement::keep_binding(config);
-            config.locomotion = None;
-            return;
-        }
+    if config.locomotion.is_some() && ui.button("Disable Locomotion").clicked() {
+        super::foot_placement::keep_binding(config);
+        config.locomotion = None;
+        return;
     }
 
     let choices: Vec<_> = scene
@@ -200,6 +186,7 @@ pub(super) fn show(
         selected != before || idle_changed || walk_changed || jump_changed || fall_changed
     } else {
         ui.add_enabled(settings.is_some(), egui::Button::new("Enable Locomotion"))
+            .on_hover_text("Use Idle while stopped and Walk while moving.")
             .clicked()
     };
     if commit && let Some(settings) = settings {
@@ -245,45 +232,48 @@ fn clip_picker(
         ClipRole::Optional(suggestion) => (None, suggestion, "None"),
     };
     let optional = other.is_none();
-    property_row(ui, title, |ui, label| {
-        let selected = value
-            .as_deref()
-            .map_or(placeholder, |clip| clip_caption(clip, optional));
-        let response = egui::ComboBox::from_id_salt(label)
-            .selected_text(selected)
-            .width(ui.available_width())
-            .truncate()
-            .show_ui(ui, |ui| {
-                if optional && ui.selectable_label(value.is_none(), "None").clicked() {
-                    return value.take().is_some();
-                }
-                let ordered = suggestion.into_iter().chain(
-                    clips.iter().copied().filter(|&clip| Some(clip) != suggestion),
-                );
-                for clip in ordered {
-                    let already_selected = value.as_deref() == Some(clip);
-                    let used_by_other = other.as_deref().and_then(Option::as_deref) == Some(clip);
-                    let response = ui.selectable_label(already_selected, clip_caption(clip, optional));
-                    let response = if used_by_other {
-                        response.on_hover_text("This clip is assigned to the other role. Selecting it switches the assignments.")
-                    } else if Some(clip) == suggestion {
-                        response.on_hover_text("Suggested clip")
-                    } else {
-                        response
-                    };
-                    if response.clicked() && !already_selected {
-                        let previous = value.replace(clip.to_owned());
-                        if used_by_other && let Some(other) = other.as_deref_mut() {
-                            *other = previous;
-                        }
-                        return true;
-                    }
-                }
-                false
-            });
-        response.response.labelled_by(label);
-        response.inner.unwrap_or_default()
-    })
+    let selected = value
+        .as_deref()
+        .map_or(placeholder, |clip| clip_caption(clip, optional));
+    let assigned_elsewhere = other.as_deref().and_then(Option::as_deref);
+    let ordered = suggestion.into_iter().chain(
+        clips
+            .iter()
+            .copied()
+            .filter(|&clip| Some(clip) != suggestion),
+    );
+    let choices = optional
+        .then(|| searchable_clips::Choice::new(None, "None", value.is_none()))
+        .into_iter()
+        .chain(ordered.map(|clip| {
+            let mut choice = searchable_clips::Choice::new(
+                Some(clip),
+                clip_caption(clip, optional),
+                value.as_deref() == Some(clip),
+            );
+            choice.hover = if assigned_elsewhere == Some(clip) {
+                Some("This clip is assigned to the other role. Selecting it switches the assignments.")
+            } else if suggestion == Some(clip) {
+                Some("Suggested clip")
+            } else {
+                None
+            };
+            choice
+        }));
+    let Some(picked) = searchable_clips::show(ui, title, selected, choices) else {
+        return false;
+    };
+    if picked == value.as_deref() {
+        return false;
+    }
+    let previous = std::mem::replace(value, picked.map(str::to_owned));
+    if picked.is_some()
+        && picked == assigned_elsewhere
+        && let Some(other) = other.take()
+    {
+        *other = previous;
+    }
+    true
 }
 
 fn clip_caption(clip: &str, optional: bool) -> &str {

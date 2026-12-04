@@ -1,0 +1,21 @@
+{
+  "id": "hdr-world-sprites",
+  "title": "HDR World Sprites",
+  "background": [0.010, 0.017, 0.030],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": 0.6,
+    "bloom": { "threshold": 0.28, "intensity": 0.22 }
+  },
+  "geometry": {
+    "type": "hybrid",
+    "mesh": "mesh/beacon",
+    "texture": "texture/signal-ring",
+    "spin_radians_per_second": 0.38,
+    "sprites": [
+      { "position": [0.65, 0.18, 0.78], "size": [2.28, 2.28], "tint": [0.12, 0.82, 1.0, 0.68], "alpha_mode": "blend" },
+      { "position": [-1.12, -0.44, -0.52], "size": [2.58, 2.58], "tint": [1.0, 0.30, 0.10, 0.76], "alpha_mode": "blend" },
+      { "position": [1.18, 0.53, -0.48], "size": [1.60, 1.60], "tint": [0.59, 0.27, 1.0, 0.56], "alpha_mode": "blend" }
+    ]
+  }
+}

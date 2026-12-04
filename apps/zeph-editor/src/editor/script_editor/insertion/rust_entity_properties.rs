@@ -25,6 +25,7 @@ pub mod entity_properties {
         fn property_string(field: *const u8, len: usize, output: *mut u8, capacity: usize) -> u32;
         fn property_entity(field: *const u8, len: usize, output: *mut u8, capacity: usize) -> u32;
         fn property_asset(field: *const u8, len: usize, output: *mut u8, capacity: usize) -> u32;
+        fn property_prefab(field: *const u8, len: usize, output: *mut u8, capacity: usize) -> u32;
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,6 +84,7 @@ pub mod entity_properties {
         String(&'a str),
         Entity(Option<&'a str>),
         Asset(Option<&'a str>),
+        Prefab(Option<&'a str>),
     }
 
     pub fn get_text<'a>(component: &str, field: &str, output: &'a mut [u8]) -> Option<Text<'a>> {
@@ -100,6 +102,7 @@ pub mod entity_properties {
             5 => property_string,
             6 => property_entity,
             7 => property_asset,
+            8 => property_prefab,
             _ => return None,
         };
         let len = words[0] as usize;
@@ -128,6 +131,7 @@ pub mod entity_properties {
             5 => text.map(Text::String),
             6 => Some(Text::Entity(text)),
             7 => Some(Text::Asset(text)),
+            8 => Some(Text::Prefab(text)),
             _ => None,
         }
     }

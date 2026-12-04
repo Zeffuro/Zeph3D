@@ -118,7 +118,7 @@ fn button_controls(
     } else if signal_selected && inputs.named_action.is_some() {
         "Emit UI signal".to_owned()
     } else {
-        scene_action_label(intent, scene, &project.scenes).unwrap_or_else(|| intent_label(intent))
+        scene_action_label(intent, &project.scenes).unwrap_or_else(|| intent_label(intent))
     };
     let selected = if list_selected {
         picker::Selection::List
@@ -272,24 +272,21 @@ fn edit_action_name(
     }
 }
 
-fn scene_target_label(current: &Scene, target: &Scene) -> String {
-    if current.id == target.id {
-        "Restart scene".into()
-    } else {
-        format!("Start {} ({})", target.title, target.id)
-    }
+fn scene_target_label(target: &Scene) -> String {
+    format!("Start {} ({})", target.title, target.id)
 }
 
-fn scene_action_label(intent: &Intent, current: &Scene, scenes: &[Scene]) -> Option<String> {
+fn scene_action_label(intent: &Intent, scenes: &[Scene]) -> Option<String> {
     let Intent::HostAction { id } = intent else {
         return None;
     };
     match SceneUiAction::from_id(id.as_str())? {
         SceneUiAction::Quit => Some("Quit game".into()),
+        SceneUiAction::Restart => Some("Restart scene".into()),
         SceneUiAction::Start(target) => scenes
             .iter()
             .find(|scene| scene.id == target)
-            .map(|scene| scene_target_label(current, scene)),
+            .map(scene_target_label),
     }
 }
 

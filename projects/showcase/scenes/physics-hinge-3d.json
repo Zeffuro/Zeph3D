@@ -1,0 +1,18 @@
+{
+  "id": "physics-hinge-3d",
+  "title": "3D Hinged Platform",
+  "background": [0.010, 0.020, 0.036],
+  "projection": "isometric",
+  "geometry": {
+    "type": "physics_3d",
+    "gravity": [0, -9.81, 0],
+    "bodies": [
+      { "kind": "static", "position": [0, -1.7, 0], "collider": { "type": "box", "half_extents": [2.4, 0.15, 2.4] }, "color": [0.17, 0.27, 0.39] },
+      { "kind": "static", "position": [0, -0.125, 0], "collider": { "type": "box", "half_extents": [0.22, 1.425, 0.22] }, "color": [0.25, 0.40, 0.55] },
+      { "position": [0, 1.3, 0.95], "collider": { "type": "box", "half_extents": [0.8, 0.11, 0.82] }, "color": [0.91, 0.45, 0.15] }
+    ],
+    "joints": [
+      { "bodies": [1, 2], "local_anchors": [[0, 1.425, 0], [0, 0, -0.95]], "local_axes": [[1, 0, 0], [1, 0, 0]] }
+    ]
+  }
+}

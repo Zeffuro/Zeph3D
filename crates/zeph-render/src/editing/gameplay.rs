@@ -80,6 +80,16 @@ pub(super) fn set_value(
                 "Disconnect gameplay variable {name:?} from Box Trigger 3D {id:?} before removing it"
             );
         }
+        if let Some((id, _)) = entities.bone_triggers_3d().find(|(_, trigger)| {
+            trigger
+                .connections
+                .iter()
+                .any(|connection| connection.variable == name)
+        }) {
+            bail!(
+                "Disconnect gameplay variable {name:?} from Bone Trigger 3D {id:?} before removing it"
+            );
+        }
         if let Some(label) = definition.runtime_ui.as_ref().and_then(|ui| {
             ui.gameplay_labels
                 .iter()
@@ -115,18 +125,16 @@ pub(super) fn set_value(
         {
             bail!("Unbind gameplay variable {name:?} from progress bar {id} before removing it");
         }
-        if let Some((id, ..)) = definition
+        if let Some(binding) = definition
             .runtime_ui_bindings()
             .filter_map(|ui| project.runtime_ui(ui.document()))
             .flat_map(crate::runtime_ui::item_lists::bindings)
-            .find(|(_, items, selection)| {
-                items
-                    .iter()
-                    .chain(selection)
-                    .any(|variable| *variable == name)
-            })
+            .find(|binding| binding.variables().any(|variable| variable == name))
         {
-            bail!("Unbind gameplay variable {name:?} from item list {id} before removing it");
+            bail!(
+                "Unbind gameplay variable {name:?} from item list {} before removing it",
+                binding.widget
+            );
         }
         values.remove(&name);
     }

@@ -1,0 +1,8 @@
+{
+  "id": "runtime-ui-shaped-text",
+  "title": "Runtime UI Unicode Labels",
+  "background": [0.012, 0.021, 0.033],
+  "projection": "isometric",
+  "runtime_ui": { "document": "ui/unicode-labels", "font": "texture/shaped-ui-font", "shaped_font": true },
+  "geometry": { "type": "input_workshop" }
+}

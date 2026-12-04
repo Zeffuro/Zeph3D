@@ -242,10 +242,21 @@ impl Commands {
                 device.cmd_set_scissor(cmd, 0, &[area]);
             }
             if stream {
-                self.record_vertices(target, frame, |draw| !overlays || !draw.is_screen_overlay());
+                self.record_vertices(target, frame, |draw| {
+                    (!overlays || !draw.is_screen_overlay())
+                        && (indexed.is_none() || !draw.is_standard_world_blend())
+                });
             }
             if let Some(indexed) = indexed {
                 indexed.record_solid(device, cmd, descriptors);
+                if frame
+                    .stream_draws()
+                    .iter()
+                    .copied()
+                    .any(Draw::is_standard_world_blend)
+                {
+                    self.record_vertices(target, frame, Draw::is_standard_world_blend);
+                }
                 if oit.is_none() {
                     indexed.record_blend(device, cmd, descriptors);
                 }

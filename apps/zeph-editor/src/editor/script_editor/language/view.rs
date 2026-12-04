@@ -14,7 +14,7 @@ mod brackets;
 mod completion;
 mod definition;
 mod hover;
-mod lexical;
+pub(super) mod lexical;
 mod minimap;
 mod navigation;
 mod outline;
@@ -25,16 +25,27 @@ mod property_help;
 mod property_ids;
 mod rust_completion;
 mod rust_lexical;
+mod shader_diagnostics;
 mod wgsl;
 
 pub(super) use navigation::Navigation;
 pub(super) use outline::Outline;
 pub(super) use property_help::Catalog as PropertyCatalog;
+pub(super) use shader_diagnostics::ShaderDiagnostics;
 
 #[cfg(test)]
 mod tests;
 
 impl Language {
+    pub(in crate::editor::script_editor) fn valid_luau_rename_name(name: &str) -> bool {
+        let mut bytes = name.bytes();
+        bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !lexical::reserved_word(name)
+    }
+
     pub(in crate::editor::script_editor) fn prepare_rust_tools(
         &mut self,
         ctx: &egui::Context,
@@ -135,13 +146,23 @@ impl Language {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
         if super::super::files::Kind::of(&open.id) == super::super::files::Kind::Wgsl {
+            let delay = self.diagnostic_idle();
+            let revision = open.revision;
+            self.shader_diagnostics.poll(ui.ctx(), open, delay);
             let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _| {
-                let job = shader_layout(ui, text.as_str(), self.bracket_colors.unwrap_or(true));
+                let source = text.as_str();
+                let marks = self.shader_diagnostics.marks(revision, source);
+                let job = shader_layout(ui, source, marks, self.bracket_colors.unwrap_or(true));
                 ui.fonts_mut(|fonts| fonts.layout_job(job))
             };
             let output = source_field(ui, id, &mut open.text, &mut layouter, jump);
+            if jump.is_some() {
+                output.response.request_focus();
+                ui.ctx().request_repaint();
+            }
             if output.response.changed() {
                 self.invalidate(false);
+                self.shader_diagnostics.poll(ui.ctx(), open, delay);
             }
             return output.response;
         }
@@ -462,6 +483,19 @@ impl Language {
         comment_only(source, lexical::tokens(source))
     }
 
+    pub(in crate::editor::script_editor) fn luau_content_start(source: &str) -> usize {
+        let mut end = source.len() - source.trim_start_matches('\u{feff}').len();
+        for token in lexical::tokens(source) {
+            if token.kind != TokenKind::Comment || !source[end..token.bytes.start].trim().is_empty()
+            {
+                break;
+            }
+            end = token.bytes.end;
+        }
+        let whitespace = &source[end..source.len() - source[end..].trim_start().len()];
+        end + whitespace.rfind('\n').map_or(0, |index| index + 1)
+    }
+
     pub(in crate::editor::script_editor) fn can_insert_rust_hook(source: &str) -> bool {
         comment_only(source, rust_lexical::tokens(source))
     }
@@ -704,12 +738,17 @@ fn layout_source(
     )
 }
 
-fn shader_layout(ui: &egui::Ui, source: &str, brackets: bool) -> egui::text::LayoutJob {
+fn shader_layout(
+    ui: &egui::Ui,
+    source: &str,
+    marks: &[Mark],
+    brackets: bool,
+) -> egui::text::LayoutJob {
     let mut job = layout_tokens(
         ui,
         source,
         &[],
-        &[],
+        marks,
         wgsl::tokens(source),
         brackets,
         usize::MAX,

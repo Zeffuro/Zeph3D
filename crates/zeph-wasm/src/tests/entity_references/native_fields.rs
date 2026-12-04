@@ -247,3 +247,56 @@ fn wasm_native_component_fields_are_update_only_without_legacy_imports() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn wasm_referenced_animation_reads_text_and_stages_typed_inputs() -> Result<()> {
+    use zeph_gameplay::properties::{AnimationInputValue, EntityAnimationProperties};
+
+    let text_import = r#"
+        (import "zeph_entity_refs_v1" "read_native_text"
+            (func $text (param i32 i32 i32) (result i32)))"#;
+    let scene = r#"
+        (data (i32.const 144) "zeph/animation-state-machine")
+        (data (i32.const 176) "state")
+        (data (i32.const 184) "armed")
+        (global $state (mut i32) (i32.const 0))
+        (global $armed (mut i32) (i32.const 0))"#;
+    let body = format!(
+        r#"
+        (if (i64.eq (local.get 0) (i64.const 1))
+          (then
+            (global.set $state (call $field {RESOLVE}
+                (i32.const 144) (i32.const 28) (i32.const 176) (i32.const 5)))
+            (global.set $armed (call $field {RESOLVE}
+                (i32.const 144) (i32.const 28) (i32.const 184) (i32.const 5)))
+            (call $assert (i32.eq (i32.const -1) (call $text (global.get $armed) (i32.const 256) (i32.const 8))))
+            (call $assert (i32.eq (i32.const 6) (call $text (global.get $state) (i32.const -1) (i32.const 4))))
+            (call $assert (i32.eq (i32.const 6) (call $text (global.get $state) (i32.const 256) (i32.const 6))))
+            (call $assert (i32.eq (i32.const 35267) (i32.load16_u (i32.const 256))))
+            (call $assert (i32.eqz (call $write_native (global.get $state)
+                (i32.const 1) (i32.const 1) (i32.const 0) (i32.const 0))))
+            (call $assert (call $write_native (global.get $armed)
+                (i32.const 1) (i32.const 1) (i32.const 0) (i32.const 0)))
+            (call $assert (i32.eq (i32.const 1) (call $read_native (global.get $armed) (i32.const 256))))
+            (call $assert (i32.eq (i32.const 1) (i32.load (i32.const 256)))))
+          (else
+            (call $assert (i32.eq (i32.const -1) (call $text (global.get $state) (i32.const 256) (i32.const 8))))))"#
+    );
+    let mut guest = PluginEngine::new()?
+        .compile(&fixture(
+            &format!("{IMPORTS}{NATIVE_IMPORTS}{text_import}{DATA}{scene}"),
+            &body,
+        ))?
+        .instantiate_with_declared_properties(Capabilities::default(), Some(declarations()))?;
+    let properties = EntityAnimationProperties::new(
+        "Éveil".into(),
+        &[("armed".into(), AnimationInputValue::Toggle(false))].into(),
+    );
+    snapshot(&mut guest, [0.0; 3], true);
+    guest.with_entity_references(|frame| frame.snapshot_animation(0, Some(&properties)));
+    guest.step(1, &[])?;
+    guest.finish_declared_properties(true);
+    guest.with_entity_references(|frame| frame.snapshot_animation(0, None));
+    guest.step(2, &[])?;
+    Ok(())
+}

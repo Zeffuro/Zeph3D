@@ -16,7 +16,7 @@ use super::{BodyDesc, BodyState, Hinge, RayHit, Rotation, Shape, VecN};
 use crate::constraints::{FixedDesc, JointFrame, SliderDesc};
 use crate::{
     BodyHandle, BodyKind, CollisionLayers, ContactEvent, ContactKind, Identity, JointHandle,
-    PhysicsError, ShapeHandle, next_world,
+    PhysicsError, RayFilter, ShapeHandle, next_world,
 };
 
 /// A fixed-step rigid body simulation. Handles and contact events are local to the world.
@@ -289,6 +289,31 @@ impl PhysicsWorld {
         Ok(())
     }
 
+    pub fn set_shape_enabled(
+        &mut self,
+        shape: ShapeHandle,
+        enabled: bool,
+    ) -> Result<(), PhysicsError> {
+        let handle = self.resolve_shape(shape)?;
+        self.backend.colliders[handle].set_enabled(enabled);
+        self.query_dirty = true;
+        if !enabled {
+            self.end_contacts(|shapes, _| shapes.contains(&shape));
+        }
+        Ok(())
+    }
+
+    pub fn set_shape_geometry(
+        &mut self,
+        shape: ShapeHandle,
+        geometry: Shape,
+    ) -> Result<(), PhysicsError> {
+        let handle = self.resolve_shape(shape)?;
+        self.backend.colliders[handle].set_shape(super::collider(geometry)?.shape);
+        self.query_dirty = true;
+        Ok(())
+    }
+
     pub fn step(&mut self) {
         self.backend.step_with_events(&(), &self.collector);
         self.query_dirty = false;
@@ -338,7 +363,15 @@ impl PhysicsWorld {
         max_distance: f32,
         mask: u32,
     ) -> Result<Option<RayHit>, PhysicsError> {
-        self.raycast_filtered(origin, direction, max_distance, mask, true)
+        self.raycast_filtered(
+            origin,
+            direction,
+            max_distance,
+            RayFilter {
+                mask,
+                ..RayFilter::default()
+            },
+        )
     }
 
     /// Find a blocking shape, ignoring sensors.
@@ -349,22 +382,36 @@ impl PhysicsWorld {
         max_distance: f32,
         mask: u32,
     ) -> Result<Option<RayHit>, PhysicsError> {
-        self.raycast_filtered(origin, direction, max_distance, mask, false)
+        self.raycast_filtered(
+            origin,
+            direction,
+            max_distance,
+            RayFilter {
+                mask,
+                include_sensors: false,
+                exclude_body: None,
+            },
+        )
     }
 
-    fn raycast_filtered(
+    pub fn raycast_filtered(
         &self,
         origin: VecN,
         direction: VecN,
         max_distance: f32,
-        mask: u32,
-        include_sensors: bool,
+        filter: RayFilter,
     ) -> Result<Option<RayHit>, PhysicsError> {
         let direction =
             query_direction(origin, direction, max_distance).ok_or(PhysicsError::InvalidRay)?;
+        let exclude = filter
+            .exclude_body
+            .map(|body| self.resolve_body(body))
+            .transpose()?;
         let ray = Ray::new(super::to_backend(origin), super::to_backend(direction));
         let included = |_: ColliderHandle, shape: &Collider| {
-            (include_sensors || !shape.is_sensor()) && in_query_mask(shape, mask)
+            (filter.include_sensors || !shape.is_sensor())
+                && exclude.is_none_or(|body| shape.parent() != Some(body))
+                && in_query_mask(shape, filter.mask)
         };
         let hit = if self.query_dirty {
             // Rapier refreshes its broad phase during the fixed step.

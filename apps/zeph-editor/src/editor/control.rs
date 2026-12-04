@@ -188,7 +188,9 @@ enum Command {
     GameView {
         command: super::play::ViewCommand,
     },
-    InspectPlayFrame,
+    InspectPlayFrame {
+        skin_pose_for: Option<String>,
+    },
     InspectPlayComponents {
         entity: String,
     },
@@ -229,6 +231,10 @@ enum Command {
     },
     SetUiPreview {
         settings: Option<super::ui_authoring::PreviewSettings>,
+    },
+    ScrollUiPreview {
+        position: [f32; 2],
+        rows: f32,
     },
     SetUiPreviewSectionDefaults {
         authored: bool,
@@ -781,7 +787,9 @@ impl Controller {
                 return Ok(json!(editor.play.state()));
             }
             Command::GameView { command } => editor.change_game_view(command)?,
-            Command::InspectPlayFrame => return editor.inspect_play_frame(),
+            Command::InspectPlayFrame { skin_pose_for } => {
+                return editor.inspect_play_frame(skin_pose_for.as_deref());
+            }
             Command::InspectPlayComponents { entity } => {
                 return editor.inspect_play_components(&entity);
             }
@@ -809,6 +817,9 @@ impl Controller {
             Command::SelectUiWidget { selection } => editor.select_ui_widget(selection)?,
             Command::PickUiWidget { position } => return editor.pick_ui_widget(position),
             Command::SetUiPreview { settings } => editor.set_ui_preview(settings)?,
+            Command::ScrollUiPreview { position, rows } => {
+                return Ok(json!({"consumed": editor.scroll_ui_preview(position, rows)?}));
+            }
             Command::SetUiPreviewSectionDefaults { authored } => {
                 editor.set_ui_preview_section_defaults(authored)?
             }

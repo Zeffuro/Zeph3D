@@ -1,0 +1,28 @@
+{
+  "id": "player-settings",
+  "title": "Display and Graphics Exhibit",
+  "background": [0.012, 0.021, 0.036],
+  "runtime_ui": {
+    "document": "ui/player-settings",
+    "font": "texture/shaped-ui-font",
+    "shaped_font": true,
+    "player_settings": { "detail": 31, "status": 32, "confirmation": 43, "preset": 37 }
+  },
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 2.2,
+    "shadow_cascades": { "split_depth": 7.7, "blend_width": 2, "far_depth": 20 },
+    "ambient_occlusion": { "radius": 0.55, "intensity": 0.9 },
+    "fog": { "color": [0.078, 0.14, 0.22], "near": 4.2, "far": 10.5, "strength": 0.34 },
+    "bloom": { "threshold": 0.52, "intensity": 0.29 }
+  },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "floor", "name": "Exhibit floor", "transform": { "translation": [0, -0.21, -0.1], "scale": [3.7, 0.21, 3.6] }, "visual": { "type": "cube" } },
+      { "id": "display", "name": "Exhibit platform", "transform": { "translation": [0, 0.11, -1.12], "scale": [2.28, 0.11, 0.76] }, "visual": { "type": "cube" } },
+      { "id": "beacon", "name": "Emissive beacon", "transform": { "translation": [0, 0.84, -1.15], "scale": [0.4, 0.48, 0.4] }, "visual": { "type": "mesh", "asset": "mesh/beacon", "material": "detail-emissive" } },
+      { "id": "pillar", "name": "Far pillar", "transform": { "translation": [-1.62, 0.62, -2.72], "scale": [0.24, 0.62, 0.24] }, "visual": { "type": "cube" } }
+    ]
+  }
+}

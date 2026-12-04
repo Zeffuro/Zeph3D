@@ -14,7 +14,7 @@ mod nvidia;
 mod player;
 mod save_slots;
 
-const COLLISION_LAYERS_REQUEST: &str = "open-project-collision-layers";
+const SETTINGS_REQUEST: &str = "open-project-settings-category";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Category {
@@ -308,20 +308,22 @@ impl Editor {
     }
 
     pub(super) fn collision_layer_settings_link(ui: &mut egui::Ui) {
-        if ui.small_button("Manage collision layers…").clicked() {
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(egui::Id::new(COLLISION_LAYERS_REQUEST), true));
-        }
+        project_settings_link(ui, "Collision Layers", Category::CollisionLayers);
     }
 
-    pub(super) fn take_collision_layer_settings_request(ctx: &egui::Context) -> bool {
-        ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new(COLLISION_LAYERS_REQUEST)))
-            .unwrap_or_default()
+    pub(super) fn input_map_link(ui: &mut egui::Ui) {
+        project_settings_link(ui, "Input Map", Category::InputMap);
     }
 
-    pub(super) fn show_project_collision_layers(&mut self) {
+    pub(super) fn take_project_settings_request(&mut self, ctx: &egui::Context) -> bool {
+        let Some(category) =
+            ctx.data_mut(|data| data.remove_temp::<Category>(egui::Id::new(SETTINGS_REQUEST)))
+        else {
+            return false;
+        };
         self.project_settings.query.clear();
-        self.project_settings.category = Category::CollisionLayers;
+        self.project_settings.category = category;
+        true
     }
 
     fn apply_collision_layers(&mut self, layers: Vec<CollisionLayer>) {
@@ -338,6 +340,13 @@ impl Editor {
             self.collider_draft.carry_revision(previous, revision);
             self.character_draft.carry_revision(previous, revision);
         }
+    }
+}
+
+fn project_settings_link(ui: &mut egui::Ui, title: &str, category: Category) {
+    if ui.small_button(title).clicked() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new(SETTINGS_REQUEST), category));
     }
 }
 

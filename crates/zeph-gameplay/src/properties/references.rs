@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use super::{EntityProperties, PropertyKey, PropertyValue};
+use super::{
+    ANIMATION_COMPONENT_ID, ANIMATION_STATE_FIELD, AnimationInputValue, EntityAnimationProperties,
+    EntityProperties, PropertyKey, PropertyValue,
+};
 use crate::script_properties::{Instance, ValueRef};
 
 #[derive(Default)]
@@ -16,6 +19,7 @@ struct Entry {
     staged: Option<EntityProperties>,
     movable: bool,
     native: Vec<NativeEntry>,
+    animation: Option<AnimationEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,10 +37,37 @@ pub struct NativeField {
     pub writable: bool,
 }
 
+impl NativeField {
+    pub fn validate_write(self, value: PropertyValue) -> Result<(), &'static str> {
+        if !self.writable {
+            return Err("referenced component field is read-only");
+        }
+        match (self.kind, value) {
+            (NativeKind::Bool, PropertyValue::Bool(_)) => Ok(()),
+            (NativeKind::Number { min, max }, PropertyValue::Number(n))
+                if (min..=max).contains(&n) =>
+            {
+                Ok(())
+            }
+            (NativeKind::Vector3, PropertyValue::Vector3(v))
+                if v.into_iter().all(f32::is_finite) =>
+            {
+                Ok(())
+            }
+            _ => Err("invalid value for native component field"),
+        }
+    }
+}
+
 struct NativeEntry {
     field: NativeField,
     before: Option<PropertyValue>,
     pending: Option<PropertyValue>,
+}
+
+struct AnimationEntry {
+    before: EntityAnimationProperties,
+    pending: Vec<Option<AnimationInputValue>>,
 }
 
 impl ReferenceFrame {
@@ -93,24 +124,64 @@ impl ReferenceFrame {
         entry.pending = None;
     }
 
+    pub fn snapshot_animation(&mut self, slot: usize, value: Option<&EntityAnimationProperties>) {
+        let entry = &mut self.values[slot].animation;
+        if let Some(value) = value {
+            let animation = entry.get_or_insert_with(|| AnimationEntry {
+                before: value.clone(),
+                pending: vec![None; value.input_count()],
+            });
+            animation.before.refresh(value);
+            animation.pending.resize(value.input_count(), None);
+            animation.pending.fill(None);
+        } else {
+            *entry = None;
+        }
+    }
+
     pub fn has_native_component(&self, slot: usize, component: &str) -> bool {
         self.values.get(slot).is_some_and(|entry| {
-            entry
-                .native
-                .iter()
-                .any(|e| e.field.component == component && e.before.is_some())
+            if component == ANIMATION_COMPONENT_ID {
+                entry.animation.is_some()
+            } else {
+                entry
+                    .native
+                    .iter()
+                    .any(|e| e.field.component == component && e.before.is_some())
+            }
         })
     }
 
     pub fn native_field(&self, slot: usize, component: &str, field: &str) -> Option<usize> {
-        self.values.get(slot)?.native.iter().position(|e| {
+        let entry = self.values.get(slot)?;
+        if component == ANIMATION_COMPONENT_ID {
+            let animation = entry.animation.as_ref()?;
+            return if field == ANIMATION_STATE_FIELD {
+                Some(entry.native.len())
+            } else {
+                Some(entry.native.len() + 1 + animation.before.input_index(field)?)
+            };
+        }
+        entry.native.iter().position(|e| {
             e.field.component == component && e.field.id == field && e.before.is_some()
         })
     }
 
     pub fn native_get(&self, slot: usize, field: usize) -> Option<PropertyValue> {
-        let entry = self.values.get(slot)?.native.get(field)?;
-        entry.pending.or(entry.before)
+        let entry = self.values.get(slot)?;
+        if let Some(native) = entry.native.get(field) {
+            return native.pending.or(native.before);
+        }
+        let animation = entry.animation.as_ref()?;
+        let index = field.checked_sub(entry.native.len() + 1)?;
+        let value =
+            (*animation.pending.get(index)?).or_else(|| animation.before.input_at(index))?;
+        Some(value.property())
+    }
+
+    pub fn native_text(&self, slot: usize, field: usize) -> Option<&str> {
+        let entry = self.values.get(slot)?;
+        (field == entry.native.len()).then_some(entry.animation.as_ref()?.before.state.as_ref())
     }
 
     pub fn native_set(
@@ -119,23 +190,32 @@ impl ReferenceFrame {
         field: usize,
         value: PropertyValue,
     ) -> Result<(), &'static str> {
-        let entry = self
+        let target = self
             .values
             .get_mut(slot)
-            .and_then(|e| e.native.get_mut(field))
+            .ok_or("referenced component field is unavailable")?;
+        if let Some(index) = field.checked_sub(target.native.len()) {
+            let animation = target
+                .animation
+                .as_mut()
+                .ok_or("referenced component field is unavailable")?;
+            let index = index
+                .checked_sub(1)
+                .ok_or("referenced component field is read-only")?;
+            let before = animation
+                .before
+                .input_at(index)
+                .ok_or("referenced component field is unavailable")?;
+            let next = before.apply(value)?;
+            animation.pending[index] = (next != before).then_some(next);
+            return Ok(());
+        }
+        let entry = target
+            .native
+            .get_mut(field)
             .filter(|e| e.before.is_some())
             .ok_or("referenced component field is unavailable")?;
-        if !entry.field.writable {
-            return Err("referenced component field is read-only");
-        }
-        match (entry.field.kind, value) {
-            (NativeKind::Bool, PropertyValue::Bool(_)) => {}
-            (NativeKind::Number { min, max }, PropertyValue::Number(n))
-                if (min..=max).contains(&n) => {}
-            (NativeKind::Vector3, PropertyValue::Vector3(v))
-                if v.into_iter().all(f32::is_finite) => {}
-            _ => return Err("invalid value for native component field"),
-        }
+        entry.field.validate_write(value)?;
         entry.pending = (Some(value) != entry.before).then_some(value);
         Ok(())
     }
@@ -147,6 +227,19 @@ impl ReferenceFrame {
                 .iter()
                 .enumerate()
                 .filter_map(move |(index, e)| e.pending.map(|v| (slot, index, v)))
+        })
+    }
+
+    pub fn animation_changes(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize, AnimationInputValue)> + '_ {
+        self.values.iter().enumerate().flat_map(|(slot, entry)| {
+            entry
+                .animation
+                .iter()
+                .flat_map(|animation| &animation.pending)
+                .enumerate()
+                .filter_map(move |(index, value)| value.map(|value| (slot, index, value)))
         })
     }
 
@@ -164,6 +257,9 @@ impl ReferenceFrame {
             entry.staged = entry.before;
             for e in &mut entry.native {
                 e.pending = None;
+            }
+            if let Some(animation) = &mut entry.animation {
+                animation.pending.fill(None);
             }
         }
     }
@@ -195,6 +291,8 @@ impl ReferenceFrame {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -212,5 +310,72 @@ mod tests {
         );
         frame.snapshot_native(0, 0, Some(PropertyValue::Number(f32::NAN)));
         assert_eq!(frame.native_changes().count(), 0);
+    }
+
+    #[test]
+    fn animation_fields_keep_native_lanes_stable_and_discard_failed_writes() {
+        let mut frame = ReferenceFrame::default();
+        frame.values.push(Entry::default());
+        frame.configure_native(
+            0,
+            [NativeField {
+                component: "test/sensor",
+                id: "reading",
+                kind: NativeKind::Bool,
+                writable: true,
+            }],
+        );
+        frame.snapshot_native(0, 0, Some(PropertyValue::Bool(true)));
+        let instance = EntityAnimationProperties::new(
+            "Éveil".into(),
+            &BTreeMap::from([
+                ("armed".into(), AnimationInputValue::Toggle(false)),
+                ("power".into(), AnimationInputValue::Number(0.0)),
+            ]),
+        );
+        frame.snapshot_animation(0, Some(&instance));
+        let lane = |frame: &ReferenceFrame, name| {
+            frame.native_field(0, ANIMATION_COMPONENT_ID, name).unwrap()
+        };
+        let (state, armed, power) = (
+            lane(&frame, "state"),
+            lane(&frame, "armed"),
+            lane(&frame, "power"),
+        );
+        assert_eq!((state, armed, power), (1, 2, 3));
+        assert_eq!(frame.native_get(0, 0), Some(PropertyValue::Bool(true)));
+        assert_eq!(frame.native_text(0, state), Some("Éveil"));
+        assert_eq!(frame.native_text(0, armed), None);
+        assert!(
+            frame
+                .native_set(0, state, PropertyValue::Bool(false))
+                .is_err()
+        );
+        assert!(
+            frame
+                .native_set(0, armed, PropertyValue::Number(1.0))
+                .is_err()
+        );
+        assert!(
+            frame
+                .native_set(0, power, PropertyValue::Number(f32::NAN))
+                .is_err()
+        );
+        frame
+            .native_set(0, armed, PropertyValue::Bool(true))
+            .unwrap();
+        assert_eq!(frame.native_get(0, armed), Some(PropertyValue::Bool(true)));
+        assert_eq!(
+            frame.animation_changes().collect::<Vec<_>>(),
+            [(0, 0, AnimationInputValue::Toggle(true))]
+        );
+        assert_eq!(frame.native_changes().count(), 0);
+        frame.discard();
+        assert_eq!(frame.native_get(0, armed), Some(PropertyValue::Bool(false)));
+        frame.snapshot_animation(0, None);
+        assert_eq!(frame.animation_changes().count(), 0);
+        assert_eq!(frame.native_text(0, state), None);
+        assert_eq!(frame.native_field(0, ANIMATION_COMPONENT_ID, "armed"), None);
+        assert_eq!(frame.native_get(0, 0), Some(PropertyValue::Bool(true)));
     }
 }

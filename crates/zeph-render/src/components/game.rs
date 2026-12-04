@@ -4,6 +4,8 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use zeph_gameplay::properties::{PropertyValue, references::NativeField};
+#[cfg(any(feature = "luau", feature = "wasm"))]
+use zeph_scene::prefab_spawn::SpawnedComponent;
 use zeph_scene::{EntityId, Runtime};
 
 mod script_fields;
@@ -68,7 +70,9 @@ pub struct GameComponentRegistration {
     validate_script_fields: fn(&ComponentDescriptor) -> Result<()>,
     script_fields: fn() -> Vec<(&'static ComponentField, NativeField)>,
     #[cfg(any(feature = "luau", feature = "wasm"))]
-    bind_fields: fn(&mut Runtime, EntityId) -> Result<()>,
+    bind_fields: fn(&mut Runtime) -> Result<()>,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    prepare_spawn: fn(usize, &ComponentRecord, [f32; 3]) -> Result<SpawnedComponent>,
     attach: fn(&mut Runtime, EntityId, &ComponentRecord) -> Result<()>,
     add_systems: fn(&mut Runtime),
     inspect: fn(&Runtime, EntityId) -> Option<Map<String, Value>>,
@@ -84,6 +88,8 @@ impl GameComponentRegistration {
             script_fields: || script_fields::descriptors::<T>().collect(),
             #[cfg(any(feature = "luau", feature = "wasm"))]
             bind_fields: Runtime::register_native_script_fields::<script_fields::Adapter<T>>,
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            prepare_spawn: prepare_spawn::<T>,
             attach: attach::<T>,
             add_systems: T::add_systems,
             inspect: inspect::<T>,
@@ -177,13 +183,13 @@ pub(crate) fn script_fields(id: &str) -> Vec<(&'static ComponentField, NativeFie
 }
 
 #[cfg(any(feature = "luau", feature = "wasm"))]
-pub(crate) fn bind_game_script_fields(
-    runtime: &mut Runtime,
-    entity: EntityId,
-    record: &ComponentRecord,
-) -> Result<()> {
-    let r = registration(record.id()).context("game component was not registered")?;
-    (r.bind_fields)(runtime, entity)
+pub(crate) fn bind_game_script_fields(runtime: &mut Runtime) -> Result<()> {
+    if let Some(registry) = REGISTRY.get() {
+        for registration in registry.registrations {
+            (registration.bind_fields)(runtime)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn current_descriptors() -> Option<&'static [ComponentDescriptor]> {
@@ -257,6 +263,19 @@ fn attach<T: GameComponent>(
     runtime.insert_component(entity, T::from_record(record, local.to_array())?)
 }
 
+#[cfg(any(feature = "luau", feature = "wasm"))]
+fn prepare_spawn<T: GameComponent>(
+    node: usize,
+    record: &ComponentRecord,
+    translation: [f32; 3],
+) -> Result<SpawnedComponent> {
+    T::from_record(record, translation)?;
+    let record = record.clone();
+    Ok(SpawnedComponent::new(node, move |translation| {
+        T::from_record(&record, translation)
+    }))
+}
+
 fn inspect<T: GameComponent>(runtime: &Runtime, entity: EntityId) -> Option<Map<String, Value>> {
     let value = runtime.component::<T>(entity)?;
     let local = runtime.local_translation(entity)?;
@@ -271,10 +290,32 @@ pub(crate) fn attach_game_component(
 ) -> Result<()> {
     let registration = registration(record.id()).context("game component was not registered")?;
     (registration.attach)(runtime, entity, record)?;
+    install_systems(runtime, registration, installed);
+    Ok(())
+}
+
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(crate) fn prepare_spawn_game_component(
+    runtime: &mut Runtime,
+    installed: &mut BTreeSet<&'static str>,
+    node: usize,
+    record: &ComponentRecord,
+    translation: [f32; 3],
+) -> Result<SpawnedComponent> {
+    let registration = registration(record.id()).context("game component was not registered")?;
+    let component = (registration.prepare_spawn)(node, record, translation)?;
+    install_systems(runtime, registration, installed);
+    Ok(component)
+}
+
+fn install_systems(
+    runtime: &mut Runtime,
+    registration: &GameComponentRegistration,
+    installed: &mut BTreeSet<&'static str>,
+) {
     if installed.insert(registration.schemas[0].id) {
         (registration.add_systems)(runtime);
     }
-    Ok(())
 }
 
 #[derive(Serialize)]

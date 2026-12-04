@@ -46,8 +46,11 @@ use zeph_asset::{AssetId, AssetKind, ContentHash};
 use zeph_render::editing::EditSession;
 
 pub(super) use import::ImportRequest;
+#[cfg(test)]
+pub(super) use intake::IntakeDisposition;
 pub(super) use intake::{
-    ImportDestination, ImportPlacement, file_drop_target, is_model_source, is_texture_source,
+    ImportDestination, ImportPlacement, PlacementIntake, file_drop_target, is_model_source,
+    is_texture_source,
 };
 #[cfg(target_os = "linux")]
 pub(super) use intake::{WaylandFileDrops, capture_x11_file_drop, invalidate_wayland_file_drops};
@@ -192,7 +195,7 @@ pub(super) struct AssetBrowser {
     job: Option<Job>,
     file_drops: VecDeque<queued_file_drops::QueuedFileDrop>,
     clip_binding: Option<Result<clip_binding::BoundClips, String>>,
-    imported_placement: Option<Result<(ImportPlacement, DraggedAsset), String>>,
+    imported_placement: Option<Result<(ImportPlacement, PlacementIntake), String>>,
     signal: Option<Arc<watch::Signal>>,
     watcher: Option<watch::Subscriptions>,
     watch_warning: Option<String>,
@@ -211,6 +214,7 @@ pub(super) struct AssetBrowser {
     layout: view::Layout,
     details_open: bool,
     reimport_review: Option<view::ReimportReview>,
+    source_reimport_actions: Option<reimport::SourceReimportActions>,
     source_review_tool: source_review_tool::Review,
     reimport_notice: reimport_browser::Notice,
     files: files::Browser,
@@ -298,6 +302,7 @@ impl AssetBrowser {
             layout: view::Layout::List,
             details_open: false,
             reimport_review: None,
+            source_reimport_actions: None,
             source_review_tool: source_review_tool::Review::default(),
             reimport_notice: reimport_browser::Notice::default(),
             files: files::Browser::default(),
@@ -512,6 +517,14 @@ impl AssetBrowser {
 
     pub fn textures(&self) -> &Arc<[AssetId]> {
         &self.index.textures
+    }
+
+    pub fn decal_textures(&self) -> &Arc<[AssetId]> {
+        &self.index.decal_textures
+    }
+
+    pub fn decal_data_textures(&self) -> &Arc<[AssetId]> {
+        &self.index.decal_data_textures
     }
 
     pub fn fonts(&self) -> &Arc<[AssetId]> {

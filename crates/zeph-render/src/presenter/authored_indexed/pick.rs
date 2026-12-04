@@ -21,27 +21,39 @@ impl AuthoredIndexed {
         let inverse = camera.clip.as_dmat4().inverse();
         let origin = unproject(inverse, ndc, 1.0)?;
         let direction = unproject(inverse, ndc, 0.5)? - origin;
-        let indices = self.mesh.wide_indices()?;
-        let mut vertex = self.mesh.material_vertex_reader()?;
+        let mesh = self.draw_data().0;
+        let indices = mesh.wide_indices()?;
+        let mut vertex = mesh.material_vertex_reader()?;
         let eye = camera
             .eye
             .extend(if camera.orthographic { 0.0 } else { 1.0 })
             .to_array();
-        for pick in &self.picks {
-            if !self.instances.slot_active(pick.slot)
-                || !self.instances.camera_distance_visible(pick.slot, &eye)
+        let instances = self.resident_instances();
+        for pick in self
+            .picks
+            .iter()
+            .chain(self.prefab_picks())
+            .chain(self.skinned_prefab_picks())
+        {
+            if !instances.slot_active(pick.slot)
+                || !instances.camera_distance_visible(pick.slot, &eye)
             {
                 continue;
             }
-            let [x, y, z, half] = self.instances.as_slice()[pick.slot].center_half_size;
+            let instance = instances.instance(pick.slot);
+            let [x, y, z, half] = instance.center_half_size;
             let center = Vec3::new(x, y, z);
             if !hits_box(origin, direction, center.as_dvec3(), f64::from(half)) {
                 continue;
             }
             let mut best = 0.0;
+            let basis = instances.basis(pick.slot);
             for triangle in indices[pick.indices.clone()].as_chunks::<3>().0 {
-                let points = triangle
-                    .map(|index| center + Vec3::from_array(vertex(index as usize).position) * half);
+                let points = triangle.map(|index| {
+                    Vec3::from_array(
+                        instance.world_position(vertex(index as usize).position, basis),
+                    )
+                });
                 if vertex(triangle[0] as usize).surface[3] == 1.0 && !camera.front_face(points) {
                     continue;
                 }

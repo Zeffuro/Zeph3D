@@ -5,21 +5,23 @@ use std::{
 
 use anyhow::{Context, Result};
 use glam::Vec3;
+use zeph_gameplay::properties::EntityAnimationProperties;
 use zeph_input::{ActionMap, InputFrame, PlayerActions};
-use zeph_scene::{LocalTransform, Runtime, Visual};
+use zeph_scene::{EntityId, LocalTransform, Runtime, Visual};
 
 use crate::{
-    AnimationEventSnapshot, CameraMotion, EditorCamera, EntityAnimationEventSnapshot, Geometry,
-    Project, Scene, SceneCamera,
+    AnimationEventSnapshot, AnimationMachineSnapshot, CameraMotion, EditorCamera,
+    EntityAnimationEventSnapshot, Geometry, Project, Scene, SceneCamera,
     animation_machine_runtime::{AnimationMachines, AnimationTarget},
     behavior_machine_runtime::BehaviorMachines,
+    camera::ObstacleBox,
     character::CharacterScene,
     components::{RuntimeComponentSnapshot, inspect_game_components},
     demo_pose::{HIERARCHY_CHILDREN, spin},
     entity_runtime,
     navigation::NavigationScene,
     physics_2d::PhysicsScene2d,
-    physics_3d::StandalonePhysics3d,
+    physics_3d::{ScriptRaySource, StandalonePhysics3d},
     picking::AuthoredGeometry,
     spatial_motors::SpatialMotors,
 };
@@ -33,13 +35,26 @@ mod camera_relative_tests;
 mod camera_tracking;
 #[cfg(test)]
 mod placed_camera_tests;
+#[cfg(all(test, feature = "luau"))]
+mod ray_timing_tests;
 #[cfg(test)]
 mod rigid_body_2d_tests;
 #[cfg(test)]
 mod rigid_body_3d_tests;
 #[cfg(test)]
 mod spatial_motor_tests;
+#[cfg(all(test, feature = "luau"))]
+mod trigger_events_tests;
 pub(super) use camera_tracking::{PlayCameraHeading, attach_camera_tracking};
+
+fn scene_ray_source<'a>(
+    character: Option<&'a CharacterScene>,
+    physics: Option<&'a StandalonePhysics3d>,
+) -> Option<ScriptRaySource<'a>> {
+    character
+        .and_then(CharacterScene::script_ray_source)
+        .or_else(|| physics.and_then(StandalonePhysics3d::script_ray_source))
+}
 
 impl SceneRenderer {
     pub fn refresh_input_hints(&mut self, project: &Project, map: &ActionMap) -> Result<()> {
@@ -105,12 +120,14 @@ impl SceneRenderer {
     pub fn entity_script_faults(&self) -> impl Iterator<Item = (&str, &str)> {
         #[cfg(feature = "luau")]
         {
-            self.runtime
-                .iter()
-                .flat_map(Runtime::luau_faults)
-                .filter_map(|(entity, fault)| {
-                    Some((self.authored_geometry.as_ref()?.name(entity)?, fault))
+            self.runtime.iter().flat_map(move |runtime| {
+                runtime.luau_faults().filter_map(move |(entity, fault)| {
+                    let name = runtime
+                        .spawned_script_name(entity)
+                        .or_else(|| self.authored_geometry.as_ref()?.name(entity))?;
+                    Some((name, fault))
                 })
+            })
         }
         #[cfg(not(feature = "luau"))]
         std::iter::empty()
@@ -134,12 +151,14 @@ impl SceneRenderer {
     pub fn entity_wasm_faults(&self) -> impl Iterator<Item = (&str, &str)> {
         #[cfg(feature = "wasm")]
         {
-            self.runtime
-                .iter()
-                .flat_map(Runtime::wasm_faults)
-                .filter_map(|(entity, fault)| {
-                    Some((self.authored_geometry.as_ref()?.name(entity)?, fault))
+            self.runtime.iter().flat_map(move |runtime| {
+                runtime.wasm_faults().filter_map(move |(entity, fault)| {
+                    let name = runtime
+                        .spawned_script_name(entity)
+                        .or_else(|| self.authored_geometry.as_ref()?.name(entity))?;
+                    Some((name, fault))
                 })
+            })
         }
         #[cfg(not(feature = "wasm"))]
         std::iter::empty()
@@ -169,11 +188,22 @@ impl SceneRenderer {
     }
 
     pub fn uses_action_input(&self, project: &Project) -> bool {
-        self.script_action_input || project.scene_uses_action_input(self.scene_index())
+        self.script_action_input
+            || self.has_bone_trigger_physics()
+            || self.prefab_instances.uses_animation_input
+            || project.scene_uses_action_input(self.scene_index())
     }
 
     pub fn supports_action_replay(&self, project: &Project) -> bool {
-        self.script_action_input || project.scene_supports_replay(self.scene_index())
+        self.script_action_input
+            || self.has_bone_trigger_physics()
+            || self.script_visual_pointer
+            || self.script_ray_source().is_some()
+            || self
+                .runtime
+                .as_ref()
+                .is_some_and(Runtime::has_prefab_spawning)
+            || project.scene_supports_replay(self.scene_index())
     }
 
     pub fn uses_wasm_action_input(&self) -> bool {
@@ -200,6 +230,14 @@ impl SceneRenderer {
 
     pub fn requires_input_tick_simulation(&self) -> bool {
         if self.script_action_input
+            || self.movement_trails
+            || self.has_bone_trigger_physics()
+            || self.world_selection.is_some()
+            || self.script_ray_source().is_some()
+            || self
+                .runtime
+                .as_ref()
+                .is_some_and(Runtime::has_prefab_spawning)
             || self.has_fixed_state_machines()
             || self.play_camera_heading.is_some()
         {
@@ -294,6 +332,31 @@ impl SceneRenderer {
             )?
     }
 
+    pub fn inspect_animation_machine<R>(
+        &self,
+        entity: &str,
+        inspect: impl FnOnce(AnimationMachineSnapshot<'_>) -> R,
+    ) -> Option<R> {
+        self.runtime
+            .as_ref()?
+            .read_fixed_gameplay::<AnimationMachines, _>(|machines| {
+                machines.snapshot(entity).map(inspect)
+            })?
+    }
+
+    /// The snapshot holds the active state. The second argument supplies transition input values.
+    pub fn inspect_animation_machine_with_inputs<R>(
+        &self,
+        entity: &str,
+        inspect: impl FnOnce(AnimationMachineSnapshot<'_>, Option<&EntityAnimationProperties>) -> R,
+    ) -> Option<R> {
+        self.runtime
+            .as_ref()?
+            .read_fixed_animation::<AnimationMachines, _>(|machines, properties| {
+                machines.inspect_with_inputs(entity, properties, inspect)
+            })?
+    }
+
     pub fn behavior_machine_status(&self, entity: &str) -> Option<(String, u32)> {
         self.runtime
             .as_ref()?
@@ -319,14 +382,34 @@ impl SceneRenderer {
 
     pub fn requires_synchronized_actor_ticks(&self) -> bool {
         self.has_character_animation()
+            || (self.movement_trails && (self.has_character() || self.has_movement_2d()))
+            || self.has_bone_trigger_physics()
+            || self.world_selection.is_some()
+            || self.prefab_instances.physics.has_planar
+            || self.prefab_instances.physics.has_spatial
             || self
-                .physics_2d
+                .character
                 .as_deref()
-                .is_some_and(|scene| scene.has_dynamic_bodies)
+                .is_some_and(|character| character.script_ray_source().is_some())
+            || self.physics_2d.as_deref().is_some_and(|scene| {
+                scene.has_dynamic_bodies
+                    || (scene.has_triggers()
+                        && self
+                            .runtime
+                            .as_ref()
+                            .is_some_and(Runtime::script_trigger_events_enabled))
+            })
             || self.has_rigid_bodies_3d()
             || self.spatial_motors.is_some()
             || self.behavior_machines
             || self.play_camera_heading.is_some()
+    }
+
+    fn script_ray_source(&self) -> Option<ScriptRaySource<'_>> {
+        scene_ray_source(
+            self.character.as_deref(),
+            self.standalone_physics_3d.as_deref(),
+        )
     }
 
     pub fn animation_machine_report(&self) -> Result<Option<serde_json::Value>> {
@@ -395,17 +478,38 @@ impl SceneRenderer {
                     );
                 });
             }
-            let timing = if current_pose {
-                runtime.advance_current_pose(delta)?
-            } else {
-                runtime.advance(delta)?
+            let advance = |runtime: &mut Runtime| {
+                if current_pose {
+                    runtime.advance_current_pose(delta)
+                } else {
+                    runtime.advance(delta)
+                }
             };
+            let timing = match scene_ray_source(
+                self.character.as_deref(),
+                self.standalone_physics_3d.as_deref(),
+            ) {
+                Some(source) => zeph_scene::raycasts::with_ray_source(&source, || advance(runtime)),
+                None => advance(runtime),
+            }?;
             Some((runtime, timing))
         } else {
             None
         };
         self.elapsed = elapsed;
         if let Some((runtime, timing)) = tick {
+            #[cfg(any(feature = "luau", feature = "wasm"))]
+            self.prefab_instances.sync(
+                runtime,
+                self.physics_2d.as_deref_mut(),
+                self.character.as_deref_mut(),
+                self.standalone_physics_3d.as_deref_mut(),
+                (
+                    &mut self.surfaces,
+                    &mut self.entity_skins,
+                    &mut self.bone_trigger_poses,
+                ),
+            )?;
             self.pending_simulation_ticks = timing.pending_ticks;
             if let Some(ui) = &mut self.runtime_ui {
                 ui.sync_gameplay_state(Some(runtime));
@@ -420,18 +524,29 @@ impl SceneRenderer {
                 runtime.with_render_world(|world| events.advance(tick, world.instances()))?;
             }
             if self.animation_machines {
-                runtime.read_fixed_gameplay::<AnimationMachines, _>(|machines| {
-                    for (target, pose) in machines.poses() {
-                        match target {
-                            AnimationTarget::Skin(slot) => {
-                                self.entity_skins.set_machine_pose(slot, pose)
-                            }
-                            AnimationTarget::Sprite(slot) => {
-                                self.surfaces.set_sprite_pose(slot, pose.current)
+                runtime
+                    .read_fixed_gameplay::<AnimationMachines, _>(|machines| -> Result<()> {
+                        for (target, pose) in machines.poses() {
+                            match target {
+                                AnimationTarget::Skin(slot) => {
+                                    self.entity_skins.set_machine_pose(slot, pose)
+                                }
+                                AnimationTarget::Sprite(slot) => {
+                                    self.surfaces.set_sprite_pose(slot, pose.current)
+                                }
+                                #[cfg(any(feature = "luau", feature = "wasm"))]
+                                AnimationTarget::SpawnedSkin(entity) => {
+                                    self.entity_skins.set_spawned_skin_pose(entity, pose)?
+                                }
+                                #[cfg(any(feature = "luau", feature = "wasm"))]
+                                AnimationTarget::SpawnedSprite(entity) => {
+                                    self.surfaces.set_spawned_sprite_pose(entity, pose.current)
+                                }
                             }
                         }
-                    }
-                });
+                        Ok(())
+                    })
+                    .transpose()?;
                 if timing.fixed_steps != 0
                     && let Some(character) = &mut self.character
                 {
@@ -449,6 +564,10 @@ impl SceneRenderer {
 impl SceneRenderer {
     pub fn apply_action_input(&mut self, frame: &InputFrame) -> Result<()> {
         if frame.context == zeph_input::Context::Gameplay {
+            let [first, second, ..] = &frame.players;
+            let menu_captures = self
+                .menu()
+                .is_some_and(zeph_ui::menu::Menu::captures_gameplay);
             #[cfg(feature = "luau")]
             if !self.script_action_input
                 && self.runtime.as_ref().is_some_and(Runtime::has_luau_scripts)
@@ -461,12 +580,12 @@ impl SceneRenderer {
             {
                 runtime.set_script_input(Some(frame.clone()));
             }
-            let [first, second, ..] = &frame.players;
             if self.has_duel() {
                 self.apply_player_inputs([first, second])?;
             } else {
                 self.apply_input(first)?;
             }
+            self.sample_world_selection((!menu_captures).then_some(first));
         } else {
             self.clear_script_action_input();
             if self.requires_synchronized_actor_ticks()
@@ -478,7 +597,27 @@ impl SceneRenderer {
         Ok(())
     }
 
+    pub fn has_bone_trigger_physics(&self) -> bool {
+        self.character
+            .as_deref()
+            .is_some_and(CharacterScene::has_bone_triggers)
+            || self
+                .standalone_physics_3d
+                .as_deref()
+                .is_some_and(StandalonePhysics3d::has_bone_triggers)
+    }
+
+    pub(super) fn sync_bone_triggers(&mut self, poses: &[(EntityId, ObstacleBox)]) -> Result<()> {
+        if let Some(character) = &mut self.character {
+            character.sync_bone_triggers(poses)?;
+        } else if let Some(physics) = &mut self.standalone_physics_3d {
+            physics.sync_bone_triggers(poses)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn step_actor_motion(&mut self, actions: &PlayerActions) -> Result<()> {
+        self.update_bone_trigger_physics()?;
         if let Some(runtime) = &mut self.runtime {
             if let Some(character) = &mut self.character {
                 let camera_heading = self
@@ -497,6 +636,7 @@ impl SceneRenderer {
             if let Some(motors) = &mut self.spatial_motors {
                 if let Some(character) = &mut self.character {
                     motors.step(
+                        actions,
                         runtime,
                         character.collision_world(),
                         &character.trigger_areas,
@@ -507,17 +647,12 @@ impl SceneRenderer {
                         .standalone_physics_3d
                         .as_mut()
                         .context("missing world for Character Motor 3D")?;
-                    motors.step(runtime, &physics.world, &physics.trigger_areas)?;
+                    motors.step(actions, runtime, &physics.world, &physics.trigger_areas)?;
                     physics
                         .connections
                         .dispatch(motors.trigger_events(), runtime)?;
                 }
-                #[cfg(feature = "luau")]
-                runtime.publish_script_trigger_events(
-                    motors
-                        .trigger_events()
-                        .map(|(id, phase)| (id, phase.as_str())),
-                );
+                runtime.publish_runtime_trigger_events(motors.script_trigger_events());
             }
             if self.behavior_machines {
                 let spatial = self
@@ -536,8 +671,19 @@ impl SceneRenderer {
                     .as_deref()
                     .into_iter()
                     .flat_map(SpatialMotors::trigger_events);
+                let rigid_bones = self
+                    .character
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(CharacterScene::rigid_bone_trigger_events)
+                    .chain(
+                        self.standalone_physics_3d
+                            .as_deref()
+                            .into_iter()
+                            .flat_map(StandalonePhysics3d::rigid_bone_trigger_events),
+                    );
                 runtime.update_fixed_gameplay::<BehaviorMachines>(|machines| {
-                    machines.add_triggers(spatial.chain(planar).chain(motors));
+                    machines.add_triggers(spatial.chain(planar).chain(motors).chain(rigid_bones));
                 });
             }
         }
@@ -545,6 +691,7 @@ impl SceneRenderer {
     }
 
     pub fn clear_script_action_input(&mut self) {
+        self.sample_world_selection(None);
         if self.animation_machines
             && let Some(runtime) = &mut self.runtime
         {
@@ -574,6 +721,7 @@ pub(super) struct WorldParts<'a> {
     pub(super) character: Option<Box<CharacterScene>>,
     pub(super) physics_2d: Option<Box<PhysicsScene2d>>,
     pub(super) standalone_physics_3d: Option<Box<StandalonePhysics3d>>,
+    pub(super) prefab_instances: entity_runtime::PrefabInstances,
     pub(super) spatial_motors: Option<Box<SpatialMotors>>,
     pub(super) navigation: Option<Box<NavigationScene>>,
     pub(super) board_view: Option<Box<navigation::BoardView>>,
@@ -583,7 +731,9 @@ pub(super) struct WorldParts<'a> {
     pub(super) animation_machines: bool,
     pub(super) behavior_machines: bool,
     pub(super) behavior_visual_pointer: bool,
+    pub(super) script_visual_pointer: bool,
     pub(super) particles: Option<ParticleScene>,
+    pub(super) movement_trails: bool,
 }
 
 pub(super) fn build<'a>(
@@ -614,14 +764,17 @@ pub(super) fn build<'a>(
     let mut animation_machines = false;
     let mut behavior_machines = false;
     let mut behavior_visual_pointer = false;
+    let mut script_visual_pointer = false;
     let mut character = None;
     let mut physics_2d = None;
     let mut standalone_physics_3d = None;
+    let mut prefab_instances = entity_runtime::PrefabInstances::default();
     let mut spatial_motors = None;
     let mut navigation = None;
     let mut board_view = None;
     let mut duel = None;
     let mut particles = None;
+    let mut movement_trails = false;
     match &definition.geometry {
         Geometry::Clear { .. }
         | Geometry::SpriteTiles(_)
@@ -649,13 +802,29 @@ pub(super) fn build<'a>(
                 &mut entity_skins,
             )?;
             if play {
-                entity_runtime::attach_runtime_components(&mut runtime, project, scene, &ids)?;
+                prefab_instances = entity_runtime::attach_runtime_components(
+                    &mut runtime,
+                    project,
+                    scene,
+                    &ids,
+                    definition,
+                    &mut surfaces,
+                    &mut entity_skins,
+                )?;
+                if scene.world_selection.is_some() {
+                    runtime.enable_world_selection();
+                }
                 behavior_machines = BehaviorMachines::install(&mut runtime, scene, &ids)?;
                 behavior_visual_pointer = scene.behavior_uses_visual_pointer();
-                let mut machines = entity_skins.take_machines();
-                machines.append(surfaces.take_sprite_machines());
-                animation_machines = machines.install(&mut runtime, scene);
-                if scene.has_physics_2d() {
+                script_visual_pointer =
+                    scene.script_visual_pointer_events && runtime.enable_visual_pointer_events();
+                if script_visual_pointer || prefab_instances.uses_outline_pointer {
+                    surfaces.prepare_sprite_pointer_masks(project)?;
+                }
+                if prefab_instances.physics.has_planar {
+                    scene.validate_2d_scene_features()?;
+                }
+                if scene.has_physics_2d() || prefab_instances.physics.has_planar {
                     physics_2d = Some(Box::new(PhysicsScene2d::new(scene, &ids)?));
                 }
             }
@@ -677,16 +846,21 @@ pub(super) fn build<'a>(
                     definition.checkpoint_camera(),
                 )?);
                 #[cfg(feature = "luau")]
-                if definition.cameras.scripted_shots() && scene.has_luau_scripts() {
+                if definition.cameras.scripted_shots() && runtime.has_luau_scripts() {
                     controller.configure_script_cameras(&definition.cameras, &ids, &mut runtime);
                 }
                 character = Some(controller);
             }
             if play {
                 if character.is_none() {
-                    standalone_physics_3d =
-                        StandalonePhysics3d::new(scene, &ids, project.collision_layers())?
-                            .map(Box::new);
+                    standalone_physics_3d = StandalonePhysics3d::new(
+                        scene,
+                        &ids,
+                        project.collision_layers(),
+                        crate::physics_3d::has_entity_scripts(scene),
+                        prefab_instances.physics.has_spatial,
+                    )?
+                    .map(Box::new);
                 }
                 let world = character
                     .as_deref()
@@ -698,6 +872,30 @@ pub(super) fn build<'a>(
                     });
                 spatial_motors =
                     SpatialMotors::new(scene, &ids, &mut runtime, world)?.map(Box::new);
+                if prefab_instances.physics.has_bone_triggers
+                    || physics_2d
+                        .as_deref()
+                        .is_some_and(|scene| prefab_instances.physics.has_planar_events(scene))
+                    || character
+                        .as_ref()
+                        .is_some_and(|scene| scene.trigger_areas.has_triggers())
+                    || standalone_physics_3d.as_ref().is_some_and(|scene| {
+                        scene.trigger_areas.has_triggers()
+                            && (spatial_motors.is_some()
+                                || scene.rigid_bodies.is_some()
+                                || prefab_instances.physics.has_spatial)
+                    })
+                {
+                    runtime.enable_script_trigger_events();
+                }
+                let mut machines = entity_skins.take_machines();
+                machines.append(surfaces.take_sprite_machines());
+                #[cfg(any(feature = "luau", feature = "wasm"))]
+                prefab_instances.configure_animations(&mut machines);
+                let has_rays =
+                    scene_ray_source(character.as_deref(), standalone_physics_3d.as_deref())
+                        .is_some();
+                animation_machines = machines.install(&mut runtime, scene, &ids, has_rays);
             }
             if let Some(config) = &scene.navigation {
                 board_view = Some(Box::new(navigation::BoardView::new(config, &ids)));
@@ -718,6 +916,12 @@ pub(super) fn build<'a>(
                     &mut runtime,
                     play,
                 )?));
+            }
+            movement_trails = play
+                && (scene.movement_trails().next().is_some()
+                    || prefab_instances.uses_movement_trails);
+            if movement_trails {
+                super::trails::install(&mut runtime);
             }
             authored_geometry = Some(AuthoredGeometry::new(ids));
         }
@@ -845,6 +1049,7 @@ pub(super) fn build<'a>(
         character,
         physics_2d,
         standalone_physics_3d,
+        prefab_instances,
         spatial_motors,
         navigation,
         board_view,
@@ -854,7 +1059,9 @@ pub(super) fn build<'a>(
         animation_machines,
         behavior_machines,
         behavior_visual_pointer,
+        script_visual_pointer,
         particles,
+        movement_trails,
     })
 }
 

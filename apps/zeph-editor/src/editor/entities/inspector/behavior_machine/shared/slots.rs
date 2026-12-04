@@ -7,6 +7,8 @@ use zeph_render::{
 use super::property_row;
 
 const STATE_OUTPUT_TYPE: &str = "State output writes the active state name and requires Text.";
+const INTEGER_SLOT_TYPE: &str =
+    "An integer comparison uses this slot. Change that condition before changing the slot type.";
 
 pub(super) struct SlotDraft {
     staged: BehaviorGraphSlots,
@@ -76,7 +78,7 @@ impl SlotDraft {
                         .hint_text("New variable slot")
                         .desired_width(125.0),
                 );
-                let (response, chosen) = choose_type(ui, "new-variable-type", &self.new_type, false);
+                let (response, chosen) = choose_type(ui, "new-variable-type", &self.new_type, None);
                 response.labelled_by(label.id).on_hover_text("New variable slot type");
                 if let Some(chosen) = chosen {
                     self.new_type = chosen;
@@ -101,12 +103,12 @@ impl SlotDraft {
                 ui.weak("Changing a type resets its condition and entry-write values.");
             }
             for (name, value) in &mut choices.variables {
-                let output = graph.state_variable.as_deref() == Some(name.as_str());
+                let restriction = required_type(graph, name);
                 let selected = property_row(ui, name, |ui, label| {
-                    let (response, chosen) = choose_type(ui, "slot-type", value, output);
+                    let (response, chosen) = choose_type(ui, "slot-type", value, restriction);
                     let response = response.labelled_by(label);
-                    if output {
-                        response.on_hover_text(STATE_OUTPUT_TYPE);
+                    if let Some((_, reason)) = restriction {
+                        response.on_hover_text(reason);
                     }
                     chosen
                 });
@@ -152,7 +154,7 @@ fn choose_type(
     ui: &mut egui::Ui,
     id: &str,
     current: &GameplayValue,
-    output: bool,
+    restriction: Option<(&str, &str)>,
 ) -> (egui::Response, Option<GameplayValue>) {
     let response = egui::ComboBox::from_id_salt(id)
         .selected_text(current.type_label())
@@ -167,16 +169,36 @@ fn choose_type(
             .into_iter()
             .find(|value| {
                 let selected = value.type_label() == current.type_label();
-                ui.add_enabled(
-                    !output || matches!(value, GameplayValue::Text(_)),
+                let allowed = restriction.is_none_or(|(kind, _)| kind == value.type_label());
+                let mut response = ui.add_enabled(
+                    allowed,
                     egui::Button::selectable(selected, value.type_label()),
-                )
-                .on_disabled_hover_text(STATE_OUTPUT_TYPE)
-                .clicked()
-                    && !selected
+                );
+                if let Some((_, reason)) = restriction {
+                    response = response.on_disabled_hover_text(reason);
+                }
+                response.clicked() && !selected
             })
         });
     (response.response, response.inner.flatten())
+}
+
+fn required_type(graph: &BehaviorStateMachine, name: &str) -> Option<(&'static str, &'static str)> {
+    if graph.state_variable.as_deref() == Some(name) {
+        return Some((
+            GameplayValue::Text(String::new()).type_label(),
+            STATE_OUTPUT_TYPE,
+        ));
+    }
+    graph
+        .transitions
+        .iter()
+        .flat_map(|edge| std::iter::once(&edge.when).chain(&edge.also))
+        .any(|condition| {
+            matches!(condition,
+            BehaviorCondition::CompareInteger { variable, .. } if variable == name)
+        })
+        .then(|| (GameplayValue::Integer(0).type_label(), INTEGER_SLOT_TYPE))
 }
 
 fn retype(graph: &mut BehaviorStateMachine, name: &str, replacement: &GameplayValue) {
@@ -202,7 +224,9 @@ fn retype(graph: &mut BehaviorStateMachine, name: &str, replacement: &GameplayVa
 
 #[cfg(test)]
 mod tests {
-    use zeph_render::{BehaviorState, BehaviorTransition, BehaviorWrite, CharacterTriggerPhase};
+    use zeph_render::{
+        BehaviorState, BehaviorTransition, BehaviorWrite, CharacterTriggerPhase, IntegerComparison,
+    };
 
     use super::*;
 
@@ -240,6 +264,51 @@ mod tests {
         );
         assert_eq!(required.variables["alert"], GameplayValue::Toggle(false));
         graph.transitions.clear();
+        assert_eq!(BehaviorGraphSlots::of(&graph)?, source);
+        Ok(())
+    }
+
+    #[test]
+    fn a_staged_integer_slot_requires_an_integer_binding_until_its_last_comparison_is_removed()
+    -> anyhow::Result<()> {
+        let mut graph = BehaviorStateMachine::default();
+        let source = BehaviorGraphSlots::of(&graph)?;
+        let mut draft = SlotDraft::default();
+        draft
+            .staged
+            .variables
+            .insert("score".into(), GameplayValue::Integer(0));
+        let choices = draft.choices(&source);
+        assert_eq!(choices.variables["score"], GameplayValue::Integer(0));
+        assert_eq!(required_type(&graph, "score"), None);
+
+        let comparison = BehaviorCondition::CompareInteger {
+            variable: "score".into(),
+            comparison: IntegerComparison::AtLeast,
+            value: 2,
+        };
+        graph.transitions.push(BehaviorTransition {
+            from: graph.initial.clone(),
+            to: graph.initial.clone(),
+            when: comparison.clone(),
+            also: vec![comparison],
+        });
+        assert_eq!(
+            required_type(&graph, "score"),
+            Some(("Integer", INTEGER_SLOT_TYPE))
+        );
+        assert!(matches!(
+            BehaviorGraphSlots::of(&graph)?.variables["score"],
+            GameplayValue::Integer(_)
+        ));
+
+        graph.transitions[0].when = BehaviorCondition::AfterTicks { ticks: 1 };
+        assert_eq!(
+            required_type(&graph, "score"),
+            Some(("Integer", INTEGER_SLOT_TYPE))
+        );
+        graph.transitions[0].also.clear();
+        assert_eq!(required_type(&graph, "score"), None);
         assert_eq!(BehaviorGraphSlots::of(&graph)?, source);
         Ok(())
     }

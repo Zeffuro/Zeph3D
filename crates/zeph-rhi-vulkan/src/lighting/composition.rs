@@ -286,6 +286,28 @@ impl Lighting {
         }
     }
 
+    pub(super) fn record_blend_sprites(
+        &self,
+        cmd: vk::CommandBuffer,
+        draws: &[Draw],
+        streams: &DrawStreams<'_>,
+    ) {
+        let mode = HdrWorldSpriteMode::Blend;
+        if !streams.kinds.sprites[mode as usize] {
+            return;
+        }
+        let pipeline = self.sprite_pipelines[mode as usize]
+            .as_ref()
+            .expect("prepared world sprite pipeline");
+        let mut active = vk::Pipeline::null();
+        for draw in draws
+            .iter()
+            .filter(|draw| draw.hdr_world_sprite_mode() == Some(mode))
+        {
+            self.record_billboard(cmd, pipeline, draw, streams, &mut active);
+        }
+    }
+
     fn record_billboard(
         &self,
         cmd: vk::CommandBuffer,

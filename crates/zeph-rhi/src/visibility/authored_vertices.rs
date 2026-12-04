@@ -196,6 +196,23 @@ impl AuthoredVertexStream {
             .context("invalid authored vertex tail")
     }
 
+    /// Copies a complete sealed span into a new tail without adding an upload retention range.
+    pub fn copy_sealed_vertices(&mut self, range: Range<usize>) -> Result<()> {
+        let chunk = self
+            .sealed
+            .chunks
+            .get(self.sealed.at(range.start))
+            .filter(|chunk| chunk.start() == range.start && chunk.end == range.end)
+            .context("invalid sealed authored vertex span")?;
+        ensure!(self.tail.is_empty(), "authored vertex tail is already open");
+        self.check_append(range.len())?;
+        let remaining = MAX_AUTHORED_VERTICES - self.sealed.len();
+        self.tail
+            .try_reserve_exact(chunk.data.capacity().min(remaining))?;
+        self.tail.extend_from_slice(chunk.slice());
+        Ok(())
+    }
+
     pub fn append_from_mesh(&mut self, mesh: &VisibilityMesh, range: Range<usize>) -> Result<()> {
         ensure!(
             mesh.material_vertex_count()
@@ -228,12 +245,18 @@ impl AuthoredVertexStream {
         Ok(())
     }
 
-    fn retain_range(&mut self, mesh: &VisibilityMesh, range: Range<usize>) {
-        let destination = self.sealed.len();
-        let retained = self.retained.get_or_insert_with(|| RetainedVertices {
+    /// Keep upload-copy ranges relative to this mesh when appending from multiple meshes.
+    pub fn retain_upload_source(&mut self, mesh: &VisibilityMesh) {
+        self.retained.get_or_insert_with(|| RetainedVertices {
             source: Arc::downgrade(&mesh.0),
             copies: Vec::new(),
         });
+    }
+
+    fn retain_range(&mut self, mesh: &VisibilityMesh, range: Range<usize>) {
+        let destination = self.sealed.len();
+        self.retain_upload_source(mesh);
+        let retained = self.retained.as_mut().expect("upload source set");
         if std::ptr::eq(retained.source.as_ptr(), Arc::as_ptr(&mesh.0)) {
             if let Some(last) = retained.copies.last_mut()
                 && last.source.end == range.start
@@ -284,6 +307,35 @@ impl AuthoredVertexStream {
 }
 
 impl VisibilityMesh {
+    /// Check whether two meshes retain the same backing vertices at these slots.
+    pub fn shares_material_vertex_span(&self, source: &Self, span: Range<usize>) -> bool {
+        let Some(count) = self.material_vertex_count() else {
+            return false;
+        };
+        if span.start >= span.end
+            || span.end > count
+            || source
+                .material_vertex_count()
+                .is_none_or(|count| span.end > count)
+        {
+            return false;
+        }
+        let mut slot = span.start;
+        while slot < span.end {
+            let (start, vertices) = self.material_vertex_chunk(slot).expect("checked mesh span");
+            let (old_start, old) = source
+                .material_vertex_chunk(slot)
+                .expect("checked mesh span");
+            let vertices = &vertices[slot - start..];
+            let old = &old[slot - old_start..];
+            if !std::ptr::eq(vertices.as_ptr(), old.as_ptr()) {
+                return false;
+            }
+            slot += vertices.len().min(old.len());
+        }
+        true
+    }
+
     pub fn authored_vertex_copies(&self, source: &Self) -> Option<&[AuthoredVertexCopy]> {
         let retained = self.0.retained_vertices.as_ref()?;
         std::ptr::eq(retained.source.as_ptr(), Arc::as_ptr(&source.0))

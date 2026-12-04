@@ -6,13 +6,15 @@ publish.workspace = true
 
 [features]
 gameplay-reload = ["zeph-gameplay/reload"]
-luau = ["dep:zeph-luau"]
+luau = ["dep:rayon", "dep:zeph-luau", "dep:scoped-tls-hkt"]
 luau-jit = ["luau", "zeph-luau/jit"]
-wasm = ["dep:zeph-wasm"]
+wasm = ["dep:zeph-wasm", "dep:scoped-tls-hkt"]
 
 [dependencies]
 anyhow.workspace = true
 glam.workspace = true
+rayon = { workspace = true, optional = true }
+scoped-tls-hkt = { version = "=0.1.5", optional = true }
 zeph-ecs.workspace = true
 zeph-gameplay.workspace = true
 zeph-input.workspace = true

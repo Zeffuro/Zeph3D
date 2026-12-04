@@ -4,7 +4,7 @@ use super::{
     HDR_TEMPORAL_COMPOSE_PASS, HDR_TEMPORAL_DEPTH_COPY_PASS, HDR_TEMPORAL_LAYERS_PASS,
     HDR_TEMPORAL_RESOLVE_PASS, LightingResource, LightingStage, LightingTemporal,
 };
-use crate::{AlphaMode, Draw, Frame, lighting::inputs::InputResources};
+use crate::{AlphaMode, Draw, Frame, HdrWorldSpriteMode, lighting::inputs::InputResources};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layers {
@@ -16,18 +16,25 @@ pub(super) enum Layers {
 impl Layers {
     pub(super) fn for_frame(frame: Frame<'_>) -> Self {
         let lighting = frame.lighting.unwrap();
-        if lighting.shows_world_guides()
-            && frame
-                .hdr_composition_draws()
+        let world_layers = lighting.shows_world_guides();
+        let composition_draws = frame.hdr_composition_draws();
+        if world_layers
+            && composition_draws
                 .iter()
                 .any(Draw::writes_hdr_composition_depth)
         {
             Self::CopyDepth
-        } else if frame.draws.iter().any(|draw| {
-            draw.alpha == AlphaMode::Blend
-                && !draw.is_hdr_overlay()
-                && (!draw.is_particle() || lighting.shows_particles())
-        }) {
+        } else if (world_layers
+            && frame.visibility.is_some()
+            && composition_draws
+                .iter()
+                .any(|draw| draw.hdr_world_sprite_mode() == Some(HdrWorldSpriteMode::Blend)))
+            || frame.draws.iter().any(|draw| {
+                draw.alpha == AlphaMode::Blend
+                    && !draw.is_hdr_overlay()
+                    && (!draw.is_particle() || lighting.shows_particles())
+            })
+        {
             Self::ReadOnly
         } else {
             Self::None

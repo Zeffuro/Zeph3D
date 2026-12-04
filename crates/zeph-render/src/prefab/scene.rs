@@ -127,6 +127,8 @@ impl EntityScene {
             particle_emitters: self.particle_emitters.clone(),
             sensor_connections: self.sensor_connections.clone(),
             gameplay_values: self.gameplay_values.clone(),
+            script_visual_pointer_events: self.script_visual_pointer_events,
+            world_selection: self.world_selection,
             terrain: self.terrain.clone(),
             editor_states: self.editor_states.clone(),
             prefab_members,

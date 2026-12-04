@@ -147,14 +147,13 @@ mod tests {
 
     #[test]
     fn project_preferences_key_survives_manifest_relocation() -> Result<()> {
-        let mut manifest: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../projects/showcase/project.json",
-        )))?;
+        let root = crate::test_showcase::root();
+        let bytes = fs::read(root.join(zeph_render::PROJECT_MANIFEST))?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
         let id = "edd7a48a-ae92-4764-b687-7aea7be15ddf";
         manifest["project_id"] = id.into();
-        let project = Project::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
-        for path in ["source/showcase.project.json", "export/project.json"] {
+        let project = Project::read_manifest_from(root, serde_json::to_vec(&manifest)?.as_slice())?;
+        for path in ["source/project.zephproject", "export/project.json"] {
             assert_eq!(project_key(Path::new(path), &project).as_deref(), Some(id));
         }
         Ok(())

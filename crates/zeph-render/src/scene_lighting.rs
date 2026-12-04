@@ -23,6 +23,7 @@ mod local_shadow;
 mod mesh;
 mod probe;
 mod radiance;
+mod screen_edges;
 pub use ambient_occlusion::AmbientOcclusionSettings;
 use boxes::LightingBox;
 pub use cascades::ShadowCascadeSettings;
@@ -33,6 +34,7 @@ pub use height_fog::HeightFogSettings;
 use local_lights::PreparedLocalLights;
 pub(crate) use mesh::{LightingMesh, MaterialPrimitive, append_flat};
 pub use radiance::RadianceCascades;
+pub use screen_edges::ScreenEdgeSettings;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -362,6 +364,8 @@ pub struct HdrSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bloom: Option<BloomSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_edges: Option<ScreenEdgeSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub grade: Option<GradeSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambient_occlusion: Option<AmbientOcclusionSettings>,
@@ -382,6 +386,7 @@ impl Default for HdrSettings {
             height_fog: None,
             shadow_cascades: None,
             bloom: None,
+            screen_edges: None,
             grade: None,
             ambient_occlusion: None,
             radiance_cascades: None,
@@ -520,6 +525,10 @@ impl Scene {
         self.lighting_settings()?.bloom
     }
 
+    pub fn screen_edges(&self) -> Option<ScreenEdgeSettings> {
+        self.lighting_settings()?.screen_edges
+    }
+
     pub fn grade(&self) -> Option<GradeSettings> {
         self.lighting_settings()?.grade
     }
@@ -560,6 +569,9 @@ impl HdrSettings {
         }
         if let Some(bloom) = self.bloom {
             bloom.validate()?;
+        }
+        if let Some(edges) = self.screen_edges {
+            edges.validate()?;
         }
         if let Some(grade) = self.grade {
             grade.validate()?;
@@ -897,6 +909,7 @@ impl PreparedLighting {
             vertices: &self.vertices,
             environment: None,
             radiance_3d: self.radiance_3d.as_ref(),
+            material_decals: None,
             uniforms: LightingUniforms {
                 camera_matrix: camera.clip.to_cols_array_2d(),
                 light_matrix: light_matrix.to_cols_array_2d(),
@@ -933,7 +946,14 @@ impl PreparedLighting {
                         .effects
                         .ambient_occlusion
                         .filter(|ao| ao.enabled && self.runtime_effects.occlusion == Authored)
-                        .map_or([0.0; 4], |ao| [ao.radius, ao.intensity, 0.0, 0.0]),
+                        .map_or([0.0; 4], |ao| {
+                            [
+                                ao.radius,
+                                ao.intensity,
+                                f32::from(u8::from(ao.multi_bounce)),
+                                0.0,
+                            ]
+                        }),
                 },
                 view_depth: camera.view_depth.to_array(),
                 height_fog: self
@@ -957,6 +977,12 @@ impl PreparedLighting {
                     .grade
                     .filter(|grade| grade.enabled)
                     .map(|g| g.balance.ranges())
+                    .unwrap_or_default(),
+                screen_edges: self
+                    .effects
+                    .screen_edges
+                    .filter(|edges| edges.enabled)
+                    .map(ScreenEdgeSettings::uniform)
                     .unwrap_or_default(),
             },
         }

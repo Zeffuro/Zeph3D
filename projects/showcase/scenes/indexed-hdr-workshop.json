@@ -1,0 +1,29 @@
+{
+  "id": "indexed-hdr-workshop",
+  "title": "Indexed HDR Workshop",
+  "background": [0.012, 0.019, 0.034],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": -0.75,
+    "sun_intensity": 2.4,
+    "environment": "courtyard",
+    "shadow_cascades": {},
+    "ambient_occlusion": { "radius": 0.55, "intensity": 1.0 },
+    "bloom": { "threshold": 0.72, "intensity": 0.18 },
+    "local_lights": [
+      {
+        "name": "Warm spot", "position": [-2.4, 3.2, 1.8],
+        "color": [1.0, 0.46, 0.19], "intensity": 54, "range": 8, "casts_shadows": true,
+        "spot": { "direction": [0.5, -1.0, -0.35], "inner_degrees": 25, "outer_degrees": 42 }
+      },
+      {
+        "name": "Cool fill", "position": [3.0, 1.7, -1.0],
+        "color": [0.19, 0.54, 1.0], "intensity": 16, "range": 6
+      }
+    ]
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/indexed-material-panel", "side": 128,
+    "orbit_radians_per_second": 0.18, "cooked_materials": true
+  }
+}

@@ -32,7 +32,8 @@ impl Lighting {
             ("vs_lit", &VERTEX_BUFFERS[..])
         };
         *slot = Some(gpu_errors(device, "creating HDR terrain pipeline", || {
-            let source = super::lighting_source(self.ray_shadows.is_some());
+            let source =
+                super::lighting_source(self.ray_shadows.is_some(), self.material_decals.is_some());
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("HDR terrain shader"),
                 source: wgpu::ShaderSource::Wgsl(

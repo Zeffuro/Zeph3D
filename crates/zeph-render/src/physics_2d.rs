@@ -12,6 +12,8 @@ mod play;
 #[cfg(test)]
 mod tests;
 pub(crate) use play::PhysicsScene2d;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(crate) use play::SpawnBody2d;
 pub use play::{BodySnapshot2d, PhysicsSnapshot2d, SensorEvent2d, SensorPhase2d};
 
 impl Scene {
@@ -71,7 +73,7 @@ impl EntityScene {
         validate_collider_placement(entity, moving_parent, world, shape)
     }
 
-    fn validate_2d_scene_features(&self) -> Result<()> {
+    pub(crate) fn validate_2d_scene_features(&self) -> Result<()> {
         ensure!(
             self.character.is_none()
                 && self.navigation.is_none()
@@ -171,6 +173,7 @@ pub(crate) fn movement_speed(entity: &Entity) -> Option<f32> {
     Some(entity.components.top_down_movement()?.speed)
 }
 
+#[derive(Clone, Copy)]
 struct ColliderPlacement {
     position: Vec2,
     rotation: f32,

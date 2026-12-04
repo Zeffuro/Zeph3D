@@ -1,9 +1,134 @@
 use anyhow::Result;
-use eframe::egui;
+use eframe::egui::{self, PointerButton};
 
-use super::{Editor, ViewCommand};
+use super::{Editor, Session, ViewCommand};
+use crate::editor::{
+    navigation::cursor::{CursorGrab, pointer_motion},
+    viewport::viewport_input_available,
+};
+
+const ORBIT_BUTTON: PointerButton = PointerButton::Secondary;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) struct CameraDrag {
+    view: egui::Id,
+    last: egui::Pos2,
+    grab: Option<CursorGrab>,
+}
+
+impl CameraDrag {
+    fn press(response: &egui::Response) -> Option<(Self, usize)> {
+        let ctx = &response.ctx;
+        let (position, first_motion) = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .enumerate()
+                .find_map(|(index, event)| match *event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: ORBIT_BUTTON,
+                        pressed: true,
+                        ..
+                    } if response.interact_rect.contains(pos) => Some((pos, index + 1)),
+                    _ => None,
+                })
+        })?;
+        (ctx.layer_id_at(position) == Some(response.layer_id)).then_some((
+            Self {
+                view: response.id,
+                last: position,
+                grab: None,
+            },
+            first_motion,
+        ))
+    }
+
+    fn available(response: &egui::Response) -> bool {
+        let ctx = &response.ctx;
+        response.enabled()
+            && !ctx.any_popup_open()
+            && ctx.memory(|memory| memory.allows_interaction(response.layer_id))
+            && ctx.input(|input| {
+                viewport_input_available(input)
+                    && !input.key_pressed(egui::Key::Escape)
+                    && !input.events.iter().any(|event| {
+                        matches!(event,
+                            egui::Event::Key { key: egui::Key::F1, pressed: true, modifiers, .. }
+                                if modifiers.matches_exact(egui::Modifiers::SHIFT)
+                        )
+                    })
+            })
+    }
+}
+
+impl Session {
+    fn sample_camera_drag(
+        &mut self,
+        response: &egui::Response,
+        press: Option<(CameraDrag, usize)>,
+    ) -> Result<bool> {
+        let Some((mut drag, first_motion)) = self
+            .camera_drag
+            .take()
+            .map(|drag| (drag, 0))
+            .or_else(|| press.map(|(drag, first_motion)| (Box::new(drag), first_motion)))
+            .filter(|(drag, _)| drag.view == response.id && response.has_focus())
+        else {
+            return Ok(false);
+        };
+        #[cfg(windows)]
+        if let Some(grab) = &mut drag.grab {
+            grab.observe();
+        }
+        let ctx = &response.ctx;
+        let (delta, held) = ctx.input(|input| {
+            pointer_motion(
+                input,
+                ORBIT_BUTTON,
+                first_motion,
+                drag.grab.is_some(),
+                &mut drag.last,
+            )
+        });
+        if delta != egui::Vec2::ZERO {
+            self.change_view(ViewCommand::Orbit {
+                yaw: -delta.x * 0.012,
+                pitch: -delta.y * 0.012,
+            })?;
+        }
+        if held {
+            if drag.grab.is_none() {
+                drag.grab = Some(CursorGrab::start_camera(
+                    ctx,
+                    response.interact_rect,
+                    &mut drag.last,
+                ));
+                ctx.request_repaint();
+            }
+            self.camera_drag = Some(drag);
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        Ok(delta != egui::Vec2::ZERO)
+    }
+}
 
 impl Editor {
+    pub(in crate::editor) fn game_camera_dragging(&self) -> bool {
+        self.play
+            .session
+            .as_ref()
+            .is_some_and(|session| session.camera_drag.is_some())
+    }
+
+    pub(in crate::editor) fn cancel_game_camera_drag(&mut self) {
+        if let Some(session) = self.play.session.as_mut() {
+            session.camera_drag = None;
+        }
+    }
+
     pub(in crate::editor) fn game_view_input(
         &mut self,
         ui: &egui::Ui,
@@ -27,6 +152,7 @@ impl Editor {
                 ]
             });
             if session.position_dialog.is_some() {
+                session.camera_drag = None;
                 self.preview_pending |= session
                     .renderer
                     .update_visual_pointer(session.extent(), None);
@@ -40,7 +166,15 @@ impl Editor {
                     .menu()
                     .is_some_and(zeph_ui::menu::Menu::captures_gameplay);
                 let navigation = session.renderer.has_navigation();
+                let can_orbit = session.renderer.has_character()
+                    && !navigation
+                    && !menu_had_input
+                    && CameraDrag::available(response);
+                let camera_press = (can_orbit && session.camera_drag.is_none())
+                    .then(|| CameraDrag::press(response))
+                    .flatten();
                 if std::mem::take(&mut session.focus_test_view)
+                    || camera_press.is_some()
                     || (navigation
                         && !menu_had_input
                         && response.clicked_by(egui::PointerButton::Secondary))
@@ -61,13 +195,19 @@ impl Editor {
                     .renderer
                     .update_visual_pointer(session.extent(), cursor);
                 session.collect_menu_input();
+                let menu_has_input = session
+                    .renderer
+                    .menu()
+                    .is_some_and(zeph_ui::menu::Menu::captures_gameplay);
+                if can_orbit && !menu_has_input && !mouse_used.button(ORBIT_BUTTON) {
+                    self.preview_pending |= session.sample_camera_drag(response, camera_press)?;
+                } else {
+                    session.camera_drag = None;
+                }
                 if navigation
                     && response.hovered()
                     && !menu_had_input
-                    && !session
-                        .renderer
-                        .menu()
-                        .is_some_and(zeph_ui::menu::Menu::captures_gameplay)
+                    && !menu_has_input
                     && let Some(point) = response.interact_pointer_pos()
                 {
                     use zeph_render::NavigationPointer;
@@ -102,22 +242,7 @@ impl Editor {
                     }
                     return Ok(());
                 }
-                if session.renderer.has_character()
-                    && response.hovered()
-                    && !session
-                        .renderer
-                        .menu()
-                        .is_some_and(zeph_ui::menu::Menu::captures_gameplay)
-                {
-                    if response.dragged_by(egui::PointerButton::Secondary)
-                        && !mouse_used.button(egui::PointerButton::Secondary)
-                    {
-                        let delta = response.drag_delta();
-                        session.change_view(ViewCommand::Orbit {
-                            yaw: -delta.x * 0.012,
-                            pitch: -delta.y * 0.012,
-                        })?;
-                    }
+                if session.renderer.has_character() && response.hovered() && !menu_has_input {
                     let scroll = mouse_used
                         .camera_scroll
                         .unwrap_or_else(|| ui.input(|input| input.smooth_scroll_delta.y));
@@ -125,6 +250,7 @@ impl Editor {
                         session.change_view(ViewCommand::Zoom {
                             distance_delta: -scroll * 0.006,
                         })?;
+                        self.preview_pending = true;
                     }
                 }
                 if !session.renderer.uses_wasm_action_input()

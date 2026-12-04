@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use eframe::egui::{self, Align, Layout, Pos2, Rect, Stroke, Vec2, vec2};
 
 use super::EditorApp;
@@ -66,12 +68,23 @@ impl EditorApp {
 
     fn workbench_run_tools(&mut self, ui: &mut egui::Ui) {
         let (id, label, icon) = match self.editor.play.mode() {
-            Mode::Editing => (PLAY_START, "Play in editor", Icon::Play),
-            Mode::Playing => (PLAY_PAUSE, "Pause editor play", Icon::Pause),
-            Mode::Paused => (PLAY_PAUSE, "Resume editor play", Icon::Play),
+            Mode::Editing => {
+                self.editor.scene_browser.sync(&self.editor.session);
+                let label = self
+                    .editor
+                    .scene_browser
+                    .index(&self.editor.selected)
+                    .map_or(Cow::Borrowed("Play in editor"), |index| {
+                        let title = &self.editor.session.project().scenes[index].title;
+                        Cow::Owned(format!("Play {title} in editor"))
+                    });
+                (PLAY_START, label, Icon::Play)
+            }
+            Mode::Playing => (PLAY_PAUSE, Cow::Borrowed("Pause editor play"), Icon::Pause),
+            Mode::Paused => (PLAY_PAUSE, Cow::Borrowed("Resume editor play"), Icon::Play),
         };
         self.editor
-            .toolbar_action(ui, id, label, |ui, label| icon.button(ui, label));
+            .toolbar_action(ui, id, &label, |ui, label| icon.button(ui, label));
         self.editor
             .toolbar_action(ui, PLAY_STOP, "Stop editor play", |ui, label| {
                 Icon::Stop.button(ui, label)
@@ -195,12 +208,93 @@ impl Icon {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, path::Path};
 
     use zeph_render::editing::EditCommand;
 
     use super::*;
     use crate::editor::{Document, workspace::SceneRunAction};
+
+    #[test]
+    fn workbench_play_names_the_launch_scene_and_follows_runtime_travel() -> anyhow::Result<()> {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+        let (document, session) = Document::load(&project)?;
+        let ctx = egui::Context::default();
+        let mut app = EditorApp::new(
+            &ctx,
+            None,
+            document,
+            session,
+            &project,
+            crate::editor::workspace::recents::RecentProjects::load(None),
+        );
+        app.editor.activate_scene_tab("title-screen".into())?;
+        assert_ne!(
+            app.editor.selected,
+            app.editor.session.inspect().default_scene
+        );
+        let tabs = app.editor.open_scene_tabs().to_vec();
+        let draw = |app: &mut EditorApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 420.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.workbench_toolbar(ui);
+                },
+            )
+        };
+        let output = draw(&mut app, Vec::new());
+        let play = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path) if path.closed && path.points.len() == 3 => {
+                    Some(path.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Play icon");
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: play,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = |app: &mut EditorApp| {
+            draw(app, vec![egui::Event::PointerMoved(play), pointer(true)]);
+            let clicked = draw(app, vec![pointer(false)]);
+            assert!(clicked.platform_output.events.iter().any(|event| matches!(
+                event,
+                egui::output::OutputEvent::Clicked(info)
+                    if info.label.as_deref() == Some("Play Signal Workshop in editor")
+            )));
+        };
+        let shows = |app: &mut EditorApp, label| {
+            draw(app, Vec::new()).shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            })
+        };
+
+        start(&mut app);
+        assert!(shows(&mut app, "Playing Signal Workshop"));
+        app.editor
+            .runtime_ui_command(zeph_ui::menu::Command::Activate)?;
+        assert!(shows(&mut app, "Playing Display and Graphics Exhibit"));
+        app.editor.invoke_action(PLAY_PAUSE, None)?;
+        assert!(shows(&mut app, "Paused in Display and Graphics Exhibit"));
+        assert_eq!(app.editor.selected, "title-screen");
+        assert_eq!(app.editor.open_scene_tabs(), tabs);
+
+        app.editor.invoke_action(PLAY_STOP, None)?;
+        assert!(!shows(&mut app, "Paused in Display and Graphics Exhibit"));
+        start(&mut app);
+        assert!(shows(&mut app, "Playing Signal Workshop"));
+        Ok(())
+    }
 
     #[test]
     fn workbench_tools_keep_their_edge_anchors_and_separate_run_from_options() -> anyhow::Result<()>

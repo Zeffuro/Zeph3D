@@ -106,9 +106,6 @@ impl Editor {
                                 {
                                     change = Some(Some(*draft));
                                 }
-                                if ui.button("Remove emitter").clicked() {
-                                    change = Some(None);
-                                }
                             });
                             if let Some(preview) = &mut self.particle_preview
                                 && preview.matches(&self.selected, entity)

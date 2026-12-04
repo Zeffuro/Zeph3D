@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 use wgpu::util::DeviceExt;
 use zeph_rhi::{
-    AlphaMode, Draw, Frame, HdrMotion, LIGHTING_SHADER, MAX_LIGHTING_VERTICES, MAX_VERTICES,
-    MaterialDetailVertex, MotionVertex,
+    AlphaMode, Draw, Frame, HdrMotion, MAX_LIGHTING_VERTICES, MAX_VERTICES, MaterialDetailVertex,
+    MotionVertex,
 };
 
 use super::{
@@ -127,7 +127,7 @@ impl Lighting {
         {
             let (new_flat, new_material, solid, textured, textured_radiance) =
                 gpu_errors(device, "creating HDR temporal velocity pipelines", || {
-                    let shader = velocity_shader(device);
+                    let shader = velocity_shader(device, self.material_decals.is_some());
                     let layouts = [Some(&self.scene_layout), Some(&velocity.layout)];
                     let flat = flat.then(|| {
                         velocity_pipeline(
@@ -386,14 +386,15 @@ pub(crate) fn opaque_material(draw: &Draw) -> Option<zeph_rhi::LightingMaterialB
         .flatten()
 }
 
-fn velocity_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
+fn velocity_shader(device: &wgpu::Device, material_decals: bool) -> wgpu::ShaderModule {
     let temporal = concat!(
         include_str!("../../shaders/viewport/reprojection.wgsl"),
         include_str!("../../shaders/viewport/temporal/settings.wgsl"),
         include_str!("../../shaders/viewport/temporal/motion.wgsl"),
         include_str!("../../shaders/lighting/velocity.wgsl"),
     );
-    let lighting = LIGHTING_SHADER.replace("/* invariant with HDR velocity */", "@invariant");
+    let lighting = super::lighting_source(false, material_decals)
+        .replace("/* invariant with HDR velocity */", "@invariant");
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("HDR temporal velocity shader"),
         source: wgpu::ShaderSource::Wgsl(format!("{lighting}\n{temporal}").into()),

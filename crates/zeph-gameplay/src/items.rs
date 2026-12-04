@@ -12,6 +12,8 @@ pub const MAX_GAMEPLAY_ITEMS_JSON_BYTES: usize = 1024 * 1024;
 pub struct GameplayItem {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq)]
@@ -37,6 +39,7 @@ impl TryFrom<Vec<GameplayItem>> for GameplayItems {
             return Err("item list is limited to 4096 entries");
         }
         let mut ids = HashSet::with_capacity(items.len());
+        let mut json_bytes = r#"{"items":[]}"#.len() + items.len().saturating_sub(1);
         for item in &items {
             if !valid_gameplay_name(item.id.as_bytes()) {
                 return Err(
@@ -49,9 +52,55 @@ impl TryFrom<Vec<GameplayItem>> for GameplayItems {
             if !valid_gameplay_text(item.label.as_bytes()) {
                 return Err("item labels accept up to 64 printable ASCII bytes");
             }
+            if let Some(icon) = &item.icon
+                && !valid_texture_id(icon)
+            {
+                return Err("item icons require a canonical texture asset ID");
+            }
+            json_bytes += item_json_bytes(item);
+            if json_bytes > MAX_GAMEPLAY_ITEMS_JSON_BYTES {
+                return Err("item list exceeds the 1 MiB JSON limit");
+            }
         }
         Ok(Self(items.into()))
     }
+}
+
+fn valid_texture_id(id: &str) -> bool {
+    let Some(path) = id.strip_prefix("texture/") else {
+        return false;
+    };
+    // Keep the Wasm guest SDK independent of the cooked asset crate's AssetId.
+    id.len() <= 255
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'-')
+                })
+                && !matches!(part, "con" | "prn" | "aux" | "nul")
+                && !matches!(
+                    part.as_bytes(),
+                    [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
+                )
+        })
+}
+
+fn item_json_bytes(item: &GameplayItem) -> usize {
+    let label_escapes = item
+        .label
+        .bytes()
+        .filter(|&byte| matches!(byte, b'"' | b'\\'))
+        .count();
+    r#"{"id":"","label":""}"#.len()
+        + item.id.len()
+        + item.label.len()
+        + label_escapes
+        + item
+            .icon
+            .as_ref()
+            .map_or(0, |icon| r#","icon":"""#.len() + icon.len())
 }
 
 impl Serialize for GameplayItems {

@@ -111,6 +111,7 @@ mod tests {
             .map(|i| GameplayItem {
                 id: format!("item-{i}"),
                 label: format!("Item {i}"),
+                icon: None,
             })
             .collect();
         let items = GameplayItems::try_from(entries.clone()).map_err(anyhow::Error::msg)?;
@@ -189,6 +190,7 @@ mod tests {
             .map(|i| GameplayItem {
                 id: format!("item-{i}"),
                 label: format!("Item {i}"),
+                icon: None,
             })
             .collect::<Vec<_>>();
         let items = GameplayItems::try_from(entries).map_err(anyhow::Error::msg)?;

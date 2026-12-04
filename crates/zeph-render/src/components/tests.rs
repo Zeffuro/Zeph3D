@@ -4,6 +4,74 @@ use super::*;
 use crate::EntityVisual;
 
 #[test]
+fn character_motor_box_fields_edit_atomically_and_preserve_the_capsule_profile() -> Result<()> {
+    use crate::editing::{EditCommand, EditSession, PropertyPatch};
+
+    let manifest = json!({
+        "version": 1, "title": "Motor shapes", "default_scene": "world",
+        "scenes": [{"id": "world", "title": "World", "background": [0, 0, 0],
+            "geometry": {"type": "entities", "entities": [
+                {"id": "actor", "name": "Actor", "components": [
+                    {"type": CHARACTER_MOTOR_3D_ID, "version": 1, "fields": {"radius": 0.5}}
+                ]}
+            ]}}]
+    });
+    let mut session = EditSession::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
+    let initial = session.manifest_json()?;
+    let patch = |session: &EditSession, fields: Value| {
+        serde_json::from_value::<PropertyPatch>(json!({
+            "revision": session.revision(),
+            "edits": [{"scene": "world", "entities": ["actor"], "component": CHARACTER_MOTOR_3D_ID,
+                "fields": fields}]
+        }))
+    };
+    let settings = |session: &EditSession| {
+        session.project().scenes[0].entities().unwrap().entities[0]
+            .components
+            .character_motor_3d()
+            .unwrap()
+    };
+    assert_eq!(settings(&session).motor.shape, MotorShape3d::Capsule);
+    for fields in [
+        json!({"box": true, "width": 0.04}),
+        json!({"box": true, "height": 0.04}),
+        json!({"box": true, "depth": 0.04}),
+    ] {
+        let invalid = patch(&session, fields)?;
+        assert!(session.apply_property_patch(invalid).is_err());
+        assert_eq!(session.manifest_json()?, initial);
+        assert!(!session.can_undo());
+    }
+
+    let fields = json!({"box": true, "width": 0.8, "height": 0.6, "depth": 0.9});
+    let box_edit = patch(&session, fields)?;
+    assert!(session.apply_property_patch(box_edit)?.changed);
+    let authored = session.manifest_json()?;
+    let restarted = EditSession::read_manifest(authored.as_slice())?;
+    assert_eq!(
+        settings(&restarted).motor.shape,
+        MotorShape3d::Box {
+            width: 0.8,
+            depth: 0.9
+        }
+    );
+    assert_eq!(settings(&restarted).motor.height, 0.6);
+    assert_eq!(settings(&restarted).motor.radius, 0.5);
+
+    let capsule_edit = patch(&session, json!({"box": null, "height": 1.7}))?;
+    assert!(session.apply_property_patch(capsule_edit)?.changed);
+    assert_eq!(settings(&session).motor.shape, MotorShape3d::Capsule);
+    assert_eq!(settings(&session).motor.radius, 0.5);
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, authored);
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, initial);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, authored);
+    Ok(())
+}
+
+#[test]
 fn physics_2d_components_validate_and_round_trip() -> Result<()> {
     let mut components = ComponentSet::default();
     components.set_present(CHARACTER_BODY_2D_ID, true)?;

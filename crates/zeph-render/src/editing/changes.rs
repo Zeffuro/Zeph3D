@@ -11,7 +11,8 @@ use crate::{
     AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, ColliderFilter,
     CollisionLayer, EntityScene, EntityTransform, FogSettings, Geometry, GradeSettings,
     HdrSettings, HeightFogSettings, LocalLight, PhysicsCollider, PhysicsConstraint, PhysicsHinge,
-    PrefabLibrary, Project, Projection, Scene, VisibilityTransparency, WorldSprite,
+    PrefabLibrary, Project, Projection, Scene, ScreenEdgeSettings, VisibilityTransparency,
+    WorldSprite,
     recipe::RecipeLibrary,
     runtime_ui::{GameplayLabel, GameplayVisibility},
 };
@@ -21,6 +22,8 @@ pub(super) enum Change {
     RuntimeUi(AssetId, Option<Document>),
     LinkedRuntimeUi(Box<super::runtime_ui::LinkedChange>),
     GameplayValues(usize, BTreeMap<String, crate::GameplayValue>),
+    ScriptVisualPointerEvents(usize, bool),
+    WorldSelection(usize, Box<Option<crate::WorldSelectionSettings>>),
     GameVariables(BTreeMap<String, crate::GameplayValue>),
     GameplayCatalog(crate::GameplayCatalog),
     GameplayUiActions(usize, BTreeMap<String, crate::GameplayUiAction>),
@@ -82,6 +85,8 @@ enum Target<'a> {
     RuntimeUi(&'a AssetId),
     LinkedRuntimeUi,
     GameplayValues(usize),
+    ScriptVisualPointerEvents(usize),
+    WorldSelection(usize),
     GameVariables,
     GameplayCatalog,
     GameplayUiActions(usize),
@@ -116,6 +121,24 @@ enum Target<'a> {
 }
 
 impl Change {
+    pub(super) fn affects_item_icons(&self) -> bool {
+        matches!(
+            self,
+            Self::GameplayValues(..)
+                | Self::GameVariables(_)
+                | Self::GameplayUiActions(..)
+                | Self::RuntimeUiAttachment(_)
+                | Self::DefaultRuntimeUi(_)
+                | Self::FinishMarker(..)
+                | Self::Entities(..)
+                | Self::BehaviorGraph { .. }
+                | Self::AppendedScene(..)
+                | Self::ConvertedScene(..)
+                | Self::Prefabs(..)
+                | Self::RecipePackages(_)
+        )
+    }
+
     pub(super) fn validate_scene_dependencies(&self, project: &Project) -> Result<()> {
         let validate = |scene: &Scene| {
             scene.validate_light_attachments()?;
@@ -146,6 +169,8 @@ impl Change {
             Self::RuntimeUi(ref id, _) => Target::RuntimeUi(id),
             Self::LinkedRuntimeUi(_) => Target::LinkedRuntimeUi,
             Self::GameplayValues(scene, _) => Target::GameplayValues(scene),
+            Self::ScriptVisualPointerEvents(scene, _) => Target::ScriptVisualPointerEvents(scene),
+            Self::WorldSelection(scene, _) => Target::WorldSelection(scene),
             Self::GameVariables(_) => Target::GameVariables,
             Self::GameplayCatalog(_) => Target::GameplayCatalog,
             Self::GameplayUiActions(scene, _) => Target::GameplayUiActions(scene),
@@ -246,6 +271,18 @@ impl Change {
                 );
             }
             Self::GameVariables(values) => mem::swap(&mut project.game_variables, values),
+            Self::ScriptVisualPointerEvents(scene, enabled) => {
+                mem::swap(
+                    &mut entity_scene_mut(project, *scene).script_visual_pointer_events,
+                    enabled,
+                );
+            }
+            Self::WorldSelection(scene, settings) => {
+                mem::swap(
+                    &mut entity_scene_mut(project, *scene).world_selection,
+                    settings,
+                );
+            }
             Self::GameplayCatalog(catalog) => mem::swap(&mut project.gameplay_catalog, catalog),
             Self::GameplayUiActions(scene, actions) => {
                 let ui = project.scenes[*scene]
@@ -426,6 +463,12 @@ impl Change {
                 &entity_scene(project, *scene).gameplay_values != values
             }
             Self::GameVariables(values) => &project.game_variables != values,
+            Self::ScriptVisualPointerEvents(scene, enabled) => {
+                entity_scene(project, *scene).script_visual_pointer_events != *enabled
+            }
+            Self::WorldSelection(scene, settings) => {
+                entity_scene(project, *scene).world_selection != **settings
+            }
             Self::GameplayCatalog(catalog) => &project.gameplay_catalog != catalog,
             Self::GameplayUiActions(scene, actions) => project.scenes[*scene]
                 .runtime_ui
@@ -545,6 +588,14 @@ impl Target<'_> {
                 Change::GameplayValues(scene, entity_scene(project, scene).gameplay_values.clone())
             }
             Self::GameVariables => Change::GameVariables(project.game_variables.clone()),
+            Self::ScriptVisualPointerEvents(scene) => Change::ScriptVisualPointerEvents(
+                scene,
+                entity_scene(project, scene).script_visual_pointer_events,
+            ),
+            Self::WorldSelection(scene) => Change::WorldSelection(
+                scene,
+                Box::new(entity_scene(project, scene).world_selection),
+            ),
             Self::GameplayCatalog => Change::GameplayCatalog(project.gameplay_catalog.clone()),
             Self::GameplayUiActions(scene) => {
                 let ui = project.scenes[scene]
@@ -703,6 +754,11 @@ fn same_hdr(a: &HdrSettings, b: &HdrSettings) -> bool {
         )
         && a.shadow_cascades == b.shadow_cascades
         && same_optional(a.bloom, b.bloom, BloomSettings::same_authored_value)
+        && same_optional(
+            a.screen_edges,
+            b.screen_edges,
+            ScreenEdgeSettings::same_authored_value,
+        )
         && same_optional(a.grade, b.grade, GradeSettings::same_authored_value)
         && same_optional(
             a.ambient_occlusion,
@@ -743,6 +799,11 @@ pub(super) fn reverse(project: &mut Project, changes: &mut [Change]) {
         change.swap(project);
     }
     changes.reverse();
+    if changes.iter().any(Change::affects_item_icons) {
+        project.item_icon_textures = project
+            .collect_item_icon_texture_ids()
+            .expect("committed item icon IDs were validated");
+    }
 }
 
 pub(super) fn coalesce(project: &mut Project, mut changes: Vec<Change>) -> Vec<Change> {

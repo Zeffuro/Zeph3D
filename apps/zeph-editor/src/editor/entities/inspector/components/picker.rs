@@ -1,8 +1,9 @@
 use super::super::visual::{MachineStart, machine_start};
 use eframe::egui;
 use zeph_render::components::{
-    ANIMATION_STATE_MACHINE_ID, CAMERA_OBSTACLE_ID, ComponentDescriptor, LUAU_SCRIPT_ID,
-    OUTLINE_ID, WASM_SCRIPT_ID, descriptors,
+    ANIMATION_STATE_MACHINE_ID, BONE_TRIGGER_3D_ID, CAMERA_OBSTACLE_ID, ComponentDescriptor,
+    LUAU_SCRIPT_ID, MOVEMENT_TRAIL_ID, OUTLINE_ID, POINTER_AREA_ID, VISUAL_YAW_ID, WASM_SCRIPT_ID,
+    WORLD_SELECTABLE_ID, descriptors,
 };
 use zeph_render::{
     BEHAVIOR_STATE_MACHINE_ID, EntityVisual, Project,
@@ -66,12 +67,19 @@ impl Entry<'_> {
             Self::ParticleEmitter => "Effects",
             Self::CharacterController => "Gameplay",
             Self::AnimationMachine(_) => "Animation",
-            Self::Registered(descriptor) if descriptor.id == BEHAVIOR_STATE_MACHINE_ID => {
+            Self::Registered(descriptor)
+                if matches!(
+                    descriptor.id,
+                    BEHAVIOR_STATE_MACHINE_ID | POINTER_AREA_ID | WORLD_SELECTABLE_ID
+                ) =>
+            {
                 "Gameplay"
             }
             Self::Registered(descriptor) if physics_2d::contains(descriptor.id) => "2D",
             Self::Registered(descriptor) if physics_3d::contains(descriptor.id) => "Physics 3D",
+            Self::Registered(descriptor) if descriptor.id == BONE_TRIGGER_3D_ID => "Physics 3D",
             Self::Registered(descriptor) if descriptor.id == CAMERA_OBSTACLE_ID => "Camera",
+            Self::Registered(descriptor) if descriptor.id == MOVEMENT_TRAIL_ID => "Effects",
             Self::Registered(descriptor)
                 if matches!(descriptor.id, LUAU_SCRIPT_ID | WASM_SCRIPT_ID) =>
             {
@@ -96,14 +104,26 @@ impl Entry<'_> {
             Self::Registered(descriptor) if descriptor.id == BEHAVIOR_STATE_MACHINE_ID => {
                 "Author states and transitions that respond to sensors, timers, gameplay variables, and input. Each state can optionally control movement."
             }
+            Self::Registered(descriptor) if descriptor.id == POINTER_AREA_ID => {
+                "Add a mouse hit area at this entity's pivot. It can coexist with a visual or physics collider."
+            }
+            Self::Registered(descriptor) if descriptor.id == WORLD_SELECTABLE_ID => {
+                "Include this entity when cycling through World Selection with a keyboard or controller."
+            }
             Self::Registered(descriptor) if descriptor.id == OUTLINE_ID => {
                 "Add a depth-tested silhouette to a Sprite, Cube, closed opaque mesh, or opaque skinned model."
+            }
+            Self::Registered(descriptor) if descriptor.id == VISUAL_YAW_ID => {
+                "Adjust the direction an imported model faces. Its controller and colliders keep their orientation."
             }
             Self::Registered(descriptor) if physics_2d::contains(descriptor.id) => {
                 physics_2d::description(descriptor.id)
             }
             Self::Registered(descriptor) if physics_3d::contains(descriptor.id) => {
                 physics_3d::description(descriptor.id)
+            }
+            Self::Registered(descriptor) if descriptor.id == BONE_TRIGGER_3D_ID => {
+                "Detects characters inside a box attached to a joint on the skinned parent."
             }
             _ => self.id(),
         }
@@ -354,11 +374,22 @@ fn matches_entry(query: &str, entry: Entry<'_>) -> bool {
         matches_name(word, entry.label())
             || matches_name(word, entry.id())
             || matches_name(word, entry.category())
+            || (entry.id() == VISUAL_YAW_ID && matches_name(word, "model forward facing"))
             || (matches!(entry, Entry::AnimationMachine(_)) && matches_name(word, "animator"))
     })
 }
 
 fn can_attach(selection: &SelectionView<'_>, descriptor: &ComponentDescriptor) -> bool {
+    if descriptor.id == VISUAL_YAW_ID {
+        let mut visual_for = selection.authored.visual_resolver();
+        if !selection
+            .entities
+            .iter()
+            .all(|entity| visual_for(entity).is_some_and(EntityVisual::supports_visual_yaw))
+        {
+            return false;
+        }
+    }
     let mut missing = false;
     for entity in &selection.entities {
         match entity.components.get(descriptor.id) {

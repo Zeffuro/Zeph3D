@@ -1,13 +1,20 @@
-use anyhow::{Result, ensure};
-use glam::{Mat4, Vec3};
-use std::collections::HashMap;
+use anyhow::{Context, Result, ensure};
+use glam::{Mat3, Mat4, Vec3};
+use std::{collections::HashMap, sync::Arc};
 use zeph_gameplay::{
     OutlineStyle,
     properties::{EntityProperties, valid_world_transform},
 };
-use zeph_schedule::ComponentAccess;
+use zeph_schedule::{ComponentAccess, Resources};
 
-use crate::{EntityId, Extraction, LocalTransform, Pose, Runtime, script_state::ScriptState};
+use crate::{
+    EntityId, Extraction, LocalTransform, Pose, Runtime, Visual, VisualTransform,
+    script_state::ScriptState,
+};
+
+type PrefabVisualRest = (Visual, Mat3);
+pub(super) type VisualTransformConstraint =
+    Arc<dyn Fn(EntityId, Option<&PrefabVisualRest>, Mat4) -> Result<()> + Send + Sync>;
 
 impl Pose {
     pub(crate) fn begin_script_property_tick(&mut self) {
@@ -26,6 +33,22 @@ impl Pose {
             rotation_driven: self.has_spin,
             outline,
         }
+    }
+}
+
+impl LocalTransform {
+    pub(crate) fn from_script_properties(properties: EntityProperties) -> Self {
+        Self {
+            translation: Vec3::from_array(properties.translation),
+            rotation: properties.rotation,
+            scale: Vec3::from_array(properties.scale),
+        }
+    }
+
+    pub(crate) fn copy_into_script_properties(self, properties: &mut EntityProperties) {
+        properties.translation = self.translation.to_array();
+        properties.rotation = self.rotation;
+        properties.scale = self.scale.to_array();
     }
 }
 
@@ -49,32 +72,73 @@ impl TopologyState {
             *self = Self::Dirty;
         }
     }
-}
 
-impl Runtime {
-    pub(super) fn refresh_property_hierarchy(&mut self) {
-        if self.property_topology != TopologyState::Dirty {
+    pub fn refresh(&mut self, resources: &mut Resources) {
+        if *self != Self::Dirty {
             return;
         }
         let hierarchy = TransformHierarchy::from_scene(
-            &self
-                .resources
-                .get::<Extraction>()
-                .expect("scene extraction"),
+            &resources.get::<Extraction>().expect("scene extraction"),
         );
-        self.resources
+        resources
             .get_mut::<ScriptState>()
             .expect("registered property script")
             .hierarchy = hierarchy;
-        self.property_topology = TopologyState::Ready;
+        *self = Self::Ready;
+    }
+}
+
+impl Runtime {
+    /// Validate a visual's candidate world transform before a script edit commits.
+    pub fn constrain_script_visual_transforms(
+        &mut self,
+        check: impl Fn(EntityId, Option<&PrefabVisualRest>, Mat4) -> Result<()> + Send + Sync + 'static,
+    ) {
+        self.resources
+            .get_mut::<Extraction>()
+            .expect("extraction resource")
+            .script_visual_constraint = Some(Arc::new(check));
+        self.property_topology.node_added();
+    }
+
+    /// Permit scripts to edit this branch through a discovered entity handle.
+    /// The caller must ensure that simulation and rendering support motion on this branch.
+    pub fn allow_runtime_transform_writes(&mut self, entity: EntityId) -> Result<()> {
+        self.world.get::<Pose>(entity)?;
+        let mut scene = self
+            .resources
+            .get_mut::<Extraction>()
+            .expect("scene extraction");
+        let index = *scene
+            .indices
+            .get(&entity)
+            .context("entity is outside this scene")?;
+        if !scene.nodes[index].runtime_transform_writable {
+            scene.nodes[index].runtime_transform_writable = true;
+            self.property_topology.node_added();
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_property_hierarchy(&mut self) {
+        if self.property_topology == TopologyState::Unused
+            && crate::raycasts::has_source()
+            && self.resources.get::<ScriptState>().is_some()
+        {
+            self.property_topology.enable();
+        }
+        self.property_topology.refresh(&mut self.resources);
     }
 }
 
 struct Link {
     entity: EntityId,
+    runtime_transform_writable: bool,
     parent: Option<usize>,
     first_child: Option<usize>,
     next_sibling: Option<usize>,
+    local_visual: VisualTransform,
+    indexed_prefab_rest: Option<Arc<PrefabVisualRest>>,
 }
 
 #[derive(Default)]
@@ -84,28 +148,48 @@ pub(super) struct TransformHierarchy {
     ancestors: Vec<usize>,
     pending: Vec<(usize, Mat4)>,
     replacements: HashMap<EntityId, LocalTransform>,
+    visual_constraint: Option<VisualTransformConstraint>,
 }
 
 impl TransformHierarchy {
     fn from_scene(scene: &Extraction) -> Self {
         let mut links: Vec<Link> = Vec::with_capacity(scene.nodes.len());
         for node in &scene.nodes {
-            let index = links.len();
-            let next_sibling = node
-                .parent
-                .and_then(|parent| links[parent].first_child.replace(index));
             links.push(Link {
                 entity: node.entity,
+                runtime_transform_writable: node.runtime_transform_writable,
                 parent: node.parent,
                 first_child: None,
-                next_sibling,
+                next_sibling: None,
+                local_visual: node.local_visual.clone(),
+                indexed_prefab_rest: node.indexed_prefab_rest.clone(),
             });
+        }
+        for index in (0..links.len()).rev() {
+            if let Some(parent) = links[index].parent {
+                links[index].next_sibling = links[parent].first_child.replace(index);
+            }
         }
         Self {
             indices: scene.indices.clone(),
             links,
+            visual_constraint: scene.script_visual_constraint.clone(),
             ..Self::default()
         }
+    }
+
+    pub fn child(&self, entity: EntityId, index: usize) -> Option<EntityId> {
+        let mut child = self.links[*self.indices.get(&entity)?].first_child?;
+        for _ in 0..index {
+            child = self.links[child].next_sibling?;
+        }
+        Some(self.links[child].entity)
+    }
+
+    pub fn runtime_transform_writable(&self, entity: EntityId) -> bool {
+        self.indices
+            .get(&entity)
+            .is_some_and(|&index| self.links[index].runtime_transform_writable)
     }
 
     pub fn apply(
@@ -145,7 +229,12 @@ impl TransformHierarchy {
                 "duplicate target transform in script update"
             );
             for &(id, next) in edits {
-                let mut ancestor = self.links[self.indices[&id]].parent;
+                let index = *self
+                    .indices
+                    .get(&id)
+                    .context("script transform target is outside this scene")?;
+                components.get::<Pose>(id)?;
+                let mut ancestor = self.links[index].parent;
                 let mut covered = false;
                 while let Some(index) = ancestor {
                     if self.replacements.contains_key(&self.links[index].entity) {
@@ -191,6 +280,14 @@ impl TransformHierarchy {
                 valid_world_transform(world),
                 "script edit would produce an out-of-range or singular world transform"
             );
+            if let Some(check) = &self.visual_constraint {
+                let link = &self.links[node];
+                check(
+                    link.entity,
+                    link.indexed_prefab_rest.as_deref(),
+                    link.local_visual.apply(world),
+                )?;
+            }
             let mut child = self.links[node].first_child;
             while let Some(i) = child {
                 let link = &self.links[i];

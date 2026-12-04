@@ -183,15 +183,14 @@ pub(super) fn settings(
 }
 
 fn time_field(ui: &mut egui::Ui, name: &str, time: &mut f32, max: f32) {
-    ui.horizontal_wrapped(|ui| {
-        let label = ui.label(name);
+    super::super::workbench_inspector::property_row(ui, name, |ui, label| {
         ui.add(
             egui::DragValue::new(time)
                 .range(0.0..=max)
                 .speed(0.01)
                 .suffix(" s"),
         )
-        .labelled_by(label.id);
+        .labelled_by(label);
     });
 }
 

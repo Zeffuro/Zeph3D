@@ -89,9 +89,14 @@ impl ImportedMaterial {
         ensure!(
             self.base_color
                 .iter()
-                .chain(&self.emissive)
                 .all(|value| (0.0..=1.0).contains(value)),
-            "imported material color or emissive factor outside 0..=1"
+            "imported material color outside 0..=1"
+        );
+        ensure!(
+            self.emissive
+                .iter()
+                .all(|value| value.is_finite() && *value >= 0.0),
+            "imported emissive factor must be finite and nonnegative"
         );
         ensure!(
             self.normal_scale.is_finite(),

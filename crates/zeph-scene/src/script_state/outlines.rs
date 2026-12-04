@@ -8,12 +8,38 @@ use crate::{EntityId, Runtime};
 #[derive(Default)]
 pub(crate) struct ScriptOutlines {
     styles: HashMap<EntityId, Entry>,
-    changed: bool,
+    dirty: Vec<EntityId>,
 }
 
 struct Entry {
     style: OutlineStyle,
     changed: bool,
+}
+
+impl ScriptOutlines {
+    pub(crate) fn bind(&mut self, entity: EntityId, style: OutlineStyle) {
+        self.styles.insert(
+            entity,
+            Entry {
+                style,
+                changed: false,
+            },
+        );
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(crate) fn retire(&mut self, entities: impl Iterator<Item = EntityId>) {
+        let mut removed_dirty = false;
+        for entity in entities {
+            removed_dirty |= self
+                .styles
+                .remove(&entity)
+                .is_some_and(|entry| entry.changed);
+        }
+        if removed_dirty {
+            self.dirty.retain(|entity| self.styles.contains_key(entity));
+        }
+    }
 }
 
 #[cfg(any(feature = "luau", feature = "wasm"))]
@@ -29,8 +55,9 @@ impl ScriptOutlines {
             .expect("validated script outline");
         if current.style != style {
             current.style = style;
-            current.changed = true;
-            self.changed = true;
+            if !std::mem::replace(&mut current.changed, true) {
+                self.dirty.push(entity);
+            }
         }
     }
 }
@@ -47,28 +74,22 @@ impl Runtime {
             .get_mut::<ScriptState>()
             .expect("script state")
             .outlines
-            .styles
-            .insert(
-                entity,
-                Entry {
-                    style,
-                    changed: false,
-                },
-            );
+            .bind(entity, style);
         Ok(())
     }
 
     pub fn drain_script_outline_changes(&mut self, mut apply: impl FnMut(EntityId, OutlineStyle)) {
-        if let Some(mut state) = self.resources.get_mut::<ScriptState>()
-            && state.outlines.changed
-        {
+        if let Some(mut state) = self.resources.get_mut::<ScriptState>() {
             let outlines = &mut state.outlines;
-            for (&entity, entry) in &mut outlines.styles {
+            for entity in outlines.dirty.drain(..) {
+                let entry = outlines
+                    .styles
+                    .get_mut(&entity)
+                    .expect("dirty script outline");
                 if std::mem::take(&mut entry.changed) {
                     apply(entity, entry.style);
                 }
             }
-            outlines.changed = false;
         }
     }
 }

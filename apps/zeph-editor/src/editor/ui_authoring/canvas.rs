@@ -252,7 +252,11 @@ impl Editor {
         Ok(())
     }
 
-    fn ui_resize_hit(&mut self, viewport: egui::Rect, point: egui::Pos2) -> Result<bool> {
+    pub(super) fn ui_resize_hit(
+        &mut self,
+        viewport: egui::Rect,
+        point: egui::Pos2,
+    ) -> Result<bool> {
         let Some((scene, id, document)) = attached_document(&self.session, &self.selected) else {
             return Ok(false);
         };
@@ -262,9 +266,9 @@ impl Editor {
             .as_ref()
             .filter(|selection| &selection.document == id)
             .map(|selection| selection.widget);
-        let preview = self
-            .ui_authoring
-            .preview(document, scene_startup_page(scene, document))?;
+        let preview =
+            self.ui_authoring
+                .preview(id, document, scene_startup_page(scene, document))?;
         Ok(
             ResizeHandle::selected(document, preview, selected, viewport)
                 .is_some_and(|handle| handle.hit.contains(point)),
@@ -286,9 +290,9 @@ impl Editor {
             .selection
             .clone()
             .filter(|selection| &selection.document == id);
-        let inspection = self
-            .ui_authoring
-            .preview(document, scene_startup_page(scene, document))?;
+        let inspection =
+            self.ui_authoring
+                .preview(id, document, scene_startup_page(scene, document))?;
         let dimensions = inspection.settings.dimensions();
         if let Some(selection) = selected
             && let Some(handle) =
@@ -357,7 +361,11 @@ pub(super) fn canvas_rect(
     egui::Rect::from_min_max(point(bounds.min), point(bounds.max))
 }
 
-fn canvas_point(rect: egui::Rect, point: egui::Pos2, [width, height]: [f32; 2]) -> [f32; 2] {
+pub(super) fn canvas_point(
+    rect: egui::Rect,
+    point: egui::Pos2,
+    [width, height]: [f32; 2],
+) -> [f32; 2] {
     let relative = (point - rect.min) / rect.size();
     [relative.x * width, relative.y * height]
 }
@@ -418,10 +426,11 @@ mod tests {
             );
         };
         let point = |editor: &mut Editor, id| {
-            let (_, document) = document_for_scene(&editor.session, &editor.selected).unwrap();
+            let (document_id, document) =
+                document_for_scene(&editor.session, &editor.selected).unwrap();
             let inspection = editor
                 .ui_authoring
-                .preview(document, document.startup_layer)
+                .preview(document_id, document, document.startup_layer)
                 .unwrap();
             let item = inspection.items.iter().find(|item| item.id == id).unwrap();
             let [w, h] = inspection.settings.dimensions();
@@ -500,10 +509,10 @@ mod tests {
             widget: 5,
         }))?;
         let bounds = |editor: &mut Editor| {
-            let (_, document) = document_for_scene(&editor.session, &editor.selected).unwrap();
+            let (id, document) = document_for_scene(&editor.session, &editor.selected).unwrap();
             let inspection = editor
                 .ui_authoring
-                .preview(document, document.startup_layer)
+                .preview(id, document, document.startup_layer)
                 .unwrap();
             let item = inspection.items.iter().find(|item| item.id == 5).unwrap();
             canvas_rect(rect, inspection.settings.dimensions(), item.bounds)

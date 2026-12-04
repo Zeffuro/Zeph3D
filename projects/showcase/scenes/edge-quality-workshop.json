@@ -1,0 +1,35 @@
+{
+  "id": "edge-quality-workshop",
+  "title": "Anti-Aliasing Edge Workshop",
+  "background": [0.008, 0.015, 0.027],
+  "projection": "isometric",
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {
+        "id": "signal", "name": "Signal beacon",
+        "transform": { "translation": [-0.95, 0.27, 0], "scale": [0.68, 0.68, 0.68] },
+        "visual": { "type": "mesh", "asset": "mesh/beacon" }
+      },
+      {
+        "id": "rails", "name": "Diagonal rails",
+        "transform": { "translation": [0.96, 0.25, 0], "rotation_degrees": [0, 14, 8] }
+      },
+      {
+        "id": "wide", "name": "Wide rail", "parent": "rails",
+        "transform": { "translation": [0, 0.55, 0], "scale": [0.97, 0.12, 0.08] },
+        "visual": { "type": "cube" }
+      },
+      {
+        "id": "medium", "name": "Medium rail", "parent": "rails",
+        "transform": { "translation": [0, 0.18, 0], "scale": [0.97, 0.045, 0.036] },
+        "visual": { "type": "cube" }
+      },
+      {
+        "id": "thin", "name": "Thin rail", "parent": "rails",
+        "transform": { "translation": [0, -0.15, 0], "scale": [0.97, 0.012, 0.012] },
+        "visual": { "type": "cube" }
+      }
+    ]
+  }
+}

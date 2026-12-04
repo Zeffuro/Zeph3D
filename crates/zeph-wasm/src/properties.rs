@@ -163,6 +163,24 @@ pub(super) fn link(linker: &mut Linker<Host>) -> Result<()> {
             }
         },
     )?;
+    linker.func_wrap(
+        NAMESPACE,
+        "property_prefab",
+        |mut caller: Caller<'_, Host>,
+         ptr: u32,
+         len: u32,
+         out: u32,
+         capacity: u32|
+         -> Result<u32> {
+            let memory = memory(&mut caller)?;
+            let (bytes, host) = memory.data_and_store_mut(caller);
+            match lookup(bytes, host, ptr, len)? {
+                ValueRef::Prefab(Some(id)) => copy_value(bytes, id, out, capacity, "prefab"),
+                ValueRef::Prefab(None) => Ok(0),
+                _ => bail!("expected a prefab Wasm property"),
+            }
+        },
+    )?;
     Ok(())
 }
 

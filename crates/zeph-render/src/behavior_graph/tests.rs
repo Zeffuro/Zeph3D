@@ -1,5 +1,5 @@
 use super::*;
-use crate::{BehaviorState, BehaviorWrite};
+use crate::{BehaviorCondition, BehaviorState, BehaviorWrite, IntegerComparison};
 
 fn graph_id() -> AssetId {
     AssetId::parse("behavior-graph/sentry").unwrap()
@@ -101,6 +101,45 @@ fn shared_definition_resolves_each_instances_conditions_and_outputs() {
             }
         );
     }
+}
+
+#[test]
+fn behavior_integer_comparison_resolves_an_integer_slot() -> Result<()> {
+    let mut graph = sentry();
+    graph.transitions[0]
+        .also
+        .push(BehaviorCondition::CompareInteger {
+            variable: "score".into(),
+            comparison: IntegerComparison::AtLeast,
+            value: 2,
+        });
+    let slots = BehaviorGraphSlots::of(&graph)?;
+    assert_eq!(slots.variables["score"], GameplayValue::Integer(2));
+
+    let mut binding = BehaviorGraphBinding::identity(graph_id(), &graph)?;
+    binding
+        .variables
+        .insert("score".into(), "game/total".into());
+    let resolved = binding.resolve(&graph)?;
+    assert_eq!(
+        resolved.transitions[0].also[1],
+        BehaviorCondition::CompareInteger {
+            variable: "game/total".into(),
+            comparison: IntegerComparison::AtLeast,
+            value: 2,
+        }
+    );
+    assert!(resolved.reads_or_writes("game/total"));
+    resolved.validate_game_defaults(&[("total".into(), GameplayValue::Integer(0))].into())?;
+    assert!(
+        resolved
+            .validate_game_defaults(&[("total".into(), GameplayValue::Toggle(false))].into(),)
+            .is_err()
+    );
+
+    binding.variables.insert("score".into(), "reported".into());
+    assert!(binding.resolve(&graph).is_err());
+    Ok(())
 }
 
 #[test]

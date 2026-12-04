@@ -288,6 +288,7 @@ fn native_grouped_indexed_meshes_match_independent_camera_and_shadow_draws() -> 
         let shadow_atlas = |light_matrix| LightingFrame {
             radiance_3d: None,
             environment: None,
+            material_decals: None,
             vertices: &[],
             uniforms: LightingUniforms {
                 camera_matrix: identity,

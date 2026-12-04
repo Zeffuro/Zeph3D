@@ -153,7 +153,7 @@ mod tests {
         complete_room(project, &mut renderer)?;
 
         let menu = renderer.menu_mut().unwrap();
-        menu.allow_host_actions([AssetId::parse("scene/start/main")?]);
+        menu.allow_host_actions([AssetId::parse("scene/restart")?]);
         menu.command(Command::Pause)?;
         menu.layout([960.0, 540.0], [0.0; 4])?;
         menu.command(Command::Navigate {
@@ -163,7 +163,7 @@ mod tests {
         let actions = menu.drain_host_actions();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].0, Layer::Pause);
-        assert_eq!(actions[0].1.as_str(), "scene/start/main");
+        assert_eq!(actions[0].1.as_str(), "scene/restart");
 
         let mut restarted = SceneRenderer::new(project, index)?;
         restarted.continue_gameplay_from(&renderer);

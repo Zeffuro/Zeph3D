@@ -10,6 +10,8 @@ Open **Help → Documentation** for the online manual or **Help → GitHub** for
 
 On the Projects screen, choose **New project**. Pick **Top-Down 2D** to guide a robot to a relay, **Paper Grove Trail** to walk among flat trees in a 3D world, or **Third Person** for the pickup course below. Each gives you an editable game. Press **F5** to play and **Shift+F5** to return to editing. [Build a 2D scene in any project](#start-a-2d-scene) · [Change a tree or move the finish flag](../projects/showcase/PAPER_GROVE_TRAIL.md)
 
+Hover over the toolbar’s **Play** button to see which scene will start. The project header names the scene the game is running, including after an in-game scene change. Stop returns you to the scene you were editing.
+
 1. Choose **New project** from Projects or **File → New Project…** from the editor. Edit the prefilled name and check the folder. The suggested folder follows the name and uses the parent of your last created project when available. On Windows, **Browse…** chooses a different parent. Edit **Project folder** directly to use an exact path. Select **Third Person**, then choose **Create project** or press **Enter** from a text field.
 2. Press **F5**. Hold the right mouse button to look around and move with WASD relative to the camera. Cross both pads to collect the gold pickups. Watch the HUD counter. Press **E** near the beacon to activate the checkpoint, then **R** to respawn at it. Open **Pause → Course Guide** for the course controls or **Pause → Settings** to try UI scale and control hints.
 3. Select **Course Objective** in the Hierarchy to edit the [Gameplay State Machine](gameplay.md#author-gameplay-states-in-the-inspector) that updates the HUD hint as you collect pickups. Select either pad's trigger to edit its [pickup counter connection](gameplay.md#connect-a-trigger-to-a-hud-label). Use **Scene Settings → Character** to adjust movement or camera. In **Prefabs**, use the linked course marker to place another beacon. Open **Runtime UI** to [make your own full-screen page](runtime-ui.md#add-a-custom-full-screen-page), or select **Checkpoint sparks** to [preview its particles](#author-particle-emitters).
@@ -41,6 +43,10 @@ Under **Scene Settings → Terrain → Paint layers**, edit the name, color and 
 
 Choose **Add Component → Character Controller** on the root you want to control. You can put the model on the root or add it as a child of a **Group**. Select the root and choose **Fit Capsule to Visual**. A single cube or model fits immediately. If the character also has a hat or weapon, choose the body from the list. The action sets **Capsule height** and **Feet offset** from the body’s position, rotation and scale. The capsule stays centered horizontally on the actor. Adjust **Capsule radius** for the width you want. Fitting preserves the radius when it fits inside the new height.
 
+Select the current controller to change **Actor root** in its Inspector. Disable Locomotion and Foot Placement first if they have assigned visuals. **Input Map** opens the project's bindings. **Orbit Camera** controls the built-in Play camera.
+
+Choose **Shape → Box** to set full **Width**, **Height**, and **Depth** along the world X, Y, and Z axes. The collision box stays aligned to those axes while the visible character turns. **Feet offset** sets the bottom of either shape.
+
 Add terrain for a sculpted level. In **Select**, dropped models sit on their rendered base. For a flat level, use **Add root → Floor**. In a 3D scene, the Floor has a **Box Collider 3D** in its Inspector and is solid in Play. A plain **Cube** can be made solid by adding the same component. You can group solid surfaces under a fixed parent. Existing scene Character colliders are under **Scene Settings → Character → World colliders**.
 
 For a prop that should fall, give it **Rigid Body 3D** and **Box Collider 3D**. [Make a 3D crate fall](gameplay.md#make-a-3d-crate-fall).
@@ -52,6 +58,10 @@ To use a fixed or Follow camera, place a **Camera** through **Add root** and sel
 To give the player a goal, use **Add root → Cube** in the Hierarchy. Move the cube onto the terrain away from the spawn and choose **Make Finish Marker** in the Inspector. The HUD updates when the player reaches the cube. **Pause → Restart** resets the scene. [Finish marker and trigger editing](gameplay.md#make-a-finish-marker)
 
 Press **F5**, click the game view and use **WASD** to move. For a game that uses jumping, enable **Jump** in the Character Controller. You can also opt in with **Enable Jump** when creating a Third Person project. The default binding is **Space**. Right mouse drag orbits the automatic camera. Adjust walkable slope, step height, and ground snap under **Character Controller → Terrain Movement**. The automatic camera checks the same world collision geometry. Under **Scene Settings → Character → Camera rig**, **Obstruction response** offers **Pull in** and **Raise when close**. The raised view tries a higher angle when the camera would otherwise get too close and returns to the requested angle when clear. Save, then run a **Checked** export to test the result outside the editor.
+
+A jump from a moving platform carries the platform's motion into the air. You can still steer, and a landing clears the inherited motion.
+
+### Set up Idle and Walk
 
 Set **Jump source** to **State Machine** to [choose when the actor requests a jump](gameplay.md#request-a-motor-action-from-a-state).
 
@@ -67,13 +77,15 @@ If built-in Locomotion drives the selected visual, **Add Component → Animation
 
 Open a transition row to edit its source, destination, condition and optional crossfade. **Action pressed** uses a Gameplay action from **Project Settings → Input Map**. **Variable equals** compares a declared scene or game value. **Clip finished** switches from a one-shot clip. The first matching transition from the current state wins. Use **Earlier** and **Later** to change priority.
 
+To let a script drive a single visual, add a Toggle or Number under **Transition inputs**. Set its starting value, then choose **Transition input equals** on a transition. In the script's Inspector, assign that visual to an Entity field. Luau and project Rust can read the visual's active state and change its input values during Play. Each copy of the visual starts with its own defaults. [Script examples](script-api.md#another-entitys-animation)
+
 A skinned visual on or below a Character Controller's actor can also check **Controller grounded**, **Controller airborne**, **Airborne outside autostep**, **Horizontal speed**, and **Vertical speed**. Use **Airborne outside autostep** on a Fall transition to keep the current animation while the capsule crosses a climbable step. Locomotion conversion uses this condition for descent. To update an existing graph, open each transition into Fall and change **Controller airborne** to **Airborne outside autostep**.
 
 **Add AND condition** makes a transition require every listed condition. For example, enter a walking state when the controller is grounded and horizontal speed is above 0.2 m/s. Return to standing at or below that speed. Horizontal speed measures movement after collision, relative to the surface carrying the character. Vertical speed is positive on the way up and negative on the way down.
 
 For a walking character with Jump off, use states such as `Stand` and `Walk`. Use **Facing → Face movement** on the Character Controller to turn the actor and its visual children with the movement input. To author rules such as a sentry's patrol and alert behavior, attach a [Gameplay State Machine](gameplay.md#author-gameplay-states-in-the-inspector) to the actor. It can write gameplay values that the visual's transitions read.
 
-Choose **Apply state machine** above the state fields to commit the graph as one undoable edit. **Revert** discards your draft. During Play, the Inspector header shows the selected entity's current state and clip time. Save the entity as a prefab to place more copies, each with independent playback. Each visual can use the state machine, direct clip playback, or Character Controller locomotion. Clear any direct playback markers before attaching a state machine.
+Choose **Apply state machine** above the state fields to commit the graph as one undoable edit. **Revert** discards your draft. During Play, select the visual in the Hierarchy to see its current state, elapsed clip time and clip progress. An active transition shows its source, destination and progress. When the visual uses a movement controller, the Inspector shows the speeds and ground contact from the last fixed update. **Transition inputs** shows the visual's current Toggle and Number values, including changes from scripts. Pause and step to see when those inputs change. Save the entity as a prefab to place more copies, each with independent playback. Each visual can use the state machine, direct clip playback, or Character Controller locomotion. Clear any direct playback markers before attaching a state machine.
 
 #### Share animation states across visuals
 
@@ -86,6 +98,8 @@ Each visual has its own current state and clip time. **Shared graph definition �
 For a looping prop, use **Visual → Animations → Animation playback**. If a clip supplies the capsule's movement, configure it in **Scene Settings → Character → Root motion**. See [Root Motion Course and Skin Playback Workshop](#play-and-test-a-scene).
 
 Blank 3D starts in Standard. Compatible scenes can use larger static and animated meshes in Standard and HDR. Choose HDR for its lighting, exposure, and environment options under **Scene Settings → Environment and background → HDR lighting**. If a model exceeds the scene budget on placement, the imported asset stays available in **Assets**.
+
+In an HDR scene, open **Scene Settings → Post-processing → Screen edges** to add outlines at depth changes and surface creases on visible 3D geometry. Adjust the color, opacity, width, or depth threshold. A crease angle of 0 keeps only depth edges. The effect draws behind Sprites and HUD controls and shares the surface pass with ambient occlusion when both are enabled. It works with AA Off, FXAA and 4× MSAA. For Standard, 2D, or Temporal AA, use the per-object Outline component for supported visuals.
 
 To update the model, edit the managed copy or a dependency under your project's `source/` folder. Press **F1**, search for **Reimport a changed asset**, and choose **Review changes…** to see affected assets and their changed inputs. Confirm **Reimport** to rebuild the reviewed assets together. For one source, select the file in **Asset Sources** and choose **Details → Reimport changed dependents**. The editor refreshes the loaded assets in place and preserves unsaved edits and Undo history. During Play, the refresh takes effect when you stop the session. Scene and prefab references keep their asset IDs.
 
@@ -258,6 +272,8 @@ In **Prefabs → Packages**, enter `source/marker-kit.zephpackage.json` in the s
 ## Play and test a scene
 
 Choose **Play → Play** to run a separate copy of the active scene at 60 ticks per second. Pause to step one tick at a time, then stop to return to the edit session. Click the game view to orbit with the arrow keys, zoom with the wheel, or toggle projection with **P**.
+
+Spawned prefabs appear in the Hierarchy with an instance number. Expand a copy and select its animated visual to see the current clip or animation state and progress in the Inspector. The rows are read-only and disappear when the game removes the copy.
 
 Play **Streamed Spatial Audio** to hear the moving chime. **Pause** suspends output, **Step** moves the emitter silently, and **Stop** releases playback. Use **Mute** in the viewport or **Play → Toggle Play Audio Mute** to change the editor's audio setting.
 

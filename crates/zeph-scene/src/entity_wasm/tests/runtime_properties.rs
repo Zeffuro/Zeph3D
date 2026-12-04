@@ -1,7 +1,27 @@
 use zeph_gameplay::OutlineStyle;
 
 use super::*;
-use crate::Spin;
+use crate::{
+    Spin,
+    raycasts::{RaycastSource3d, SceneRayHit3d, with_ray_source},
+};
+
+struct TestRay(EntityId);
+
+impl RaycastSource3d for TestRay {
+    fn cast(
+        &self,
+        _: zeph_gameplay::runtime_entities::RayQuery3d,
+        _: EntityId,
+    ) -> Result<Option<SceneRayHit3d>, zeph_physics::PhysicsError> {
+        Ok(Some(SceneRayHit3d {
+            entity: Some(self.0),
+            position: [1., 0., 0.],
+            normal: [-1., 0., 0.],
+            distance: 1.,
+        }))
+    }
+}
 
 const HEADER: &str = r#"
     (import "zeph_entity_properties_v1" "write"
@@ -123,5 +143,75 @@ fn entity_wasm_runtime_properties_leave_spin_in_charge_of_rotation() -> Result<(
                 .abs_diff_eq(spin.rotation(tick - 1), 1e-6)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn entity_wasm_discovered_transform_reads_staged_values_and_rejects_invalid_branch() -> Result<()> {
+    let module = EntityWasmModule::compile(&wat::parse_str(
+        r#"(module
+        (import "zeph_runtime_entities_v1" "cast_ray_3d"
+            (func $ray (param f32 f32 f32 f32 f32 f32 f32 i32 i32 i32 i32) (result i32)))
+        (import "zeph_runtime_entities_v1" "read_property"
+            (func $read (param i64 i32 i32) (result i32)))
+        (import "zeph_runtime_entities_v1" "write_property"
+            (func $write (param i64 i32 i32 i32 i32 i32) (result i32)))
+        (import "zeph_v1" "move_actor" (func $move (param i32 f32 f32 f32)))
+        (memory (export "memory") 1)
+        (func (export "abi_version") (result i32) i32.const 1)
+        (func $assert (param i32) (if (i32.eqz (local.get 0)) (then unreachable)))
+        (func $vector (param i64 i32 f32 f32 f32) (result i32)
+            (call $write (local.get 0) (local.get 1) (i32.const 3)
+                (i32.reinterpret_f32 (local.get 2))
+                (i32.reinterpret_f32 (local.get 3))
+                (i32.reinterpret_f32 (local.get 4))))
+        (func (export "update") (param $tick i64) (local $target i64)
+            (call $assert (call $ray
+                (f32.const 0) (f32.const 0) (f32.const 0) (f32.const 1)
+                (f32.const 0) (f32.const 0) (f32.const 4)
+                (i32.const -1) (i32.const 2) (i32.const 0) (i32.const 40)))
+            (local.set $target (i64.load offset=4 (i32.const 0)))
+            (if (i64.eq (local.get $tick) (i64.const 1)) (then
+                (call $assert (i32.eqz (call $vector
+                    (local.get $target) (i32.const 1) (f32.const 2) (f32.const 0) (f32.const 0))))
+                (return)))
+            (if (i64.eq (local.get $tick) (i64.const 2)) (then
+                (call $assert (call $vector
+                    (local.get $target) (i32.const 1) (f32.const 2) (f32.const 0) (f32.const 0)))
+                (call $assert (call $vector
+                    (local.get $target) (i32.const 2) (f32.const 0) (f32.const 0) (f32.const 90)))
+                (call $assert (call $vector
+                    (local.get $target) (i32.const 3) (f32.const 2) (f32.const 3) (f32.const 4)))
+                (call $assert (i32.eq (i32.const 3)
+                    (call $read (local.get $target) (i32.const 1) (i32.const 48))))
+                (call $assert (f32.eq (f32.const 2) (f32.load (i32.const 48))))
+                (return)))
+            (call $assert (call $vector
+                (local.get $target) (i32.const 3) (f32.const 2000000) (f32.const 3) (f32.const 4)))
+            (call $move (i32.const 1) (f32.const 9) (f32.const 0) (f32.const 0))))"#,
+    )?)?;
+    let mut scene = Runtime::default();
+    let owner = scene.spawn(None, LocalTransform::default(), None, None)?;
+    let target = scene.spawn(None, LocalTransform::default(), None, None)?;
+    scene.attach_wasm(owner, &module)?;
+    let source = TestRay(target);
+    with_ray_source(&source, || scene.advance_current_pose(TICK))?;
+    assert_eq!(scene.wasm_fault(owner), None);
+    assert_eq!(scene.local_translation(target), Some(Vec3::ZERO));
+    scene.allow_runtime_transform_writes(target)?;
+    with_ray_source(&source, || scene.advance_current_pose(TICK))?;
+    assert_eq!(scene.wasm_fault(owner), None);
+    let expected = scene.world.get::<Pose>(target)?.current;
+    assert_eq!(expected.translation, 2. * Vec3::X);
+    assert_eq!(expected.scale, Vec3::new(2., 3., 4.));
+    assert!((expected.rotation * Vec3::X).abs_diff_eq(Vec3::Y, 1e-5));
+
+    with_ray_source(&source, || scene.advance_current_pose(TICK))?;
+    let fault = scene
+        .wasm_fault(owner)
+        .expect("invalid discovered transform");
+    assert!(fault.contains("world transform"), "{fault}");
+    assert_eq!(scene.local_translation(owner), Some(Vec3::ZERO));
+    assert_eq!(scene.world.get::<Pose>(target)?.current, expected);
     Ok(())
 }

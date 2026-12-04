@@ -11,15 +11,16 @@ use zeph_editor::extensions::{ComponentWidgetContext, Contribution, Contribution
 use zeph_render::BEHAVIOR_STATE_MACHINE_ID;
 use zeph_render::Project;
 use zeph_render::components::{
-    ANIMATION_STATE_MACHINE_ID, ComponentDescriptor, ComponentField, ComponentFieldKind,
-    ComponentRecord, ComponentValue, LUAU_SCRIPT_ID, SPRITE_ANIMATION_ID, WASM_SCRIPT_ID,
-    descriptors,
+    ANIMATION_STATE_MACHINE_ID, CHARACTER_MOTOR_3D_ID, ComponentDescriptor, ComponentField,
+    ComponentFieldKind, ComponentRecord, ComponentValue, LUAU_SCRIPT_ID, MOVEMENT_TRAIL_ID,
+    OUTLINE_ID, PROJECTED_DECAL_ID, SPRITE_ANIMATION_ID, WASM_SCRIPT_ID, descriptors,
 };
 use zeph_render::editing::{EditCommand, EntityPropertyEdit};
 use zeph_render::script_properties::ScriptValue;
 
 use crate::editor::{
     assets::{AssetBrowser, BrowserKind},
+    character::model_facing,
     script_properties_ui::{self, Reference},
 };
 
@@ -38,7 +39,7 @@ fn has_visual_controls(type_id: &str) -> bool {
     )
 }
 
-mod outline_color;
+mod color_fields;
 pub(super) mod physics_2d;
 pub(super) mod physics_3d;
 mod picker;
@@ -52,6 +53,7 @@ use references::{ReferencePicker, ReferenceSource};
 pub(super) struct ComponentInspector {
     add_query: String,
     invalid: Option<(FieldKey, NumberError)>,
+    finished_number: Option<FieldKey>,
     references: ReferencePicker,
     script_name: String,
     luau_properties: script_properties_ui::Inspector,
@@ -82,6 +84,7 @@ struct NumberSettings {
     range: RangeInclusive<f32>,
     units: &'static str,
     label: Option<egui::Id>,
+    integer: bool,
 }
 
 enum NumberInput {
@@ -93,6 +96,7 @@ enum NumberInput {
 enum NumberError {
     NotFinite,
     OutsideRange,
+    NotInteger,
 }
 
 struct AttachedComponent<'a> {
@@ -122,7 +126,8 @@ fn matches_field(filter: &str, descriptor: &ComponentDescriptor, field: &Compone
     let alias = match (descriptor.id, field.id) {
         (LUAU_SCRIPT_ID, "source") => "create edit open script",
         (WASM_SCRIPT_ID, "source") => "create edit open rust script build module",
-        (zeph_render::components::OUTLINE_ID, "red" | "green" | "blue") => {
+        (CHARACTER_MOTOR_3D_ID, "height") => "capsule box",
+        (OUTLINE_ID | MOVEMENT_TRAIL_ID, "red" | "green" | "blue") => {
             "color colour rgb hsv hsl hex"
         }
         _ => "",
@@ -220,14 +225,17 @@ impl ComponentInspector {
             );
             let show_attached = show_all
                 || field_match
-                || (descriptor.id == zeph_render::components::CHARACTER_MOTOR_3D_ID
-                    && matches_name(filter, crate::editor::character::capsule_fit::LABEL))
+                || (descriptor.id == CHARACTER_MOTOR_3D_ID
+                    && (matches_name(filter, crate::editor::character::capsule_fit::LABEL)
+                        || matches_filter(
+                            filter,
+                            &[model_facing::LABEL, "model facing visual yaw"],
+                        )))
                 || widget.is_some()
                 || script_properties_match
                 || sensor_events
                 || (fault.is_some()
-                    && matches_filter(filter, &[descriptor.label, "runtime error fault"]))
-                || matches_name(filter, "remove component");
+                    && matches_filter(filter, &[descriptor.label, "runtime error fault"]));
             if !show_attached {
                 continue;
             }
@@ -278,14 +286,11 @@ impl ComponentInspector {
                                         ui,
                                         &mut self.script_name,
                                         script::Actions {
-                                            selection,
-                                            component: descriptor.id,
                                             source: component
                                                 .script_source
                                                 .as_ref()
                                                 .filter(|_| controls.project_root.is_some()),
                                             editable: controls.idle(),
-                                            removable: !component.blocked,
                                             create: if rust {
                                                 controls.plugin_assets.is_some()
                                             } else {
@@ -311,9 +316,8 @@ impl ComponentInspector {
                 .inner;
             command = edit.or(command);
         }
-        unavailable(ui, filter, selection, !controls.idle())
-            .map(InspectorEdit::Apply)
-            .or(command)
+        unavailable(ui, filter, selection);
+        command
     }
 
     fn attached(
@@ -349,25 +353,30 @@ impl ComponentInspector {
                 )));
             }
         }
-        if !is_script(descriptor.id)
-            && ui
-                .add_enabled(
-                    controls.idle() && !component.blocked,
-                    egui::Button::new("Remove Component").small(),
-                )
-                .on_disabled_hover_text(unavailable)
-                .clicked()
-        {
-            return Some(InspectorEdit::Apply(presence_edit(
-                selection,
-                descriptor.id,
-                false,
-            )));
-        }
         if partial {
             return None;
         }
-        if descriptor.id == zeph_render::components::CHARACTER_MOTOR_3D_ID
+        let motor_shapes =
+            (descriptor.id == CHARACTER_MOTOR_3D_ID).then(|| physics_3d::motor_shapes(selection));
+        if motor_shapes.is_some()
+            && selection.entities.len() == 1
+            && !component.blocked
+            && (component.show_all
+                || matches_filter(filter, &[model_facing::LABEL, "model facing visual yaw"]))
+            && let Some(commands) = ui
+                .add_enabled_ui(controls.idle(), |ui| {
+                    model_facing::show(
+                        ui,
+                        selection.scene,
+                        selection.authored,
+                        &selection.active.id,
+                    )
+                })
+                .inner
+        {
+            return Some(InspectorEdit::ApplyVisuals(commands));
+        }
+        if motor_shapes.is_some_and(|(capsule, _)| capsule)
             && selection.entities.len() == 1
             && !component.blocked
             && (component.show_all
@@ -464,7 +473,16 @@ impl ComponentInspector {
             })
         });
         for field in descriptor.fields {
-            if descriptor.id == zeph_render::components::OUTLINE_ID
+            if let Some((capsule, box_shape)) = motor_shapes
+                && match field.id {
+                    "radius" => !capsule,
+                    "width" | "depth" => !box_shape,
+                    _ => false,
+                }
+            {
+                continue;
+            }
+            if matches!(descriptor.id, OUTLINE_ID | MOVEMENT_TRAIL_ID)
                 && matches!(field.id, "red" | "green" | "blue")
             {
                 if field.id == "red"
@@ -474,7 +492,7 @@ impl ComponentInspector {
                                 && matches_field(filter, descriptor, f)
                         }))
                 {
-                    edit = outline_color::show(ui, selection, component, controls.idle()).or(edit);
+                    edit = color_fields::show(ui, selection, component, controls.idle()).or(edit);
                 }
                 continue;
             }
@@ -514,6 +532,7 @@ impl ComponentInspector {
                 ui,
                 selection,
                 controls.project,
+                controls.asset_browser,
                 filter,
                 controls.idle(),
             )
@@ -548,6 +567,16 @@ impl ComponentInspector {
                             label,
                         )
                         .map(ScriptValue::Asset),
+                    Reference::Prefab(active) => self
+                        .references
+                        .script_prefab(
+                            ui,
+                            controls.project?.prefabs(),
+                            controls.project_root,
+                            active,
+                            label,
+                        )
+                        .map(ScriptValue::Prefab),
                 },
             )
         {
@@ -623,6 +652,23 @@ impl ComponentInspector {
         let value = |ui: &mut egui::Ui, row_label: Option<egui::Response>| {
             let label_id = row_label.as_ref().map(|label| label.id);
             match (field.kind, current) {
+                (ComponentFieldKind::Bool, ComponentValue::Bool(current))
+                    if key == (CHARACTER_MOTOR_3D_ID, "box") =>
+                {
+                    let label = ui.label(field.label);
+                    ui.add_enabled_ui(controls.idle(), |ui| {
+                        let (choice, response) = crate::editor::character::motor_shape_picker(
+                            ui,
+                            (!mixed).then_some(current),
+                        );
+                        response.labelled_by(label.id);
+                        choice
+                    })
+                    .inner
+                    .map(|value| {
+                        InspectorEdit::Apply(command(value.then_some(ComponentValue::Bool(true))))
+                    })
+                }
                 (ComponentFieldKind::Bool, ComponentValue::Bool(current)) => {
                     let mut value = !mixed && current;
                     let label_clicked = row_label.is_some_and(|label| label.clicked());
@@ -654,25 +700,34 @@ impl ComponentInspector {
                         .then(|| InspectorEdit::Apply(command(Some(ComponentValue::Bool(value)))))
                 }
                 (
-                    ComponentFieldKind::Number { min, max, units },
+                    kind @ (ComponentFieldKind::Number { .. } | ComponentFieldKind::Integer { .. }),
                     ComponentValue::Number(current),
                 ) => {
+                    let (range, units, integer) = match kind {
+                        ComponentFieldKind::Number { min, max, units } => (min..=max, units, false),
+                        ComponentFieldKind::Integer { min, max } => {
+                            (f32::from(min)..=f32::from(max), "", true)
+                        }
+                        _ => unreachable!(),
+                    };
                     if label_id.is_none() {
                         ui.label(crate::editor::theme::axis_text(ui, field.label));
                     }
                     let settings = NumberSettings {
-                        range: min..=max,
+                        range,
                         units,
                         label: label_id,
+                        integer,
                     };
                     self.number(ui, key, current, mixed, settings, controls)
                         .map(|input| match input {
                             NumberInput::Apply(value) => {
                                 InspectorEdit::Apply(command(Some(ComponentValue::Number(value))))
                             }
-                            NumberInput::Drag(sample) => {
-                                sample.edit(|value| property(Some(ComponentValue::Number(value))))
-                            }
+                            NumberInput::Drag(sample) => sample.edit(|value| {
+                                let value = if integer { value.round() } else { value };
+                                property(Some(ComponentValue::Number(value)))
+                            }),
                         })
                 }
                 (
@@ -684,18 +739,33 @@ impl ComponentInspector {
                             ReferenceSource::Mesh(controls.mesh_assets)
                         }
                         ComponentFieldKind::Asset {
+                            namespace: "texture",
+                        } if key.0 == PROJECTED_DECAL_ID => controls.asset_browser.map_or(
+                            ReferenceSource::UnavailableAsset,
+                            |assets| {
+                                ReferenceSource::Catalog(
+                                    if matches!(key.1, "normal" | "orm") {
+                                        assets.decal_data_textures()
+                                    } else {
+                                        assets.decal_textures()
+                                    },
+                                    BrowserKind::Texture,
+                                )
+                            },
+                        ),
+                        ComponentFieldKind::Asset {
                             namespace: "script",
                         } => controls
                             .script_assets
                             .map_or(ReferenceSource::UnavailableAsset, |ids| {
-                                ReferenceSource::Runtime(ids, BrowserKind::Script)
+                                ReferenceSource::Catalog(ids, BrowserKind::Script)
                             }),
                         ComponentFieldKind::Asset {
                             namespace: "plugin",
                         } => controls
                             .plugin_assets
                             .map_or(ReferenceSource::UnavailableAsset, |ids| {
-                                ReferenceSource::Runtime(ids, BrowserKind::Plugin)
+                                ReferenceSource::Catalog(ids, BrowserKind::Plugin)
                             }),
                         ComponentFieldKind::Asset { .. } => ReferenceSource::UnavailableAsset,
                         _ => ReferenceSource::Entity(selection),
@@ -816,6 +886,10 @@ impl ComponentInspector {
                 (NumberError::OutsideRange, ComponentFieldKind::Number { min, max, .. }) => {
                     format!("Enter a number between {min} and {max}")
                 }
+                (NumberError::OutsideRange, ComponentFieldKind::Integer { min, max }) => {
+                    format!("Enter a whole number between {min} and {max}")
+                }
+                (NumberError::NotInteger, _) => "Enter a whole number".to_owned(),
                 _ => "Enter a finite number".to_owned(),
             };
             ui.colored_label(ui.visuals().error_fg_color, message);
@@ -836,17 +910,22 @@ impl ComponentInspector {
             range,
             units,
             label,
+            integer,
         } = settings;
         let field = NumberField::Component(key.0, key.1);
         let editing = controls.drag.filter(|drag| drag.field == field);
         let idle = controls.idle();
         let mut value = editing.map_or(current, |drag| drag.value);
+        if integer {
+            value = value.round();
+        }
         let parsed = Cell::new(None);
         let show_mixed = mixed && editing.is_none();
         let formatter = ui.style().number_formatter.clone();
+        let speed = if integer { 1.0 } else { 0.05 };
         let numeric_range = f64::from(*range.start())..=f64::from(*range.end());
         let mut widget = egui::DragValue::new(&mut value)
-            .speed(0.05)
+            .speed(speed)
             .range(numeric_range.clone())
             .update_while_editing(false)
             .custom_formatter(|value, precision| {
@@ -871,12 +950,20 @@ impl ComponentInspector {
                             .contains(&value)
                             .then_some(value)
                             .ok_or(NumberError::OutsideRange)
+                    })
+                    .and_then(|value| {
+                        (!integer || value.fract() == 0.0)
+                            .then_some(value)
+                            .ok_or(NumberError::NotInteger)
                     });
                 parsed.set(Some(result));
                 result.ok()
             });
         if !units.is_empty() {
             widget = widget.suffix(format!(" {units}"));
+        }
+        if integer {
+            widget = widget.max_decimals(0);
         }
         let mut response = ui.add_enabled(idle || editing.is_some(), widget);
         if let Some(label) = label {
@@ -887,13 +974,28 @@ impl ComponentInspector {
         } else {
             response
         };
+        // egui can report the same focus loss on two consecutive passes.
+        if response.lost_focus() {
+            let cancelled = ui.input(|input| input.key_pressed(egui::Key::Escape));
+            if self.finished_number == Some(key) {
+                return None;
+            }
+            if cancelled || parsed.get().is_some() {
+                self.finished_number = Some(key);
+            }
+            if cancelled {
+                return None;
+            }
+        } else if self.finished_number == Some(key) {
+            self.finished_number = None;
+        }
         if let Some(sample) = number_drag::sample(
             controls.drag,
             field,
             current,
             ui,
             &response,
-            0.05,
+            speed,
             range.clone(),
         ) {
             return Some(NumberInput::Drag(sample));
@@ -934,12 +1036,7 @@ pub(super) fn add_conflict(selection: &SelectionView<'_>, id: &str) -> Option<&'
         .or_else(|| script::add_conflict(selection, id))
 }
 
-fn unavailable(
-    ui: &mut egui::Ui,
-    filter: &str,
-    selection: &SelectionView<'_>,
-    previewing: bool,
-) -> Option<EditCommand> {
+fn unavailable(ui: &mut egui::Ui, filter: &str, selection: &SelectionView<'_>) {
     let mut groups = BTreeMap::<_, (BTreeSet<_>, bool)>::new();
     for record in selection
         .entities
@@ -954,16 +1051,16 @@ fn unavailable(
         }
     }
     if groups.is_empty() {
-        return None;
+        return;
     }
-    section(ui, filter, "Unavailable Components", |ui| {
-        for (id, (versions, required)) in groups {
-            let all_attached = selection
-                .entities
-                .iter()
-                .all(|entity| entity.components.get(id).is_some());
-            let remove = ui
-                .horizontal_wrapped(|ui| {
+    super::property_section(
+        ui,
+        "Unavailable Components",
+        true,
+        !filter.is_empty(),
+        |ui| {
+            for (id, (versions, required)) in groups {
+                ui.horizontal_wrapped(|ui| {
                     ui.monospace(id);
                     for version in versions {
                         ui.label(format!("v{version}"));
@@ -971,19 +1068,8 @@ fn unavailable(
                     if required {
                         ui.label("Required for Play and export");
                     }
-                    ui.add_enabled(
-                        !previewing && all_attached,
-                        egui::Button::new("Remove Unavailable Component").small(),
-                    )
-                    .on_hover_text("Remove this component ID from every selected entity, including other versions.")
-                    .on_disabled_hover_text("Select entities that all have this component ID.")
-                    .clicked()
-                })
-                .inner;
-            if remove {
-                return Some(presence_edit(selection, id, false));
+                });
             }
-        }
-        None
-    })
+        },
+    );
 }

@@ -128,6 +128,7 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
         lighting: Some(LightingFrame {
             environment: None,
             radiance_3d: None,
+            material_decals: None,
             vertices: &geometry,
             uniforms: LightingUniforms {
                 camera_matrix: identity,
@@ -148,6 +149,7 @@ fn native_msaa_resolves_coverage_and_preserves_scene_passes() -> Result<()> {
                 sky_matrix: Default::default(),
                 environment_irradiance: Default::default(),
                 grade_ranges: Default::default(),
+                screen_edges: Default::default(),
             },
         }),
         ..empty

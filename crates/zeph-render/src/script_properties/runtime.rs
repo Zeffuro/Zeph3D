@@ -28,6 +28,7 @@ impl ScriptProperty {
             ScriptPropertyKind::Vector3 => Rule::Vector3,
             ScriptPropertyKind::Entity => Rule::Entity,
             ScriptPropertyKind::Asset => Rule::Asset,
+            ScriptPropertyKind::Prefab => Rule::Prefab,
         }
     }
 }
@@ -68,6 +69,7 @@ impl ScriptProperties {
                 ComponentValue::Script(ScriptValue::Asset(value)) => {
                     Value::Asset(value.map(Into::into))
                 }
+                ComponentValue::Script(ScriptValue::Prefab(value)) => Value::Prefab(value),
                 _ => unreachable!("checked script property type"),
             })
             .collect();

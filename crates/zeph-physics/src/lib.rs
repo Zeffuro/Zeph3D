@@ -16,8 +16,8 @@ pub use constraints::{
 };
 pub use dim2::{BodyDesc2d, BodyState2d, HingeDesc2d, PhysicsWorld2d, RayHit2d, Shape2d};
 pub use dim3::{
-    BodyDesc3d, BodyState3d, CharacterMotor3d, HingeDesc3d, MotorConfig3d, MotorIntent3d,
-    MotorState3d, PhysicsWorld3d, RayHit3d, Shape3d, sphere_cast_box,
+    BodyDesc3d, BodyState3d, BoxFace3d, CharacterMotor3d, HingeDesc3d, MotorConfig3d,
+    MotorIntent3d, MotorShape3d, MotorState3d, PhysicsWorld3d, RayHit3d, Shape3d, sphere_cast_box,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -39,6 +39,23 @@ struct Identity {
 /// A live rigid body in the world that created it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BodyHandle(Identity);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RayFilter {
+    pub mask: u32,
+    pub include_sensors: bool,
+    pub exclude_body: Option<BodyHandle>,
+}
+
+impl Default for RayFilter {
+    fn default() -> Self {
+        Self {
+            mask: u32::MAX,
+            include_sensors: true,
+            exclude_body: None,
+        }
+    }
+}
 
 /// A live collision shape in the world that created it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

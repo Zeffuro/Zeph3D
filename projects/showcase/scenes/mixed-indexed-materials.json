@@ -1,0 +1,26 @@
+{
+  "id": "mixed-indexed-materials",
+  "title": "Mixed Mesh Material Garden",
+  "background": [0.026, 0.036, 0.031],
+  "projection": "isometric",
+  "hdr": {
+    "exposure_ev": -0.3,
+    "sun_intensity": 2.6,
+    "environment": "courtyard",
+    "shadow_cascades": {},
+    "ambient_occlusion": { "radius": 0.48, "intensity": 0.82 },
+    "bloom": { "threshold": 0.78, "intensity": 0.13 },
+    "local_lights": [
+      {
+        "name": "Garden lantern", "position": [-1.4, 1.65, 1.35],
+        "color": [1.0, 0.64, 0.36], "intensity": 12, "range": 4
+      }
+    ]
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/indexed-material-panel",
+    "additional_meshes": ["mesh/coverage-foliage", "mesh/indexed-glass-panel"],
+    "side": 5, "cooked_materials": true, "orbit_radians_per_second": 0.16,
+    "translation_animation": { "offset": [0.13, 0.19, 0.0], "period_ms": 2400 }
+  }
+}

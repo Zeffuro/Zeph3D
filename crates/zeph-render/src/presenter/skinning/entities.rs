@@ -1,16 +1,16 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Context, Result};
 use glam::Mat4;
-use zeph_asset::SkinAsset;
-use zeph_scene::Visual;
+use zeph_asset::{AssetId, SkinAsset, SkinPose};
+use zeph_scene::{DrawInstance, EntityId, FIXED_HZ, Visual};
 
 use crate::{
     AnimationMarker, AnimationPlayback, ViewStyle,
     animation_machine::{AnimationMachinePose, AnimationStateMachine},
     animation_machine_runtime::{self, AnimationMachines, AnimationTarget},
     character::CharacterScene,
-    skinned::SkinSample,
+    skinned::{SkinClipSample, SkinSample},
 };
 
 use super::{EntityEventTracks, MeshSurfaces, SkinDrawInput, SkinnedDraw};
@@ -18,7 +18,9 @@ use super::{EntityEventTracks, MeshSurfaces, SkinDrawInput, SkinnedDraw};
 #[derive(Default)]
 pub(crate) struct EntitySkins {
     assets: Vec<PreparedSkin>,
+    asset_slots: HashMap<usize, usize>,
     bindings: Vec<SkinBinding>,
+    spawned: HashMap<EntityId, SpawnedSkin>,
     authored: bool,
     machines: AnimationMachines,
     pub(crate) events: EntityEventTracks,
@@ -27,13 +29,31 @@ pub(crate) struct EntitySkins {
 struct PreparedSkin {
     asset: Arc<SkinAsset>,
     draw: SkinnedDraw,
+    spawnable: bool,
 }
 
 struct SkinBinding {
     asset: usize,
     playback: AnimationPlayback,
+    placed: Option<PlacedSkin>,
+}
+
+struct PlacedSkin {
     entity: String,
     machine: Option<AnimationMachinePose>,
+}
+
+struct SpawnedSkin {
+    slot: u32,
+    tick: u64,
+    machine: Option<AnimationMachinePose>,
+}
+
+impl SpawnedSkin {
+    fn seconds(&self, sampled_seconds: f64) -> f64 {
+        let birth = self.tick as f64 / f64::from(FIXED_HZ);
+        (sampled_seconds - birth).max(0.0)
+    }
 }
 
 impl EntitySkins {
@@ -58,10 +78,20 @@ impl EntitySkins {
         (style, hdr): (ViewStyle, bool),
         surfaces: &mut MeshSurfaces,
     ) -> usize {
-        let index = self.assets.len();
-        let draw = SkinnedDraw::new(Some(&asset), style, hdr, surfaces);
-        self.assets.push(PreparedSkin { asset, draw });
-        index
+        // The prepared rig retains the Arc for as long as its address is used here.
+        *self
+            .asset_slots
+            .entry(Arc::as_ptr(&asset).addr())
+            .or_insert_with(|| {
+                let index = self.assets.len();
+                let draw = SkinnedDraw::new(Some(&asset), style, hdr, surfaces);
+                self.assets.push(PreparedSkin {
+                    asset,
+                    draw,
+                    spawnable: false,
+                });
+                index
+            })
     }
 
     pub(crate) fn bind(
@@ -79,8 +109,10 @@ impl EntitySkins {
         self.bindings.push(SkinBinding {
             asset,
             playback,
-            entity: entity.to_owned(),
-            machine: animator.as_ref().map(|animator| animator.pose()),
+            placed: Some(PlacedSkin {
+                entity: entity.to_owned(),
+                machine: animator.as_ref().map(|animator| animator.pose()),
+            }),
         });
         if !self.authored
             && let Some(animator) = animator
@@ -95,6 +127,96 @@ impl EntitySkins {
         Ok(Visual::SkinnedEntity(slot))
     }
 
+    #[cfg(any(test, feature = "luau", feature = "wasm"))]
+    pub(crate) fn prepare_spawned(
+        &mut self,
+        asset: Arc<SkinAsset>,
+        style: (ViewStyle, bool),
+        surfaces: &mut MeshSurfaces,
+        playback: AnimationPlayback,
+    ) -> Visual {
+        let asset = self.prepare(asset, style, surfaces);
+        self.assets[asset].spawnable = true;
+        let slot = self.bindings.len() as u32;
+        self.bindings.push(SkinBinding {
+            asset,
+            playback,
+            placed: None,
+        });
+        Visual::SkinnedEntity(slot)
+    }
+
+    #[cfg(any(test, feature = "luau", feature = "wasm"))]
+    pub(crate) fn start_spawned(
+        &mut self,
+        entity: EntityId,
+        slot: u32,
+        tick: u64,
+        machine: Option<AnimationMachinePose>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.bindings
+                .get(slot as usize)
+                .is_some_and(|binding| binding.placed.is_none()),
+            "missing spawn prefab animation binding"
+        );
+        let std::collections::hash_map::Entry::Vacant(entry) = self.spawned.entry(entity) else {
+            anyhow::bail!("spawned entity animation already started");
+        };
+        entry.insert(SpawnedSkin {
+            slot,
+            tick,
+            machine,
+        });
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "luau", feature = "wasm"))]
+    pub(crate) fn set_spawned_skin_pose(
+        &mut self,
+        entity: EntityId,
+        pose: AnimationMachinePose,
+    ) -> Result<()> {
+        let spawned = self
+            .spawned
+            .get_mut(&entity)
+            .context("missing spawned entity animation clock")?;
+        spawned.machine = Some(pose);
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "luau", feature = "wasm"))]
+    pub(crate) fn retire_spawned(&mut self, entities: &[EntityId]) {
+        for entity in entities {
+            self.spawned.remove(entity);
+        }
+    }
+
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    pub(in crate::presenter) fn spawned_direct_clip(
+        &self,
+        entity: EntityId,
+        sampled_seconds: f64,
+    ) -> Option<crate::SpawnedClipSnapshot<'_>> {
+        let spawned = self.spawned.get(&entity)?;
+        if spawned.machine.is_some() {
+            return None;
+        }
+        let binding = self.bindings.get(spawned.slot as usize)?;
+        let asset = &self.assets[binding.asset].asset;
+        let index = usize::from(binding.playback.clip);
+        let duration = asset.clips().get(index)?.duration;
+        let seconds = binding
+            .playback
+            .clip_seconds(spawned.seconds(sampled_seconds), duration);
+        Some(crate::SpawnedClipSnapshot {
+            index,
+            name: asset.clip_name(index),
+            seconds,
+            progress: seconds / duration,
+        })
+    }
+
     pub(crate) fn take_machines(&mut self) -> AnimationMachines {
         std::mem::take(&mut self.machines)
     }
@@ -106,19 +228,79 @@ impl EntitySkins {
     }
 
     pub(in crate::presenter) fn set_machine_pose(&mut self, slot: u32, pose: AnimationMachinePose) {
-        self.bindings[slot as usize].machine = Some(pose);
+        self.bindings[slot as usize]
+            .placed
+            .as_mut()
+            .expect("placed entity animation binding")
+            .machine = Some(pose);
     }
 
     pub(in crate::presenter) fn machine_pose(&self, entity: &str) -> Option<AnimationMachinePose> {
         self.bindings
             .iter()
-            .find(|binding| binding.entity == entity)?
+            .filter_map(|binding| binding.placed.as_ref())
+            .find(|placed| placed.entity == entity)?
             .machine
+    }
+
+    pub(in crate::presenter) fn placed_skin(&self, entity: &str) -> Option<(u32, &SkinAsset)> {
+        let (slot, binding) = self.bindings.iter().enumerate().find(|(_, binding)| {
+            binding
+                .placed
+                .as_ref()
+                .is_some_and(|placed| placed.entity == entity)
+        })?;
+        Some((slot as u32, &self.assets[binding.asset].asset))
+    }
+
+    pub(in crate::presenter) fn sample_joints(
+        &self,
+        slot: u32,
+        spawned: Option<EntityId>,
+        seconds: (f64, f64),
+        character: Option<&CharacterScene>,
+        pose: &mut SkinPose,
+        sample_clip: bool,
+    ) -> Result<Option<SkinClipSample>> {
+        let binding = &self.bindings[slot as usize];
+        let asset = &self.assets[binding.asset].asset;
+        let sample = self.select_sample(slot, binding, spawned, seconds, character)?;
+        sample.sample_pose(asset, pose)?;
+        Ok(sample_clip.then(|| sample.dominant_clip(asset)))
     }
 
     pub(in crate::presenter) fn sample(
         &mut self,
         slot: u32,
+        instance: &DrawInstance,
+        sampled_seconds: f64,
+        cursor_seconds: f64,
+        character: Option<&CharacterScene>,
+    ) -> Result<SkinDrawInput<'_>> {
+        self.sample_pose(
+            slot,
+            Some(instance.entity),
+            instance.transform,
+            sampled_seconds,
+            cursor_seconds,
+            character,
+        )
+    }
+
+    pub(in crate::presenter) fn prefab_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.assets
+            .iter()
+            .filter(|skin| skin.spawnable)
+            .filter_map(|skin| skin.asset.surfaces()?.materials.as_ref())
+            .flat_map(|data| &data.materials)
+            .flat_map(|material| material.texture_roles())
+            .filter_map(|(_, id, _)| id)
+    }
+
+    pub(in crate::presenter) fn sample_pose(
+        &mut self,
+        slot: u32,
+        entity: Option<EntityId>,
         model: Mat4,
         sampled_seconds: f64,
         cursor_seconds: f64,
@@ -128,29 +310,59 @@ impl EntitySkins {
             .bindings
             .get(slot as usize)
             .context("missing entity animation binding")?;
-        let PreparedSkin { asset, draw } = &mut self.assets[binding.asset];
-        // The authoring cursor can seek directly when its renderer is rebuilt.
-        let seconds = if self.authored {
-            cursor_seconds
-        } else {
-            sampled_seconds
-        };
-        let correction = character.and_then(|character| character.foot_correction(&binding.entity));
-        let sample = match character.and_then(CharacterScene::locomotion_pose) {
-            Some((entity, pose)) if entity == binding.entity => {
-                SkinSample::Locomotion(pose, correction)
-            }
-            _ => binding
-                .machine
-                .map_or(SkinSample::Playback(binding.playback, seconds), |pose| {
-                    SkinSample::Machine(pose, correction)
-                }),
-        };
+        let sample = self.select_sample(
+            slot,
+            binding,
+            entity,
+            (sampled_seconds, cursor_seconds),
+            character,
+        )?;
+        let PreparedSkin { asset, draw, .. } = &mut self.assets[binding.asset];
         Ok(SkinDrawInput {
             asset,
             draw,
             sample,
             model,
+        })
+    }
+
+    fn select_sample(
+        &self,
+        slot: u32,
+        binding: &SkinBinding,
+        entity: Option<EntityId>,
+        (sampled_seconds, cursor_seconds): (f64, f64),
+        character: Option<&CharacterScene>,
+    ) -> Result<SkinSample> {
+        Ok(match &binding.placed {
+            Some(PlacedSkin { entity, machine }) => {
+                // The authoring cursor can seek directly when its renderer is rebuilt.
+                let seconds = if self.authored {
+                    cursor_seconds
+                } else {
+                    sampled_seconds
+                };
+                let correction = character.and_then(|character| character.foot_correction(entity));
+                match character.and_then(CharacterScene::locomotion_pose) {
+                    Some((owner, pose)) if owner == entity.as_str() => {
+                        SkinSample::Locomotion(pose, correction)
+                    }
+                    _ => machine.map_or(SkinSample::Playback(binding.playback, seconds), |pose| {
+                        SkinSample::Machine(pose, correction)
+                    }),
+                }
+            }
+            None => {
+                let spawned = entity
+                    .and_then(|entity| self.spawned.get(&entity))
+                    .filter(|spawned| spawned.slot == slot)
+                    .context("missing spawned entity animation clock")?;
+                if let Some(pose) = spawned.machine {
+                    SkinSample::Machine(pose, None)
+                } else {
+                    SkinSample::Playback(binding.playback, spawned.seconds(sampled_seconds))
+                }
+            }
         })
     }
 
@@ -165,6 +377,8 @@ impl EntitySkins {
 
 #[cfg(test)]
 mod facing_tests;
+#[cfg(test)]
+mod spawned_tests;
 
 #[cfg(test)]
 mod tests {

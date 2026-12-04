@@ -64,6 +64,7 @@ class Session {
     decltype(&xessD3D12Execute) execute;
     xess_quality_settings_t preset;
     uint32_t requested_scale;
+    bool responsive_mask;
 
     void release_context()
     {
@@ -78,11 +79,11 @@ public:
     xess_2d_t input{};
 
     Session(const wchar_t* path, ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t mode,
-            uint32_t scale)
+            uint32_t scale, bool responsive)
         : runtime(path), device(device), submissions(device, queue),
           destroy(runtime.function<decltype(destroy)>("xessDestroyContext")),
           execute(runtime.function<decltype(execute)>("xessD3D12Execute")), preset(quality(mode)),
-          requested_scale(scale)
+          requested_scale(scale), responsive_mask(responsive)
     {
         if (scale && (scale < 25 || scale > 100)) throw std::runtime_error("Invalid XeSS render scale");
     }
@@ -109,6 +110,7 @@ public:
         params.outputResolution = {width, height};
         params.qualitySetting = preset;
         params.initFlags = XESS_INIT_FLAG_INVERTED_DEPTH;
+        if (responsive_mask) params.initFlags |= XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK;
         check(init(context, &params), "Initialize HDR XeSS");
         xess_2d_t minimum{}, maximum{};
         check(resolution(context, &params.outputResolution, preset, &input, &minimum, &maximum),
@@ -141,12 +143,13 @@ public:
     }
 
     void dispatch(ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* motion,
-                  ID3D12Resource* output, const Frame& frame)
+                  ID3D12Resource* output, ID3D12Resource* response, const Frame& frame)
     {
         xess_d3d12_execute_params_t params{};
         params.pColorTexture = color;
         params.pVelocityTexture = motion;
         params.pDepthTexture = depth;
+        params.pResponsivePixelMaskTexture = responsive_mask ? response : nullptr;
         params.pOutputTexture = output;
         params.jitterOffsetX = frame.jitter[0];
         params.jitterOffsetY = frame.jitter[1];
@@ -162,6 +165,17 @@ public:
     }
 };
 
+Session* open(const wchar_t* loader, ID3D12Device* device, ID3D12CommandQueue* queue,
+              uint32_t mode, uint32_t requested_scale, bool responsive)
+{
+    try {
+        return new Session(loader, device, queue, mode, requested_scale, responsive);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "Open XeSS: %s\n", error.what());
+        return nullptr;
+    }
+}
+
 }
 
 EXPORT uint32_t zeph_xess_abi() { return 2; }
@@ -169,12 +183,13 @@ EXPORT uint32_t zeph_xess_abi() { return 2; }
 EXPORT Session* zeph_xess_open(const wchar_t* loader, ID3D12Device* device,
                              ID3D12CommandQueue* queue, uint32_t mode, uint32_t requested_scale)
 {
-    try {
-        return new Session(loader, device, queue, mode, requested_scale);
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "Open XeSS: %s\n", error.what());
-        return nullptr;
-    }
+    return open(loader, device, queue, mode, requested_scale, false);
+}
+
+EXPORT Session* zeph_xess_open_responsive(const wchar_t* loader, ID3D12Device* device,
+                                        ID3D12CommandQueue* queue, uint32_t mode, uint32_t requested_scale)
+{
+    return open(loader, device, queue, mode, requested_scale, true);
 }
 
 EXPORT bool zeph_xess_resize(Session* session, uint32_t width, uint32_t height, uint32_t* input_width,
@@ -191,16 +206,23 @@ EXPORT bool zeph_xess_resize(Session* session, uint32_t width, uint32_t height, 
     }
 }
 
-EXPORT bool zeph_xess_dispatch(Session* session, ID3D12Resource* color, ID3D12Resource* depth,
-                              ID3D12Resource* motion, ID3D12Resource* output, const Frame* frame)
+EXPORT bool zeph_xess_dispatch_responsive(Session* session, ID3D12Resource* color,
+                                         ID3D12Resource* depth, ID3D12Resource* motion,
+                                         ID3D12Resource* output, ID3D12Resource* response, const Frame* frame)
 {
     try {
-        session->dispatch(color, depth, motion, output, *frame);
+        session->dispatch(color, depth, motion, output, response, *frame);
         return true;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Evaluate XeSS: %s\n", error.what());
         return false;
     }
+}
+
+EXPORT bool zeph_xess_dispatch(Session* session, ID3D12Resource* color, ID3D12Resource* depth,
+                              ID3D12Resource* motion, ID3D12Resource* output, const Frame* frame)
+{
+    return zeph_xess_dispatch_responsive(session, color, depth, motion, output, nullptr, frame);
 }
 
 EXPORT void zeph_xess_close(Session* session) { delete session; }

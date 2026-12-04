@@ -4,7 +4,8 @@ use anyhow::Result;
 use glam::Mat4;
 use zeph_rhi::{
     AlphaMode, Draw, Extent, Frame, HdrMotion, HdrTemporalInputs, LightingStage,
-    ResidentVisibilityInstances, TextureHandle, Vertex, radiance_3d::Plan,
+    MaterialDecalFrame, MaterialDecalUniform, ResidentVisibilityInstances, TextureHandle, Vertex,
+    radiance_3d::Plan,
 };
 
 use crate::{
@@ -37,6 +38,20 @@ impl Temporal {
         if self.hdr.is_none() {
             self.hdr = Some(Box::new(HdrResolve::new(&render.device)?));
         }
+        let material_decals = !visualize_motion
+            && frame
+                .lighting
+                .and_then(|lighting| lighting.material_decals)
+                .is_some_and(|decals| decals.projectors.count_and_grid[0] != 0);
+        #[cfg(windows)]
+        let decal_response = material_decals
+            && render.supports_decal_response()
+            && frame.lighting.is_some_and(|lighting| {
+                crate::dlss::Camera::supports(
+                    Mat4::from_cols_array_2d(&lighting.uniforms.camera_matrix),
+                    lighting.uniforms.eye,
+                )
+            });
         self.hdr.as_mut().unwrap().prepare(
             &render.device,
             &self.resolve,
@@ -46,6 +61,9 @@ impl Temporal {
                 depth: self.history.each_ref().map(|slot| &slot.depth),
                 color: self.history.each_ref().map(|slot| &slot.color),
                 settings: &self.settings,
+                material_decals,
+                #[cfg(windows)]
+                decal_response,
             },
         )?;
         Ok(transparency)
@@ -71,6 +89,7 @@ impl Temporal {
         frame: Frame<'_>,
         explicit_flat: bool,
         visualize_motion: bool,
+        prior_bases: usize,
     ) -> Result<()> {
         render.prepare_temporal_indexed_hdr_motion(
             frame,
@@ -78,6 +97,7 @@ impl Temporal {
             self.history.each_ref().map(|slot| &slot.depth),
             explicit_flat,
             visualize_motion,
+            prior_bases,
         )
     }
 
@@ -107,7 +127,15 @@ impl Temporal {
                 Geometry::Hdr {
                     pose,
                     reprojection: old,
-                } if *old == reprojection => Some((sample, pose.as_ref())),
+                } if *old == reprojection
+                    || matches!(
+                        (*old, reprojection),
+                        (HdrReprojection::Camera, HdrReprojection::Indexed)
+                            | (HdrReprojection::Indexed, HdrReprojection::Camera)
+                    ) =>
+                {
+                    Some((sample, pose.as_ref()))
+                }
                 _ => None,
             });
         let pose = HdrPose::new(frame, clip, prior.map(|(_, pose)| pose));
@@ -116,6 +144,7 @@ impl Temporal {
             continuous
                 && sample.terrain == terrain
                 && pose.environment == old.environment
+                && pose.same_material_decals(old)
                 && (visualize_motion || pose.same_radiance(old))
                 && match reprojection {
                     HdrReprojection::Camera => {
@@ -160,6 +189,23 @@ impl Temporal {
         let current = pose.jittered_clip(jitter, self.extent);
         let stationary = !visualize_motion
             && previous.is_some_and(|(_, old)| pose.same_camera(old) && pose.same_geometry(old));
+        let decal_history = previous
+            .filter(|_| !stationary && !visualize_motion)
+            .and_then(|(_, old)| {
+                let decals = frame.lighting.unwrap().material_decals?;
+                (decals.projectors.count_and_grid[0] != 0).then_some((
+                    [pose.clip, old.clip],
+                    decals,
+                    pose.clip == old.clip && decals.grid_extent == self.extent,
+                ))
+            });
+        #[cfg(windows)]
+        let decal_history =
+            decal_history.filter(|_| !native_upscale || render.supports_decal_response());
+        #[cfg(windows)]
+        let zero_response = native_upscale && render.decal_response_uses_zero();
+        #[cfg(not(windows))]
+        let zero_response = false;
         let settings = Settings::new(self.extent, jitter, old_sample, stationary);
         let hdr = self.hdr.as_ref().expect("prepared HDR temporal resolve");
         let temporal_inputs;
@@ -204,6 +250,9 @@ impl Temporal {
             render
                 .queue
                 .write_buffer(&self.settings, 0, bytemuck::bytes_of(&settings));
+            if let Some((cameras, decals, use_tiles)) = decal_history {
+                hdr.write_decal_history(&render.queue, cameras, decals, use_tiles, zero_response);
+            }
             match temporal_inputs {
                 HdrTemporalInputs::Camera => hdr.write(&render.queue, transform.to_cols_array_2d()),
                 HdrTemporalInputs::Stream => {
@@ -257,7 +306,7 @@ impl Temporal {
                     if upscale_camera.is_some() {
                         return;
                     }
-                    hdr.resolve(encoder, &self.resolve, self.write);
+                    hdr.resolve(encoder, &self.resolve, self.write, decal_history.is_some());
                 }
                 LightingStage::TemporalCompose => {
                     #[cfg(windows)]
@@ -284,12 +333,17 @@ impl Temporal {
             };
         #[cfg(windows)]
         let upscale = |encoder: &mut wgpu::CommandEncoder, source: &wgpu::TextureView| {
+            let decal_response = decal_history
+                .is_some()
+                .then(|| hdr.decal_response(encoder, self.write))
+                .flatten();
             render.upscale_hdr(
                 encoder,
                 crate::dlss::Inputs {
                     color: source.texture(),
                     depth: current_depth,
                     motion: &self.motion,
+                    decal_response,
                     camera: upscale_camera.as_ref().expect("active upscaler camera"),
                     exposure_ev: frame.lighting.unwrap().uniforms.settings[0],
                 },
@@ -321,6 +375,7 @@ impl Temporal {
             samples,
             visualize_motion,
             terrain,
+            sprites: None,
             geometry: Geometry::Hdr {
                 pose: Box::new(pose),
                 reprojection,
@@ -336,6 +391,7 @@ pub(super) struct HdrPose {
     clip: Mat4,
     eye: [f32; 4],
     environment: Option<(TextureHandle, bool)>,
+    material_decals: Option<Arc<DecalAppearance>>,
     radiance: Option<Weak<Plan>>,
 }
 
@@ -347,6 +403,41 @@ enum HdrGeometry {
 struct StreamGeometry {
     draws: Box<[Draw]>,
     bytes: Box<[u8]>,
+}
+
+struct DecalAppearance {
+    atlases: [TextureHandle; 2],
+    projectors: MaterialDecalUniform,
+}
+
+impl DecalAppearance {
+    fn matches(&self, frame: MaterialDecalFrame<'_>, count: usize) -> bool {
+        self.atlases == [frame.color_atlas, frame.data_atlas]
+            && self.projectors.count_and_grid[0] as usize == count
+            && bytemuck::cast_slice::<_, u8>(&self.projectors.projectors[..count])
+                == bytemuck::cast_slice::<_, u8>(&frame.projectors.projectors[..count])
+            && self.projectors.rects == frame.projectors.rects
+    }
+
+    fn capture(frame: MaterialDecalFrame<'_>, previous: Option<&Arc<Self>>) -> Option<Arc<Self>> {
+        let count = frame.projectors.count_and_grid[0] as usize;
+        if count == 0 {
+            return None;
+        }
+        Some(
+            previous
+                .filter(|previous| previous.matches(frame, count))
+                .map_or_else(
+                    || {
+                        Arc::new(Self {
+                            atlases: [frame.color_atlas, frame.data_atlas],
+                            projectors: *frame.projectors,
+                        })
+                    },
+                    Arc::clone,
+                ),
+        )
+    }
 }
 
 impl HdrPose {
@@ -388,6 +479,12 @@ impl HdrPose {
             environment: lighting
                 .environment
                 .map(|handle| (handle, lighting.shows_sky())),
+            material_decals: lighting.material_decals.and_then(|frame| {
+                DecalAppearance::capture(
+                    frame,
+                    previous.and_then(|pose| pose.material_decals.as_ref()),
+                )
+            }),
             radiance: lighting
                 .radiance_3d
                 .filter(|_| frame.uses_3d_radiance())
@@ -409,6 +506,14 @@ impl HdrPose {
     fn same_radiance(&self, previous: &Self) -> bool {
         match (&self.radiance, &previous.radiance) {
             (Some(current), Some(old)) => Weak::ptr_eq(current, old),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn same_material_decals(&self, previous: &Self) -> bool {
+        match (&self.material_decals, &previous.material_decals) {
+            (Some(current), Some(old)) => Arc::ptr_eq(current, old),
             (None, None) => true,
             _ => false,
         }
@@ -442,7 +547,7 @@ impl HdrPose {
         self.indexed().and_then(IndexedPose::lod_view)
     }
 
-    fn indexed(&self) -> Option<&IndexedPose> {
+    pub(super) fn indexed(&self) -> Option<&IndexedPose> {
         match &self.geometry {
             HdrGeometry::Indexed(indexed) => Some(indexed),
             HdrGeometry::Stream(_) => None,

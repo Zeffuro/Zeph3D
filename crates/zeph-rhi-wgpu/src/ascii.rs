@@ -171,10 +171,11 @@ impl AsciiPass {
                 &render.device,
                 "creating wgpu ASCII overlay pipelines",
                 || {
-                    Pipelines::new_ascii_overlay(
+                    Pipelines::new_overlay(
                         &render.device,
                         render.color_format,
                         render.textures.layout(),
+                        None,
                     )
                 },
             )?);

@@ -5,8 +5,9 @@ use super::super::EntityPropertyEdit;
 use crate::{
     BehaviorStateMachine,
     components::{
-        ANIMATION_STATE_MACHINE_ID, BEHAVIOR_STATE_MACHINE_ID, BOX_TRIGGER_3D_ID, BoxTrigger3d,
-        ComponentRecord, PROJECT_SHADER_ID, SPRITE_ANIMATION_ID,
+        ANIMATION_STATE_MACHINE_ID, BEHAVIOR_STATE_MACHINE_ID, BONE_TRIGGER_3D_ID,
+        BOX_TRIGGER_3D_ID, BoneTrigger3d, BoxTrigger3d, ComponentRecord, PROJECT_SHADER_ID,
+        SPRITE_ANIMATION_ID,
     },
 };
 
@@ -19,6 +20,7 @@ pub(super) enum Definition {
     SpriteAnimation,
     SurfaceShader,
     BoxTrigger,
+    BoneTrigger,
 }
 
 impl Definition {
@@ -29,6 +31,7 @@ impl Definition {
             SPRITE_ANIMATION_ID => Self::SpriteAnimation,
             PROJECT_SHADER_ID => Self::SurfaceShader,
             BOX_TRIGGER_3D_ID => Self::BoxTrigger,
+            BONE_TRIGGER_3D_ID => Self::BoneTrigger,
             _ => return None,
         })
     }
@@ -40,10 +43,12 @@ impl Definition {
             Self::SpriteAnimation => "sprite_animation",
             Self::SurfaceShader => "project_shader_binding",
             Self::BoxTrigger => "box_trigger_3d",
+            Self::BoneTrigger => "bone_trigger_3d",
         };
         let default = match self {
             Self::BehaviorMachine => json!(BehaviorStateMachine::default()),
             Self::BoxTrigger => json!(BoxTrigger3d::default()),
+            Self::BoneTrigger => json!(BoneTrigger3d::default()),
             _ => Value::Null,
         };
         json!({
@@ -88,6 +93,9 @@ impl Definition {
                 value: serde_json::from_value(value)?,
             },
             Self::BoxTrigger => EntityPropertyEdit::BoxTrigger3d {
+                value: serde_json::from_value::<Option<_>>(value)?.unwrap_or_default(),
+            },
+            Self::BoneTrigger => EntityPropertyEdit::BoneTrigger3d {
                 value: serde_json::from_value::<Option<_>>(value)?.unwrap_or_default(),
             },
         };

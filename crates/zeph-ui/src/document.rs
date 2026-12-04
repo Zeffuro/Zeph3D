@@ -272,6 +272,10 @@ pub enum Widget {
         variable: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        show_icons: bool,
     },
     ProgressBar {
         #[serde(default)]
@@ -380,6 +384,8 @@ pub enum Anchor {
 pub struct Layout {
     pub flow: Flow,
     pub columns: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_cell_width: Option<f32>,
     pub anchor: [Anchor; 2],
     #[serde(skip_serializing_if = "no_offset")]
     pub offset: [f32; 2],
@@ -388,6 +394,10 @@ pub struct Layout {
     pub max_size: Option<[f32; 2]>,
     pub padding: [f32; 4],
     pub gap: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column_gap: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_gap: Option<f32>,
     pub clip: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub scroll_y: bool,
@@ -406,6 +416,7 @@ impl Default for Layout {
         Self {
             flow: Flow::Overlay,
             columns: 2,
+            min_cell_width: None,
             anchor: [Anchor::Start; 2],
             offset: [0.0; 2],
             size: None,
@@ -413,6 +424,8 @@ impl Default for Layout {
             max_size: None,
             padding: [0.0; 4],
             gap: 0.0,
+            column_gap: None,
+            row_gap: None,
             clip: false,
             scroll_y: false,
         }
@@ -421,12 +434,18 @@ impl Default for Layout {
 
 impl Layout {
     pub const MAX_OFFSET: f32 = MAX_LOGICAL_SIZE;
+    pub const MAX_GRID_COLUMNS: u8 = 32;
     pub(crate) const MAX_SIZE: f32 = MAX_LOGICAL_SIZE;
 
     fn validate(self) -> Result<()> {
         ensure!(
-            self.columns > 0 && self.columns <= 32,
+            (1..=Self::MAX_GRID_COLUMNS).contains(&self.columns),
             "invalid grid column count"
+        );
+        ensure!(
+            self.min_cell_width
+                .is_none_or(|value| (1.0..=MAX_LOGICAL_SIZE).contains(&value)),
+            "invalid minimum grid cell width"
         );
         let dimensions = self
             .min_size
@@ -434,7 +453,9 @@ impl Layout {
             .chain(self.max_size.into_iter().flatten())
             .chain(self.size.into_iter().flatten())
             .chain(self.padding)
-            .chain([self.gap]);
+            .chain([self.gap])
+            .chain(self.column_gap)
+            .chain(self.row_gap);
         ensure!(
             dimensions
                 .into_iter()
@@ -602,6 +623,9 @@ fn layout_numbers(layout: Layout) -> impl Iterator<Item = f32> {
         .chain(layout.max_size.into_iter().flatten())
         .chain(layout.padding)
         .chain([layout.gap])
+        .chain(layout.min_cell_width)
+        .chain(layout.column_gap)
+        .chain(layout.row_gap)
         .chain(layout.offset)
 }
 
@@ -1040,6 +1064,8 @@ fn validate_node(node: &Node) -> Result<()> {
         rows,
         variable,
         selection,
+        filter,
+        ..
     } = &node.kind
     {
         let max = crate::MAX_VISIBLE_ITEM_ROWS;
@@ -1047,7 +1073,7 @@ fn validate_node(node: &Node) -> Result<()> {
             (1..=max).contains(rows),
             "item list requires 1 to {max} visible rows"
         );
-        for name in variable.iter().chain(selection) {
+        for name in variable.iter().chain(selection).chain(filter) {
             ensure!(
                 zeph_gameplay::valid_gameplay_reference(name.as_bytes()),
                 "invalid item list variable {name:?}"

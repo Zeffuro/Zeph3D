@@ -1,6 +1,146 @@
 use super::*;
 use zeph_gameplay::GameplayValue;
 
+#[cfg(feature = "luau")]
+#[test]
+fn script_visual_pointer_events_reject_invisible_targets_and_changed_scripts() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let source = root.join("assets/script/observe.luau");
+    std::fs::create_dir_all(source.parent().unwrap())?;
+    std::fs::write(&source, "return function() return {} end")?;
+    std::fs::write(
+        root.join("project.json"),
+        br#"{
+      "version":1,"title":"Pointer replay","default_scene":"main",
+      "scenes":[{"id":"main","title":"Pointer replay","background":[0,0,0],
+        "geometry":{"type":"entities","script_visual_pointer_events":true,"entities":[
+          {"id":"listener","name":"Listener","components":[
+            {"type":"zeph/luau-script","version":1,"fields":{"source":"script/observe"}}]},
+          {"id":"beacon","name":"Beacon","visual":{"type":"cube"}}
+        ]}}
+    ]}"#,
+    )?;
+    let project = Project::load(root)?;
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    assert!(scene.supports_action_replay(&project));
+    assert!(scene.replay_visual_pointer(Some("listener")).is_err());
+    scene.replay_visual_pointer(Some("beacon"))?;
+    let mut recorder = Recorder::live(&project, &scene, 0)?;
+    recorder.live_scene_step(InputFrame::default(), &scene)?;
+    let tape = recorder.finish();
+    let mut original = SceneRenderer::new(&project, 0)?;
+    Recording::parse(&tape.encode()?)?.run(&project, 0, &mut original, [960.0, 600.0])?;
+
+    std::fs::write(&source, "return function() return {} end -- changed source")?;
+    let changed = Project::load(root)?;
+    let mut replay = SceneRenderer::new(&changed, 0)?;
+    assert!(
+        tape.run(&changed, 0, &mut replay, [960.0, 600.0])
+            .unwrap_err()
+            .to_string()
+            .contains("differs from the recording")
+    );
+    Ok(())
+}
+
+#[cfg(feature = "luau")]
+#[test]
+fn script_visual_pointer_events_record_a_prefab_that_retires_during_enter() -> Result<()> {
+    record_pointer_target_retired_during_enter(serde_json::json!({"visual":{"type":"cube"}}))
+}
+
+#[cfg(feature = "luau")]
+#[test]
+fn pointer_area_replay_records_an_invisible_prefab_that_retires_during_enter() -> Result<()> {
+    record_pointer_target_retired_during_enter(serde_json::json!({"components":[
+        {"type":"zeph/pointer-area","version":1,"fields":{}}
+    ]}))
+}
+
+#[cfg(feature = "luau")]
+fn record_pointer_target_retired_during_enter(mut member: serde_json::Value) -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let source = root.join("assets/script/observe.luau");
+    std::fs::create_dir_all(source.parent().unwrap())?;
+    std::fs::write(
+        &source,
+        r#"--@property {"name":"target","type":"prefab","default":null}
+local instance
+return function(tick, _, _, _, gameplay)
+    local event = gameplay.visual_pointer_events[1]
+    if tick == 1 then
+        instance = assert(world.spawn(script.target, {x=0,y=0,z=0}))
+    elseif tick == 2 then
+        assert(event.phase == 'entered' and event.entity:translation())
+        assert(world.despawn(instance))
+    elseif tick == 3 then
+        assert(event.phase == 'exited' and event.entity == nil)
+        return {}, {values={observed="Retired"}}
+    end
+    return {}
+end
+"#,
+    )?;
+    member["id"] = "beacon".into();
+    member["name"] = "Beacon".into();
+    let manifest = serde_json::json!({
+      "version":1,"title":"Pointer replay","default_scene":"main",
+      "prefabs":{"target":{"version":1,"entities":[member]}},
+      "scenes":[{"id":"main","title":"Pointer replay","background":[0,0,0],
+        "geometry":{"type":"entities","script_visual_pointer_events":true,"gameplay_values":{"observed":"Idle"},"entities":[
+          {"id":"listener","name":"Listener","components":[
+            {"type":"zeph/luau-script","version":1,"fields":{"source":"script/observe",
+              "script_property/script/observe/target":{"type":"prefab","value":"target"}}}]}
+        ]}}
+    ]});
+    std::fs::write(root.join("project.json"), serde_json::to_vec(&manifest)?)?;
+    let project = Project::load(root)?;
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    let mut recorder = Recorder::live(&project, &scene, 0)?;
+    advance_replay_tick(&mut scene, 0)?;
+    recorder.live_scene_step(InputFrame::default(), &scene)?;
+    scene.replay_spawned_visual_pointer(1, 1)?;
+    advance_replay_tick(&mut scene, 1)?;
+    assert!(scene.replay_spawned_visual_pointer(1, 1).is_err());
+    recorder.live_scene_step(InputFrame::default(), &scene)?;
+    scene.replay_visual_pointer(None)?;
+    advance_replay_tick(&mut scene, 2)?;
+    recorder.live_scene_step(InputFrame::default(), &scene)?;
+
+    assert_eq!(scene.entity_script_fault("listener"), None);
+    assert_eq!(
+        scene.gameplay_values().unwrap()["observed"],
+        GameplayValue::Text("Retired".into())
+    );
+    let tape = recorder.finish();
+    assert!(matches!(
+        tape.events.as_slice(),
+        [
+            TimedRuntimeInput {
+                tick: 1,
+                input: RuntimeInput::SpawnedVisualPointerTarget {
+                    instance: 1,
+                    member: 1
+                }
+            },
+            TimedRuntimeInput {
+                tick: 2,
+                input: RuntimeInput::VisualPointerTarget { target: None }
+            },
+        ]
+    ));
+    let mut replay = SceneRenderer::new(&project, 0)?;
+    tape.run(&project, 0, &mut replay, [960.0, 600.0])?;
+    assert_eq!(replay.entity_script_fault("listener"), None);
+    assert_eq!(
+        replay.gameplay_values().as_deref(),
+        scene.gameplay_values().as_deref()
+    );
+    Ok(())
+}
+
 #[test]
 fn shared_pointer_graph_changes_invalidate_recordings() -> Result<()> {
     let mut source = serde_json::json!({

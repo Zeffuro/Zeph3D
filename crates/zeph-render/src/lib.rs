@@ -4,8 +4,9 @@ mod animation_machine;
 mod animation_machine_runtime;
 pub use animation_graph::AnimationGraphBinding;
 pub use animation_machine::{
-    AnimationCondition, AnimationControllerSpeed, AnimationSpeedComparison, AnimationState,
-    AnimationStateMachine, AnimationTransition,
+    AnimationCondition, AnimationControllerSample, AnimationControllerSpeed,
+    AnimationMachineSnapshot, AnimationSpeedComparison, AnimationState, AnimationStateMachine,
+    AnimationTransition,
 };
 pub mod ascii;
 mod asset_placement;
@@ -79,7 +80,7 @@ mod terrain;
 mod trial_view;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
@@ -90,13 +91,16 @@ use serde::{Deserialize, Serialize};
 use zeph_asset::{
     AssetId, ContentHash, CookedAssetDir, EnvironmentMap, Mesh, RuntimeAssetDir, Texture,
 };
+pub use zeph_gameplay::properties::{
+    ANIMATION_COMPONENT_ID, ANIMATION_STATE_FIELD, AnimationInputValue, MAX_ANIMATION_INPUTS,
+};
 
 pub use asset_placement::{AssetPlacementShape, LoadAssetPlacement};
 pub use behavior_machine::{
     BehaviorCondition, BehaviorMotion, BehaviorMotorAction, BehaviorState, BehaviorStateMachine,
-    BehaviorTransition, BehaviorWrite, MAX_BEHAVIOR_CONDITIONS, MAX_BEHAVIOR_ENTRY_WRITES,
-    MAX_BEHAVIOR_MOTION_OFFSET, MAX_BEHAVIOR_MOTION_SPEED, MAX_BEHAVIOR_STATES,
-    MAX_BEHAVIOR_TRANSITIONS,
+    BehaviorTransition, BehaviorWrite, IntegerComparison, MAX_BEHAVIOR_CONDITIONS,
+    MAX_BEHAVIOR_ENTRY_WRITES, MAX_BEHAVIOR_MOTION_OFFSET, MAX_BEHAVIOR_MOTION_SPEED,
+    MAX_BEHAVIOR_STATES, MAX_BEHAVIOR_TRANSITIONS,
 };
 pub use branding::{BrandingIcon, ProjectBranding, default_branding_icon};
 pub use camera::{
@@ -107,12 +111,12 @@ pub use camera::{
 pub use character::{
     AirborneClipSnapshot, CharacterCollider, CharacterCollisionSettings, CharacterFacing,
     CharacterJumpSource, CharacterSettings, CharacterSnapshot, CharacterTriggerEvent,
-    CharacterTriggerPhase, CheckpointTarget, FootContactSnapshot, FootPlacementBinding,
-    FootPlacementJoint, FootPlacementSettings, FootPlacementSnapshot, LocomotionSettings,
-    LocomotionSnapshot, MAX_TRIGGER_CONNECTIONS, MovementBasis, PlatformMotion, ProjectileSnapshot,
-    RootMotionSettings, RootMotionSnapshot, TrialContactSettings, TrialDelivery, TrialSettings,
-    TrialSnapshot, TrialSummary, TrialTargetSettings, TrialTargetSnapshot, TriggerConnection,
-    validate_trigger_connections,
+    CharacterTriggerPhase, CheckpointTarget, FootContactSnapshot, FootEdgeSnapshot,
+    FootPlacementBinding, FootPlacementJoint, FootPlacementSettings, FootPlacementSnapshot,
+    LocomotionSettings, LocomotionSnapshot, MAX_TRIGGER_CONNECTIONS, MovementBasis, PlatformMotion,
+    ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot, TrialContactSettings,
+    TrialDelivery, TrialSettings, TrialSnapshot, TrialSummary, TrialTargetSettings,
+    TrialTargetSnapshot, TriggerConnection, validate_trigger_connections,
 };
 pub use components::BEHAVIOR_STATE_MACHINE_ID;
 pub use duel::{DuelBox, DuelInputFrame, DuelRules, DuelSettings, DuelSnapshot, DuelStrike};
@@ -120,7 +124,7 @@ pub use editing::PreparedCookedRefresh;
 pub use entity_runtime::{pack_rust_script_properties, rust_script_properties};
 pub use entity_scene::{
     Entity, EntityEditorState, EntityScene, EntityTransform, EntityVisual, EntityWorldTransforms,
-    MAX_SCENE_ENTITIES, SpriteFacing,
+    MAX_SCENE_ENTITIES, SpriteFacing, WorldSelectionSettings,
 };
 pub use hybrid::{PickTarget, SpriteAlphaMode, WorldSprite};
 pub use material_library::{
@@ -145,7 +149,7 @@ pub use prefab::{
 };
 pub use presenter::{
     DecalReport, DuelReport, IndexedTextureDemand, MeshLodReport, MotionFrame, MotionHistory,
-    NavigationPointer, SceneFrame, SceneRenderer,
+    NavigationPointer, SceneFrame, SceneRenderer, SkinPoseSnapshot, SpawnedClipSnapshot,
 };
 pub use project_meshes::AuthoredBatching;
 pub use recipe::{
@@ -167,7 +171,7 @@ pub use scene_documents::{PreparedManifest, SceneDocuments};
 pub use scene_lighting::{
     AmbientOcclusionSettings, BloomSettings, ColorBalance, FogSettings, GradeSettings, HdrSettings,
     HeightFogSettings, LightingEnvironment, LightingOverrides, LightingView, LocalLight,
-    RadianceCascades, SceneEffects, ShadowCascadeSettings, SpotCone,
+    RadianceCascades, SceneEffects, ScreenEdgeSettings, ShadowCascadeSettings, SpotCone,
 };
 pub use scene_physics::{
     ColliderFilter, CollisionLayer, ConstraintMotion, MAX_COLLISION_LAYERS, MAX_PHYSICS_HINGES,
@@ -193,6 +197,7 @@ pub use zeph_gameplay::{
 pub use zeph_rhi::{MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES};
 #[cfg(feature = "wasm")]
 pub use zeph_scene::validate_entity_wasm;
+pub use zeph_scene::{EntityId, SpawnedHierarchyNode};
 pub use zeph_text::FONT_NOTICES;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -291,6 +296,8 @@ pub struct Project {
     manifest_mesh_ids: HashSet<AssetId>,
     #[serde(skip)]
     textures: HashMap<AssetId, Texture>,
+    #[serde(skip)]
+    item_icon_textures: BTreeSet<AssetId>,
     #[serde(skip)]
     ui_typefaces: HashMap<AssetId, std::sync::Arc<runtime_ui::typefaces::LoadedTypeface>>,
     #[serde(skip)]
@@ -414,6 +421,10 @@ enum Geometry {
 }
 
 impl Project {
+    pub fn prefabs(&self) -> &PrefabLibrary {
+        &self.prefabs
+    }
+
     pub fn project_id(&self) -> Option<zeph_streamline::Uuid> {
         self.project_id
     }
@@ -458,7 +469,7 @@ impl Project {
             |id| assets.load_texture(id),
         )?;
         project.textures.extend(terrain_textures);
-        let decals = project.read_decal_textures(&assets, project.decal_texture_ids())?;
+        let decals = project.read_decal_textures(&assets, project.decal_textures())?;
         project.textures.extend(decals);
         let sprites = project.read_sprite_textures(&assets, project.sprite_texture_ids())?;
         project.textures.extend(sprites);
@@ -469,6 +480,12 @@ impl Project {
         let images = project.read_ui_image_textures(&assets, project.ui_image_textures())?;
         project.validate_ui_image_layouts(&images)?;
         project.textures.extend(images);
+        let icons = project.read_item_icon_textures(
+            &assets,
+            project.item_icon_textures.iter(),
+            &project.item_icon_textures,
+        )?;
+        project.textures.extend(icons);
         project.ui_typefaces = project.read_ui_typefaces(&assets, project.ui_typeface_ids())?;
         for scene in &project.scenes {
             if let Some(id) = scene.environment_asset()
@@ -583,6 +600,7 @@ impl Project {
         if let Some(map) = &project.input_bindings {
             map.validate().context("validate project input bindings")?;
         }
+        project.validate_world_selection_actions(project.input_map())?;
         validate_recipe_library(&project.recipes)?;
         project.validate_animation_graphs()?;
         project.validate_behavior_graphs(project.input_map())?;
@@ -614,6 +632,9 @@ impl Project {
             project.input_map(),
             project.game_variables(),
         )?;
+        for definition in project.prefabs.values() {
+            script_properties::validate_prefab_references(&definition.entities, &project.prefabs)?;
+        }
         let mut scene_ids = HashSet::new();
         for scene in &mut project.scenes {
             validate_scene_id(&scene.id)?;
@@ -626,6 +647,12 @@ impl Project {
                 definition
                     .resolve_prefabs_with(&library)
                     .and_then(|()| definition.resolve_behavior_graphs(&project.behavior_graphs))
+                    .and_then(|()| {
+                        script_properties::validate_prefab_references(
+                            &definition.entities,
+                            &project.prefabs,
+                        )
+                    })
                     .with_context(|| format!("scene {:?}", scene.id))?;
             }
             scene
@@ -661,6 +688,7 @@ impl Project {
             .runtime_ui_components
             .validate(&project.runtime_ui_overrides)?;
         project.validate_entity_scene_assets()?;
+        project.item_icon_textures = project.collect_item_icon_texture_ids()?;
         project
             .scene_documents
             .record_validated_scenes(&project.scenes)?;
@@ -681,6 +709,20 @@ impl Project {
         self.input_bindings.as_ref().unwrap_or(&DEFAULT)
     }
 
+    pub(crate) fn validate_world_selection_actions(
+        &self,
+        map: &zeph_input::ActionMap,
+    ) -> Result<()> {
+        for scene in &self.scenes {
+            if let Some(settings) = scene.entities().and_then(|world| world.world_selection) {
+                settings
+                    .validate(map)
+                    .with_context(|| format!("scene {:?}", scene.id))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn scene_uses_action_input(&self, index: usize) -> bool {
         self.scenes[index].uses_action_input() || self.scene_uses_named_input(index)
     }
@@ -691,6 +733,7 @@ impl Project {
 
     pub fn scene_may_support_replay(&self, index: usize) -> bool {
         self.scene_supports_replay(index)
+            || (cfg!(feature = "luau") && self.scenes[index].has_luau_scripts())
             || (cfg!(feature = "wasm")
                 && self.scenes[index]
                     .entities()
@@ -714,6 +757,11 @@ impl Project {
     }
 
     pub fn cooked_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
+        self.non_decal_cooked_asset_ids()
+            .chain(self.decal_textures().map(|(id, _)| id))
+    }
+
+    fn non_decal_cooked_asset_ids(&self) -> impl Iterator<Item = &AssetId> {
         self.scenes
             .iter()
             .flat_map(|scene| {
@@ -728,8 +776,8 @@ impl Project {
             .chain(self.entity_skin_ids())
             .chain(self.authored_runtime_ui_roots().map(UiRoot::font))
             .chain(self.ui_image_textures())
+            .chain(&self.item_icon_textures)
             .chain(self.ui_typeface_ids())
-            .chain(self.decal_texture_ids())
             .chain(self.terrain_texture_ids())
             .chain(self.sprite_texture_ids())
             .chain(self.script_property_assets(false))
@@ -747,13 +795,13 @@ impl Project {
             .flat_map(Entity::mesh_ids)
     }
 
-    fn decal_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
+    fn decal_textures(&self) -> impl Iterator<Item = (&AssetId, bool)> {
         self.scenes
             .iter()
             .filter_map(Scene::entities)
             .flat_map(|scene| &scene.entities)
             .chain(self.prefabs.values().flat_map(|prefab| &prefab.entities))
-            .filter_map(Entity::decal_texture)
+            .flat_map(Entity::decal_textures)
     }
 
     fn sprite_texture_ids(&self) -> impl Iterator<Item = &AssetId> {
@@ -884,7 +932,7 @@ impl Project {
         let scope = "Project Default UI";
         let values = self.gameplay_variables_for(None);
         self.validate_ui_document_binding(ui, document, scope, &values)?;
-        runtime_ui::validate_world_budget(document, 0, None, Some((ui, &values))).context(scope)
+        runtime_ui::validate_ui_budget(document, None, Some((ui, &values))).context(scope)
     }
 
     fn validate_scene_ui_binding(
@@ -905,9 +953,8 @@ impl Project {
         let values = self.gameplay_variables_for(scene.entities());
         self.validate_ui_document_binding(ui, document, &scope, &values)?;
         if let Some(entities) = scene.entities() {
-            let world = self.entity_ui_world_vertices(scene, entities)?;
             let bound = ui.bound_hud(entities);
-            runtime_ui::validate_world_budget(document, world, bound, Some((ui, &values)))
+            runtime_ui::validate_ui_budget(document, bound, Some((ui, &values)))
                 .with_context(|| format!("scene {:?}", scene.id))?;
         } else {
             document.visit_host_actions(|widget, _, id| {
@@ -1213,11 +1260,16 @@ impl Scene {
             || self.duel().is_some()
             || self.entities().is_some_and(EntityScene::has_movement_2d)
             || self.entities().is_some_and(|scene| {
-                scene.behavior_machines().next().is_some()
+                scene.world_selection.is_some()
+                    || scene.behavior_machines().next().is_some()
                     || scene.entities.iter().any(|entity| {
                         entity.components.has_animation_state_machine()
                             || entity.components.sprite_animation().is_some()
                             || entity.components.character_motor_3d().is_some()
+                            || entity
+                                .components
+                                .bone_trigger_3d()
+                                .is_some_and(|trigger| trigger.joint.is_some())
                             || physics_3d::has_dynamic_body(entity)
                     })
             })
@@ -1376,12 +1428,16 @@ fn validate_color(color: [f32; 3]) -> Result<()> {
 }
 
 #[cfg(test)]
+fn read_showcase_manifest() -> Result<Project> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+    Project::read_manifest_from(&root, std::fs::File::open(root.join(PROJECT_MANIFEST))?)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
     use zeph_rhi::{Extent, TextureSlots};
-
-    const SHOWCASE: &str = include_str!("../../../projects/showcase/project.json");
 
     #[test]
     fn showcase_loads_cooked_assets_and_extracts_each_scene() -> Result<()> {
@@ -1459,16 +1515,22 @@ mod tests {
 
     #[test]
     fn invalid_project_data_returns_context() {
-        let duplicate = SHOWCASE.replace("\"id\": \"triangle\"", "\"id\": \"clear\"");
+        let fixture = r#"{
+            "version":1,"title":"Scene validation","default_scene":"clear","scenes":[
+                {"id":"clear","title":"Clear","background":[0,0,0],"geometry":{"type":"triangle"}},
+                {"id":"other","title":"Other","background":[0,0,0],"geometry":{"type":"triangle"}}
+            ]
+        }"#;
+        let duplicate = fixture.replace("\"id\":\"other\"", "\"id\":\"clear\"");
         assert!(
             Project::read_manifest(duplicate.as_bytes())
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate scene ID")
         );
-        let unknown_default = SHOWCASE.replace(
-            "\"default_scene\": \"cube\"",
-            "\"default_scene\": \"unknown\"",
+        let unknown_default = fixture.replace(
+            "\"default_scene\":\"clear\"",
+            "\"default_scene\":\"unknown\"",
         );
         assert!(
             Project::read_manifest(unknown_default.as_bytes())
@@ -1514,7 +1576,7 @@ mod tests {
 
     #[test]
     fn orbit_and_zoom_change_the_same_fixed_tick_view() -> Result<()> {
-        let project = Project::read_manifest(SHOWCASE.as_bytes())?;
+        let project = read_showcase_manifest()?;
         let mut scene = SceneRenderer::new(&project, project.scene_index(Some("cube"))?)?;
         let extent = Extent {
             width: 960,

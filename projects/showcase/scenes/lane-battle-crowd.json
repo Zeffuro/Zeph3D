@@ -1,0 +1,52 @@
+{
+  "id": "lane-battle-crowd",
+  "title": "Lane Battle with Crowd Avoidance",
+  "background": [0.015, 0.029, 0.048],
+  "projection": "isometric",
+  "hdr": { "shadow_cascades": {} },
+  "runtime_ui": {
+    "document": "ui/lane-battle",
+    "font": "texture/canvas-font",
+    "lane_hud": { "heading": 3, "status": 4, "controls": 6 }
+  },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      { "id": "field", "name": "Crossing field", "transform": { "translation": [0, -0.18, 0], "scale": [7, 0.18, 5] }, "visual": { "type": "cube" } },
+      { "id": "north-wall", "name": "North wall", "transform": { "translation": [0, 0.35, -2.5], "scale": [0.4, 0.35, 1.93] }, "visual": { "type": "cube" } },
+      { "id": "south-wall", "name": "South wall", "transform": { "translation": [0, 0.35, 3.5], "scale": [0.4, 0.35, 1.43] }, "visual": { "type": "cube" } },
+      { "id": "hero", "name": "Hero", "transform": { "translation": [-2.5, 0.30, 0.5], "scale": [0.33, 0.30, 0.33] }, "visual": { "type": "cube" } },
+      { "id": "core", "name": "Enemy core", "transform": { "translation": [3.5, 0.52, 0.5], "scale": [0.43, 0.52, 0.43] }, "visual": { "type": "cube" } },
+      { "id": "ally-one", "name": "Ally one", "transform": { "translation": [-1.5, 0.20, 0.5], "scale": [0.21, 0.20, 0.21] }, "visual": { "type": "cube" } },
+      { "id": "ally-two", "name": "Ally two", "transform": { "translation": [-2.5, 0.20, 1.5], "scale": [0.21, 0.20, 0.21] }, "visual": { "type": "cube" } },
+      { "id": "enemy-one", "name": "Enemy one", "transform": { "translation": [1.5, 0.20, 0.5], "scale": [0.21, 0.20, 0.21] }, "visual": { "type": "cube" } },
+      { "id": "enemy-two", "name": "Enemy two", "transform": { "translation": [1.5, 0.20, 1.5], "scale": [0.21, 0.20, 0.21] }, "visual": { "type": "cube" } }
+    ],
+    "navigation": {
+      "grid": { "width": 14, "height": 10, "cell_size": 1, "origin": [-7, -5] },
+      "units": ["hero", "core", "ally-one", "ally-two", "enemy-one", "enemy-two"],
+      "obstacles": ["north-wall", "south-wall"],
+      "speed": 4.5,
+      "seed": 19538497,
+      "crowd_avoidance": true,
+      "lane": {
+        "hero": "hero",
+        "hero_health": 110,
+        "ability": { "targeting": { "kind": "burst", "radius": 3.2 }, "damage": 40, "cooldown_ticks": 30 },
+        "energy": 70,
+        "ability_cost": 24,
+        "energy_regen_ticks": 12,
+        "vision_cells": 4,
+        "objective": "core",
+        "objective_health": 105,
+        "wave_interval_ticks": 48,
+        "attack_range_cells": 1,
+        "attack_damage": 5,
+        "attack_cooldown_ticks": 18,
+        "unit_health": 34,
+        "allies": [ { "unit": "ally-one", "goal": { "x": 9, "z": 5 } }, { "unit": "ally-two", "goal": { "x": 10, "z": 6 } } ],
+        "enemies": [ { "unit": "enemy-one", "goal": { "x": 3, "z": 5 } }, { "unit": "enemy-two", "goal": { "x": 3, "z": 6 } } ]
+      }
+    }
+  }
+}

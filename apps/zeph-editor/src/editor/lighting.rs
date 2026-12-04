@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use eframe::egui;
 use zeph_render::{
     AmbientOcclusionSettings, BloomSettings, FogSettings, GradeSettings, HeightFogSettings,
-    LightingView, LocalLight, Scene, SceneEffects, ShadowCascadeSettings,
+    LightingView, LocalLight, Scene, SceneEffects, ScreenEdgeSettings, ShadowCascadeSettings,
     editing::{EditCommand, EditSession},
 };
 
@@ -10,6 +10,7 @@ use super::{Editor, PreviewRestart};
 
 mod hdr;
 mod local_lights;
+mod screen_edges;
 mod transparency;
 pub(super) use hdr::SET_ENTITY_HDR;
 pub(super) use local_lights::{default_local_light, default_spot_cone};
@@ -22,6 +23,7 @@ pub(super) const SET_SHADOW_CASCADES: &str = "set_shadow_cascades";
 pub(super) const SET_FOG: &str = "set_fog";
 pub(super) const SET_HEIGHT_FOG: &str = "set_height_fog";
 pub(super) const SET_BLOOM: &str = "set_bloom";
+pub(super) const SET_SCREEN_EDGES: &str = "set_screen_edges";
 pub(super) const SET_GRADE: &str = "set_grade";
 pub(super) const SET_AO: &str = "set_ambient_occlusion";
 
@@ -94,6 +96,10 @@ impl Editor {
         scene(&self.session, &self.selected)?.bloom()
     }
 
+    pub(super) fn screen_edges(&self) -> Option<ScreenEdgeSettings> {
+        scene(&self.session, &self.selected)?.screen_edges()
+    }
+
     pub(super) fn grade(&self) -> Option<GradeSettings> {
         scene(&self.session, &self.selected)?.grade()
     }
@@ -122,6 +128,12 @@ impl Editor {
                 .at_revision(id, revision)
                 .copied()
                 .unwrap_or(authored.bloom),
+            screen_edges: self
+                .screen_edge_draft
+                .at_revision(id, revision)
+                .copied()
+                .map(Some)
+                .unwrap_or(authored.screen_edges),
             grade: self
                 .grade_draft
                 .at_revision(id, revision)
@@ -564,6 +576,8 @@ impl Editor {
                         ui.checkbox(&mut ao.enabled, "Enabled");
                         number(ui, "Radius", &mut ao.radius, 0.1..=4.0, 0.01);
                         number(ui, "Intensity", &mut ao.intensity, 0.0..=4.0, 0.01);
+                        ui.checkbox(&mut ao.multi_bounce, "Multi-bounce")
+                            .on_hover_text("Recover some diffuse ambient light near occluded surfaces using their base color.");
                         if ui.small_button("Remove ambient occlusion").clicked() {
                             *draft = None;
                         }

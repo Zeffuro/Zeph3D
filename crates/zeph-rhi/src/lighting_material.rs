@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    AlphaMode, Draw, DrawTexture, Frame, HdrWorldSpriteMode, MAX_LIGHTING_VERTICES, MAX_VERTICES,
-    TextureHandle, TextureSampler, UI_TEXT_EFFECT, Vertex, include_triangles,
+    AlphaMode, Draw, DrawTexture, Frame, HdrWorldSpriteMode, MAX_FRAME_VERTICES,
+    MAX_LIGHTING_VERTICES, TextureHandle, TextureSampler, UI_TEXT_EFFECT, Vertex,
+    include_triangles, validate_stream_vertex_budget,
 };
 
 pub type LightingMaterialBindings = ([TextureHandle; 5], [TextureSampler; 5]);
@@ -49,7 +50,7 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
     let count = frame.vertices.len();
     let materials = frame.material_details.len();
     ensure!(
-        count <= MAX_VERTICES
+        count <= MAX_FRAME_VERTICES
             && materials <= count
             && legacy_vertices <= MAX_LIGHTING_VERTICES - materials
             && frame.material_uvs.len() == materials,
@@ -58,8 +59,9 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
     if count == 0 && frame.draws.is_empty() {
         return Ok(());
     }
-    let mut coverage = [0_u64; (MAX_VERTICES / 3).div_ceil(64)];
+    let mut coverage = [0_u64; (MAX_FRAME_VERTICES / 3).div_ceil(64)];
     let mut covered = 0;
+    let mut ui_vertices = 0;
     let mut phase = 0;
     let mut blending = false;
     for draw in frame.draws {
@@ -97,6 +99,9 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
         blending |= !overlay && draw.alpha == AlphaMode::Blend;
         let range = draw.first_vertex as usize..end as usize;
         covered += draw.vertex_count as usize;
+        if overlay {
+            ui_vertices += draw.vertex_count as usize;
+        }
         if guide {
             ensure!(
                 range.start >= materials
@@ -173,10 +178,10 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
                     && alpha == draw.alpha.lighting_code()
                     && (0.0..=1.0).contains(&metallic)
                     && detail.tangent.iter().all(|v| v.is_finite())
-                    && detail
-                        .emissive_occlusion
+                    && detail.emissive_occlusion[..3]
                         .iter()
-                        .all(|v| (0.0..=1.0).contains(v))
+                        .all(|v| v.is_finite() && *v >= 0.0)
+                    && (0.0..=1.0).contains(&detail.emissive_occlusion[3])
                     && detail.alpha_cutoff.is_finite()
                     && detail.alpha_cutoff >= 0.0
                     && detail.normal_scale.is_finite()
@@ -197,7 +202,7 @@ pub(super) fn validate(frame: &Frame<'_>, legacy_vertices: usize) -> Result<()> 
         !blending || frame.clear[3] == 1.0,
         "HDR blending requires an opaque background"
     );
-    Ok(())
+    validate_stream_vertex_budget(count, ui_vertices)
 }
 
 fn valid_glyph_effect(vertex: &Vertex) -> bool {
@@ -218,6 +223,58 @@ fn valid_glyph_effect(vertex: &Vertex) -> bool {
 mod tests {
     use super::*;
     use crate::{MaterialDetailVertex, TextureSlots, Vertex};
+
+    #[test]
+    fn streamed_hdr_accepts_emissive_strength_above_one_and_keeps_occlusion_normalized() {
+        let mut textures = TextureSlots::default();
+        let texture = textures.insert(());
+        let draw = Draw {
+            first_vertex: 0,
+            vertex_count: 3,
+            texture: Some(DrawTexture::DetailedMaterial {
+                base_color: texture,
+                metallic_roughness: texture,
+                normal: texture,
+                occlusion: texture,
+                emissive: texture,
+                samplers: [TextureSampler::default(); 5],
+                separate_uvs: true,
+            }),
+            alpha: AlphaMode::Opaque,
+        };
+        let check = |emissive_occlusion| {
+            validate(
+                &Frame {
+                    clear: [0.0, 0.0, 0.0, 1.0],
+                    vertices: &[Vertex {
+                        clip_position: [0.0, 0.0, 0.0, 1.0],
+                        color: [1.0; 4],
+                        normal_roughness: [0.0, 0.0, 1.0, 1.5],
+                        ..Default::default()
+                    }; 3],
+                    material_details: &[MaterialDetailVertex {
+                        emissive_occlusion,
+                        ..Default::default()
+                    }; 3],
+                    material_uvs: &[Default::default(); 3],
+                    draws: &[draw],
+                    lighting: None,
+                    project_surfaces: &[],
+                    terrain: None,
+                    radiance_2d: None,
+                    visibility: None,
+                },
+                0,
+            )
+        };
+        assert!(check([0.0, 4.5, 16.25, 1.0]).is_ok());
+        for invalid in [-0.125, f32::NAN, f32::INFINITY] {
+            assert!(check([0.0, invalid, 16.25, 1.0]).is_err());
+        }
+        for invalid in [-0.125, 1.125, f32::NAN, f32::INFINITY] {
+            assert!(check([0.0, 4.5, 16.25, invalid]).is_err());
+        }
+    }
 
     #[test]
     fn projected_glyph_effects_accept_translucency_and_padded_coordinates() {

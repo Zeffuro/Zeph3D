@@ -8,10 +8,13 @@ use super::{
 };
 
 pub(super) const NAMESPACE: &str = "zeph_entity_refs_v1";
-const MAX_COMPONENT_IDENTIFIER_BYTES: u32 = 96;
+pub(super) const MAX_COMPONENT_IDENTIFIER_BYTES: u32 = 96;
 
 pub(super) fn is_native_import(name: &str) -> bool {
-    matches!(name, "resolve_native" | "read_native" | "write_native")
+    matches!(
+        name,
+        "resolve_native" | "read_native" | "read_native_text" | "write_native"
+    )
 }
 
 pub(super) fn link(linker: &mut Linker<Host>, uses_native: bool) -> Result<()> {
@@ -21,6 +24,7 @@ pub(super) fn link(linker: &mut Linker<Host>, uses_native: bool) -> Result<()> {
     if uses_native {
         linker.func_wrap(NAMESPACE, "resolve_native", resolve_native)?;
         linker.func_wrap(NAMESPACE, "read_native", read_native)?;
+        linker.func_wrap(NAMESPACE, "read_native_text", read_native_text)?;
         linker.func_wrap(NAMESPACE, "write_native", write_native)?;
     }
     Ok(())
@@ -170,6 +174,37 @@ fn read_native(mut caller: Caller<'_, Host>, token: u32, output: u32) -> Result<
     let (tag, words) = encode_value(value);
     write_output(&mut caller, output, words)?;
     Ok(tag)
+}
+
+fn read_native_text(
+    mut caller: Caller<'_, Host>,
+    token: u32,
+    output: u32,
+    capacity: u32,
+) -> Result<i32> {
+    let host = active(&caller)?;
+    let Some((slot, lane)) = native_address(host, token) else {
+        return Ok(-1);
+    };
+    let memory = exported_memory(&mut caller)
+        .ok_or_else(|| format_err!("Wasm component text needs exported memory"))?;
+    let (bytes, host) = memory.data_and_store_mut(caller);
+    let Some(text) = host
+        .entity_references
+        .as_ref()
+        .and_then(|frame| frame.native_text(slot, lane))
+    else {
+        return Ok(-1);
+    };
+    let len = i32::try_from(text.len())?;
+    if len == 0 || capacity < len as u32 {
+        return Ok(len);
+    }
+    let output = bytes
+        .get_mut(range(output, len as u32))
+        .ok_or_else(|| format_err!("Wasm component text output is out of bounds"))?;
+    output.copy_from_slice(text.as_bytes());
+    Ok(len)
 }
 
 fn write_native(

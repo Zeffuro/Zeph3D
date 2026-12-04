@@ -80,9 +80,7 @@ fn nvidia_launch_overrides_preserve_saved_modes() -> Result<()> {
     let preferences = tempfile::NamedTempFile::new()?;
     let saved = br#"{"reflex":"boost","frame_generation":"on"}"#;
     std::fs::write(preferences.path(), saved)?;
-    let project = Project::read_manifest(
-        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
-    )?;
+    let project = crate::test_showcase::project()?;
     let mut args = Args::parse(
         [
             OsString::from("--player-settings"),
@@ -110,9 +108,7 @@ fn nvidia_launch_overrides_preserve_saved_modes() -> Result<()> {
 #[test]
 fn upscaling_launch_override_keeps_persisted_upscaling() -> Result<()> {
     let preferences = tempfile::NamedTempFile::new()?;
-    let project = Project::read_manifest(
-        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
-    )?;
+    let project = crate::test_showcase::project()?;
     for (mode, saved) in [
         (
             Upscaling::DlssQuality,
@@ -171,9 +167,7 @@ fn dlss_model_launch_override_preserves_the_saved_model() -> Result<()> {
     let preferences = tempfile::NamedTempFile::new()?;
     let saved = br#"{"upscaling":"dlss_balanced","dlss_model":"preset-k"}"#;
     std::fs::write(preferences.path(), saved)?;
-    let project = Project::read_manifest(
-        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
-    )?;
+    let project = crate::test_showcase::project()?;
     let mut args = Args::parse(
         [
             "--player-settings".into(),
@@ -231,9 +225,7 @@ fn render_scale_launch_override_preserves_saved_preferences() -> Result<()> {
     std::fs::write(profile.path(), br#"{"render_scale":"75"}"#)?;
     let saved = br#"{"upscaling":"fsr_quality","render_scale":"65"}"#;
     std::fs::write(preferences.path(), saved)?;
-    let project = Project::read_manifest(
-        include_bytes!("../../../../projects/showcase/project.json").as_slice(),
-    )?;
+    let project = crate::test_showcase::project()?;
     let parse = |extra: &[&str]| {
         Args::parse(
             [
@@ -301,8 +293,9 @@ fn project_profile_and_saved_settings_resolve_before_launch() -> Result<()> {
     use zeph_render::settings::{SceneEffect, SettingsSource};
 
     let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
-    let mut manifest: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../../../../projects/showcase/project.json"))?;
+    let root = crate::test_showcase::root();
+    let bytes = std::fs::read(root.join(zeph_render::PROJECT_MANIFEST))?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
     manifest["settings"] = serde_json::json!({
         "window_mode": "borderless",
         "resolution": {"width": 1280, "height": 720},
@@ -310,7 +303,7 @@ fn project_profile_and_saved_settings_resolve_before_launch() -> Result<()> {
         "fog": "off",
         "ambient_occlusion": "off",
     });
-    let project = Project::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
+    let project = Project::read_manifest_from(root, serde_json::to_vec(&manifest)?.as_slice())?;
     let profile_file = tempfile::NamedTempFile::new()?;
     let profile = br#"{"anti_aliasing":"msaa4x","fog":"authored","bloom":"authored"}"#;
     std::fs::write(profile_file.path(), profile)?;

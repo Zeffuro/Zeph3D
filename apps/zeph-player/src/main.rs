@@ -211,3 +211,22 @@ fn check_project(project: &Project) -> Result<()> {
     println!("Checked {} scene(s)", project.scenes.len());
     Ok(())
 }
+
+#[cfg(test)]
+mod test_showcase {
+    use std::{fs::File, path::Path};
+
+    use anyhow::Result;
+    use zeph_render::{PROJECT_MANIFEST, Project};
+
+    pub(super) fn root() -> &'static Path {
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../projects/showcase"
+        ))
+    }
+
+    pub(super) fn project() -> Result<Project> {
+        Project::read_manifest_from(root(), File::open(root().join(PROJECT_MANIFEST))?)
+    }
+}

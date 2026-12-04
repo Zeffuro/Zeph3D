@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     mem::discriminant,
 };
@@ -160,11 +161,47 @@ pub enum BehaviorCondition {
         variable: String,
         value: GameplayValue,
     },
+    CompareInteger {
+        variable: String,
+        comparison: IntegerComparison,
+        value: i32,
+    },
     Pressed {
         action: Action,
     },
     PointerOverVisual,
     PointerOutsideVisual,
+    WorldFocused,
+    WorldUnfocused,
+    WorldActivated,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegerComparison {
+    LessThan,
+    AtMost,
+    AtLeast,
+    GreaterThan,
+}
+
+impl BehaviorCondition {
+    fn operand(&self) -> Option<(&str, Cow<'_, GameplayValue>)> {
+        match self {
+            Self::Equals { variable, value } => Some((variable, Cow::Borrowed(value))),
+            Self::CompareInteger {
+                variable, value, ..
+            } => Some((variable, Cow::Owned(GameplayValue::Integer(*value)))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn variable_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Equals { variable, .. } | Self::CompareInteger { variable, .. } => Some(variable),
+            _ => None,
+        }
+    }
 }
 
 impl BehaviorStateMachine {
@@ -255,6 +292,7 @@ impl BehaviorStateMachine {
                 "a gameplay transition supports up to {MAX_BEHAVIOR_CONDITIONS} conditions"
             );
             let mut pointer = None;
+            let mut world_focus = None;
             for condition in transition.conditions() {
                 match condition {
                     BehaviorCondition::Trigger { entity, .. } => {
@@ -266,6 +304,9 @@ impl BehaviorStateMachine {
                     BehaviorCondition::Equals { variable, value } => {
                         validate_operand(variable, value)?
                     }
+                    BehaviorCondition::CompareInteger {
+                        variable, value, ..
+                    } => validate_operand(variable, &GameplayValue::Integer(*value))?,
                     BehaviorCondition::Pressed { .. } => {}
                     BehaviorCondition::PointerOverVisual
                     | BehaviorCondition::PointerOutsideVisual => {
@@ -275,6 +316,16 @@ impl BehaviorStateMachine {
                             "a gameplay transition cannot require the pointer both over and outside its visual"
                         );
                         pointer = Some(over);
+                    }
+                    BehaviorCondition::WorldFocused
+                    | BehaviorCondition::WorldUnfocused
+                    | BehaviorCondition::WorldActivated => {
+                        let focused = !matches!(condition, BehaviorCondition::WorldUnfocused);
+                        ensure!(
+                            world_focus.is_none_or(|previous| previous == focused),
+                            "a gameplay transition cannot require world focus and lack of focus"
+                        );
+                        world_focus = Some(focused);
                     }
                 }
             }
@@ -313,7 +364,7 @@ impl BehaviorStateMachine {
                 let declared =
                     declared.with_context(|| format!("unknown gameplay variable {name:?}"))?;
                 ensure!(
-                    discriminant(value) == discriminant(declared),
+                    discriminant(value.as_ref()) == discriminant(declared),
                     "gameplay state operand for {name:?} must be {}",
                     declared.type_label()
                 );
@@ -353,24 +404,35 @@ impl BehaviorStateMachine {
             })
     }
 
+    pub(crate) fn uses_world_selection(&self) -> bool {
+        self.transitions
+            .iter()
+            .flat_map(BehaviorTransition::conditions)
+            .any(|condition| {
+                matches!(
+                    condition,
+                    BehaviorCondition::WorldFocused
+                        | BehaviorCondition::WorldUnfocused
+                        | BehaviorCondition::WorldActivated
+                )
+            })
+    }
+
     pub(crate) fn reads_or_writes(&self, name: &str) -> bool {
         self.state_variable.as_deref() == Some(name)
             || self.operands().any(|(variable, _)| variable == name)
     }
 
-    fn operands(&self) -> impl Iterator<Item = (&str, &GameplayValue)> {
+    pub(crate) fn operands(&self) -> impl Iterator<Item = (&str, Cow<'_, GameplayValue>)> {
         self.transitions
             .iter()
             .flat_map(BehaviorTransition::conditions)
-            .filter_map(|condition| match condition {
-                BehaviorCondition::Equals { variable, value } => Some((variable.as_str(), value)),
-                _ => None,
-            })
+            .filter_map(BehaviorCondition::operand)
             .chain(
                 self.states
                     .iter()
                     .flat_map(|state| &state.on_enter)
-                    .map(|write| (write.variable.as_str(), &write.value)),
+                    .map(|write| (write.variable.as_str(), Cow::Borrowed(&write.value))),
             )
     }
 

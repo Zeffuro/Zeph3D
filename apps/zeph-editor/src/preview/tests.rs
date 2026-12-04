@@ -66,6 +66,10 @@ impl PreviewTarget for OffscreenTarget {
     fn upload_textures(&mut self, uploads: &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>> {
         self.gpu.upload_textures(uploads)
     }
+
+    fn unload_material_atlas(&mut self, texture: TextureHandle) -> Result<()> {
+        self.gpu.unload_texture(texture)
+    }
 }
 
 #[test]
@@ -310,7 +314,7 @@ fn authored_menu_matches_play_and_applies_safe_area_to_the_rendered_pixels() -> 
     preview.select(&project, index)?;
     let hud = preview.render(&project, index)?;
 
-    preview.set_ui_preview(Some(settings), false)?;
+    preview.set_ui_preview(Some(settings), false, None)?;
     let authored = preview.render(&project, index)?;
     assert_ne!(authored.pixels, hud.pixels);
 
@@ -335,9 +339,10 @@ fn authored_menu_matches_play_and_applies_safe_area_to_the_rendered_pixels() -> 
             ..settings
         }),
         false,
+        None,
     )?;
     assert_ne!(preview.render(&project, index)?.pixels, authored.pixels);
-    preview.set_ui_preview(None, false)?;
+    preview.set_ui_preview(None, false, None)?;
     assert_eq!(preview.render(&project, index)?.pixels, hud.pixels);
     Ok(())
 }

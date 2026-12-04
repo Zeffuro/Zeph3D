@@ -36,6 +36,11 @@ fn indexed_motion_vertex(
         if pose.w > 0.0 {
             let world = pose.xyz + local_position * pose.w;
             previous = indexed_motion_previous_clip * vec4f(world, 1.0);
+        } else if pose.w < 0.0 {
+            let tail = u32(-pose.w) - 1u;
+            let basis = mat3x3f(indexed_motion_poses[tail].xyz, indexed_motion_poses[tail + 1u].xyz,
+                indexed_motion_poses[tail + 2u].xyz);
+            previous = indexed_motion_previous_clip * vec4f(pose.xyz + basis * local_position, 1.0);
         }
     }
     return IndexedMotionVertex(
@@ -81,6 +86,40 @@ fn vs_hdr_indexed_motion_direct_mask(
     @location(9) center_half_size: vec4f, @location(10) tint: vec4f,
 ) -> IndexedMotionVertex {
     return indexed_motion_vertex(indexed_hdr_material(input, center_half_size, tint, true), input.position, index);
+}
+
+@vertex
+fn vs_hdr_indexed_motion_basis(
+    input: VisibilityMaterialInput, @builtin(instance_index) index: u32,
+    @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> IndexedMotionVertex {
+    return indexed_motion_vertex(indexed_hdr_basis_surface(input, center, tint, basis, 0.0), input.position, index);
+}
+
+@vertex
+fn vs_hdr_indexed_motion_basis_mask(
+    input: VisibilityMaterialInput, @builtin(instance_index) index: u32,
+    @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> IndexedMotionVertex {
+    return indexed_motion_vertex(indexed_hdr_basis_surface(input, center, tint, basis, 1.0), input.position, index);
+}
+
+@vertex
+fn vs_hdr_indexed_motion_basis_radiance(
+    input: VisibilityMaterialInput, @builtin(instance_index) index: u32, @builtin(vertex_index) vertex: u32,
+    @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> IndexedMotionVertex {
+    let surface = indexed_hdr_basis_radiance(input, center, tint, basis, vertex, 0.0);
+    return indexed_motion_vertex(surface, input.position, index);
+}
+
+@vertex
+fn vs_hdr_indexed_motion_basis_radiance_mask(
+    input: VisibilityMaterialInput, @builtin(instance_index) index: u32, @builtin(vertex_index) vertex: u32,
+    @location(9) center: vec4f, @location(10) tint: vec4f, basis: IndexedBasisInput,
+) -> IndexedMotionVertex {
+    let surface = indexed_hdr_basis_radiance(input, center, tint, basis, vertex, 1.0);
+    return indexed_motion_vertex(surface, input.position, index);
 }
 
 fn indexed_motion_radiance(

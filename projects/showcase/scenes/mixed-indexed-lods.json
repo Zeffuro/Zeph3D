@@ -1,0 +1,21 @@
+{
+  "id": "mixed-indexed-lods",
+  "title": "Indexed Detail Conservatory",
+  "background": [0.026, 0.020, 0.043],
+  "projection": "perspective",
+  "hdr": {
+    "exposure_ev": -0.3,
+    "sun_intensity": 2.45,
+    "environment": "courtyard",
+    "shadow_cascades": {},
+    "ambient_occlusion": { "radius": 0.48, "intensity": 0.78 },
+    "bloom": { "threshold": 0.82, "intensity": 0.13 }
+  },
+  "geometry": {
+    "type": "mesh_visibility", "mesh": "mesh/coverage-foliage",
+    "additional_meshes": ["mesh/lod-panel", "mesh/crossing-glass"],
+    "side": 16, "cooked_materials": true, "lods": true, "transparency": "weighted",
+    "orbit_radians_per_second": 0.16,
+    "translation_animation": { "offset": [0.11, 0.16, 0.0], "period_ms": 2400 }
+  }
+}

@@ -46,12 +46,7 @@ impl Texture {
     pub const SCHEMA_VERSION: u16 = 1;
 
     pub fn from_ktx2(ktx: Vec<u8>) -> Result<Self> {
-        ensure!(
-            ktx.len() <= MAX_FILE_BYTES,
-            "texture KTX2 exceeds the asset size limit"
-        );
-        let reader = Reader::new(ktx.as_slice()).context("parse KTX2 texture")?;
-        let meta = Metadata::inspect(&reader)?;
+        let meta = inspect_ktx2(&ktx)?;
         Ok(Self {
             ktx: Arc::new(ktx),
             meta,
@@ -59,6 +54,18 @@ impl Texture {
     }
 
     pub fn decode(asset: &Asset<'_>) -> Result<Self> {
+        let meta = Self::asset_metadata(asset)?;
+        Ok(Self {
+            ktx: Arc::new(asset.payload.to_vec()),
+            meta,
+        })
+    }
+
+    pub fn asset_srgb(asset: &Asset<'_>) -> Result<bool> {
+        Ok(Self::asset_metadata(asset)?.srgb)
+    }
+
+    fn asset_metadata(asset: &Asset<'_>) -> Result<Metadata> {
         ensure!(
             asset.kind == AssetKind::Texture,
             "asset {} is not a texture",
@@ -69,7 +76,7 @@ impl Texture {
             "unsupported texture schema version {}",
             asset.schema_version
         );
-        Self::from_ktx2(asset.payload.to_vec())
+        inspect_ktx2(asset.payload)
     }
 
     pub fn srgb(&self) -> bool {
@@ -189,6 +196,15 @@ impl Texture {
             mips,
         })
     }
+}
+
+fn inspect_ktx2(ktx: &[u8]) -> Result<Metadata> {
+    ensure!(
+        ktx.len() <= MAX_FILE_BYTES,
+        "texture KTX2 exceeds the asset size limit"
+    );
+    let reader = Reader::new(ktx).context("parse KTX2 texture")?;
+    Metadata::inspect(&reader)
 }
 
 impl Metadata {

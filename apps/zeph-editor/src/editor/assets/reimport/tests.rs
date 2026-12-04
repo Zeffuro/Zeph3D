@@ -1,12 +1,81 @@
 use std::fs;
 
 use serde_json::json;
-use zeph_asset::{content_hash, encode};
+use zeph_asset::{Dependency, content_hash, encode};
 
 use super::{
     super::{AssetBrowser, Outcome},
     *,
 };
+
+#[test]
+fn current_source_recook_is_explicit_and_skips_missing_source_dependencies() -> Result<()> {
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let source_path = Path::new("source/panel.png");
+    let source_bytes =
+        include_bytes!("../../../../../../projects/showcase/source/swatch-base-color.png");
+    fs::create_dir(root.join("source"))?;
+    fs::write(root.join(source_path), source_bytes)?;
+    let texture = Asset::decode(include_bytes!(
+        "../../../../../../projects/showcase/assets/texture/checker.zasset"
+    ))?;
+    let dependency = Dependency {
+        id: source::path_id(source_path)?,
+        hash: content_hash(source_bytes),
+        kind: DependencyKind::Source,
+    };
+    let missing = Dependency {
+        id: source::input_path_id(Path::new("source/missing.png"))?,
+        hash: content_hash(b"missing"),
+        kind: DependencyKind::Source,
+    };
+    let write = |name: &str, dependencies: &[Dependency]| -> Result<_> {
+        let id = AssetId::parse(name)?;
+        let path = root.join("assets").join(id.relative_path());
+        fs::create_dir_all(path.parent().unwrap())?;
+        let bytes = encode(
+            &id,
+            texture.kind,
+            texture.schema_version,
+            dependencies,
+            texture.payload,
+        )?;
+        fs::write(&path, &bytes)?;
+        Ok((id, path, bytes))
+    };
+    let (id, path, previous) = write("texture/panel", std::slice::from_ref(&dependency))?;
+    let (_, blocked_path, blocked) = write("texture/blocked", &[dependency, missing])?;
+    let progress = JobProgress::default();
+    let index = index::scan(root, &Index::default(), &Changes::default(), &progress)?;
+    assert!(review_sources(&index).plan.is_empty());
+    let actions = SourceReimportActions::new(&index, 0, index.find(source_path).unwrap());
+    assert!(!actions.changed && actions.recook);
+
+    let request = serde_json::from_value(json!({"source": source_path}))?;
+    let error = stage(root, &index, request, &progress).err().unwrap();
+    assert!(error.to_string().contains("No cooked assets need reimport"));
+    assert_eq!(fs::read(&path)?, previous);
+
+    let cooker = std::env::var_os("ZEPH_TEST_COOKER").map(PathBuf::from);
+    let request = serde_json::from_value(json!({
+        "source": source_path,
+        "recook_current": true,
+        "cooker": cooker.clone().unwrap_or_else(|| root.join("missing-cooker")),
+    }))?;
+    let staged = stage(root, &index, request, &progress);
+    if cooker.is_some() {
+        let staged = staged?;
+        assert_eq!(fs::read(&path)?, previous);
+        assert_eq!(staged.install()?.assets, [id]);
+        assert_ne!(fs::read(path)?, previous);
+    } else {
+        let error = format!("{:#}", staged.err().unwrap());
+        assert!(error.contains("recook texture/panel") && error.contains("missing-cooker"));
+    }
+    assert_eq!(fs::read(blocked_path)?, blocked);
+    Ok(())
+}
 
 #[test]
 fn staged_reimport_rejects_terrain_replacement_before_publication() -> Result<()> {

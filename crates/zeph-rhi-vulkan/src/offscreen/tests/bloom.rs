@@ -24,6 +24,7 @@ fn native_bloom_filters_hdr_and_skips_inactive_frames_after_reuse() -> Result<()
         lighting: Some(LightingFrame {
             radiance_3d: None,
             environment: None,
+            material_decals: None,
             vertices: &vertices,
             uniforms: LightingUniforms {
                 camera_matrix: identity,
@@ -44,6 +45,7 @@ fn native_bloom_filters_hdr_and_skips_inactive_frames_after_reuse() -> Result<()
                 sky_matrix: Default::default(),
                 environment_irradiance: Default::default(),
                 grade_ranges: Default::default(),
+                screen_edges: Default::default(),
             },
         }),
         project_surfaces: &[],

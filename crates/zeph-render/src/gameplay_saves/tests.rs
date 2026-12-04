@@ -242,6 +242,7 @@ fn gameplay_save_preserves_typed_values_and_cleans_a_failed_replacement() -> Res
             "inventory".into(),
             GameplayValue::Items(
                 vec![GameplayItem {
+                    icon: None,
                     id: "beacon".into(),
                     label: "Beacon".into(),
                 }]

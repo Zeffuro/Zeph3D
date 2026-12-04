@@ -396,7 +396,7 @@ pub(in crate::presenter) fn append(
     let Visual::SkinnedEntity(slot) = instance.visual else {
         return Ok(());
     };
-    let input = skins.sample(slot, instance.transform, sampled, cursor, character)?;
+    let input = skins.sample(slot, instance, sampled, cursor, character)?;
     input.draw.append_outline(
         input.asset,
         input.sample,

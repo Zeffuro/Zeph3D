@@ -24,13 +24,17 @@ mod hdr;
 mod outline;
 mod sprites;
 pub(super) use hdr::HdrMeshes;
+#[cfg(any(feature = "luau", feature = "wasm"))]
+use sprites::SpawnedSprites;
 use sprites::SpriteFrames;
 
 #[derive(Default)]
 pub(crate) struct MeshSurfaces {
     pub(crate) materials: Vec<SurfaceMaterial>,
-    pub(super) sprites: Vec<EntitySprite>,
+    pub(super) sprites: Vec<Option<EntitySprite>>,
     sprite_machines: AnimationMachines,
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    spawned_sprites: SpawnedSprites,
     imported: HashMap<u32, Vec<Option<PrimitiveSurface>>>,
     pub(super) frame: SurfaceFrame,
     retained: Vec<RetainedFace>,
@@ -38,8 +42,9 @@ pub(crate) struct MeshSurfaces {
     pub(crate) project_shaders: super::project_shader::Assignments,
 }
 
+#[derive(Clone)]
 pub(super) struct EntitySprite {
-    pub(super) texture: AssetId,
+    texture: AssetId,
     placement: SpritePlacement,
     frames: Option<SpriteFrames>,
 }

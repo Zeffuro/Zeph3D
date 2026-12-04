@@ -1,0 +1,13 @@
+{
+  "id": "hdr-lighting",
+  "title": "Shadows and HDR Lighting",
+  "background": [0.009, 0.02, 0.035],
+  "projection": "isometric",
+  "geometry": {
+    "type": "hdr_lighting",
+    "asset": "mesh/beacon",
+    "exposure_ev": -0.4,
+    "environment": "studio",
+    "sun_intensity": 8.5
+  }
+}

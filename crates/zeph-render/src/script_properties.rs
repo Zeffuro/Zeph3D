@@ -5,9 +5,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use zeph_asset::AssetId;
 
-use crate::components::{ComponentRecord, ComponentValue, validate_entity_reference_path};
+use crate::{
+    components::{ComponentRecord, ComponentValue, validate_entity_reference_path},
+    entity_scene::validate_entity_id,
+};
 
+mod prefabs;
 mod runtime;
+
+pub(crate) use prefabs::{prefab_references, validate_prefab_references};
 
 pub use zeph_gameplay::script_properties::COMPONENT_ID as RUNTIME_COMPONENT_ID;
 
@@ -30,6 +36,7 @@ pub enum ScriptPropertyKind {
     Vector3,
     Entity,
     Asset,
+    Prefab,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -83,6 +90,7 @@ pub enum ScriptValue {
     Vector3([f32; 3]),
     Entity(Option<String>),
     Asset(Option<AssetId>),
+    Prefab(Option<String>),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -313,6 +321,7 @@ impl ScriptProperty {
             ComponentValue::Script(ScriptValue::Vector3(value)) => json!(value),
             ComponentValue::Script(ScriptValue::Entity(value)) => json!(value),
             ComponentValue::Script(ScriptValue::Asset(value)) => json!(value),
+            ComponentValue::Script(ScriptValue::Prefab(value)) => json!(value),
             _ => unreachable!("checked script property type"),
         };
         let bounds = self
@@ -397,6 +406,10 @@ impl ScriptProperty {
                 ensure!(default.is_null(), "asset property defaults must be null");
                 ComponentValue::Script(ScriptValue::Asset(None))
             }
+            Prefab => {
+                ensure!(default.is_null(), "prefab property defaults must be null");
+                ComponentValue::Script(ScriptValue::Prefab(None))
+            }
         };
         let range = match kind {
             Number | NumberSlider => bounds(
@@ -479,6 +492,12 @@ impl ScriptProperty {
                     .as_ref()
                     .is_none_or(|id| ScriptAssetKind::of(id) == Some(kind))
             }),
+            (
+                ComponentValue::Script(ScriptValue::Prefab(_)),
+                ComponentValue::Script(ScriptValue::Prefab(value)),
+            ) => value
+                .as_deref()
+                .is_none_or(|id| validate_entity_id(id).is_ok()),
             _ => false,
         }
     }
@@ -577,6 +596,9 @@ pub(crate) fn decode_value(value: &Value) -> Result<ComponentValue> {
                 ScriptAssetKind::of(id).is_some(),
                 "unsupported script property asset ID {id}"
             ),
+            ScriptValue::Prefab(Some(id)) => {
+                validate_entity_id(id).with_context(|| format!("invalid prefab ID {id:?}"))?;
+            }
             _ => {}
         }
         return Ok(ComponentValue::Script(value));

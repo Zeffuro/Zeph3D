@@ -33,6 +33,8 @@ pub(in crate::editor) struct ReimportRequest {
     pub source: PathBuf,
     #[serde(default)]
     pub cooker: Option<PathBuf>,
+    #[serde(default)]
+    pub recook_current: bool,
 }
 
 impl ReimportRequest {
@@ -58,6 +60,54 @@ pub(super) struct AffectedAsset {
     state: DependencyState,
     #[serde(skip)]
     row: usize,
+}
+
+impl AffectedAsset {
+    fn can_recook_current(&self, index: &Index) -> bool {
+        self.state == DependencyState::Current
+            && self.primary_source.is_some()
+            && index.files[self.row].error.is_none()
+            && index.identity_error(self.row).is_none()
+            && index.detail(self.row).all(|dependency| {
+                !dependency.source
+                    || !matches!(
+                        dependency.state,
+                        DependencyState::Missing
+                            | DependencyState::Invalid
+                            | DependencyState::Ambiguous
+                    )
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SourceReimportActions {
+    pub generation: u64,
+    pub row: usize,
+    pub changed: bool,
+    pub recook: bool,
+}
+
+impl SourceReimportActions {
+    pub fn new(index: &Index, generation: u64, row: usize) -> Self {
+        let source = &index.files[row];
+        let mut actions = Self {
+            generation,
+            row,
+            changed: false,
+            recook: false,
+        };
+        if source.source && source.error.is_none() && source.hash.is_some() {
+            for item in plan(index, &source.path) {
+                actions.changed |= item.state == DependencyState::Changed;
+                actions.recook |= item.can_recook_current(index);
+                if actions.changed && actions.recook {
+                    break;
+                }
+            }
+        }
+        actions
+    }
 }
 
 pub(super) fn plan(index: &Index, path: &Path) -> Vec<AffectedAsset> {
@@ -163,7 +213,10 @@ pub(super) fn stage(
     );
     let candidates: Vec<_> = plan(&index, &request.source)
         .into_iter()
-        .filter(|item| item.state == DependencyState::Changed)
+        .filter(|item| {
+            item.state == DependencyState::Changed
+                || (request.recook_current && item.can_recook_current(&index))
+        })
         .collect();
     let planned: BTreeSet<_> = candidates.iter().map(|item| item.row).collect();
     for (row, file) in index.files.iter().enumerate() {

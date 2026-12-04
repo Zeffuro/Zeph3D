@@ -95,7 +95,8 @@ impl EntityScene {
         }
         self.entities.iter().any(|entity| {
             entity.id == id
-                && ((entity.components.box_trigger_3d().is_some()
+                && (((entity.components.box_trigger_3d().is_some()
+                    || entity.components.bone_trigger_3d().is_some())
                     && (phase != CharacterTriggerPhase::Interacted || self.character.is_some()))
                     || (phase != CharacterTriggerPhase::Interacted
                         && entity
@@ -136,8 +137,16 @@ impl EntityScene {
         for entity in &self.entities {
             if let Some(machine) = entity.components.effective_behavior_state_machine() {
                 ensure!(
-                    !machine.uses_visual_pointer() || visual_for(entity).is_some(),
-                    "gameplay state machine on {:?} needs a visual for its pointer conditions",
+                    !machine.uses_visual_pointer()
+                        || visual_for(entity).is_some()
+                        || entity.components.pointer_area().is_some(),
+                    "gameplay state machine on {:?} needs a Visual or Pointer Area for its pointer conditions",
+                    entity.id
+                );
+                ensure!(
+                    !machine.uses_world_selection()
+                        || entity.components.world_selection_order().is_some(),
+                    "gameplay state machine on {:?} needs World Selectable for its world focus conditions",
                     entity.id
                 );
                 let player_3d = self.is_character_actor(&entity.id);
@@ -155,8 +164,11 @@ impl EntityScene {
                     entity.id
                 );
                 ensure!(
-                    !machine.uses_player_input() || player_3d || movement_2d,
-                    "gameplay state player input on {:?} requires the Character Controller actor or an enabled Character Body 2D, a solid 2D collider and Top-Down Movement on the same entity",
+                    !machine.uses_player_input()
+                        || player_3d
+                        || movement_2d
+                        || entity.components.character_motor_3d().is_some(),
+                    "gameplay state player input on {:?} requires Character Motor 3D, the Character Controller actor, or an enabled Character Body 2D with a solid 2D collider and Top-Down Movement",
                     entity.id
                 );
                 ensure!(

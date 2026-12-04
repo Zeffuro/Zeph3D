@@ -1,5 +1,5 @@
 use eframe::egui;
-use zeph_ui::{Anchor, Flow, Widget};
+use zeph_ui::{Anchor, Flow, Layout, Widget};
 
 use crate::editor::{
     theme,
@@ -92,10 +92,9 @@ fn controls(
             .response
             .labelled_by(row);
     });
-    if !section && layout.flow == Flow::Grid {
-        rows.show(ui, "Columns", &[], |ui, _| {
-            inputs.number(ui, egui::DragValue::new(&mut layout.columns).range(1..=32));
-        });
+    let grid = !section && layout.flow == Flow::Grid;
+    if grid {
+        grid_columns(ui, layout, inputs, rows);
     }
     for (index, label) in ["Horizontal anchor", "Vertical anchor"]
         .into_iter()
@@ -152,12 +151,25 @@ fn controls(
         [960.0, 600.0],
         inputs,
     );
-    rows.show(ui, "Gap", &[], |ui, _| {
+    let gap_label = if grid { "Shared gap" } else { "Gap" };
+    let gap_aliases: &[_] = if grid { &["grid", "spacing"] } else { &[] };
+    rows.show(ui, gap_label, gap_aliases, |ui, _| {
         inputs.number(
             ui,
             egui::DragValue::new(&mut layout.gap).range(0.0..=16384.0),
         );
     });
+    if grid {
+        grid_gap(
+            ui,
+            rows,
+            "Column gap",
+            &mut layout.column_gap,
+            layout.gap,
+            inputs,
+        );
+        grid_gap(ui, rows, "Row gap", &mut layout.row_gap, layout.gap, inputs);
+    }
     for (label, value) in [
         "Left padding",
         "Top padding",
@@ -183,6 +195,80 @@ fn controls(
     } else if rows.matched {
         layout.scroll_y = false;
     }
+}
+
+fn grid_columns(
+    ui: &mut egui::Ui,
+    layout: &mut zeph_ui::Layout,
+    inputs: &mut WidgetInputs<'_>,
+    rows: &mut LayoutRows<'_>,
+) {
+    rows.show(
+        ui,
+        "Column sizing",
+        &["grid", "fixed", "responsive"],
+        |ui, row| {
+            let mut responsive = layout.min_cell_width.is_some();
+            let mode = if responsive { "Responsive" } else { "Fixed" };
+            egui::ComboBox::from_id_salt("grid-column-sizing")
+                .selected_text(mode)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut responsive, false, "Fixed");
+                    ui.selectable_value(&mut responsive, true, "Responsive");
+                })
+                .response
+                .labelled_by(row)
+                .on_hover_text("Responsive grids fit columns to the available width.");
+            if responsive != layout.min_cell_width.is_some() {
+                layout.min_cell_width = responsive.then_some(160.0);
+            }
+        },
+    );
+    if let Some(width) = &mut layout.min_cell_width {
+        rows.show(
+            ui,
+            "Minimum cell width",
+            &["responsive", "columns"],
+            |ui, _| {
+                inputs.number(ui, egui::DragValue::new(width).range(1.0..=16384.0));
+            },
+        );
+    } else {
+        rows.show(ui, "Columns", &[], |ui, _| {
+            inputs.number(
+                ui,
+                egui::DragValue::new(&mut layout.columns).range(1..=Layout::MAX_GRID_COLUMNS),
+            );
+        });
+    }
+}
+
+fn grid_gap(
+    ui: &mut egui::Ui,
+    rows: &mut LayoutRows<'_>,
+    label: &str,
+    gap: &mut Option<f32>,
+    inherited: f32,
+    inputs: &mut WidgetInputs<'_>,
+) {
+    rows.show(ui, label, &["grid", "spacing"], |ui, _| {
+        ui.horizontal(|ui| {
+            let current = gap.unwrap_or(inherited);
+            let mut value = current;
+            inputs.number(ui, egui::DragValue::new(&mut value).range(-0.0..=16384.0));
+            if value.to_bits() != current.to_bits() {
+                *gap = (value.to_bits() != inherited.to_bits()).then_some(value);
+            }
+            if gap.is_some()
+                && ui
+                    .small_button("Reset")
+                    .on_hover_text("Use the shared gap value")
+                    .clicked()
+            {
+                *gap = None;
+            }
+        });
+    });
 }
 
 pub(super) fn size_and_offset(

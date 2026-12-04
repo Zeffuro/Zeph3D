@@ -81,6 +81,52 @@ fn sandbox_only_exports_the_explicit_environment() {
 }
 
 #[test]
+fn spawned_program_preserves_isolation_and_sandbox_limits() {
+    let program = SpawnedProgram::compile(
+        "spawned-pickup",
+        r#"
+        local count = 0
+        assert(_G == nil and io == nil and os == nil and debug == nil and loadstring == nil)
+        return function(tick, actors)
+            count += 1
+            if tick == 2 then actors[1].x = 9 end
+            if tick == 3 then
+                local value = "x"
+                for i = 1, 24 do value ..= value end
+                return {{11, #value, 0, 0}}
+            end
+            return {{actors[1].id, count, 0, 0}}
+        end
+        "#,
+    )
+    .unwrap();
+    let mut first = Script::new_spawned(&program, ALL, None).unwrap();
+    let mut second = Script::new_spawned(&program, ALL, None).unwrap();
+    assert_eq!(first.step(1, &ACTORS).unwrap()[0].position[0], 1.0);
+    let error = first.step(2, &ACTORS).unwrap_err().to_string();
+    assert!(
+        error.contains("readonly") && error.contains("spawned-pickup"),
+        "{error}"
+    );
+    let error = first.step(3, &ACTORS).unwrap_err().to_string();
+    assert!(error.contains("memory"), "{error}");
+    assert_eq!(second.step(1, &ACTORS).unwrap()[0].position[0], 1.0);
+}
+
+#[test]
+fn spawned_program_reports_compile_diagnostics_with_the_source_name() {
+    let error = SpawnedProgram::compile("pickup\nvariant", "return function(")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains(r"pickup\nvariant") && error.contains('1'),
+        "{error}"
+    );
+    assert!(!error.chars().any(char::is_control), "{error}");
+}
+
+#[test]
 fn speed_is_an_optional_numeric_third_argument() {
     let mut vm = script(
         r#"

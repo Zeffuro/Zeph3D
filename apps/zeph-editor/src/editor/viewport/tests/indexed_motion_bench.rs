@@ -89,12 +89,8 @@ impl Fixture {
     fn new() -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let showcase = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
-        let manifest: Value = serde_json::from_slice(&fs::read(showcase.join("project.json"))?)?;
-        let scene = manifest["scenes"]
-            .as_array()
-            .and_then(|scenes| scenes.iter().find(|scene| scene["id"] == SCENE))
-            .context("moving indexed Showcase scene is missing")?
-            .clone();
+        let scene: Value =
+            serde_json::from_slice(&fs::read(showcase.join("scenes/moving-indexed-hdr.json"))?)?;
         let geometry = &scene["geometry"];
         assert_eq!(geometry["cooked_materials"], true);
         assert_eq!(
@@ -216,6 +212,7 @@ fn trace(
         let start = Instant::now();
         renderer.prepare_textures(project, &mut textures, |source| match source {
             TextureSource::White => viewport.upload_texture(TextureSource::white_upload()),
+            TextureSource::Generated(upload) => viewport.upload_texture(upload),
             TextureSource::Environment(map) => {
                 viewport.upload_texture(TextureSource::environment_upload(map))
             }

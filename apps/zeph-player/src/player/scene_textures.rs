@@ -33,6 +33,7 @@ impl WindowTextures {
             cache.prepare_project_batched(project, |sources| {
                 upload_window(renderer, sources, args.texture_rgba8)
             })?;
+            prepare_scene(args, project, scene, renderer, &mut cache)?;
             None
         };
         Ok(Self {
@@ -40,6 +41,16 @@ impl WindowTextures {
             residency,
             tick: 0,
         })
+    }
+
+    pub(super) fn prepare_next(
+        &mut self,
+        args: &Args,
+        project: &Project,
+        scene: &SceneRenderer,
+        renderer: &mut dyn Renderer,
+    ) -> Result<()> {
+        prepare_scene(args, project, scene, renderer, &mut self.cache)
     }
 
     fn prepare_budgeted(
@@ -95,6 +106,22 @@ impl WindowTextures {
         self.finish(renderer)?;
         release_cache(renderer, &mut self.cache)
     }
+}
+
+fn prepare_scene(
+    args: &Args,
+    project: &Project,
+    scene: &SceneRenderer,
+    renderer: &mut dyn Renderer,
+    cache: &mut SceneTextureCache,
+) -> Result<()> {
+    scene.prepare_textures_batched(project, cache, |sources| {
+        upload_window(renderer, sources, args.texture_rgba8)
+    })?;
+    for atlas in cache.drain_retired_material_atlases() {
+        renderer.unload_texture(atlas)?;
+    }
+    Ok(())
 }
 
 fn release_cache(renderer: &mut dyn Renderer, cache: &mut SceneTextureCache) -> Result<()> {

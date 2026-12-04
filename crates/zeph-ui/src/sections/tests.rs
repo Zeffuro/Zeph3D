@@ -92,7 +92,7 @@ fn nested_sections_reflow_scroll_and_drop_hidden_pointer_captures() {
 fn authoring_opens_sections_without_changing_the_play_default() {
     let mut ui = Ui::new(scrolling_sections()).unwrap();
     let size = [400.0, 300.0];
-    ui.layout_preview(size, 1.0, [0.0; 4], Layer::Hud, true)
+    ui.layout_preview(size, 1.0, [0.0; 4], Layer::Hud, true, true)
         .unwrap();
     assert!(ui.item(3).is_some());
     assert_eq!(ui.section_open(2), Some(true));
@@ -107,7 +107,7 @@ fn authoring_opens_sections_without_changing_the_play_default() {
     assert_eq!(ui.section_open(2), Some(true));
     assert!(ui.scroll_panel(1).unwrap().offset > 0.0);
 
-    ui.layout_preview(size, 1.0, [0.0; 4], Layer::Hud, false)
+    ui.layout_preview(size, 1.0, [0.0; 4], Layer::Hud, false, true)
         .unwrap();
     assert_eq!(ui.section_open(2), Some(false));
     assert!(ui.item(3).is_none());

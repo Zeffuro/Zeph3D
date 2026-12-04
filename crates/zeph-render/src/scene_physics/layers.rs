@@ -141,6 +141,11 @@ impl crate::EntityScene {
                 .resolve_membership(layers)
                 .with_context(|| format!("membership for Box Trigger 3D {id:?}"))?;
         }
+        for (id, trigger) in self.bone_triggers_3d() {
+            trigger
+                .resolve_membership(layers)
+                .with_context(|| format!("membership for Bone Trigger 3D {id:?}"))?;
+        }
         Ok(())
     }
 }

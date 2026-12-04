@@ -42,6 +42,38 @@ fn camera_follows_and_orbits_with_a_unit_query_direction() {
 }
 
 #[test]
+fn automatic_camera_orbit_uses_fixed_time_and_keeps_manual_input() {
+    let dt = 1.0 / 60.0;
+    for speed in [0.0, -90.0, 90.0] {
+        let config = CameraRigConfig {
+            auto_orbit_degrees_per_second: speed,
+            ..CameraRigConfig::default()
+        };
+        let mut camera = CameraRig::new(config, Vec3::ZERO).unwrap();
+        for _ in 0..60 {
+            camera.step(Vec3::ZERO, Vec2::ZERO, dt, clear).unwrap();
+        }
+        assert!((camera.yaw() - speed.to_radians()).abs() < 1e-5);
+        let yaw = camera.yaw();
+        camera.snap(Vec3::X, clear).unwrap();
+        assert_eq!(camera.yaw(), yaw);
+        camera
+            .step(Vec3::X, Vec2::new(0.3, 0.1), dt, clear)
+            .unwrap();
+        assert!((camera.yaw() - (yaw + 0.3 + speed.to_radians() * dt)).abs() < 1e-5);
+        assert!((camera.pitch() - (config.pitch + 0.1)).abs() < 1e-6);
+    }
+    assert!(
+        CameraRigConfig {
+            auto_orbit_degrees_per_second: f32::NAN,
+            ..CameraRigConfig::default()
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
 fn camera_retracts_immediately_and_damps_clearance_recovery() {
     let config = CameraRigConfig::default();
     let mut camera = CameraRig::new(config, Vec3::ZERO).unwrap();

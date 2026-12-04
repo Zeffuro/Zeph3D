@@ -12,15 +12,19 @@ mod coverage;
 mod fxaa;
 mod hdr_composition;
 mod hdr_material;
+mod indexed_basis;
 mod indexed_blend;
 mod indexed_hdr;
 mod indexed_mixed;
+mod indexed_upload;
 mod indexed_visibility;
 mod local_shadows;
 mod material_alpha;
+mod material_decals;
 mod material_sampler;
 mod material_uvs;
 mod radiance_2d;
+mod screen_edges;
 mod shadow_cascades;
 mod sprite_blend;
 mod terrain;
@@ -232,6 +236,7 @@ fn native_msaa_resolves_cutout_depth_and_hdr_across_reused_frames() -> Result<()
         lighting: Some(LightingFrame {
             radiance_3d: None,
             environment: None,
+            material_decals: None,
             vertices: &lit_vertices,
             uniforms: LightingUniforms {
                 camera_matrix: identity,
@@ -252,6 +257,7 @@ fn native_msaa_resolves_cutout_depth_and_hdr_across_reused_frames() -> Result<()
                 sky_matrix: Default::default(),
                 environment_irradiance: Default::default(),
                 grade_ranges: Default::default(),
+                screen_edges: Default::default(),
             },
         }),
         ..basic

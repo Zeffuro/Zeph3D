@@ -20,11 +20,18 @@ fn fs_resolve(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
 
     let motion = textureLoad(motion_vectors, texel, 0);
-    let stationary = settings.stationary != 0u;
-    if motion.a < 0.0 || (!stationary && motion.a < 1.0) {
+    if !valid_history_motion(motion) {
         return fresh;
     }
+    return accumulate_history(texel, motion, fresh);
+}
 
+fn valid_history_motion(motion: vec4f) -> bool {
+    return !(motion.a < 0.0 || (settings.stationary == 0u && motion.a < 1.0));
+}
+
+fn accumulate_history(texel: vec2i, motion: vec4f, fresh: vec4f) -> vec4f {
+    let stationary = settings.stationary != 0u;
     let last_texel = texel - vec2i(motion.xy);
     let history = textureLoad(previous_color, last_texel, 0);
     let edge = vec2i(textureDimensions(raster_color)) - 1;
