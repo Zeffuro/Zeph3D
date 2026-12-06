@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zeph3D Browser Player</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="player.css">
+  <script type="module" src="player.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1 id="title">Zeph3D</h1>
+      <output id="finishes" hidden></output>
+    </header>
+    <section class="stage" aria-label="Game">
+      <canvas id="game" width="960" height="540" tabindex="0" aria-label="Game viewport" aria-describedby="instructions"></canvas>
+      <div class="controls">
+        <p id="status" role="status">Loading game</p>
+        <button id="play" type="button" hidden>Play</button>
+        <button id="restart" type="button" hidden>Restart</button>
+        <button id="capture" type="button" aria-pressed="false" hidden>Capture pointer</button>
+        <button id="sound" type="button" hidden>Enable sound</button>
+      </div>
+    </section>
+    <p id="instructions">Move with W A S D or the arrow keys. Drag in the game to look around.</p>
+  </main>
+</body>
+</html>

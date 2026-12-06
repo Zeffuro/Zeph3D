@@ -1,0 +1,23 @@
+:root {
+  color-scheme: dark;
+  font: 16px/1.45 system-ui, sans-serif;
+  color: #e7f2f2;
+  background: #0c171c;
+}
+
+html { min-width: 290px; }
+body { margin: 0; }
+main { width: min(60rem, calc(100% - 2rem)); margin: 2rem auto; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .75rem; margin-bottom: .85rem; }
+h1 { margin: 0; font-size: clamp(1.4rem, 3vw, 2rem); font-weight: 650; }
+output { color: #a9c5c6; font-variant-numeric: tabular-nums; }
+.stage { position: relative; border: 1px solid #33515b; background: #12282f; }
+canvas { display: block; width: 100%; aspect-ratio: 16 / 9; touch-action: none; }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; background: #15292f; padding: .65rem .85rem; }
+#status { flex: 1 1 12rem; margin: 0; }
+#instructions { color: #a9c5c6; margin: .85rem 0; }
+button { font: inherit; background: #27434c; border: 1px solid #50717c; border-radius: .3rem; padding: .35rem .7rem; color: inherit; cursor: pointer; }
+#play, #restart { background: #edbe6b; border-color: #edbe6b; color: #151915; font-weight: 650; }
+button:hover { filter: brightness(1.16); }
+:focus-visible { outline: 2px solid #f4cb7d; outline-offset: 3px; }
+[hidden] { display: none; }

@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "title": "Signal Crossing",
+  "default_scene": "signal-crossing",
+  "scenes": [
+    {
+      "id": "signal-crossing",
+      "title": "Signal Crossing",
+      "background": [0.025, 0.07, 0.10],
+      "projection": "perspective",
+      "geometry": {
+        "type": "entities",
+        "entities": [
+          { "id": "spawn", "name": "Browser Spawn", "transform": { "translation": [0, 0, 5] } },
+          { "id": "goal", "name": "Browser Goal", "transform": { "translation": [0, 0, -8] } },
+          { "id": "deck", "name": "Crossing deck", "visual": { "type": "cube" }, "transform": { "translation": [0, -0.22, -2.0], "scale": [7.6, 0.22, 8.2] } },
+          { "id": "lane", "name": "Center lane", "visual": { "type": "cube" }, "transform": { "translation": [0, 0.005, -1.35], "scale": [1.71, 0.01, 7.07] } },
+          { "id": "lane-left", "name": "Left lane stripe", "visual": { "type": "cube" }, "transform": { "translation": [-1.59, 0.019, -1.43], "scale": [0.045, 0.008, 6.84] } },
+          { "id": "lane-right", "name": "Right lane stripe", "visual": { "type": "cube" }, "transform": { "translation": [1.59, 0.019, -1.43], "scale": [0.045, 0.008, 6.84] } },
+          { "id": "threshold", "name": "Signal gate threshold", "visual": { "type": "cube" }, "transform": { "translation": [0, 0.032, -8], "scale": [1.78, 0.025, 0.51] } },
+          { "id": "goal-left-base", "name": "Left gate footing", "visual": { "type": "cube" }, "transform": { "translation": [-1.44, 0.16, -8], "scale": [0.51, 0.16, 0.62] } },
+          { "id": "goal-right-base", "name": "Right gate footing", "visual": { "type": "cube" }, "transform": { "translation": [1.44, 0.16, -8], "scale": [0.51, 0.16, 0.62] } },
+          { "id": "goal-left", "name": "Left signal post", "visual": { "type": "cube" }, "transform": { "translation": [-1.44, 1.37, -8], "scale": [0.28, 1.21, 0.34] } },
+          { "id": "goal-right", "name": "Right signal post", "visual": { "type": "cube" }, "transform": { "translation": [1.44, 1.37, -8], "scale": [0.28, 1.21, 0.34] } },
+          { "id": "goal-head", "name": "Signal gate lintel", "visual": { "type": "cube" }, "transform": { "translation": [0, 2.71, -8], "scale": [1.72, 0.13, 0.34] } },
+          { "id": "goal-cap", "name": "Crown", "visual": { "type": "cube" }, "transform": { "translation": [0, 2.98, -8], "scale": [0.58, 0.14, 0.37] } },
+          { "id": "goal-lamp", "name": "Crown beacon", "visual": { "type": "cube" }, "transform": { "translation": [0, 3.2, -8], "scale": [0.22, 0.08, 0.25] } },
+          { "id": "west-near", "name": "West pier", "visual": { "type": "cube" }, "transform": { "translation": [-3.49, 1.03, 1.5], "scale": [0.66, 1.03, 0.76] } },
+          { "id": "west-near-rim", "name": "West pier rim", "visual": { "type": "cube" }, "transform": { "translation": [-3.49, 2.1, 1.5], "scale": [0.77, 0.04, 0.84] } },
+          { "id": "east-near", "name": "East pier", "visual": { "type": "cube" }, "transform": { "translation": [3.51, 0.64, 0.4], "scale": [0.82, 0.64, 1.02] } },
+          { "id": "east-near-rim", "name": "East pier rim", "visual": { "type": "cube" }, "transform": { "translation": [3.51, 1.32, 0.4], "scale": [0.87, 0.04, 1.09] } },
+          { "id": "west-wall", "name": "West retaining wall", "visual": { "type": "cube" }, "transform": { "translation": [-5.64, 0.74, -3.48], "scale": [0.42, 0.74, 3.44] } },
+          { "id": "west-mid", "name": "West signal housing", "visual": { "type": "cube" }, "transform": { "translation": [-3.47, 1.43, -4.25], "scale": [0.72, 1.43, 0.94] } },
+          { "id": "west-mid-rim", "name": "West housing rim", "visual": { "type": "cube" }, "transform": { "translation": [-3.47, 2.93, -4.25], "scale": [0.82, 0.07, 1.04] } },
+          { "id": "east-wall", "name": "East retaining wall", "visual": { "type": "cube" }, "transform": { "translation": [5.65, 0.57, -2.9], "scale": [0.46, 0.57, 3.78] } },
+          { "id": "east-mid", "name": "East housing", "visual": { "type": "cube" }, "transform": { "translation": [3.61, 0.87, -4.12], "scale": [0.86, 0.87, 1.1] } },
+          { "id": "east-mid-rim", "name": "East housing rim", "visual": { "type": "cube" }, "transform": { "translation": [3.61, 1.8, -4.12], "scale": [0.96, 0.06, 1.2] } },
+          { "id": "west-tower", "name": "West tower", "visual": { "type": "cube" }, "transform": { "translation": [-4.33, 1.87, -8.61], "scale": [1.06, 1.87, 0.76] } },
+          { "id": "west-tower-top", "name": "West tower cap", "visual": { "type": "cube" }, "transform": { "translation": [-4.33, 3.82, -8.61], "scale": [1.18, 0.08, 0.87] } },
+          { "id": "east-tower", "name": "East tower", "visual": { "type": "cube" }, "transform": { "translation": [4.42, 2.18, -8.75], "scale": [1.18, 2.18, 0.81] } },
+          { "id": "east-tower-top", "name": "East tower cap", "visual": { "type": "cube" }, "transform": { "translation": [4.42, 4.45, -8.75], "scale": [1.32, 0.09, 0.93] } },
+          { "id": "east-tower-window", "name": "East tower signal window", "visual": { "type": "cube" }, "transform": { "translation": [4.42, 3.08, -7.919], "scale": [0.78, 0.21, 0.024] } },
+          { "id": "west-tower-window", "name": "West tower signal window", "visual": { "type": "cube" }, "transform": { "translation": [-4.33, 2.76, -7.83], "scale": [0.7, 0.17, 0.024] } }
+        ]
+      }
+    }
+  ]
+}
