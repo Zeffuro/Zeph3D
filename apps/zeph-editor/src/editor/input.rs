@@ -12,7 +12,7 @@ mod map_editor;
 mod presets;
 mod rebind;
 
-pub(super) use capture::touch::window_focused;
+pub(super) use capture::touch::{pointer_left_window, window_focused};
 pub(super) use map_editor::MapEditor;
 pub(super) use presets::InputPreset;
 pub(super) use rebind::Rebind;

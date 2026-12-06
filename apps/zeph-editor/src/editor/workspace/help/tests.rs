@@ -35,6 +35,7 @@ fn workflow_help_searches_bundled_topics_and_opens_the_matching_tool() {
         ("set_hud_gameplay_label", Destination::HudBinding),
         ("bind hud label", Destination::HudBinding),
         ("trigger", Destination::TriggerEvents),
+        ("add_goal", Destination::GoalSetup),
         ("export", Destination::Panel(Panel::Export)),
         (
             "write gameplay in rust",

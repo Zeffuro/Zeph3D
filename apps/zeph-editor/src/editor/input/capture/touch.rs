@@ -257,6 +257,37 @@ pub(in crate::editor::input) fn emulated_pointer(events: &[egui::Event], index: 
                 },
             ],
         ) => matches!(events.get(index + 1), Some(Event::PointerGone)),
+        (
+            Event::PointerGone,
+            [
+                ..,
+                Event::Touch {
+                    phase: TouchPhase::End | TouchPhase::Cancel,
+                    ..
+                },
+            ]
+            | [
+                ..,
+                Event::Touch {
+                    phase: TouchPhase::End,
+                    ..
+                },
+                Event::PointerButton {
+                    button: Primary,
+                    pressed: false,
+                    ..
+                },
+            ],
+        ) => true,
         _ => false,
     }
+}
+
+pub(in crate::editor) fn pointer_left_window(
+    events: &[egui::Event],
+    start: usize,
+) -> Option<usize> {
+    (start..events.len()).find(|&index| {
+        matches!(events[index], egui::Event::PointerGone) && !emulated_pointer(events, index)
+    })
 }

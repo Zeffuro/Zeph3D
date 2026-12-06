@@ -3,6 +3,8 @@ use zeph_asset::AssetId;
 use zeph_render::{Project, Scene, SceneUiAction, WidgetUiOperation};
 use zeph_ui::{Document, Intent, Layer};
 
+use crate::editor::theme;
+
 use super::{host_action_label, intent_label, is_named_action, scene_target_label};
 
 pub(super) enum Choice {
@@ -228,14 +230,17 @@ pub(super) fn show(
                 ui.data_mut(|data| data.insert_temp(state_id, state));
                 return None;
             }
+            const SEARCH_LIMIT: usize = 128;
+            let label = state.page.search_hint();
             let search = ui.add(
                 egui::TextEdit::singleline(&mut state.query)
                     .id(search_id)
-                    .hint_text(state.page.search_hint())
+                    .hint_text(label)
                     .desired_width(f32::INFINITY)
                     .return_key(None)
-                    .char_limit(128),
+                    .char_limit(SEARCH_LIMIT),
             );
+            let search = theme::accessible_text_edit(search, label, &mut state.query, SEARCH_LIMIT);
             if focus_search {
                 search.request_focus();
             }

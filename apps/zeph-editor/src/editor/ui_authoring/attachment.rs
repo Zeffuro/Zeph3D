@@ -1,5 +1,6 @@
 use eframe::egui;
-use zeph_render::{RuntimeUiMode, Scene, editing::EditCommand};
+use zeph_asset::AssetId;
+use zeph_render::{Project, RuntimeUiMode, Scene, editing::EditCommand};
 
 use super::{Editor, PanelAction};
 
@@ -8,14 +9,28 @@ pub(in crate::editor) fn summary(scene: &Scene) -> String {
     match (scene.runtime_ui_mode(), document) {
         (RuntimeUiMode::Inherit, Some(id)) => format!("Project Default UI ({id})"),
         (RuntimeUiMode::Inherit, None) => "Project Default UI (none set)".into(),
-        (RuntimeUiMode::Override, Some(id)) => format!("Local UI override ({id})"),
+        (RuntimeUiMode::Override, Some(id)) => format!("Scene UI attachment ({id})"),
         _ => "No UI".into(),
     }
 }
 
+pub(super) fn document_scenes<'a>(
+    project: &'a Project,
+    document: &'a AssetId,
+) -> impl Iterator<Item = &'a Scene> + Clone {
+    project
+        .scenes
+        .iter()
+        .filter(move |scene| scene.runtime_ui_id() == Some(document))
+}
+
+pub(super) fn document_is_shared(project: &Project, document: &AssetId, uses: usize) -> bool {
+    uses > 1 || project.default_runtime_ui_id() == Some(document)
+}
+
 pub(super) fn local_binding_hint(ui: &mut egui::Ui) -> Option<PanelAction> {
-    ui.weak("This scene inherits its UI settings from the project default.");
-    ui.button("Use local UI override")
+    ui.button("Use scene attachment")
+        .on_hover_text("Use this scene's own attachment and startup settings.")
         .clicked()
         .then_some(PanelAction::UseLocalOverride)
 }
@@ -57,7 +72,7 @@ impl Editor {
             ui.weak(summary(scene));
         }
         if !can_override {
-            ui.weak("Open UI Design to attach a local UI document.");
+            ui.weak("Open UI Design to attach a UI document to this scene.");
         }
         if mode != current && self.finish_ui_widget_input(ui.ctx()) {
             self.execute(EditCommand::SetSceneRuntimeUiMode {
@@ -71,7 +86,7 @@ impl Editor {
 fn mode_label(mode: RuntimeUiMode) -> &'static str {
     match mode {
         RuntimeUiMode::Inherit => "Use project default",
-        RuntimeUiMode::Override => "Local UI override",
+        RuntimeUiMode::Override => "Use scene attachment",
         RuntimeUiMode::Disabled => "No UI",
     }
 }

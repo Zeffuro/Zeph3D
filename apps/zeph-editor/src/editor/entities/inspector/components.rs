@@ -9,7 +9,6 @@ use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_editor::extensions::{ComponentWidgetContext, Contribution, ContributionRole};
 use zeph_render::BEHAVIOR_STATE_MACHINE_ID;
-use zeph_render::Project;
 use zeph_render::components::{
     ANIMATION_STATE_MACHINE_ID, CHARACTER_MOTOR_3D_ID, ComponentDescriptor, ComponentField,
     ComponentFieldKind, ComponentRecord, ComponentValue, LUAU_SCRIPT_ID, MOVEMENT_TRAIL_ID,
@@ -17,11 +16,15 @@ use zeph_render::components::{
 };
 use zeph_render::editing::{EditCommand, EntityPropertyEdit};
 use zeph_render::script_properties::ScriptValue;
+use zeph_render::{PrefabProperty, Project};
 
 use crate::editor::{
     assets::{AssetBrowser, BrowserKind},
     character::model_facing,
     script_properties_ui::{self, Reference},
+    workbench_inspector::{
+        PropertyAction, PropertyRowOptions, PropertyRowOrigin, property_row_with,
+    },
 };
 
 use super::number_drag::{self, DragSample, NumberDrag, NumberField};
@@ -101,6 +104,7 @@ enum NumberError {
 
 struct AttachedComponent<'a> {
     descriptor: &'static ComponentDescriptor,
+    origin: Option<PropertyRowOrigin>,
     records: Vec<&'a ComponentRecord>,
     blocked: bool,
     show_all: bool,
@@ -256,6 +260,11 @@ impl ComponentInspector {
             }
             let component = AttachedComponent {
                 descriptor,
+                origin: selection
+                    .origins(&PrefabProperty::Component {
+                        component: descriptor.id.into(),
+                    })
+                    .row(),
                 records: attached,
                 blocked,
                 show_all,
@@ -316,6 +325,41 @@ impl ComponentInspector {
                 .inner;
             command = edit.or(command);
         }
+        let removed: BTreeSet<_> = selection
+            .layers
+            .iter()
+            .flat_map(|layer| layer.removed_components())
+            .collect();
+        for component in removed {
+            let label = descriptors()
+                .iter()
+                .find(|schema| schema.id == component)
+                .map_or(component, |schema| schema.label);
+            if !matches_filter(filter, &["removed prefab component", label, component]) {
+                continue;
+            }
+            if selection.entities.iter().any(|entity| {
+                entity
+                    .components
+                    .get(component)
+                    .is_some_and(|record| record.descriptor().is_some())
+            }) {
+                continue;
+            }
+            let (_, revert) = selection.prefab_row(
+                ui,
+                label,
+                PrefabProperty::Component {
+                    component: component.into(),
+                },
+                "Restore the removed component from the prefab.",
+                controls.idle(),
+                |ui, label| {
+                    ui.label("Removed").labelled_by(label);
+                },
+            );
+            command = revert.map(InspectorEdit::Apply).or(command);
+        }
         unavailable(ui, filter, selection);
         command
     }
@@ -329,6 +373,9 @@ impl ComponentInspector {
         controls: &mut ComponentControls<'_>,
     ) -> Option<InspectorEdit> {
         let descriptor = component.descriptor;
+        if let Some(revert) = selection.prefab_component_row(ui, descriptor.id, controls.idle()) {
+            return Some(InspectorEdit::Apply(revert));
+        }
         let unavailable = "An unavailable version uses this component ID.";
         let partial = component.records.len() != selection.entities.len();
         if partial {
@@ -550,6 +597,7 @@ impl ComponentInspector {
                 ui,
                 record,
                 controls.idle(),
+                component.origin,
                 |labels| component.show_all || matches_filter(filter, labels),
                 |ui, reference, label| match reference {
                     Reference::Entity(active) => self
@@ -642,26 +690,33 @@ impl ComponentInspector {
         };
         let command = |value| selection.edit(property(value));
         let reset_enabled = controls.idle() && can_reset && enabling_conflict.is_none();
-        let reset_help = enabling_conflict.map_or_else(
-            || format!("Reset {} to its default", field.label),
-            str::to_owned,
-        );
+        let reset_help = if let Some(reason) = enabling_conflict {
+            reason.to_owned()
+        } else if !can_reset {
+            "Using the component default".into()
+        } else if !controls.idle() {
+            "Finish the current edit first".into()
+        } else if component.origin.is_some() {
+            format!("Set {} to its default in this component", field.label)
+        } else {
+            format!("Reset {} to its default", field.label)
+        };
         let toggle_label = matches!(field.kind, ComponentFieldKind::Bool)
+            && key != (CHARACTER_MOTOR_3D_ID, "box")
             && controls.idle()
             && toggle_conflict.is_none();
-        let value = |ui: &mut egui::Ui, row_label: Option<egui::Response>| {
-            let label_id = row_label.as_ref().map(|label| label.id);
+        let value = |ui: &mut egui::Ui, row_label: egui::Response| {
+            let label_id = row_label.id;
             match (field.kind, current) {
                 (ComponentFieldKind::Bool, ComponentValue::Bool(current))
                     if key == (CHARACTER_MOTOR_3D_ID, "box") =>
                 {
-                    let label = ui.label(field.label);
                     ui.add_enabled_ui(controls.idle(), |ui| {
                         let (choice, response) = crate::editor::character::motor_shape_picker(
                             ui,
                             (!mixed).then_some(current),
                         );
-                        response.labelled_by(label.id);
+                        response.labelled_by(label_id);
                         choice
                     })
                     .inner
@@ -671,21 +726,17 @@ impl ComponentInspector {
                 }
                 (ComponentFieldKind::Bool, ComponentValue::Bool(current)) => {
                     let mut value = !mixed && current;
-                    let label_clicked = row_label.is_some_and(|label| label.clicked());
+                    let label_clicked = row_label.clicked();
                     if label_clicked {
                         value = !value;
                     }
-                    let mut checkbox = ui.add_enabled(
-                        controls.idle() && toggle_conflict.is_none(),
-                        egui::Checkbox::new(
-                            &mut value,
-                            if label_id.is_some() { "" } else { field.label },
+                    let mut checkbox = ui
+                        .add_enabled(
+                            controls.idle() && toggle_conflict.is_none(),
+                            egui::Checkbox::new(&mut value, "")
+                                .indeterminate(mixed && !label_clicked),
                         )
-                        .indeterminate(mixed && !label_clicked),
-                    );
-                    if let Some(label_id) = label_id {
-                        checkbox = checkbox.labelled_by(label_id);
-                    }
+                        .labelled_by(label_id);
                     if let Some(reason) = toggle_conflict {
                         checkbox = checkbox.on_disabled_hover_text(reason);
                     }
@@ -710,13 +761,10 @@ impl ComponentInspector {
                         }
                         _ => unreachable!(),
                     };
-                    if label_id.is_none() {
-                        ui.label(crate::editor::theme::axis_text(ui, field.label));
-                    }
                     let settings = NumberSettings {
                         range,
                         units,
-                        label: label_id,
+                        label: Some(label_id),
                         integer,
                     };
                     self.number(ui, key, current, mixed, settings, controls)
@@ -779,9 +827,6 @@ impl ComponentInspector {
                     } else {
                         active.unwrap_or("Unset")
                     };
-                    if label_id.is_none() {
-                        ui.label(field.label);
-                    }
                     let editable = controls.idle();
                     let mut choose = |ui: &mut egui::Ui| {
                         let picker =
@@ -792,7 +837,7 @@ impl ComponentInspector {
                                     active,
                                     source,
                                     controls.project_root,
-                                    label_id,
+                                    Some(label_id),
                                 )
                             });
                         if let Some(reason) = source_conflict {
@@ -826,30 +871,25 @@ impl ComponentInspector {
             }
         };
         let help = zeph_render::components::field_description(descriptor.id, field.id);
-        let (edit, reset) = if is_script(descriptor.id) {
-            script_properties_ui::property_row(
-                ui,
-                field.label,
-                help.unwrap_or(field.label),
+        let (edit, reset) = property_row_with(
+            ui,
+            field.label,
+            PropertyRowOptions {
+                help,
+                origin: component.origin,
                 toggle_label,
-                reset_enabled,
-                reset_help,
-                |ui, label| value(ui, Some(label)),
-            )
-        } else {
-            let row = ui.horizontal_wrapped(|ui| {
-                let edit = value(ui, None);
-                let reset = ui
-                    .add_enabled(reset_enabled, egui::Button::new("Default").small())
-                    .on_hover_text(reset_help)
-                    .clicked();
-                (edit, reset)
-            });
-            if let Some(help) = help {
-                row.response.on_hover_text(help);
-            }
-            row.inner
-        };
+                action: Some(PropertyAction {
+                    label: if is_script(descriptor.id) {
+                        "Reset"
+                    } else {
+                        "Default"
+                    },
+                    enabled: reset_enabled,
+                    help: &reset_help,
+                }),
+            },
+            value,
+        );
         let edit =
             if script_field && selection.entities.len() == 1 && component.script_source.is_none() {
                 let available = if rust_script {

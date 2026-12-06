@@ -6,6 +6,55 @@ pub(super) const SPLITTER_WIDTH: f32 = 4.0;
 pub(super) const BRAND_SIZE: f32 = 21.0;
 pub(super) const PROJECT_TITLE_SIZE: f32 = 16.0;
 
+pub(super) fn accessible_text_edit(
+    mut response: egui::Response,
+    label: &str,
+    text: &mut String,
+    char_limit: usize,
+) -> egui::Response {
+    use egui::accesskit::{Action, ActionData};
+
+    let enabled = response.enabled();
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_label(label);
+        if enabled {
+            node.add_action(Action::SetValue);
+        }
+    });
+    if enabled {
+        let replacement = response.ctx.input_mut(|input| {
+            let mut replacement = None;
+            input.consume_accesskit_action_requests(response.id, |request| {
+                if request.action == Action::SetValue
+                    && let Some(ActionData::Value(text)) = &request.data
+                {
+                    replacement = Some(text.clone());
+                    return true;
+                }
+                false
+            });
+            replacement
+        });
+        if let Some(replacement) = replacement {
+            let normalized = replacement.replace("\r\n", "\n").replace(['\r', '\n'], " ");
+            let value: String = normalized.chars().take(char_limit).collect();
+            if *text != value {
+                *text = value;
+                let mut state =
+                    egui::TextEdit::load_state(&response.ctx, response.id).unwrap_or_default();
+                let caret = egui::text::CCursor::new(text.chars().count());
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(caret)));
+                state.store(&response.ctx, response.id);
+                response.mark_changed();
+                response.ctx.request_repaint();
+            }
+        }
+    }
+    response
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Palette {

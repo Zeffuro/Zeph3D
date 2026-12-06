@@ -7,7 +7,7 @@ use zeph_render::components::{BOX_COLLIDER_3D_ID, LUAU_SCRIPT_ID, WASM_SCRIPT_ID
 use zeph_render::editing::EditCommand;
 use zeph_render::{Entity, EntityVisual, HdrSettings, MAX_LOCAL_LIGHTS, Scene, SpriteFacing};
 
-use crate::editor::{Editor, assets::AssetPicker, lighting};
+use crate::editor::{Editor, assets::AssetPicker, lighting, theme};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::editor) enum Preset {
@@ -299,13 +299,16 @@ impl Catalog {
                 return Some(CatalogChoice::Create(Preset::Sprite(texture)));
             }
         }
+        const SEARCH: &str = "Search entity presets";
+        const SEARCH_LIMIT: usize = 128;
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.query)
                 .id_salt("entity-preset-search")
-                .hint_text("Search entity presets")
+                .hint_text(SEARCH)
                 .desired_width(f32::INFINITY)
-                .char_limit(128),
+                .char_limit(SEARCH_LIMIT),
         );
+        let search = theme::accessible_text_edit(search, SEARCH, &mut self.query, SEARCH_LIMIT);
         if opening {
             search.request_focus();
         }

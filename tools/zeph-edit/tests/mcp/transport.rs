@@ -89,6 +89,215 @@ fn inspect_cli(project: &Path, entity: Option<&str>) -> Result<Value> {
 }
 
 #[test]
+fn marker_size_property_alias_matches_cli_and_mcp() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let manifest = directory.path().join("project.json");
+    let marker = "showcase-marker-1";
+    let other = "showcase-marker-sign";
+    let field = "showcase-tools/marker-size";
+    let component = "zeph/transform";
+    let original = br#"{"version":1,"title":"Studio","default_scene":"main","scenes":[{
+        "id":"main","title":"Main","background":[0,0,0],"geometry":{"type":"entities",
+        "entities":[{"id":"showcase-marker-1","name":"Marker","visual":{"type":"cube"},
+        "transform":{"translation":[1,2,3],"scale":[0.25,0.5,0.75]},
+        "components":[{"type":"showcase-tools/marker-size","version":99,"fields":{"note":"keep"}}]},
+        {"id":"showcase-marker-sign","name":"Sign","visual":{"type":"cube"}}]}}]}"#;
+    fs::write(&manifest, original)?;
+    let mut mcp = Mcp::open(&manifest)?;
+    mcp.initialize()?;
+    let schema = inspect_cli(&manifest, None)?;
+    assert_eq!(
+        mcp.call("list_properties", json!({}))?["structuredContent"],
+        schema
+    );
+    let descriptor = schema["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ty| ty["id"] == component)
+        .unwrap()["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ty| ty["id"] == field)
+        .unwrap();
+    assert_eq!(descriptor["kind"]["units"], "multiplier");
+    assert_eq!(descriptor["kind"]["nonzero"], true);
+    assert_eq!(
+        descriptor["applicable_to"]["entity_id_pattern"],
+        "^showcase-marker-[0-9]+$"
+    );
+    assert_eq!(
+        descriptor["alias_for"],
+        json!({"component":component,"field":"scale"})
+    );
+
+    let target = json!({"scene":"main","entity":marker});
+    let before = inspect_cli(&manifest, Some(marker))?;
+    assert_eq!(
+        mcp.call("inspect_properties", target.clone())?["structuredContent"],
+        before
+    );
+    assert_eq!(
+        before["components"][component]["fields"][field]["schema"],
+        *descriptor
+    );
+    assert_eq!(
+        before["components"][component]["fields"][field]["mixed"],
+        true
+    );
+    assert!(before["components"][component]["fields"][field]["value"].is_null());
+    assert_eq!(before["components"][field]["stored_fields"]["note"], "keep");
+    let unrelated = inspect_cli(&manifest, Some(other))?;
+    assert!(
+        unrelated["components"][component]["fields"]
+            .get(field)
+            .is_none()
+    );
+    let patch = |entities, fields| {
+        json!({"revision":0,"edits":[{"scene":"main","entities":entities,
+                                      "component":component,"fields":fields}]})
+    };
+    let patch_file = directory.path().join("patch.json");
+    let cli_copy = directory.path().join("cli.json");
+    let set_cli = |patch: &Value| -> Result<_> {
+        fs::write(&patch_file, serde_json::to_vec(patch)?)?;
+        Ok(Command::new(env!("CARGO_BIN_EXE_zeph-edit"))
+            .arg("set-properties")
+            .arg(&manifest)
+            .arg(&patch_file)
+            .arg("--output")
+            .arg(&cli_copy)
+            .output()?)
+    };
+    for rejected in [
+        patch(vec![marker, other], json!({(field):0.5})),
+        patch(vec![marker], json!({(field):0.5,"scale":[1,1,1]})),
+        patch(vec![marker], json!({(field):0})),
+        patch(vec![marker], json!({(field):1.0e7})),
+        patch(vec![marker], json!({(field):1.0e40})),
+    ] {
+        assert_eq!(
+            mcp.call("set_properties", rejected.clone())?["isError"],
+            true
+        );
+        assert!(!set_cli(&rejected)?.status.success());
+        assert!(!cli_copy.exists());
+        assert_eq!(
+            mcp.call("inspect_properties", target.clone())?["structuredContent"],
+            before
+        );
+    }
+
+    let patch = patch(vec![marker], json!({(field):-0.5}));
+    let output = set_cli(&patch)?;
+    assert!(output.status.success(), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result, json!({"changed":true,"revision":1}));
+    assert_eq!(
+        mcp.call("set_properties", patch)?["structuredContent"],
+        result
+    );
+    let current = mcp.call("inspect_properties", target)?["structuredContent"].clone();
+    let fields = &current["components"][component]["fields"];
+    assert_eq!(fields[field]["mixed"], false);
+    assert_eq!(fields[field]["value"], -0.5);
+    assert_eq!(fields["scale"]["value"], json!([-0.5, -0.5, -0.5]));
+    assert_eq!(fields["translation"]["value"], json!([1.0, 2.0, 3.0]));
+    assert_eq!(current["components"][field], before["components"][field]);
+    let reopened = inspect_cli(&cli_copy, Some(marker))?;
+    assert_eq!(reopened["components"], current["components"]);
+    assert_eq!(inspect_cli(&cli_copy, Some(other))?, unrelated);
+    assert_eq!(fs::read(&manifest)?, original);
+    let reset = json!({"revision":1,"edits":[{"scene":"main","entities":[marker],
+                      "component":component,"fields":{(field):null}}]});
+    assert_eq!(
+        mcp.call("set_properties", reset)?["structuredContent"],
+        json!({"changed":true,"revision":2})
+    );
+    let target = json!({"scene":"main","entity":marker});
+    let reset_marker = mcp.call("inspect_properties", target)?["structuredContent"].clone();
+    assert_eq!(
+        reset_marker["components"][component]["fields"]["scale"]["value"],
+        json!([1.0, 1.0, 1.0])
+    );
+    mcp.close()
+}
+
+#[test]
+fn property_prefab_revert_matches_cli_and_mcp_after_save_and_reopen() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let manifest = directory.path().join("project.json");
+    let source = json!({
+        "version":1,"title":"Prefab studio","default_scene":"main",
+        "prefabs":{"kit":{"version":1,"entities":[
+            {"id":"cube","name":"Cube","visual":{"type":"cube"},
+             "transform":{"translation":[1,2,3]}}
+        ]}},
+        "scenes":[{"id":"main","title":"Main","background":[0,0,0],"geometry":{
+            "type":"entities","entities":[{"id":"anchor","name":"Anchor"}],
+            "prefab_instances":[{"anchor":"anchor","prefab":"kit","overrides":{
+                "cube":{"transform":{"translation":[9,7,null]}}
+            }}]
+        }}]
+    });
+    fs::write(&manifest, serde_json::to_vec(&source)?)?;
+    let session = zeph_render::editing::EditSession::load(&manifest)?;
+    let entity = &session.project().scenes[0].entities().unwrap().entities[1].id;
+    let mut mcp = Mcp::open(&manifest)?;
+    mcp.initialize()?;
+    let target = json!({"scene":"main","entity":entity});
+    let before = inspect_cli(&manifest, Some(entity))?;
+    assert_eq!(
+        mcp.call("inspect_properties", target.clone())?["structuredContent"],
+        before
+    );
+    let axes = |snapshot: &Value| {
+        snapshot["components"]["zeph/transform"]["fields"]["translation"]["axis_origins"].clone()
+    };
+    assert_eq!(
+        axes(&before),
+        json!({"x":"override","y":"override","z":"inherited"})
+    );
+    let patch = json!({"revision":0,"edits":[{
+        "scene":"main","entities":[entity],"component":"zeph/transform",
+        "revert":{"translation":["x"]}
+    }]});
+    let path = directory.path().join("revert.json");
+    fs::write(&path, serde_json::to_vec(&patch)?)?;
+    let cli_copy = directory.path().join("cli.json");
+    let changed = Command::new(env!("CARGO_BIN_EXE_zeph-edit"))
+        .arg("set-properties")
+        .arg(&manifest)
+        .arg(&path)
+        .arg("--output")
+        .arg(&cli_copy)
+        .output()?;
+    assert!(changed.status.success(), "{changed:?}");
+    let result: Value = serde_json::from_slice(&changed.stdout)?;
+    assert_eq!(result, json!({"changed":true,"revision":1}));
+    assert_eq!(
+        mcp.call("set_properties", patch)?["structuredContent"],
+        result
+    );
+    let current = mcp.call("inspect_properties", target)?["structuredContent"].clone();
+    assert_eq!(
+        axes(&current),
+        json!({"x":"inherited","y":"override","z":"inherited"})
+    );
+    let copied = mcp.call("save_copy", json!({"revision":1,"filename":"mcp.json"}))?;
+    assert_eq!(copied["structuredContent"]["filename"], "mcp.json");
+    let reopened = inspect_cli(&cli_copy, Some(entity))?;
+    assert_eq!(
+        reopened,
+        inspect_cli(&directory.path().join("mcp.json"), Some(entity))?
+    );
+    assert_eq!(reopened["components"], current["components"]);
+    assert_eq!(inspect_cli(&manifest, Some(entity))?, before);
+    mcp.close()
+}
+
+#[test]
 fn animation_property_discovery_matches_cli_and_mcp_for_inline_and_shared_graphs() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -289,7 +498,7 @@ fn registered_property_inspection_matches_cli_and_mcp_for_both_patrol_versions()
     assert_eq!(opaque, inspect_cli(&manifest, Some("opaque"))?);
     assert_eq!(
         opaque["components"][component],
-        json!({"version":99,"required":false,"schema_available":false,
+        json!({"version":99,"required":false,"schema_available":false,"origin":"authored",
             "stored_fields":{"future_field":[1,"two"]}})
     );
 

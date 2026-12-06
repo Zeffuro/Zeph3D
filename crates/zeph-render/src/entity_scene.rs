@@ -682,6 +682,20 @@ impl EntityScene {
         }
     }
 
+    pub fn character_branch<'a>(&'a self, root: &str) -> Result<impl Iterator<Item = &'a Entity>> {
+        let (order, parents) = self.layout()?;
+        let mut in_branch = vec![false; parents.len()];
+        for index in order {
+            in_branch[index] = self.entities[index].id == root
+                || parents[index].is_some_and(|parent| in_branch[parent]);
+        }
+        Ok(self
+            .entities
+            .iter()
+            .zip(in_branch)
+            .filter_map(|(entity, included)| included.then_some(entity)))
+    }
+
     pub(crate) fn layout(&self) -> Result<(Vec<usize>, Vec<Option<usize>>)> {
         let count = self.entities.len();
         ensure!(

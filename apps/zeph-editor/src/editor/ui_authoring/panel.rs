@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use zeph_asset::AssetId;
-use zeph_render::{Project, RuntimeUiMode, Scene, editing::RuntimeUiEdit};
+use zeph_render::{Project, Scene, editing::RuntimeUiEdit};
 use zeph_ui::{Document, Flow, Layer, Node, TextFace, Widget, WidgetId};
 
 use crate::editor::workbench_inspector::{
@@ -11,7 +11,7 @@ use crate::editor::workbench_inspector::{
 
 use super::{
     Authoring, PanelAction, default_intent, effective_layer, hierarchy, inspector, next_widget_id,
-    scene_startup_page, startup_preview,
+    scene_startup_page,
 };
 
 #[cfg(test)]
@@ -33,19 +33,6 @@ impl Authoring {
         in_inspector: bool,
     ) -> Option<PanelAction> {
         let textures = assets.textures();
-        let uses = project
-            .scenes
-            .iter()
-            .filter(|scene| scene.runtime_ui_id() == Some(document_id))
-            .count();
-        if self.draft.is_none() || !in_inspector {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(egui::RichText::new(document_id.as_str()).monospace());
-                if uses > 1 {
-                    ui.weak(format!("Shared by {uses} scenes"));
-                }
-            });
-        }
         let Some(draft) = &self.draft else {
             self.show_widget_properties = false;
             if in_inspector {
@@ -73,6 +60,7 @@ impl Authoring {
                 widget,
             );
         }
+        ui.weak(egui::RichText::new(document_id.as_str()).monospace());
         let dirty = draft.dirty();
         let was_showing_properties = self.show_widget_properties;
         ui.horizontal(|ui| {
@@ -107,48 +95,6 @@ impl Authoring {
                 self.widgets(ui, scene, document_id, document, textures, project)
             })
             .inner
-    }
-
-    fn document_options(
-        &mut self,
-        ui: &mut egui::Ui,
-        scene: &Scene,
-        document_id: &AssetId,
-        document: &Document,
-        project: &Project,
-    ) -> Option<PanelAction> {
-        super::starter::attachment_summary(ui, scene, document_id, project);
-        if scene.runtime_ui_mode() == RuntimeUiMode::Inherit
-            && !scene.has_runtime_ui_override()
-            && ui.button("Attach local UI…").clicked()
-        {
-            return Some(PanelAction::AttachLocalUi);
-        }
-        let settings = self
-            .settings
-            .unwrap_or_else(|| startup_preview(scene_startup_page(scene, document)));
-        if let Some(edit) = super::scaling::controls(ui, document_id, document, settings) {
-            return Some(PanelAction::Edit(edit));
-        }
-        if let Some(action) = super::pages::scene_startup(ui, scene, document) {
-            return Some(action);
-        }
-        if let Some(action) = self.page.controls(ui, document, settings.layer) {
-            return Some(action);
-        }
-        let configured = inspector::preview_guides(
-            ui,
-            settings,
-            self.settings.is_some(),
-            &mut self.focus_guides,
-        );
-        if let Some(configured) = configured {
-            return Some(PanelAction::Preview(Some(configured)));
-        }
-        if let Some(edit) = inspector::layer_focus(ui, document, settings.layer) {
-            return Some(PanelAction::Edit(edit));
-        }
-        None
     }
 
     fn widgets(
@@ -208,6 +154,20 @@ impl Authoring {
         let layer = effective_layer(document, &draft.original);
         let bindable = layer == Layer::Hud && draft.original.kind == Widget::Label;
         self.script_name.sync(scene, document_id, widget);
+        let select_document = ui
+            .horizontal_wrapped(|ui| {
+                ui.weak(&scene.title);
+                let document = ui
+                    .small_button("UI Document")
+                    .on_hover_text(document_id.as_str())
+                    .clicked();
+                ui.weak(inspector::layer_label(layer));
+                document
+            })
+            .inner;
+        if select_document {
+            return Some(PanelAction::SelectDocument);
+        }
         let identity = format!("Widget #{widget}");
         let context = format!(
             "{} / {}",
@@ -222,10 +182,27 @@ impl Authoring {
             None,
             false,
         );
+        use crate::editor::workbench_inspector::PropertyState;
+        let references = super::attachment::document_scenes(project, document_id).count();
         if let Some((name, _)) = linked {
-            ui.weak(format!("Linked component / {name}"));
-        } else if let Some(name) = source {
-            ui.weak(format!("Component source / {name}"));
+            PropertyState::Inherited.show(ui);
+            ui.weak(format!("Linked component / {name}"))
+                .on_hover_text("Edits override this component instance in the document.");
+        } else {
+            let shared = source.is_some()
+                || super::attachment::document_is_shared(project, document_id, references);
+            if shared {
+                PropertyState::Shared.show(ui);
+            } else {
+                PropertyState::Authored.show(ui);
+            }
+            if let Some(name) = source {
+                ui.weak(format!("Component source / {name}"))
+                    .on_hover_text("Source edits also affect linked instances.");
+            }
+        }
+        if references > 1 {
+            ui.weak(format!("This document is used by {references} scenes."));
         }
         let actions_width = inspector_button_width(ui, "Actions");
         let mut action = inspector_toolbar(
@@ -504,7 +481,7 @@ fn component_actions(
     widget: WidgetId,
 ) -> Option<RuntimeUiEdit> {
     if let Some((_, root)) = project.linked_ui_component(document, widget) {
-        if ui.button("Reset local overrides").clicked() {
+        if ui.button("Reset component overrides").clicked() {
             return Some(RuntimeUiEdit::ResetComponentWidget { widget });
         }
         if ui.button("Make branch independent").clicked() {

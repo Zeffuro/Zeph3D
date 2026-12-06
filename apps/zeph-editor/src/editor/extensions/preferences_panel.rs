@@ -127,6 +127,24 @@ impl Editor {
                     self.set_workspace_construction_grid(visible)?;
                 }
             }
+            if matches(Category::Viewport, "viewport scene hide cursor right mouse button rmb fly navigation") {
+                let mut candidate = self.extensions.current().clone();
+                if ui.checkbox(&mut candidate.hide_scene_rmb_cursor, "Hide cursor during Scene right-drag")
+                    .on_hover_text("Controls the editor cursor while flying through Scene view.")
+                    .changed()
+                {
+                    self.extensions.preferences.apply(candidate)?;
+                }
+            }
+            if matches(Category::Viewport, "viewport play save all project scripts") {
+                let mut candidate = self.extensions.current().clone();
+                if ui.checkbox(&mut candidate.save_before_play, "Save all before Play")
+                    .on_hover_text("Save the project and open script edits before starting Play.")
+                    .changed()
+                {
+                    self.extensions.preferences.apply(candidate)?;
+                }
+            }
             if matches(Category::Scripts, "scripts luau diagnostics delay syntax checking errors typing debounce language server") {
                 self.script_diagnostic_delay_preference(ui)?;
             }

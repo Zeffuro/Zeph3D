@@ -1,11 +1,11 @@
-use std::{path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use eframe::egui::{self, Pos2, Stroke, layers::ShapeIdx, pos2, vec2};
 use zeph_render::editing::ReparentMode;
-use zeph_render::{EntityScene, EntityVisual};
+use zeph_render::{EntityScene, Scene};
 
 use super::super::{EntityEditor, creation::Availability, tree::Row};
-use super::{InlineRename, PointerFrame, RenameEnd, RowAction, state};
+use super::{InlineRename, PointerFrame, RenameEnd, RowAction, icons::EntityKind, state};
 use crate::editor::{
     assets::{AssetPicker, BrowserKind},
     theme,
@@ -17,12 +17,15 @@ pub(super) struct RowFrame<'a> {
     pub pointer: Option<&'a mut PointerFrame>,
     pub paints: Vec<RowPaint>,
     pub script_drop_root: Option<&'a Path>,
+    pub definition: Option<&'a Scene>,
+    pub character_colliders: &'a HashMap<&'a str, bool>,
 }
 
 pub(super) struct RowPaint {
     node: usize,
     response: egui::Response,
     shapes: Option<SelectionShapes>,
+    kind: EntityKind,
 }
 
 struct SelectionShapes {
@@ -53,7 +56,7 @@ impl RowPaint {
                 egui::WidgetType::SelectableLabel,
                 self.response.enabled(),
                 selected,
-                tree.name(self.node),
+                format!("{}, {}", tree.name(self.node), self.kind.label()),
             )
         });
         if let Some(shapes) = self.shapes {
@@ -77,6 +80,7 @@ impl SelectionShapes {
         ui: &egui::Ui,
         response: &egui::Response,
         name: &str,
+        compact_name: Option<&str>,
         icon: impl FnOnce(Pos2),
     ) -> Option<Self> {
         let rect = response.rect;
@@ -86,12 +90,18 @@ impl SelectionShapes {
         let painter = ui.painter().clone();
         let background = painter.add(egui::Shape::Noop);
         icon(pos2(rect.left() + 10.0, rect.center().y));
-        let galley = egui::WidgetText::from(name).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            (rect.width() - 22.0).max(0.0),
-            egui::TextStyle::Button,
-        );
+        let layout = |text: &str| {
+            egui::WidgetText::from(text).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                (rect.width() - 22.0).max(0.0),
+                egui::TextStyle::Button,
+            )
+        };
+        let mut galley = layout(name);
+        if let Some(compact_name) = compact_name.filter(|_| galley.elided) {
+            galley = layout(compact_name);
+        }
         Some(Self {
             rect,
             selected_style: ui.style().interact_selectable(response, true),
@@ -175,10 +185,19 @@ impl EntityEditor {
         let overridden = member.is_some_and(|member| {
             instance.is_some_and(|instance| instance.overrides.contains_key(&member.source))
         });
+        let tree_focus = self.selected() == Some(id)
+            && self
+                .hierarchy_focus
+                .is_some_and(|focus| ui.memory(|memory| memory.has_focus(focus)));
 
         ui.push_id((self.scene_id.as_deref(), id), |ui| {
             ui.horizontal(|ui| {
-                let buttons = availability.map_or(0.0, |_| state::row_controls_width(ui));
+                let state_width = state::row_controls_width(ui);
+                let compact = availability.is_some()
+                    && ui.available_width()
+                        < state_width + DISCLOSURE_WIDTH + ui.spacing().item_spacing.x + 52.0;
+                let inline_controls = availability.is_some() && !compact;
+                let buttons = if inline_controls { state_width } else { 0.0 };
                 hierarchy_indent(ui, row.depth, buttons);
                 let collapsible = self.tree.has_children(row.node) && !self.tree.filtered();
                 if hierarchy_disclosure(
@@ -212,18 +231,23 @@ impl EntityEditor {
                         self.tree.entity(scene, source)?.visual.as_ref()
                     })
                     .or(entity.visual.as_ref());
-                let kind = EntityKind::of(visual);
+                let kind = EntityKind::of(
+                    entity,
+                    visual,
+                    frame.definition,
+                    frame.character_colliders.get(id).copied(),
+                );
                 let sense = match (state.locked, collapsible) {
                     (false, _) if availability.is_some() => egui::Sense::click_and_drag(),
                     (false, _) => egui::Sense::click(),
-                    (true, true) => egui::Sense::click(),
-                    (true, false) => egui::Sense::hover(),
+                    (true, _) if compact || collapsible => egui::Sense::click(),
+                    (true, _) => egui::Sense::hover(),
                 };
                 let width = (ui.available_width() - buttons).max(0.0);
                 let (_, response) = ui.allocate_exact_size(vec2(width, height), sense);
                 // Reserve the label before its controls in the accessibility tree.
                 let _ = ui.ctx().accesskit_node_builder(response.id, |_| {});
-                let shapes = SelectionShapes::new(ui, &response, name, |center| {
+                let shapes = SelectionShapes::new(ui, &response, name, None, |center| {
                     kind.paint(ui, center, instance.is_some(), overridden);
                 });
                 let response = response.on_hover_ui(|ui| {
@@ -246,6 +270,9 @@ impl EntityEditor {
                     if state.locked {
                         ui.label("Locked for selection");
                     }
+                    if compact {
+                        ui.weak("Right-click or press Shift+F10 for entity actions");
+                    }
                 });
                 if let Some(pointer) = frame.pointer.as_deref_mut() {
                     pointer.row(
@@ -255,8 +282,9 @@ impl EntityEditor {
                         !state.locked,
                     );
                 }
-                let action = if let Some(state) =
-                    availability.and_then(|_| state::row_controls(ui, height, state, inherited))
+                let action = if let Some(state) = inline_controls
+                    .then(|| state::row_controls(ui, height, state, inherited))
+                    .flatten()
                 {
                     Some(RowAction::SetEditorState {
                         entity: id.to_owned(),
@@ -277,14 +305,26 @@ impl EntityEditor {
                     && ui.input(|input| input.modifiers.is_none())
                 {
                     Some(RowAction::Toggle(row.node))
-                } else if state.locked {
+                } else if state.locked && !compact {
                     None
                 } else if let Some(availability) = availability {
-                    let context_action = egui::Popup::context_menu(&response)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    let (popup, keyboard) = hierarchy_row_menu(&response, compact, tree_focus);
+                    let context_action = popup
                         .show(|ui| {
+                            if compact {
+                                if let Some(state) = state::menu_controls(ui, state, keyboard) {
+                                    return Some(RowAction::SetEditorState {
+                                        entity: id.to_owned(),
+                                        state,
+                                    });
+                                }
+                                if state.locked {
+                                    return None;
+                                }
+                                ui.separator();
+                            }
                             let catalog = ui.make_persistent_id("child-catalog");
-                            if response.secondary_clicked() {
+                            if keyboard || response.secondary_clicked() {
                                 ui.data_mut(|data| data.remove::<bool>(catalog));
                             }
                             let catalog_open =
@@ -318,8 +358,10 @@ impl EntityEditor {
                             )
                         })
                         .and_then(|popup| popup.inner);
-                    context_action
-                        .or_else(|| response.clicked().then(|| RowAction::Select(id.to_owned())))
+                    context_action.or_else(|| {
+                        (!state.locked && response.clicked())
+                            .then(|| RowAction::Select(id.to_owned()))
+                    })
                 } else {
                     response.clicked().then(|| RowAction::Select(id.to_owned()))
                 };
@@ -327,6 +369,7 @@ impl EntityEditor {
                     node: row.node,
                     response,
                     shapes,
+                    kind,
                 });
                 action
             })
@@ -392,8 +435,68 @@ fn row_menu(
 
 const DISCLOSURE_WIDTH: f32 = 16.0;
 
+pub(in crate::editor) fn hierarchy_row_menu(
+    response: &egui::Response,
+    compact: bool,
+    tree_focus: bool,
+) -> (egui::Popup<'_>, bool) {
+    if !compact {
+        return (
+            egui::Popup::context_menu(response)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+            false,
+        );
+    }
+    let keyboard = (response.has_focus() || tree_focus)
+        && response
+            .ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    let open = if keyboard || response.secondary_clicked() {
+        response.request_focus();
+        Some(egui::SetOpenCommand::Bool(true))
+    } else {
+        response
+            .clicked()
+            .then_some(egui::SetOpenCommand::Bool(false))
+    };
+    let popup = egui::Popup::menu(response)
+        .open_memory(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if popup.is_open()
+        && response
+            .ctx
+            .input(|input| input.key_pressed(egui::Key::Escape))
+    {
+        response.request_focus();
+    }
+    (popup, keyboard)
+}
+
 pub(in crate::editor) fn hierarchy_row_height(ui: &egui::Ui) -> f32 {
     ui.spacing().interact_size.y.max(22.0)
+}
+
+pub(in crate::editor) fn hierarchy_scroll_offset(
+    ui: &egui::Ui,
+    id: egui::IdSalt,
+    row_height: f32,
+    view_height: f32,
+    rows: usize,
+    position: usize,
+    from_start: bool,
+) -> f32 {
+    let current = if from_start {
+        0.0
+    } else {
+        egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(id))
+            .map_or(0.0, |state| state.offset.y)
+    };
+    let gap = ui.spacing().item_spacing.y;
+    let pitch = row_height + gap;
+    let top = position as f32 * pitch;
+    let free_height = (view_height - row_height).max(0.0);
+    let limit = (rows as f32 * pitch - gap - view_height).max(0.0);
+    current.clamp(top - free_height, top).clamp(0.0, limit)
 }
 
 pub(in crate::editor) fn hierarchy_indent(ui: &mut egui::Ui, depth: usize, trailing: f32) {
@@ -418,11 +521,17 @@ pub(in crate::editor) fn selectable_hierarchy_row(
     ui: &mut egui::Ui,
     height: f32,
     label: &str,
+    compact_label: Option<&str>,
     selected: bool,
     sense: egui::Sense,
     icon: impl FnOnce(&egui::Ui, Pos2),
 ) -> egui::Response {
-    let (_, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
+    let width = ui
+        .available_rect_before_wrap()
+        .intersect(ui.clip_rect())
+        .width()
+        .max(0.0);
+    let (_, response) = ui.allocate_exact_size(vec2(width, height), sense);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -431,7 +540,9 @@ pub(in crate::editor) fn selectable_hierarchy_row(
             label,
         )
     });
-    if let Some(shapes) = SelectionShapes::new(ui, &response, label, |center| icon(ui, center)) {
+    if let Some(shapes) = SelectionShapes::new(ui, &response, label, compact_label, |center| {
+        icon(ui, center)
+    }) {
         let color = if selected {
             shapes.accent_color
         } else {
@@ -471,126 +582,4 @@ fn disclosure(ui: &mut egui::Ui, height: f32, collapsed: bool) -> egui::Response
         ));
     }
     response.on_hover_text(label)
-}
-
-enum EntityKind {
-    Group,
-    Cube,
-    Mesh,
-    Skinned,
-    Sprite,
-}
-
-impl EntityKind {
-    fn of(visual: Option<&EntityVisual>) -> Self {
-        match visual {
-            None => Self::Group,
-            Some(EntityVisual::Cube) => Self::Cube,
-            Some(EntityVisual::Mesh { .. }) => Self::Mesh,
-            Some(EntityVisual::Skinned { .. }) => Self::Skinned,
-            Some(EntityVisual::Sprite { .. }) => Self::Sprite,
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Group => "Group",
-            Self::Cube => "Cube",
-            Self::Mesh => "Mesh",
-            Self::Skinned => "Skinned mesh",
-            Self::Sprite => "Sprite",
-        }
-    }
-
-    fn paint(&self, ui: &egui::Ui, center: Pos2, linked: bool, overridden: bool) {
-        let painter = ui.painter();
-        let stroke = Stroke::new(
-            1.1,
-            if linked {
-                theme::accent(ui)
-            } else {
-                ui.visuals().weak_text_color()
-            },
-        );
-        if linked {
-            paint_link(painter, center, stroke);
-        } else if matches!(self, Self::Group) {
-            paint_node(painter, center, stroke);
-        } else if matches!(self, Self::Sprite) {
-            painter.rect_stroke(
-                egui::Rect::from_center_size(center, vec2(11.0, 8.0)),
-                1.0,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-        } else {
-            paint_cube(painter, center, stroke);
-        }
-        if overridden {
-            painter.circle_filled(center + vec2(5.0, 4.5), 1.4, stroke.color);
-        }
-    }
-}
-
-fn paint_cube(painter: &egui::Painter, center: Pos2, stroke: Stroke) {
-    let at = |x, y| center + vec2(x, y);
-    let left = at(-5.0, -2.7);
-    let right = at(5.0, -2.7);
-    let bottom = at(0.0, 5.8);
-    let join = at(0.0, 0.0);
-    painter.add(egui::Shape::closed_line(
-        vec![
-            at(0.0, -5.5),
-            right,
-            at(5.0, 3.0),
-            bottom,
-            at(-5.0, 3.0),
-            left,
-        ],
-        stroke,
-    ));
-    painter.add(egui::Shape::line(vec![left, join, right], stroke));
-    painter.line_segment([join, bottom], stroke);
-}
-
-fn paint_node(painter: &egui::Painter, center: Pos2, stroke: Stroke) {
-    let at = |x, y| center + vec2(x, y);
-    let top = at(0.0, -3.8);
-    let left = at(-4.2, 4.2);
-    let right = at(4.2, 4.2);
-    painter.line_segment([at(0.0, -1.7), at(0.0, 0.7)], stroke);
-    painter.add(egui::Shape::line(
-        vec![at(-4.2, 2.6), at(-4.2, 0.7), at(4.2, 0.7), at(4.2, 2.6)],
-        stroke,
-    ));
-    painter.circle_stroke(top, 2.0, stroke);
-    painter.circle_stroke(left, 1.6, stroke);
-    painter.circle_stroke(right, 1.6, stroke);
-}
-
-fn paint_link(painter: &egui::Painter, center: Pos2, stroke: Stroke) {
-    let at = |x, y| center + vec2(x, y);
-    painter.add(egui::Shape::line(
-        vec![
-            at(0.8, -2.6),
-            at(2.7, -4.5),
-            at(4.5, -4.5),
-            at(5.3, -3.7),
-            at(5.3, -1.9),
-            at(3.4, 0.0),
-        ],
-        stroke,
-    ));
-    painter.add(egui::Shape::line(
-        vec![
-            at(-0.8, 2.6),
-            at(-2.7, 4.5),
-            at(-4.5, 4.5),
-            at(-5.3, 3.7),
-            at(-5.3, 1.9),
-            at(-3.4, 0.0),
-        ],
-        stroke,
-    ));
-    painter.line_segment([at(-2.3, 2.3), at(2.3, -2.3)], stroke);
 }

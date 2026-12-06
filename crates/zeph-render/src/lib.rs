@@ -144,8 +144,9 @@ pub use physics_3d::RigidBodySnapshot3d;
 pub use picking::{AuthoredPickFrame, ViewportProjection};
 pub use prefab::{
     EntityClipboard, EntityOverride, MAX_ENTITY_CLIPBOARD_BYTES, PREFAB_VERSION, PrefabDefinition,
-    PrefabInstance, PrefabLibrary, PrefabMember, PrefabPlacement, RecipeProvenance,
-    TransformOverride, validate_prefab_library,
+    PrefabInstance, PrefabLibrary, PrefabMember, PrefabPlacement, PrefabProperty,
+    PrefabPropertyLayer, PropertyOrigin, RecipeProvenance, TransformOverride,
+    validate_prefab_library,
 };
 pub use presenter::{
     DecalReport, DuelReport, IndexedTextureDemand, MeshLodReport, MotionFrame, MotionHistory,
@@ -189,7 +190,7 @@ pub use zeph_fs::{
     PROJECT_EXTENSION, PROJECT_MANIFEST, is_project_descriptor, project_manifest_path,
 };
 pub use zeph_gameplay::ability::{AbilityConfig, Targeting};
-pub use zeph_gameplay::character::{CameraObstruction, CameraRigConfig};
+pub use zeph_gameplay::character::{CameraObstruction, CameraPerspective, CameraRigConfig};
 pub use zeph_gameplay::{
     ability::{AbilityConfig as LaneAbilityConfig, Targeting as LaneTargeting},
     lane::{LanePhase, LaneSettings, LaneSnapshot, LaneSummary, LaneUnitSettings},

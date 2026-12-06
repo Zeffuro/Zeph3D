@@ -7,6 +7,7 @@ use std::{
     fs,
     io::Write,
     path::{self, Path, PathBuf},
+    time::SystemTime,
 };
 
 pub struct ProjectDocument {
@@ -14,6 +15,7 @@ pub struct ProjectDocument {
     target: PathBuf,
     root_identity: PathBuf,
     saved_bytes: Vec<u8>,
+    saved_modified: Option<SystemTime>,
     scenes: SceneDocuments,
 }
 
@@ -29,6 +31,7 @@ impl ProjectDocument {
         progress("Reading project manifest");
         let manifest = project_manifest_path(&path::absolute(path)?);
         let (target, saved_bytes) = read_manifest(&manifest)?;
+        let saved_modified = modified(&target);
         progress("Loading project data");
         let session = EditSession::load_manifest(&manifest)?;
         progress("Checking project files");
@@ -41,6 +44,7 @@ impl ProjectDocument {
             target,
             root_identity,
             saved_bytes,
+            saved_modified,
             scenes,
         };
         document
@@ -78,6 +82,10 @@ impl ProjectDocument {
             .to_string()
     }
 
+    pub fn source_modified(&self) -> Option<SystemTime> {
+        self.saved_modified
+    }
+
     pub fn save_as(&mut self, session: &mut EditSession, path: &Path) -> Result<()> {
         let manifest = path::absolute(path)?;
         if manifest == self.manifest {
@@ -86,6 +94,7 @@ impl ProjectDocument {
         let (target, prepared) = self.install_project_copy(session, &manifest)?;
         self.manifest = manifest;
         self.target = target;
+        self.saved_modified = modified(&self.target);
         (self.saved_bytes, self.scenes) = prepared.commit();
         session.mark_saved()
     }
@@ -164,6 +173,7 @@ impl ProjectDocument {
         file.persist(&self.target)
             .map_err(|error| error.error)
             .with_context(|| format!("replace {}", self.manifest.display()))?;
+        self.saved_modified = modified(&self.target);
         (self.saved_bytes, self.scenes) = prepared.commit();
         session.mark_saved()
     }
@@ -187,6 +197,12 @@ impl ProjectDocument {
         );
         Ok(())
     }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
 }
 
 fn is_project_manifest_name(path: &Path) -> bool {

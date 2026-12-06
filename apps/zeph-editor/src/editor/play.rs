@@ -62,6 +62,8 @@ pub(super) enum ViewCommand {
 pub(super) struct Play {
     pub session: Option<Session>,
     authored_hierarchy: Option<Box<super::EntityEditor>>,
+    pub(super) authored_observation: Option<Box<super::EntityEditor>>,
+    last_played_scene: Option<String>,
     pub(super) save_directory: Option<PathBuf>,
     pub(super) audio: audio::Controller,
     last_recording: Option<Recording>,
@@ -279,6 +281,12 @@ impl Editor {
                 !self.session.has_active_transaction(),
                 "Finish or cancel the current edit first"
             );
+            if !matches!(command, Command::StartUiTest)
+                && self.extensions.current().save_before_play
+                && self.document.is_some()
+            {
+                self.save_before_play()?;
+            }
             let project = self.session.project();
             let scene = project.scene_index(Some(&self.selected))?;
             let ui_test = if matches!(command, Command::StartUiTest) {
@@ -588,6 +596,9 @@ impl Editor {
     }
 
     pub(super) fn runtime_components_inspector(&self, ui: &mut egui::Ui) {
+        if self.play.authored_observation.is_some() {
+            return;
+        }
         let hierarchy = self.inspected_hierarchy();
         let Some((session, entity)) = self.play.session.as_ref().zip(hierarchy.selected()) else {
             return;
@@ -754,7 +765,9 @@ impl Editor {
     }
 
     pub(super) fn fail_play(&mut self) {
-        self.play.session = None;
+        if let Some(session) = self.play.session.take() {
+            self.remember_played_scene(&session);
+        }
         self.return_to_editing(false);
     }
 
@@ -765,9 +778,17 @@ impl Editor {
             .session
             .take()
             .context("There is no play session")?;
+        self.remember_played_scene(&session);
         self.return_to_editing(finish_cues);
         self.finish_recording(session);
         Ok(())
+    }
+
+    fn remember_played_scene(&mut self, session: &Session) {
+        if session.ui_test.is_none() {
+            self.play.last_played_scene =
+                Some(self.session.project().scenes[session.scene].id.clone());
+        }
     }
 
     fn install_play_session(&mut self, mut session: Session) {
@@ -806,6 +827,7 @@ impl Editor {
     }
 
     fn return_to_editing(&mut self, finish_cues: bool) {
+        self.play.authored_observation = None;
         if let Some(authored) = self.play.authored_hierarchy.take() {
             self.entities = *authored;
         }
@@ -819,5 +841,19 @@ impl Editor {
         self.preview_ready = false;
         self.status = "Returned to editing".into();
         self.error = None;
+    }
+
+    pub(super) fn last_played_scene(&self) -> Option<&str> {
+        let id = self.play.last_played_scene.as_deref()?;
+        self.session.project().scene_index(Some(id)).ok()?;
+        Some(id)
+    }
+
+    pub(super) fn open_last_played_scene(&mut self) -> Result<()> {
+        let scene = self.last_played_scene().context("Play a scene first")?;
+        if scene == self.selected {
+            return Ok(());
+        }
+        self.activate_scene_tab(scene.to_owned())
     }
 }

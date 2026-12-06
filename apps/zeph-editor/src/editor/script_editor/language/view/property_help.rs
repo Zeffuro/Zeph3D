@@ -61,7 +61,7 @@ impl Field {
             (true, false) => "Script read only",
             _ => "Authoring only",
         };
-        let mut detail = format!("{label} · {name}\n{access}");
+        let mut detail = format!("{label} ({name})\n{access}");
         if let Some(description) = schema["description"].as_str() {
             detail.push_str(&format!("\n{description}"));
         }

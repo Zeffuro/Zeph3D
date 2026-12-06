@@ -36,7 +36,7 @@ impl Overview {
 <svg x="{MARGIN}" y="14" width="{}" height="34">
 <text x="0" y="26" fill="#edf2f7" font-size="24" font-weight="600">{title}</text>
 </svg>
-<text x="{MARGIN}" y="62" fill="#a9bbcc" font-size="13">Fixed tick {tick} · {scene_count} scenes</text>"##,
+<text x="{MARGIN}" y="62" fill="#a9bbcc" font-size="13">Fixed tick {tick}, {scene_count} scenes</text>"##,
             width - 2 * MARGIN,
         )?;
         Ok(Self(file))

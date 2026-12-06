@@ -5,6 +5,7 @@ use crate::editor::{
     Editor,
     control::select_authored_entity,
     entities::{StateMachine, StateMachineTarget},
+    goal::ADD_GOAL,
     keymap::{consume_plain_enter_press, consume_plain_key},
     scene_entities,
 };
@@ -29,6 +30,7 @@ enum Destination {
     InputMap,
     Shortcuts,
     TriggerEvents,
+    GoalSetup,
     AddStateMachine(StateMachine),
     InspectStateMachine(StateMachine),
     AddRigidBody3d,
@@ -294,6 +296,7 @@ impl Help {
                 }
             }
             let blocked = match (destination, editor) {
+                (Some(Destination::GoalSetup), Some(editor)) => editor.action_unavailable(ADD_GOAL),
                 (Some(Destination::AddRigidBody3d), Some(editor)) => {
                     if editor.play.active() {
                         Some("Stop Play to edit Rigid Body 3D.")
@@ -390,6 +393,7 @@ impl Destination {
             Self::InputMap => "Input Map",
             Self::Shortcuts => "Keyboard Shortcuts",
             Self::TriggerEvents => "Trigger events",
+            Self::GoalSetup => "Goal / Finish",
             Self::AddStateMachine(_) => return "Open Add Component".into(),
             Self::InspectStateMachine(machine) => machine.label(),
             Self::AddRigidBody3d => return "Open Add Component".into(),
@@ -453,6 +457,7 @@ impl EditorApp {
                 self.editor.show_project_input_map();
             }),
             Destination::Shortcuts => self.open_shortcut_preferences(),
+            Destination::GoalSetup => self.editor.invoke_action(ADD_GOAL, None),
             Destination::TriggerEvents => match self.help.trigger.take() {
                 Some(id) => self.open_tool(Panel::Inspector).and_then(|()| {
                     if self.editor.entities.selection_count() != 1

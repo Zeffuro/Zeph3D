@@ -474,7 +474,8 @@ impl ApplicationHandler for Player {
                         && (0.0..f64::from(size.height)).contains(&y)
                 }) =>
             {
-                output.character_orbit = CameraOrbit::start(&output.window);
+                output.character_orbit =
+                    CameraOrbit::start(&output.window, self.scene.camera_captures_pointer());
             }
             WindowEvent::MouseWheel { delta, .. }
                 if uses_action_input || runtime_ui || camera_active =>

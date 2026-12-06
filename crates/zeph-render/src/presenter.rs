@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::OnceLock, time::Duration};
+use std::{collections::HashSet, ops::Range, sync::OnceLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use zeph_rhi::{Draw, Extent, Vertex};
@@ -23,6 +23,7 @@ use crate::{
 
 pub(crate) mod authored_indexed;
 mod bone_triggers;
+mod camera_body;
 #[cfg(any(feature = "luau", feature = "wasm"))]
 pub(crate) use bone_triggers::{
     BoneTriggerPoses, SpawnedBoneTrigger, Window as SpawnedBoneTriggerWindow,
@@ -111,6 +112,7 @@ pub struct SceneRenderer {
     sampled_current_pose: bool,
     frame_update_time: Option<Duration>,
     camera: Camera,
+    first_person_body: Option<HashSet<zeph_scene::EntityId>>,
     play_camera_heading: Option<world::PlayCameraHeading>,
     projection_capture: Option<ProjectionCapture>,
     pick_geometry: Option<HybridPickFrame>,
@@ -149,6 +151,7 @@ pub struct SceneRenderer {
     board_projection: Option<ViewportProjection>,
     duel: Option<Box<duel::DuelScene>>,
     runtime_ui: Option<RuntimeUi>,
+    authored_ui_hidden: Option<bool>,
     particles: Option<ParticleScene>,
     movement_trails: bool,
     decals: Option<Box<DecalScene>>,
@@ -563,6 +566,11 @@ impl SceneRenderer {
                 .and_then(|(scene, geometry)| {
                     bone_triggers::BoneTriggerPoses::prepare(scene, geometry, &entity_skins)
                 });
+        let first_person_body = decal_scene
+            .filter(|_| play)
+            .map(|(scene, geometry)| camera_body::hidden_entities(scene, geometry))
+            .transpose()?
+            .flatten();
         let mut renderer = Self {
             scene,
             collision_layers: project.collision_layers().to_vec(),
@@ -583,6 +591,7 @@ impl SceneRenderer {
             pending_simulation_ticks: 0,
             frame_update_time: None,
             camera,
+            first_person_body,
             play_camera_heading,
             projection_capture: None,
             pick_geometry: None,
@@ -627,6 +636,7 @@ impl SceneRenderer {
             board_projection: None,
             duel,
             runtime_ui,
+            authored_ui_hidden: (!play).then_some(false),
             particles,
             movement_trails,
             terrain,
@@ -649,6 +659,12 @@ impl SceneRenderer {
 
     pub fn menu_mut(&mut self) -> Option<&mut zeph_ui::menu::Menu> {
         self.runtime_ui.as_mut().map(|ui| &mut ui.menu)
+    }
+
+    pub fn set_authored_ui_hidden(&mut self, hidden: bool) -> bool {
+        self.authored_ui_hidden
+            .as_mut()
+            .is_some_and(|value| std::mem::replace(value, hidden) != hidden)
     }
 
     pub fn set_ui_preview_text(&mut self, text: Option<(zeph_ui::WidgetId, &str)>) {
@@ -857,6 +873,12 @@ impl SceneRenderer {
 
     pub fn has_character(&self) -> bool {
         self.character.is_some()
+    }
+
+    pub fn camera_captures_pointer(&self) -> bool {
+        self.character
+            .as_ref()
+            .is_none_or(|character| character.camera().config().look.capture_on_drag)
     }
 
     pub fn zoom(&mut self, step: f32) {
@@ -1213,6 +1235,11 @@ impl SceneRenderer {
         let editor_camera = editor_camera
             .or(shot_camera.as_ref())
             .or(play_camera.as_ref());
+        let hide_first_person_body = editor_camera.is_none();
+        let hidden = self
+            .first_person_body
+            .as_ref()
+            .filter(|_| hide_first_person_body);
         let mut player_camera = self.camera;
         if let Geometry::MeshVisibility(grid) = &scene.geometry {
             player_camera.yaw += grid.orbit_at(elapsed);
@@ -1247,7 +1274,14 @@ impl SceneRenderer {
         let mut movement_trail_draws = false;
         if extent.has_area() {
             if self.authored_indexed.is_some() {
-                return self.frame_authored_indexed(project, extent, view(), elapsed, motion);
+                return self.frame_authored_indexed(
+                    project,
+                    extent,
+                    view(),
+                    elapsed,
+                    motion,
+                    hide_first_person_body,
+                );
             }
             if self.hdr_meshes.is_some() {
                 let camera = view();
@@ -1264,7 +1298,14 @@ impl SceneRenderer {
                         motion,
                     );
                 }
-                return self.frame_entity_hdr(project, extent, camera, elapsed, motion);
+                return self.frame_entity_hdr(
+                    project,
+                    extent,
+                    camera,
+                    elapsed,
+                    motion,
+                    hide_first_person_body,
+                );
             }
             if scene.hdr().is_some() && self.skinning.is_some() {
                 let camera = view();
@@ -1336,7 +1377,7 @@ impl SceneRenderer {
                     decals.begin_skin_frame(runtime);
                 }
                 runtime.with_render_world(|world| -> Result<()> {
-                    for instance in world.instances() {
+                    for instance in camera_body::visible(world.instances(), hidden) {
                         let start = self.vertices.len();
                         let mut motion_visual = instance.visual;
                         let corner_start = if MOTION {
@@ -1617,7 +1658,7 @@ impl SceneRenderer {
             let added = runtime.with_render_world(|world| {
                 self.surfaces.insert_outlines(
                     project,
-                    (runtime, world.instances()),
+                    (runtime, camera_body::visible(world.instances(), hidden)),
                     camera,
                     None,
                     (&mut self.vertices, &mut ranges, outline_start),
@@ -1649,8 +1690,10 @@ impl SceneRenderer {
             self.vertices.len() <= zeph_rhi::MAX_VERTICES,
             "scene exceeds the vertex submission limit"
         );
-        let screen_overlay_start = self.runtime_ui.as_ref().map(|_| self.vertices.len() as u32);
-        let textured_start = if let Some(ui) = &mut self.runtime_ui {
+        let show_ui = self.authored_ui_hidden != Some(true);
+        let overlay = self.runtime_ui.as_mut().filter(|_| show_ui);
+        let screen_overlay_start = overlay.as_ref().map(|_| self.vertices.len() as u32);
+        let textured_start = if let Some(ui) = overlay {
             if extent.has_area() {
                 gameplay_draw::update_hud(
                     ui,
@@ -1662,7 +1705,10 @@ impl SceneRenderer {
                 )?;
             }
             ui.append_overlay(extent, &mut self.vertices)?
-        } else if self.pick_geometry.is_some() || scene.texture_id().is_none() {
+        } else if self.runtime_ui.is_some()
+            || self.pick_geometry.is_some()
+            || scene.texture_id().is_none()
+        {
             self.vertices.len()
         } else {
             0
@@ -1732,15 +1778,16 @@ impl SceneRenderer {
             material_uvs: &self.surfaces.frame.uvs,
             textured_start: textured_start as u32,
             screen_overlay_start,
-            font_blend: scene.uses_shaped_ui_font(),
-            font_effects: self
-                .runtime_ui
-                .as_ref()
-                .is_some_and(RuntimeUi::has_text_effects),
+            font_blend: show_ui && scene.uses_shaped_ui_font(),
+            font_effects: show_ui
+                && self
+                    .runtime_ui
+                    .as_ref()
+                    .is_some_and(RuntimeUi::has_text_effects),
             screen_images: self
                 .runtime_ui
                 .as_ref()
-                .filter(|_| extent.has_area())
+                .filter(|_| show_ui && extent.has_area())
                 .and_then(RuntimeUi::image_draws),
             guide_end: None,
             materials: surface_data.map_or(&self.surfaces.materials, |(materials, _)| materials),

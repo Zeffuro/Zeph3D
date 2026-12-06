@@ -84,6 +84,7 @@ zeph-wasm = { path = "crates/zeph-wasm" }
 debug = 0
 
 [patch.crates-io]
+eframe = { path = "vendor/eframe-0.35.0" }
 egui-wgpu = { path = "vendor/egui-wgpu" }
 smithay-client-toolkit = { path = "vendor/smithay-client-toolkit" }
 smithay-clipboard = { path = "vendor/smithay-clipboard" }

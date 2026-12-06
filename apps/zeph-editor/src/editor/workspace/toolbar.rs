@@ -280,19 +280,22 @@ mod tests {
         };
 
         start(&mut app);
-        assert!(shows(&mut app, "Playing Signal Workshop"));
+        assert!(shows(&mut app, "Editing: Signal Workshop"));
+        assert!(shows(&mut app, "Playing: Signal Workshop"));
         app.editor
             .runtime_ui_command(zeph_ui::menu::Command::Activate)?;
-        assert!(shows(&mut app, "Playing Display and Graphics Exhibit"));
+        assert!(shows(&mut app, "Editing: Signal Workshop"));
+        assert!(shows(&mut app, "Playing: Display and Graphics Exhibit"));
         app.editor.invoke_action(PLAY_PAUSE, None)?;
-        assert!(shows(&mut app, "Paused in Display and Graphics Exhibit"));
+        assert!(shows(&mut app, "Playing: Display and Graphics Exhibit"));
+        assert!(shows(&mut app, "Paused"));
         assert_eq!(app.editor.selected, "title-screen");
         assert_eq!(app.editor.open_scene_tabs(), tabs);
 
         app.editor.invoke_action(PLAY_STOP, None)?;
-        assert!(!shows(&mut app, "Paused in Display and Graphics Exhibit"));
+        assert!(!shows(&mut app, "Playing: Display and Graphics Exhibit"));
         start(&mut app);
-        assert!(shows(&mut app, "Playing Signal Workshop"));
+        assert!(shows(&mut app, "Playing: Signal Workshop"));
         Ok(())
     }
 

@@ -23,7 +23,7 @@ pub fn check_syntax(source: &str) -> mlua::Result<()> {
             };
             let message = match message.split_once(": ") {
                 Some((line, detail)) if line.parse::<usize>().is_ok() => {
-                    format!("Line {line} · {detail}")
+                    format!("Line {line}: {detail}")
                 }
                 _ => message,
             };

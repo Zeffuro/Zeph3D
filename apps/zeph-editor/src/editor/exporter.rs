@@ -11,12 +11,14 @@ use self::{
     view::Form,
 };
 
+mod batch;
 mod job;
 mod player;
 mod presets;
 mod readiness;
 mod view;
 
+pub(super) use batch::BatchRequest;
 pub(super) use presets::{Edit as PresetEdit, Preset, validate_name as validate_preset_name};
 pub(super) use readiness::Target;
 
@@ -51,6 +53,10 @@ pub(super) struct Request {
     pub nvidia: ExportPolicy,
     #[serde(default)]
     pub target: Target,
+    #[serde(default)]
+    pub player_blake3: Option<String>,
+    #[serde(default)]
+    pub resume: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -74,11 +80,13 @@ pub(super) struct LaunchRequest {
 
 pub(super) enum Action {
     Start(Request),
+    StartBatch(BatchRequest),
     EditPreset(PresetEdit),
     Cancel,
     #[cfg(windows)]
     BrowseOutput,
     OpenPackageFolder,
+    OpenOutput(PathBuf),
     OpenBranding,
     Launch(LaunchRequest),
     StopPlayer,
@@ -92,6 +100,10 @@ struct Snapshot {
     nvidia: ExportPolicy,
     #[serde(skip_serializing_if = "Target::is_current")]
     target: Target,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    player_blake3: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    resume: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -125,6 +137,8 @@ pub(super) struct Inspection {
     package: Option<Package>,
     player: Option<PlayerInspection>,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch: Option<batch::Inspection>,
 }
 
 #[derive(Default)]
@@ -134,6 +148,7 @@ pub(super) struct Exporter {
     package: Option<Package>,
     player: Player,
     error: Option<String>,
+    batch: Option<batch::Batch>,
     form: Form,
     pub source_backend: PlayBackend,
     pub source_preset: zeph_render::settings::GraphicsPreset,
@@ -151,6 +166,7 @@ impl Exporter {
             package: self.package.clone(),
             player: self.player.inspect().cloned(),
             error: self.error.clone(),
+            batch: self.batch.as_ref().map(batch::Batch::inspect),
         }
     }
 
@@ -167,15 +183,20 @@ impl Exporter {
     ) -> Result<()> {
         self.poll();
         ensure!(!self.is_busy(), "An export job is already running");
-        request.target.validate()?;
+        request
+            .target
+            .validate_delivery(request.player_blake3.as_deref())?;
         let snapshot = Snapshot {
             source,
             revision,
             mode: request.mode,
             nvidia: request.nvidia,
             target: request.target,
+            player_blake3: request.player_blake3,
+            resume: request.resume,
         };
-        self.job = Some(Job::start(snapshot, manifest, request.player)?);
+        self.job = Some(Job::start(snapshot, manifest.into(), request.player)?);
+        self.batch = None;
         self.form.clear_readiness();
         self.result = None;
         self.error = None;
@@ -188,13 +209,27 @@ impl Exporter {
             let result = self.job.take().expect("finished export job").finish();
             if let Some(receipt) = &result.receipt
                 && receipt.output.is_some()
+                && (self.batch.is_none()
+                    || receipt.evidence.target.local()
+                    || self
+                        .package
+                        .as_ref()
+                        .is_none_or(|package| !package.receipt.evidence.target.local()))
             {
                 self.package = Some(Package {
                     snapshot: result.snapshot.clone(),
                     receipt: receipt.clone(),
                 });
             }
+            if let Some(batch) = &mut self.batch {
+                if matches!(result.status, Status::Cancelled) {
+                    batch.pending.clear();
+                }
+                batch.outcomes.push(result.clone());
+            }
+            self.form.clear_readiness();
             self.result = Some(result);
+            self.start_next_target();
         }
     }
 
@@ -220,6 +255,10 @@ impl Exporter {
 
     pub fn launch(&mut self, request: LaunchRequest) -> Result<()> {
         let receipt = self.package.as_ref().map(|package| &package.receipt);
+        ensure!(
+            receipt.is_none_or(|receipt| receipt.evidence.target.local()),
+            "This package requires a native runner"
+        );
         self.player.launch(receipt, request)?;
         self.error = None;
         Ok(())

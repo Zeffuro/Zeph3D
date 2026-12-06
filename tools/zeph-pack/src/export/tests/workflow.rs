@@ -1,5 +1,200 @@
 use super::*;
 
+#[test]
+fn export_receipt_resume_matches_inputs_and_checks_every_packaged_file() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let run = |delivery| {
+        execute_delivery(
+            Request {
+                project_root: &fixture.project,
+                manifest: PROJECT.as_bytes(),
+                player: &fixture.player,
+                mode: fixture.export(false),
+            },
+            NvidiaExport::default(),
+            delivery,
+            |_| Ok(()),
+        )
+    };
+    let first = run(Delivery::default())?;
+    let saved = fs::read(fixture.output.join(".zeph-export-receipt.json"))?;
+    let reused = run(Delivery {
+        resume: true,
+        ..Delivery::default()
+    })?;
+    assert!(reused.evidence.resumed);
+    assert_eq!(first.evidence.content, reused.evidence.content);
+    let changed = run(Delivery {
+        profile: Some("checked"),
+        resume: true,
+        ..Delivery::default()
+    })
+    .unwrap_err();
+    assert!(format!("{changed:#}").contains("different inputs, profile or validation"));
+    assert_eq!(
+        fs::read(fixture.output.join(".zeph-export-receipt.json"))?,
+        saved
+    );
+    fs::write(fixture.output.join("Font Notices.txt"), b"modified notice")?;
+    let changed = run(Delivery {
+        resume: true,
+        ..Delivery::default()
+    })
+    .unwrap_err();
+    assert!(format!("{changed:#}").contains("changed since export"));
+    assert_eq!(
+        fs::read(fixture.output.join("Font Notices.txt"))?,
+        b"modified notice"
+    );
+    Ok(())
+}
+
+#[test]
+fn export_receipt_resume_refuses_a_rehashed_replacement_local_player() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let run = |resume| {
+        execute_delivery(
+            Request {
+                project_root: &fixture.project,
+                manifest: PROJECT.as_bytes(),
+                player: &fixture.player,
+                mode: fixture.export(false),
+            },
+            NvidiaExport::default(),
+            Delivery {
+                resume,
+                ..Delivery::default()
+            },
+            |_| Ok(()),
+        )
+    };
+    let original = run(false)?;
+    let replacement = b"replacement player";
+    replace_receipt_player(&fixture.output, Target::CurrentHost, replacement)?;
+    let error = run(true).unwrap_err().to_string();
+    assert!(
+        error.contains("does not match the expected bundle"),
+        "{error}"
+    );
+    assert_eq!(fs::read(original.player.unwrap())?, replacement);
+    Ok(())
+}
+
+#[test]
+fn native_runner_resume_refuses_a_rehashed_replacement_cross_target_player() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let target = if cfg!(windows) {
+        Target::Linux
+    } else {
+        Target::Windows
+    };
+    let expected = file_hash(File::open(&fixture.player)?)?;
+    let run = |resume| {
+        execute_delivery(
+            Request {
+                project_root: &fixture.project,
+                manifest: PROJECT.as_bytes(),
+                player: &fixture.player,
+                mode: fixture.export(false),
+            },
+            NvidiaExport::default(),
+            Delivery {
+                target,
+                expected_player_hash: Some(&expected),
+                profile: None,
+                resume,
+            },
+            |_| Ok(()),
+        )
+    };
+    let original = run(false)?;
+    assert_eq!(
+        original.evidence.validation,
+        Validation::RequiresNativeRunner
+    );
+    assert!(run(true)?.evidence.resumed);
+    replace_receipt_player(&fixture.output, target, b"replacement player")?;
+    let error = run(true).unwrap_err().to_string();
+    assert!(
+        error.contains("does not match the verified cross-target artifact"),
+        "{error}"
+    );
+    Ok(())
+}
+
+fn replace_receipt_player(output: &Path, target: Target, replacement: &[u8]) -> Result<()> {
+    let path = output.join(PACKAGE_RECEIPT);
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let replacement_hash = blake3::hash(replacement).to_hex().to_string();
+    record["player_blake3"] = replacement_hash.clone().into();
+    let entry = record["content"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["path"] == target.player_name())
+        .unwrap();
+    entry["blake3"] = replacement_hash.into();
+    entry["bytes"] = replacement.len().into();
+    fs::write(output.join(target.player_name()), replacement)?;
+    fs::write(path, serde_json::to_vec_pretty(&record)?)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn local_export_resume_requires_executable_packaged_player() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (profile, verify) in [("standalone", false), ("checked", true)] {
+        let fixture = Fixture::new()?;
+        fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+        fs::write(
+            &fixture.player,
+            b"#!/bin/sh\n[ \"$1\" = --check-project ]\n",
+        )?;
+        let run = |resume| {
+            execute_delivery(
+                Request {
+                    project_root: &fixture.project,
+                    manifest: PROJECT.as_bytes(),
+                    player: &fixture.player,
+                    mode: fixture.export(verify),
+                },
+                NvidiaExport::default(),
+                Delivery {
+                    profile: Some(profile),
+                    resume,
+                    ..Delivery::default()
+                },
+                |_| Ok(()),
+            )
+        };
+        let original = run(false)?;
+        assert_eq!(original.checked_player, verify);
+        let player = original.player.as_ref().unwrap();
+        let permissions = fs::metadata(player)?.permissions();
+        let mut without_execute = permissions.clone();
+        without_execute.set_mode(permissions.mode() & !0o111);
+        fs::set_permissions(player, without_execute)?;
+        let error = run(true).unwrap_err().to_string();
+        assert!(
+            error.contains("is no longer executable"),
+            "{profile}: {error}"
+        );
+        assert!(error.contains("Restore its execute permissions"), "{error}");
+
+        fs::set_permissions(player, permissions)?;
+        let reused = run(true)?;
+        assert_eq!(reused.checked_player, verify);
+        assert!(reused.evidence.resumed);
+        assert_eq!(original.evidence.content, reused.evidence.content);
+    }
+    Ok(())
+}
+
 impl Fixture {
     fn run(
         &self,
@@ -70,7 +265,10 @@ fn unavailable_nvidia_export_never_replaces_a_working_package() -> Result<()> {
             .to_string()
             .contains("Required NVIDIA runtime is unavailable")
     );
-    assert_eq!(fs::read(fixture.output.join(player_name()))?, saved_player);
+    assert_eq!(
+        fs::read(fixture.output.join(Target::CurrentHost.player_name()))?,
+        saved_player
+    );
     assert_eq!(fs::read(fixture.output.join(MANIFEST))?, saved_manifest);
     Ok(())
 }

@@ -53,6 +53,10 @@ pub(super) struct Values {
     pub viewport_resolution: ResolutionMode,
     pub construction_grid: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_scene_rmb_cursor: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub save_before_play: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lightweight_preview: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_indexed_drag: Option<bool>,
@@ -87,6 +91,8 @@ impl Default for Values {
             viewport_anti_aliasing: "off".to_owned(),
             viewport_resolution: ResolutionMode::default(),
             construction_grid: true,
+            hide_scene_rmb_cursor: false,
+            save_before_play: false,
             lightweight_preview: false,
             fast_indexed_drag: None,
             hide_asset_drop_preview: false,

@@ -18,6 +18,37 @@ pub(super) fn visibility_status(hidden: bool, inherited: bool) -> Option<&'stati
     }
 }
 
+pub(super) fn menu_controls(
+    ui: &mut egui::Ui,
+    mut state: EntityEditorState,
+    focus_first: bool,
+) -> Option<EntityEditorState> {
+    let visibility = if state.hidden {
+        "Show in Scene"
+    } else {
+        "Hide in Scene"
+    };
+    let lock = if state.locked {
+        "Unlock selection"
+    } else {
+        "Lock selection"
+    };
+    let visibility = ui.button(visibility);
+    if focus_first {
+        visibility.request_focus();
+    }
+    let visibility_clicked = visibility.clicked();
+    let lock_clicked = ui.button(lock).clicked();
+    if visibility_clicked || lock_clicked {
+        state.hidden ^= visibility_clicked;
+        state.locked ^= lock_clicked;
+        ui.close();
+        Some(state)
+    } else {
+        None
+    }
+}
+
 pub(super) fn row_controls(
     ui: &mut egui::Ui,
     height: f32,

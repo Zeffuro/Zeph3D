@@ -317,6 +317,63 @@ fn script_icon_position(shapes: &[egui::epaint::ClippedShape], pencil: bool) -> 
 }
 
 #[test]
+fn component_actions_stack_at_narrow_inspector_widths() {
+    fn caption<'a>(shape: &'a egui::Shape, label: &str) -> Option<&'a egui::epaint::TextShape> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| caption(shape, label)),
+            _ => None,
+        }
+    }
+
+    let scene = scene();
+    for (width, stacked, action_lines) in [
+        (96.0, true, 2),
+        (200.0, true, 1),
+        (260.0, false, 1),
+        (400.0, false, 1),
+    ] {
+        let context = egui::Context::default();
+        let mut editor = EntityEditor::default();
+        editor.refresh("workshop", Some(&scene), Some("tip"));
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 420.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                editor.inspector_header(ui, "workshop", &scene, InspectorMode::Idle, true, None);
+            },
+        );
+        let bounds = |label, lines| {
+            let (text, clip) = output
+                .shapes
+                .iter()
+                .find_map(|shape| caption(&shape.shape, label).map(|text| (text, shape.clip_rect)))
+                .unwrap_or_else(|| panic!("Missing {label} at {width} points"));
+            let bounds = text.visual_bounding_rect();
+            assert_eq!(text.galley.rows.len(), lines, "{label} at {width} points");
+            assert!(clip.expand(1.0).contains_rect(bounds), "{label} is clipped");
+            bounds
+        };
+        let add = bounds("Add Component", action_lines);
+        let remove = bounds("Remove Component", action_lines);
+        if action_lines == 1 {
+            let search = bounds("Search properties", 1);
+            assert!(add.top() >= search.top() - 2.0 && add.top() <= search.top() + 30.0);
+        }
+        if stacked {
+            assert!((remove.left() - add.left()).abs() <= 2.0 && remove.top() > add.bottom());
+        } else {
+            assert!(remove.left() > add.right() && (remove.top() - add.top()).abs() <= 2.0);
+        }
+    }
+}
+
+#[test]
 fn add_component_picker_blocks_a_second_active_script_driver() -> anyhow::Result<()> {
     let mut scene = scene();
     scene.entities[0]

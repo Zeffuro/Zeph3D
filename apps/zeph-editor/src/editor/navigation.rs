@@ -139,9 +139,9 @@ impl Capture {
         speed: f32,
     ) -> (Option<CameraCommand>, bool) {
         let (delta, held) = pointer_motion(
-            input,
+            &input.events[first_motion..],
             self.kind.button(),
-            first_motion,
+            input.pointer.button_down(self.kind.button()),
             self.grab.is_some(),
             &mut self.last,
         );
@@ -507,8 +507,15 @@ impl Editor {
                     ));
                     ui.ctx().request_repaint();
                 }
+                let cursor = if capture.kind == Gesture::Fly
+                    && self.extensions.current().hide_scene_rmb_cursor
+                {
+                    egui::CursorIcon::None
+                } else {
+                    egui::CursorIcon::Grabbing
+                };
                 self.navigation.capture = Some(capture);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                ui.ctx().set_cursor_icon(cursor);
             }
             return Ok(true);
         }

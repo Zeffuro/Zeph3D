@@ -2,8 +2,8 @@ use std::path::Path;
 
 use anyhow::Result;
 use eframe::egui;
-use zeph_render::editing::{EditCommand, EditSession};
-use zeph_ui::WidgetId;
+use zeph_render::editing::{EditCommand, EditSession, RuntimeUiEdit};
+use zeph_ui::{Layer, WidgetId};
 
 use super::super::{WidgetSelection, document_for_scene};
 use crate::editor::{Document, Editor};
@@ -354,13 +354,39 @@ fn linked_runtime_ui_panel_reuses_another_scene_document() -> Result<()> {
     let state = panel.editor.inspect_ui_authoring()?;
     assert_eq!(state["document_id"], "ui/title-screen");
     assert_eq!(state["startup_page"], "pause");
+    let shared = panel.position("Shared document");
+    let startup = panel.position("Document startup page");
+    let local = panel.position("This scene");
+    let scene_startup = panel.position("This scene starts on");
+    assert!(shared.y < startup.y && startup.y < local.y && local.y < scene_startup.y);
+    assert!(
+        panel
+            .find_position("Document edits apply to 2 scenes.")
+            .is_some()
+    );
 
     panel.click("Document default (Pause)");
     panel.click("HUD");
     let state = panel.editor.inspect_ui_authoring()?;
     assert_eq!(state["startup_page"], "hud");
     assert_eq!(state["document"]["startup_layer"], "pause");
+    let (id, _) = document_for_scene(&panel.editor.session, "linked-title").unwrap();
+    panel.editor.apply_ui_panel_edit(
+        id.clone(),
+        RuntimeUiEdit::AddPage {
+            page: Layer::named("entry")?,
+        },
+    )?;
+    panel.click("Pause");
+    panel.click("entry");
+    let state = panel.editor.inspect_ui_authoring()?;
+    assert_eq!(state["document"]["startup_layer"], "entry");
+    assert_eq!(state["startup_page"], "hud");
     panel.editor.activate_scene_tab("title-screen".into())?;
+    assert_eq!(
+        panel.editor.inspect_ui_authoring()?["startup_page"],
+        "entry"
+    );
     let (id, _) = document_for_scene(&panel.editor.session, "title-screen").unwrap();
     panel.editor.select_ui_widget(Some(WidgetSelection {
         document: id.clone(),
@@ -370,6 +396,8 @@ fn linked_runtime_ui_panel_reuses_another_scene_document() -> Result<()> {
     let state = panel.editor.inspect_ui_authoring()?;
     assert_eq!(state["preview"]["settings"]["layer"], "hud");
     assert!(state["selection"].is_null());
+    panel.undo()?;
+    panel.undo()?;
     panel.undo()?;
     assert_eq!(
         panel.editor.inspect_ui_authoring()?["startup_page"],
@@ -454,6 +482,52 @@ fn runtime_ui_widget_applies_text_on_enter_and_blur_with_one_undo_each() -> Resu
 
     panel.undo()?;
     assert_eq!(panel.saved().text, "Options");
+    panel.undo()?;
+    assert_eq!(panel.saved().text, "Settings");
+    assert!(!panel.editor.session.can_undo());
+    Ok(())
+}
+
+#[test]
+fn runtime_ui_widget_applies_accessible_caption_as_one_edit() -> Result<()> {
+    use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+
+    let mut panel = WidgetPanel::new(5)?;
+    panel.context.enable_accesskit();
+    panel.click("Settings");
+    let id = panel.context.memory(|memory| memory.focused()).unwrap();
+    let target_node = id.accesskit_id();
+    let revision = panel.editor.session.revision();
+    let output = panel.draw(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::SetValue,
+        target_tree: TreeId::ROOT,
+        target_node,
+        data: Some(ActionData::Value("Options\r\nand controls".into())),
+    })]);
+
+    assert_eq!(panel.saved().text, "Settings");
+    assert_eq!(
+        panel.editor.ui_preview_text(),
+        Some((5, "Options and controls"))
+    );
+    assert_eq!(panel.editor.session.revision(), revision);
+    assert!(
+        output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(id, node)| {
+                *id == target_node
+                    && node.supports_action(Action::SetValue)
+                    && node.value() == Some("Options and controls")
+            })
+    );
+
+    panel.press(egui::Key::Enter);
+    assert_eq!(panel.saved().text, "Options and controls");
+    assert_eq!(panel.editor.session.revision(), revision + 1);
     panel.undo()?;
     assert_eq!(panel.saved().text, "Settings");
     assert!(!panel.editor.session.can_undo());

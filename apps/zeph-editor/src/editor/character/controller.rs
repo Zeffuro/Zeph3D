@@ -2,13 +2,13 @@ use std::ops::RangeInclusive;
 
 use eframe::egui;
 use zeph_render::{
-    CharacterFacing, CharacterJumpSource, CharacterSettings, MovementBasis,
-    components::MotorShape3d, editing::EditCommand,
+    CameraPerspective, CharacterFacing, CharacterJumpSource, CharacterSettings, MovementBasis,
+    components::MotorShape3d,
 };
 
 use super::{
-    Editor, actor_root_picker, camera_rig_fields, capsule_fit, foot_placement, locomotion,
-    model_facing, movement_basis_name, scene_entities,
+    Editor, actor_root_picker, capsule_fit, foot_placement, locomotion, model_facing,
+    movement_basis_name, rig, scene_entities,
 };
 use crate::editor::workbench_inspector::{property_row, property_section};
 
@@ -26,9 +26,26 @@ impl Editor {
             "actor root",
             "input map",
             "movement basis",
-            "camera",
-            "auto orbit speed",
+            "gameplay camera",
+            "camera pivot",
+            "perspective",
+            "eye height offset",
+            "look sensitivity",
+            "minimum pitch (rad)",
+            "maximum pitch (rad)",
+            "starting pitch (rad)",
+            "starting yaw (rad)",
+            "capture pointer",
+            "hide body in first person",
+            "distance",
+            "shoulder offset",
+            "follow damping",
+            "avoid obstacles",
             "obstruction response",
+            "collision radius",
+            "return damping",
+            "auto orbit speed",
+            "obstruction mask",
             "forward",
             "facing",
             "visual yaw",
@@ -77,6 +94,11 @@ impl Editor {
                         actor_root_picker(ui, scene, &mut config);
                         movement_basis(ui, &mut config);
                         facing(ui, &mut config);
+                        property_row(ui, "Actor forward", |ui, label| {
+                            ui.label("Local -Z").labelled_by(label).on_hover_text(
+                                "The actor's authored rotation aims its forward axis. Adjust Visual Yaw on the model to align imported artwork.",
+                            );
+                        });
                         turn_model = model_facing::show(ui, &self.selected, scene, &config.actor);
                         motor_fields(ui, &mut config);
                     });
@@ -84,13 +106,22 @@ impl Editor {
                         fit_visual = capsule_fit::choose_visual(ui, scene, &config.actor);
                     }
                     Self::input_map_link(ui);
-                    property_section(ui, "Orbit Camera", false, searching, |ui| {
-                        camera_rig_fields(
+                    property_section(ui, "Gameplay Camera", false, searching, |ui| {
+                        rig::pivot_picker(ui, scene, &config.actor, &mut config.camera_pivot);
+                        rig::camera_fields(
                             ui,
                             &mut config.camera,
                             self.session.project(),
                             &mut config.collision.camera,
                         );
+                        if config.camera.look.perspective == CameraPerspective::FirstPerson {
+                            rig::first_person_body_picker(
+                                ui,
+                                scene,
+                                &config.actor,
+                                &mut config.first_person_body,
+                            );
+                        }
                     });
                     property_section(ui, "Terrain Movement", false, searching, |ui| {
                         ui.push_id(self.session.revision(), |ui| {
@@ -116,6 +147,7 @@ impl Editor {
                                             ui,
                                             scene,
                                             self.session.project(),
+                                            self.locomotion_draft_id(&config.actor),
                                             self.session.revision(),
                                             &mut config,
                                         );
@@ -161,10 +193,7 @@ impl Editor {
         if editable && &config != current {
             let next_actor = (config.actor != current.actor).then(|| config.actor.clone());
             let revision = self.session.revision();
-            self.execute(EditCommand::SetCharacter {
-                scene: self.selected.clone(),
-                character: Some(Box::new(config)),
-            });
+            self.apply_character_settings(ui.ctx(), config);
             if let Some(actor) = next_actor
                 && self.session.revision() != revision
             {

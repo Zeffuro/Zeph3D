@@ -15,6 +15,7 @@ ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+ttf-parser = "0.25.1"
 
 [[bench]]
 name = "skin"

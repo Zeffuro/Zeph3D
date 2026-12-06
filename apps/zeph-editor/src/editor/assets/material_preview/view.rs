@@ -262,7 +262,7 @@ impl MeshPreview {
         });
         if self.default_sections != 0 {
             ui.weak(format!(
-                "Default material · {}",
+                "Default material ({})",
                 section_count(self.default_sections)
             ));
         }
@@ -290,7 +290,7 @@ fn section_count(count: usize) -> String {
 fn material_name(material: &Material, slot: usize) -> String {
     let slot = slot + 1;
     match material.definition.name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() => format!("{slot} · {name}"),
+        Some(name) if !name.is_empty() => format!("{slot}. {name}"),
         _ => format!("Material {slot}"),
     }
 }

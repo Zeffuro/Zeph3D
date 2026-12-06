@@ -4,6 +4,51 @@ use super::*;
 use crate::EntityVisual;
 
 #[test]
+fn box_trigger_actor_scope_preserves_legacy_component_records() -> Result<()> {
+    let legacy = json!([{
+        "type": BOX_TRIGGER_3D_ID,
+        "version": 1,
+        "required": false,
+        "fields": {"connections": [], "membership": ["layer/goal"]}
+    }]);
+    let mut components: ComponentSet = serde_json::from_value(legacy.clone())?;
+    let mut trigger = components.box_trigger_3d().unwrap().clone();
+    assert!(!trigger.scene_character_only);
+    components.set_box_trigger_3d(&trigger)?;
+    assert_eq!(serde_json::to_value(&components)?, legacy);
+
+    trigger.membership = Some(Vec::new());
+    components.set_box_trigger_3d(&trigger)?;
+    let edited = serde_json::to_value(&components)?;
+    assert_eq!(edited[0]["version"], 1);
+    assert_eq!(edited[0]["required"], false);
+    assert_eq!(edited[0]["fields"], json!({"membership": []}));
+
+    trigger.scene_character_only = true;
+    components.set_box_trigger_3d(&trigger)?;
+    let scoped = serde_json::to_value(&components)?;
+    assert_eq!(scoped[0]["version"], 2);
+    assert_eq!(scoped[0]["required"], false);
+    assert_eq!(
+        scoped[0]["fields"],
+        json!({"membership": [], "scene_character_only": true})
+    );
+    let mut invalid = scoped.clone();
+    invalid[0]["version"] = json!(1);
+    assert!(serde_json::from_value::<ComponentSet>(invalid).is_err());
+    let mut reopened: ComponentSet = serde_json::from_value(scoped)?;
+    assert_eq!(reopened.box_trigger_3d(), Some(&trigger));
+
+    trigger.scene_character_only = false;
+    reopened.set_box_trigger_3d(&trigger)?;
+    let cleared = serde_json::to_value(&reopened)?;
+    assert_eq!(cleared[0]["version"], 2);
+    assert_eq!(cleared[0]["fields"], edited[0]["fields"]);
+    assert_eq!(reopened.box_trigger_3d(), Some(&trigger));
+    Ok(())
+}
+
+#[test]
 fn character_motor_box_fields_edit_atomically_and_preserve_the_capsule_profile() -> Result<()> {
     use crate::editing::{EditCommand, EditSession, PropertyPatch};
 

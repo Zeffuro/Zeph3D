@@ -30,12 +30,13 @@ The box uses the entity’s scale as its half extents. To make a crate with an o
 
 ## Make a finish marker
 
-- In a [2D (XY) scene](editor.md#start-a-2d-scene) with a moving actor, place a separate goal entity, add **Box Collider 2D** or **Circle Collider 2D**, and enable **Sensor**.
-- In a [3D scene with a Character Controller](editor.md#compose-a-controllable-character), place a root cube where the character can reach it.
+Choose **Add → Gameplay → Goal / Finish** in a [2D (XY) scene with a moving actor](editor.md#start-a-2d-scene) or a [3D scene with a Character Controller](editor.md#compose-a-controllable-character). Set the marker position and review the preview before choosing **Add Goal**. The setup shows the marker, trigger, goal state, HUD binding and Restart options. With no HUD, it creates a status label and a Pause page with Restart. With an existing HUD, choose an available label if you want to show the goal state and use **Add Restart to Pause** if you need a Restart button. The whole setup is one Undo step.
 
-Select the goal and choose **Make Finish Marker** in the Inspector. In Play, move to the marker and watch the HUD update. A 2D goal responds to any moving 2D body entering its sensor. **Pause → Restart** returns the actor to its starting point and rearms the finish.
+A new 2D marker comes with a box sensor that responds to a moving 2D body entering it. A 3D marker gets a **Box Trigger 3D**. In **Trigger events**, its **Actor scope** starts at **Scene Character Controller only** and follows the scene's current controller. In Play, move to the marker to update the goal state. When Restart is available, **Pause → Restart** returns the actor to its starting point and rearms the finish.
 
-Edit the connection in **Trigger events**, its value in **Scene Settings → Gameplay variables**, and the HUD in **UI Design**. If the scene already has runtime UI, add the trigger and bind it to the existing HUD using the steps below.
+To use a suitable entity you already placed, select it and choose **Set up as goal…** in the Inspector. Select the marker in the Hierarchy to edit its transform, appearance and **Trigger events**. Edit the initial goal text in **Scene Settings → Gameplay variables** and its label or Restart button in **UI Design**.
+
+Existing goals made with **Make Finish Marker** still work. If an older 3D goal uses a scene Character Trigger, find it under **Scene Settings → Character → World colliders**. Select the marker to edit the connection in **Trigger events**.
 
 ## Make a 2D goal with a sensor
 
@@ -70,7 +71,7 @@ The editor's `inspect_play_frame` and the player's input replay report the chara
 
 ### Connect a trigger to a HUD label
 
-To make a 3D trigger, select an existing Hierarchy entity and choose **Add Component → Box Trigger 3D**. Its transform sets the box placement and half extents. **Trigger events → Membership** lets you choose named layers. A scene Character Controller detects it through its **Trigger mask**. A Character Motor 3D detects Enter and Exit on every selected layer. The scene Character Controller also supports **On interact**.
+To make a 3D trigger, select an existing Hierarchy entity and choose **Add Component → Box Trigger 3D**. Its transform sets the box placement and half extents. **Trigger events → Membership** lets you choose named layers. A scene Character Controller detects it through its **Trigger mask** and supports **On interact**. A Character Motor 3D detects Enter and Exit on every selected layer when the trigger's **Actor scope** admits it.
 
 1. Define a variable under **Scene Settings → Gameplay variables**. Bind a [HUD label](runtime-ui.md#bind-a-hud-label-to-gameplay) to it.
 2. Select the trigger entity in the Hierarchy and in **Inspector → Trigger events** choose **Add connection**.

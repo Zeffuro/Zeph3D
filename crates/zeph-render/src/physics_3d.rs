@@ -173,8 +173,8 @@ impl StandalonePhysics3d {
                 let id = *by_name
                     .get(entity.id.as_str())
                     .with_context(|| format!("missing runtime entity {:?}", entity.id))?;
-                if entity.components.box_trigger_3d().is_some() {
-                    trigger_areas.insert(body, &entity.id, id);
+                if let Some(trigger) = entity.components.box_trigger_3d() {
+                    trigger_areas.insert(body, &entity.id, id, trigger.scene_character_only);
                 }
                 if script_rays {
                     script_ray_bindings.insert(body, id);

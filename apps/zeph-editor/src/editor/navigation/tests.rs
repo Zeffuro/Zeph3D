@@ -64,7 +64,7 @@ fn frame_with_modifiers(
     time: f64,
     focused: bool,
     modifiers: egui::Modifiers,
-) -> Result<(bool, Vec<egui::ViewportCommand>)> {
+) -> Result<(bool, Vec<egui::ViewportCommand>, egui::CursorIcon)> {
     let mut consumed = Ok(false);
     let mut output = ctx.run_ui(
         egui::RawInput {
@@ -93,7 +93,7 @@ fn frame_with_modifiers(
             .expect("test viewport")
             .commands,
     );
-    Ok((consumed?, commands))
+    Ok((consumed?, commands, output.platform_output.cursor_icon))
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn navigation_applies_coalesced_drags_and_samples_the_release_position() -> Resu
                 pointer(kind, OUTSIDE, false),
                 Event::PointerMoved(egui::pos2(800.0, 450.0)),
             ]);
-            let (consumed, commands) =
+            let (consumed, commands, _) =
                 frame_with_modifiers(&mut editor, &ctx, input, 0.02, true, egui::Modifiers::NONE)?;
             assert!(consumed);
             let grabs: Vec<_> = commands
@@ -191,7 +191,7 @@ fn fly_releases_on_focus_loss_and_escape_without_reacquiring_a_held_button() -> 
         assert!(editor.navigation.capturing());
         let mut cancel = vec![Event::PointerMoved(OUTSIDE)];
         cancel.extend(cancellation);
-        let (consumed, commands) = frame_with_modifiers(
+        let (consumed, commands, _) = frame_with_modifiers(
             &mut editor,
             &ctx,
             cancel,
@@ -225,7 +225,7 @@ fn navigation_prefers_relative_motion_during_native_grab_and_stops_at_release() 
     let mut actual = editor()?;
     let ctx = egui::Context::default();
     frame(&mut actual, &ctx, vec![], 0.0, true)?;
-    let (_, commands) = frame_with_modifiers(
+    let (_, commands, cursor) = frame_with_modifiers(
         &mut actual,
         &ctx,
         vec![pointer(Gesture::Fly, START, true)],
@@ -239,8 +239,9 @@ fn navigation_prefers_relative_motion_during_native_grab_and_stops_at_release() 
         CursorGrab::Confined
     };
     assert!(commands.contains(&ViewportCommand::CursorGrab(expected_grab)));
+    assert_eq!(cursor, egui::CursorIcon::Grabbing);
 
-    let (consumed, commands) = frame_with_modifiers(
+    let (consumed, commands, _) = frame_with_modifiers(
         &mut actual,
         &ctx,
         vec![
@@ -264,6 +265,39 @@ fn navigation_prefers_relative_motion_during_native_grab_and_stops_at_release() 
         movement: [0.0; 3],
     })?;
     assert_eq!(actual.camera_state(), expected.camera_state());
+    Ok(())
+}
+
+#[test]
+fn navigation_hides_the_scene_right_drag_cursor_until_release_when_enabled() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join(".zeph-editor-preferences.json"),
+        br#"{"version":1,"hide_scene_rmb_cursor":true}"#,
+    )?;
+    let mut editor = Editor::from_session(EditSession::read_manifest(MANIFEST)?, root.path(), None);
+    let ctx = egui::Context::default();
+    frame(&mut editor, &ctx, vec![], 0.0, true)?;
+    let run = |editor: &mut Editor, pressed, time| {
+        frame_with_modifiers(
+            editor,
+            &ctx,
+            vec![pointer(Gesture::Fly, START, pressed)],
+            time,
+            true,
+            egui::Modifiers::NONE,
+        )
+    };
+    let (_, _, cursor) = run(&mut editor, true, 0.01)?;
+    assert_eq!(cursor, egui::CursorIcon::None);
+    assert!(editor.navigation.capturing());
+    let (_, commands, cursor) = run(&mut editor, false, 0.02)?;
+    assert_ne!(cursor, egui::CursorIcon::None);
+    assert!(!editor.navigation.capturing());
+    assert!(commands.contains(&egui::ViewportCommand::CursorGrab(
+        egui::viewport::CursorGrab::None
+    )));
+    assert!(!editor.session.is_dirty());
     Ok(())
 }
 

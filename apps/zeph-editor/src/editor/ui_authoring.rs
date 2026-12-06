@@ -21,12 +21,17 @@ mod canvas;
 mod canvas_view;
 mod design_scroll;
 mod design_toolbar;
+mod document_settings;
 mod gameplay_binding;
 mod hierarchy;
-pub(super) use hierarchy::{Widgets as HierarchyWidgets, for_scene as hierarchy_widgets};
+pub(super) use hierarchy::{
+    HierarchyReveal, Widgets as HierarchyWidgets,
+    for_authoring_scene as authored_hierarchy_widgets, for_live_scene as live_hierarchy_widgets,
+};
 mod image;
 mod inspector;
 mod item_list;
+mod navigation;
 pub(super) use inspector::widget_kind;
 mod pages;
 mod panel;
@@ -58,7 +63,7 @@ pub(super) struct WidgetSelection {
     pub widget: WidgetId,
 }
 
-fn next_widget_id(document: &Document) -> Option<WidgetId> {
+pub(super) fn next_widget_id(document: &Document) -> Option<WidgetId> {
     if document.nodes.len() >= zeph_ui::MAX_NODES {
         return None;
     }
@@ -68,6 +73,7 @@ fn next_widget_id(document: &Document) -> Option<WidgetId> {
 #[derive(Default)]
 pub(super) struct Authoring {
     selection: Option<WidgetSelection>,
+    document_focus: Option<hierarchy::DocumentFocus>,
     settings: Option<PreviewSettings>,
     initial_section_states: bool,
     focus_guides: bool,
@@ -77,6 +83,8 @@ pub(super) struct Authoring {
     scroll_release_pending: bool,
     draft: Option<Draft>,
     show_widget_properties: bool,
+    reveal_hierarchy_page: Option<HierarchyReveal>,
+    reveal_document_section: Option<document_settings::DocumentSection>,
     property_filter: String,
     focus_text: bool,
     inspect_document: bool,
@@ -320,10 +328,22 @@ impl Editor {
             );
             self.ui_authoring
                 .retain_page_selection(document, settings.layer);
+            if self
+                .ui_authoring
+                .settings
+                .is_none_or(|current| current.layer != settings.layer)
+            {
+                self.ui_authoring.reveal_hierarchy_page = Some(HierarchyReveal::Unfiltered);
+            }
         }
         self.ui_authoring.inspect_document = settings.is_some();
         if settings.is_none() {
             self.ui_authoring.creation = None;
+        }
+        if self.ui_authoring.settings.map(|current| current.layer)
+            != settings.map(|current| current.layer)
+        {
+            self.ui_authoring.document_focus = None;
         }
         self.change_ui_preview(settings);
         Ok(())
@@ -438,6 +458,7 @@ impl Editor {
             && (self.ui_preview_text().is_some() || self.ui_progress_preview().is_some());
         let Some(selection) = selection else {
             self.ui_authoring.selection = None;
+            self.ui_authoring.document_focus = None;
             self.ui_authoring.draft = None;
             self.ui_authoring.script_name = Default::default();
             self.ui_authoring.show_widget_properties = false;
@@ -456,6 +477,7 @@ impl Editor {
             .find(|node| node.id == selection.widget)
             .context("The widget no longer exists")?;
         let layer = effective_layer(document, node);
+        self.ui_authoring.document_focus = None;
         if self.ui_authoring.selection.as_ref() != Some(&selection) {
             self.ui_authoring.select(id, Some(node));
         }
@@ -520,8 +542,17 @@ impl Editor {
             document: id.clone(),
             widget,
         });
-        self.select_ui_widget(selection)?;
+        self.select_canvas_widget(selection)?;
         Ok(json!({"hit": hit, "selection": self.selected_ui_widget()}))
+    }
+
+    fn select_canvas_widget(&mut self, selection: Option<WidgetSelection>) -> Result<()> {
+        let reveal = selection.is_some();
+        self.select_ui_widget(selection)?;
+        if reveal {
+            self.ui_authoring.reveal_hierarchy_page = Some(HierarchyReveal::Selection);
+        }
+        Ok(())
     }
 
     pub(super) fn draw_ui_guides(&mut self, ui: &egui::Ui, rect: egui::Rect) {
@@ -565,12 +596,14 @@ impl Editor {
     }
 
     pub(super) fn inspect_new_ui_document(&mut self) {
-        if self
+        if let Some(draft) = self
             .ui_authoring
             .creation
-            .as_ref()
-            .is_none_or(|draft| !draft.is_for(&self.selected))
+            .as_mut()
+            .filter(|draft| draft.is_for(&self.selected))
         {
+            draft.visible = true;
+        } else {
             self.ui_authoring.creation = Some(starter::Draft::new(&self.selected));
         }
         self.ui_authoring.inspect_document = true;
@@ -590,7 +623,7 @@ impl Editor {
             .ui_authoring
             .creation
             .as_ref()
-            .is_some_and(|draft| draft.is_for(&self.selected))
+            .is_some_and(|draft| draft.visible && draft.is_for(&self.selected))
             && self.runtime_ui_creation_unavailable().is_none()
         {
             self.runtime_ui_starter_panel(ui);
@@ -626,6 +659,13 @@ impl Editor {
             .inner;
         let result = match action {
             Some(PanelAction::Preview(settings)) => self.set_ui_preview(settings),
+            Some(PanelAction::SelectDocument) => {
+                if self.finish_ui_widget_input(ui.ctx()) {
+                    self.navigate_ui_document(navigation::Destination::Document)
+                } else {
+                    Ok(())
+                }
+            }
             Some(PanelAction::Select(widget)) => self.select_ui_widget(Some(WidgetSelection {
                 document: document_id,
                 widget,
@@ -684,6 +724,9 @@ impl Editor {
             ),
             Some(PanelAction::SetScriptName { widget, text }) => {
                 self.apply_script_widget_name(widget, text)
+            }
+            Some(PanelAction::NavigateDocument(destination)) => {
+                self.navigate_ui_document(destination)
             }
             None => Ok(()),
         };
@@ -805,6 +848,9 @@ impl Editor {
             let show_properties = self.ui_authoring.show_widget_properties;
             self.select_ui_widget(Some(WidgetSelection { document, widget }))?;
             self.ui_authoring.show_widget_properties = show_properties || reveal_properties;
+            if reveal_properties {
+                self.ui_authoring.reveal_hierarchy_page = Some(HierarchyReveal::Unfiltered);
+            }
         }
         if let Some(layer) = page {
             self.set_ui_preview(Some(PreviewSettings {
@@ -822,7 +868,9 @@ impl Editor {
 )]
 pub(super) enum PanelAction {
     Preview(Option<PreviewSettings>),
+    SelectDocument,
     Select(WidgetId),
+    NavigateDocument(navigation::Destination),
     Edit(RuntimeUiEdit),
     CopyWidgetBranch(WidgetId),
     PasteWidgetBranch {

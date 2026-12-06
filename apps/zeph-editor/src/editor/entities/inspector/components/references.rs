@@ -8,6 +8,7 @@ use crate::editor::{
     assets::{AssetBrowser, AssetPicker, BrowserKind},
     entities::DraggedEntity,
     prefabs::DraggedPrefab,
+    theme,
 };
 
 use super::super::SelectionView;
@@ -167,7 +168,10 @@ impl ReferencePicker {
                 ui.weak("Capture a prefab from the Hierarchy first.");
                 return None;
             }
-            ui.add(egui::TextEdit::singleline(&mut self.prefab_query).hint_text("Find prefab"));
+            const SEARCH: &str = "Find prefab";
+            let search =
+                ui.add(egui::TextEdit::singleline(&mut self.prefab_query).hint_text(SEARCH));
+            theme::accessible_text_edit(search, SEARCH, &mut self.prefab_query, usize::MAX);
             let query = self.prefab_query.trim().to_ascii_lowercase();
             egui::ScrollArea::vertical()
                 .max_height(240.0)
@@ -287,13 +291,16 @@ impl ReferencePicker {
         active: Option<&str>,
         eligible: impl Fn(&Entity) -> bool,
     ) -> Option<String> {
-        let query_changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut self.entity_query)
-                    .hint_text("Search scene entities")
-                    .char_limit(128),
-            )
-            .changed();
+        const SEARCH: &str = "Search scene entities";
+        const SEARCH_LIMIT: usize = 128;
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut self.entity_query)
+                .hint_text(SEARCH)
+                .char_limit(SEARCH_LIMIT),
+        );
+        let query_changed =
+            theme::accessible_text_edit(search, SEARCH, &mut self.entity_query, SEARCH_LIMIT)
+                .changed();
         let query = self.entity_query.trim().to_ascii_lowercase();
         let candidates: Vec<_> = entities
             .iter()

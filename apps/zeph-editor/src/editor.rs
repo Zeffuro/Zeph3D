@@ -32,6 +32,7 @@ mod entities;
 mod exporter;
 mod extensions;
 mod gameplay_fields;
+mod goal;
 mod input;
 mod inspector_session;
 mod keymap;
@@ -57,12 +58,14 @@ mod project_rust;
 mod project_settings;
 mod project_shader;
 mod recipes;
+mod recovery;
 #[cfg(test)]
 mod scale;
 mod scene_browser;
 mod scene_cameras;
 mod scene_settings;
 mod scene_tabs;
+mod scene_view;
 mod script_authoring;
 mod script_editor;
 mod script_properties_ui;
@@ -112,6 +115,8 @@ pub(super) struct Editor {
     inspector_drag: bool,
     navigation: navigation::Navigation,
     play: play::Play,
+    goal_setup: Option<goal::Setup>,
+    recovery: recovery::Recovery,
     scene_run_action: Option<workspace::SceneRunAction>,
     search_request: Option<workspace::SearchMode>,
     assets: assets::AssetBrowser,
@@ -132,6 +137,7 @@ pub(super) struct Editor {
     collider_view: bool,
     input_binding: Option<(egui::ViewportId, input::Rebind)>,
     ui_authoring: ui_authoring::Authoring,
+    scene_view: scene_view::SceneView,
     character_draft: character::Draft,
     board_draft: board::Draft,
     duel_draft: duel::Draft,
@@ -258,6 +264,8 @@ impl Editor {
             inspector_drag: false,
             navigation: navigation::Navigation::default(),
             play: play::Play::default(),
+            goal_setup: None,
+            recovery: recovery::Recovery::default(),
             scene_run_action: None,
             search_request: None,
             assets,
@@ -273,6 +281,7 @@ impl Editor {
             collider_view: false,
             input_binding: None,
             ui_authoring: ui_authoring::Authoring::default(),
+            scene_view: scene_view::SceneView::default(),
             character_draft: character::Draft::default(),
             board_draft: board::Draft::default(),
             duel_draft: duel::Draft::default(),
@@ -648,6 +657,7 @@ impl Editor {
             .active()
             .then(|| (self.profiler.next_id(), std::time::Instant::now()));
         let ui_preview = self.runtime_ui_preview();
+        let hide_scene_ui = ui_preview.is_none() && self.scene_ui_hidden();
         let ui_section_defaults = self.ui_preview_section_defaults();
         let ui_scroll = self.ui_preview_scroll().cloned();
         let ui_text = self
@@ -751,6 +761,12 @@ impl Editor {
                 preview.set_lighting_view(view)?;
             }
             preview.set_ui_preview(ui_preview, ui_section_defaults, ui_scroll)?;
+            if preview
+                .scene_renderer_mut()
+                .is_some_and(|renderer| renderer.set_authored_ui_hidden(hide_scene_ui))
+            {
+                preview.reset_motion_history();
+            }
             preview.set_collider_view(self.collider_view);
             if let Some(renderer) = preview.scene_renderer_mut() {
                 renderer
@@ -860,14 +876,19 @@ impl Editor {
             ui.colored_label(theme::editing(ui), "Editing");
         }
         if let Some(play) = &self.play.session {
-            let scene = &self.session.project().scenes[play.scene];
-            let label = if self.play.mode() == play::Mode::Paused {
-                format!("Paused in {}", scene.title)
-            } else {
-                format!("Playing {}", scene.title)
-            };
-            ui.add(egui::Label::new(RichText::new(&label).color(theme::play(ui))).truncate())
-                .on_hover_text(label);
+            let project = self.session.project();
+            let authored = project
+                .scene_index(Some(&self.selected))
+                .map_or(self.selected.as_str(), |index| {
+                    project.scenes[index].title.as_str()
+                });
+            let editing = format!("Editing: {authored}");
+            let playing = format!("Playing: {}", project.scenes[play.scene].title);
+            ui.label(editing);
+            ui.colored_label(theme::play(ui), playing);
+            if self.play.mode() == play::Mode::Paused {
+                ui.weak("Paused");
+            }
         }
         if viewport_focused || self.navigation.focused(ui.ctx()) {
             ui.colored_label(theme::accent(ui), "Focused viewport");
@@ -885,7 +906,6 @@ impl Editor {
             return None;
         }
         self.scene_browser.sync(&self.session);
-        let entities = scene_entities(&self.session, &self.selected);
         if let Some(index) = self.scene_browser.index(&self.selected) {
             let scene = &self.session.project().scenes[index];
             ui.add(egui::Label::new(RichText::new(&scene.title).strong()).truncate())
@@ -893,20 +913,17 @@ impl Editor {
                     ui.strong(&scene.title);
                     ui.weak(&scene.id);
                 });
-            if self.document.is_some() && entities.is_some() {
-                let summary = ui_authoring::attachment::summary(scene);
-                ui.add(egui::Label::new(egui::RichText::new(&summary).weak()).truncate())
-                    .on_hover_text(summary);
-            }
         }
-        if let Some(scene) = entities {
+        let reveal_ui_page = self.take_ui_page_reveal();
+        if let Some(scene) = scene_entities(&self.session, &self.selected) {
             let availability = PresetAvailability::for_editor(self, self.assets.textures());
-            let widgets = ui_authoring::hierarchy_widgets(
+            let widgets = ui_authoring::authored_hierarchy_widgets(
                 &self.session,
                 &self.selected,
                 self.assets.textures(),
-                self.selected_ui_widget(),
+                &self.ui_authoring,
                 self.hierarchy_ui_page(),
+                self.entities.selected().is_some(),
             );
             let create_ui_document = widgets.is_none()
                 && self.scene_navigation_enabled()
@@ -925,7 +942,9 @@ impl Editor {
                 widgets,
                 HierarchyOptions {
                     create_ui_document,
+                    reveal_ui_page,
                     script_drop_root,
+                    definition: lighting::scene(&self.session, &self.selected),
                     ..Default::default()
                 },
             );
@@ -1007,6 +1026,20 @@ impl Editor {
                 self.tool_action(ui, actions::CONVERT_DEMO_GEOMETRY, None);
             } else {
                 ui.weak("This scene generates its objects during preview. Move, Rotate, and Scale act on authored entities.");
+            }
+            let action = ui_authoring::authored_hierarchy_widgets(
+                &self.session,
+                &self.selected,
+                self.assets.textures(),
+                &self.ui_authoring,
+                self.hierarchy_ui_page(),
+                false,
+            )
+            .and_then(|mut widgets| widgets.show_document_only(ui, reveal_ui_page));
+            if let Some(action) = action
+                && let Err(error) = self.apply_widget_hierarchy_action(ui.ctx(), action)
+            {
+                self.error = Some(format!("Runtime UI: {error:#}"));
             }
         }
         None

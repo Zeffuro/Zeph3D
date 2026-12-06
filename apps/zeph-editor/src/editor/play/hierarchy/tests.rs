@@ -4,16 +4,27 @@ use anyhow::Result;
 use eframe::egui;
 use serde_json::json;
 use zeph_asset::AssetId;
-use zeph_input::{Action, PlayerActions};
-use zeph_render::editing::EditSession;
+use zeph_input::{Action, Control, Device, DeviceKind, Event, Key, Modifiers, PlayerActions};
+use zeph_render::editing::{EditCommand, EditSession};
+use zeph_ui::{Direction, menu::Command as MenuCommand};
 
 use super::super::{Command, Editor, Session};
-use crate::{editor::profiler::LogLocation, preview::tick_time};
+use crate::{
+    editor::{
+        actions::{FOLLOW_LIVE_SCENE, OPEN_LAST_PLAYED_SCENE, UNDO},
+        profiler::LogLocation,
+    },
+    preview::tick_time,
+};
 
 #[cfg(feature = "luau")]
 mod spawned;
 
 fn inspector_text(context: &egui::Context, editor: &mut Editor) -> Vec<String> {
+    painted_text(context, |ui| editor.inspector_header(ui))
+}
+
+fn painted_text(context: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
     context
         .run_ui(
             egui::RawInput {
@@ -23,7 +34,7 @@ fn inspector_text(context: &egui::Context, editor: &mut Editor) -> Vec<String> {
                 )),
                 ..Default::default()
             },
-            |ui| editor.inspector_header(ui),
+            draw,
         )
         .shapes
         .into_iter()
@@ -32,6 +43,106 @@ fn inspector_text(context: &egui::Context, editor: &mut Editor) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn play_hierarchy_shows_resolved_hud_caption_after_fixed_steps_and_scene_changes() -> Result<()> {
+    const AUTHORED: &str = "Authored finish caption";
+    const READY: &str = "Walk to the finish marker";
+    const FINISHED: &str = "Finished! Pause to restart";
+
+    let folder = tempfile::tempdir()?;
+    let font_asset = "assets/texture/shaped-ui-font.zasset";
+    fs::create_dir_all(folder.path().join("assets/texture"))?;
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/showcase")
+            .join(font_asset),
+        folder.path().join(font_asset),
+    )?;
+    let hud = json!({"document":"ui/finish","font":"texture/shaped-ui-font","shaped_font":true});
+    let mut bound_hud = hud.clone();
+    bound_hud["gameplay_labels"] = json!([{"widget":1,"variable":"finish_status","prefix":""}]);
+    let manifest = json!({
+        "version":1,"title":"Finish Caption","default_scene":"course",
+        "runtime_ui_overrides":{"ui/finish":{
+            "schema_version":3,"startup_layer":"hud","layers":[{"layer":"pause","focus":2}],
+            "nodes":[
+                {"id":1,"layer":"hud","kind":{"type":"label"},"text":AUTHORED},
+                {"id":2,"layer":"pause","text":"Restart","navigation":{"down":3},
+                    "kind":{"type":"button","intent":{"host_action":{"id":"scene/restart"}}}},
+                {"id":3,"layer":"pause","text":"Next","navigation":{"up":2},
+                    "kind":{"type":"button","intent":{"host_action":{"id":"scene/start/other"}}}}
+            ]
+        }},
+        "scenes":[
+            {"id":"course","title":"Course","background":[0,0,0],"projection":"orthographic",
+                "runtime_ui":bound_hud,"geometry":{
+                    "type":"entities","gameplay_values":{"finish_status":READY},
+                    "entities":[
+                        {"id":"actor","name":"Actor","components":[
+                            {"type":"zeph/character-body-2d","version":1},
+                            {"type":"zeph/circle-collider-2d","version":1,"fields":{"radius":0.2}},
+                            {"type":"zeph/top-down-movement","version":1,"fields":{"speed":3.0}}
+                        ]},
+                        {"id":"goal","name":"Goal","transform":{"translation":[0.5,0,0]},
+                            "components":[{"type":"zeph/circle-collider-2d","version":1,
+                                "fields":{"radius":0.2,"sensor":true}}]}
+                    ],
+                    "sensor_connections":{"goal":[{"event":"entered","once":true,
+                        "variable":"finish_status","action":{"type":"set","value":FINISHED}}]}
+                }},
+            {"id":"other","title":"Other","background":[0,0,0],"runtime_ui":hud,
+                "geometry":{"type":"entities","entities":[]}}
+        ]
+    });
+    fs::write(folder.path().join("project.json"), manifest.to_string())?;
+    let session = EditSession::load(folder.path())?;
+    let authored = session.manifest_json()?;
+    let mut editor = Editor::from_session(session, folder.path(), None);
+    let context = egui::Context::default();
+    let assert_caption = |editor: &mut Editor, caption| {
+        let rows = painted_text(&context, |ui| editor.play_hierarchy(ui));
+        for text in [AUTHORED, READY, FINISHED] {
+            assert_eq!(rows.contains(&text.to_owned()), text == caption, "{rows:?}");
+        }
+    };
+    let finish = |editor: &mut Editor| -> Result<()> {
+        editor.game_input_event(Event::Button {
+            device: Device {
+                kind: DeviceKind::Keyboard,
+                id: 1,
+            },
+            control: Control::Keyboard(Key::D),
+            pressed: true,
+            modifiers: Modifiers::default(),
+        })?;
+        editor.change_play(Command::Advance { ticks: 12 })
+    };
+
+    editor.change_play(Command::Start)?;
+    editor.change_play(Command::Pause)?;
+    assert_caption(&mut editor, READY);
+    finish(&mut editor)?;
+    assert_caption(&mut editor, FINISHED);
+    editor.runtime_ui_command(MenuCommand::Pause)?;
+    editor.runtime_ui_command(MenuCommand::Activate)?;
+    assert_eq!(editor.play.session.as_ref().unwrap().tick, 0);
+    assert_caption(&mut editor, READY);
+    finish(&mut editor)?;
+    assert_caption(&mut editor, FINISHED);
+
+    editor.runtime_ui_command(MenuCommand::Pause)?;
+    editor.runtime_ui_command(MenuCommand::Navigate {
+        direction: Direction::Down,
+    })?;
+    editor.runtime_ui_command(MenuCommand::Activate)?;
+    assert_eq!(editor.play.session.as_ref().unwrap().scene, 1);
+    assert_caption(&mut editor, AUTHORED);
+    editor.change_play(Command::Stop)?;
+    assert_eq!(editor.session.manifest_json()?, authored);
+    assert!(!editor.session.is_dirty());
+    Ok(())
 }
 
 #[test]
@@ -52,6 +163,13 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
     let folder = tempfile::tempdir()?;
     let document = EditSession::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
     let mut editor = Editor::from_session(document, folder.path(), None);
+    assert!(editor.action_unavailable(FOLLOW_LIVE_SCENE).is_some());
+    assert!(editor.action_unavailable(OPEN_LAST_PLAYED_SCENE).is_some());
+    editor.apply_edit(EditCommand::RenameEntity {
+        scene: "north".into(),
+        entity: "second".into(),
+        name: "Unsaved selection".into(),
+    })?;
     let location = |scene: &str, entity: &str| LogLocation {
         scene: scene.to_owned(),
         entity: entity.to_owned(),
@@ -82,11 +200,33 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
     editor.install_play_session(Session::new(editor.session.project(), 1, None)?);
     assert_eq!(editor.inspected_hierarchy().selected(), Some("second"));
     editor.select_console_entity(location("south", "shared"))?;
+    let ctx = egui::Context::default();
+    assert!(
+        inspector_text(&ctx, &mut editor)
+            .iter()
+            .any(|text| text == "Reporting")
+    );
+    assert!(editor.action_unavailable(OPEN_LAST_PLAYED_SCENE).is_some());
+    editor.invoke_action(FOLLOW_LIVE_SCENE, None)?;
+    assert!(!editor.following_live_scene());
+    let authored = inspector_text(&ctx, &mut editor);
+    assert!(authored.iter().any(|text| text == "Unsaved selection"));
+    assert!(authored.iter().any(|text| text == "Authored"));
+    assert!(!authored.iter().any(|text| text == "Reporting"));
+    editor.invoke_action(FOLLOW_LIVE_SCENE, None)?;
+    assert!(editor.following_live_scene());
+    assert_eq!(editor.inspected_hierarchy().selected(), Some("shared"));
     editor.change_play(Command::Stop)?;
 
     assert_eq!(editor.selected, "north");
     assert_eq!(editor.entities.selected(), Some("second"));
     assert_eq!(editor.open_scene_tabs(), tabs);
+    assert!(editor.session.is_dirty());
+    editor.invoke_action(OPEN_LAST_PLAYED_SCENE, None)?;
+    assert_eq!(editor.selected, "south");
+    assert!(editor.open_scene_tabs().iter().any(|id| id == "north"));
+    assert!(editor.session.is_dirty());
+    editor.invoke_action(UNDO, None)?;
     assert!(!editor.session.is_dirty());
     Ok(())
 }
@@ -146,7 +286,7 @@ fn play_inspector_shows_clip_progress_and_only_the_selected_active_transition() 
     editor.change_play(Command::Pause)?;
     editor.select_play_entity(Some("arm-a"), false)?;
     let initial = header(&mut editor);
-    assert!(initial.iter().any(|text| text == "Standby · 0.00 s"));
+    assert!(initial.iter().any(|text| text == "Standby (0.00 s)"));
     assert!(initial.iter().any(|text| text == "Clip progress"));
     assert!(initial.iter().any(|text| text == "0%"));
     for text in ["Transition inputs", "armed", "Off", "power", "0.125"] {
@@ -160,17 +300,17 @@ fn play_inspector_shows_clip_progress_and_only_the_selected_active_transition() 
     assert!(
         started
             .iter()
-            .any(|text| text == "Standby to Transmit · 0%")
+            .any(|text| text == "Standby to Transmit (0%)")
     );
     editor.change_play(Command::Advance { ticks: 6 })?;
     let blending = header(&mut editor);
     let expected_progress = format!("{:.0}%", 0.1 / clip_duration * 100.0);
-    assert!(blending.iter().any(|text| text == "Transmit · 0.10 s"));
+    assert!(blending.iter().any(|text| text == "Transmit (0.10 s)"));
     assert!(blending.iter().any(|text| text == &expected_progress));
     assert!(
         blending
             .iter()
-            .any(|text| text == "Standby to Transmit · 50%")
+            .any(|text| text == "Standby to Transmit (50%)")
     );
     let frame = editor.inspect_play_frame(None)?;
     let report = frame["animation_state_machines"]
@@ -185,20 +325,20 @@ fn play_inspector_shows_clip_progress_and_only_the_selected_active_transition() 
 
     editor.select_play_entity(Some("arm-b"), false)?;
     let other = header(&mut editor);
-    assert!(other.iter().any(|text| text.starts_with("Listening ·")));
+    assert!(other.iter().any(|text| text.starts_with("Listening (")));
     assert!(!other.iter().any(|text| text == "Active transition"));
     assert!(!other.iter().any(|text| text == "Transition inputs"));
     editor.select_play_entity(Some("arm-a"), false)?;
     editor.change_play(Command::Advance { ticks: 7 })?;
     let complete = header(&mut editor);
-    assert!(complete.iter().any(|text| text.starts_with("Transmit ·")));
+    assert!(complete.iter().any(|text| text.starts_with("Transmit (")));
     assert!(!complete.iter().any(|text| text == "Active transition"));
 
     editor.change_play(Command::Stop)?;
     editor.change_play(Command::Start)?;
     editor.select_play_entity(Some("arm-a"), false)?;
     let restarted = header(&mut editor);
-    assert!(restarted.iter().any(|text| text == "Standby · 0.00 s"));
+    assert!(restarted.iter().any(|text| text == "Standby (0.00 s)"));
     assert!(restarted.iter().any(|text| text == "0.125"));
     assert!(!restarted.iter().any(|text| text == "Active transition"));
     assert!(!editor.session.is_dirty());
@@ -279,7 +419,7 @@ fn play_inspector_shows_only_the_selected_visuals_fixed_controller_inputs() -> R
 
     editor.select_play_entity(Some("prop"), false)?;
     let prop = header(&mut editor);
-    assert!(prop.iter().any(|text| text.starts_with("Idle ·")));
+    assert!(prop.iter().any(|text| text.starts_with("Idle (")));
     assert!(
         !prop
             .iter()

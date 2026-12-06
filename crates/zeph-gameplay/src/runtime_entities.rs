@@ -147,7 +147,7 @@ impl SpawnError {
 
 impl std::error::Error for SpawnError {}
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))]
 pub mod host {
     use scoped_tls_hkt::scoped_thread_local;
 

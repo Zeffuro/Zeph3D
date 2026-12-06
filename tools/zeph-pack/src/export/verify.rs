@@ -18,11 +18,11 @@ const STDERR_LIMIT: u64 = 64 * 1024;
 
 pub(super) fn package(
     root: &Path,
-    executable: &Path,
+    command: Command,
     mut on_poll: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let before = integrity::scan(root, None, &mut on_poll)?;
-    player(executable, "--check-project", &mut on_poll)?;
+    player(command, "--check-project", &mut on_poll)?;
     integrity::scan(root, Some(before), &mut on_poll)?;
     Ok(())
 }
@@ -62,12 +62,12 @@ pub(super) fn streamline_abi(executable: &Path) -> Result<()> {
         .canonicalize()
         .context("Locate the player for the NVIDIA ABI check")?;
     let command = format!("--check-streamline-abi={}", zeph_streamline::BRIDGE_ABI);
-    player(&executable, &command, || Ok(()))
+    player(Command::new(executable), &command, || Ok(()))
         .context("Use the player from the same Zeph3D tool build as the NVIDIA bridge")
 }
 
 fn player(
-    executable: &Path,
+    mut command: Command,
     argument: &str,
     mut on_poll: impl FnMut() -> Result<()>,
 ) -> Result<()> {
@@ -77,7 +77,6 @@ fn player(
         .context("create independent working directory for player check")?;
     let mut stderr =
         tempfile::tempfile_in(work.path()).context("capture player check diagnostics")?;
-    let mut command = Command::new(executable);
     command
         .arg(argument)
         .current_dir(work.path())

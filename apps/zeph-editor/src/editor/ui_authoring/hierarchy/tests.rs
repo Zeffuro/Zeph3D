@@ -1,12 +1,19 @@
-use std::path::Path;
+use std::{fs, path::Path};
 
 use anyhow::Result;
-use serde_json::Value;
-use zeph_render::editing::{EditCommand, EditSession};
+use serde_json::{Value, json};
+use zeph_render::{
+    RuntimeUiMode,
+    editing::{EditCommand, EditSession},
+};
 
-use crate::editor::Editor;
+use crate::editor::{
+    Document as ProjectDocument, Editor, ui_authoring::document_settings::DocumentSection,
+};
 
 use super::*;
+
+mod canvas_reveal;
 
 fn text_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
     text_position(output, label).unwrap_or_else(|| panic!("Cannot locate {label}"))
@@ -44,6 +51,455 @@ fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::
 }
 
 #[test]
+fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let manifest = root.path().join("project.json");
+    let font = "assets/texture/shaped-ui-font.zasset";
+    fs::create_dir_all(root.path().join("assets/texture"))?;
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/showcase")
+            .join(font),
+        root.path().join(font),
+    )?;
+    let scene = |id, title| {
+        json!({
+            "id": id, "title": title, "background": [0, 0, 0],
+            "geometry": {"type": "entities", "entities": [{"id": "scenery", "name": "Scenery"}]},
+            "runtime_ui": {"document": "ui/shared", "font": "texture/shaped-ui-font", "shaped_font": true}
+        })
+    };
+    fs::write(
+        &manifest,
+        serde_json::to_vec(&json!({
+            "version": 1, "title": "Lantern Trail", "default_scene": "garden",
+            "scenes": [scene("garden", "Signal Garden"), scene("courtyard", "Lantern Courtyard")],
+            "runtime_ui_overrides": {
+                "ui/shared": {"schema_version": 3, "startup_layer": "hud", "nodes": [
+                    {"id": 1, "layer": "hud", "kind": {"type":"label"}, "text": "Find the lantern"},
+                    {"id": 2, "layer": "pause", "kind": {"type":"label"}, "text": "Continue the trail"}
+                ]}
+            }
+        }))?,
+    )?;
+    let (document, session) = ProjectDocument::load(&manifest)?;
+    let mut editor = Editor::from_session(session, root.path(), None);
+    editor.document = Some(document);
+    let ctx = egui::Context::default();
+    let draw = |editor: &mut Editor, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(425.0, 545.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                editor.hierarchy(ui);
+            },
+        )
+    };
+    let click = |editor: &mut Editor, label| {
+        let output = draw(editor, Vec::new());
+        let pos = text_center(&output, label);
+        draw(
+            editor,
+            vec![egui::Event::PointerMoved(pos), primary(pos, true)],
+        );
+        draw(editor, vec![primary(pos, false)]);
+    };
+    let press = |editor: &mut Editor, key| {
+        for pressed in [true, false] {
+            draw(
+                editor,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    };
+    let initial = draw(&mut editor, Vec::new());
+    let scenery = text_center(&initial, "Scenery");
+    assert!(scenery.y < text_center(&initial, "UI Document").y);
+    assert!(text_position(&initial, "Pause").is_none());
+    click(&mut editor, "UI Document");
+    let opened = draw(&mut editor, Vec::new());
+    for label in [
+        "UI Document",
+        "Shared",
+        "Used by 2 scenes",
+        "HUD",
+        "Pause",
+        "Settings",
+        "Confirmation",
+    ] {
+        assert!(text_position(&opened, label).is_some(), "Missing {label}");
+    }
+    let document = text_center(&opened, "UI Document");
+    let page = text_center(&opened, "Pause");
+    assert_eq!(text_center(&opened, "Scenery"), scenery);
+    assert!(page.x > document.x - 12.0 && page.y > document.y);
+    click(&mut editor, "Used by 2 scenes");
+    let references = draw(&mut editor, Vec::new());
+    assert!(text_position(&references, "Lantern Courtyard").is_some());
+    press(&mut editor, egui::Key::ArrowDown);
+    press(&mut editor, egui::Key::Enter);
+    assert_eq!(editor.selected, "garden");
+    press(&mut editor, egui::Key::ArrowDown);
+    assert_eq!(editor.selected, "garden");
+    press(&mut editor, egui::Key::Enter);
+    assert_eq!(editor.selected, "courtyard");
+    assert!(!editor.session.is_dirty());
+
+    click(&mut editor, "Filter hierarchy");
+    draw(&mut editor, vec![egui::Event::Text("pause".into())]);
+    click(&mut editor, "Pause");
+    assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
+    let filtered = draw(&mut editor, Vec::new());
+    assert!(text_position(&filtered, "pause").is_some());
+    assert!(text_position(&filtered, "Scenery").is_none());
+    assert!(text_position(&filtered, "HUD").is_none());
+
+    editor.set_ui_preview(Some(crate::preview::PreviewSettings {
+        layer: Layer::Hud,
+        ..editor.runtime_ui_preview().unwrap()
+    }))?;
+    draw(&mut editor, Vec::new());
+    let revealed = draw(&mut editor, Vec::new());
+    assert!(text_position(&revealed, "Scenery").is_some());
+    assert!(text_position(&revealed, "pause").is_none());
+
+    click(&mut editor, "Pause");
+    assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
+    click(&mut editor, "Continue the trail");
+    assert_eq!(editor.selected_ui_widget().unwrap().widget, 2);
+    press(&mut editor, egui::Key::ArrowLeft);
+    assert!(editor.selected_ui_widget().is_none());
+    assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
+    press(&mut editor, egui::Key::ArrowDown);
+    assert_eq!(editor.selected_ui_widget().unwrap().widget, 2);
+    click(&mut editor, "Pause");
+    assert!(editor.selected_ui_widget().is_none());
+    assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
+    assert!(!editor.session.is_dirty());
+    click(&mut editor, "Continue the trail");
+    click(&mut editor, "...");
+    click(&mut editor, "Edit in context");
+    assert!(matches!(
+        editor.ui_authoring.reveal_document_section,
+        Some(DocumentSection::Scene)
+    ));
+    assert!(editor.selected_ui_widget().is_none());
+    assert_eq!(editor.selected, "courtyard");
+    assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
+    click(&mut editor, "...");
+    click(&mut editor, "Open shared document");
+    assert!(matches!(
+        editor.ui_authoring.reveal_document_section,
+        Some(DocumentSection::Document)
+    ));
+    assert_eq!(editor.selected, "courtyard");
+    assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
+    assert!(!editor.session.is_dirty());
+    click(&mut editor, "Continue the trail");
+    let selected = editor.selected_ui_widget().unwrap().clone();
+    assert_eq!(selected.widget, 2);
+    editor.apply_ui_panel_edit(
+        selected.document,
+        RuntimeUiEdit::SetText {
+            widget: 2,
+            text: "Keep going".into(),
+        },
+    )?;
+    editor.activate_scene_tab("garden".into())?;
+    click(&mut editor, "Pause");
+    assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
+    click(&mut editor, "Keep going");
+    assert_eq!(editor.selected_ui_widget().unwrap().widget, 2);
+    click(&mut editor, "Scenery");
+    assert_eq!(editor.entities.selected(), Some("scenery"));
+    click(&mut editor, "Filter hierarchy");
+    draw(&mut editor, vec![egui::Event::Text("settings".into())]);
+    let toolbar = egui::Context::default();
+    let draw_toolbar = |editor: &mut Editor, events| {
+        toolbar.run_ui(
+            egui::RawInput {
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.horizontal_wrapped(|ui| editor.ui_canvas_toolbar(ui));
+            },
+        )
+    };
+    for label in ["Pause", "Settings"] {
+        let pos = text_center(&draw_toolbar(&mut editor, Vec::new()), label);
+        draw_toolbar(
+            &mut editor,
+            vec![egui::Event::PointerMoved(pos), primary(pos, true)],
+        );
+        draw_toolbar(&mut editor, vec![primary(pos, false)]);
+    }
+    assert_eq!(editor.hierarchy_ui_page(), Some(Layer::Settings));
+    assert_eq!(editor.entities.selected(), None);
+    assert!(editor.selected_ui_widget().is_none());
+    draw(&mut editor, Vec::new());
+    let filtered = draw(&mut editor, Vec::new());
+    assert!(text_position(&filtered, "settings").is_some());
+    assert!(text_position(&filtered, "Settings").is_some());
+    assert!(text_position(&filtered, "Scenery").is_none());
+    editor.set_ui_preview(Some(crate::preview::PreviewSettings {
+        layer: Layer::Pause,
+        ..editor.runtime_ui_preview().unwrap()
+    }))?;
+    draw(&mut editor, Vec::new());
+    editor.save_project()?;
+
+    editor.apply_edit(EditCommand::SetDefaultRuntimeUi {
+        source_scene: Some("garden".into()),
+    })?;
+    editor.apply_edit(EditCommand::SetRuntimeUiStartupPage {
+        scene: "courtyard".into(),
+        page: Some(Layer::Pause),
+    })?;
+    editor.activate_scene_tab("courtyard".into())?;
+    click(&mut editor, "...");
+    click(&mut editor, "Revert override");
+    assert_eq!(
+        editor
+            .session
+            .inspect_scene("courtyard")?
+            .scene
+            .runtime_ui_mode(),
+        RuntimeUiMode::Inherit
+    );
+    assert_eq!(editor.inspect_ui_authoring()?["startup_page"], "hud");
+    editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(
+        editor
+            .session
+            .inspect_scene("courtyard")?
+            .scene
+            .runtime_ui_mode(),
+        RuntimeUiMode::Override
+    );
+    assert_eq!(editor.inspect_ui_authoring()?["startup_page"], "pause");
+    drop(editor);
+
+    let (_, reopened) = ProjectDocument::load(&manifest)?;
+    for scene in ["garden", "courtyard"] {
+        let (_, document, ui) = attached_document(&reopened, scene).unwrap();
+        assert_eq!(document.as_str(), "ui/shared");
+        assert_eq!(
+            ui.nodes.iter().find(|widget| widget.id == 2).unwrap().text,
+            "Keep going"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn runtime_ui_canvas_selection_replaces_the_hierarchy_document_anchor() -> Result<()> {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Active {
+        Document,
+        Page(Layer),
+        Widget(WidgetId),
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+    let scratch = tempfile::tempdir()?;
+    let mut editor = Editor::from_session(EditSession::load(&root)?, scratch.path(), None);
+    editor.activate_scene_tab("runtime-ui".into())?;
+    editor.set_ui_preview(Some(crate::preview::PreviewSettings {
+        insets: [48.0; 4],
+        ..Default::default()
+    }))?;
+    let revision = editor.session.revision();
+    let context = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(20.0, 25.0), egui::vec2(480.0, 300.0));
+    let frame = |editor: &mut Editor, events, select_document| {
+        let mut active = None;
+        let _ = context.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(rect.expand(15.0)),
+                events,
+                ..Default::default()
+            },
+            |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let response = ui.interact(
+                        rect,
+                        egui::Id::new("canvas selection"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    editor.interact_ui_canvas(ui, &response, rect).unwrap();
+                    let mut widgets = for_authoring_scene(
+                        &editor.session,
+                        &editor.selected,
+                        &[],
+                        &editor.ui_authoring,
+                        editor.hierarchy_ui_page(),
+                        false,
+                    )
+                    .unwrap();
+                    widgets.rebuild(ui, "");
+                    active = widgets
+                        .active_index()
+                        .map(|index| match widgets.rows[index].kind {
+                            RowKind::Document => Active::Document,
+                            RowKind::Page(layer) => Active::Page(layer),
+                            RowKind::Widget(node) => Active::Widget(node.id),
+                            _ => panic!("Unexpected active row"),
+                        });
+                    if select_document {
+                        let action = widgets
+                            .select_document_row(ui, RowKind::Document, true)
+                            .unwrap();
+                        editor
+                            .apply_widget_hierarchy_action(ui.ctx(), action)
+                            .unwrap();
+                    }
+                });
+            },
+        );
+        active
+    };
+    let click = |editor: &mut Editor, point| {
+        frame(
+            editor,
+            vec![egui::Event::PointerMoved(point), primary(point, true)],
+            false,
+        );
+        frame(editor, vec![primary(point, false)], false)
+    };
+    let blank_point = rect.min + egui::vec2(4.0, 4.0);
+    let (page, widget_point) = {
+        let (scene, id, document) = attached_document(&editor.session, &editor.selected).unwrap();
+        let preview =
+            editor
+                .ui_authoring
+                .preview(id, document, scene_startup_page(scene, document))?;
+        let size = preview.settings.dimensions();
+        let bounds = preview
+            .items
+            .iter()
+            .find(|item| item.id == 5)
+            .unwrap()
+            .bounds;
+        let widget = super::super::canvas::canvas_rect(rect, size, bounds).center();
+        assert!(
+            preview
+                .widget_at(super::super::canvas::canvas_point(rect, blank_point, size))
+                .is_none()
+        );
+        (preview.settings.layer, widget)
+    };
+
+    frame(&mut editor, Vec::new(), true);
+    assert_eq!(
+        frame(&mut editor, Vec::new(), false),
+        Some(Active::Document)
+    );
+    assert_eq!(click(&mut editor, widget_point), Some(Active::Widget(5)));
+    assert_eq!(
+        editor
+            .selected_ui_widget()
+            .map(|selection| selection.widget),
+        Some(5)
+    );
+    assert_eq!(click(&mut editor, blank_point), Some(Active::Page(page)));
+    assert!(editor.selected_ui_widget().is_none());
+    assert_eq!(editor.session.revision(), revision);
+    Ok(())
+}
+
+#[test]
+fn runtime_ui_hierarchy_add_ui_selects_only_the_new_widget() -> Result<()> {
+    use egui::accesskit::Toggled;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+    let scratch = tempfile::tempdir()?;
+    let mut editor = Editor::from_session(EditSession::load(&root)?, scratch.path(), None);
+    editor.activate_scene_tab("title-screen".into())?;
+    let context = egui::Context::default();
+    context.enable_accesskit();
+    let draw = |editor: &mut Editor, events| {
+        let mut active_widget = None;
+        let output = context.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                editor.hierarchy(ui);
+                let mut widgets = for_authoring_scene(
+                    &editor.session,
+                    &editor.selected,
+                    &[],
+                    &editor.ui_authoring,
+                    editor.hierarchy_ui_page(),
+                    false,
+                )
+                .unwrap();
+                widgets.rebuild(ui, "");
+                active_widget = widgets
+                    .active_index()
+                    .and_then(|index| widgets.rows[index].kind.widget());
+            },
+        );
+        (output, active_widget)
+    };
+    let click = |editor: &mut Editor, label| {
+        let (output, _) = draw(editor, Vec::new());
+        let pos = text_center(&output, label);
+        draw(
+            editor,
+            vec![egui::Event::PointerMoved(pos), primary(pos, true)],
+        );
+        draw(editor, vec![primary(pos, false)]);
+    };
+    let selected_labels = |output: egui::FullOutput| {
+        output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| match node.toggled() {
+                Some(Toggled::True) => node.label().map(str::to_owned),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    click(&mut editor, "UI Document");
+    let (document_selected, _) = draw(&mut editor, Vec::new());
+    assert_eq!(selected_labels(document_selected), ["UI Document"]);
+
+    click(&mut editor, "Add UI");
+    click(&mut editor, "Label");
+    let (widget_selected, active) = draw(&mut editor, Vec::new());
+    assert_eq!(selected_labels(widget_selected), ["LABEL (Label)"]);
+    let selection = editor.selected_ui_widget().unwrap();
+    assert_eq!(active, Some(selection.widget));
+    Ok(())
+}
+
+#[test]
 fn runtime_ui_scene_hierarchy_scrolls_and_selects_a_previously_clipped_widget() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
     let scratch = tempfile::tempdir()?;
@@ -63,7 +519,7 @@ fn runtime_ui_scene_hierarchy_scrolls_and_selects_a_previously_clipped_widget() 
     editor.entities.clear_selection();
     let revision = editor.session.revision();
     let context = egui::Context::default();
-    let draw = |editor: &mut Editor, events| {
+    let draw_in = |editor: &mut Editor, events, compact| {
         context.run_ui(
             egui::RawInput {
                 focused: true,
@@ -76,65 +532,137 @@ fn runtime_ui_scene_hierarchy_scrolls_and_selects_a_previously_clipped_widget() 
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    editor.hierarchy(ui);
+                    if compact {
+                        let pane = egui::Rect::from_min_size(
+                            ui.available_rect_before_wrap().min,
+                            egui::vec2(90.0, 61.0),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                            let clip =
+                                egui::Rect::from_min_max(pane.min, pane.max + egui::vec2(0.0, 6.0));
+                            ui.shrink_clip_rect(clip);
+                            editor.hierarchy(ui);
+                        });
+                    } else {
+                        editor.hierarchy(ui);
+                    }
                 });
             },
         )
     };
+    let draw = |editor: &mut Editor, events| draw_in(editor, events, false);
+    let click_in = |editor: &mut Editor, pos, compact| {
+        draw_in(
+            editor,
+            vec![egui::Event::PointerMoved(pos), primary(pos, true)],
+            compact,
+        );
+        draw_in(editor, vec![primary(pos, false)], compact);
+    };
+    let click = |editor: &mut Editor, pos| click_in(editor, pos, false);
     let initial = draw(&mut editor, Vec::new());
-    let scenery = text_center(&initial, "Scenery 0");
-    assert!(text_position(&initial, "Runtime UI").is_none());
     assert!(text_position(&initial, "Quit game").is_none());
-    draw(
-        &mut editor,
-        vec![egui::Event::PointerMoved(scenery), primary(scenery, true)],
-    );
-    draw(&mut editor, vec![primary(scenery, false)]);
+    assert!(text_position(&initial, "UI Document").is_none());
+    let scenery = text_center(&initial, "Scenery 0");
+    click(&mut editor, scenery);
     assert_eq!(editor.entities.selected(), Some("scenery-0"));
-    let wheel = egui::Event::MouseWheel {
+    click(&mut editor, text_center(&initial, "Show UI Document"));
+    assert!(editor.runtime_ui_preview().is_some());
+    assert!(editor.entities.selected().is_none());
+    draw(&mut editor, Vec::new());
+    assert!(text_position(&draw(&mut editor, Vec::new()), "UI Document").is_some());
+    let wheel = || egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, -1400.0),
+        delta: egui::vec2(0.0, -100.0),
         phase: egui::TouchPhase::Move,
         modifiers: egui::Modifiers::NONE,
     };
-    draw(&mut editor, vec![egui::Event::PointerMoved(scenery), wheel]);
     let mut scrolled = draw(&mut editor, Vec::new());
     for _ in 0..5 {
         if text_position(&scrolled, "Quit game").is_some() {
             break;
         }
+        draw(
+            &mut editor,
+            vec![egui::Event::PointerMoved(scenery), wheel()],
+        );
         scrolled = draw(&mut editor, Vec::new());
     }
     let quit = text_center(&scrolled, "Quit game");
-    draw(
-        &mut editor,
-        vec![egui::Event::PointerMoved(quit), primary(quit, true)],
-    );
-    draw(&mut editor, vec![primary(quit, false)]);
+    click(&mut editor, quit);
     assert_eq!(editor.inspect_ui_authoring()?["selection"]["widget"], 6);
     assert_eq!(editor.entities.selected(), None);
-    assert!(editor.runtime_ui_preview().is_none());
     assert!(editor.ui_inspector_active());
-    draw(
-        &mut editor,
-        vec![egui::Event::Key {
-            key: egui::Key::Home,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(&mut editor, vec![key(egui::Key::Home)]);
     assert_eq!(editor.entities.selected(), Some("floor"));
+    assert!(text_position(&draw(&mut editor, Vec::new()), "Scenery 0").is_some());
+    draw(&mut editor, vec![key(egui::Key::End)]);
+    assert!(editor.entities.selected().is_none());
     assert!(editor.selected_ui_widget().is_none());
+    assert!(matches!(
+        editor
+            .ui_authoring
+            .document_focus
+            .as_ref()
+            .map(|focus| &focus.row),
+        Some(FocusRow::References)
+    ));
 
     let output = draw(&mut editor, Vec::new());
     let filter = text_center(&output, "Filter hierarchy");
     draw(&mut editor, vec![primary(filter, true)]);
     draw(&mut editor, vec![primary(filter, false)]);
-    let filtered = draw(&mut editor, vec![egui::Event::Text("button".into())]);
+    let filtered = draw(&mut editor, vec![egui::Event::Text("quit".into())]);
     assert!(text_position(&filtered, "Scenery 0").is_none());
     assert!(text_position(&filtered, "Quit game").is_some());
+
+    let compact = draw_in(&mut editor, Vec::new(), true);
+    assert!(text_position(&compact, "Show UI Document").is_none());
+    click_in(&mut editor, text_center(&compact, "…"), true);
+    let actions = draw_in(&mut editor, Vec::new(), true);
+    assert!(text_position(&actions, "Add UI…").is_some());
+    click_in(&mut editor, text_center(&actions, "Show UI Document"), true);
+    draw_in(&mut editor, Vec::new(), true);
+    let revealed = draw_in(&mut editor, Vec::new(), true);
+    assert!(text_position(&revealed, "Show UI Document").is_none());
+    assert!(revealed.shapes.iter().any(|clipped| matches!(
+        &clipped.shape,
+        egui::Shape::Text(text) if text.galley.text() == "UI" && !text.galley.elided
+    )));
+    let selection_fill = context.style_of(context.theme()).visuals.selection.bg_fill;
+    let selected_row = revealed
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(row) if row.fill == selection_fill => {
+                Some((row.rect, clipped.clip_rect))
+            }
+            _ => None,
+        });
+    let (row, clip) = selected_row.expect("the revealed document should paint a selection row");
+    assert!(
+        clip.contains_rect(row),
+        "selected document {row:?} is clipped by {clip:?}"
+    );
+    assert!(matches!(
+        editor
+            .ui_authoring
+            .document_focus
+            .as_ref()
+            .map(|focus| &focus.row),
+        Some(FocusRow::Document)
+    ));
+    assert!(matches!(
+        editor.ui_authoring.reveal_document_section,
+        Some(DocumentSection::Document)
+    ));
     assert_eq!(editor.session.revision(), revision);
     Ok(())
 }

@@ -359,6 +359,10 @@ fn script_save_preserves_external_edits_and_reloads_after_asset_moves() -> Resul
     let other = app.editor.assets.create_script("other")?;
     let mut editor = ScriptEditor::default();
     editor.open(&app.editor.assets, id.clone())?;
+    assert_eq!(
+        editor.save(&mut app.editor.assets, &mut app.editor.session, 0)?,
+        SaveOutcome::Unchanged
+    );
     let open = &mut editor.documents[0];
     let path = open.path.clone();
     open.text = "return 2".into();
@@ -410,7 +414,14 @@ fn script_save_preserves_external_edits_and_reloads_after_asset_moves() -> Resul
     assert_eq!(open.text, "return 3");
     assert_ne!(open.revision, revision);
     open.text = "return 4".into();
-    editor.save(&mut app.editor.assets, &mut app.editor.session, 0)?;
+    assert_eq!(
+        editor.save_all(&mut app.editor.assets, &mut app.editor.session)?,
+        SaveOutcome::Saved
+    );
+    assert_eq!(
+        editor.save_all(&mut app.editor.assets, &mut app.editor.session)?,
+        SaveOutcome::Unchanged
+    );
     assert_eq!(fs::read_to_string(target)?, "return 4");
     assert!(!path.exists());
     assert!(!editor.is_dirty());

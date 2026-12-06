@@ -800,6 +800,64 @@ mod tests {
     }
 
     #[test]
+    fn scene_view_visibility_hides_screen_draws_only_in_authored_frames() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+        let project = Project::load(&root)?;
+        let extent = zeph_rhi::Extent {
+            width: 960,
+            height: 600,
+        };
+        for scene in [
+            "runtime-ui",
+            "runtime-ui-images",
+            "hdr-composition-workshop",
+            "lane-battle-crowd",
+        ] {
+            let id = project.scene_index(Some(scene))?;
+            let mut textures = SceneTextureCache::default();
+            let mut slots = zeph_rhi::TextureSlots::default();
+            let mut renderer = crate::SceneRenderer::authored(&project, id)?;
+            renderer.prepare_textures(&project, &mut textures, |_| Ok(slots.insert(())))?;
+            let counts = |renderer: &mut crate::SceneRenderer,
+                          textures: &SceneTextureCache|
+             -> Result<_> {
+                renderer
+                    .frame_at_current_pose(&project, extent, Duration::ZERO)?
+                    .with_textures(textures, project.scenes[id].texture_id(), |frame| {
+                        frame.validate()?;
+                        let (world, screen): (Vec<&Draw>, Vec<&Draw>) = frame
+                            .draws
+                            .iter()
+                            .partition(|draw| !draw.is_screen_overlay());
+                        Ok((
+                            world
+                                .iter()
+                                .map(|draw| (draw.first_vertex, draw.vertex_count, draw.texture))
+                                .collect::<Vec<_>>(),
+                            screen.len(),
+                        ))
+                    })
+            };
+            let shown = counts(&mut renderer, &textures)?;
+            assert!(shown.1 > 0, "{scene}");
+            assert!(renderer.set_authored_ui_hidden(true), "{scene}");
+            assert_eq!(
+                counts(&mut renderer, &textures)?,
+                (shown.0.clone(), 0),
+                "{scene}"
+            );
+            assert!(renderer.set_authored_ui_hidden(false), "{scene}");
+            assert_eq!(counts(&mut renderer, &textures)?, shown, "{scene}");
+
+            let mut live = crate::SceneRenderer::new(&project, id)?;
+            live.prepare_textures(&project, &mut textures, |_| Ok(slots.insert(())))?;
+            assert!(!live.set_authored_ui_hidden(true), "{scene}");
+            assert!(counts(&mut live, &textures)?.1 > 0, "{scene}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn overlay_painter_order_interleaves_fill_and_glyph_batches() {
         let mut handles = zeph_rhi::TextureSlots::default();
         let font = handles.insert(());

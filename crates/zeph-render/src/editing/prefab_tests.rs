@@ -1,4 +1,6 @@
-use crate::{EntityScene, EntityTransform, PrefabPlacement};
+use serde_json::{Value, json};
+
+use crate::{EntityScene, EntityTransform, EntityVisual, PrefabPlacement};
 
 use super::*;
 
@@ -152,6 +154,114 @@ fn source_edits_preserve_instance_overrides_and_round_trip_stable_ids() -> Resul
         [1.5, 0.4, 0.0]
     );
     assert!(scene(&session).prefab_instances[0].overrides.is_empty());
+    Ok(())
+}
+
+#[test]
+fn property_prefab_revert_clears_exact_stored_cells_and_restores_inheritance() -> Result<()> {
+    let mut session = EditSession::read_manifest(
+        br#"{
+          "version":1,"title":"Project","default_scene":"workshop",
+          "prefabs":{"stand":{"version":1,"entities":[
+            {"id":"cube","name":"Cube","visual":{"type":"cube"},
+             "transform":{"translation":[1,2,3]},
+             "components":[{"type":"zeph/outline","version":1,"fields":{"width":4}},
+                           {"type":"zeph/visual-offset","version":1}]}
+          ]}},
+          "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[{"id":"left","name":"Anchor"}],
+              "prefab_instances":[{"anchor":"left","prefab":"stand","overrides":{"cube":{
+                "name":"Local",
+                "visual":null,
+                "transform":{"translation":[1,5,null]},
+                "components":{"zeph/outline":{"type":"zeph/outline","version":1,"fields":{"width":7}},
+                              "zeph/visual-offset":null}
+              }}}]
+            }
+          }]
+        }"#.as_slice(),
+    )?;
+    let id = member(&session, "left", "cube").id.clone();
+    let before = session.manifest_json()?;
+    let inspect = |session: &EditSession| -> Result<Value> {
+        Ok(session.inspect_entity_properties("workshop", &id)?["components"].clone())
+    };
+    let properties = inspect(&session)?;
+    let transform = |properties: &Value| {
+        properties["zeph/transform"]["fields"]["translation"]["axis_origins"].clone()
+    };
+    assert_eq!(
+        transform(&properties),
+        json!({"x":"override","y":"override","z":"inherited"})
+    );
+    assert_eq!(
+        properties["zeph/outline"]["fields"]["red"]["origin"],
+        "override"
+    );
+    assert_eq!(
+        properties["zeph/visual-offset"],
+        json!({"present":false,"origin":"override"})
+    );
+    let revert = |component: &str, request: Value| json!({"scene":"workshop","entities":[&id],"component":component,"revert":request});
+    let offset = revert("zeph/visual-offset", json!(true));
+    let axis = revert("zeph/transform", json!({"translation":["x"]}));
+    let apply = |session: &mut EditSession, edits: Vec<Value>| {
+        let patch = serde_json::from_value(json!({"revision":session.revision(),"edits":edits}))?;
+        session.apply_property_patch(patch)
+    };
+    let mut invalid = offset.clone();
+    invalid["entities"] = json!([&id, "left"]);
+    assert!(apply(&mut session, vec![axis.clone(), invalid]).is_err());
+    assert_eq!(session.manifest_json()?, before);
+    assert!(!session.has_active_transaction());
+    assert!(!session.can_undo());
+    assert!(
+        apply(
+            &mut session,
+            vec![
+                axis.clone(),
+                revert("zeph/entity", json!(true)),
+                revert("zeph/visual", json!(true)),
+                offset,
+                revert("zeph/outline", json!(true)),
+            ]
+        )?
+        .changed
+    );
+    let after = session.manifest_json()?;
+    let patch = &scene(&session).prefab_instances[0].overrides["cube"];
+    assert_eq!(patch.transform.translation, [None, Some(5.0), None]);
+    assert!(patch.components.is_empty());
+    let cube = member(&session, "left", "cube");
+    assert_eq!(cube.name, "Cube");
+    assert_eq!(cube.visual, Some(EntityVisual::Cube));
+    assert!(cube.components.get("zeph/visual-offset").is_some());
+    let reopened = EditSession::read_manifest(after.as_slice())?;
+    let properties = inspect(&reopened)?;
+    assert_eq!(
+        transform(&properties),
+        json!({"x":"inherited","y":"override","z":"inherited"})
+    );
+    assert_eq!(properties["zeph/outline"]["fields"]["width"]["value"], 4.0);
+    assert_eq!(
+        properties["zeph/outline"]["fields"]["red"]["origin"],
+        "inherited"
+    );
+    assert!(!apply(&mut session, vec![axis])?.changed);
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, before);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, after);
+    let mut definition = session.prefabs()["stand"].clone();
+    definition.entities[0].transform.translation = [8.0, 6.0, 3.0];
+    session.execute(EditCommand::DefinePrefab {
+        prefab: "stand".into(),
+        definition,
+    })?;
+    assert_eq!(
+        member(&session, "left", "cube").transform.translation,
+        [8.0, 5.0, 3.0]
+    );
     Ok(())
 }
 

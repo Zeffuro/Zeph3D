@@ -11,7 +11,10 @@ pub(super) enum CameraOrbit {
 }
 
 impl CameraOrbit {
-    pub(super) fn start(window: &Arc<Window>) -> Self {
+    pub(super) fn start(window: &Arc<Window>, capture: bool) -> Self {
+        if !capture {
+            return Self::Absolute;
+        }
         if let Some(grab) = Grab::start(window) {
             Self::Relative(grab)
         } else if cfg!(windows) {

@@ -219,13 +219,30 @@ fn runtime_ui_settings_controls_inherit_attach_and_disable() -> anyhow::Result<(
     editor.open_ui_authoring()?;
     let output = draw(&mut editor, Editor::ui_authoring_inspector, Vec::new());
     assert!(position(&output, "Project Default UI (ui/hud)").is_some());
-    assert!(position(&output, "Use local UI override").is_some());
+    assert!(position(&output, "Use scene attachment").is_some());
 
     click(
         &mut editor,
         Editor::ui_authoring_inspector,
-        "Attach local UI…",
+        "Attach another UI document…",
     );
+    click(&mut editor, Editor::ui_authoring_inspector, "Use existing");
+    let show_hierarchy = |editor: &mut Editor, ui: &mut egui::Ui| {
+        let _ = editor.hierarchy(ui);
+    };
+    click(&mut editor, show_hierarchy, "...");
+    click(&mut editor, show_hierarchy, "Edit in context");
+    let output = draw(&mut editor, Editor::ui_authoring_inspector, Vec::new());
+    assert!(position(&output, "This scene").is_some());
+    assert!(position(&output, "Attach UI").is_none());
+    click(
+        &mut editor,
+        Editor::ui_authoring_inspector,
+        "Attach another UI document…",
+    );
+    let output = draw(&mut editor, Editor::ui_authoring_inspector, Vec::new());
+    assert!(position(&output, "Choose a scene").is_some());
+    click(&mut editor, Editor::ui_authoring_inspector, "Blank");
     click(
         &mut editor,
         Editor::ui_authoring_inspector,
@@ -235,7 +252,7 @@ fn runtime_ui_settings_controls_inherit_attach_and_disable() -> anyhow::Result<(
     click(
         &mut editor,
         Editor::scene_settings_contents,
-        "Local UI override",
+        "Use scene attachment",
     );
     click(&mut editor, Editor::scene_settings_contents, "No UI");
     let scene = editor.session.inspect_scene("level")?.scene;

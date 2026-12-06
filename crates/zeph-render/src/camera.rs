@@ -554,12 +554,19 @@ impl Camera {
         style: ViewStyle,
         rig: &zeph_gameplay::character::CameraRig,
     ) -> materials::View {
-        let camera = Self {
+        let mut camera = Self {
             yaw: -rig.yaw(),
             pitch: -rig.pitch(),
             distance: rig.config().distance,
             ..*self
         };
+        if rig.config().look.perspective == crate::CameraPerspective::FirstPerson {
+            camera.projection = Projection::Perspective;
+            camera.mount = Some(Mount {
+                eye: rig.eye(),
+                rotation: camera.orientation(),
+            });
+        }
         camera.view_at(
             extent,
             style,

@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
-use zeph_render::{AnimationControllerSample, AnimationInputValue, AnimationMachineSnapshot};
+use zeph_render::{
+    AnimationControllerSample, AnimationInputValue, AnimationMachineSnapshot, LocomotionSnapshot,
+};
 
 use super::Editor;
 use crate::editor::{
@@ -13,6 +15,40 @@ use crate::editor::{
 mod tests;
 
 impl Editor {
+    pub(in crate::editor) fn following_live_scene(&self) -> bool {
+        self.play.active() && self.play.authored_observation.is_none()
+    }
+
+    pub(in crate::editor) fn follow_live_scene_checkbox(&mut self, ui: &mut egui::Ui) {
+        let action = crate::editor::actions::FOLLOW_LIVE_SCENE;
+        let mut follow = self.following_live_scene();
+        let reason = self.action_unavailable(action);
+        let response = ui.add_enabled(
+            reason.is_none(),
+            egui::Checkbox::new(&mut follow, "Follow live scene"),
+        );
+        if let Some(reason) = reason {
+            response.on_disabled_hover_text(reason);
+        } else if response
+            .on_hover_text("Show the running scene in Hierarchy and Inspector. Clear to inspect the authored scene during Play.")
+            .changed()
+            && let Err(error) = self.invoke_action(action, None)
+        {
+            self.error = Some(format!("{error:#}"));
+        }
+    }
+
+    pub(in crate::editor) fn toggle_follow_live_scene(&mut self) {
+        if self.play.authored_observation.take().is_none() {
+            let entities = super::super::scene_entities(&self.session, &self.selected);
+            self.play.authored_observation = Some(Box::new(
+                entities.map_or_else(EntityEditor::default, |entities| {
+                    self.authored_hierarchy().play_view(entities)
+                }),
+            ));
+        }
+    }
+
     pub(in crate::editor) fn prepare_play_hierarchy(&mut self) {
         let Some(play) = self.play.session.as_mut() else {
             return;
@@ -67,23 +103,55 @@ impl Editor {
     }
 
     pub(in crate::editor) fn play_hierarchy(&mut self, ui: &mut egui::Ui) {
+        if let Some(hierarchy) = self.play.authored_observation.as_deref_mut() {
+            let project = self.session.project();
+            let Ok(index) = project.scene_index(Some(&self.selected)) else {
+                return;
+            };
+            let scene = &project.scenes[index];
+            ui.strong(&scene.title);
+            super::super::workbench_inspector::PropertyState::Authored.show(ui);
+            if let Some(entities) = scene.entities() {
+                let action = hierarchy.browser_with_widgets(
+                    ui,
+                    &scene.id,
+                    entities,
+                    None,
+                    None,
+                    HierarchyOptions {
+                        definition: Some(scene),
+                        ..Default::default()
+                    },
+                );
+                if matches!(action, Some(HierarchyAction::SelectionChanged)) {
+                    Self::request_ui_inspector(ui.ctx());
+                }
+            }
+            return;
+        }
         self.prepare_play_hierarchy();
         let Some(play) = self.play.session.as_mut() else {
             return;
         };
-        let scene = &self.session.project().scenes[play.scene];
+        let project = self.session.project();
+        let scene = &project.scenes[play.scene];
         ui.strong(&scene.title).on_hover_text(&scene.id);
+        super::super::workbench_inspector::PropertyState::Live.show(ui);
         let Some(entities) = scene.entities() else {
             ui.weak("This scene has no authored entities.");
             return;
         };
-        let widgets = ui_authoring::hierarchy_widgets(
-            &self.session,
-            &scene.id,
-            self.assets.textures(),
-            None,
-            play.renderer.menu().map(|menu| menu.ui().layer()),
-        );
+        if let Err(error) = play.renderer.refresh_runtime_hud(project) {
+            self.error = Some(format!("Inspect live HUD: {error:#}"));
+        }
+        let widgets = play.renderer.menu().and_then(|menu| {
+            ui_authoring::live_hierarchy_widgets(
+                &self.session,
+                &scene.id,
+                self.assets.textures(),
+                menu.ui(),
+            )
+        });
         let hierarchy = play
             .visiting_hierarchy
             .as_deref_mut()
@@ -96,6 +164,7 @@ impl Editor {
             widgets,
             HierarchyOptions {
                 spawned: Some(&mut play.spawned_hierarchy),
+                definition: Some(scene),
                 ..Default::default()
             },
         );
@@ -123,8 +192,9 @@ impl Editor {
         let Some(play) = self.play.session.as_ref() else {
             return;
         };
+        super::super::workbench_inspector::PropertyState::Live.show(ui);
         if let Some(entity) = play.spawned_hierarchy.selected() {
-            let instance = format!("Spawned prefab · Instance #{}", entity.instance);
+            let instance = format!("Spawned prefab instance #{}", entity.instance);
             inspector_identity(ui, &entity.name, &instance, &entity.source, None, false);
             property_row(ui, "Prefab", |ui, label| {
                 ui.add(egui::Label::new(&entity.source).truncate())
@@ -148,7 +218,7 @@ impl Editor {
                             let name = clip
                                 .name
                                 .map_or_else(|| format!("Clip {}", clip.index + 1), str::to_owned);
-                            ui.label(format!("{name} · {:.2} s", clip.seconds))
+                            ui.label(format!("{name} ({:.2} s)", clip.seconds))
                                 .labelled_by(label);
                         });
                         clip_progress(ui, clip.progress);
@@ -159,9 +229,8 @@ impl Editor {
         }
         let scene = &self.session.project().scenes[play.scene];
         let hierarchy = self.inspected_hierarchy();
-        let entity = scene
-            .entities()
-            .and_then(|scene| hierarchy.selected_entity(scene));
+        let world = scene.entities();
+        let entity = world.and_then(|scene| hierarchy.selected_entity(scene));
         if let Some(entity) = entity {
             let count = hierarchy.selection_count();
             let summary = (count > 1).then(|| format!("{count} entities selected"));
@@ -185,19 +254,32 @@ impl Editor {
                         });
                     }
                 }
-                play.renderer.inspect_animation_machine_with_inputs(
-                    &entity.id,
-                    |snapshot, inputs| {
-                        animation_rows(
-                            ui,
-                            snapshot,
-                            inputs.into_iter().flat_map(|props| props.inputs()),
-                        );
-                    },
-                );
+                let player = world
+                    .and_then(|world| world.character.as_ref())
+                    .filter(|character| {
+                        character.locomotion.as_ref().is_some_and(|settings| {
+                            character.actor == entity.id || settings.visual == entity.id
+                        })
+                    });
+                let locomotion =
+                    player.and_then(|_| play.renderer.character_snapshot()?.locomotion);
+                if let Some(locomotion) = locomotion {
+                    locomotion_rows(ui, locomotion);
+                } else {
+                    play.renderer.inspect_animation_machine_with_inputs(
+                        &entity.id,
+                        |snapshot, inputs| {
+                            animation_rows(
+                                ui,
+                                snapshot,
+                                inputs.into_iter().flat_map(|props| props.inputs()),
+                            );
+                        },
+                    );
+                }
                 if let Some((state, ticks)) = play.renderer.behavior_machine_status(&entity.id) {
                     property_row(ui, "Gameplay state", |ui, label| {
-                        ui.label(format!("{state} · {ticks} ticks"))
+                        ui.label(format!("{state} ({ticks} ticks)"))
                             .labelled_by(label);
                     });
                 }
@@ -209,20 +291,43 @@ impl Editor {
     }
 }
 
+fn locomotion_rows(ui: &mut egui::Ui, snapshot: LocomotionSnapshot<'_>) {
+    let jump = snapshot.jump.map(|sample| (sample.clip, sample.weight));
+    let fall = snapshot.fall.map(|sample| (sample.clip, sample.weight));
+    let base =
+        1.0 - jump.map_or(0.0, |(_, weight)| weight) - fall.map_or(0.0, |(_, weight)| weight);
+    let clips = [
+        Some((snapshot.idle, base * (1.0 - snapshot.walk_weight))),
+        Some((snapshot.walk, base * snapshot.walk_weight)),
+        jump,
+        fall,
+    ];
+    property_row(ui, "Active animation", |ui, label| {
+        for (name, weight) in clips
+            .into_iter()
+            .flatten()
+            .filter(|(_, weight)| *weight >= 0.005)
+        {
+            ui.label(format!("{name} {:.0}%", weight * 100.0))
+                .labelled_by(label);
+        }
+    });
+}
+
 fn animation_rows<'a>(
     ui: &mut egui::Ui,
     snapshot: AnimationMachineSnapshot<'_>,
     inputs: impl Iterator<Item = (&'a str, AnimationInputValue)>,
 ) {
     property_row(ui, "Current state", |ui, label| {
-        ui.label(format!("{} · {:.2} s", snapshot.state, snapshot.seconds))
+        ui.label(format!("{} ({:.2} s)", snapshot.state, snapshot.seconds))
             .labelled_by(label);
     });
     clip_progress(ui, snapshot.clip_progress);
     if let Some(previous) = snapshot.previous {
         property_row(ui, "Active transition", |ui, label| {
             ui.label(format!(
-                "{previous} to {} · {:.0}%",
+                "{previous} to {} ({:.0}%)",
                 snapshot.state,
                 snapshot.blend * 100.0
             ))
@@ -271,8 +376,8 @@ fn animation_controller_rows(ui: &mut egui::Ui, controller: AnimationControllerS
             let contact = match (grounded, auto_stepping) {
                 (true, false) => "Grounded",
                 (false, false) => "Airborne",
-                (true, true) => "Grounded · Autostep",
-                (false, true) => "Airborne · Autostep",
+                (true, true) => "Grounded (Autostep)",
+                (false, true) => "Airborne (Autostep)",
             };
             property_row(ui, "Ground contact", |ui, label| {
                 ui.label(contact).labelled_by(label);

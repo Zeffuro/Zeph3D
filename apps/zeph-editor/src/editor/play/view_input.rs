@@ -3,6 +3,7 @@ use eframe::egui::{self, PointerButton};
 
 use super::{Editor, Session, ViewCommand};
 use crate::editor::{
+    input::pointer_left_window,
     navigation::cursor::{CursorGrab, pointer_motion},
     viewport::viewport_input_available,
 };
@@ -19,23 +20,22 @@ pub(super) struct CameraDrag {
 }
 
 impl CameraDrag {
-    fn press(response: &egui::Response) -> Option<(Self, usize)> {
+    fn press(response: &egui::Response, start: usize) -> Option<(Self, usize)> {
         let ctx = &response.ctx;
-        let (position, first_motion) = ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .enumerate()
-                .find_map(|(index, event)| match *event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: ORBIT_BUTTON,
-                        pressed: true,
-                        ..
-                    } if response.interact_rect.contains(pos) => Some((pos, index + 1)),
-                    _ => None,
-                })
-        })?;
+        let (position, first_motion) =
+            ctx.input(|input| {
+                input.events.iter().enumerate().skip(start).find_map(
+                    |(index, event)| match *event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: ORBIT_BUTTON,
+                            pressed: true,
+                            ..
+                        } if response.interact_rect.contains(pos) => Some((pos, index + 1)),
+                        _ => None,
+                    },
+                )
+            })?;
         (ctx.layer_id_at(position) == Some(response.layer_id)).then_some((
             Self {
                 view: response.id,
@@ -68,50 +68,65 @@ impl Session {
     fn sample_camera_drag(
         &mut self,
         response: &egui::Response,
-        press: Option<(CameraDrag, usize)>,
+        mut press: Option<(CameraDrag, usize)>,
     ) -> Result<bool> {
-        let Some((mut drag, first_motion)) = self
+        let ctx = &response.ctx;
+        let capture = self.renderer.camera_captures_pointer();
+        let mut changed = false;
+        while let Some((mut drag, first_motion)) = self
             .camera_drag
             .take()
             .map(|drag| (drag, 0))
-            .or_else(|| press.map(|(drag, first_motion)| (Box::new(drag), first_motion)))
+            .or_else(|| {
+                press
+                    .take()
+                    .map(|(drag, first_motion)| (Box::new(drag), first_motion))
+            })
             .filter(|(drag, _)| drag.view == response.id && response.has_focus())
-        else {
-            return Ok(false);
-        };
-        #[cfg(windows)]
-        if let Some(grab) = &mut drag.grab {
-            grab.observe();
-        }
-        let ctx = &response.ctx;
-        let (delta, held) = ctx.input(|input| {
-            pointer_motion(
-                input,
-                ORBIT_BUTTON,
-                first_motion,
-                drag.grab.is_some(),
-                &mut drag.last,
-            )
-        });
-        if delta != egui::Vec2::ZERO {
-            self.change_view(ViewCommand::Orbit {
-                yaw: -delta.x * 0.012,
-                pitch: -delta.y * 0.012,
-            })?;
-        }
-        if held {
-            if drag.grab.is_none() {
-                drag.grab = Some(CursorGrab::start_camera(
-                    ctx,
-                    response.interact_rect,
-                    &mut drag.last,
-                ));
-                ctx.request_repaint();
+        {
+            #[cfg(windows)]
+            if let Some(grab) = &mut drag.grab {
+                grab.observe();
             }
-            self.camera_drag = Some(drag);
-            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            let (delta, held, left) = ctx.input(|input| {
+                let left = if capture {
+                    None
+                } else {
+                    pointer_left_window(&input.events, first_motion)
+                };
+                let end = left.unwrap_or(input.events.len());
+                let (delta, held) = pointer_motion(
+                    &input.events[first_motion..end],
+                    ORBIT_BUTTON,
+                    left.is_some() || input.pointer.button_down(ORBIT_BUTTON),
+                    drag.grab.is_some(),
+                    &mut drag.last,
+                );
+                (delta, held && left.is_none(), left)
+            });
+            if delta != egui::Vec2::ZERO {
+                self.change_view(ViewCommand::Orbit {
+                    yaw: -delta.x * 0.012,
+                    pitch: -delta.y * 0.012,
+                })?;
+                changed = true;
+            }
+            if held {
+                if drag.grab.is_none() && capture {
+                    drag.grab = Some(CursorGrab::start_camera(
+                        ctx,
+                        response.interact_rect,
+                        &mut drag.last,
+                    ));
+                    ctx.request_repaint();
+                }
+                self.camera_drag = Some(drag);
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                break;
+            }
+            press = left.and_then(|index| CameraDrag::press(response, index + 1));
         }
-        Ok(delta != egui::Vec2::ZERO)
+        Ok(changed)
     }
 }
 
@@ -171,7 +186,7 @@ impl Editor {
                     && !menu_had_input
                     && CameraDrag::available(response);
                 let camera_press = (can_orbit && session.camera_drag.is_none())
-                    .then(|| CameraDrag::press(response))
+                    .then(|| CameraDrag::press(response, 0))
                     .flatten();
                 if std::mem::take(&mut session.focus_test_view)
                     || camera_press.is_some()

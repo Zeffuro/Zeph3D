@@ -99,6 +99,8 @@ impl EditorApp {
         #[cfg(feature = "wasm")]
         editor.set_rust_state_directory(recent_projects.state_directory().map(Path::to_owned));
         editor.set_script_snippet_directory(recent_projects.state_directory());
+        editor.load_scene_view(recent_projects.state_directory());
+        editor.load_recovery(recent_projects.state_directory());
         let (layout, error) = Layout::load(root);
         if let Some(error) = error {
             editor.error = Some(format!("Default layout restored: {error:#}"));
@@ -243,9 +245,33 @@ impl eframe::App for EditorApp {
         } else {
             self.poll_document_open(ctx);
         }
+        if !self.allow_close && !self.return_to_projects {
+            self.editor.update_recovery(ctx);
+        }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let revision = self.editor.session.revision();
+        let editing = self.editor.session.has_active_transaction();
+        self.draw_workbench(ui, frame);
+        if !self.allow_close
+            && !self.return_to_projects
+            && !self.editor.session.has_active_transaction()
+            && (editing || revision != self.editor.session.revision())
+        {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        if let Err(error) = self.layout.save_if_changed() {
+            eprintln!("zeph-editor: save layout: {error:#}");
+        }
+    }
+}
+
+impl EditorApp {
+    fn draw_workbench(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if ui.input(|input| input.viewport().close_requested())
             && (self.allow_close || (!self.has_unsaved_changes() && !self.close_after_export))
         {
@@ -511,6 +537,9 @@ impl eframe::App for EditorApp {
             self.show_document_dialog(ui.ctx());
             return;
         }
+        if self.editor.show_recovery(ui.ctx()) {
+            return;
+        }
         if let Some(created) = self.editor.show_new_scene_dialog(ui.ctx()) {
             if created && let Err(error) = self.activate_panel(Panel::Viewport) {
                 self.editor.error = Some(format!("Open viewport: {error:#}"));
@@ -531,6 +560,9 @@ impl eframe::App for EditorApp {
             return;
         }
         if self.editor.show_play_position_dialog(ui.ctx()) {
+            return;
+        }
+        if self.editor.show_goal_setup(ui.ctx()) {
             return;
         }
         if self.editor.show_demo_conversion(ui.ctx()) {
@@ -565,14 +597,6 @@ impl eframe::App for EditorApp {
         self.dispatch_scene_run_action(ui.ctx());
     }
 
-    fn on_exit(&mut self) {
-        if let Err(error) = self.layout.save_if_changed() {
-            eprintln!("zeph-editor: save layout: {error:#}");
-        }
-    }
-}
-
-impl EditorApp {
     fn open_help(&mut self, ctx: &egui::Context) {
         self.editor.navigation.abandon_capture();
         self.editor.release_game_input();

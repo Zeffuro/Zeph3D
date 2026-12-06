@@ -2,9 +2,11 @@ use std::{fs, path::Path};
 
 use anyhow::Result;
 use tempfile::tempdir;
-use zeph_asset::{Asset, AssetId, AssetKind, Dependency, DependencyKind, content_hash, encode};
+use zeph_asset::{
+    Asset, AssetId, AssetKind, Dependency, DependencyKind, FontAsset, content_hash, encode,
+};
 
-use super::super::{Index, JobProgress, scan, source};
+use super::super::{Changes, Index, JobProgress, scan, source};
 use super::DependencyState;
 use crate::editor::assets::runtime_ui_font::ATLAS;
 
@@ -231,6 +233,64 @@ fn bundled_atlas_ignores_legacy_source_guessing_and_preserves_managed_diagnostic
     verify_managed(read()?, DependencyState::Changed);
     fs::remove_file(root.join(project_source))?;
     verify_managed(read()?, DependencyState::Missing);
+    Ok(())
+}
+
+#[test]
+fn cooked_font_metadata_survives_missing_import_source_but_ignores_corrupt_container() -> Result<()>
+{
+    let project = tempdir()?;
+    let root = project.path();
+    let path = "assets/font/fixture.zasset";
+    let source_path = "source/fixture.ttf";
+    let face = include_bytes!("../../../../../fonts/AtkinsonHyperlegible-Regular.ttf");
+    let dependency = source_dep(source::path_id(Path::new(source_path))?, face);
+    let atlas = Asset::decode(ATLAS)?;
+    let id = AssetId::parse("font/fixture")?;
+    let mut cooked = FontAsset::encode(&id, &[dependency], face, atlas.payload)?;
+    put(root, path, &cooked)?;
+    put(root, source_path, face)?;
+
+    let read =
+        |previous: &Index| scan(root, previous, &Default::default(), &JobProgress::default());
+    let original = read(&Index::default())?;
+    let asset_row = original.find(Path::new(path)).unwrap();
+    let source_row = original.find(Path::new(source_path)).unwrap();
+    let indexed_font = &original.files[asset_row];
+    let font = indexed_font.font_metadata.as_ref().unwrap();
+    assert_eq!(font.family.as_deref(), Some("Atkinson Hyperlegible"));
+    assert_eq!(
+        font.license_url.as_deref(),
+        Some("https://scripts.sil.org/OFL")
+    );
+    assert!(original.files[source_row].font_metadata.is_none());
+    assert!(
+        original
+            .dependency_rows(asset_row)
+            .next()
+            .unwrap()
+            .detail
+            .state
+            == DependencyState::Current
+    );
+
+    fs::remove_file(root.join(source_path))?;
+    let missing = read(&original)?;
+    let row = missing.find(Path::new(path)).unwrap();
+    assert!(std::sync::Arc::ptr_eq(indexed_font, &missing.files[row]));
+    assert!(missing.dependency_rows(row).next().unwrap().detail.state == DependencyState::Missing);
+
+    *cooked.last_mut().unwrap() ^= 1;
+    put(root, path, &cooked)?;
+    let corrupt = scan(
+        root,
+        &missing,
+        &Changes::rearm_assets(),
+        &JobProgress::default(),
+    )?;
+    let file = &corrupt.files[corrupt.find(Path::new(path)).unwrap()];
+    assert!(file.font_metadata.is_none());
+    assert_eq!(file.error.as_deref(), Some("asset content hash mismatch"));
     Ok(())
 }
 

@@ -289,7 +289,7 @@ mod tests {
                 })
                 .count();
             println!(
-                "{role}: {:?} · {chromatic} chromatic opaque pixels",
+                "{role}: {:?}, {chromatic} chromatic opaque pixels",
                 image.size
             );
             assert!(

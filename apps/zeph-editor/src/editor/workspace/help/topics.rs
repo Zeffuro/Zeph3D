@@ -2,6 +2,7 @@ use super::{DOCUMENTATION_URL, Destination, Panel, StateMachine, matches_words};
 use crate::editor::{
     actions::{FRAME_SELECTION, PLAY_START, RUN_CURRENT_SCENE, TEST_UI},
     character::{MAKE_FINISH_MARKER, SET_CHARACTER},
+    goal::{ADD_GOAL, ADD_GOAL_TRIGGER},
     lighting::SET_ENTITY_HDR,
     particles::SET_PARTICLE_EMITTER,
     terrain::SET_TERRAIN,
@@ -210,9 +211,9 @@ pub(super) const TOPICS: &[Topic] = &[
     Topic::new(
         "Make a finish marker",
         "goal objective sensor finish status restart 2d 3d",
-        Some(Destination::Panel(Panel::Inspector)),
+        Some(Destination::GoalSetup),
     )
-    .actions(&[MAKE_FINISH_MARKER])
+    .actions(&[ADD_GOAL, ADD_GOAL_TRIGGER, MAKE_FINISH_MARKER])
     .manual_section("gameplay.html#make-a-finish-marker"),
     Topic::new(
         "Jump",

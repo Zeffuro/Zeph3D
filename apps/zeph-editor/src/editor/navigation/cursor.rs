@@ -6,34 +6,32 @@ use eframe::egui::{
 pub(in crate::editor) use windows::VisibleClip;
 
 pub(in crate::editor) fn pointer_motion(
-    input: &egui::InputState,
+    events: &[Event],
     button: PointerButton,
-    first_motion: usize,
+    button_down: bool,
     use_relative: bool,
     last: &mut Pos2,
 ) -> (Vec2, bool) {
     let mut position = None;
     let mut relative = None;
-    let release = input.events[first_motion..]
-        .iter()
-        .find_map(|event| match *event {
-            Event::PointerMoved(pointer) => {
-                position = Some(pointer);
-                None
-            }
-            Event::MouseMoved(delta) if use_relative => {
-                *relative.get_or_insert(Vec2::ZERO) += delta;
-                None
-            }
-            Event::PointerButton {
-                pos,
-                button: released,
-                pressed: false,
-                ..
-            } if released == button => Some(pos),
-            _ => None,
-        });
-    let held = release.is_none() && input.pointer.button_down(button);
+    let release = events.iter().find_map(|event| match *event {
+        Event::PointerMoved(pointer) => {
+            position = Some(pointer);
+            None
+        }
+        Event::MouseMoved(delta) if use_relative => {
+            *relative.get_or_insert(Vec2::ZERO) += delta;
+            None
+        }
+        Event::PointerButton {
+            pos,
+            button: released,
+            pressed: false,
+            ..
+        } if released == button => Some(pos),
+        _ => None,
+    });
+    let held = release.is_none() && button_down;
     if release.is_none() && !held {
         return (Vec2::ZERO, false);
     }

@@ -6,7 +6,7 @@ use zeph_streamline::ExportPolicy;
 
 mod dlss;
 
-const USAGE: &str = "Usage: zeph-pack [--replace] [--nvidia omit|if-available|require] [--nvidia-cache <folder>] <player-executable> <project-directory-or-manifest> <output-directory>\n       zeph-pack dlss info|install";
+const USAGE: &str = "Usage: zeph-pack [--replace] [--nvidia omit|if-available|require] [--nvidia-cache <folder>] <player-executable> <project-directory-or-manifest> <output-directory>\n       zeph-pack check-native <package-directory> <assembly-receipt-blake3>\n       zeph-pack dlss info|install";
 
 fn main() -> ExitCode {
     match run() {
@@ -23,6 +23,14 @@ fn run() -> Result<()> {
     let mut first = args.next();
     if first.as_deref().is_some_and(|arg| arg == "dlss") {
         return dlss::run(args);
+    }
+    if first.as_deref().is_some_and(|arg| arg == "check-native") {
+        let package = PathBuf::from(args.next().context(USAGE)?);
+        let hash = args.next().context(USAGE)?;
+        ensure!(args.next().is_none(), "{USAGE}");
+        let receipt = export::check_native(&package, hash.to_str().context(USAGE)?)?;
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        return Ok(());
     }
     if first.as_deref().is_some_and(|arg| arg == "--help") {
         ensure!(args.next().is_none(), "{USAGE}");

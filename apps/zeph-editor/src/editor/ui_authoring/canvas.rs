@@ -248,6 +248,7 @@ impl Editor {
             && self.finish_ui_widget_input(ui.ctx())
         {
             self.pick_ui_widget(canvas_point(canvas, point, settings.dimensions()))?;
+            ui.ctx().request_repaint();
         }
         Ok(())
     }
@@ -344,7 +345,7 @@ impl Editor {
             })
         });
         if let Some(selection) = selection {
-            self.select_ui_widget(Some(selection))?;
+            self.select_canvas_widget(Some(selection))?;
             self.ui_authoring.canvas_drag = hit;
         }
         Ok(())

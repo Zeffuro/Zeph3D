@@ -3,6 +3,7 @@ use std::{
     fs::{self, File, Metadata},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,14 +18,25 @@ use zeph_render::{Project, project_manifest_path, read_runtime_ui_asset_in};
 
 const MANIFEST: &str = "project.json";
 const ASSETS: &str = "assets";
+const PACKAGE_RECEIPT: &str = ".zeph-export-receipt.json";
 const COPY_CHUNK: usize = 128 * 1024;
 
+mod executable;
+mod font_notices;
+mod native_runner;
 mod nvidia;
+mod receipt;
 mod replacement;
+mod resume;
 mod verify;
 #[cfg(windows)]
 mod windows_icon;
+pub use executable::{MachArchitectures, PlayerHeader, inspect_player_header};
+pub use native_runner::{
+    NativeReceipt, NativeReview, NativeRunnerInfo, ReceiptTimestamp, check_native,
+};
 pub use nvidia::{NvidiaExport, NvidiaReceipt};
+pub use receipt::{ContentFile, Delivery, Evidence, Target, Validation};
 use replacement::ExistingPackage;
 
 pub struct Request<'a> {
@@ -70,6 +82,9 @@ pub struct Receipt {
     pub bytes: u64,
     pub checked_player: bool,
     pub manifest_hash: String,
+    pub evidence: Evidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_runner: Option<Box<NativeRunnerInfo>>,
     #[serde(skip_serializing_if = "NvidiaReceipt::is_omitted")]
     pub nvidia: NvidiaReceipt,
 }
@@ -134,11 +149,21 @@ pub fn execute(
 
 /// Check destination constraints without creating staging files.
 pub fn check_destination(project_root: &Path, output: &Path, replace: bool) -> Result<()> {
+    check_delivery_destination(project_root, output, replace, Target::CurrentHost)
+}
+
+pub fn check_delivery_destination(
+    project_root: &Path,
+    output: &Path,
+    replace: bool,
+    target: Target,
+) -> Result<()> {
     let output = output_path(output, replace)?;
     let project = project_directory(project_root)?;
     if replace {
         check_replacement_location(&project, &output)?;
-        ExistingPackage::check(&output).context("select an existing Zeph3D export")?;
+        ExistingPackage::check_for(&output, target.player_name())
+            .context("select an existing Zeph3D export")?;
     }
     Ok(())
 }
@@ -146,8 +171,34 @@ pub fn check_destination(project_root: &Path, output: &Path, replace: bool) -> R
 pub fn execute_with_nvidia(
     req: Request<'_>,
     nvidia: NvidiaExport<'_>,
+    on_progress: impl FnMut(Progress) -> Result<()>,
+) -> Result<Receipt> {
+    execute_delivery(req, nvidia, Delivery::default(), on_progress)
+}
+
+pub fn execute_delivery(
+    req: Request<'_>,
+    nvidia: NvidiaExport<'_>,
+    delivery: Delivery<'_>,
+    on_progress: impl FnMut(Progress) -> Result<()>,
+) -> Result<Receipt> {
+    if delivery.resume
+        && let Mode::Export { output, verify } = req.mode
+        && output.exists()
+    {
+        return resume::verify_existing(req, nvidia, delivery, output, verify, on_progress);
+    }
+    build_delivery(req, nvidia, delivery, false, on_progress)
+}
+
+fn build_delivery(
+    req: Request<'_>,
+    nvidia: NvidiaExport<'_>,
+    delivery: Delivery<'_>,
+    fingerprint_branded_player: bool,
     mut on_progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<Receipt> {
+    let started_at = SystemTime::now();
     let progress = Progress {
         phase: Phase::Prepare,
         completed_files: 0,
@@ -159,10 +210,25 @@ pub fn execute_with_nvidia(
         Mode::Export { output, verify } => (Some(output_path(output, false)?), false, verify),
         Mode::Replace { output, verify } => (Some(output_path(output, true)?), true, verify),
     };
+    ensure!(
+        delivery.target.local() || delivery.expected_player_hash.is_some(),
+        "Cross-platform export requires a verified player artifact hash"
+    );
+    ensure!(
+        delivery.target.local() || !checked_player,
+        "A native runner is required to check this target player"
+    );
+    ensure!(
+        delivery.target.local() || nvidia.policy == zeph_streamline::ExportPolicy::Omit,
+        "Cross-platform package assembly requires the NVIDIA runtime to be omitted"
+    );
     let project = project_directory(req.project_root)?;
     let previous = if let Some(path) = output.as_deref().filter(|_| replacing) {
         check_replacement_location(&project, path)?;
-        Some(ExistingPackage::inspect(path).context("select an existing Zeph3D export")?)
+        Some(
+            ExistingPackage::inspect_for(path, delivery.target.player_name())
+                .context("select an existing Zeph3D export")?,
+        )
     } else {
         None
     };
@@ -189,13 +255,14 @@ pub fn execute_with_nvidia(
     let stage_root = if replacing {
         scratch.path().join("previous-package")
     } else {
-        scratch.path().to_owned()
+        scratch.path().join(delivery.target.directory())
     };
     let mut stage = Stage {
         root: &stage_root,
         progress,
         report: &mut on_progress,
         buffer: vec![0; COPY_CHUNK],
+        content: Vec::new(),
     };
     stage.phase(Phase::Stage)?;
     stage
@@ -247,38 +314,64 @@ pub fn execute_with_nvidia(
         .filter(|id| !streams.contains(id))
         .collect();
     export_audio(&runtime_assets, &mut stage, cues.into_iter(), true)?;
-    export_assets(&cooked_assets, &mut stage, plan.cooked_asset_ids())?;
+    let font_notices = export_assets(&cooked_assets, &mut stage, plan.cooked_asset_ids())?;
     stage.copy(
         Path::new("Font Notices.txt"),
-        zeph_render::FONT_NOTICES.as_bytes(),
+        font_notices.document().as_bytes(),
     )?;
     stage.poll()?;
     let (player, metadata) = open_player(req.player)?;
-    let player_name = player_name();
-    let staged_player = stage.root.join(&player_name);
-    if output.is_some() {
+    let player_name = delivery.target.player_name();
+    let staged_player = stage.root.join(player_name);
+    let stage_player = output.is_some()
+        || (fingerprint_branded_player
+            && cfg!(windows)
+            && delivery.target.local()
+            && icon.is_some());
+    let source_player_hash;
+    if stage_player {
         let copied = stage
-            .copy(Path::new(&player_name), player)
+            .copy(Path::new(player_name), player)
             .context("copy player executable")?;
         ensure!(
             copied == metadata.len(),
             "player executable changed size during export"
         );
+        source_player_hash = stage.content.last().expect("copied player").blake3.clone();
         #[cfg(windows)]
-        if let Some(icon) = &icon {
+        if delivery.target.local()
+            && let Some(icon) = &icon
+        {
             windows_icon::replace(&staged_player, icon)
                 .context("embed the game icon in the Windows executable")?;
             stage.progress.staged_bytes =
                 stage.progress.staged_bytes - copied + fs::metadata(&staged_player)?.len();
+            let entry = stage.content.last_mut().expect("copied player");
+            entry.bytes = fs::metadata(&staged_player)?.len();
+            entry.blake3 = file_hash(File::open(&staged_player)?)?;
         }
         fs::set_permissions(&staged_player, metadata.permissions())
             .context("preserve player permissions")?;
+    } else {
+        source_player_hash = file_hash(player)?;
     }
-    let abi_player = if output.is_some() {
+    if let Some(expected) = delivery.expected_player_hash {
+        ensure!(
+            source_player_hash.eq_ignore_ascii_case(expected),
+            "Player artifact hash changed or does not match the profile"
+        );
+    }
+    let bundled_player_hash = if stage_player {
+        stage.content.last().expect("copied player").blake3.clone()
+    } else {
+        source_player_hash.clone()
+    };
+    let abi_player = if stage_player {
         &staged_player
     } else {
         req.player
     };
+    let nvidia_policy = nvidia.policy;
     let nvidia = nvidia::stage(&mut stage, &plan, nvidia, abi_player)?;
 
     stage.phase(Phase::Validate)?;
@@ -286,26 +379,100 @@ pub fn execute_with_nvidia(
         .and_then(|project| project.verify_script_property_assets())
         .context("validate standalone project")?;
     stage.poll()?;
+    if checked_player {
+        stage.phase(Phase::Verify)?;
+        verify::package(
+            stage.root,
+            std::process::Command::new(&staged_player),
+            || stage.poll(),
+        )?;
+    }
+    stage
+        .content
+        .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    let profile = delivery.profile.unwrap_or(if checked_player {
+        "checked"
+    } else {
+        "standalone"
+    });
+    let profile_blake3 = blake3::hash(&serde_json::to_vec(&(
+        delivery.target.resolved(),
+        profile,
+        nvidia_policy,
+    ))?)
+    .to_hex()
+    .to_string();
+    let evidence = Evidence {
+        version: 1,
+        target: delivery.target.resolved(),
+        build_host: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        player_source: PathBuf::from(req.player.file_name().unwrap_or_default()),
+        player_source_blake3: source_player_hash,
+        player_blake3: bundled_player_hash,
+        source_player_hash_verified: delivery.expected_player_hash.is_some(),
+        profile_blake3,
+        validation: if checked_player {
+            Validation::NativePlayerCheck
+        } else if delivery.target.local() {
+            Validation::Structural
+        } else {
+            Validation::RequiresNativeRunner
+        },
+        needs_executable_permission: cfg!(windows) && !delivery.target.local(),
+        content: std::mem::take(&mut stage.content),
+        started_at,
+        validated_at: SystemTime::now(),
+        resumed: false,
+    };
     let Some(output) = output else {
         return Ok(Receipt {
             output: None,
             player: None,
             previous_output: None,
-            files: stage.progress.completed_files + 1,
-            bytes: stage.progress.staged_bytes + metadata.len(),
+            files: stage.progress.completed_files + usize::from(!stage_player),
+            bytes: stage.progress.staged_bytes + if stage_player { 0 } else { metadata.len() },
             checked_player: false,
             manifest_hash,
+            evidence,
+            native_runner: None,
             nvidia,
         });
     };
-    if checked_player {
-        stage.phase(Phase::Verify)?;
-        verify::package(stage.root, &staged_player, || stage.poll())?;
+    let progress = stage.progress;
+    let mut receipt = Receipt {
+        player: Some(output.join(player_name)),
+        output: Some(output.clone()),
+        previous_output: replacing.then_some(stage_root.clone()),
+        files: progress.completed_files,
+        bytes: progress.staged_bytes,
+        checked_player,
+        manifest_hash,
+        evidence,
+        native_runner: None,
+        nvidia,
+    };
+    let receipt_path = stage.root.join(PACKAGE_RECEIPT);
+    let mut receipt_file = File::create_new(&receipt_path)?;
+    serde_json::to_writer_pretty(
+        &mut receipt_file,
+        &receipt::PackageRecord {
+            manifest_hash: &receipt.manifest_hash,
+            files: receipt.files,
+            bytes: receipt.bytes,
+            evidence: &receipt.evidence,
+        },
+    )?;
+    receipt_file.sync_all()?;
+    drop(receipt_file);
+    if receipt.evidence.validation == Validation::RequiresNativeRunner {
+        receipt.native_runner = Some(Box::new(NativeRunnerInfo {
+            assembly_blake3: file_hash(File::open(receipt_path)?)?,
+            review: None,
+        }));
     }
-
     stage.phase(Phase::Install)?;
     let installed = if let Some(previous) = previous {
-        previous.verify(&output)?;
+        previous.verify_for(&output, player_name)?;
         verify::exchange(stage.root, &output, &scratch.path().join("exchange-spare"))
     } else {
         install(stage.root, &output)
@@ -317,18 +484,9 @@ pub fn execute_with_nvidia(
             format!("install package at {}", output.display())
         }
     })?;
-    let progress = stage.progress;
-    let receipt = Receipt {
-        player: Some(output.join(player_name)),
-        output: Some(output),
-        previous_output: replacing.then_some(stage_root),
-        files: progress.completed_files,
-        bytes: progress.staged_bytes,
-        checked_player,
-        manifest_hash,
-        nvidia,
-    };
-    let _ = scratch.keep();
+    if replacing {
+        let _ = scratch.keep();
+    }
     Ok(receipt)
 }
 
@@ -338,8 +496,12 @@ fn parent_or_current(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn player_name() -> String {
-    format!("zeph-player{}", std::env::consts::EXE_SUFFIX)
+fn file_hash(reader: impl Read) -> Result<String> {
+    Ok(blake3::Hasher::new()
+        .update_reader(reader)?
+        .finalize()
+        .to_hex()
+        .to_string())
 }
 
 fn project_directory(root: &Path) -> Result<PathBuf> {
@@ -390,6 +552,7 @@ struct Stage<'a> {
     progress: Progress,
     report: &'a mut dyn FnMut(Progress) -> Result<()>,
     buffer: Vec<u8>,
+    content: Vec<ContentFile>,
 }
 
 impl Stage<'_> {
@@ -407,6 +570,7 @@ impl Stage<'_> {
         fs::create_dir_all(destination.parent().expect("package path has a parent"))?;
         let mut output = File::create_new(&destination)?;
         let mut copied = 0;
+        let mut hash = blake3::Hasher::new();
         loop {
             let count = match source.read(&mut self.buffer) {
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -416,11 +580,21 @@ impl Stage<'_> {
                 break;
             }
             output.write_all(&self.buffer[..count])?;
+            hash.update(&self.buffer[..count]);
             copied += count as u64;
             self.progress.staged_bytes += count as u64;
             self.poll()?;
         }
         self.progress.completed_files += 1;
+        self.content.push(ContentFile {
+            path: relative
+                .iter()
+                .map(|name| name.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            bytes: copied,
+            blake3: hash.finalize().to_hex().to_string(),
+        });
         self.poll()?;
         Ok(copied)
     }
@@ -448,9 +622,10 @@ fn export_assets<'a>(
     directory: &CookedAssetDir,
     stage: &mut Stage<'_>,
     ids: impl Iterator<Item = &'a AssetId>,
-) -> Result<()> {
+) -> Result<font_notices::FontNotices> {
     let mut pending: Vec<_> = ids.cloned().map(|id| (id, None)).collect();
     let mut exported = HashMap::new();
+    let mut font_notices = font_notices::FontNotices::default();
     fs::create_dir_all(stage.root.join(ASSETS)).context("stage assets directory")?;
     while let Some((id, expected)) = pending.pop() {
         stage.poll()?;
@@ -493,10 +668,11 @@ fn export_assets<'a>(
                     .with_context(|| format!("validate environment {id}"))?;
             }
             AssetKind::Font => {
-                FontAsset::decode(&asset)?
-                    .atlas
+                let font = FontAsset::decode(&asset)?;
+                font.atlas
                     .transcode(false)
                     .with_context(|| format!("validate font atlas {id}"))?;
+                font_notices.record(&id, &font.source);
             }
         }
 
@@ -512,7 +688,7 @@ fn export_assets<'a>(
                 .map(|dependency| (dependency.id, Some(dependency.hash))),
         );
     }
-    Ok(())
+    Ok(font_notices)
 }
 
 fn check_embedded_textures(

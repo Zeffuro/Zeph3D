@@ -30,7 +30,7 @@ impl Editor {
         match scene.scene.runtime_ui_mode() {
             RuntimeUiMode::Inherit => {
                 ui.weak(
-                    "Choose Local UI override in Runtime UI to edit this scene’s gameplay actions.",
+                    "Choose Use scene attachment in Runtime UI to edit this scene’s gameplay actions.",
                 );
                 return;
             }

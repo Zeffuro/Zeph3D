@@ -97,6 +97,7 @@ fn record(
         source,
         hash,
         dependencies,
+        font_metadata: None,
         error: None,
         decal_texture_srgb: (kind == BrowserKind::Texture).then_some(true),
         searchable,

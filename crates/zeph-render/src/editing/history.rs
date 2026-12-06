@@ -10,6 +10,7 @@ impl EditCommand {
             Self::ShareBehaviorGraph { .. } => "Share gameplay state machine",
             Self::CreateRuntimeUi { .. } => "Create Runtime UI",
             Self::MakeFinishMarker { .. } => "Make Finish Marker",
+            Self::AddGoalTrigger { .. } => "Add goal trigger",
             Self::LinkRuntimeUi { .. } => "Link Runtime UI",
             Self::SetDefaultRuntimeUi { .. } => "Change default Runtime UI",
             Self::SetSceneRuntimeUiMode { .. } => "Change scene Runtime UI mode",
@@ -100,6 +101,7 @@ impl EditCommand {
 impl EntityPropertyEdit {
     fn history_label(&self) -> &'static str {
         match self {
+            Self::RevertPrefab { .. } => "Revert prefab properties",
             Self::Name { .. } => "Rename entity",
             Self::Transform { property, .. } => match property {
                 EntityTransformField::Translation => "Move entities",

@@ -1,7 +1,6 @@
 use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use eframe::egui;
 use serde_json::{Value, json};
 use zeph_editor::extensions::{
     API_VERSION, ActionOperation, Capability, Contribution, ContributionRole, Descriptor, PanelId,
@@ -10,7 +9,7 @@ use zeph_editor::extensions::{
 use zeph_render::{
     Entity, EntityTransform, EntityVisual,
     components::ComponentSet,
-    editing::{EditCommand, EditSession},
+    editing::{EditCommand, MarkerSize},
 };
 use zeph_rhi::AntiAliasing;
 
@@ -23,6 +22,7 @@ use super::{
     scene_entities,
 };
 
+mod marker_size;
 mod offset_tools;
 mod packages;
 mod panels;
@@ -51,7 +51,7 @@ const DESCRIPTORS: &[Descriptor] = &[Descriptor {
             label: "Insert marker",
             role: ContributionRole::Action {
                 operation: ActionOperation::CreateCube {
-                    id_prefix: "showcase-marker",
+                    id_prefix: MarkerSize::ENTITY_PREFIX,
                     name: "Showcase Marker",
                 },
             },
@@ -80,10 +80,10 @@ const DESCRIPTORS: &[Descriptor] = &[Descriptor {
             },
         },
         Contribution {
-            id: "showcase-tools/marker-size",
-            label: "Marker size",
+            id: MarkerSize::ID,
+            label: MarkerSize::LABEL,
             role: ContributionRole::UniformScale {
-                entity_prefix: "showcase-marker",
+                entity_prefix: MarkerSize::ENTITY_PREFIX,
             },
         },
         offset_tools::CONTRIBUTION,
@@ -110,16 +110,9 @@ pub(super) struct Extensions {
     search: String,
     preferences_category: preferences_panel::Category,
     font_edit: FontEdit,
-    property_drafts: BTreeMap<&'static str, PropertyDraft>,
+    marker_size_draft: Option<marker_size::PropertyDraft>,
     sync_panels: bool,
     panel_focus: Option<(PanelId, Panel)>,
-}
-
-struct PropertyDraft {
-    scene: String,
-    entity: String,
-    revision: u64,
-    size: f32,
 }
 
 impl Extensions {
@@ -137,7 +130,7 @@ impl Extensions {
                 search: String::new(),
                 preferences_category: preferences_panel::Category::default(),
                 font_edit: FontEdit::default(),
-                property_drafts: BTreeMap::new(),
+                marker_size_draft: None,
                 sync_panels: false,
                 panel_focus: None,
             },
@@ -326,7 +319,7 @@ impl Editor {
 
     pub(super) fn set_editor_appearance(&mut self, appearance: AppearanceSettings) -> Result<()> {
         let mut candidate = self.extensions.current().clone();
-        if candidate.appearance.active_custom_font() != appearance.active_custom_font() {
+        if appearance.font_selection_changed(&candidate.appearance) {
             appearance.validate_font()?;
         }
         candidate.appearance = appearance;
@@ -386,6 +379,8 @@ impl Editor {
         candidate.viewport_anti_aliasing = AntiAliasing::Off.as_str().into();
         candidate.viewport_resolution = Default::default();
         candidate.construction_grid = Values::default().construction_grid;
+        candidate.hide_scene_rmb_cursor = false;
+        candidate.save_before_play = false;
         candidate.lightweight_preview = false;
         candidate.fast_indexed_drag = None;
         candidate.hide_asset_drop_preview = false;
@@ -415,9 +410,9 @@ impl Editor {
     fn use_extension_registry(&mut self, registry: Registry) {
         self.assets
             .cancel_unregistered_import(|id| registry.find(id).is_some());
-        self.extensions
-            .property_drafts
-            .retain(|id, _| registry.find(id).is_some());
+        if registry.find(MarkerSize::ID).is_none() {
+            self.extensions.marker_size_draft = None;
+        }
         self.extensions.registry = registry;
         self.extensions.refresh_packages();
     }
@@ -579,31 +574,6 @@ impl Editor {
         })
     }
 
-    pub(super) fn set_extension_property(&mut self, id: &str, value: f32) -> Result<()> {
-        self.ensure_editing()?;
-        ensure!(
-            !self.session.has_active_transaction(),
-            "Finish or cancel the current edit first"
-        );
-        let contribution = self.extensions.find(id)?;
-        let entity = property_entity(
-            &self.session,
-            &self.selected,
-            self.entities.selected(),
-            contribution,
-        )
-        .context("Select a matching marker first")?;
-        let transform = EntityTransform {
-            scale: [value; 3],
-            ..entity.transform
-        };
-        self.apply_edit(EditCommand::SetEntityTransform {
-            scene: self.selected.clone(),
-            entity: entity.id.clone(),
-            transform,
-        })
-    }
-
     pub(super) fn import_extension_asset(
         &mut self,
         id: &str,
@@ -624,84 +594,4 @@ impl Editor {
         );
         self.assets.start_registered_import(entry.id, request)
     }
-
-    pub(super) fn extension_inspector(&mut self, ui: &mut egui::Ui) {
-        let mut edit = None;
-        let revision = self.session.revision();
-        for entry in self.extensions.registry.active() {
-            if !self
-                .entities
-                .matches_property(&[entry.label, entry.id, "extension"])
-            {
-                continue;
-            }
-            let Some(entity) = property_entity(
-                &self.session,
-                &self.selected,
-                self.entities.selected(),
-                entry,
-            ) else {
-                continue;
-            };
-            let original = entity.transform.scale;
-            let make_draft = || PropertyDraft {
-                scene: self.selected.clone(),
-                entity: entity.id.clone(),
-                revision,
-                size: original[0],
-            };
-            let draft = self
-                .extensions
-                .property_drafts
-                .entry(entry.id)
-                .or_insert_with(make_draft);
-            if draft.scene != self.selected
-                || draft.entity != entity.id
-                || draft.revision != revision
-            {
-                *draft = make_draft();
-            }
-            ui.add_enabled_ui(!self.session.has_active_transaction(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(entry.label);
-                    ui.add(
-                        egui::DragValue::new(&mut draft.size)
-                            .speed(0.01)
-                            .update_while_editing(false),
-                    );
-                    if ui
-                        .add_enabled([draft.size; 3] != original, egui::Button::new("Apply"))
-                        .clicked()
-                    {
-                        edit = Some((entry.id, draft.size));
-                    }
-                });
-            });
-        }
-        if let Some((id, size)) = edit
-            && let Err(error) = self.set_extension_property(id, size)
-        {
-            self.error = Some(format!("{error:#}"));
-        }
-    }
-}
-
-fn property_entity<'a>(
-    session: &'a EditSession,
-    scene: &str,
-    active: Option<&str>,
-    entry: &Contribution,
-) -> Option<&'a Entity> {
-    let ContributionRole::UniformScale { entity_prefix } = entry.role else {
-        return None;
-    };
-    let active = active?;
-    let suffix = active.strip_prefix(entity_prefix)?.strip_prefix('-')?;
-    if suffix.is_empty() || !suffix.bytes().all(|digit| digit.is_ascii_digit()) {
-        return None;
-    }
-    scene_entities(session, scene)?
-        .entities
-        .iter()
-        .find(|entity| entity.id == active)
 }

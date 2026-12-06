@@ -17,11 +17,17 @@ pub(super) fn tools() -> Vec<Value> {
     let mut edit_group = object(json!({
         "scene":string, "entities":{"type":"array","minItems":1,"items":string},
         "present":{"type":"boolean"},
+        "revert":{"description":"Restore prefab inheritance. Use true for a name, visual or component, or map transform fields to axes.","oneOf":[
+            {"const":true},
+            {"type":"object","minProperties":1,"additionalProperties":false,
+             "properties":{"translation": axes(), "rotation_degrees": axes(), "scale": axes()}}
+        ]},
         "component":string, "fields":{"type":"object","minProperties":1,
         "description":"Field IDs mapped to values. Use null to reset a field that has a default."}
     }));
     edit_group["required"] = json!(["scene", "entities", "component"]);
-    edit_group["anyOf"] = json!([{"required":["fields"]},{"required":["present"]}]);
+    edit_group["anyOf"] =
+        json!([{"required":["fields"]},{"required":["present"]},{"required":["revert"]}]);
     let descriptions = [
         (
             "Read scene IDs, asset IDs, prefab IDs and the session revision.",
@@ -65,6 +71,10 @@ pub(super) fn tools() -> Vec<Value> {
     NAMES.iter().zip(descriptions).map(|(name,(description,fields))| {
         json!({"name":name,"description":description,"inputSchema":object(fields)})
     }).collect()
+}
+
+fn axes() -> Value {
+    json!({"type":"array","minItems":1,"uniqueItems":true,"items":{"enum":["x","y","z"]}})
 }
 
 fn object(fields: Value) -> Value {

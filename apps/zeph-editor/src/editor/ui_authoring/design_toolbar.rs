@@ -1,7 +1,9 @@
 use eframe::egui;
 use zeph_ui::Widget;
 
-use super::{document_for_scene, inspector::layer_label, pages};
+use super::{
+    HierarchyReveal, document_for_scene, inspector::layer_label, navigation::Destination, pages,
+};
 use crate::editor::{Editor, actions::TEST_UI};
 
 impl Editor {
@@ -9,18 +11,26 @@ impl Editor {
         let Some(mut settings) = self.runtime_ui_preview() else {
             return false;
         };
-        let Some((_, document)) = document_for_scene(&self.session, &self.selected) else {
+        let Some((document_id, document)) = document_for_scene(&self.session, &self.selected)
+        else {
             return false;
         };
         let original = settings;
         let original_section_defaults = self.ui_preview_section_defaults();
         let mut section_defaults = original_section_defaults;
         ui.heading("UI Canvas");
-        if let Ok(scene) = self.session.inspect_scene(&self.selected) {
-            let summary = super::attachment::summary(scene.scene);
-            ui.add(egui::Label::new(egui::RichText::new(&summary).weak()).truncate())
-                .on_hover_text(summary);
-        }
+        let project = self.session.project();
+        let uses = super::attachment::document_scenes(project, document_id)
+            .take(2)
+            .count();
+        let title = if super::attachment::document_is_shared(project, document_id, uses) {
+            "Shared UI"
+        } else {
+            "UI document"
+        };
+        let summary = format!("{title} ({document_id})");
+        ui.add(egui::Label::new(egui::RichText::new(&summary).weak()).truncate())
+            .on_hover_text(summary);
         ui.add_enabled_ui(self.scene_navigation_enabled(), |ui| {
             egui::ComboBox::from_id_salt("canvas-page")
                 .selected_text(layer_label(settings.layer))
@@ -88,11 +98,15 @@ impl Editor {
                     );
             }
         });
-        if settings != original
-            && self.finish_ui_widget_input(ui.ctx())
-            && let Err(error) = self.set_ui_preview(Some(settings))
-        {
-            self.error = Some(format!("UI Canvas: {error:#}"));
+        if settings != original && self.finish_ui_widget_input(ui.ctx()) {
+            match self.set_ui_preview(Some(settings)) {
+                Ok(()) if settings.layer != original.layer => {
+                    self.entities.clear_selection();
+                    self.ui_authoring.reveal_hierarchy_page = Some(HierarchyReveal::Selection);
+                }
+                Ok(()) => {}
+                Err(error) => self.error = Some(format!("UI Canvas: {error:#}")),
+            }
         }
         if section_defaults != original_section_defaults
             && self.finish_ui_widget_input(ui.ctx())
@@ -106,10 +120,9 @@ impl Editor {
             .clicked()
             && self.finish_ui_widget_input(ui.ctx())
         {
-            if let Err(error) = self.select_ui_widget(None) {
+            if let Err(error) = self.navigate_ui_document(Destination::Document) {
                 self.error = Some(format!("UI Document: {error:#}"));
             } else {
-                self.entities.clear_selection();
                 Self::request_ui_inspector(ui.ctx());
             }
         }

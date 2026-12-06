@@ -136,6 +136,101 @@ fn play_camera_drag_uses_relative_motion_until_the_matching_release() -> Result<
     Ok(())
 }
 
+fn disable_camera_capture(editor: &mut Editor) -> Result<()> {
+    editor.change_play(Command::Stop)?;
+    let scene = editor.selected.clone();
+    let mut config = editor
+        .session
+        .inspect_scene(&scene)?
+        .scene
+        .entities()
+        .and_then(|entities| entities.character.clone())
+        .unwrap();
+    config.camera.look.capture_on_drag = false;
+    editor.apply_edit(EditCommand::SetCharacter {
+        scene,
+        character: Some(Box::new(config)),
+    })?;
+    editor.change_play(Command::Start)?;
+    editor.change_play(Command::Pause)?;
+    Ok(())
+}
+
+#[test]
+fn play_camera_drag_uses_absolute_motion_without_a_grab_when_disabled() -> Result<()> {
+    let ctx = egui::Context::default();
+    let mut editor = editor(false)?;
+    disable_camera_capture(&mut editor)?;
+    let initial = camera(&editor);
+    frame(&mut editor, &ctx, true, vec![])?;
+    assert!(frame(&mut editor, &ctx, true, vec![button(INSIDE, true)])?.is_empty());
+    assert!(editor.game_camera_dragging());
+    assert!(
+        frame(
+            &mut editor,
+            &ctx,
+            true,
+            vec![button(INSIDE + vec2(15.0, 0.0), false), Event::PointerGone]
+        )?
+        .is_empty()
+    );
+    assert!(!editor.game_camera_dragging());
+    editor.change_play(Command::Step)?;
+    assert_ne!(camera(&editor), initial);
+    Ok(())
+}
+
+#[test]
+fn play_camera_drag_releases_when_absolute_position_is_lost() -> Result<()> {
+    let ctx = egui::Context::default();
+    let mut editor = editor(false)?;
+    disable_camera_capture(&mut editor)?;
+    frame(&mut editor, &ctx, true, vec![])?;
+    frame(&mut editor, &ctx, true, vec![button(INSIDE, true)])?;
+    assert!(editor.game_camera_dragging());
+
+    frame(
+        &mut editor,
+        &ctx,
+        true,
+        vec![
+            Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: egui::TouchPhase::End,
+                pos: INSIDE,
+                force: None,
+            },
+            Event::PointerGone,
+        ],
+    )?;
+    assert!(editor.game_camera_dragging());
+
+    frame(
+        &mut editor,
+        &ctx,
+        true,
+        vec![Event::PointerGone, Event::PointerMoved(OUTSIDE)],
+    )?;
+    assert!(!editor.game_camera_dragging());
+    frame(&mut editor, &ctx, true, vec![Event::PointerMoved(INSIDE)])?;
+    assert!(!editor.game_camera_dragging());
+    frame(&mut editor, &ctx, true, vec![button(INSIDE, true)])?;
+    assert!(editor.game_camera_dragging());
+    frame(
+        &mut editor,
+        &ctx,
+        true,
+        vec![
+            Event::PointerGone,
+            Event::PointerMoved(INSIDE),
+            button(INSIDE, true),
+        ],
+    )?;
+    assert!(editor.game_camera_dragging());
+    Ok(())
+}
+
 #[test]
 fn play_camera_drag_cancels_on_escape_and_blur_until_a_fresh_press() -> Result<()> {
     let ctx = egui::Context::default();

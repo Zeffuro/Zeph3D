@@ -1,4 +1,37 @@
 use super::*;
+
+#[test]
+fn first_person_places_the_camera_at_the_eye_and_clamps_scaled_input() {
+    let config = CameraRigConfig {
+        pitch: 0.0,
+        auto_orbit_degrees_per_second: 90.0,
+        look: CameraLook {
+            perspective: CameraPerspective::FirstPerson,
+            sensitivity: 2.0,
+            pitch_limits: [-0.3, 0.4],
+            ..CameraLook::default()
+        },
+        ..CameraRigConfig::default()
+    };
+    let feet = Vec3::new(1.0, 2.0, 3.0);
+    let mut camera = CameraRig::new(config, feet).unwrap();
+    camera
+        .step::<Infallible>(feet, Vec2::ZERO, 1.0 / 60.0, |_| {
+            panic!("First person has no obstruction arm")
+        })
+        .unwrap();
+    assert_eq!(camera.yaw(), config.yaw);
+    camera
+        .step::<Infallible>(feet, Vec2::new(0.25, 0.3), 1.0 / 60.0, |_| {
+            panic!("First person has no obstruction arm")
+        })
+        .unwrap();
+    assert_eq!(camera.eye(), feet + Vec3::Y * config.target_height);
+    assert_eq!(camera.distance(), 0.0);
+    assert!(!camera.obstructed());
+    assert!((camera.yaw() - 0.5).abs() < 1e-6);
+    assert!((camera.pitch() - 0.4).abs() < 1e-6);
+}
 use std::{convert::Infallible, f32::consts::FRAC_PI_2};
 
 fn clear(_: CameraCast) -> Result<Option<f32>, Infallible> {

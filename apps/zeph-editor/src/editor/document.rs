@@ -8,6 +8,55 @@ use std::{
 use zeph_render::editing::EditSession;
 pub(crate) use zeph_render::editing::document::{ProjectDocument as Document, install_copy};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SaveOutcome {
+    Unchanged,
+    Saved,
+}
+
+impl super::Editor {
+    pub(super) fn save_all_documents(&mut self) -> Result<SaveOutcome> {
+        let scripts = self.save_script_edits().context("Save scripts")?;
+        let project = self.save_project()?;
+        if scripts == SaveOutcome::Saved || project == SaveOutcome::Saved {
+            self.status = "Saved changes".into();
+            self.error = None;
+            Ok(SaveOutcome::Saved)
+        } else {
+            Ok(SaveOutcome::Unchanged)
+        }
+    }
+
+    pub(super) fn save_before_play(&mut self) -> Result<()> {
+        if self.session.is_dirty() {
+            let document = self.document.as_ref().context("No document is open")?;
+            document.check_source().with_context(|| {
+                format!(
+                    "{} changed on disk. Reopen or save a copy before Play.",
+                    document.path().display()
+                )
+            })?;
+        }
+        self.save_all_documents().map(|_| ())
+    }
+
+    pub(super) fn save_project(&mut self) -> Result<SaveOutcome> {
+        let document = self.document.as_mut().context("No document is open")?;
+        if !self.session.is_dirty() {
+            return Ok(SaveOutcome::Unchanged);
+        }
+        document
+            .save(&mut self.session)
+            .with_context(|| format!("Save project {}", document.path().display()))?;
+        self.status = "Project saved".into();
+        self.error = None;
+        if let Err(error) = self.discard_session_recovery() {
+            self.error = Some(format!("Project saved. Retire recovery copy: {error:#}"));
+        }
+        Ok(SaveOutcome::Saved)
+    }
+}
+
 const MAX_DRAFT_BYTES: u64 = 4 * 1024 * 1024;
 const DRAFT_VERSION: u32 = 1;
 
@@ -92,6 +141,12 @@ impl DraftRecovery for Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::{
+        Editor,
+        actions::{SAVE, SAVE_ALL},
+        play,
+    };
+    use eframe::egui;
     use std::path::Path;
     use zeph_render::{EntityTransform, SceneDocuments, editing::EditCommand};
 
@@ -139,6 +194,63 @@ mod tests {
         }]
     }"#;
 
+    #[test]
+    fn save_all_and_opt_in_save_before_play_respect_external_project_edits() -> Result<()> {
+        for save_before_play in [false, true] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().join("project.json");
+            fs::write(&path, MANIFEST)?;
+            fs::write(
+                root.path().join(".zeph-editor-preferences.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1,
+                    "save_before_play": save_before_play,
+                }))?,
+            )?;
+            let (document, session) = Document::load(&path)?;
+            let mut editor = Editor::from_session(session, root.path(), None);
+            editor.document = Some(document);
+            assert_eq!(editor.save_all_documents()?, SaveOutcome::Unchanged);
+            editor.apply_edit(EditCommand::SetProjectTitle {
+                title: "Local edit".into(),
+            })?;
+            editor.change_play(play::Command::Start)?;
+            editor.change_play(play::Command::Stop)?;
+            assert_eq!(editor.session.is_dirty(), !save_before_play);
+            let on_disk = Document::load(&path)?.1;
+            assert_eq!(
+                on_disk.project().title,
+                if save_before_play {
+                    "Local edit"
+                } else {
+                    "Project"
+                }
+            );
+            editor.invoke_action(SAVE_ALL, None)?;
+
+            editor.apply_edit(EditCommand::SetProjectTitle {
+                title: "Pending change".into(),
+            })?;
+            let external = fs::read(&path)?;
+            let mut external: serde_json::Value = serde_json::from_slice(&external)?;
+            external["title"] = "External change".into();
+            let external = serde_json::to_vec(&external)?;
+            fs::write(&path, &external)?;
+            let result = editor.change_play(play::Command::Start);
+            if save_before_play {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("changed on disk"));
+                assert!(!editor.play.active());
+            } else {
+                result?;
+                editor.change_play(play::Command::Stop)?;
+            }
+            assert_eq!(fs::read(&path)?, external);
+            assert!(editor.session.is_dirty());
+        }
+        Ok(())
+    }
+
     fn edited_document() -> Result<(tempfile::TempDir, Document, EditSession)> {
         let root = tempfile::tempdir()?;
         fs::write(root.path().join("project.json"), MANIFEST)?;
@@ -170,6 +282,110 @@ mod tests {
             .parent()
             .unwrap()
             .join(document["scene_files"][0]["path"].as_str().unwrap()))
+    }
+
+    fn press_save(editor: &mut Editor, project_settings: bool) {
+        let context = egui::Context::default();
+        let input = egui::RawInput {
+            modifiers: egui::Modifiers::COMMAND,
+            events: vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: Some(egui::Key::S),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+        let _ = context.run_ui(input, |ui| {
+            if project_settings {
+                editor.handle_project_settings_shortcut(ui.ctx());
+            } else {
+                editor.handle_shortcut(ui.ctx());
+            }
+        });
+    }
+
+    #[test]
+    fn project_save_keeps_clean_shortcuts_quiet_and_saves_dirty_split_documents() -> Result<()> {
+        let (root, path) = split_document()?;
+        let (document, session) = Document::load(&path)?;
+        let mut editor = Editor::from_session(session, root.path(), None);
+        editor.document = Some(document);
+        let original_index = fs::read(&path)?;
+        let original_scene = scene_file(&path)?;
+        let original_scene_bytes = fs::read(&original_scene)?;
+        let original_status = editor.status.clone();
+
+        press_save(&mut editor, false);
+        press_save(&mut editor, true);
+        editor.invoke_action(SAVE, None)?;
+        assert!(editor.error.is_none());
+        assert_eq!(editor.status, original_status);
+        assert_eq!(fs::read(&path)?, original_index);
+        assert_eq!(fs::read(&original_scene)?, original_scene_bytes);
+
+        editor.session.execute(EditCommand::SetProjectTitle {
+            title: "Saved index".into(),
+        })?;
+        press_save(&mut editor, false);
+        assert!(editor.error.is_none());
+        assert!(!editor.session.is_dirty());
+        assert_eq!(editor.status, "Project saved");
+        assert_eq!(scene_file(&path)?, original_scene);
+        assert_eq!(fs::read(&original_scene)?, original_scene_bytes);
+        assert_eq!(Document::load(&path)?.1.project().title, "Saved index");
+
+        editor.session.execute(EditCommand::SetSceneTitle {
+            scene: "workshop".into(),
+            title: "Saved scene".into(),
+        })?;
+        press_save(&mut editor, true);
+        assert!(editor.error.is_none());
+        assert!(!editor.session.is_dirty());
+        assert_ne!(scene_file(&path)?, original_scene);
+        assert_eq!(
+            Document::load(&path)?.1.project().scenes[0].title,
+            "Saved scene"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn project_save_reports_a_blocked_replace_and_can_retry() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, path) = split_document()?;
+        let bytes = fs::read(&path)?;
+        let (document, mut session) = Document::load(&path)?;
+        session.execute(EditCommand::SetSceneTitle {
+            scene: "workshop".into(),
+            title: "Retry me".into(),
+        })?;
+        let mut editor = Editor::from_session(session, root.path(), None);
+        editor.document = Some(document);
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)?;
+        press_save(&mut editor, false);
+        let error = editor.error.as_deref().context("missing save error")?;
+        assert!(error.contains("replace"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(editor.session.is_dirty());
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(fs::read_dir(root.path().join("scenes"))?.count(), 1);
+        drop(lock);
+
+        press_save(&mut editor, false);
+        assert!(editor.error.is_none());
+        assert!(!editor.session.is_dirty());
+        assert_eq!(
+            Document::load(&path)?.1.project().scenes[0].title,
+            "Retry me"
+        );
+        Ok(())
     }
 
     #[test]

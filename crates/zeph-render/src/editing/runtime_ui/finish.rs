@@ -6,9 +6,9 @@ use zeph_ui::{Intent, Widget};
 
 use super::{Change, create::attach_created_ui};
 use crate::{
-    CharacterCollider, CharacterSettings, CharacterTriggerPhase, Entity, EntityScene, EntityVisual,
-    GameplayValue, GameplayValueAction, HudGameplayLabelBinding, MAX_TRIGGER_CONNECTIONS, Project,
-    Scene, TriggerConnection, UiRoot,
+    CharacterTriggerPhase, Entity, EntityScene, EntityVisual, GameplayValue, GameplayValueAction,
+    HudGameplayLabelBinding, MAX_TRIGGER_CONNECTIONS, Project, Scene, TriggerConnection, UiRoot,
+    components::{BOX_TRIGGER_3D_ID, BoxTrigger3d},
     editing::{changes, entities},
 };
 
@@ -21,6 +21,14 @@ mod tests_2d;
 
 impl Scene {
     pub fn finish_marker_unavailable(&self, entity: &str) -> Option<&'static str> {
+        self.goal_trigger_unavailable(entity).or_else(|| {
+            (self.has_runtime_ui() || self.has_runtime_ui_override()).then_some(
+                "This scene already has runtime UI. Add a trigger and HUD binding separately.",
+            )
+        })
+    }
+
+    pub fn goal_trigger_unavailable(&self, entity: &str) -> Option<&'static str> {
         let Some(scene) = self.entities() else {
             return Some("Open a scene with editable entities");
         };
@@ -35,20 +43,11 @@ impl Scene {
         if scene.editor_state(entity).locked {
             return Some("Unlock the finish marker entity first");
         }
-        let unavailable = if is_2d {
+        if is_2d {
             sensor_unavailable(scene, marker)
         } else {
             cube_unavailable(scene, marker)
-        };
-        if let Some(reason) = unavailable {
-            return Some(reason);
         }
-        if self.has_runtime_ui() || self.has_runtime_ui_override() {
-            return Some(
-                "This scene already has runtime UI. Add a trigger and HUD binding separately.",
-            );
-        }
-        None
     }
 }
 
@@ -98,6 +97,18 @@ fn cube_unavailable(scene: &EntityScene, marker: &Entity) -> Option<&'static str
     if marker.components.has_box_collider_3d() || marker.components.character_motor_3d().is_some() {
         return Some("Choose a cube without a Box Collider 3D or Character Motor 3D");
     }
+    if let Some(reason) = marker
+        .components
+        .box_trigger_3d_conflict(BOX_TRIGGER_3D_ID)
+        .or_else(|| {
+            marker
+                .components
+                .bone_trigger_3d_conflict(BOX_TRIGGER_3D_ID)
+        })
+        .or_else(|| scene.spatial_physics_movement_conflict(marker))
+    {
+        return Some(reason);
+    }
     if character
         .checkpoints
         .iter()
@@ -112,6 +123,27 @@ fn cube_unavailable(scene: &EntityScene, marker: &Entity) -> Option<&'static str
         .is_some_and(Vec::is_empty)
     {
         return Some("Enable a trigger layer in Scene Settings → Character first");
+    }
+    if let Some(trigger) = marker.components.box_trigger_3d() {
+        if !trigger.scene_character_only {
+            return Some("Set the Box Trigger 3D actor scope to Scene Character Controller only");
+        }
+        if trigger.connections.len() >= MAX_TRIGGER_CONNECTIONS {
+            return Some("This trigger has reached its connection limit");
+        }
+        if trigger.membership.as_ref().is_some_and(|members| {
+            !members.iter().any(|member| {
+                character
+                    .collision
+                    .triggers
+                    .as_ref()
+                    .is_none_or(|layers| layers.contains(member))
+            })
+        }) {
+            return Some("Set the trigger membership to a layer the scene character detects");
+        }
+    } else if marker.components.get(BOX_TRIGGER_3D_ID).is_some() {
+        return Some("The Box Trigger 3D version on this entity is unavailable");
     }
     None
 }
@@ -157,41 +189,8 @@ pub(in crate::editing) fn make_finish_marker(
     if let Some(reason) = target.finish_marker_unavailable(entity) {
         anyhow::bail!("{reason}");
     }
-    let mut draft = target.entities().expect("checked authored scene").clone();
-    let game_variables = project.game_variables();
-    let variable = (0..=draft.gameplay_values.len() + game_variables.len())
-        .map(|index| {
-            if index == 0 {
-                "finish_status".into()
-            } else {
-                format!("finish_status_{index}")
-            }
-        })
-        .find(|candidate| {
-            !draft.gameplay_values.contains_key(candidate)
-                && !game_variables.contains_key(candidate)
-        })
-        .expect("one name per variable and a spare");
-    draft
-        .gameplay_values
-        .insert(variable.clone(), GameplayValue::Text(START.into()));
-    let connection = TriggerConnection {
-        event: CharacterTriggerPhase::Entered,
-        variable: variable.clone(),
-        action: GameplayValueAction::Set {
-            value: GameplayValue::Text(COMPLETE.into()),
-        },
-        once: true,
-    };
-    if let Some(character) = &mut draft.character {
-        add_character_trigger(character, entity, connection);
-    } else {
-        draft
-            .sensor_connections
-            .entry(entity.into())
-            .or_default()
-            .push(connection);
-    }
+    let variable = project.next_goal_status(scene)?;
+    let draft = goal_scene(project, index, entity, variable.clone(), true)?;
     let mut root = UiRoot::authored(document, font.clone());
     root.set_gameplay_label(
         STATUS_LABEL,
@@ -220,32 +219,213 @@ pub(in crate::editing) fn make_finish_marker(
     }
 }
 
-fn add_character_trigger(
-    character: &mut CharacterSettings,
+impl Project {
+    pub fn next_goal_status(&self, scene: &str) -> Result<String> {
+        let index = self.scene_index(Some(scene))?;
+        let entities = self.scenes[index]
+            .entities()
+            .context("Open an authored entity scene")?;
+        let shared = self.game_variables();
+        Ok((0..=entities.gameplay_values.len() + shared.len())
+            .map(|index| {
+                if index == 0 {
+                    "finish_status".into()
+                } else {
+                    format!("finish_status_{index}")
+                }
+            })
+            .find(|id| !entities.gameplay_values.contains_key(id) && !shared.contains_key(id))
+            .expect("one name per variable and a spare"))
+    }
+}
+
+pub(in crate::editing) fn add_goal_trigger(
+    project: &mut Project,
+    scene: &str,
     entity: &str,
-    connection: TriggerConnection,
-) {
-    let membership = character
-        .collision
-        .triggers
-        .as_ref()
-        .and_then(|layers| layers.first())
-        .map(|layer| vec![layer.clone()]);
-    character.colliders.push(CharacterCollider {
-        entity: entity.into(),
-        membership,
-        motion: None,
-        trigger: true,
-        connections: vec![connection],
-    });
+    offers_restart: bool,
+) -> Result<Change> {
+    let index = project.scene_index(Some(scene))?;
+    let variable = project.next_goal_status(scene)?;
+    let draft = goal_scene(project, index, entity, variable, offers_restart)?;
+    entities::replace(project, index, draft)
+}
+
+fn goal_scene(
+    project: &Project,
+    index: usize,
+    entity: &str,
+    variable: String,
+    offers_restart: bool,
+) -> Result<EntityScene> {
+    let scene = &project.scenes[index];
+    if let Some(reason) = scene.goal_trigger_unavailable(entity) {
+        anyhow::bail!("{reason}");
+    }
+    let authored = scene.entities().expect("checked authored scene");
+    let mut draft = authored.clone();
+    draft
+        .gameplay_values
+        .insert(variable.clone(), GameplayValue::Text(START.into()));
+    let completion = if offers_restart {
+        COMPLETE
+    } else {
+        "Finished!"
+    };
+    let connection = TriggerConnection {
+        event: CharacterTriggerPhase::Entered,
+        variable,
+        action: GameplayValueAction::Set {
+            value: GameplayValue::Text(completion.into()),
+        },
+        once: true,
+    };
+    if let Some(character) = &draft.character {
+        let marker = draft
+            .entities
+            .iter_mut()
+            .find(|marker| marker.id == entity)
+            .expect("checked finish marker");
+        let mut trigger = marker
+            .components
+            .box_trigger_3d()
+            .cloned()
+            .unwrap_or_else(|| BoxTrigger3d {
+                membership: character
+                    .collision
+                    .triggers
+                    .as_ref()
+                    .and_then(|layers| layers.first())
+                    .map(|layer| vec![layer.clone()]),
+                scene_character_only: true,
+                ..Default::default()
+            });
+        trigger.connections.push(connection);
+        marker.components.set_present(BOX_TRIGGER_3D_ID, true)?;
+        marker.components.set_box_trigger_3d(&trigger)?;
+        draft.update_prefab_overrides(authored)?;
+    } else {
+        draft
+            .sensor_connections
+            .entry(entity.into())
+            .or_default()
+            .push(connection);
+    }
+    Ok(draft)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
+    use serde_json::json;
+    use zeph_input::{Control, Device, DeviceKind, Event, Key, Modifiers, Router};
+
     use super::*;
-    use crate::editing::{EditCommand, EditSession};
+    use crate::{
+        CharacterSettings, SceneRenderer,
+        action_replay::advance_replay_tick,
+        editing::{EditCommand, EditSession},
+    };
+
+    #[test]
+    fn goal_trigger_survives_replacing_the_scene_character_without_accepting_other_motors()
+    -> Result<()> {
+        let source = json!({
+            "version": 1, "title": "Goal", "default_scene": "main", "scenes": [{
+                "id": "main", "title": "Main", "background": [0, 0, 0], "geometry": {
+                    "type": "entities", "character": {"actor": "player", "colliders": []},
+                    "entities": [
+                        {"id": "floor", "name": "Floor", "transform": {"translation": [0, -0.5, 0], "scale": [10, 0.5, 10]},
+                         "components": [{"type": "zeph/box-collider-3d", "version": 1}]},
+                        {"id": "player", "name": "Player", "transform": {"translation": [0, 0.05, 0]}},
+                        {"id": "replacement", "name": "Replacement", "transform": {"translation": [0, 0.05, 0]}},
+                        {"id": "other-motor", "name": "Other Motor", "transform": {"translation": [0, 0.05, -3]},
+                         "components": [{"type": "zeph/character-motor-3d", "version": 1}]},
+                        {"id": "goal", "name": "Goal", "visual": {"type": "cube"},
+                         "transform": {"translation": [0, 0.75, -3], "scale": [0.6, 0.7, 0.6]}}
+                    ]
+                }
+            }]
+        });
+        let mut session = EditSession::read_manifest(serde_json::to_vec(&source)?.as_slice())?;
+        session.execute(EditCommand::AddGoalTrigger {
+            scene: "main".into(),
+            entity: "goal".into(),
+            offers_restart: false,
+        })?;
+        let world = session.project().scenes[0].entities().unwrap();
+        let original = world.character.as_ref().unwrap().clone();
+        let marker = world
+            .entities
+            .iter()
+            .find(|entity| entity.id == "goal")
+            .unwrap();
+        let authored_trigger = marker
+            .components
+            .box_trigger_3d()
+            .context("new goal has no Box Trigger 3D on its marker")?
+            .clone();
+        assert!(authored_trigger.scene_character_only && authored_trigger.connections[0].once);
+        assert!(!world.has_character_collider("goal"));
+
+        session.execute(EditCommand::SetCharacter {
+            scene: "main".into(),
+            character: None,
+        })?;
+        let detached = Project::read_manifest(session.manifest_json()?.as_slice())?;
+        let world = detached.scenes[0].entities().unwrap();
+        let marker = world
+            .entities
+            .iter()
+            .find(|entity| entity.id == "goal")
+            .unwrap();
+        assert_eq!(marker.components.box_trigger_3d(), Some(&authored_trigger));
+        let mut player = SceneRenderer::new(&detached, 0)?;
+        for tick in 0..10 {
+            advance_replay_tick(&mut player, tick)?;
+        }
+        assert_eq!(
+            player.gameplay_values().unwrap()["finish_status"],
+            GameplayValue::Text(START.into())
+        );
+
+        session.execute(EditCommand::SetCharacter {
+            scene: "main".into(),
+            character: Some(Box::new(CharacterSettings {
+                actor: "replacement".into(),
+                ..original
+            })),
+        })?;
+        let project = Project::read_manifest(session.manifest_json()?.as_slice())?;
+        let mut player = SceneRenderer::new(&project, 0)?;
+        let mut router = Router::new(project.input_map())?;
+        for tick in 0..10 {
+            advance_replay_tick(&mut player, tick)?;
+        }
+        assert_eq!(
+            player.gameplay_values().unwrap()["finish_status"],
+            GameplayValue::Text(START.into())
+        );
+        router.event(Event::Button {
+            device: Device {
+                kind: DeviceKind::Keyboard,
+                id: 1,
+            },
+            control: Control::Keyboard(Key::W),
+            pressed: true,
+            modifiers: Modifiers::default(),
+        })?;
+        for tick in 10..80 {
+            player.apply_action_input(&router.next_tick())?;
+            advance_replay_tick(&mut player, tick)?;
+        }
+        assert_eq!(
+            player.gameplay_values().unwrap()["finish_status"],
+            GameplayValue::Text("Finished!".into())
+        );
+        Ok(())
+    }
 
     #[test]
     fn finish_marker_rolls_back_and_restores_scene_and_hud_together() -> Result<()> {
@@ -303,8 +483,13 @@ mod tests {
         let project = Project::load_manifest(&manifest)?;
         let scene = &project.scenes[0];
         let geometry = scene.entities().unwrap();
-        let collider = &geometry.character.as_ref().unwrap().colliders[0];
-        assert!(collider.trigger && collider.connections[0].once);
+        let marker = geometry
+            .entities
+            .iter()
+            .find(|entity| entity.id == "marker")
+            .unwrap();
+        let trigger = marker.components.box_trigger_3d().unwrap();
+        assert!(trigger.scene_character_only && trigger.connections[0].once);
         assert_eq!(
             geometry.gameplay_values["finish_status"],
             GameplayValue::Integer(3)

@@ -1,6 +1,7 @@
 use super::{
     AttachedComponent, ComponentValue, EntityPropertyEdit, InspectorEdit, SelectionView, egui,
 };
+use crate::editor::workbench_inspector::{PropertyAction, PropertyRowOptions, property_row_with};
 use zeph_render::components::ComponentRecord;
 
 const CHANNELS: [&str; 3] = ["red", "green", "blue"];
@@ -29,31 +30,37 @@ pub(super) fn show(
         .records
         .iter()
         .any(|r| CHANNELS.iter().any(|c| r.has_authored_field(c)));
-    let fields = ui
-        .horizontal(|ui| {
-            ui.label(if mixed { "Color (mixed)" } else { "Color" });
+    let (color, reset) = property_row_with(
+        ui,
+        if mixed { "Color (mixed)" } else { "Color" },
+        PropertyRowOptions {
+            origin: component.origin,
+            action: Some(PropertyAction {
+                label: "Default",
+                enabled: idle && authored,
+                help: if !idle {
+                    "Finish the current edit first"
+                } else {
+                    "Reset color channels to their defaults"
+                },
+            }),
+            ..Default::default()
+        },
+        |ui, _| {
             let entities = selection.entities.iter().map(|e| &e.id).collect::<Vec<_>>();
-            let color = ui
-                .push_id((selection.scene, entities, id), |ui| {
-                    ui.add_enabled_ui(idle, |ui| crate::editor::color::pick(ui, original))
-                        .inner
-                })
-                .inner;
-            if ui
-                .add_enabled(idle && authored, egui::Button::new("Default").small())
-                .on_hover_text("Reset color")
-                .clicked()
-            {
-                Some(CHANNELS.map(|key| (key.to_owned(), None)))
-            } else {
-                color.map(|rgb| {
-                    std::array::from_fn(|i| {
-                        (CHANNELS[i].to_owned(), Some(ComponentValue::Number(rgb[i])))
-                    })
-                })
-            }
-        })
-        .inner?;
+            ui.push_id((selection.scene, entities, id), |ui| {
+                ui.add_enabled_ui(idle, |ui| crate::editor::color::pick(ui, original))
+                    .inner
+            })
+            .inner
+        },
+    );
+    let fields = if reset {
+        CHANNELS.map(|key| (key.to_owned(), None))
+    } else {
+        let rgb = color?;
+        std::array::from_fn(|i| (CHANNELS[i].to_owned(), Some(ComponentValue::Number(rgb[i]))))
+    };
     Some(InspectorEdit::Apply(selection.edit(
         EntityPropertyEdit::ComponentFields {
             component: id.into(),

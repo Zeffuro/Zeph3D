@@ -1,6 +1,7 @@
 mod clipboard;
 mod duplicate;
 mod overrides;
+mod properties;
 mod resolve;
 mod scene;
 
@@ -17,6 +18,7 @@ pub use clipboard::{EntityClipboard, MAX_ENTITY_CLIPBOARD_BYTES};
 pub(crate) use duplicate::Placement;
 use overrides::same_entity;
 pub use overrides::{EntityOverride, TransformOverride};
+pub use properties::{PrefabProperty, PrefabPropertyLayer, PropertyOrigin};
 pub(crate) use resolve::MAX_NESTING_DEPTH;
 pub(crate) use resolve::ResolvedPrefabLibrary;
 

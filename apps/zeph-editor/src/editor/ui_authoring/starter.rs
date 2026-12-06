@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_render::{
-    Project, Scene,
+    Scene,
     editing::{EditCommand, RuntimeUiStarter},
 };
 use zeph_ui::Layer;
@@ -18,6 +18,7 @@ pub(in crate::editor) fn default_document_name(scene: &str) -> String {
 
 pub(super) struct Draft {
     scene: String,
+    pub(super) visible: bool,
     name: String,
     template: Template,
     page: String,
@@ -39,6 +40,7 @@ impl Draft {
     pub(super) fn new(scene: &str) -> Self {
         Self {
             scene: scene.to_owned(),
+            visible: true,
             name: default_document_name(scene),
             template: Template::Blank,
             page: "main".into(),
@@ -230,25 +232,6 @@ impl Draft {
     }
 }
 
-pub(super) fn attachment_summary(
-    ui: &mut egui::Ui,
-    scene: &Scene,
-    document: &AssetId,
-    project: &Project,
-) {
-    let mut others = project.scenes.iter().filter(|candidate| {
-        candidate.id != scene.id && candidate.runtime_ui_id() == Some(document)
-    });
-    ui.weak(super::attachment::summary(scene));
-    if let Some(first) = others.next() {
-        let titles = std::iter::once(first)
-            .chain(others)
-            .map(|scene| scene.title.as_str())
-            .collect::<Vec<_>>();
-        ui.weak(format!("Shared with {}", titles.join(", ")));
-    }
-}
-
 impl Editor {
     pub(super) fn runtime_ui_starter_panel(&mut self, ui: &mut egui::Ui) {
         let scene = super::super::lighting::scene(&self.session, &self.selected);
@@ -311,7 +294,7 @@ impl Editor {
                 return Some("This scene already has runtime UI");
             }
             return Some(
-                "Choose Local UI override in Scene Settings to use the scene’s UI document.",
+                "Choose Use scene attachment in Scene Settings to use the scene’s UI document.",
             );
         }
         if scene.entities().is_none() {

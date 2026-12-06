@@ -54,7 +54,7 @@ pub use properties::{
     PropertyType, PropertyUnits, TransformProperty,
 };
 pub use property_access::{
-    PropertyPatch, PropertyPatchOutcome, PropertyTarget, animation_input_field,
+    MarkerSize, PropertyPatch, PropertyPatchOutcome, PropertyTarget, animation_input_field,
     animation_state_field, property_schema,
 };
 pub use recipes::{
@@ -126,6 +126,12 @@ pub enum EditCommand {
         entity: String,
         document: AssetId,
         font: AssetId,
+    },
+    AddGoalTrigger {
+        scene: String,
+        entity: String,
+        #[serde(default)]
+        offers_restart: bool,
     },
     LinkRuntimeUi {
         scene: String,
@@ -582,6 +588,15 @@ impl EditSession {
     }
 
     pub fn restore_manifest(&mut self, directory: &Path, contents: impl Read) -> Result<()> {
+        self.restore_manifest_with(directory, contents, || Ok(()))
+    }
+
+    pub fn restore_manifest_with<T>(
+        &mut self,
+        directory: &Path,
+        contents: impl Read,
+        before_restore: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             self.transaction.is_none() && !self.is_dirty(),
             "finish or save the current edit before recovering a draft"
@@ -591,12 +606,13 @@ impl EditSession {
             .last_revision
             .checked_add(1)
             .context("edit revision limit reached")?;
+        let prepared = before_restore()?;
         self.project = recovered;
         self.undo.clear();
         self.redo.clear();
         self.last_revision = revision;
         self.revision = revision;
-        Ok(())
+        Ok(prepared)
     }
 
     fn new(project: Project) -> Self {
@@ -866,6 +882,36 @@ impl EditSession {
         self.execute_edit(command, None).map(|_| ())
     }
 
+    pub fn execute_batch(
+        &mut self,
+        label: &'static str,
+        commands: impl IntoIterator<Item = EditCommand>,
+    ) -> Result<()> {
+        ensure!(self.transaction.is_none(), "an edit transaction is active");
+        let mut batch = Vec::new();
+        for command in commands {
+            let result = if matches!(command, EditCommand::Undo {} | EditCommand::Redo {}) {
+                Err(anyhow::anyhow!(
+                    "Undo and Redo must run outside an edit batch"
+                ))
+            } else {
+                apply(&mut self.project, command)
+            };
+            match result {
+                Ok(change) if change.differs(&self.project) => batch.push(change),
+                Ok(_) => {}
+                Err(error) => {
+                    changes::reverse(&mut self.project, &mut batch);
+                    return Err(error);
+                }
+            }
+        }
+        if !batch.is_empty() {
+            self.record(label, batch, true);
+        }
+        Ok(())
+    }
+
     /// Applies an edit and reports relevant committed changes for the observed scene.
     pub fn execute_for_scene(
         &mut self,
@@ -1115,6 +1161,13 @@ fn apply_command(project: &mut Project, command: EditCommand) -> Result<Change> 
             document,
             font,
         } => return runtime_ui::make_finish_marker(project, &scene, &entity, document, font),
+        EditCommand::AddGoalTrigger {
+            scene,
+            entity,
+            offers_restart,
+        } => {
+            return runtime_ui::add_goal_trigger(project, &scene, &entity, offers_restart);
+        }
         EditCommand::EditRuntimeUi {
             document,
             operation,

@@ -433,8 +433,17 @@ mod tests {
         let time = |tick: u64| Duration::from_nanos((tick * 1_000_000_000).div_ceil(60));
         let walk_tick = 19;
 
-        for hdr in [false, true] {
-            project.scenes[0].hdr = hdr.then(Box::<HdrSettings>::default);
+        for (hdr, masked) in [(false, false), (true, false), (false, true), (true, true)] {
+            let scene = &mut project.scenes[0];
+            scene.hdr = hdr.then(Box::<HdrSettings>::default);
+            let crate::Geometry::Entities(entities) = &mut scene.geometry else {
+                unreachable!();
+            };
+            let character = entities.character.as_mut().unwrap();
+            if masked {
+                character.camera.look.perspective = crate::CameraPerspective::FirstPerson;
+                character.first_person_body = Some("body".into());
+            }
             let mut renderer = SceneRenderer::new(&project, 0)?;
             let camera = EditorCamera::for_scene(&project.scenes[0]);
             let mut history = MotionHistory::default();
@@ -451,6 +460,11 @@ mod tests {
             for tick in 1..=walk_tick {
                 renderer.apply_input(if tick <= 15 { &standing } else { &walking })?;
                 renderer.advance_simulation(time(tick))?;
+                if masked {
+                    let frame = renderer.frame_at_current_pose(&project, SIZE, time(tick))?;
+                    let asset = project.animation_asset(&asset_id).unwrap();
+                    assert_eq!(frame.vertex_count(), CUBE_VERTICES + asset.indices().len());
+                }
             }
             let (_, pose) = renderer
                 .character

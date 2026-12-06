@@ -189,14 +189,36 @@ impl VisualInspector {
         fields: Fields,
         previewing: bool,
     ) -> Option<InspectorEdit> {
-        let visual = fields
-            .asset
-            .then(|| {
-                property_row(ui, "Asset", |ui, label| {
-                    self.choose_visual(ui, selection, assets, label)
-                })
-            })
-            .flatten();
+        let property = zeph_render::PrefabProperty::Visual;
+        let visual_fields = fields.asset
+            || fields.material
+            || fields.sprite_facing
+            || fields.sprite_size
+            || fields.animation;
+        let (visual, revert) = if fields.asset {
+            selection.prefab_row(
+                ui,
+                "Asset",
+                property,
+                "Restore the complete visual inherited from the prefab.",
+                !previewing,
+                |ui, label| self.choose_visual(ui, selection, assets, label),
+            )
+        } else if visual_fields && selection.origins(&property).row().is_some() {
+            selection.prefab_row(
+                ui,
+                "Visual source",
+                property,
+                "Restore the complete visual inherited from the prefab.",
+                !previewing,
+                |_, _| None,
+            )
+        } else {
+            (None, None)
+        };
+        if let Some(revert) = revert {
+            return Some(InspectorEdit::Apply(revert));
+        }
         let material = fields
             .material
             .then(|| choose_material(ui, selection, assets.materials))
@@ -212,6 +234,18 @@ impl VisualInspector {
         let sprite_animation = fields
             .sprite_animation
             .then(|| {
+                if let Some(revert) = ui
+                    .push_id("sprite-animation-source", |ui| {
+                        selection.prefab_component_row(
+                            ui,
+                            zeph_render::components::SPRITE_ANIMATION_ID,
+                            !previewing,
+                        )
+                    })
+                    .inner
+                {
+                    return Some(InspectorEdit::Apply(revert));
+                }
                 self.sprite_animation
                     .show(ui, selection, assets, fields.searching)
             })
@@ -227,7 +261,21 @@ impl VisualInspector {
             .animation
             .as_ref()
             .filter(|_| fields.machine)
-            .and_then(|assets| self.machine.show(ui, selection, assets, fields.searching));
+            .and_then(|assets| {
+                if let Some(revert) = ui
+                    .push_id("animation-machine-source", |ui| {
+                        selection.prefab_component_row(
+                            ui,
+                            zeph_render::components::ANIMATION_STATE_MACHINE_ID,
+                            !previewing,
+                        )
+                    })
+                    .inner
+                {
+                    return Some(InspectorEdit::Apply(revert));
+                }
+                self.machine.show(ui, selection, assets, fields.searching)
+            });
         let animation = assets
             .animation
             .as_ref()

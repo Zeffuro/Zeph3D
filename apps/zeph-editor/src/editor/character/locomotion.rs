@@ -3,14 +3,49 @@ use std::collections::BTreeMap;
 use eframe::egui;
 use zeph_render::{
     CharacterSettings, Entity, EntityScene, EntityVisual, LocomotionSettings, Project,
+    editing::EditCommand,
 };
 
+use super::{Editor, scene_entities};
 use crate::editor::{
     animation::clip_picker as searchable_clips, workbench_inspector::property_row,
 };
 
 const JUMP_SUGGESTIONS: &[&str] = &["Jump_Start", "Jump"];
 const FALL_SUGGESTIONS: &[&str] = &["Fall_Loop", "Fall", "Jump_Loop"];
+
+pub(super) fn rig_settings(
+    scene: &EntityScene,
+    project: &Project,
+    actor: &str,
+) -> Option<LocomotionSettings> {
+    let mut visuals = scene
+        .locomotion_visual_candidates(actor)
+        .filter_map(|entity| {
+            let choice = VisualChoice::new(entity, project)?;
+            let named = |role: &str| {
+                let mut matching = choice
+                    .clips
+                    .iter()
+                    .copied()
+                    .filter(|name| name.eq_ignore_ascii_case(role));
+                matching
+                    .next()
+                    .filter(|_| matching.next().is_none())
+                    .map(str::to_owned)
+            };
+            Some(LocomotionSettings {
+                visual: entity.id.clone(),
+                idle: named("Idle")?,
+                walk: named("Walk")?,
+                jump: JUMP_SUGGESTIONS.iter().find_map(|role| named(role)),
+                fall: FALL_SUGGESTIONS.iter().find_map(|role| named(role)),
+                foot_placement: None,
+            })
+        });
+    let settings = visuals.next()?;
+    visuals.next().is_none().then_some(settings)
+}
 
 struct VisualChoice<'a> {
     entity: &'a Entity,
@@ -99,10 +134,66 @@ impl Draft {
     }
 }
 
+impl Editor {
+    pub(super) fn locomotion_draft_id(&self, actor: &str) -> egui::Id {
+        egui::Id::new((
+            "locomotion-draft",
+            self.document.as_ref().map(|document| document.path()),
+            &self.selected,
+            actor,
+        ))
+    }
+
+    pub(super) fn apply_character_settings(
+        &mut self,
+        context: &egui::Context,
+        config: CharacterSettings,
+    ) {
+        let revision = self.session.revision();
+        let draft = scene_entities(&self.session, &self.selected)
+            .and_then(|scene| scene.character.as_ref())
+            .and_then(|before| {
+                let id = self.locomotion_draft_id(&before.actor);
+                if before.actor == config.actor
+                    && config.locomotion.is_none()
+                    && config.root_motion.is_none()
+                    && let Some(authored) = before.locomotion.as_deref()
+                {
+                    return Some((id, Draft::from_settings(Some(authored))));
+                }
+                if !only_jump_changed(before, &config) {
+                    return None;
+                }
+                let (at, draft) = context.data(|data| data.get_temp::<(u64, Draft)>(id))?;
+                (at == revision).then_some((id, draft))
+            });
+        self.execute(EditCommand::SetCharacter {
+            scene: self.selected.clone(),
+            character: Some(Box::new(config)),
+        });
+        let after = self.session.revision();
+        if after != revision
+            && let Some((id, draft)) = draft
+        {
+            context.data_mut(|data| data.insert_temp(id, (after, draft)));
+        }
+    }
+}
+
+fn only_jump_changed(before: &CharacterSettings, after: &CharacterSettings) -> bool {
+    if before.motor.jump_enabled == after.motor.jump_enabled {
+        return false;
+    }
+    let mut expected = before.clone();
+    expected.motor.jump_enabled = after.motor.jump_enabled;
+    &expected == after
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     scene: &EntityScene,
     project: &Project,
+    draft_id: egui::Id,
     revision: u64,
     config: &mut CharacterSettings,
 ) {
@@ -110,7 +201,6 @@ pub(super) fn show(
         ui.weak("Disable root motion in Scene Settings → Character to enable Locomotion.");
         return;
     }
-    let key = ui.make_persistent_id("locomotion-draft");
     if config.locomotion.is_some() && ui.button("Disable Locomotion").clicked() {
         super::foot_placement::keep_binding(config);
         config.locomotion = None;
@@ -128,7 +218,7 @@ pub(super) fn show(
 
     let current = config.locomotion.as_deref();
     let mut draft = ui
-        .data(|data| data.get_temp::<(u64, Draft)>(key))
+        .data(|data| data.get_temp::<(u64, Draft)>(draft_id))
         .filter(|(at, _)| *at == revision)
         .map_or_else(|| Draft::from_settings(current), |(_, draft)| draft);
     let mut selected = choices
@@ -195,7 +285,7 @@ pub(super) fn show(
         }
         config.locomotion = Some(Box::new(settings));
     }
-    ui.data_mut(|data| data.insert_temp(key, (revision, draft)));
+    ui.data_mut(|data| data.insert_temp(draft_id, (revision, draft)));
 }
 
 fn visual_picker(ui: &mut egui::Ui, choices: &[VisualChoice<'_>], selected: &mut usize) {
@@ -328,6 +418,11 @@ fn retain_or_suggest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
+    use std::{fs, path::Path};
+    use zeph_asset::{AssetId, AssetKind, encode, load_skin};
+
+    use crate::editor::{Document, play};
 
     fn visual(id: &str) -> Entity {
         Entity {
@@ -410,5 +505,117 @@ mod tests {
         assert_eq!(switched.visual, "other");
         assert_eq!(switched.jump, None);
         assert_eq!(switched.fall.as_deref(), Some("Walk"));
+    }
+
+    #[test]
+    fn locomotion_clip_choices_survive_jump_and_locomotion_toggles() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let showcase = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase/assets");
+        let asset = AssetId::parse("anim/gltf-signal-arm")?;
+        let skin = load_skin(&showcase, &asset)?;
+        let roles = ["Trial Idle", "Trial Walk", "Trial Jump", "Trial Fall"];
+        let clip = skin.clips()[0].clone();
+        let skin = skin.with_appended_clips(roles.map(|role| (role.into(), clip.clone())))?;
+        fs::create_dir_all(root.join("assets/anim"))?;
+        fs::write(
+            root.join("assets/anim/gltf-signal-arm.zasset"),
+            encode(
+                &asset,
+                AssetKind::Animation,
+                skin.schema_version(),
+                &[],
+                &skin.encode_payload(),
+            )?,
+        )?;
+        let path = root.join("project.json");
+        fs::write(
+            &path,
+            br#"{
+            "version":1,"title":"Project","default_scene":"room",
+            "scenes":[{"id":"room","title":"Room","background":[0,0,0],"geometry":{
+                "type":"entities","entities":[{"id":"actor","name":"Actor",
+                    "visual":{"type":"skinned","asset":"anim/gltf-signal-arm"}}],
+                "character":{"actor":"actor","colliders":[]}
+            }}]
+        }"#,
+        )?;
+        let (document, session) = Document::load(&path)?;
+        let mut editor = Editor::from_session(session, root, None);
+        editor.document = Some(document);
+        let context = egui::Context::default();
+        let key = editor.locomotion_draft_id("actor");
+        let pending = Draft {
+            visual: "actor".into(),
+            idle: Some(roles[0].into()),
+            walk: Some(roles[1].into()),
+            jump: Some(roles[2].into()),
+            fall: Some(roles[3].into()),
+        };
+        context.data_mut(|data| data.insert_temp(key, (editor.session.revision(), pending)));
+        for enabled in [false, true] {
+            let mut config = editor.editable_character_settings().unwrap();
+            config.motor.jump_enabled = enabled;
+            editor.apply_character_settings(&context, config);
+            assert!(editor.error.is_none());
+            let current = editor.editable_character_settings().unwrap();
+            assert_eq!(current.motor.jump_enabled, enabled);
+            assert!(current.locomotion.is_none());
+            let (at, draft) = context
+                .data(|data| data.get_temp::<(u64, Draft)>(key))
+                .unwrap();
+            assert_eq!(at, editor.session.revision());
+            assert_eq!(draft.jump.as_deref(), Some(roles[2]));
+            assert_eq!(draft.fall.as_deref(), Some(roles[3]));
+        }
+        let (_, draft) = context
+            .data(|data| data.get_temp::<(u64, Draft)>(key))
+            .unwrap();
+        let authored = {
+            let scene = scene_entities(&editor.session, "room").unwrap();
+            let choice = VisualChoice::new(&scene.entities[0], editor.session.project()).unwrap();
+            draft.settings(&choice, None).unwrap()
+        };
+        let mut config = editor.editable_character_settings().unwrap();
+        config.locomotion = Some(Box::new(authored.clone()));
+        editor.apply_character_settings(&context, config.clone());
+
+        let mut disabled = config.clone();
+        disabled.locomotion = None;
+        editor.apply_character_settings(&context, disabled.clone());
+        assert_eq!(editor.editable_character_settings(), Some(disabled));
+        let (at, remembered) = context
+            .data(|data| data.get_temp::<(u64, Draft)>(key))
+            .unwrap();
+        assert_eq!(at, editor.session.revision());
+        let scene = scene_entities(&editor.session, "room").unwrap();
+        let choice = VisualChoice::new(&scene.entities[0], editor.session.project()).unwrap();
+        assert_eq!(remembered.settings(&choice, None), Some(authored.clone()));
+        editor.apply_character_settings(&context, config.clone());
+
+        config.motor.jump_enabled = false;
+        editor.apply_character_settings(&context, config.clone());
+        assert_eq!(editor.editable_character_settings(), Some(config.clone()));
+        editor.apply_edit(EditCommand::Undo {})?;
+        assert!(
+            editor
+                .editable_character_settings()
+                .unwrap()
+                .motor
+                .jump_enabled
+        );
+        editor.apply_edit(EditCommand::Redo {})?;
+        assert_eq!(editor.editable_character_settings(), Some(config));
+        editor.save_project()?;
+
+        let (_, reopened) = Document::load(&path)?;
+        let mut editor = Editor::from_session(reopened, root, None);
+        let config = editor.editable_character_settings().unwrap();
+        assert!(!config.motor.jump_enabled);
+        assert_eq!(config.locomotion.as_deref(), Some(&authored));
+        editor.change_play(play::Command::Start)?;
+        editor.change_play(play::Command::Stop)?;
+        assert_eq!(editor.editable_character_settings(), Some(config));
+        Ok(())
     }
 }

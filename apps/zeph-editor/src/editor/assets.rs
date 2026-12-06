@@ -23,6 +23,7 @@ pub(super) use rust::PluginDestination;
 mod source;
 pub(super) mod source_import;
 mod source_review_tool;
+mod starter_player;
 mod thumbnail;
 mod view;
 mod watch;

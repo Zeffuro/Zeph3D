@@ -1,13 +1,24 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 
 use super::{EditorApp, ExportAction};
-use crate::editor::exporter::Request;
+use crate::editor::exporter::{BatchRequest, Request};
 
 impl EditorApp {
     pub(in crate::editor) fn start_export(&mut self, request: Request) -> Result<()> {
+        let (source, manifest, revision) = self.export_source()?;
+        self.exporter.start(source, manifest, revision, request)
+    }
+
+    fn start_export_batch(&mut self, request: BatchRequest) -> Result<()> {
+        let (source, manifest, revision) = self.export_source()?;
+        self.exporter
+            .start_batch(source, manifest, revision, request)
+    }
+
+    fn export_source(&self) -> Result<(PathBuf, Vec<u8>, u64)> {
         ensure!(
             !self.close_after_export && !self.confirm_close,
             "Finish closing the editor before starting an export"
@@ -25,12 +36,11 @@ impl EditorApp {
         self.editor
             .session
             .validate_runtime_ui_sources(document.root())?;
-        self.exporter.start(
+        Ok((
             document.path().to_path_buf(),
             self.editor.session.manifest_json()?,
             self.editor.session.revision(),
-            request,
-        )
+        ))
     }
 
     pub(super) fn poll_export(&mut self, ctx: &egui::Context) {
@@ -55,6 +65,7 @@ impl EditorApp {
     pub(super) fn dispatch_export_action(&mut self, action: ExportAction) {
         let result = match action {
             ExportAction::Start(request) => self.start_export(request),
+            ExportAction::StartBatch(request) => self.start_export_batch(request),
             ExportAction::EditPreset(edit) => self.editor.extensions.edit_export_presets(edit),
             ExportAction::Cancel => {
                 self.exporter.cancel();
@@ -68,6 +79,7 @@ impl EditorApp {
                 .context("No document is open")
                 .and_then(|document| self.exporter.browse_output(document.root())),
             ExportAction::OpenPackageFolder => self.exporter.open_package_folder(),
+            ExportAction::OpenOutput(path) => crate::platform::open_document(&path),
             ExportAction::OpenBranding => self.open_tool(super::Panel::ProjectSettings).map(|()| {
                 self.editor.show_project_branding();
             }),

@@ -132,7 +132,7 @@ end
     assert!(
         inspector_text(&egui::Context::default(), &mut editor)
             .iter()
-            .any(|text| text == "Spawned prefab · Instance #1")
+            .any(|text| text == "Spawned prefab instance #1")
     );
     assert!(editor.inspected_hierarchy().selected().is_none());
 

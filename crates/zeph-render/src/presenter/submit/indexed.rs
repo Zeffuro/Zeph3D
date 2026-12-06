@@ -15,8 +15,8 @@ use crate::{
 
 use super::{SceneFrame, SurfaceKind, append, append_ordered_ui, entity_sprite_texture};
 use crate::presenter::{
-    MotionHistory, SceneRenderer, authored_indexed::SkinInput, gameplay_draw, motion::source_id,
-    skinning,
+    MotionHistory, SceneRenderer, authored_indexed::SkinInput, camera_body, gameplay_draw,
+    motion::source_id, skinning,
 };
 
 impl SceneRenderer {
@@ -27,6 +27,7 @@ impl SceneRenderer {
         camera: View,
         elapsed: Duration,
         mut motion: Option<&mut MotionHistory>,
+        hide_first_person_body: bool,
     ) -> Result<SceneFrame<'_>> {
         let scene = &project.scenes[self.scene];
         let terrain_count = self
@@ -47,6 +48,8 @@ impl SceneRenderer {
             .authored_indexed
             .as_mut()
             .expect("prepared indexed entities");
+        let body = self.first_person_body.as_ref();
+        let hidden = body.filter(|_| hide_first_person_body);
         let runtime = self.runtime.as_mut().expect("indexed entity runtime");
         let sampled_seconds = runtime.with_render_world(|world| world.sample_seconds());
         let skin_input = batch.has_skins().then_some(SkinInput {
@@ -55,7 +58,7 @@ impl SceneRenderer {
             cursor_seconds: elapsed.as_secs_f64(),
             character: self.character.as_deref(),
         });
-        let moved = batch.sample_indexed_motion(runtime, elapsed, skin_input)?;
+        let moved = batch.sample_indexed_motion(runtime, elapsed, skin_input, body, hidden)?;
         let prefabs_moved = batch.sample_indexed_prefabs(&self.prefab_instances, runtime)?;
         let skinned_prefabs_moved = if batch.has_skinned_prefabs() {
             batch.sample_skinned_prefabs(
@@ -119,7 +122,7 @@ impl SceneRenderer {
             authored.hdr_view = Some(camera);
             if !self.surfaces.sprites.is_empty() {
                 runtime.with_render_world(|world| -> Result<()> {
-                    for instance in world.instances() {
+                    for instance in camera_body::visible(world.instances(), hidden) {
                         if let Visual::Sprite(slot) = instance.visual {
                             let start = self.vertices.len();
                             let range = self.surfaces.draw_sprite(
@@ -160,7 +163,7 @@ impl SceneRenderer {
             runtime.with_render_world(|world| {
                 self.surfaces.insert_outlines(
                     project,
-                    (runtime, world.instances()),
+                    (runtime, camera_body::visible(world.instances(), hidden)),
                     (camera, extent),
                     Some((scene.source_mesh_coordinates, motion.as_deref_mut())),
                     (&mut self.vertices, &mut ranges, outline_start),
@@ -230,7 +233,8 @@ impl SceneRenderer {
             "indexed scene exceeds the streamed vertex submission limit"
         );
         frame.textured_start = self.vertices.len() as u32;
-        if let Some(ui) = &mut self.runtime_ui {
+        let show_ui = self.authored_ui_hidden != Some(true);
+        if let Some(ui) = self.runtime_ui.as_mut().filter(|_| show_ui) {
             gameplay_draw::update_hud(
                 ui,
                 scene,

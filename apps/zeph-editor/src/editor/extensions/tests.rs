@@ -1,5 +1,7 @@
 use super::*;
 use crate::editor::{layout::Panel, workspace::EditorApp};
+use eframe::egui;
+use zeph_render::editing::EditSession;
 
 #[test]
 fn asset_review_action_rescans_without_editing_and_respects_package_activation() -> Result<()> {
@@ -322,15 +324,101 @@ fn marker_size_renders_in_the_inspector_only_while_registered() -> Result<()> {
     }
 
     let context = egui::Context::default();
-    let output = context.run_ui(egui::RawInput::default(), |ui| editor.inspector(ui));
+    context.enable_accesskit();
+    let draw = |editor: &mut Editor, key: Option<egui::Key>| {
+        let events = key
+            .into_iter()
+            .flat_map(|key| {
+                [true, false].map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                    repeat: false,
+                })
+            })
+            .collect();
+        context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(205.0, 1300.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| editor.inspector(ui),
+        )
+    };
+    let focus = |editor: &mut Editor, target: egui::accesskit::NodeId| {
+        for _ in 0..50 {
+            if context.memory(|memory| memory.focused().map(|id| id.accesskit_id())) == Some(target)
+            {
+                return;
+            }
+            draw(editor, Some(egui::Key::Tab));
+        }
+        panic!("Marker size control was not reached by Tab");
+    };
+    let output = draw(&mut editor, None);
     assert!(output.shapes.iter().any(|entry| marker_size(&entry.shape)));
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let (field, _) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some(MarkerSize::LABEL)
+                && node.description() == Some(MarkerSize::HELP)
+                && !node.labelled_by().is_empty()
+        })
+        .expect("labelled Marker size control");
+    let (apply, node) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Apply Marker size"))
+        .expect("named Apply action");
+    assert!(node.is_disabled());
+    assert_eq!(node.description(), Some("Change the size to enable Apply."));
+
+    let revision = editor.session.revision();
+    let original = editor.session.manifest_json()?;
+    focus(&mut editor, *field);
+    draw(&mut editor, Some(egui::Key::ArrowUp));
+    assert_eq!(editor.session.revision(), revision);
+    assert_eq!(editor.session.manifest_json()?, original);
+
+    editor.session.begin_transaction()?;
+    let output = draw(&mut editor, None);
+    let tree = output.platform_output.accesskit_update.unwrap();
+    assert!(tree.nodes.iter().any(|(id, node)| {
+        id == apply
+            && node.is_disabled()
+            && node.description()
+                == Some("Finish or cancel the current edit before changing Marker size.")
+    }));
+    editor.session.cancel_transaction()?;
+
+    focus(&mut editor, *apply);
+    draw(&mut editor, Some(egui::Key::Enter));
+    assert_eq!(editor.session.revision(), revision + 1);
+    let scale = scene_entities(&editor.session, "workshop")
+        .unwrap()
+        .entities[0]
+        .transform
+        .scale;
+    assert!((scale[0] - 0.25).abs() < 1e-6);
+    assert_eq!(scale, [scale[0]; 3]);
+    editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(editor.session.manifest_json()?, original);
+
     let output = context.run_ui(egui::RawInput::default(), |ui| {
         editor.hierarchy(ui);
     });
     assert!(!output.shapes.iter().any(|entry| marker_size(&entry.shape)));
 
     editor.set_extension_enabled("showcase-tools", false)?;
-    let output = context.run_ui(egui::RawInput::default(), |ui| editor.inspector(ui));
+    assert!(editor.set_extension_property(MarkerSize::ID, 0.5).is_err());
+    let output = draw(&mut editor, None);
     assert!(!output.shapes.iter().any(|entry| marker_size(&entry.shape)));
     assert_eq!(editor.entities.selected(), Some("showcase-marker-1"));
     Ok(())

@@ -123,18 +123,18 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             descriptor
         });
     }
-    eframe::run_native(
-        "Zeph3D Editor",
-        options,
-        Box::new(move |context| {
-            Ok(Box::new(editor::LaunchApp::new(
-                context,
-                opening,
-                startup_path,
-                state_directory,
-                live_control,
-            )))
-        }),
-    )
-    .map_err(|error| anyhow!("{error}"))
+    let create: eframe::AppCreator<'_> = Box::new(move |context| {
+        Ok(Box::new(editor::LaunchApp::new(
+            context,
+            opening,
+            startup_path,
+            state_directory,
+            live_control,
+        )))
+    });
+    #[cfg(windows)]
+    let result = workbench_surface::run_native("Zeph3D Editor", options, create);
+    #[cfg(not(windows))]
+    let result = eframe::run_native("Zeph3D Editor", options, create);
+    result.map_err(|error| anyhow!("{error}"))
 }

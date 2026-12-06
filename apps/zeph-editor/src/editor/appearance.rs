@@ -14,7 +14,11 @@ use super::{
     theme::{self, Palette},
 };
 
+mod system_fonts;
+use system_fonts::Face;
+
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RECENT_FONTS: usize = 8;
 const FONT_NOTICES: &[(&str, &str)] = &[
     ("Ubuntu Light and Noto Emoji", zeph_render::FONT_NOTICES),
     ("Hack", include_str!("../../fonts/Hack-Regular.txt")),
@@ -106,6 +110,10 @@ pub(super) struct Settings {
     font: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     font_preset: Option<FontPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_font: Option<Face>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent_system_fonts: Vec<Face>,
 }
 
 impl Settings {
@@ -114,29 +122,59 @@ impl Settings {
     }
 
     pub fn validate_font(&self) -> Result<()> {
-        if let Some(path) = self.active_custom_font() {
+        ensure!(
+            self.recent_system_fonts.len() <= MAX_RECENT_FONTS,
+            "Too many recent editor fonts"
+        );
+        if let Some(face) = &self.system_font {
+            load_indexed_font(&face.path, face.index)?;
+        } else if let Some(path) = self.active_custom_font() {
             load_font(path)?;
         }
         Ok(())
     }
 
     pub fn active_custom_font(&self) -> Option<&Path> {
-        self.font.as_deref().filter(|_| self.font_preset.is_none())
+        self.font
+            .as_deref()
+            .filter(|_| self.font_preset.is_none() && self.system_font.is_none())
+    }
+
+    pub(super) fn font_selection_changed(&self, before: &Self) -> bool {
+        self.system_font != before.system_font
+            || self.active_custom_font() != before.active_custom_font()
     }
 
     fn active_preset(&self) -> Option<FontPreset> {
+        if self.system_font.is_some() {
+            return None;
+        }
         self.font_preset
             .or_else(|| self.font.is_none().then_some(FontPreset::default()))
     }
 
     fn select_preset(&mut self, preset: FontPreset) {
+        self.system_font = None;
         self.font_preset =
             (self.font.is_some() || preset != FontPreset::default()).then_some(preset);
     }
 
+    fn select_system_font(&mut self, face: Face) {
+        self.recent_system_fonts.retain(|recent| recent != &face);
+        self.recent_system_fonts.insert(0, face.clone());
+        self.recent_system_fonts.truncate(MAX_RECENT_FONTS);
+        self.system_font = Some(face);
+    }
+
     fn font_definitions(&self) -> Result<egui::FontDefinitions> {
         let mut definitions = egui::FontDefinitions::default();
-        if let Some(path) = self.active_custom_font() {
+        if let Some(face) = &self.system_font {
+            let name = "zeph-system-font";
+            let mut font = egui::FontData::from_owned(load_indexed_font(&face.path, face.index)?);
+            font.index = face.index;
+            definitions.font_data.insert(name.into(), Arc::new(font));
+            prioritize_font(&mut definitions, egui::FontFamily::Proportional, name);
+        } else if let Some(path) = self.active_custom_font() {
             let name = "zeph-user-font";
             let font = egui::FontData::from_owned(load_font(path)?);
             definitions
@@ -156,6 +194,7 @@ impl Settings {
 pub(super) struct FontEdit {
     committed: Option<PathBuf>,
     text: String,
+    system: system_fonts::Picker,
 }
 
 impl FontEdit {
@@ -182,8 +221,13 @@ impl FontEdit {
         ui.horizontal(|ui| {
             ui.label("Editor font");
             let active = candidate.active_preset();
+            let label = candidate
+                .system_font
+                .as_ref()
+                .map(Face::label)
+                .unwrap_or_else(|| active.map_or("Custom font file", FontPreset::label).into());
             egui::ComboBox::from_id_salt("editor-font-choice")
-                .selected_text(active.map_or("Custom font file", FontPreset::label))
+                .selected_text(label)
                 .show_ui(ui, |ui| {
                     for preset in FontPreset::ALL {
                         if ui
@@ -194,7 +238,10 @@ impl FontEdit {
                         }
                     }
                     if ui
-                        .selectable_label(active.is_none(), "Custom font file…")
+                        .selectable_label(
+                            active.is_none() && candidate.system_font.is_none(),
+                            "Custom font file…",
+                        )
                         .clicked()
                     {
                         focus_custom = true;
@@ -220,6 +267,20 @@ impl FontEdit {
         {
             candidate.font = Some(PathBuf::from(path));
             candidate.font_preset = None;
+            candidate.system_font = None;
+        }
+        if let Some(face) = ui
+            .collapsing("Installed editor fonts", |ui| {
+                self.system.show(
+                    ui,
+                    candidate.system_font.as_ref(),
+                    &candidate.recent_system_fonts,
+                )
+            })
+            .body_returned
+            .flatten()
+        {
+            candidate.select_system_font(face);
         }
         ui.collapsing("Bundled font licenses", |ui| {
             for &(name, license) in FONT_NOTICES {
@@ -237,7 +298,15 @@ impl Editor {
         let settings = &self.extensions.current().appearance;
         theme::configure(ctx, settings.theme);
         let id = egui::Id::new("zeph-editor-font");
-        let requested = egui::Id::new((settings.active_preset(), settings.active_custom_font()));
+        let system = settings
+            .system_font
+            .as_ref()
+            .map(|face| (&face.path, face.index));
+        let requested = egui::Id::new((
+            settings.active_preset(),
+            settings.active_custom_font(),
+            system,
+        ));
         if ctx.data(|data| data.get_temp::<egui::Id>(id)) == Some(requested) {
             return;
         }
@@ -269,6 +338,17 @@ fn load_font(path: &Path) -> Result<Vec<u8>> {
             }),
         "Choose a .ttf or .otf font file"
     );
+    load_indexed_font(path, 0)
+}
+
+fn load_indexed_font(path: &Path, index: u32) -> Result<Vec<u8>> {
+    let bytes = read_font_file(path)?;
+    ab_glyph::FontRef::try_from_slice_and_index(&bytes, index).context("Invalid font face")?;
+    Ok(bytes)
+}
+
+fn read_font_file(path: &Path) -> Result<Vec<u8>> {
+    ensure!(path.is_absolute(), "Choose an absolute font file path");
     let file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
     let metadata = file.metadata()?;
     ensure!(
@@ -281,7 +361,6 @@ fn load_font(path: &Path) -> Result<Vec<u8>> {
         bytes.len() as u64 <= MAX_FONT_BYTES,
         "Font file exceeds 32 MiB"
     );
-    ab_glyph::FontRef::try_from_slice(&bytes).context("Invalid font file")?;
     Ok(bytes)
 }
 

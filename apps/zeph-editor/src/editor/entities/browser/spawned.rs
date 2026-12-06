@@ -154,6 +154,7 @@ impl SpawnedHierarchy {
                     ui,
                     height,
                     self.tree.name(row.node),
+                    None,
                     self.selected == Some(entry.entity),
                     egui::Sense::click(),
                     |ui, center| {

@@ -5,7 +5,10 @@ use zeph_asset::AssetId;
 use zeph_editor::extensions::Registry;
 use zeph_render::components::{ANIMATION_STATE_MACHINE_ID, BOX_COLLIDER_3D_ID, RIGID_BODY_3D_ID};
 use zeph_render::editing::{EditCommand, EntityPropertyEdit, ReparentMode};
-use zeph_render::{BEHAVIOR_STATE_MACHINE_ID, Entity, EntityScene, MaterialLibrary, Project};
+use zeph_render::{
+    BEHAVIOR_STATE_MACHINE_ID, Entity, EntityScene, MaterialLibrary, PrefabProperty,
+    PrefabPropertyLayer, Project,
+};
 
 use super::{DragUpdate, EntityEditor, InspectorEdit, InspectorMode, Tree};
 use crate::editor::{
@@ -19,6 +22,7 @@ use crate::editor::{
 mod behavior_machine;
 mod components;
 mod number_drag;
+mod provenance;
 mod remove_component;
 #[cfg(test)]
 mod tests;
@@ -114,6 +118,7 @@ struct SelectionView<'a> {
     tree: &'a Tree,
     active: &'a Entity,
     entities: Vec<&'a Entity>,
+    layers: Vec<PrefabPropertyLayer<'a>>,
     linked: bool,
 }
 
@@ -125,16 +130,22 @@ impl<'a> SelectionView<'a> {
         tree: &'a Tree,
         selected: &[String],
     ) -> Option<Self> {
+        let entities = selected
+            .iter()
+            .map(|id| tree.entity(authored, id))
+            .collect::<Option<Vec<_>>>()?;
+        let layers = match entities.as_slice() {
+            [entity] => vec![authored.prefab_property_layer(&entity.id)],
+            _ => authored.prefab_property_layers(entities.iter().map(|entity| entity.id.as_str())),
+        };
         Some(Self {
             scene,
             entity_drag_scope: Arc::clone(&tree.drag_scope),
             authored,
             tree,
             active,
-            entities: selected
-                .iter()
-                .map(|id| tree.entity(authored, id))
-                .collect::<Option<_>>()?,
+            entities,
+            layers,
             linked: authored.prefab_member(&active.id).is_some(),
         })
     }
@@ -327,6 +338,21 @@ impl EntityEditor {
             summary.as_deref(),
             mode != InspectorMode::Idle,
         );
+        use crate::editor::workbench_inspector::PropertyState;
+        if count == 1
+            && let Some(member) = scene.prefab_member(&active.id)
+        {
+            let overridden = scene.prefab_instances.iter().any(|instance| {
+                instance.anchor == member.anchor && instance.overrides.contains_key(&member.source)
+            });
+            if overridden {
+                PropertyState::Override.show(ui);
+            } else {
+                PropertyState::Inherited.show(ui);
+            }
+        } else {
+            PropertyState::Authored.show(ui);
+        }
         let editable = editable && mode == InspectorMode::Idle;
         let selected = self
             .draft
@@ -350,7 +376,7 @@ impl EntityEditor {
             editable,
             button_width,
             |ui| {
-                ui.horizontal_wrapped(|ui| {
+                let buttons = |ui: &mut egui::Ui| {
                     ui.push_id((&active.id, selected), |ui| {
                         let selection =
                             || SelectionView::new(scene_id, scene, active, &self.tree, selected);
@@ -362,8 +388,12 @@ impl EntityEditor {
                         add.or(remove)
                     })
                     .inner
-                })
-                .inner
+                };
+                if ui.available_width() >= button_width {
+                    ui.horizontal(buttons).inner
+                } else {
+                    ui.vertical(buttons).inner
+                }
             },
         );
         (true, edit)
@@ -528,8 +558,13 @@ impl EntityEditor {
                         "variable",
                         "action",
                     ],
-                ) || (selection.active.components.bone_trigger_3d().is_some()
-                    && matches_filter(&filter, &["bone trigger 3d", "joint"]));
+                ) || (selection.active.components.box_trigger_3d().is_some()
+                    && matches_filter(
+                        &filter,
+                        &["actor scope", "scene character controller only"],
+                    ))
+                    || (selection.active.components.bone_trigger_3d().is_some()
+                        && matches_filter(&filter, &["bone trigger 3d", "joint"]));
                 let triggers = trigger_match
                     .then(|| {
                         self.inspector.triggers.show(
@@ -610,41 +645,52 @@ fn identity(
             draft_name
         };
         let placeholder = if mixed { "Mixed values" } else { "" };
-        command = property_row(ui, "Name", |ui, label| {
-            let response = ui
-                .add(egui::TextEdit::singleline(name).hint_text(placeholder))
-                .labelled_by(label);
-            let changed = if mixed {
-                !name.is_empty()
-            } else {
-                *name != active.name
-            };
-            let enter =
-                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            let rename = ui
-                .horizontal(|ui| {
+        let (rename, revert) = selection.prefab_row(
+            ui,
+            "Name",
+            PrefabProperty::Name,
+            "Restore the name inherited from the prefab.",
+            !previewing,
+            |ui, label| {
+                ui.vertical(|ui| {
+                    let response = ui
+                        .add(egui::TextEdit::singleline(name).hint_text(placeholder))
+                        .labelled_by(label);
+                    let changed = if mixed {
+                        !name.is_empty()
+                    } else {
+                        *name != active.name
+                    };
+                    let enter = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     let rename = ui
-                        .add_enabled(changed, egui::Button::new("Rename"))
-                        .clicked();
-                    if ui
-                        .add_enabled(changed, egui::Button::new("Revert"))
-                        .clicked()
-                    {
-                        if mixed {
-                            name.clear();
-                        } else {
-                            name.clone_from(&active.name);
-                        }
-                    }
-                    rename
+                        .horizontal(|ui| {
+                            let rename = ui
+                                .add_enabled(changed, egui::Button::new("Rename"))
+                                .clicked();
+                            if ui
+                                .add_enabled(changed, egui::Button::new("Discard"))
+                                .clicked()
+                            {
+                                if mixed {
+                                    name.clear();
+                                } else {
+                                    name.clone_from(&active.name);
+                                }
+                            }
+                            rename
+                        })
+                        .inner;
+                    (changed && (rename || enter)).then(|| {
+                        selection.edit(EntityPropertyEdit::Name {
+                            value: name.clone(),
+                        })
+                    })
                 })
-                .inner;
-            (changed && (rename || enter)).then(|| {
-                selection.edit(EntityPropertyEdit::Name {
-                    value: name.clone(),
-                })
-            })
-        });
+                .inner
+            },
+        );
+        command = revert.or(rename);
     }
     if selection.entities.len() == 1 {
         let node = tree.index(&active.id)?;

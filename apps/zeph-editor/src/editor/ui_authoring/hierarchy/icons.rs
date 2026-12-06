@@ -1,6 +1,67 @@
 use eframe::egui::{self, Pos2, Rect, Stroke, StrokeKind, vec2};
 use zeph_ui::{Flow, Node, Widget};
 
+pub(super) fn document(ui: &egui::Ui, center: Pos2) {
+    let point = |x, y| center + vec2(x, y);
+    let stroke = Stroke::new(1.05, ui.visuals().text_color());
+    ui.painter().add(egui::Shape::closed_line(
+        vec![
+            point(-4.5, -6.0),
+            point(1.5, -6.0),
+            point(4.5, -3.0),
+            point(4.5, 6.0),
+            point(-4.5, 6.0),
+        ],
+        stroke,
+    ));
+    ui.painter()
+        .line_segment([point(-2.2, 0.0), point(2.2, 0.0)], stroke);
+    ui.painter()
+        .line_segment([point(-2.2, 2.4), point(2.2, 2.4)], stroke);
+}
+
+pub(super) fn page(ui: &egui::Ui, center: Pos2) {
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.05, ui.visuals().weak_text_color());
+    painter.rect_stroke(
+        Rect::from_center_size(center, vec2(11.0, 9.0)),
+        1.0,
+        stroke,
+        StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [center + vec2(-4.0, -1.6), center + vec2(4.0, -1.6)],
+        stroke,
+    );
+}
+
+pub(super) fn references(ui: &egui::Ui, center: Pos2) {
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.05, ui.visuals().weak_text_color());
+    painter.line_segment(
+        [center + vec2(-3.8, -4.5), center + vec2(-3.8, 4.5)],
+        stroke,
+    );
+    for y in [-3.8, 3.8] {
+        painter.line_segment([center + vec2(-3.8, y), center + vec2(2.0, y)], stroke);
+        painter.circle_stroke(center + vec2(3.1, y), 1.0, stroke);
+    }
+}
+
+pub(super) fn reference(ui: &egui::Ui, center: Pos2) {
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.05, ui.visuals().weak_text_color());
+    painter.line_segment([center + vec2(-5.0, 1.0), center + vec2(4.5, 1.0)], stroke);
+    painter.add(egui::Shape::line(
+        vec![
+            center + vec2(1.0, -2.0),
+            center + vec2(4.5, 1.0),
+            center + vec2(1.0, 4.0),
+        ],
+        stroke,
+    ));
+}
+
 pub(super) fn paint(ui: &egui::Ui, center: Pos2, node: &Node) {
     let painter = ui.painter();
     let color = if node.disabled || node.hidden {
@@ -88,5 +149,31 @@ pub(super) fn paint(ui: &egui::Ui, center: Pos2, node: &Node) {
                 color,
             );
         }
+    }
+}
+
+pub(super) fn component_badge(ui: &egui::Ui, center: Pos2, inherited: bool) {
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.0, ui.visuals().text_color());
+    let center = center + vec2(5.5, 4.5);
+    painter.rect_filled(
+        Rect::from_center_size(center, vec2(9.0, 7.0)),
+        1.0,
+        ui.visuals().extreme_bg_color,
+    );
+    if inherited {
+        for offset in [-1.6, 1.6] {
+            painter.circle_stroke(center + vec2(offset, 0.0), 2.2, stroke);
+        }
+    } else {
+        painter.add(egui::Shape::closed_line(
+            vec![
+                center + vec2(0.0, -2.8),
+                center + vec2(2.8, 0.0),
+                center + vec2(0.0, 2.8),
+                center + vec2(-2.8, 0.0),
+            ],
+            stroke,
+        ));
     }
 }

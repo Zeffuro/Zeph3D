@@ -41,6 +41,7 @@ struct TriggerArea {
     name: Arc<str>,
     entity: EntityId,
     bone_trigger: bool,
+    scene_character_only: bool,
 }
 
 impl TriggerArea {
@@ -53,12 +54,18 @@ impl TriggerArea {
 }
 
 impl TriggerAreas {
-    pub(crate) fn insert(&mut self, body: BodyHandle, id: &str, entity: EntityId) {
-        self.insert_area(body, id, entity, false);
+    pub(crate) fn insert(
+        &mut self,
+        body: BodyHandle,
+        id: &str,
+        entity: EntityId,
+        scene_character_only: bool,
+    ) {
+        self.insert_area(body, id, entity, false, scene_character_only);
     }
 
     pub(crate) fn insert_bone_trigger(&mut self, body: BodyHandle, id: &str, entity: EntityId) {
-        self.insert_area(body, id, entity, true);
+        self.insert_area(body, id, entity, true, false);
         self.bone_count += 1;
     }
 
@@ -76,7 +83,14 @@ impl TriggerAreas {
         (area.event(CharacterTriggerPhase::Exited), area.entity)
     }
 
-    fn insert_area(&mut self, body: BodyHandle, id: &str, entity: EntityId, bone_trigger: bool) {
+    fn insert_area(
+        &mut self,
+        body: BodyHandle,
+        id: &str,
+        entity: EntityId,
+        bone_trigger: bool,
+        scene_character_only: bool,
+    ) {
         self.by_body.insert(
             body,
             TriggerArea {
@@ -85,6 +99,7 @@ impl TriggerAreas {
                 name: id.into(),
                 entity,
                 bone_trigger,
+                scene_character_only,
             },
         );
         self.next_row += 1;
@@ -101,7 +116,7 @@ impl TriggerAreas {
         scripts_enabled: bool,
     ) -> Option<(CharacterTriggerEvent, EntityId, bool)> {
         let area = self.by_body.get(&body)?;
-        (scripts_enabled || area.bone_trigger)
+        (!area.scene_character_only && (scripts_enabled || area.bone_trigger))
             .then(|| (area.event(phase), area.entity, area.bone_trigger))
     }
 
@@ -114,13 +129,19 @@ impl TriggerAreas {
     }
 
     pub(crate) fn hierarchy_tracker(&self) -> Triggers {
-        Triggers::new(u32::MAX, self.first_hierarchy)
+        Triggers {
+            mask: u32::MAX,
+            first_row: self.first_hierarchy,
+            ..Default::default()
+        }
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Triggers {
     mask: u32,
     first_row: usize,
+    include_scene_character_only: bool,
     previous: Vec<TriggerArea>,
     current: Vec<TriggerArea>,
     events: Vec<CharacterTriggerEvent>,
@@ -128,14 +149,11 @@ pub(crate) struct Triggers {
 }
 
 impl Triggers {
-    pub fn new(mask: u32, first_row: usize) -> Self {
+    pub fn scene_character(mask: u32) -> Self {
         Self {
             mask,
-            first_row,
-            previous: Vec::new(),
-            current: Vec::new(),
-            events: Vec::new(),
-            participants: Vec::new(),
+            include_scene_character_only: true,
+            ..Default::default()
         }
     }
 
@@ -153,11 +171,10 @@ impl Triggers {
         }
         self.current.clear();
         motor.visit_sensor_overlaps(world, self.mask, |body| {
-            if let Some(area) = areas
-                .by_body
-                .get(&body)
-                .filter(|area| area.row >= self.first_row)
-            {
+            if let Some(area) = areas.by_body.get(&body).filter(|area| {
+                area.row >= self.first_row
+                    && (self.include_scene_character_only || !area.scene_character_only)
+            }) {
                 self.current.push(area.clone());
             }
         })?;

@@ -15,8 +15,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use zeph_asset::{
-    Asset, AssetId, ContentHash, Dependency, DependencyKind, RuntimeAssetDir, Texture,
-    is_shared_gltf_texture_id, read_file,
+    Asset, AssetId, ContentHash, Dependency, DependencyKind, FontAsset, FontMetadata,
+    RuntimeAssetDir, Texture, is_shared_gltf_texture_id, read_file,
 };
 use zeph_render::script_properties::ScriptAssetKind;
 
@@ -100,6 +100,7 @@ pub(super) struct IndexedFile {
     pub source: bool,
     pub hash: Option<ContentHash>,
     pub dependencies: Vec<Dependency>,
+    pub font_metadata: Option<Box<FontMetadata>>,
     pub error: Option<String>,
     pub searchable: String,
     pub stamp: Stamp,
@@ -540,6 +541,7 @@ pub(super) fn scan(
                         id: None,
                         hash: None,
                         dependencies: Vec::new(),
+                        font_metadata: None,
                         gltf_paths: Vec::new(),
                         decal_texture_srgb: None,
                         error: None,
@@ -781,6 +783,11 @@ fn read_indexed(
                 && !is_shared_gltf_texture_id(&asset.id)
             {
                 file.decal_texture_srgb = Texture::asset_srgb(&asset).ok();
+            } else if file.kind == BrowserKind::Font {
+                file.font_metadata = FontAsset::source_bytes(&asset)
+                    .ok()
+                    .and_then(FontMetadata::from_bytes)
+                    .map(Box::new);
             }
             file.dependencies = asset.dependencies;
         } else {
@@ -804,6 +811,7 @@ fn read_indexed(
         Ok(())
     })();
     if let Err(error) = result {
+        file.font_metadata = None;
         file.error = Some(bounded_diagnostic(format!("{error:#}")));
     }
     file.searchable = searchable(&file.path, file.id.as_ref());
@@ -880,7 +888,8 @@ fn unique_entry<K: Eq + std::hash::Hash>(
 }
 
 fn retained_estimate(file: &IndexedFile) -> usize {
-    544 + file.path.as_os_str().len() * 2
+    544 + size_of::<Option<Box<FontMetadata>>>()
+        + file.path.as_os_str().len() * 2
         + file.searchable.len()
         + file.id.as_ref().map_or(0, |id| {
             let bytes = id.as_str().len() * 2;
@@ -898,6 +907,19 @@ fn retained_estimate(file: &IndexedFile) -> usize {
             }
         })
         + file.error.as_ref().map_or(0, String::len)
+        + file.font_metadata.as_ref().map_or(0, |font| {
+            size_of::<FontMetadata>()
+                + [
+                    &font.family,
+                    &font.copyright,
+                    &font.license,
+                    &font.license_url,
+                ]
+                .into_iter()
+                .flatten()
+                .map(String::capacity)
+                .sum::<usize>()
+        })
         + file
             .dependencies
             .iter()

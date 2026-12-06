@@ -18,6 +18,7 @@ use crate::editor::{
     character::{SET_CHARACTER, character_controller_edit, character_controller_unavailable},
     keymap::consume_plain_enter_press,
     particles::SET_PARTICLE_EMITTER,
+    theme,
     workbench_inspector::inspector_button_width,
 };
 
@@ -196,11 +197,17 @@ impl ComponentInspector {
         selection: impl FnOnce() -> Option<SelectionView<'a>>,
     ) -> Option<EditCommand> {
         let button_width = add_button_width(ui);
+        let available = ui.available_width();
+        let wrap = if available >= button_width {
+            egui::TextWrapMode::Extend
+        } else {
+            egui::TextWrapMode::Wrap
+        };
         let response = ui.add_enabled(
             editable,
             egui::Button::new(ADD_COMPONENT)
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .min_size(egui::vec2(button_width, 0.0)),
+                .wrap_mode(wrap)
+                .min_size(egui::vec2(button_width.min(available), 0.0)),
         );
         let popup = egui::Popup::from_toggle_button_response(&response);
         if !editable || ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
@@ -239,13 +246,16 @@ impl ComponentInspector {
             self.add_query.push_str(query);
         }
         ui.set_width(width);
+        const SEARCH: &str = "Search components";
+        const SEARCH_LIMIT: usize = 128;
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.add_query)
-                .hint_text("Search components")
+                .hint_text(SEARCH)
                 .return_key(None)
                 .desired_width(f32::INFINITY)
-                .char_limit(128),
+                .char_limit(SEARCH_LIMIT),
         );
+        let search = theme::accessible_text_edit(search, SEARCH, &mut self.add_query, SEARCH_LIMIT);
         if opening.is_some() {
             search.request_focus();
         }

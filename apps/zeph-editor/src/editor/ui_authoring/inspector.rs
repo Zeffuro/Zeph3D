@@ -390,8 +390,7 @@ pub(super) fn linked_widget(
 fn caption(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>) {
     if matches!(node.kind, Widget::ShapedLabel { .. }) {
         property_row(ui, "Text", |ui, row| {
-            let text = ui
-                .text_edit_multiline(&mut node.text)
+            let text = caption_input(ui, &mut node.text, true)
                 .labelled_by(row)
                 .on_hover_text(
                     "Enter or Shift+Enter adds a line. Click away or press Ctrl+Enter to apply.",
@@ -418,9 +417,57 @@ fn caption(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>) {
             "Text"
         };
         property_row(ui, label, |ui, row| {
-            inputs.text(&ui.text_edit_singleline(&mut node.text).labelled_by(row));
+            inputs.text(&caption_input(ui, &mut node.text, false).labelled_by(row));
         });
     }
+}
+
+fn caption_input(ui: &mut egui::Ui, value: &mut String, multiline: bool) -> egui::Response {
+    use egui::accesskit::{Action, ActionData};
+
+    // Reserve the same ID slot as an ordinary TextEdit.
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    if ui.is_enabled() {
+        let replacement = ui.input_mut(|input| {
+            let mut replacement = None;
+            input.consume_accesskit_action_requests(id, |request| {
+                if request.action == Action::SetValue
+                    && let Some(ActionData::Value(text)) = &request.data
+                {
+                    replacement = Some(text.clone());
+                    return true;
+                }
+                false
+            });
+            replacement
+        });
+        if let Some(text) = replacement {
+            let text = text.replace("\r\n", "\n");
+            *value = if multiline {
+                text
+            } else {
+                text.replace(['\r', '\n'], " ")
+            };
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            let caret = egui::text::CCursor::new(value.chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(caret)));
+            state.store(ui.ctx(), id);
+        }
+    }
+    let editor = if multiline {
+        egui::TextEdit::multiline(value)
+    } else {
+        egui::TextEdit::singleline(value)
+    };
+    let response = ui.add(editor.id(id));
+    if response.enabled() {
+        ui.ctx()
+            .accesskit_node_builder(id, |node| node.add_action(Action::SetValue));
+    }
+    response
 }
 
 fn widget_fields(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>) {

@@ -218,7 +218,7 @@ fn choices<'a>(selection: &SelectionView<'a>, definition: Option<&'a Scene>) -> 
                 continue;
             };
             add(
-                attachment_label(selection, &format!("Camera · {}", view.name), id),
+                attachment_label(selection, &format!("Camera {}", view.name), id),
                 Removal::Camera(&definition.cameras, &view.id),
             );
         }
@@ -232,7 +232,7 @@ fn choices<'a>(selection: &SelectionView<'a>, definition: Option<&'a Scene>) -> 
                 continue;
             };
             add(
-                attachment_label(selection, &format!("Light · {}", light.name), id),
+                attachment_label(selection, &format!("Light {}", light.name), id),
                 Removal::Light(lights, index),
             );
         }

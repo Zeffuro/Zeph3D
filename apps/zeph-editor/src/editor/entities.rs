@@ -7,7 +7,6 @@ use zeph_render::{Entity, EntityScene, EntityTransform};
 mod browser;
 mod creation;
 pub(super) use creation::Availability as PresetAvailability;
-#[cfg(test)]
 pub(super) use creation::Preset;
 mod inspector;
 mod selection;
@@ -19,7 +18,8 @@ pub(in crate::editor) use browser::DraggedEntity;
 pub(in crate::editor) use browser::SpawnedHierarchy;
 pub(super) use browser::{HierarchyAction, HierarchyOptions};
 pub(super) use browser::{
-    hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, selectable_hierarchy_row,
+    hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, hierarchy_row_menu,
+    hierarchy_scroll_offset, selectable_hierarchy_row,
 };
 pub(super) use inspector::{
     AnimationAssets, InspectorAssets, RigidBody3dTarget, ScriptDetails, StateMachine,
@@ -427,7 +427,7 @@ impl EntityEditor {
         }
     }
 
-    fn new_entity(
+    pub(super) fn new_entity(
         &mut self,
         parent: Option<String>,
         preset: &creation::Preset,

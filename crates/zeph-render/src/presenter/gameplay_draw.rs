@@ -1,11 +1,33 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use glam::Mat4;
 use zeph_rhi::Vertex;
 use zeph_scene::{EntityId, Runtime};
 
-use crate::{Scene, character::CharacterScene, navigation::NavigationScene, runtime_ui::RuntimeUi};
+use crate::{
+    Project, Scene, character::CharacterScene, navigation::NavigationScene, runtime_ui::RuntimeUi,
+};
 
-use super::{duel::DuelScene, navigation as board};
+use super::{SceneRenderer, duel::DuelScene, navigation as board};
+
+impl SceneRenderer {
+    pub fn refresh_runtime_hud(&mut self, project: &Project) -> Result<()> {
+        let Some(ui) = &mut self.runtime_ui else {
+            return Ok(());
+        };
+        let scene = project
+            .scenes
+            .get(self.scene)
+            .context("scene index outside project")?;
+        update_hud(
+            ui,
+            scene,
+            self.character.as_deref(),
+            self.navigation.as_deref(),
+            self.duel.as_deref(),
+            self.runtime.as_ref(),
+        )
+    }
+}
 
 pub(super) fn cube_colors(
     board: Option<&board::BoardView>,

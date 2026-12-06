@@ -57,7 +57,9 @@ pub(super) fn scene_startup(
     }
     let mut startup = current;
     ui.horizontal_wrapped(|ui| {
-        let label = ui.label("This scene starts on");
+        let label = ui
+            .label("This scene starts on")
+            .on_hover_text("Changes apply only to this scene.");
         let subject = startup.map_or_else(
             || {
                 format!(
@@ -91,7 +93,9 @@ impl Draft {
     ) -> Option<PanelAction> {
         let mut startup = document.startup_layer;
         ui.horizontal(|ui| {
-            let label = ui.label("Document startup page");
+            let label = ui.label("Document startup page").on_hover_text(
+                "Default for every scene using this document without a startup page override.",
+            );
             egui::ComboBox::from_id_salt("runtime-ui-startup")
                 .selected_text(inspector::layer_label(startup))
                 .show_ui(ui, |ui| {

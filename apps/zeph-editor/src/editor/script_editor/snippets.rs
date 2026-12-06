@@ -204,7 +204,7 @@ impl Dialog {
         let response =
             egui::Modal::new(egui::Id::new("personal-script-snippets")).show(ctx, |ui| {
                 ui.set_width((extent.x - 36.0).clamp(0.0, 480.0));
-                ui.heading(format!("Personal snippets · {}", self.target.kind.name()));
+                ui.heading(format!("Personal snippets for {}", self.target.kind.name()));
                 let action = match &mut self.mode {
                     Mode::Browse => self.browse(ui, extent.y),
                     Mode::Save(name) => {

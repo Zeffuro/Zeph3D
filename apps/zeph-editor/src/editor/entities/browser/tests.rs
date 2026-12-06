@@ -14,6 +14,7 @@ struct Harness {
     scene_settings_requested: bool,
     catalog_choice: Option<(Preset, Option<String>)>,
     save_prefab_root: Option<String>,
+    pane_size: Option<egui::Vec2>,
 }
 
 impl Harness {
@@ -25,6 +26,7 @@ impl Harness {
         let mut command = None;
         self.catalog_choice = None;
         self.save_prefab_root = None;
+        let pane_size = self.pane_size;
         let modifiers = events
             .iter()
             .rev()
@@ -46,23 +48,34 @@ impl Harness {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    command = match self.browser.browser(ui, SCENE, scene, Default::default()) {
-                        Some(HierarchyAction::Edit(edit)) => Some(*edit),
-                        Some(HierarchyAction::Create(preset, parent)) => {
-                            self.catalog_choice = Some((preset, parent));
-                            None
-                        }
-                        Some(HierarchyAction::SceneSettings) => {
-                            self.scene_settings_requested = true;
-                            None
-                        }
-                        Some(HierarchyAction::SavePrefab(root)) => {
-                            self.save_prefab_root = Some(root);
-                            None
-                        }
-                        Some(HierarchyAction::SelectionChanged) | None => None,
-                        Some(_) => panic!("unexpected clipboard action"),
+                    let mut draw = |ui: &mut egui::Ui| {
+                        command = match self.browser.browser(ui, SCENE, scene, Default::default()) {
+                            Some(HierarchyAction::Edit(edit)) => Some(*edit),
+                            Some(HierarchyAction::Create(preset, parent)) => {
+                                self.catalog_choice = Some((preset, parent));
+                                None
+                            }
+                            Some(HierarchyAction::SceneSettings) => {
+                                self.scene_settings_requested = true;
+                                None
+                            }
+                            Some(HierarchyAction::SavePrefab(root)) => {
+                                self.save_prefab_root = Some(root);
+                                None
+                            }
+                            Some(HierarchyAction::SelectionChanged) | None => None,
+                            Some(_) => panic!("unexpected clipboard action"),
+                        };
                     };
+                    if let Some(size) = pane_size {
+                        let pane = egui::Rect::from_min_size(ui.cursor().min, size);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(pane));
+                            draw(ui);
+                        });
+                    } else {
+                        draw(ui);
+                    }
                 });
             },
         );
@@ -174,6 +187,112 @@ fn location(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
         .iter()
         .find_map(|shape| text_position(&shape.shape, label))
         .unwrap_or_else(|| panic!("missing hierarchy row {label:?}"))
+}
+
+#[test]
+fn short_hierarchy_keeps_filter_rows_and_actions_reachable() -> Result<()> {
+    let session = workshop()?;
+    let scene = entity_scene(&session);
+    let mut gui = Harness {
+        pane_size: Some(egui::vec2(100.0, 68.0)),
+        ..Default::default()
+    };
+    gui.browser.refresh(SCENE, Some(scene), Some("assembly"));
+    let (_, output) = gui.draw(scene, vec![]);
+    let filter = location(&output, "Filter");
+    let first = location(&output, "Assembly");
+    assert!(first.y > filter.y && first.y < 76.0);
+    let actions = location(&output, "…");
+    assert!(
+        (actions.y - filter.y).abs() < 10.0 && actions.x > filter.x,
+        "filter {filter:?}, actions {actions:?}, first row {first:?}"
+    );
+
+    gui.click(scene, filter);
+    gui.draw(scene, vec![key(egui::Key::Tab)]);
+    gui.draw(scene, vec![key(egui::Key::Enter)]);
+    let (_, menu) = gui.draw(scene, vec![]);
+    location(&menu, "Scene Settings");
+    gui.draw(scene, vec![key(egui::Key::Escape)]);
+    gui.draw(
+        scene,
+        vec![key_with_modifiers(egui::Key::Tab, egui::Modifiers::SHIFT)],
+    );
+    gui.draw(scene, vec![egui::Event::Text("right marker".into())]);
+    assert!(gui.browser.tree.row_index("right-marker").is_some());
+    assert!(gui.browser.tree.row_index("beacon").is_none());
+    gui.browser.tree.filter_mut().clear();
+    gui.browser.tree.rebuild_rows();
+
+    gui.click(scene, actions);
+    let (_, menu) = gui.draw(scene, vec![]);
+    location(&menu, "Scene Settings");
+    gui.click(scene, filter);
+    gui.draw(scene, vec![egui::Event::Text("beacon".into())]);
+    assert!(gui.browser.tree.row_index("beacon").is_some());
+    assert!(gui.browser.tree.row_index("right-marker").is_none());
+    gui.browser.tree.filter_mut().clear();
+    gui.browser.tree.rebuild_rows();
+
+    gui.click(scene, actions);
+    let (_, menu) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&menu, "Collapse all"));
+    assert!(gui.browser.tree.rows().iter().all(|row| row.depth == 0));
+    gui.click(scene, actions);
+    let (_, menu) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&menu, "Add child…"));
+    let (_, catalog) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&catalog, "Back"));
+    let (_, menu) = gui.draw(scene, vec![]);
+    assert!(gui.catalog_choice.is_none());
+    gui.click(scene, location(&menu, "Add child…"));
+    let (_, catalog) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&catalog, "Cube"));
+    assert_eq!(
+        gui.catalog_choice,
+        Some((Preset::Cube, Some("assembly".into())))
+    );
+    assert_eq!(gui.browser.selected(), Some("assembly"));
+    assert!(!session.can_undo());
+
+    let (_, output) = gui.draw(scene, vec![]);
+    gui.click(scene, location(&output, "Assembly"));
+    gui.draw(
+        scene,
+        vec![key_with_modifiers(egui::Key::F10, egui::Modifiers::SHIFT)],
+    );
+    assert!(egui::Popup::is_any_open(&gui.context));
+    gui.draw(scene, vec![key(egui::Key::Escape)]);
+    assert!(!egui::Popup::is_any_open(&gui.context));
+    assert_eq!(gui.browser.selected(), Some("assembly"));
+    gui.draw(
+        scene,
+        vec![key_with_modifiers(egui::Key::F10, egui::Modifiers::SHIFT)],
+    );
+    let tree_focus = gui.browser.hierarchy_focus.expect("Hierarchy focus target");
+    gui.context
+        .memory_mut(|memory| memory.request_focus(tree_focus));
+    gui.draw(scene, vec![key(egui::Key::Escape)]);
+    assert!(!egui::Popup::is_any_open(&gui.context));
+    assert_eq!(gui.browser.selected(), Some("assembly"));
+    gui.draw(
+        scene,
+        vec![key_with_modifiers(egui::Key::F10, egui::Modifiers::SHIFT)],
+    );
+    let (_, menu) = gui.draw(scene, vec![]);
+    let edit = gui.click(scene, location(&menu, "Hide in Scene"));
+    assert!(
+        matches!(edit, Some(EditCommand::SetEntityEditorState { entity, state, .. })
+        if entity == "assembly" && state.hidden && !state.locked)
+    );
+    let tail = gui.browser.tree.rows().last().expect("last row").node;
+    let tail_id = gui.browser.tree.id(tail).to_owned();
+    let tail_name = gui.browser.tree.name(tail).to_owned();
+    gui.draw(scene, vec![key(egui::Key::End)]);
+    assert_eq!(gui.browser.selected(), Some(tail_id.as_str()));
+    let (_, output) = gui.draw(scene, vec![]);
+    assert!(location(&output, &tail_name).y < 76.0);
+    Ok(())
 }
 
 fn state_control(output: &egui::FullOutput, name: &str, lock: bool) -> egui::Pos2 {

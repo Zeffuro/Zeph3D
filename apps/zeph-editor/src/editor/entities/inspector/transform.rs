@@ -1,8 +1,8 @@
 use std::cell::Cell;
 
 use eframe::egui::{self, RichText};
-use zeph_render::EntityTransform;
 use zeph_render::editing::{EntityAxis, EntityPropertyEdit, EntityTransformField, PropertyUnits};
+use zeph_render::{EntityTransform, PrefabProperty, PrefabPropertyLayer};
 
 use super::number_drag::{self, NumberField};
 use super::{Inspector, InspectorEdit, InspectorMode, MIXED, SelectionView, matches_filter};
@@ -58,6 +58,10 @@ impl Inspector {
         mode: InspectorMode,
     ) -> Option<InspectorEdit> {
         let mut command = None;
+        let linked = selection
+            .layers
+            .iter()
+            .any(|layer| matches!(layer, PrefabPropertyLayer::Linked(_)));
         for property in EntityTransformField::ALL {
             let metadata = property.metadata();
             if !matches_field(filter, property) {
@@ -74,7 +78,12 @@ impl Inspector {
             let available = bounds.width();
             let axis_overhead = AXIS_WIDTH + 2.0 * CONTROL_GAP;
             let column_width = (available - 2.0 * COLUMN_GAP) / 3.0;
-            let compact = column_width >= axis_overhead + ICON_WIDTH + MIN_NUMBER_WIDTH;
+            let min_column_width = if linked {
+                118.0
+            } else {
+                axis_overhead + ICON_WIDTH + MIN_NUMBER_WIDTH
+            };
+            let compact = column_width >= min_column_width;
             let (reset_text, reset_width) = if compact || available < 115.0 {
                 ("↺", ICON_WIDTH)
             } else {
@@ -148,9 +157,40 @@ impl Inspector {
         let formatter = ui.style().number_formatter.clone();
         let property_label = metadata.label;
         let axis = field.axis.label();
+        let prefab_property = PrefabProperty::TransformAxis {
+            property: field.property,
+            axis: field.axis,
+        };
+        let origins = selection.origins(&prefab_property);
+        let row_origin = origins.row();
+        let can_revert = origins.can_revert();
+        let can_default = mixed || original.to_bits() != default.to_bits();
+        let reset_text = if can_revert && layout.reset_text == "Default" {
+            "Revert"
+        } else {
+            layout.reset_text
+        };
+        let default_help = format!("Reset {property_label} {axis} to {default}");
+        let revert_help =
+            || format!("Restore inherited {property_label} {axis} on overridden entities");
+        let describe_action = |button: egui::Response, action: &str, help: &str| {
+            let disabled_help = if idle {
+                help
+            } else {
+                "Finish the current edit first"
+            };
+            button.ctx.accesskit_node_builder(button.id, |node| {
+                node.set_label(format!("{action} {property_label} {axis}"));
+                node.set_description(disabled_help);
+            });
+            button
+                .on_hover_text(help)
+                .on_disabled_hover_text(disabled_help)
+                .clicked()
+        };
         let height = ui.spacing().interact_size.y;
-        let controls = ui
-            .horizontal(|ui| {
+        let mut row = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = CONTROL_GAP;
                 let label = ui
                     .add_sized(
@@ -221,21 +261,43 @@ impl Inspector {
                     );
                 }
                 let reset = ui
-                    .add_enabled_ui(
-                        idle && (mixed || original.to_bits() != default.to_bits()),
-                        |ui| {
-                            ui.add_sized(
-                                [layout.reset_width, height],
-                                egui::Button::new(layout.reset_text),
-                            )
-                        },
-                    )
-                    .inner
-                    .on_hover_text(format!("Reset {property_label} {axis} to {default}"))
-                    .clicked();
+                    .add_enabled_ui(idle && (can_revert || can_default), |ui| {
+                        ui.add_sized([layout.reset_width, height], egui::Button::new(reset_text))
+                    })
+                    .inner;
+                let reset = if can_revert {
+                    describe_action(reset, "Revert", &revert_help())
+                } else {
+                    describe_action(reset, "Reset", &default_help)
+                };
                 Some((response, reset))
             })
-            .inner;
+            .inner
+        };
+        let (controls, reset_default) = if let Some(origin) = row_origin {
+            ui.vertical(|ui| {
+                let result = row(ui);
+                let reset_default = ui
+                    .horizontal(|ui| {
+                        origin.show(ui);
+                        can_revert
+                            && mode != InspectorMode::ExternalPreview
+                            && describe_action(
+                                ui.add_enabled(
+                                    idle && can_default,
+                                    egui::Button::new("Default").small(),
+                                ),
+                                "Reset",
+                                &default_help,
+                            )
+                    })
+                    .inner;
+                (result, reset_default)
+            })
+            .inner
+        } else {
+            (row(ui), false)
+        };
         let (response, reset) = controls?;
         let property = |value| EntityPropertyEdit::Transform {
             property: field.property,
@@ -259,11 +321,15 @@ impl Inspector {
         if !idle || response.dragged() || response.drag_stopped() {
             return None;
         }
+        if reset && can_revert {
+            self.invalid_number = None;
+            return selection.revert(prefab_property).map(InspectorEdit::Apply);
+        }
 
         let submit = ui.input(|input| {
             input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Tab)
         });
-        let new_value = if reset {
+        let new_value = if reset || reset_default {
             Some(default)
         } else if submit && response.lost_focus() {
             if parsed.get() == Some(None) {

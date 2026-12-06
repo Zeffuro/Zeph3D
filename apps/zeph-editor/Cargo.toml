@@ -14,7 +14,7 @@ profile-spans = ["zeph-profile/scopes"]
 ab_glyph.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
-eframe.workspace = true
+eframe = { workspace = true, features = ["accesskit"] }
 egui_dock = "=0.20.1"
 glam.workspace = true
 gltf.workspace = true
@@ -41,11 +41,14 @@ zeph-streamline = { workspace = true, features = ["setup"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle.workspace = true
-windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["Win32_Graphics_DirectWrite", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ttf-parser = "0.25.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle.workspace = true

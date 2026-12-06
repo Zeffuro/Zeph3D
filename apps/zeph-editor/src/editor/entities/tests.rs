@@ -755,6 +755,54 @@ fn hierarchy_draws_only_viewport_rows_for_ten_thousand_entities() {
 }
 
 #[test]
+fn hierarchy_virtualizes_long_sprite_rows_at_scaled_widths() -> anyhow::Result<()> {
+    let texture = zeph_asset::AssetId::parse("texture/placeholder")?;
+    for (count, zoom) in [(1_000, 1.25), (10_000, 2.0)] {
+        let scene = EntityScene::new(
+            (0..count)
+                .map(|index| {
+                    let mut row = entity(&format!("sprite-{index}"), None);
+                    row.name = format!("Bewegliche Plattform im unteren Werkstattbereich {index}");
+                    row.visual = Some(zeph_render::EntityVisual::Sprite {
+                        texture: texture.clone(),
+                        size: [1.0, 1.0],
+                        facing: Default::default(),
+                    });
+                    row
+                })
+                .collect(),
+        );
+        let context = egui::Context::default();
+        context.set_zoom_factor(zoom);
+        let mut editor = EntityEditor::default();
+        for frame in 0..3 {
+            let _ = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(310.0 / zoom, 420.0 / zoom),
+                    )),
+                    time: Some(f64::from(frame) / 60.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    editor.browser(ui, "large", &scene, Default::default());
+                },
+            );
+        }
+        let drawn = editor.rows_drawn.len();
+        assert_eq!(context.zoom_factor(), zoom);
+        assert_eq!(editor.tree.rows().len(), count);
+        assert!(
+            (1..25).contains(&drawn),
+            "{count} rows at {zoom}x drew {drawn}"
+        );
+        eprintln!("{count} rows at {zoom}x drew {drawn} visible rows");
+    }
+    Ok(())
+}
+
+#[test]
 fn keyboard_navigation_respects_disclosure_and_filter_focus() {
     let scene = scene();
     let context = egui::Context::default();

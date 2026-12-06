@@ -140,6 +140,11 @@ impl Inspector {
                     .map(motion::Motor::Planar)
             });
         let controls = |ui: &mut egui::Ui| {
+            if let Some(revert) =
+                selection.prefab_component_row(ui, BEHAVIOR_STATE_MACHINE_ID, !previewing)
+            {
+                return Some(InspectorEdit::Apply(revert));
+            }
             let values = trigger_connections::gameplay_values(selection, project);
             let default_input = project.is_none().then(ActionMap::default);
             let input = project.map(Project::input_map).or(default_input.as_ref())?;

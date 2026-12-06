@@ -22,6 +22,7 @@ pub(super) struct RuntimeMotion {
     rigid_rest: Option<VisibilityMesh>,
     sampled_visuals: HashSet<EntityId>,
     changed_visuals: HashSet<EntityId>,
+    body_hidden: bool,
     shared: SharedMotion,
     runtime_slots: Vec<(usize, Vec3)>,
 }
@@ -170,6 +171,7 @@ impl AuthoredIndexed {
             rigid_rest: (!self.rigid_bodies.is_empty()).then(|| self.mesh.clone()),
             sampled_visuals: HashSet::new(),
             changed_visuals: HashSet::new(),
+            body_hidden: false,
             shared,
             runtime_slots,
         });
@@ -181,12 +183,19 @@ impl AuthoredIndexed {
         runtime: &mut Runtime,
         elapsed: Duration,
         mut input: Option<SkinInput<'_>>,
+        body: Option<&HashSet<EntityId>>,
+        hidden: Option<&HashSet<EntityId>>,
     ) -> Result<bool> {
         let Some(motion) = &mut self.runtime_motion else {
             self.sample_wind(elapsed)?;
             return Ok(false);
         };
         let rest = &self.wind.rest;
+        if motion.body_hidden != hidden.is_some()
+            && let Some(body) = body
+        {
+            motion.changed_visuals.extend(body.iter().copied());
+        }
         if motion.rigid_rest.is_some() || !motion.shared.is_empty() {
             runtime.take_extracted_visual_changes(&mut motion.sampled_visuals);
             motion
@@ -197,6 +206,7 @@ impl AuthoredIndexed {
                 &motion.changed_visuals,
                 rest,
                 &motion.runtime_slots,
+                hidden,
             )?;
         }
         motion.samples.clear();
@@ -247,7 +257,9 @@ impl AuthoredIndexed {
                 }
                 (None, ..) => None,
             };
-            motion.samples.push(sample);
+            motion.samples.push(
+                sample.filter(|_| hidden.is_none_or(|hidden| !hidden.contains(&placement.entity))),
+            );
         }
         let next_mesh = updates.finish(&self.mesh)?;
         if motion.samples == motion.previous && !motion.shared.changed() {
@@ -261,6 +273,7 @@ impl AuthoredIndexed {
                 self.rigid_bodies[index].pose = pose;
             }
             motion.changed_visuals.clear();
+            motion.body_hidden = hidden.is_some();
             return Ok(false);
         }
         let mut added_slots = Vec::new();
@@ -334,6 +347,7 @@ impl AuthoredIndexed {
             self.rigid_bodies[index].pose = pose;
         }
         motion.changed_visuals.clear();
+        motion.body_hidden = hidden.is_some();
         std::mem::swap(&mut motion.samples, &mut motion.previous);
         let previous = std::mem::replace(&mut self.caster_bounds, [bounds.min, bounds.max]);
         Ok(self.caster_bounds != previous)

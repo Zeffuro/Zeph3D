@@ -7,13 +7,16 @@ use serde::{Deserialize, Serialize};
 
 use super::EntityVisualFields;
 use crate::{
-    EntityTransform, EntityVisual,
+    EntityTransform, EntityVisual, PrefabProperty,
     components::{ComponentFieldEdits, ComponentValue},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "field", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EntityPropertyEdit {
+    RevertPrefab {
+        properties: Vec<PrefabProperty>,
+    },
     Name {
         value: String,
     },
@@ -77,7 +80,7 @@ pub enum EntityPropertyEdit {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum EntityTransformField {
     Translation,
@@ -117,7 +120,7 @@ impl EntityTransformField {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum EntityAxis {
     X,

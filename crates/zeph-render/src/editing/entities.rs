@@ -127,12 +127,16 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
                     "Assign a different Character Controller root or detach the scene's runtime UI before deleting {entity:?}"
                 );
                 draft.character = None;
-            } else if let Some(character) = &mut draft.character
-                && character
+            } else if let Some(character) = &mut draft.character {
+                if character
                     .resolved_foot_placement()
                     .is_some_and(|(visual, _)| visual == entity)
-            {
-                character.set_foot_placement(None);
+                {
+                    character.set_foot_placement(None);
+                }
+                if character.first_person_body.as_deref() == Some(entity.as_str()) {
+                    character.first_person_body = None;
+                }
             }
             draft.entities.remove(position);
             draft.particle_emitters.remove(&entity);
@@ -219,6 +223,14 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
             return replace(project, index, draft);
         }
         EditCommand::SetEntityProperty {
+            entities,
+            property: EntityPropertyEdit::RevertPrefab { properties },
+            ..
+        } => {
+            draft.revert_prefab_properties(&project.prefabs, &entities, &properties)?;
+            return replace(project, index, draft);
+        }
+        EditCommand::SetEntityProperty {
             entities, property, ..
         } => set_property(&mut draft, &entities, &property)?,
         _ => unreachable!("expected an entity edit"),
@@ -276,6 +288,9 @@ fn set_property(
         ensure!(seen.insert(id), "duplicate entity {id:?} in property edit");
         let entity = entity_mut(draft, id)?;
         match property {
+            EntityPropertyEdit::RevertPrefab { .. } => {
+                unreachable!("revert edits change prefab bindings")
+            }
             EntityPropertyEdit::Name { value } => entity.name.clone_from(value),
             EntityPropertyEdit::Transform {
                 property,

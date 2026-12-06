@@ -12,6 +12,9 @@ use zeph_render::{
 };
 
 use super::assets::{AssetBrowser, BrowserKind};
+use super::workbench_inspector::{
+    PropertyAction, PropertyRowOptions, PropertyRowOrigin, property_row_with,
+};
 
 mod controls;
 use controls::Drafts;
@@ -183,6 +186,7 @@ impl Inspector {
         ui: &mut egui::Ui,
         record: &ComponentRecord,
         editable: bool,
+        origin: Option<PropertyRowOrigin>,
         matches: impl Fn(&[&str]) -> bool,
         mut choose_reference: impl FnMut(&mut egui::Ui, Reference<'_>, egui::Id) -> Option<ScriptValue>,
     ) -> Option<(String, Option<ComponentValue>)> {
@@ -205,6 +209,7 @@ impl Inspector {
                                         record,
                                         &mut self.drafts,
                                         &mut choose_reference,
+                                        origin,
                                     )
                                 })
                                 .inner;
@@ -271,66 +276,6 @@ fn rust_properties(_: &Path, _: &AssetId) -> anyhow::Result<ScriptProperties> {
     Ok(ScriptProperties::default())
 }
 
-pub(super) fn property_row<T>(
-    ui: &mut egui::Ui,
-    title: &str,
-    tooltip: &str,
-    toggle_label: bool,
-    reset_enabled: bool,
-    reset_help: String,
-    value: impl FnOnce(&mut egui::Ui, egui::Response) -> T,
-) -> (T, bool) {
-    let wide = ui.available_width() >= 230.0;
-    let label = |ui: &mut egui::Ui| {
-        let label = egui::Label::new(title)
-            .halign(egui::Align::Min)
-            .sense(if toggle_label {
-                egui::Sense::click()
-            } else {
-                egui::Sense::hover()
-            });
-        if wide {
-            ui.add_sized([108.0, ui.spacing().interact_size.y], label.truncate())
-        } else {
-            ui.add(label.wrap())
-        }
-        .on_hover_text(tooltip)
-    };
-    let controls = |ui: &mut egui::Ui, label| {
-        let mut bounds = ui.available_rect_before_wrap();
-        bounds.set_height(ui.spacing().interact_size.y);
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(bounds)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-            |ui| {
-                let reset = ui
-                    .add_enabled(reset_enabled, egui::Button::new("Reset").small())
-                    .on_hover_text(&reset_help)
-                    .on_disabled_hover_text(reset_help)
-                    .clicked();
-                let value = ui
-                    .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        value(ui, label)
-                    })
-                    .inner;
-                (value, reset)
-            },
-        )
-        .inner
-    };
-    if wide {
-        ui.horizontal(|ui| {
-            let label = label(ui);
-            controls(ui, label)
-        })
-        .inner
-    } else {
-        let label = label(ui);
-        controls(ui, label)
-    }
-}
-
 fn property(
     ui: &mut egui::Ui,
     field: &ScriptProperty,
@@ -338,6 +283,7 @@ fn property(
     record: &ComponentRecord,
     drafts: &mut Drafts,
     choose_reference: &mut impl FnMut(&mut egui::Ui, Reference<'_>, egui::Id) -> Option<ScriptValue>,
+    origin: Option<PropertyRowOrigin>,
 ) -> Option<(String, Option<ComponentValue>)> {
     let key = override_key(source, &field.name);
     let authored = record.fields().get(&key);
@@ -346,13 +292,29 @@ fn property(
         ComponentValue::deserialize(value).map_or(true, |value| !field.accepts(&value))
     });
     let id = ui.make_persistent_id("script-property");
-    let (value, reset) = property_row(
+    let reset_help = if authored.is_some() && origin.is_some() {
+        format!(
+            "Set {} to its script default in this component",
+            field.label
+        )
+    } else if authored.is_some() {
+        format!("Reset {} to its script default", field.label)
+    } else {
+        "Using the script default".into()
+    };
+    let (value, reset) = property_row_with(
         ui,
         &field.label,
-        field.description.as_deref().unwrap_or(&field.name),
-        matches!(current, ComponentValue::Bool(_)),
-        authored.is_some(),
-        format!("Reset {} to its script default", field.label),
+        PropertyRowOptions {
+            help: Some(field.description.as_deref().unwrap_or(&field.name)),
+            origin,
+            toggle_label: matches!(current, ComponentValue::Bool(_)),
+            action: Some(PropertyAction {
+                label: "Reset",
+                enabled: authored.is_some(),
+                help: &reset_help,
+            }),
+        },
         |ui, label| match current {
             ComponentValue::Bool(mut value) => {
                 if label.clicked() {

@@ -297,7 +297,7 @@ impl ScriptEditor {
         if let Some(save) = choice {
             self.pending = None;
             let result = if save {
-                self.save(assets, session, index)
+                self.save(assets, session, index).map(drop)
             } else {
                 Ok(())
             };

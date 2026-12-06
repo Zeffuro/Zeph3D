@@ -7,7 +7,8 @@ use zeph_scene::Visual;
 use crate::{Project, geometry, materials::View, picking::ViewportProjection};
 
 use super::{
-    MotionHistory, MotionSource, SceneFrame, SceneRenderer, gameplay_draw, skinning, source_id,
+    MotionHistory, MotionSource, SceneFrame, SceneRenderer, camera_body, gameplay_draw, skinning,
+    source_id,
 };
 
 impl SceneRenderer {
@@ -18,7 +19,12 @@ impl SceneRenderer {
         camera: View,
         elapsed: Duration,
         mut motion: Option<&mut MotionHistory>,
+        hide_first_person_body: bool,
     ) -> Result<SceneFrame<'_>> {
+        let hidden = self
+            .first_person_body
+            .as_ref()
+            .filter(|_| hide_first_person_body);
         let scene = &project.scenes[self.scene];
         let character = self.character.as_deref();
         let navigation = self.navigation.as_deref();
@@ -60,7 +66,7 @@ impl SceneRenderer {
             decals.begin_skin_frame(runtime);
         }
         let time = runtime.with_render_world(|world| -> Result<(u64, f64)> {
-            for instance in world.instances() {
+            for instance in camera_body::visible(world.instances(), hidden) {
                 let start = flat.len();
                 let material_start = textured.vertices.len();
                 let mut motion_visual = instance.visual;
@@ -167,7 +173,7 @@ impl SceneRenderer {
         let mesh = &mut lighting.material_mesh;
         if !self.surfaces.sprites.is_empty() {
             runtime.with_render_world(|world| -> Result<()> {
-                for instance in world.instances() {
+                for instance in camera_body::visible(world.instances(), hidden) {
                     if let Visual::Sprite(slot) = instance.visual {
                         let range = self.surfaces.draw_sprite(
                             slot as usize,
@@ -221,7 +227,7 @@ impl SceneRenderer {
             runtime.with_render_world(|world| {
                 self.surfaces.insert_outlines(
                     project,
-                    (runtime, world.instances()),
+                    (runtime, camera_body::visible(world.instances(), hidden)),
                     (camera, extent),
                     None,
                     (&mut mesh.vertices, &mut mesh.ranges, outline_start),
@@ -243,7 +249,8 @@ impl SceneRenderer {
             "entity HDR scene exceeds the vertex submission limit"
         );
         let guide_end = mesh.vertices.len() as u32;
-        let textured_start = if let Some(ui) = &mut self.runtime_ui {
+        let show_ui = self.authored_ui_hidden != Some(true);
+        let textured_start = if let Some(ui) = self.runtime_ui.as_mut().filter(|_| show_ui) {
             gameplay_draw::update_hud(ui, scene, character, navigation, duel, Some(runtime))?;
             ui.append_overlay(extent, &mut mesh.vertices)?
         } else {
@@ -267,15 +274,16 @@ impl SceneRenderer {
         }
         frame.guide_end = Some(guide_end);
         frame.textured_start = textured_start as u32;
-        frame.font_blend = scene.uses_shaped_ui_font();
-        frame.font_effects = self
-            .runtime_ui
-            .as_ref()
-            .is_some_and(|ui| ui.has_text_effects());
+        frame.font_blend = show_ui && scene.uses_shaped_ui_font();
+        frame.font_effects = show_ui
+            && self
+                .runtime_ui
+                .as_ref()
+                .is_some_and(|ui| ui.has_text_effects());
         frame.screen_images = self
             .runtime_ui
             .as_ref()
-            .filter(|_| extent.has_area())
+            .filter(|_| show_ui && extent.has_area())
             .and_then(|ui| ui.image_draws());
         Ok(frame)
     }

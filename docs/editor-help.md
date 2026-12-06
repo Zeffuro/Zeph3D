@@ -36,7 +36,7 @@ For automatic camera rotation, open **Character Controller > Orbit Camera** and 
 
 ## Make a finish marker
 
-Once your 2D actor can move, give a separate goal entity a Box Collider 2D or Circle Collider 2D and enable Sensor. In 3D, place a root Cube where the character can reach it. Select the goal in the Hierarchy and choose Make Finish Marker in the Inspector to add status text and a Pause > Restart button. Press F5 to try it.
+Once your 2D actor can move or your 3D scene has a Character Controller, choose **Add > Gameplay > Goal / Finish**. Set the marker position and review the trigger, goal state, HUD and Restart options before choosing **Add Goal**. Select the marker in the Hierarchy to edit its appearance or **Trigger events**. Press **F5** and move into the goal to try it.
 
 ## Remove a component
 

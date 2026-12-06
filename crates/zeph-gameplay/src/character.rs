@@ -45,6 +45,48 @@ impl CameraObstruction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraPerspective {
+    #[default]
+    ThirdPerson,
+    FirstPerson,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraLook {
+    pub perspective: CameraPerspective,
+    pub sensitivity: f32,
+    pub pitch_limits: [f32; 2],
+    pub pivot_offset: [f32; 2],
+    pub shoulder_offset: f32,
+    pub follow_damping: f32,
+    pub avoid_obstacles: bool,
+    pub capture_on_drag: bool,
+}
+
+impl Default for CameraLook {
+    fn default() -> Self {
+        Self {
+            perspective: CameraPerspective::ThirdPerson,
+            sensitivity: 1.0,
+            pitch_limits: [-MAX_PITCH, MAX_PITCH],
+            pivot_offset: [0.0; 2],
+            shoulder_offset: 0.0,
+            follow_damping: 0.0,
+            avoid_obstacles: true,
+            capture_on_drag: true,
+        }
+    }
+}
+
+impl CameraLook {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CameraRigConfig {
@@ -58,6 +100,8 @@ pub struct CameraRigConfig {
     pub return_damping: f32,
     #[serde(skip_serializing_if = "CameraObstruction::is_pull_in")]
     pub obstruction: CameraObstruction,
+    #[serde(skip_serializing_if = "CameraLook::is_default")]
+    pub look: CameraLook,
 }
 
 impl Default for CameraRigConfig {
@@ -71,6 +115,7 @@ impl Default for CameraRigConfig {
             collision_radius: 0.25,
             return_damping: 10.0,
             obstruction: CameraObstruction::default(),
+            look: CameraLook::default(),
         }
     }
 }
@@ -82,8 +127,27 @@ impl CameraRigConfig {
             "target_height",
             self.target_height.is_finite() && self.target_height >= 0.0,
         )?;
-        setting("pitch", (-MAX_PITCH..=MAX_PITCH).contains(&self.pitch))?;
+        let [min_pitch, max_pitch] = self.look.pitch_limits;
+        setting(
+            "pitch_limits",
+            (-MAX_PITCH..=MAX_PITCH).contains(&min_pitch)
+                && (min_pitch..=MAX_PITCH).contains(&max_pitch),
+        )?;
+        setting("pitch", (min_pitch..=max_pitch).contains(&self.pitch))?;
         setting("yaw", self.yaw.is_finite())?;
+        setting(
+            "sensitivity",
+            (0.01..=100.0).contains(&self.look.sensitivity),
+        )?;
+        setting("shoulder_offset", self.look.shoulder_offset.is_finite())?;
+        setting(
+            "follow_damping",
+            (0.0..=100.0).contains(&self.look.follow_damping),
+        )?;
+        setting(
+            "pivot_offset",
+            self.look.pivot_offset.into_iter().all(f32::is_finite),
+        )?;
         setting(
             "auto_orbit_degrees_per_second",
             (-360.0..=360.0).contains(&self.auto_orbit_degrees_per_second),
@@ -96,6 +160,23 @@ impl CameraRigConfig {
             "return_damping",
             self.return_damping.is_finite() && self.return_damping > 0.0,
         )
+    }
+
+    fn view_distance(self) -> f32 {
+        match self.look.perspective {
+            CameraPerspective::FirstPerson => 0.0,
+            CameraPerspective::ThirdPerson => self.distance,
+        }
+    }
+
+    fn pivot(self, feet: Vec3, yaw: f32) -> Vec3 {
+        let eye = feet + Vec3::Y * self.target_height;
+        let [mut right, forward] = self.look.pivot_offset;
+        if self.look.perspective == CameraPerspective::ThirdPerson {
+            right += self.look.shoulder_offset;
+        }
+        let (sin, cos) = yaw.sin_cos();
+        eye + Vec3::new(cos, 0.0, sin) * right + Vec3::new(sin, 0.0, -cos) * forward
     }
 }
 
@@ -165,8 +246,9 @@ impl CameraRig {
     pub fn new(config: CameraRigConfig, feet: Vec3) -> Result<Self, CharacterError> {
         config.validate()?;
         let yaw = wrap_yaw(config.yaw);
-        let target = feet + Vec3::Y * config.target_height;
-        let eye = target + camera_direction(yaw, config.pitch) * config.distance;
+        let target = config.pivot(feet, yaw);
+        let distance = config.view_distance();
+        let eye = target + camera_direction(yaw, config.pitch) * distance;
         if !eye.is_finite() {
             return Err(CharacterError::CameraInput);
         }
@@ -174,7 +256,7 @@ impl CameraRig {
             config,
             target,
             eye,
-            distance: config.distance,
+            distance,
             obstructed: false,
             yaw,
             pitch: config.pitch,
@@ -232,12 +314,23 @@ impl CameraRig {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(CameraStepError::Input(CharacterError::CameraInput));
         }
-        if self.config.auto_orbit_degrees_per_second != 0.0 {
+        orbit *= self.config.look.sensitivity;
+        if self.config.look.perspective == CameraPerspective::ThirdPerson
+            && self.config.auto_orbit_degrees_per_second != 0.0
+        {
             let degrees = f64::from(self.config.auto_orbit_degrees_per_second) * f64::from(dt);
             orbit.x += (degrees % 360.0).to_radians() as f32;
         }
         let return_fraction = -(-dt * self.config.return_damping).exp_m1();
-        self.update(feet, orbit, return_fraction, cast)
+        let follow_damping = self.config.look.follow_damping;
+        let follow_fraction = if follow_damping > 0.0
+            && self.config.look.perspective == CameraPerspective::ThirdPerson
+        {
+            -(-dt * follow_damping).exp_m1()
+        } else {
+            1.0
+        };
+        self.update(feet, orbit, return_fraction, follow_fraction, cast)
     }
 
     pub fn snap<E>(
@@ -245,7 +338,7 @@ impl CameraRig {
         feet: Vec3,
         cast: impl FnMut(CameraCast) -> Result<Option<f32>, E>,
     ) -> Result<(), CameraStepError<E>> {
-        self.update(feet, Vec2::ZERO, 1.0, cast)
+        self.update(feet, Vec2::ZERO, 1.0, 1.0, cast)
     }
 
     pub fn set_distance<E>(
@@ -267,19 +360,30 @@ impl CameraRig {
         feet: Vec3,
         orbit: Vec2,
         return_fraction: f32,
+        follow_fraction: f32,
         mut cast: impl FnMut(CameraCast) -> Result<Option<f32>, E>,
     ) -> Result<(), CameraStepError<E>> {
-        let target = feet + Vec3::Y * self.config.target_height;
-        if !target.is_finite() || !orbit.is_finite() {
+        if !feet.is_finite() || !orbit.is_finite() {
             return Err(CameraStepError::Input(CharacterError::CameraInput));
         }
         let yaw = wrap_yaw(self.yaw + wrap_yaw(orbit.x));
-        let pitch = (self.requested_pitch + orbit.y).clamp(-MAX_PITCH, MAX_PITCH);
+        let pivot = self.config.pivot(feet, yaw);
+        let target = if follow_fraction < 1.0 {
+            self.target.lerp(pivot, follow_fraction)
+        } else {
+            pivot
+        };
+        if !target.is_finite() {
+            return Err(CameraStepError::Input(CharacterError::CameraInput));
+        }
+        let [min_pitch, max_pitch] = self.config.look.pitch_limits;
+        let pitch = (self.requested_pitch + orbit.y).clamp(min_pitch, max_pitch);
         let base = self.cast_clearance(target, yaw, pitch, &mut cast)?;
         let mut raise = self.raise;
+        let desired = self.config.view_distance();
         let resolved = if self.config.obstruction == CameraObstruction::RaiseCamera {
-            raise.resolve(base, self.config.distance, return_fraction, |pitch| {
-                self.cast_clearance(target, yaw, pitch, &mut cast)
+            raise.resolve(base, desired, return_fraction, |pitch| {
+                self.cast_clearance(target, yaw, pitch.min(max_pitch), &mut cast)
             })?
         } else {
             base
@@ -297,7 +401,7 @@ impl CameraRig {
         self.target = target;
         self.eye = eye;
         self.distance = distance;
-        self.obstructed = base.distance.min(reachable) < self.config.distance;
+        self.obstructed = base.distance.min(reachable) < desired;
         self.yaw = yaw;
         self.pitch = resolved.pitch;
         self.requested_pitch = pitch;
@@ -313,15 +417,20 @@ impl CameraRig {
         cast: &mut impl FnMut(CameraCast) -> Result<Option<f32>, E>,
     ) -> Result<CameraClearance, CameraStepError<E>> {
         let direction = camera_direction(yaw, pitch);
-        let distance = cast(CameraCast {
-            origin: target,
-            direction,
-            distance: self.config.distance,
-            radius: self.config.collision_radius,
-        })
-        .map_err(CameraStepError::Cast)?
-        .unwrap_or(self.config.distance);
-        if !(0.0..=self.config.distance).contains(&distance) {
+        let desired = self.config.view_distance();
+        let distance = if self.config.look.avoid_obstacles && desired > 0.0 {
+            cast(CameraCast {
+                origin: target,
+                direction,
+                distance: desired,
+                radius: self.config.collision_radius,
+            })
+            .map_err(CameraStepError::Cast)?
+            .unwrap_or(desired)
+        } else {
+            desired
+        };
+        if !(0.0..=desired).contains(&distance) {
             return Err(CameraStepError::ObstructionDistance);
         }
         Ok(CameraClearance {

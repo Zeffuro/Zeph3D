@@ -3,9 +3,13 @@ use eframe::egui;
 use super::{EditorApp, Panel, documents, help, main_menu, tool_windows};
 use crate::editor::actions::{
     APPLY_PLAY_POSITIONS, COPY, CREATE_SCENE, DUPLICATE, FIND, FIND_IN_FILES, FRAME_SELECTION,
-    MIGRATE_COMPONENTS, PASTE, PLAY_MUTE_AUDIO, PLAY_PAUSE, PLAY_START, PLAY_STEP, PLAY_STOP, REDO,
-    RENAME, RESTORE_DRAFT, SAVE, SAVE_COPY, SEARCH_EVERYWHERE, UNDO, WRITE_DRAFT,
+    MIGRATE_COMPONENTS, OPEN_LAST_PLAYED_SCENE, PASTE, PLAY_MUTE_AUDIO, PLAY_PAUSE, PLAY_START,
+    PLAY_STEP, PLAY_STOP, REDO, RENAME, RESTORE_DRAFT, SAVE, SAVE_ALL, SAVE_COPY,
+    SEARCH_EVERYWHERE, UNDO, WRITE_DRAFT,
 };
+use crate::editor::character::rig::{FIRST_PERSON_RIG, THIRD_PERSON_RIG};
+use crate::editor::goal::ADD_GOAL;
+use crate::editor::recovery::SHOW_RECOVERY;
 
 impl EditorApp {
     pub(super) fn menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -14,6 +18,7 @@ impl EditorApp {
             main_menu(ui, "Edit", |ui| self.edit_menu(ui));
             main_menu(ui, "View", |ui| self.view_menu(ui));
             main_menu(ui, "Scene", |ui| self.scene_menu(ui));
+            main_menu(ui, "Add", |ui| self.add_menu(ui));
             main_menu(ui, "Project", |ui| self.project_menu(ui));
             main_menu(ui, "Play", |ui| self.play_menu(ui));
             main_menu(ui, "Window", |ui| self.window_menu(ui));
@@ -55,12 +60,14 @@ impl EditorApp {
         }
         ui.separator();
         self.editor.action_button(ui, SAVE);
+        self.editor.action_button(ui, SAVE_ALL);
         if ui.button("Save As…").clicked() {
             self.start_document_dialog(documents::Operation::SaveAs);
             ui.close();
         }
         self.editor.action_button(ui, SAVE_COPY);
         ui.separator();
+        self.editor.action_button(ui, SHOW_RECOVERY);
         self.editor.action_button(ui, WRITE_DRAFT);
         self.editor.action_button(ui, RESTORE_DRAFT);
     }
@@ -110,6 +117,20 @@ impl EditorApp {
             && let Err(error) = self.editor.set_workspace_construction_grid(grid)
         {
             self.editor.error = Some(format!("Construction grid: {error:#}"));
+        }
+        let mut show_ui = !self.editor.scene_ui_hidden();
+        if ui
+            .add_enabled(
+                self.editor.can_hide_scene_ui(),
+                egui::Checkbox::new(&mut show_ui, "Show UI in Scene"),
+            )
+            .on_hover_text(
+                "Controls the viewport for this scene. Play and exports use the authored UI.",
+            )
+            .changed()
+            && let Err(error) = self.editor.set_scene_ui_hidden(!show_ui)
+        {
+            self.editor.error = Some(format!("{error:#}"));
         }
         let mut motion_vectors = self.editor.motion_vectors;
         if ui
@@ -176,10 +197,20 @@ impl EditorApp {
         self.tool_menu_item(ui, Panel::Export, "Export project…");
     }
 
+    fn add_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Gameplay", |ui| {
+            self.editor.action_button(ui, FIRST_PERSON_RIG);
+            self.editor.action_button(ui, THIRD_PERSON_RIG);
+            self.editor.action_button(ui, ADD_GOAL);
+        });
+    }
+
     fn play_menu(&mut self, ui: &mut egui::Ui) {
         for action in [PLAY_START, PLAY_PAUSE, PLAY_STEP, PLAY_STOP] {
             self.editor.action_button(ui, action);
         }
+        self.editor.follow_live_scene_checkbox(ui);
+        self.editor.action_button(ui, OPEN_LAST_PLAYED_SCENE);
         self.editor.tool_action(ui, PLAY_MUTE_AUDIO, None);
         ui.separator();
         self.editor.action_button(ui, APPLY_PLAY_POSITIONS);

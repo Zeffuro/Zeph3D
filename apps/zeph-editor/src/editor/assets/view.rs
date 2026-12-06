@@ -787,6 +787,23 @@ impl AssetBrowser {
                 ui.image(image);
             }
         }
+        if let Some(font) = &file.font_metadata {
+            ui.separator();
+            ui.strong("Font-declared metadata");
+            for (label, text) in [
+                ("Family", &font.family),
+                ("Copyright", &font.copyright),
+                ("License", &font.license),
+                ("License URL", &font.license_url),
+            ] {
+                if let Some(text) = text {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak(label);
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+                }
+            }
+        }
         dependencies::show(ui, self, number)
     }
 

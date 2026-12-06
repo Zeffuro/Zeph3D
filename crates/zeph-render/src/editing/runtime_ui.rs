@@ -19,7 +19,7 @@ pub use create::RuntimeUiStarter;
 pub(super) use create::{
     AttachmentChange, create, link, set_default, set_mode, set_script_widget, set_startup_page,
 };
-pub(super) use finish::make_finish_marker;
+pub(super) use finish::{add_goal_trigger, make_finish_marker};
 pub(super) use linked::LinkedChange;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]

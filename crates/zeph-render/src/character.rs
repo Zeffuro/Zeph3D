@@ -122,6 +122,10 @@ pub struct CharacterSettings {
     #[serde(default)]
     pub camera: CameraRigConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_pivot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movement_basis: Option<MovementBasis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facing: Option<CharacterFacing>,
@@ -198,6 +202,25 @@ impl CharacterSettings {
         })
     }
 
+    fn camera_config(&self, scene: &EntityScene) -> Result<CameraRigConfig> {
+        let mut config = self.camera;
+        if let Some(pivot) = self.camera_pivot.as_deref() {
+            let pivot = scene
+                .entities
+                .iter()
+                .find(|entity| {
+                    entity.id == pivot && entity.parent.as_deref() == Some(self.actor.as_str())
+                })
+                .context("Camera pivot must be a direct child of the character actor")?;
+            let [right, height, back] = pivot.transform.translation;
+            config.target_height += height;
+            config.look.pivot_offset[0] += right;
+            config.look.pivot_offset[1] -= back;
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
     fn extracts_root_yaw(&self) -> bool {
         self.root_motion
             .as_ref()
@@ -206,7 +229,15 @@ impl CharacterSettings {
 
     pub(crate) fn validate(&self, scene: &EntityScene) -> Result<()> {
         self.motor.validate()?;
-        self.camera.validate()?;
+        self.camera_config(scene)?;
+        if let Some(body) = &self.first_person_body {
+            ensure!(
+                scene
+                    .character_branch(&self.actor)?
+                    .any(|entity| &entity.id == body),
+                "First-person body must be the character actor or one of its descendants"
+            );
+        }
         self.interaction.validate()?;
         if let Some(settings) = &self.root_motion {
             settings.validate()?;
@@ -579,7 +610,7 @@ impl CharacterScene {
             )?;
             let id = handle_for(&spec.entity)?;
             if spec.trigger {
-                trigger_areas.insert(body, &spec.entity, id);
+                trigger_areas.insert(body, &spec.entity, id, false);
             }
             if script_rays {
                 script_ray_bindings.insert(body, id);
@@ -607,8 +638,8 @@ impl CharacterScene {
             if script_rays {
                 script_ray_bindings.insert(body, id);
             }
-            if entity.components.box_trigger_3d().is_some() {
-                trigger_areas.insert(body, &entity.id, id);
+            if let Some(trigger) = entity.components.box_trigger_3d() {
+                trigger_areas.insert(body, &entity.id, id, trigger.scene_character_only);
                 continue;
             }
             terrain.push(Terrain {
@@ -644,7 +675,7 @@ impl CharacterScene {
         let state = motor.state();
         let actor = handle_for(&settings.actor)?;
         runtime.publish_translation(actor, state.feet - Vec3::Y * settings.feet_offset)?;
-        let mut camera = CameraRig::new(settings.camera, state.feet)?;
+        let mut camera = CameraRig::new(settings.camera_config(scene)?, state.feet)?;
         camera.snap(state.feet, |cast| {
             camera_cast(&world, cast, collision.camera)
         })?;
@@ -737,7 +768,7 @@ impl CharacterScene {
             root_motion,
             locomotion,
             foot_placement,
-            triggers: Triggers::new(collision.triggers, 0),
+            triggers: Triggers::scene_character(collision.triggers),
             trigger_areas,
             connections: TriggerConnections::new(
                 settings

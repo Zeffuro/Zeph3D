@@ -41,7 +41,7 @@ pub(super) fn select_key(
     }
     if let Some(index) = target {
         let clicked = graphic.clicked();
-        graphic.on_hover_text(format!("Key {} · {:.3} s", index + 1, keys[index].time));
+        graphic.on_hover_text(format!("Key {} at {:.3} s", index + 1, keys[index].time));
         clicked.then_some(index)
     } else {
         None

@@ -155,10 +155,10 @@ fn personal_snippets_filter_rust_and_wgsl_and_keep_the_exact_insertion_caret() -
     Ok(())
 }
 
-fn app(parent: &Path, name: &str, state: &Path, id: &str, text: &str) -> Result<EditorApp> {
+fn app(parent: &Path, name: &str, state: &Path, id: &str, text: &str) -> Result<Box<EditorApp>> {
     let root = parent.join(name);
     fs::create_dir(&root)?;
-    let mut app = project(&root)?;
+    let mut app = Box::new(project(&root)?);
     app.editor.set_script_snippet_directory(Some(state));
     let kind = Kind::of(&AssetId::parse(id)?);
     let file = match kind {

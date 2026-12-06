@@ -67,6 +67,8 @@ impl Draft {
             .map(|trigger| &trigger.membership)
             .or_else(|| hierarchy.map(|trigger| &trigger.membership));
         let mut membership = current_membership.cloned().flatten();
+        let mut scene_character_only =
+            hierarchy.is_some_and(|trigger| trigger.scene_character_only);
         let mut joint = bone.and_then(|trigger| trigger.joint.clone());
         let mut window = bone.and_then(|trigger| trigger.window.clone());
         let skin = bone.and_then(|_| bone_joint::parent_skin(selection, project));
@@ -75,6 +77,32 @@ impl Draft {
                 if bone.is_some() {
                     bone_joint::show(ui, skin, &mut joint);
                     bone_window::show(ui, skin, &mut window);
+                }
+                if hierarchy.is_some() {
+                    property_row(ui, "Actor scope", |ui, label| {
+                        egui::ComboBox::from_id_salt(label)
+                            .width(ui.available_width())
+                            .truncate()
+                            .selected_text(if scene_character_only {
+                                "Scene Character Controller only"
+                            } else {
+                                "Any matching actor"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut scene_character_only,
+                                    false,
+                                    "Any matching actor",
+                                );
+                                ui.selectable_value(
+                                    &mut scene_character_only,
+                                    true,
+                                    "Scene Character Controller only",
+                                );
+                            })
+                            .response
+                            .labelled_by(label);
+                    });
                 }
                 if current_membership.is_some() {
                     edit_layer_selection(
@@ -128,7 +156,10 @@ impl Draft {
             )));
         }
         if let Some(trigger) = hierarchy {
-            if membership == trigger.membership && connections.is_none() {
+            if membership == trigger.membership
+                && scene_character_only == trigger.scene_character_only
+                && connections.is_none()
+            {
                 return None;
             }
             return Some(InspectorEdit::Apply(selection.edit(
@@ -136,6 +167,7 @@ impl Draft {
                     value: Box::new(zeph_render::components::BoxTrigger3d {
                         membership,
                         connections: connections.unwrap_or_else(|| trigger.connections.clone()),
+                        scene_character_only,
                     }),
                 },
             )));

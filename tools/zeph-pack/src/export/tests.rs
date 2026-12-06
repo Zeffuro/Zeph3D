@@ -358,7 +358,13 @@ fn exports_only_the_player_manifest_and_transitive_runtime_assets() -> Result<()
     let player_name = format!("zeph-player{}", std::env::consts::EXE_SUFFIX);
     assert_eq!(
         names(&fixture.output)?,
-        ["Font Notices.txt", "assets", "project.json", &player_name]
+        [
+            ".zeph-export-receipt.json",
+            "Font Notices.txt",
+            "assets",
+            "project.json",
+            &player_name
+        ]
     );
     assert_eq!(names(&fixture.output.join(ASSETS))?, ["mesh"]);
     assert_eq!(

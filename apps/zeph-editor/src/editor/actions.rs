@@ -3,13 +3,15 @@ use std::{mem, path::Path};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui;
 use serde_json::{Value, json};
-use zeph_render::{RuntimeUiMode, editing::EditCommand};
+use zeph_render::{CameraPerspective, RuntimeUiMode, editing::EditCommand};
 
 use super::animation::{CREATE_SKINNED_SCENE, SET_ANIMATION_MARKERS, SET_ANIMATION_PLAYBACK};
 use super::board::{BAKE_NAVIGATION, SET_NAVIGATION};
 use super::character::SET_CHARACTER;
+use super::character::rig::{FIRST_PERSON_RIG, THIRD_PERSON_RIG};
 use super::document::DraftRecovery;
 use super::duel::SET_DUEL;
+use super::goal::{ADD_GOAL, ADD_GOAL_TRIGGER};
 use super::lighting::{
     SET_ALPHA_TO_COVERAGE, SET_AO, SET_BLOOM, SET_ENTITY_HDR, SET_FOG, SET_GRADE, SET_HEIGHT_FOG,
     SET_LOCAL_LIGHTS, SET_SCREEN_EDGES, SET_SHADOW_CASCADES, SET_VISIBILITY_TRANSPARENCY,
@@ -21,6 +23,7 @@ use super::physics_colliders::{SET_COLLIDER_FILTER, SET_PHYSICS_COLLIDER};
 use super::physics_constraints::{SET_PHYSICS_CONSTRAINTS, active_constraints};
 use super::physics_hinges::{SET_PHYSICS_HINGES, active_hinges};
 use super::recipes::{APPLY_RECIPE, DEFINE_RECIPE, REFRESH_RECIPE};
+use super::recovery::SHOW_RECOVERY;
 use super::sprites::SET_HYBRID_SPRITE;
 use super::terrain::{SCULPT_TERRAIN, SET_TERRAIN};
 use super::ui_authoring::{
@@ -67,6 +70,7 @@ pub(super) const UNDO: &str = "undo";
 pub(super) const REDO: &str = "redo";
 pub(super) const SAVE_COPY: &str = "save_copy";
 pub(super) const SAVE: &str = "save";
+pub(super) const SAVE_ALL: &str = "save_all";
 pub(super) const RENAME: &str = "rename_entity";
 pub(super) const DELETE_ENTITY: &str = "delete_entity";
 pub(super) const COPY: &str = "copy_entities";
@@ -92,6 +96,8 @@ pub(super) const PLAY_START: &str = "play";
 pub(super) const PLAY_PAUSE: &str = "pause_or_resume";
 pub(super) const PLAY_STEP: &str = "step_play";
 pub(super) const PLAY_STOP: &str = "stop_play";
+pub(super) const FOLLOW_LIVE_SCENE: &str = "follow_live_scene";
+pub(super) const OPEN_LAST_PLAYED_SCENE: &str = "open_last_played_scene";
 pub(super) const RUN_CURRENT_SCENE: &str = "run_current_scene";
 pub(super) const RUN_SPECIFIC_SCENE: &str = "run_specific_scene";
 pub(super) const PLAY_MUTE_AUDIO: &str = "toggle_play_audio_mute";
@@ -110,6 +116,8 @@ const ACTIONS: &[Action] = &[
     action(DUPLICATE, "Duplicate", "Edit", EntityScene, ""),
     action(SAVE_COPY, "Save copy…", "File", Document, ""),
     action(SAVE, "Save", "File", Document, ""),
+    action(SAVE_ALL, "Save All", "File", Document, ""),
+    action(SHOW_RECOVERY, "Recovery Copies…", "File", Document, ""),
     action(
         MIGRATE_COMPONENTS,
         "Migrate component schemas…",
@@ -137,6 +145,20 @@ const ACTIONS: &[Action] = &[
     action(PLAY_PAUSE, "Pause or resume", "Scene", Document, ""),
     action(PLAY_STEP, "Step play", "Scene", Document, ""),
     action(PLAY_STOP, "Stop play", "Scene", Document, ""),
+    action(
+        FOLLOW_LIVE_SCENE,
+        "Follow live scene",
+        "Scene",
+        Document,
+        "",
+    ),
+    action(
+        OPEN_LAST_PLAYED_SCENE,
+        "Open last played scene",
+        "Scene",
+        Document,
+        "",
+    ),
     action(
         RUN_CURRENT_SCENE,
         "Run current scene externally",
@@ -173,6 +195,28 @@ const ACTIONS: &[Action] = &[
         "",
     ),
     action(CREATE_SCENE, "New scene…", "Scene", Document, "id, title"),
+    action(
+        FIRST_PERSON_RIG,
+        "First Person Rig",
+        "Gameplay",
+        EntityScene,
+        "",
+    ),
+    action(
+        THIRD_PERSON_RIG,
+        "Third Person Rig",
+        "Gameplay",
+        EntityScene,
+        "",
+    ),
+    action(ADD_GOAL, "Goal / Finish", "Gameplay", EntityScene, ""),
+    action(
+        ADD_GOAL_TRIGGER,
+        "Add goal trigger to entity",
+        "Gameplay",
+        ActiveEntity,
+        "entity, offers_restart",
+    ),
     action(NEXT_SCENE_TAB, "Next scene tab", "Scene", Document, ""),
     action(
         PREVIOUS_SCENE_TAB,
@@ -749,6 +793,7 @@ fn command_action(command: &EditCommand) -> &'static str {
         EditCommand::ShareBehaviorGraph { .. } => "share_behavior_graph",
         EditCommand::CreateRuntimeUi { .. } => CREATE_RUNTIME_UI,
         EditCommand::MakeFinishMarker { .. } => super::character::MAKE_FINISH_MARKER,
+        EditCommand::AddGoalTrigger { .. } => ADD_GOAL_TRIGGER,
         EditCommand::LinkRuntimeUi { .. } => LINK_RUNTIME_UI,
         EditCommand::SetDefaultRuntimeUi { .. } => SET_DEFAULT_RUNTIME_UI,
         EditCommand::SetSceneRuntimeUiMode { .. } => SET_SCENE_RUNTIME_UI_MODE,
@@ -941,15 +986,30 @@ impl Editor {
             }
             PLAY_START => return (mode == Mode::Playing).then_some("Play is already running"),
             PLAY_PAUSE | PLAY_STOP => return (mode == Mode::Editing).then_some("Start play first"),
+            FOLLOW_LIVE_SCENE => return (mode == Mode::Editing).then_some("Start play first"),
+            OPEN_LAST_PLAYED_SCENE if mode == Mode::Editing => {
+                return self
+                    .last_played_scene()
+                    .is_none()
+                    .then_some("Play a scene first");
+            }
             PLAY_STEP => return (mode != Mode::Paused).then_some("Pause play before stepping"),
             PLAY_MUTE_AUDIO => return None,
+            FIRST_PERSON_RIG | THIRD_PERSON_RIG if mode == Mode::Editing => {
+                return self.player_rig_unavailable(None);
+            }
+            ADD_GOAL if mode == Mode::Editing => return self.goal_unavailable(),
+            SHOW_RECOVERY if mode == Mode::Editing => {
+                return (!self.recovery_available())
+                    .then_some("Open a project with an editor state directory");
+            }
             NEXT_SCENE_TAB | PREVIOUS_SCENE_TAB | CLOSE_ACTIVE_SCENE_TAB
                 if mode == Mode::Editing && self.open_scene_tabs().len() < 2 =>
             {
                 return Some("Open another scene tab first");
             }
             APPLY_PLAY_POSITIONS => return self.play_positions_unavailable(),
-            FIND | SAVE | SAVE_COPY | WRITE_DRAFT => {}
+            FIND | SAVE | SAVE_ALL | SAVE_COPY | WRITE_DRAFT => {}
             _ if mode != Mode::Editing => {
                 return Some("Stop play before changing the edit session");
             }
@@ -995,7 +1055,7 @@ impl Editor {
                         scene.scene.runtime_ui_mode() != RuntimeUiMode::Override
                     }) =>
             {
-                return Some("Choose Local UI override in Scene Settings first");
+                return Some("Choose Use scene attachment in Scene Settings first");
             }
             APPLY_RECIPE | DEFINE_RECIPE if self.session.project().recipes().is_empty() => {
                 return Some("This project has no recipes");
@@ -1006,7 +1066,6 @@ impl Editor {
             UNDO if !self.session.can_undo() => return Some("There is no edit to undo"),
             REDO if !self.session.can_redo() => return Some("There is no edit to redo"),
             SAVE if self.document.is_none() => return Some("No document is open"),
-            SAVE if !self.session.is_dirty() => return Some("All changes are saved"),
             WRITE_DRAFT if self.document.is_none() || !self.session.is_dirty() => {
                 return Some("There are no committed unsaved edits");
             }
@@ -1575,6 +1634,24 @@ impl Editor {
         if let Some(command) = play_command {
             return self.change_play(command);
         }
+        if id == FOLLOW_LIVE_SCENE {
+            self.toggle_follow_live_scene();
+            return Ok(());
+        }
+        if id == OPEN_LAST_PLAYED_SCENE {
+            return self.open_last_played_scene();
+        }
+        if id == ADD_GOAL {
+            return self.open_goal_setup(None);
+        }
+        if matches!(id, FIRST_PERSON_RIG | THIRD_PERSON_RIG) {
+            let perspective = if id == FIRST_PERSON_RIG {
+                CameraPerspective::FirstPerson
+            } else {
+                CameraPerspective::ThirdPerson
+            };
+            return self.create_player_rig(perspective, None);
+        }
         if id == PLAY_MUTE_AUDIO {
             self.set_play_audio_muted(!self.play_audio_muted());
             return Ok(());
@@ -1605,13 +1682,15 @@ impl Editor {
             return Ok(());
         }
         if id == SAVE {
-            self.document
-                .as_mut()
-                .context("No document is open")?
-                .save(&mut self.session)
-                .context("Save project")?;
-            self.status = "Project saved".into();
-            self.error = None;
+            self.save_project()?;
+            return Ok(());
+        }
+        if id == SAVE_ALL {
+            self.save_all_documents()?;
+            return Ok(());
+        }
+        if id == SHOW_RECOVERY {
+            self.open_recovery();
             return Ok(());
         }
         if id == SAVE_COPY {

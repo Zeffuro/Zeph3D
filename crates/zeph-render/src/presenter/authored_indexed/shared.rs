@@ -114,6 +114,7 @@ impl SharedMotion {
         changed: &HashSet<EntityId>,
         rest: &ResidentVisibilityInstances,
         runtime_slots: &[(usize, Vec3)],
+        hidden: Option<&HashSet<EntityId>>,
     ) -> Result<()> {
         self.added.clear();
         self.poses.clear();
@@ -123,7 +124,9 @@ impl SharedMotion {
                 continue;
             };
             let slot = placement.slot;
-            let model = runtime.extracted_visual_transform(*entity);
+            let model = runtime
+                .extracted_visual_transform(*entity)
+                .filter(|_| hidden.is_none_or(|hidden| !hidden.contains(entity)));
             let active = rest.slot_active(slot);
             let visible = model.is_some();
             let pose = model

@@ -281,6 +281,9 @@ fn versioned_descriptor(id: &str, version: u32) -> Option<&'static ComponentDesc
     if id == SHARED_VISUAL_ID && version == SHARED_VISUAL_V1.version {
         return Some(&SHARED_VISUAL_V1);
     }
+    if id == BOX_TRIGGER_3D_ID && version == physics_3d::BOX_TRIGGER_V1.version {
+        return Some(&physics_3d::BOX_TRIGGER_V1);
+    }
     descriptor(id)
         .filter(|schema| schema.version == version)
         .or_else(|| game::versioned_descriptor(id, version))

@@ -11,7 +11,9 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use zeph_pack::{Phase, Progress, Receipt};
 
-use super::{Mode, Outcome, Profile, Snapshot, Status, adjacent_player, readiness::check_player};
+use super::{
+    Mode, Outcome, Profile, Snapshot, Status, adjacent_player, readiness::check_player_for,
+};
 
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
@@ -54,7 +56,7 @@ impl Shared {
         if self.state.swap(FINISHED, Relaxed) == CANCELLED {
             Completion::Cancelled
         } else {
-            Completion::Finished(result)
+            Completion::Finished(result.map(Box::new))
         }
     }
 
@@ -79,7 +81,7 @@ impl Shared {
 
 enum Completion {
     Cancelled,
-    Finished(Result<Receipt>),
+    Finished(Result<Box<Receipt>>),
 }
 
 #[derive(Serialize)]
@@ -97,7 +99,7 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub fn start(snapshot: Snapshot, manifest: Vec<u8>, player: PathBuf) -> Result<Self> {
+    pub fn start(snapshot: Snapshot, manifest: Arc<[u8]>, player: PathBuf) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         let worker_shared = shared.clone();
         let worker_snapshot = snapshot.clone();
@@ -135,7 +137,7 @@ impl Job {
     pub fn finish(mut self) -> Outcome {
         let (status, receipt, error) = match self.thread.take().expect("export worker").join() {
             Ok(Completion::Cancelled) => (Status::Cancelled, None, None),
-            Ok(Completion::Finished(Ok(receipt))) => (Status::Succeeded, Some(receipt), None),
+            Ok(Completion::Finished(Ok(receipt))) => (Status::Succeeded, Some(*receipt), None),
             Ok(Completion::Finished(Err(error))) => {
                 (Status::Failed, None, Some(format!("{error:#}")))
             }
@@ -165,20 +167,21 @@ fn execute(
     player: &Path,
     shared: &Shared,
 ) -> Result<Receipt> {
+    snapshot
+        .target
+        .validate_delivery(snapshot.player_blake3.as_deref())?;
     let root = snapshot
         .source
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .context("Source manifest has no project directory")?;
     let player = player_path(root, player)?;
-    if !snapshot.target.is_current() {
-        check_player(&player).with_context(|| {
-            format!(
-                "Choose a compatible player executable ({})",
-                player.display()
-            )
-        })?;
-    }
+    check_player_for(&player, snapshot.target).with_context(|| {
+        format!(
+            "Choose a compatible player executable ({})",
+            player.display()
+        )
+    })?;
     let output;
     let mode = match &snapshot.mode {
         Mode::Preflight => zeph_pack::Mode::Preflight,
@@ -188,7 +191,7 @@ fn execute(
             replace,
         } => {
             output = resolve_path(root, path)?;
-            let verify = *profile == Profile::Checked;
+            let verify = *profile == Profile::Checked && snapshot.target.package_target().local();
             if *replace {
                 zeph_pack::Mode::Replace {
                     output: &output,
@@ -202,7 +205,18 @@ fn execute(
             }
         }
     };
-    zeph_pack::execute_with_nvidia(
+    let profile = match &snapshot.mode {
+        Mode::Preflight => None,
+        Mode::Export {
+            profile: Profile::Checked,
+            ..
+        } => Some("checked"),
+        Mode::Export {
+            profile: Profile::Standalone,
+            ..
+        } => Some("standalone"),
+    };
+    zeph_pack::execute_delivery(
         zeph_pack::Request {
             project_root: root,
             manifest,
@@ -212,6 +226,12 @@ fn execute(
         zeph_pack::NvidiaExport {
             policy: snapshot.nvidia,
             cache: None,
+        },
+        zeph_pack::Delivery {
+            target: snapshot.target.package_target(),
+            expected_player_hash: snapshot.player_blake3.as_deref(),
+            profile,
+            resume: snapshot.resume,
         },
         |progress| shared.advance(progress),
     )
@@ -248,7 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_export_target_validates_the_player_before_staging() -> Result<()> {
+    fn export_targets_validate_the_player_before_staging() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (target, foreign_header) = if cfg!(windows) {
             (Target::Windows, b"\x7fELF".as_slice())
@@ -265,6 +285,8 @@ mod tests {
             mode: Mode::Preflight,
             nvidia: Default::default(),
             target,
+            player_blake3: None,
+            resume: false,
         };
         let shared = Shared::default();
         let explicit = execute(&snapshot, &[], &player, &shared).unwrap_err();
@@ -273,8 +295,8 @@ mod tests {
 
         snapshot.target = Target::CurrentHost;
         let default = execute(&snapshot, &[], &player, &shared).unwrap_err();
-        assert!(format!("{default:#}").contains("validate project manifest"));
-        assert!(shared.observe().1.is_some());
+        assert!(format!("{default:#}").contains("Choose a compatible player executable"));
+        assert_eq!(shared.observe().1, None);
         Ok(())
     }
 

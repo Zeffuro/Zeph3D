@@ -10,7 +10,7 @@ use anyhow::{Result, bail, ensure};
 use eframe::egui;
 use zeph_asset::AssetId;
 
-use super::{Editor, assets::AssetBrowser};
+use super::{Editor, assets::AssetBrowser, document::SaveOutcome};
 
 #[cfg(any(feature = "luau", feature = "wasm"))]
 mod insertion;
@@ -348,9 +348,12 @@ impl ScriptEditor {
         assets: &mut AssetBrowser,
         session: &mut EditSession,
         index: usize,
-    ) -> Result<()> {
+    ) -> Result<SaveOutcome> {
         let doc = &mut self.documents[index];
-        let shader_changed = doc.is_dirty() && files::Kind::of(&doc.id) == files::Kind::Wgsl;
+        if !doc.is_dirty() {
+            return Ok(SaveOutcome::Unchanged);
+        }
+        let shader_changed = files::Kind::of(&doc.id) == files::Kind::Wgsl;
         if let Err(error) = doc.save(assets, session) {
             doc.save_error = Some(format!("{error:#}"));
             return Err(error);
@@ -359,7 +362,7 @@ impl ScriptEditor {
         self.shader_changed |= shader_changed;
         self.invalidate_source_overlays();
         self.error = None;
-        Ok(())
+        Ok(SaveOutcome::Saved)
     }
 
     #[cfg(feature = "wasm")]
@@ -377,19 +380,24 @@ impl ScriptEditor {
         Ok(())
     }
 
-    fn save_all(&mut self, assets: &mut AssetBrowser, session: &mut EditSession) -> Result<()> {
+    fn save_all(
+        &mut self,
+        assets: &mut AssetBrowser,
+        session: &mut EditSession,
+    ) -> Result<SaveOutcome> {
+        let mut outcome = SaveOutcome::Unchanged;
         let mut errors = Vec::new();
-        self.invalidate_source_overlays();
         for index in 0..self.documents.len() {
-            if let Err(error) = self.save(assets, session, index) {
-                errors.push(format!("{}: {error:#}", self.documents[index].title()));
+            match self.save(assets, session, index) {
+                Ok(SaveOutcome::Unchanged) => {}
+                Ok(SaveOutcome::Saved) => outcome = SaveOutcome::Saved,
+                Err(error) => errors.push(format!("{}: {error:#}", self.documents[index].title())),
             }
         }
         if !errors.is_empty() {
             bail!("{}", errors.join("\n"));
         }
-        self.error = None;
-        Ok(())
+        Ok(outcome)
     }
 
     fn apply_file_action(
@@ -518,7 +526,7 @@ impl Editor {
         self.preview_pending |= std::mem::take(&mut self.script_editor.shader_changed);
     }
 
-    pub(super) fn save_script_edits(&mut self) -> Result<()> {
+    pub(super) fn save_script_edits(&mut self) -> Result<SaveOutcome> {
         let result = self
             .script_editor
             .save_all(&mut self.assets, &mut self.session);

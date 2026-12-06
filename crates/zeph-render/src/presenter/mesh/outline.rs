@@ -169,10 +169,10 @@ impl MeshSurfaces {
         self.outlines.always_visible_count != 0 || self.outlines.hovered.is_some()
     }
 
-    pub(in crate::presenter) fn insert_outlines(
+    pub(in crate::presenter) fn insert_outlines<'a>(
         &self,
         project: &Project,
-        world: (&Runtime, &[DrawInstance]),
+        world: (&Runtime, impl IntoIterator<Item = &'a DrawInstance>),
         camera: (materials::View, Extent),
         indexed: Option<(bool, Option<&mut MotionHistory>)>,
         output: (&mut Vec<Vertex>, &mut Vec<SurfaceRange>, usize),

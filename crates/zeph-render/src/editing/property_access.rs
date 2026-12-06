@@ -8,15 +8,18 @@ use zeph_gameplay::{properties::PropertyKey, script_properties};
 
 use super::{EditCommand, EditSession, EntityPropertyEdit, EntityTransformField, PropertyUnits};
 use crate::{
-    Entity, EntityTransform, Project,
+    Entity, EntityTransform, PrefabProperty, PrefabPropertyLayer, Project,
     components::{self, ComponentField, ComponentFieldEdits, ComponentRecord, ComponentValue},
     script_properties::{OVERRIDE_PREFIX, ScriptProperties, override_key, split_override_key},
 };
 
 mod animation;
+mod marker_size;
 mod ordinary;
+mod prefab;
 mod structured;
 pub use animation::{animation_input_field, animation_state_field};
+pub use marker_size::MarkerSize;
 use ordinary::OrdinaryProperties;
 use structured::Definition;
 
@@ -45,6 +48,7 @@ struct PropertyEdit {
     present: Option<bool>,
     #[serde(default, deserialize_with = "crate::recipe::deserialize_unique_map")]
     fields: BTreeMap<String, Value>,
+    revert: Option<prefab::Revert>,
 }
 
 #[derive(Serialize)]
@@ -54,12 +58,15 @@ pub struct PropertyPatchOutcome {
 }
 
 pub fn property_schema() -> Value {
+    let mut transform_fields: Vec<_> = EntityTransformField::ALL.map(transform_field).into();
+    transform_fields.push(MarkerSize::schema());
     let mut types = vec![json!({
         "id": TRANSFORM_COMPONENT_ID,
         "version": 1,
         "label": "Transform",
         "presence": "always",
-        "fields": EntityTransformField::ALL.map(transform_field),
+        "prefab_revert": "axes",
+        "fields": transform_fields,
     })];
     types.extend(OrdinaryProperties::ALL.map(OrdinaryProperties::schema));
     types.extend(components::descriptors().iter().map(|schema| {
@@ -73,6 +80,7 @@ pub fn property_schema() -> Value {
         let mut entry = json!({
             "id": schema.id, "label": schema.label, "version": schema.version,
             "fields": fields,
+            "prefab_revert": "component",
             "presence": if definition.is_some_and(Definition::requires_definition) {
                 "requires_definition"
             } else {
@@ -97,14 +105,31 @@ impl EditSession {
             .find(|row| row.id == entity)
             .with_context(|| format!("unknown entity {entity:?}"))?;
         let mut components = BTreeMap::new();
-        components.insert(TRANSFORM_COMPONENT_ID, transform_snapshot(&row.transform));
+        let layer = definition.prefab_property_layer(entity);
+        components.insert(TRANSFORM_COMPONENT_ID, transform_snapshot(row, layer));
         for properties in OrdinaryProperties::ALL {
-            components.insert(properties.id(), properties.snapshot(row));
+            let origin = layer.origin(&properties.prefab_property());
+            components.insert(
+                properties.id(),
+                prefab::annotate(properties.snapshot(row), origin),
+            );
         }
         for record in row.components.iter() {
-            components
-                .entry(record.id())
-                .or_insert_with(|| component_snapshot(self.project(), row, record));
+            components.entry(record.id()).or_insert_with(|| {
+                prefab::annotate(
+                    component_snapshot(self.project(), row, record),
+                    layer.origin(&PrefabProperty::Component {
+                        component: record.id().to_owned(),
+                    }),
+                )
+            });
+        }
+        for component in layer.removed_components() {
+            components.entry(component).or_insert_with(|| {
+                json!({
+                    "present": false, "origin": "override",
+                })
+            });
         }
         Ok(json!({
             "revision": self.revision(),
@@ -128,8 +153,8 @@ impl EditSession {
         for edit in &patch.edits {
             ensure!(!edit.entities.is_empty(), "choose one or more entities");
             ensure!(
-                !edit.fields.is_empty() || edit.present.is_some(),
-                "choose one or more fields or set component presence"
+                !edit.fields.is_empty() || edit.present.is_some() || edit.revert.is_some(),
+                "choose one or more fields, set component presence, or revert a prefab property"
             );
             for entity in &edit.entities {
                 ensure!(
@@ -168,6 +193,7 @@ impl PropertyEdit {
             component,
             present,
             mut fields,
+            revert,
         } = self;
         ensure!(
             present != Some(false) || fields.is_empty(),
@@ -178,6 +204,13 @@ impl PropertyEdit {
             entities: entities.clone(),
             property,
         };
+        if let Some(revert) = revert {
+            ensure!(
+                present.is_none() && fields.is_empty(),
+                "a prefab revert cannot also set fields or component presence"
+            );
+            return Ok(vec![make_command(revert.edit(&component)?)]);
+        }
         if let Some(properties) = OrdinaryProperties::for_component(&component) {
             ensure!(
                 present.is_none(),
@@ -205,7 +238,7 @@ impl PropertyEdit {
         }
         let property = if component == TRANSFORM_COMPONENT_ID {
             EntityPropertyEdit::TransformFields {
-                fields: serde_json::from_value(Value::Object(fields.into_iter().collect()))?,
+                fields: MarkerSize::transform_fields(fields, &entities)?,
             }
         } else if let Some(structured) = structured {
             let (_, definition) = super::prefabs::authored(project, &scene)?;
@@ -310,14 +343,32 @@ fn runtime_access(component: &str, field: &str) -> Value {
     json!({"read": supported, "write": supported})
 }
 
-fn transform_snapshot(transform: &EntityTransform) -> Value {
+fn transform_snapshot(entity: &Entity, layer: PrefabPropertyLayer<'_>) -> Value {
+    let transform = &entity.transform;
     let fields = EntityTransformField::ALL.map(|field| {
+        let [x, y, z] = super::EntityAxis::ALL.map(|axis| {
+            layer.origin(&PrefabProperty::TransformAxis {
+                property: field,
+                axis,
+            })
+        });
+        let origin = if x == y && y == z {
+            json!(x)
+        } else {
+            json!("mixed")
+        };
         (
             field.id(),
-            json!({"schema": transform_field(field), "value": field.values(transform)}),
+            json!({"schema": transform_field(field), "value": field.values(transform),
+                   "origin": origin, "axis_origins": {"x": x, "y": y, "z": z}}),
         )
     });
-    json!({"version": 1, "schema_available": true, "fields": BTreeMap::from(fields)})
+    let mut fields = BTreeMap::from(fields);
+    if MarkerSize::applies_to(&entity.id) {
+        let scale = &fields[EntityTransformField::Scale.id()];
+        fields.insert(MarkerSize::ID, MarkerSize::snapshot(transform.scale, scale));
+    }
+    json!({"version": 1, "schema_available": true, "fields": fields})
 }
 
 fn component_snapshot(project: &Project, entity: &Entity, record: &ComponentRecord) -> Value {

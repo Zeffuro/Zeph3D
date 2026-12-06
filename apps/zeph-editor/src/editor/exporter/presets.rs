@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeph_streamline::ExportPolicy;
 
-use super::{Profile, Target};
+use super::{Profile, Target, batch::TargetArtifact};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -14,6 +14,10 @@ pub(in crate::editor) struct Preset {
     pub output: String,
     pub profile: Profile,
     pub nvidia: ExportPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_targets: Vec<TargetArtifact>,
 }
 
 impl Default for Preset {
@@ -24,6 +28,8 @@ impl Default for Preset {
             output: String::new(),
             profile: Profile::Checked,
             nvidia: ExportPolicy::Omit,
+            player_blake3: None,
+            additional_targets: Vec::new(),
         }
     }
 }

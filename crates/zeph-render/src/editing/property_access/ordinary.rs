@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use zeph_gameplay::properties::MAX_WORLD_COMPONENT;
 
 use super::super::{EntityPropertyEdit, EntityVisualFields};
-use crate::{Entity, EntityVisual, SpriteFacing, entity_scene::MAX_ENTITY_NAME_CHARS};
+use crate::{
+    Entity, EntityVisual, PrefabProperty, SpriteFacing, entity_scene::MAX_ENTITY_NAME_CHARS,
+};
 
 pub(super) enum OrdinaryProperties {
     Entity,
@@ -33,7 +35,15 @@ impl OrdinaryProperties {
             Self::Entity => ("Entity", vec![name_field()]),
             Self::Visual => ("Visual", visual_fields().to_vec()),
         };
-        json!({"id": self.id(), "version": 1, "label": label, "presence": "always", "fields": fields})
+        json!({"id": self.id(), "version": 1, "label": label, "presence": "always", "fields": fields,
+               "prefab_revert": if matches!(self, Self::Entity) { "name" } else { "visual" }})
+    }
+
+    pub(super) fn prefab_property(&self) -> PrefabProperty {
+        match self {
+            Self::Entity => PrefabProperty::Name,
+            Self::Visual => PrefabProperty::Visual,
+        }
     }
 
     pub(super) fn snapshot(&self, entity: &Entity) -> Value {

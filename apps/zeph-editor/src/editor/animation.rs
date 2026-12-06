@@ -280,6 +280,9 @@ impl Editor {
     }
 
     pub(super) fn animation_event_log(&self, ui: &mut egui::Ui) {
+        if !self.following_live_scene() {
+            return;
+        }
         let Some(play) = self.play.session.as_ref() else {
             return;
         };

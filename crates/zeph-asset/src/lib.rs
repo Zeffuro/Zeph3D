@@ -27,7 +27,7 @@ pub use animation::{
 };
 pub use container::{Asset, AssetKind, Dependency, DependencyKind, encode};
 pub use environment::{EnvironmentMap, MAX_ENVIRONMENT_WIDTH};
-pub use font::FontAsset;
+pub use font::{FontAsset, FontMetadata};
 pub use location::CookedAssetDir;
 pub use mesh::{
     Bounds, ImportedAlphaMode, ImportedMagFilter, ImportedMaterial, ImportedMinFilter,

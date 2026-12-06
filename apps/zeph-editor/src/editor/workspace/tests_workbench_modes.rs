@@ -263,10 +263,13 @@ fn project_export_opens_in_a_window_and_can_dock_again() -> Result<()> {
     let output = draw();
     let mut labels = vec![
         "Dock in workbench",
+        "Profile",
+        "Targets",
+        "Output",
+        "Readiness",
         "Output folder",
         "Checked",
-        "Validate dependencies",
-        "Player and runtime options",
+        "Current host options",
     ];
     if cfg!(windows) {
         labels.push("Choose parent folder…");

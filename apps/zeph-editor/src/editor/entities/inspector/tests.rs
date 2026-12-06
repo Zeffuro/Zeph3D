@@ -211,6 +211,97 @@ fn transform_axes_share_a_row_and_stack_when_the_inspector_is_narrow() -> anyhow
 }
 
 #[test]
+fn property_prefab_revert_is_keyboard_accessible_and_scoped_to_overridden_members()
+-> anyhow::Result<()> {
+    let mut replay = Replay::from_manifest(
+        br#"{
+        "version":1,"title":"Project","default_scene":"workshop",
+        "prefabs":{"stand":{"version":1,"entities":[
+            {"id":"cube","name":"Cube","visual":{"type":"cube"},
+             "transform":{"translation":[1,2,3]}}
+        ]}},
+        "scenes":[{"id":"workshop","title":"Workshop","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[
+                {"id":"left","name":"Instance"},
+                {"id":"peer","name":"Peer","transform":{"translation":[9,3,2]}}
+            ],"prefab_instances":[{"anchor":"left","prefab":"stand","overrides":{
+                "cube":{"transform":{"translation":[7,null,null]}}
+            }}]}}]
+    }"#,
+    )?;
+    let scene = scene_entities(&replay.editor.session, SCENE)
+        .unwrap()
+        .clone();
+    let member = scene
+        .entities
+        .iter()
+        .find(|entity| scene.prefab_member(&entity.id).is_some())
+        .unwrap();
+    for (id, additive) in [("peer", false), (member.id.as_str(), true)] {
+        assert!(
+            replay
+                .editor
+                .entities
+                .select_entity(SCENE, &scene, Some(id), additive)
+        );
+    }
+    replay.width = 205.0;
+    replay.context.enable_accesskit();
+    let original = replay.editor.session.manifest_json()?;
+    let frame = replay.draw(vec![]);
+    assert!(position(&frame, "Mixed origins").is_some());
+    let tree = frame.platform_output.accesskit_update.unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.label() == Some("Reset Translation X")
+            && node.description() == Some("Reset Translation X to 0")
+    }));
+    let (action, node) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Revert Translation X"))
+        .expect("named action for the X override");
+    assert_eq!(
+        node.description(),
+        Some("Restore inherited Translation X on overridden entities")
+    );
+    for _ in 0..50 {
+        if replay
+            .context
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| id.accesskit_id() == *action)
+        {
+            break;
+        }
+        replay.press(Key::Tab);
+    }
+    assert_eq!(
+        replay
+            .context
+            .memory(|memory| memory.focused())
+            .map(|id| id.accesskit_id()),
+        Some(*action)
+    );
+    replay.press(Key::Enter);
+    let resolved = scene_entities(&replay.editor.session, SCENE).unwrap();
+    let lookup = |id| {
+        resolved
+            .entities
+            .iter()
+            .find(|entity| entity.id == id)
+            .unwrap()
+    };
+    assert_eq!(lookup("peer").transform.translation, [9.0, 3.0, 2.0]);
+    assert_eq!(
+        lookup(member.id.as_str()).transform.translation,
+        [1.0, 2.0, 3.0]
+    );
+    assert!(resolved.prefab_instances[0].overrides.is_empty());
+    replay.editor.apply_edit(EditCommand::Undo {})?;
+    assert_eq!(replay.editor.session.manifest_json()?, original);
+    Ok(())
+}
+
+#[test]
 fn property_search_reveals_collapsed_fields_and_restores_the_expansion_state() -> anyhow::Result<()>
 {
     let mut replay = Replay::new()?;
@@ -245,6 +336,35 @@ fn property_search_reveals_collapsed_fields_and_restores_the_expansion_state() -
     assert!(position(&cleared, "Search properties").is_some());
     assert!(position(&cleared, "Rotation (degrees)").is_none());
     assert!(position(&cleared, "Asset").is_some());
+    Ok(())
+}
+
+#[test]
+fn property_search_reveals_gameplay_camera_controls() -> anyhow::Result<()> {
+    let manifest = br#"{
+        "version":1,"title":"Project","default_scene":"workshop",
+        "scenes":[{"id":"workshop","title":"Workshop","projection":"perspective","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[{"id":"actor","name":"Player"}],
+                "character":{"actor":"actor","colliders":[]}}}]
+    }"#;
+    for (query, label) in [
+        ("camera pivot", "Camera pivot"),
+        ("eye height offset", "Eye height offset"),
+        ("look sensitivity", "Look sensitivity"),
+        ("capture pointer", "Capture pointer"),
+        ("minimum pitch", "Minimum pitch (rad)"),
+        ("shoulder offset", "Shoulder offset"),
+        ("follow damping", "Follow damping"),
+    ] {
+        let mut replay = Replay::from_manifest(manifest)?;
+        assert!(position(&replay.draw(vec![]), label).is_none(), "{label}");
+        assert_eq!(replay.editor.entities.selected(), Some("actor"));
+        let revision = replay.editor.session.revision();
+        replay.click("Search properties");
+        let results = replay.draw(vec![Event::Text(query.to_owned())]);
+        assert!(position(&results, label).is_some(), "{query}: {label}");
+        assert_eq!(replay.editor.session.revision(), revision);
+    }
     Ok(())
 }
 
@@ -617,8 +737,8 @@ fn component_removal_menu_includes_scene_attachments_in_a_mixed_selection() -> a
         "Character Collider (Wall)",
         "Character Trigger (Pad)",
         "Particle Emitter (Pad)",
-        "Camera · Follow (Camera)",
-        "Light · Key (Wall)",
+        "Camera Follow (Camera)",
+        "Light Key (Wall)",
     ] {
         replay.click("Remove Component");
         let menu = replay.draw(vec![]);

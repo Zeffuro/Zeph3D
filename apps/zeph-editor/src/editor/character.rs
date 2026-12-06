@@ -23,6 +23,7 @@ pub(in crate::editor) use controller::motor_shape_picker;
 
 pub(super) const SET_CHARACTER: &str = "set_character";
 pub(super) const MAKE_FINISH_MARKER: &str = "make_finish_marker";
+pub(super) mod rig;
 
 pub(super) type Draft = super::lighting::Draft<CharacterSettings>;
 
@@ -122,24 +123,6 @@ impl Editor {
         scene
             .scene
             .finish_marker_unavailable(self.entities.selected().unwrap_or_default())
-    }
-
-    pub(super) fn finish_marker_inspector_action(&mut self, ui: &mut egui::Ui) {
-        if self.play.active()
-            || self.inspector_mode() != super::entities::InspectorMode::Idle
-            || self.finish_marker_unavailable().is_some()
-        {
-            return;
-        }
-        if ui.button("Make Finish Marker")
-            .on_hover_text("Reaching the marker finishes the objective. Adds HUD feedback and a Restart button.")
-            .clicked()
-        {
-            match self.invoke_action(MAKE_FINISH_MARKER, None) {
-                Ok(()) => self.status = "Finish marker added. Press Play and move to it.".into(),
-                Err(error) => self.error = Some(format!("Make Finish Marker: {error:#}")),
-            }
-        }
     }
 
     pub(super) fn character_collider_inspector_action(&mut self, ui: &mut egui::Ui) {
@@ -292,10 +275,7 @@ impl Editor {
             });
         });
         if let Some(config) = apply {
-            self.execute(EditCommand::SetCharacter {
-                scene: self.selected.clone(),
-                character: Some(Box::new(config)),
-            });
+            self.apply_character_settings(ui.ctx(), config);
         }
     }
 }
@@ -311,6 +291,8 @@ fn default_character(actor: String) -> CharacterSettings {
             obstruction: CameraObstruction::RaiseCamera,
             ..Default::default()
         },
+        camera_pivot: None,
+        first_person_body: None,
         movement_basis: None,
         facing: None,
         interaction: Default::default(),
@@ -403,7 +385,11 @@ fn edit_settings(
         }
     });
     ui.collapsing("Camera rig", |ui| {
-        camera_rig_fields(ui, &mut draft.camera, project, &mut draft.collision.camera);
+        rig::pivot_picker(ui, scene, &draft.actor, &mut draft.camera_pivot);
+        if draft.camera.look.perspective == zeph_render::CameraPerspective::FirstPerson {
+            rig::first_person_body_picker(ui, scene, &draft.actor, &mut draft.first_person_body);
+        }
+        rig::camera_fields(ui, &mut draft.camera, project, &mut draft.collision.camera);
     });
     ui.collapsing("Interaction and respawn", |ui| {
         number(ui, "Interaction range", &mut draft.interaction.range);
@@ -723,62 +709,30 @@ fn movement_basis_name(basis: MovementBasis) -> &'static str {
 
 fn number(ui: &mut egui::Ui, label: &str, value: &mut f32) {
     property_row(ui, label, |ui, label| {
-        ui.add(egui::DragValue::new(value).speed(0.01))
+        let formatter = ui.style().number_formatter.clone();
+        let response = ui
+            .add(
+                egui::DragValue::new(value)
+                    .speed(0.01)
+                    .custom_formatter(|value, precision| {
+                        // DragValue reparses this text on focus loss even if it was never edited.
+                        let text = formatter.format(value, precision);
+                        let value = value as f32;
+                        if text
+                            .parse::<f64>()
+                            .is_ok_and(|parsed| (parsed as f32).to_bits() == value.to_bits())
+                        {
+                            text
+                        } else {
+                            value.to_string()
+                        }
+                    }),
+            )
             .labelled_by(label);
+        if response.gained_focus() && !ui.clip_rect().contains_rect(response.rect) {
+            response.scroll_to_me(None);
+        }
     });
-}
-
-fn camera_rig_fields(
-    ui: &mut egui::Ui,
-    camera: &mut CameraRigConfig,
-    project: &Project,
-    layer_mask: &mut Option<Vec<AssetId>>,
-) {
-    let response_name = |mode| match mode {
-        CameraObstruction::PullIn => "Pull in",
-        CameraObstruction::RaiseCamera => "Raise when close",
-    };
-    property_row(ui, "Obstruction response", |ui, label| {
-        egui::ComboBox::from_id_salt("camera-obstruction-response")
-            .selected_text(response_name(camera.obstruction))
-            .width(ui.available_width())
-            .truncate()
-            .show_ui(ui, |ui| {
-                for mode in [CameraObstruction::PullIn, CameraObstruction::RaiseCamera] {
-                    ui.selectable_value(&mut camera.obstruction, mode, response_name(mode));
-                }
-            })
-            .response
-            .labelled_by(label)
-            .on_hover_text("Try a higher angle when an obstacle brings the camera close.");
-    });
-    for (label, field) in [
-        ("Distance", &mut camera.distance),
-        ("Target height", &mut camera.target_height),
-        ("Pitch (rad)", &mut camera.pitch),
-        ("Yaw (rad)", &mut camera.yaw),
-        ("Collision radius", &mut camera.collision_radius),
-        ("Return damping", &mut camera.return_damping),
-    ] {
-        number(ui, label, field);
-    }
-    property_row(ui, "Auto orbit speed", |ui, label| {
-        ui.add(
-            egui::DragValue::new(&mut camera.auto_orbit_degrees_per_second)
-                .range(-360.0..=360.0)
-                .speed(0.5)
-                .suffix(" °/s"),
-        )
-        .labelled_by(label)
-        .on_hover_text("Rotate around the actor during Play. Zero disables automatic rotation.");
-    });
-    edit_layer_selection(
-        ui,
-        "Obstruction mask",
-        "Layers checked for camera obstruction.",
-        project.collision_layers(),
-        layer_mask,
-    );
 }
 
 fn actor_root_picker(ui: &mut egui::Ui, scene: &EntityScene, character: &mut CharacterSettings) {
@@ -796,10 +750,12 @@ fn actor_root_picker(ui: &mut egui::Ui, scene: &EntityScene, character: &mut Cha
     response
         .response
         .on_disabled_hover_text("Disable Locomotion and Foot Placement before changing the actor.");
-    if response.inner
-        && let Some(motion) = &mut character.root_motion
-    {
-        motion.avatar = None;
+    if response.inner {
+        character.camera_pivot = None;
+        character.first_person_body = None;
+        if let Some(motion) = &mut character.root_motion {
+            motion.avatar = None;
+        }
     }
 }
 

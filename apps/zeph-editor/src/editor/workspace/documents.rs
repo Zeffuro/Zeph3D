@@ -281,6 +281,9 @@ impl EditorApp {
     ) -> Result<DocumentSwitch> {
         self.layout.save_if_changed()?;
         if !self.has_unsaved_changes() || unsaved != Unsaved::Save {
+            if unsaved == Unsaved::Discard {
+                self.editor.discard_session_recovery()?;
+            }
             return Ok(DocumentSwitch::Replace);
         }
         self.save_changes()?;
@@ -404,6 +407,8 @@ impl EditorApp {
         #[cfg(feature = "wasm")]
         editor.set_rust_state_directory(self.recent_projects.state_directory().map(Path::to_owned));
         editor.set_script_snippet_directory(self.recent_projects.state_directory());
+        editor.load_scene_view(self.recent_projects.state_directory());
+        editor.load_recovery(self.recent_projects.state_directory());
         let (layout, error) = Layout::load(&root);
         if let Some(error) = error {
             editor.error = Some(format!("Default layout restored: {error:#}"));
@@ -445,6 +450,8 @@ impl EditorApp {
         self.layout.save_if_changed()?;
         if unsaved == Unsaved::Save {
             self.save_changes()?;
+        } else if unsaved == Unsaved::Discard {
+            self.editor.discard_session_recovery()?;
         }
         Ok(())
     }
@@ -495,6 +502,12 @@ impl EditorApp {
             self.editor.invalidate_wayland_file_drops();
         }
         self.editor.error = None;
+        let recovery = self.editor.discard_session_recovery();
+        self.editor
+            .load_recovery(self.recent_projects.state_directory());
+        if let Err(error) = recovery {
+            self.editor.error = Some(format!("Project saved. Retire recovery copy: {error:#}"));
+        }
         self.record_recent_project();
         Ok(())
     }

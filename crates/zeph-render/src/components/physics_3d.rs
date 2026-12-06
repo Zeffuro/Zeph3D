@@ -11,9 +11,9 @@ use crate::{
 };
 
 use super::{
-    BOX_COLLIDER_2D_ID, CHARACTER_BODY_2D_ID, CIRCLE_COLLIDER_2D_ID, ComponentDescriptor,
-    ComponentField, ComponentFieldKind, ComponentSet, ComponentValue, DecodedComponent,
-    RIGID_BODY_2D_ID, TOP_DOWN_MOVEMENT_ID,
+    AuthoredComponent, BOX_COLLIDER_2D_ID, CHARACTER_BODY_2D_ID, CIRCLE_COLLIDER_2D_ID,
+    ComponentDescriptor, ComponentField, ComponentFieldKind, ComponentRecord, ComponentSet,
+    ComponentValue, DecodedComponent, RIGID_BODY_2D_ID, TOP_DOWN_MOVEMENT_ID,
 };
 
 pub const CHARACTER_MOTOR_3D_ID: &str = "zeph/character-motor-3d";
@@ -40,6 +40,8 @@ pub struct BoxTrigger3d {
     pub membership: Option<Vec<AssetId>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub connections: Vec<TriggerConnection>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scene_character_only: bool,
 }
 
 impl BoxTrigger3d {
@@ -146,11 +148,17 @@ pub(super) const RIGID_BODY: ComponentDescriptor = ComponentDescriptor {
 };
 
 pub(super) const BOX_TRIGGER: ComponentDescriptor = ComponentDescriptor {
+    version: 2,
+    decode: decode_trigger,
+    ..BOX_TRIGGER_V1
+};
+
+pub(super) const BOX_TRIGGER_V1: ComponentDescriptor = ComponentDescriptor {
     id: BOX_TRIGGER_3D_ID,
     version: 1,
     label: "Box Trigger 3D",
     fields: &[],
-    decode: decode_trigger,
+    decode: decode_legacy_trigger,
     migrate_from: None,
 };
 
@@ -262,6 +270,14 @@ fn decode_rigid_body(fields: &Map<String, Value>) -> Result<DecodedComponent> {
     Ok(DecodedComponent::RigidBody3d(RigidBody3d { gravity_scale }))
 }
 
+fn decode_legacy_trigger(fields: &Map<String, Value>) -> Result<DecodedComponent> {
+    ensure!(
+        !fields.contains_key("scene_character_only"),
+        "unknown field \"scene_character_only\""
+    );
+    decode_trigger(fields)
+}
+
 fn decode_trigger(fields: &Map<String, Value>) -> Result<DecodedComponent> {
     let trigger: BoxTrigger3d = serde_json::from_value(Value::Object(fields.clone()))?;
     ensure!(
@@ -302,11 +318,32 @@ impl ComponentSet {
     }
 
     pub(crate) fn set_box_trigger_3d(&mut self, trigger: &BoxTrigger3d) -> Result<()> {
-        ensure!(
-            self.box_trigger_3d().is_some(),
-            "add Box Trigger 3D to this entity first"
-        );
-        self.set_typed_component(BOX_TRIGGER_3D_ID, Some(trigger))
+        let current = self
+            .get(BOX_TRIGGER_3D_ID)
+            .context("add Box Trigger 3D to this entity first")?;
+        let DecodedComponent::BoxTrigger3d(value) = &current.decoded else {
+            anyhow::bail!("add Box Trigger 3D to this entity first");
+        };
+        self.validate()?;
+        if value.as_ref() == trigger {
+            return Ok(());
+        }
+        let version = if trigger.scene_character_only {
+            BOX_TRIGGER.version
+        } else {
+            current.version()
+        };
+        let Value::Object(fields) = serde_json::to_value(trigger)? else {
+            unreachable!("Box Trigger 3D serializes to a struct")
+        };
+        let replacement = ComponentRecord::new(AuthoredComponent {
+            id: BOX_TRIGGER_3D_ID.to_owned(),
+            version,
+            fields,
+            required: current.required(),
+        })?;
+        self.replace(BOX_TRIGGER_3D_ID, Some(replacement));
+        Ok(())
     }
 
     pub fn box_trigger_3d_conflict(&self, id: &str) -> Option<&'static str> {
