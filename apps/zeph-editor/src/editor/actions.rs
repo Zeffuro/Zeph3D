@@ -9,7 +9,6 @@ use super::animation::{CREATE_SKINNED_SCENE, SET_ANIMATION_MARKERS, SET_ANIMATIO
 use super::board::{BAKE_NAVIGATION, SET_NAVIGATION};
 use super::character::SET_CHARACTER;
 use super::character::rig::{FIRST_PERSON_RIG, THIRD_PERSON_RIG};
-use super::document::DraftRecovery;
 use super::duel::SET_DUEL;
 use super::goal::{ADD_GOAL, ADD_GOAL_TRIGGER};
 use super::lighting::{
@@ -23,7 +22,7 @@ use super::physics_colliders::{SET_COLLIDER_FILTER, SET_PHYSICS_COLLIDER};
 use super::physics_constraints::{SET_PHYSICS_CONSTRAINTS, active_constraints};
 use super::physics_hinges::{SET_PHYSICS_HINGES, active_hinges};
 use super::recipes::{APPLY_RECIPE, DEFINE_RECIPE, REFRESH_RECIPE};
-use super::recovery::SHOW_RECOVERY;
+use super::recovery::{NO_MANUAL_DRAFT, SHOW_RECOVERY};
 use super::sprites::SET_HYBRID_SPRITE;
 use super::terrain::{SCULPT_TERRAIN, SET_TERRAIN};
 use super::ui_authoring::{
@@ -1069,17 +1068,13 @@ impl Editor {
             WRITE_DRAFT if self.document.is_none() || !self.session.is_dirty() => {
                 return Some("There are no committed unsaved edits");
             }
+            WRITE_DRAFT if !self.recovery_available() => {
+                return Some("Open a project with an editor state directory");
+            }
             RESTORE_DRAFT if self.session.is_dirty() => {
                 return Some("Save the current edits first");
             }
-            RESTORE_DRAFT
-                if !self
-                    .document
-                    .as_ref()
-                    .is_some_and(super::Document::draft_exists) =>
-            {
-                return Some("There is no recovery draft for this project");
-            }
+            RESTORE_DRAFT if !self.manual_recovery_available() => return Some(NO_MANUAL_DRAFT),
             "set_scene_projection" if self.projection().is_none() => {
                 return Some("This scene has no editable camera");
             }
@@ -1657,29 +1652,10 @@ impl Editor {
             return Ok(());
         }
         if id == WRITE_DRAFT {
-            self.document
-                .as_ref()
-                .context("No document is open")?
-                .write_draft(&self.session)?;
-            self.status = "Recovery draft written".into();
-            self.error = None;
-            return Ok(());
+            return self.write_recovery_draft();
         }
         if id == RESTORE_DRAFT {
-            self.document
-                .as_ref()
-                .context("No document is open")?
-                .restore_draft(&mut self.session)?;
-            self.reconcile_scene_tabs();
-            let project = self.session.project();
-            let id = if project.scene_index(Some(&self.selected)).is_ok() {
-                self.selected.clone()
-            } else {
-                self.session.inspect().default_scene.to_owned()
-            };
-            self.select(id);
-            self.status = "Recovery draft restored".into();
-            return Ok(());
+            return self.restore_recovery_draft();
         }
         if id == SAVE {
             self.save_project()?;

@@ -155,3 +155,49 @@ fn sparse_pose_updates_validate_edits_and_rebase_dense_transitions() -> Result<(
     assert!(start.shares_static_poses(&sparse));
     Ok(())
 }
+
+#[test]
+fn dense_pose_updates_promote_only_after_enough_records_change() -> Result<()> {
+    let original = pose(0.0);
+    let start =
+        ResidentVisibilityInstances::new(vec![original; 16])?.with_motion_partition(0..10)?;
+    let updates = |changed| {
+        (0..10)
+            .map(|slot| {
+                let center = if slot >= changed {
+                    0.0
+                } else if slot == 0 {
+                    -0.0
+                } else {
+                    1.0
+                };
+                (slot, pose(center).center_half_size)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let held = start.with_pose_updates(&updates(0))?;
+    assert!(start.same_allocation(&held));
+    let sparse = start.with_pose_updates(&updates(5))?;
+    assert!(matches!(sparse.values.as_ref(), InstanceValues::Sparse(_)));
+    assert_eq!(
+        sparse.instance(0).center_half_size[0].to_bits(),
+        (-0.0_f32).to_bits()
+    );
+    let updated = updates(6);
+    let dense = start.with_pose_updates(&updated)?;
+    assert!(matches!(dense.values.as_ref(), InstanceValues::Dense(_)));
+    assert!(start.shares_static_poses(&dense));
+    let reference = start.with_rest_pose_updates(&updated)?;
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(dense.as_slice()),
+        bytemuck::cast_slice::<_, u8>(reference.as_slice())
+    );
+
+    let mut invalid = updated;
+    invalid[9].1[3] = f32::NAN;
+    let error = start.with_pose_updates(&invalid).unwrap_err();
+    assert_eq!(error.to_string(), "invalid visibility bounds");
+    assert!(start.iter().all(|record| same_bounds(record, &original)));
+    Ok(())
+}

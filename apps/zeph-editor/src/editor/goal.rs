@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_render::{
-    HudGameplayLabelBinding, RuntimeUiMode, Scene,
+    Entity, EntityScene, HudGameplayLabelBinding, RuntimeUiMode, Scene,
     components::{BOX_COLLIDER_2D_ID, ComponentValue},
     editing::{EditCommand, RuntimeUiEdit},
 };
@@ -18,6 +18,7 @@ use super::{
 
 pub(super) const ADD_GOAL: &str = "add_goal";
 pub(super) const ADD_GOAL_TRIGGER: &str = "add_goal_trigger";
+const NEEDS_2D_ACTOR: &str = "Set up Top-Down Movement with positive speed, an enabled Character Body 2D and a solid 2D collider";
 
 #[cfg(test)]
 mod tests;
@@ -60,13 +61,7 @@ impl Editor {
                 .then_some("Enable a trigger layer in Scene Settings");
         }
         if scene.scene.supports_physics_2d() {
-            return (!world.entities.iter().any(|entity| {
-                entity
-                    .components
-                    .top_down_movement()
-                    .is_some_and(|movement| movement.speed > 0.0)
-            }))
-            .then_some("Add Top-Down Movement to an actor first");
+            return goal_actor_2d(world).is_none().then_some(NEEDS_2D_ACTOR);
         }
         Some("Add a player rig first")
     }
@@ -93,11 +88,11 @@ impl Editor {
                 .context("Player actor is missing")?;
             character.authored_feet(actor).to_array()
         } else {
-            world
-                .entities
-                .iter()
-                .find(|entity| entity.components.top_down_movement().is_some())
-                .map_or([0.0; 3], |entity| entity.transform.translation)
+            let actor = goal_actor_2d(world).context(NEEDS_2D_ACTOR)?;
+            let (origin, _) = world
+                .world_rigid_transform(&actor.id)?
+                .context("Player actor is missing")?;
+            origin.to_array()
         };
         if world.character.is_some() {
             position[1] += 0.7;
@@ -387,7 +382,10 @@ impl Editor {
     }
 
     pub(super) fn goal_inspector_action(&mut self, ui: &mut egui::Ui) {
-        if !self.scene_navigation_enabled() || self.entities.selection_count() != 1 {
+        if !self.scene_navigation_enabled()
+            || self.entities.selection_count() != 1
+            || self.goal_unavailable().is_some()
+        {
             return;
         }
         let Some(marker) = self.entities.selected().map(str::to_owned) else {
@@ -403,6 +401,14 @@ impl Editor {
             self.error = Some(format!("Goal: {error:#}"));
         }
     }
+}
+
+fn goal_actor_2d(world: &EntityScene) -> Option<&Entity> {
+    world.entities.iter().find(|entity| {
+        entity
+            .behavior_motor_2d_speed()
+            .is_some_and(|speed| speed > 0.0)
+    })
 }
 
 fn uses_2d_sensor(scene: &Scene) -> bool {

@@ -50,6 +50,104 @@ fn viewport_temporal_hdr_indexed_motion_keeps_history_by_source_slot() -> Result
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a native wgpu adapter"]
+fn viewport_temporal_hdr_indexed_motion_skips_empty_ranges_and_reuses_material() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let instance =
+        crate::new_instance(wgpu::InstanceDescriptor::new_without_display_handle(), true)?;
+    let adapter = crate::request_adapter(&instance, None)?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let mut viewport = WgpuViewport::new(&adapter, &device, &queue, EXTENT)?;
+    let white = viewport.upload_texture(TextureUpload {
+        extent: Extent {
+            width: 1,
+            height: 1,
+        },
+        format: TextureFormat::Rgba8Unorm,
+        mips: &[vec![255; 4]],
+    })?;
+    let material = DrawTexture::DetailedMaterial {
+        base_color: white,
+        metallic_roughness: white,
+        normal: white,
+        occlusion: white,
+        emissive: white,
+        samplers: [TextureSampler::default(); 5],
+        separate_uvs: true,
+    };
+    let vertices = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+        .map(|[x, y]| VisibilityMaterialVertex {
+            position: [x, y, 0.0],
+            uv: [(x + 1.0) * 0.5, (y + 1.0) * 0.5],
+            normal_roughness: [0.0, 0.0, 1.0, 1.5],
+            color: [1.0; 4],
+            emissive_occlusion: [0.0, 0.0, 0.0, 1.0],
+            surface: [0.0, 1.0, 0.5, 2.0],
+            ..Default::default()
+        })
+        .to_vec();
+    let mesh = VisibilityMesh::new_authored(
+        vertices,
+        [0, 1, 2, 0, 2, 3].repeat(4),
+        vec![vec![6, 6, 6], vec![6]],
+    )?;
+    let draws = [
+        AlphaMode::Opaque,
+        AlphaMode::Opaque,
+        AlphaMode::Mask,
+        AlphaMode::Opaque,
+    ];
+    let mut first_vertex = 0;
+    let draws = draws.map(|alpha| {
+        let draw = Draw {
+            first_vertex,
+            vertex_count: 6,
+            texture: Some(material),
+            alpha,
+        };
+        first_vertex += 6;
+        draw
+    });
+    let pose = |x| VisibilityInstance {
+        center_half_size: [x, 0.0, 0.50, 0.3],
+        color: [1.0; 4],
+    };
+    let batch = ResidentVisibilityInstances::new_moving_authored_groups(vec![
+        vec![pose(0.0)],
+        vec![pose(1_000.0)],
+    ])?;
+    let frame = world(&[]);
+    let uniforms = frame.lighting.unwrap().uniforms;
+    let view = VisibilityView::with_eye(uniforms.camera_matrix, uniforms.eye)?;
+    let frame = Frame {
+        visibility: Some(VisibilityFrame::with_mesh(view, &mesh, &batch)),
+        draws: &draws,
+        ..frame
+    };
+    let report = submit(&mut viewport, frame, false)?;
+    let diagnostics = report.diagnostics.unwrap();
+    assert!(!diagnostics.gpu_visibility);
+    assert!(
+        diagnostics
+            .passes
+            .contains(&"HDR shade and indexed velocity")
+    );
+    assert_eq!(
+        diagnostics.indexed_visibility.unwrap().hdr_camera_shade,
+        Some(crate::IndexedShadeSubmission {
+            submitted_ranges: 3,
+            empty_ranges: 1,
+            draw_calls: 3,
+            pipeline_binds: 2,
+            material_binds: 2,
+        })
+    );
+    Ok(())
+}
+
 fn verify(
     viewport: &mut WgpuViewport,
     compute: bool,

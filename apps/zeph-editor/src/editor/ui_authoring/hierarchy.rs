@@ -248,8 +248,9 @@ impl<'a> Widgets<'a> {
         self.rows.clear();
         let filter = filter.trim().to_lowercase();
         self.filtered = !filter.is_empty();
+        let mut search = document::SearchBuffer::default();
         if self.document_tree.is_some() {
-            self.rebuild_document(ui, &filter);
+            self.rebuild_document(ui, &filter, &mut search);
         } else {
             append_page(
                 &mut self.rows,
@@ -258,6 +259,7 @@ impl<'a> Widgets<'a> {
                 0,
                 &filter,
                 &|node| collapsed(ui, RowKind::Widget(node).id(self.disclosure), false),
+                &mut search,
             );
         }
         self.active = self.find_active();
@@ -495,13 +497,16 @@ impl<'a> Widgets<'a> {
         let linked = self
             .creation
             .project
-            .linked_ui_component(self.creation.document_id, node.id);
+            .linked_ui_widget(self.creation.document_id, node.id);
         let source = self
             .creation
             .project
             .ui_component_source(self.creation.document_id, node.id);
         let provenance = match (linked, source) {
-            (Some((name, _)), _) => format!("Inherited linked component {name}"),
+            (Some(link), _) if link.overridden => {
+                format!("Override linked component {}", link.name)
+            }
+            (Some(link), _) => format!("Inherited linked component {}", link.name),
             (_, Some(name)) => format!("Shared component source {name}"),
             _ => inspector::widget_kind(node).to_owned(),
         };
@@ -536,7 +541,13 @@ impl<'a> Widgets<'a> {
                 .inner
             })
             .inner
-            .on_hover_text(&provenance);
+            .on_hover_ui(|ui| {
+                ui.set_max_width(ui.spacing().tooltip_width);
+                if !node.text.is_empty() && label != provenance {
+                    ui.add(egui::Label::new(egui::RichText::new(label).strong()).wrap());
+                }
+                ui.label(&provenance);
+            });
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::SelectableLabel,
@@ -545,7 +556,7 @@ impl<'a> Widgets<'a> {
                 format!("{label} ({provenance})"),
             )
         });
-        if linked.is_some_and(|(_, root)| root != node.id) {
+        if linked.is_some_and(|link| link.root != node.id) {
             return self
                 .creation
                 .context_menu(&response, self.widget_page(node), Some(node))
@@ -647,6 +658,7 @@ fn append_page<'a>(
     depth: usize,
     filter: &str,
     collapsed: &impl Fn(&Node) -> bool,
+    search: &mut document::SearchBuffer,
 ) {
     for root in children
         .get(&None)
@@ -654,7 +666,7 @@ fn append_page<'a>(
         .flatten()
         .filter(|node| node.layer.unwrap_or_default() == page)
     {
-        append_rows(rows, root, depth, children, filter, collapsed);
+        append_rows(rows, root, depth, children, filter, collapsed, search);
     }
 }
 
@@ -665,6 +677,7 @@ fn append_rows<'a>(
     children: &BTreeMap<Option<WidgetId>, Vec<&'a Node>>,
     filter: &str,
     collapsed: &impl Fn(&Node) -> bool,
+    search: &mut document::SearchBuffer,
 ) {
     let start = rows.len();
     rows.push(TreeRow {
@@ -673,14 +686,14 @@ fn append_rows<'a>(
     });
     if !filter.is_empty() || !collapsed(node) {
         for child in children.get(&Some(node.id)).into_iter().flatten() {
-            append_rows(rows, child, depth + 1, children, filter, collapsed);
+            append_rows(rows, child, depth + 1, children, filter, collapsed, search);
         }
     }
     if !filter.is_empty()
         && rows.len() == start + 1
-        && !inspector::widget_name(node).to_lowercase().contains(filter)
-        && !inspector::widget_kind(node).to_lowercase().contains(filter)
-        && !node.id.to_string().contains(filter)
+        && !search.contains(inspector::widget_name(node), filter)
+        && !search.contains(inspector::widget_kind(node), filter)
+        && !search.contains_id(node.id, filter)
     {
         rows.pop();
     }

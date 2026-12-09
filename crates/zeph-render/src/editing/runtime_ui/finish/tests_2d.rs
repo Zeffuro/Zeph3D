@@ -116,6 +116,7 @@ fn finish_marker_2d_is_atomic_and_completes_again_after_restart() -> Result<()> 
                     value: GameplayValue::Text(COMPLETE.into()),
                 },
                 once: true,
+                character_2d_only: true,
             }
         );
         assert_eq!(
@@ -154,15 +155,7 @@ fn complete_play(project: &Project) -> Result<()> {
         scene.physics_2d_snapshot().unwrap().bodies[0].position,
         [0.0, 0.0]
     );
-    router.event(Event::Button {
-        device: Device {
-            kind: DeviceKind::Keyboard,
-            id: 1,
-        },
-        control: Control::Keyboard(Key::D),
-        pressed: true,
-        modifiers: Modifiers::default(),
-    })?;
+    move_right(&mut router)?;
     let mut entered = false;
     for tick in 0..45 {
         scene.apply_action_input(&router.next_tick())?;
@@ -190,6 +183,121 @@ fn complete_play(project: &Project) -> Result<()> {
     assert!(entered);
     assert!(scene.physics_2d_snapshot().unwrap().bodies[0].position[0] > 2.5);
     assert_eq!(scene.gameplay_integer("visits"), Some(1));
+    Ok(())
+}
+
+fn move_right(router: &mut Router) -> Result<()> {
+    router.event(Event::Button {
+        device: Device {
+            kind: DeviceKind::Keyboard,
+            id: 1,
+        },
+        control: Control::Keyboard(Key::D),
+        pressed: true,
+        modifiers: Modifiers::default(),
+    })?;
+    Ok(())
+}
+
+fn goal_trigger_with_crate(actor_x: f32) -> Result<Project> {
+    let temp = tempfile::tempdir()?;
+    let manifest = temp.path().join("project.json");
+    let mut fixture = source("zeph/box-collider-2d");
+    let geometry = &mut fixture["scenes"][0]["geometry"];
+    geometry["entities"][0]["transform"] = json!({"translation":[actor_x,0,0]});
+    geometry["entities"][1]["components"][0]["fields"]["height"] = json!(2.0);
+    geometry["entities"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "id":"crate","name":"Crate","transform":{"translation":[1.5,0.5,0]},
+            "components":[
+                {"type":"zeph/circle-collider-2d","version":1,"fields":{"radius":0.15}},
+                {"type":"zeph/rigid-body-2d","version":1,"fields":{"gravity_scale":0}}
+            ]
+        }),
+    );
+    fs::write(&manifest, serde_json::to_vec(&fixture)?)?;
+    let mut edit = EditSession::load_manifest(&manifest)?;
+    edit.execute(EditCommand::AddGoalTrigger {
+        scene: "main".into(),
+        entity: "marker".into(),
+        offers_restart: false,
+    })?;
+    let saved = edit.manifest_json()?;
+    let document: Value = serde_json::from_slice(&saved)?;
+    let connections = &document["scenes"][0]["geometry"]["sensor_connections"]["marker"];
+    assert_eq!(
+        connections[0],
+        fixture["scenes"][0]["geometry"]["sensor_connections"]["marker"][0]
+    );
+    assert_eq!(connections[1]["character_2d_only"], json!(true));
+    fs::write(&manifest, saved)?;
+    Project::load_manifest(&manifest)
+}
+
+#[test]
+fn goal_trigger_2d_waits_for_the_character_after_a_rigid_body_enters() -> Result<()> {
+    let project = goal_trigger_with_crate(0.0)?;
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    scene.apply_action_input(&router.next_tick())?;
+    advance_replay_tick(&mut scene, 0)?;
+    let physics = scene.physics_2d_snapshot().unwrap();
+    assert_eq!(physics.sensor_events.len(), 1);
+    assert_eq!(physics.sensor_events[0].sensor, "marker");
+    assert_eq!(physics.sensor_events[0].body, "crate");
+    assert_eq!(physics.sensor_events[0].phase, SensorPhase2d::Entered);
+    assert_eq!(physics.bodies[1].entity, "actor");
+    assert_eq!(physics.bodies[1].position, [0.0, 0.0]);
+    assert_eq!(scene.gameplay_integer("visits"), Some(1));
+    assert_eq!(
+        scene.gameplay_values().unwrap()["finish_status_2"],
+        GameplayValue::Text(START.into())
+    );
+
+    move_right(&mut router)?;
+    let mut entered = false;
+    for tick in 1..45 {
+        scene.apply_action_input(&router.next_tick())?;
+        advance_replay_tick(&mut scene, tick)?;
+        let physics = scene.physics_2d_snapshot().unwrap();
+        assert_eq!(physics.bodies[0].entity, "crate");
+        assert_eq!(physics.bodies[0].position, [1.5, 0.5]);
+        entered |= physics.sensor_events.iter().any(|event| {
+            event.sensor == "marker"
+                && event.body == "actor"
+                && event.phase == SensorPhase2d::Entered
+        });
+        let status = if entered { "Finished!" } else { START };
+        assert_eq!(
+            scene.gameplay_values().unwrap()["finish_status_2"],
+            GameplayValue::Text(status.into())
+        );
+    }
+    assert!(entered);
+    assert_eq!(scene.gameplay_integer("visits"), Some(2));
+    Ok(())
+}
+
+#[test]
+fn goal_trigger_2d_accepts_a_character_entering_on_the_same_tick_as_a_rigid_body() -> Result<()> {
+    let project = goal_trigger_with_crate(1.5)?;
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    scene.apply_action_input(&router.next_tick())?;
+    advance_replay_tick(&mut scene, 0)?;
+    let physics = scene.physics_2d_snapshot().unwrap();
+    assert_eq!(physics.sensor_events.len(), 2);
+    for (event, body) in physics.sensor_events.iter().zip(["crate", "actor"]) {
+        assert_eq!(event.sensor, "marker");
+        assert_eq!(event.body, body);
+        assert_eq!(event.phase, SensorPhase2d::Entered);
+    }
+    assert_eq!(scene.gameplay_integer("visits"), Some(2));
+    assert_eq!(
+        scene.gameplay_values().unwrap()["finish_status_2"],
+        GameplayValue::Text("Finished!".into())
+    );
     Ok(())
 }
 

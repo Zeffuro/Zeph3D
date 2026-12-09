@@ -35,6 +35,7 @@ fn spawned_bone_trigger_retires_ray_and_last_rigid_overlap_once() -> Result<()> 
                 variable: "score".into(),
                 action: GameplayValueAction::AddInteger { amount },
                 once,
+                character_2d_only: false,
             })
             .into(),
     };

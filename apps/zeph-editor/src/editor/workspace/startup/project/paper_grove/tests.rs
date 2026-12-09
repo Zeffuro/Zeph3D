@@ -83,7 +83,7 @@ fn paper_grove_copy_keeps_the_runtime_assets_and_editable_source_mappings() -> R
             "ui/paper-grove-trail",
         ])
     );
-    for &(path, original) in FILES {
+    for (path, original) in files() {
         assert_eq!(fs::read(root.join(path))?.as_slice(), original, "{path}");
     }
     let notices = fs::read_to_string(root.join("Asset Notices.txt"))?;

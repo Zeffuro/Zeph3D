@@ -456,11 +456,14 @@ impl PhysicsScene2d {
         self.sensor_events.participants.clear();
         std::mem::swap(&mut self.sensor_events, &mut self.retirement_events);
         self.drain_sensor_events(false);
-        self.connections.dispatch(
-            self.sensor_events
-                .rows
-                .iter()
-                .map(SensorEvent2d::trigger_event),
+        self.connections.dispatch_with_2d_characters(
+            self.sensor_events.rows.iter().map(|event| {
+                let (trigger, phase) = event.trigger_event();
+                let character = self.actor_by_name.get(&event.body).is_some_and(|&index| {
+                    matches!(self.actors[index].motion, Motion::Character { .. })
+                });
+                (trigger, phase, character)
+            }),
             runtime,
         )?;
         if !self.sensor_events.rows.is_empty() {

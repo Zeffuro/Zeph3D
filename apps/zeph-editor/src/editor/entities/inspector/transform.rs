@@ -6,7 +6,7 @@ use zeph_render::{EntityTransform, PrefabProperty, PrefabPropertyLayer};
 
 use super::number_drag::{self, NumberField};
 use super::{Inspector, InspectorEdit, InspectorMode, MIXED, SelectionView, matches_filter};
-use crate::editor::theme;
+use crate::editor::{theme, workbench_inspector::property_number_text};
 
 const AXIS_WIDTH: f32 = 12.0;
 const CONTROL_GAP: f32 = 3.0;
@@ -223,7 +223,7 @@ impl Inspector {
                         if show_mixed && value as f32 == current {
                             MIXED.to_owned()
                         } else {
-                            formatter.format(value, precision)
+                            property_number_text(&formatter, value, precision, None)
                         }
                     })
                     .custom_parser(|text| {
@@ -344,7 +344,9 @@ impl Inspector {
         if new_value.is_some() && self.invalid_number == Some(field) {
             self.invalid_number = None;
         }
-        new_value.map(|value| InspectorEdit::Apply(selection.edit(property(value))))
+        new_value
+            .filter(|value| mixed || value.to_bits() != original.to_bits())
+            .map(|value| InspectorEdit::Apply(selection.edit(property(value))))
     }
 }
 

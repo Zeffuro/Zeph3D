@@ -4,6 +4,7 @@ use super::*;
 fn export_receipt_resume_matches_inputs_and_checks_every_packaged_file() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let staged_bytes = std::cell::Cell::new(0);
     let run = |delivery| {
         execute_delivery(
             Request {
@@ -14,16 +15,25 @@ fn export_receipt_resume_matches_inputs_and_checks_every_packaged_file() -> Resu
             },
             NvidiaExport::default(),
             delivery,
-            |_| Ok(()),
+            |progress| {
+                staged_bytes.set(progress.staged_bytes);
+                Ok(())
+            },
         )
     };
     let first = run(Delivery::default())?;
+    assert_eq!(staged_bytes.get(), first.bytes);
     let saved = fs::read(fixture.output.join(".zeph-export-receipt.json"))?;
     let reused = run(Delivery {
         resume: true,
         ..Delivery::default()
     })?;
     assert!(reused.evidence.resumed);
+    assert_eq!(
+        staged_bytes.get(),
+        0,
+        "Resume must hash ordinary files in place"
+    );
     assert_eq!(first.evidence.content, reused.evidence.content);
     let changed = run(Delivery {
         profile: Some("checked"),
@@ -47,6 +57,75 @@ fn export_receipt_resume_matches_inputs_and_checks_every_packaged_file() -> Resu
         fs::read(fixture.output.join("Font Notices.txt"))?,
         b"modified notice"
     );
+    Ok(())
+}
+
+#[test]
+fn export_receipt_resume_rejects_incorrect_package_totals() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
+    let run = |resume| {
+        execute_delivery(
+            Request {
+                project_root: &fixture.project,
+                manifest: PROJECT.as_bytes(),
+                player: &fixture.player,
+                mode: fixture.export(false),
+            },
+            NvidiaExport::default(),
+            Delivery {
+                resume,
+                ..Delivery::default()
+            },
+            |_| Ok(()),
+        )
+    };
+    let exported = run(false)?;
+    let receipt_path = fixture.output.join(PACKAGE_RECEIPT);
+    let saved = fs::read(&receipt_path)?;
+    let output_names = names(&fixture.output)?;
+    let content = exported
+        .evidence
+        .content
+        .iter()
+        .map(|entry| {
+            let path = fixture.output.join(&entry.path);
+            let bytes = fs::read(&path)?;
+            Ok((path, bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let resumed = run(true)?;
+    assert!(resumed.evidence.resumed);
+    assert_eq!(resumed.files, content.len());
+    assert_eq!(
+        resumed.bytes,
+        content
+            .iter()
+            .map(|(_, bytes)| bytes.len() as u64)
+            .sum::<u64>()
+    );
+    assert_eq!(fs::read(&receipt_path)?, saved);
+
+    for (field, wrong_total) in [
+        ("files", serde_json::Value::from(exported.files + 1)),
+        ("bytes", serde_json::Value::from(exported.bytes + 1)),
+    ] {
+        let mut record: serde_json::Value = serde_json::from_slice(&saved)?;
+        record[field] = wrong_total;
+        let modified = serde_json::to_vec_pretty(&record)?;
+        fs::write(&receipt_path, &modified)?;
+
+        let error = run(true).unwrap_err().to_string();
+        assert!(
+            error.contains("disagrees about its package totals"),
+            "{field}: {error}"
+        );
+        assert_eq!(fs::read(&receipt_path)?, modified);
+        assert_eq!(names(&fixture.output)?, output_names);
+        for (path, bytes) in &content {
+            assert_eq!(fs::read(path)?, *bytes, "{}", path.display());
+        }
+    }
     Ok(())
 }
 
@@ -144,6 +223,10 @@ fn replace_receipt_player(output: &Path, target: Target, replacement: &[u8]) -> 
 }
 
 #[cfg(unix)]
+const CHECKED_FIXTURE_REPORT: &str =
+    "printf '%s\\n' 'beacon: 3 vertices' 'repeat: 3 vertices' 'Checked 2 scene(s)'";
+
+#[cfg(unix)]
 #[test]
 fn local_export_resume_requires_executable_packaged_player() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -153,7 +236,9 @@ fn local_export_resume_requires_executable_packaged_player() -> Result<()> {
         fixture.write_asset("mesh/beacon", &mesh("mesh/beacon", &[], 1.0)?)?;
         fs::write(
             &fixture.player,
-            b"#!/bin/sh\n[ \"$1\" = --check-project ]\n",
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --check-project ] || exit 29\n{CHECKED_FIXTURE_REPORT}\n"
+            ),
         )?;
         let run = |resume| {
             execute_delivery(
@@ -588,6 +673,16 @@ fn checked_player_is_run_from_an_independent_directory_and_failed_checks_keep_di
     fixture.assert_absent()?;
 
     fs::write(&fixture.player, format!("#!/bin/sh\n{independent}\n"))?;
+    let error = fixture
+        .run(PROJECT.as_bytes(), fixture.export(true), |_| Ok(()))
+        .unwrap_err();
+    assert!(error.to_string().contains("did not report completion"));
+    fixture.assert_absent()?;
+
+    fs::write(
+        &fixture.player,
+        format!("#!/bin/sh\n{independent}\n{CHECKED_FIXTURE_REPORT}\n"),
+    )?;
     let receipt = fixture.run(PROJECT.as_bytes(), fixture.export(true), |_| Ok(()))?;
     assert!(receipt.checked_player);
     Ok(())
@@ -599,8 +694,8 @@ fn a_successful_player_check_cannot_install_changes_to_the_staged_package() -> R
     let fixture = Fixture::new()?;
     let asset = mesh("mesh/beacon", &[], 1.0)?;
     fixture.write_asset("mesh/beacon", &asset)?;
-    let player = b"#!/bin/sh\nexit 0\n";
-    fs::write(&fixture.player, player)?;
+    let player = format!("#!/bin/sh\n{CHECKED_FIXTURE_REPORT}\n");
+    fs::write(&fixture.player, &player)?;
     let original = fixture.run(PROJECT.as_bytes(), fixture.export(true), |_| Ok(()))?;
     let output = fixture.root.path().join("rejected output");
 
@@ -626,7 +721,7 @@ fn a_successful_player_check_cannot_install_changes_to_the_staged_package() -> R
     ] {
         fs::write(
             &fixture.player,
-            format!("#!/bin/sh\nset -eu\nroot=${{0%/*}}\n{mutation}\nexit 0\n"),
+            format!("#!/bin/sh\nset -eu\nroot=${{0%/*}}\n{mutation}\n{CHECKED_FIXTURE_REPORT}\n"),
         )?;
         let error = fixture
             .run(
@@ -654,7 +749,10 @@ fn a_successful_player_check_cannot_install_changes_to_the_staged_package() -> R
             fs::read(fixture.output.join("assets/mesh/beacon.zasset"))?,
             asset
         );
-        assert_eq!(fs::read(original.player.as_ref().unwrap())?, player);
+        assert_eq!(
+            fs::read(original.player.as_ref().unwrap())?,
+            player.as_bytes()
+        );
     }
     Ok(())
 }

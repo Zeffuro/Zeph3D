@@ -724,14 +724,16 @@ fn identity(
                 } else {
                     "Move or delete its children first"
                 });
-            let delete = if selection
-                .authored
-                .character
-                .as_ref()
-                .is_some_and(|config| config.actor == active.id)
-            {
+            let character = selection.authored.character.as_ref();
+            let delete = if character.is_some_and(|config| config.actor == active.id) {
                 delete.on_hover_text(
                     "Also removes the entity's Character Controller. Undo restores both.",
+                )
+            } else if character
+                .is_some_and(|config| config.camera_pivot.as_deref() == Some(active.id.as_str()))
+            {
+                delete.on_hover_text(
+                    "Keeps the current camera framing. Undo restores the pivot and its link.",
                 )
             } else {
                 delete

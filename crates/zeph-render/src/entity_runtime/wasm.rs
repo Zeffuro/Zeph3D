@@ -7,6 +7,7 @@ use zeph_scene::{EntityId, EntityWasmModule, Runtime, SpawnedWasmRecipe};
 
 use crate::{
     components::WASM_SCRIPT_ID, entity_scene::Entity, script_properties::ScriptProperties,
+    wasm_module_cache::ModuleCache,
 };
 
 use super::rust_script_properties;
@@ -18,14 +19,18 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub(super) fn load(directory: &RuntimeAssetDir, id: &AssetId) -> Result<Self> {
+    pub(super) fn load(
+        cache: &ModuleCache,
+        directory: &RuntimeAssetDir,
+        id: &AssetId,
+    ) -> Result<Self> {
         let bytes = directory.load_wasm_plugin(id)?;
         let schema = rust_script_properties(&bytes)?;
         let fields = schema.runtime_schema();
         Ok(Self {
             schema,
             fields,
-            module: Arc::new(EntityWasmModule::compile(&bytes)?),
+            module: cache.compile(&bytes)?,
         })
     }
 

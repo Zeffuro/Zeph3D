@@ -4,7 +4,9 @@ use zeph_render::editing::MarkerSize;
 
 use crate::editor::{
     Editor, scene_entities,
-    workbench_inspector::{PropertyAction, PropertyRowOptions, property_row_with},
+    workbench_inspector::{
+        PropertyAction, PropertyRowOptions, property_number_text, property_row_with,
+    },
 };
 
 pub(super) struct PropertyDraft {
@@ -146,7 +148,7 @@ fn marker_size_row(
                             if mixed && value as f32 == x {
                                 "Mixed".into()
                             } else {
-                                formatter.format(value, precision)
+                                property_number_text(&formatter, value, precision, None)
                             }
                         }),
                 )
@@ -160,4 +162,70 @@ fn marker_size_row(
         },
     )
     .1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untouched_inspector_marker_size_keeps_apply_disabled() {
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let original = 0.234_567_9_f32;
+        let mut size = original;
+        let draw = |size: &mut f32, key: Option<egui::Key>| {
+            let events = key
+                .into_iter()
+                .flat_map(|key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            context.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(!marker_size_row(ui, size, [original; 3], None));
+                    let _ = ui.button("Next field");
+                },
+            )
+        };
+        let initial = draw(&mut size, None)
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let target = initial
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some(MarkerSize::LABEL)
+                    && node.role() == egui::accesskit::Role::SpinButton
+            })
+            .unwrap()
+            .0;
+        let focused = || context.memory(|memory| memory.focused().map(|id| id.accesskit_id()));
+        draw(&mut size, Some(egui::Key::Tab));
+        assert_eq!(focused(), Some(target));
+        draw(&mut size, None);
+        draw(&mut size, Some(egui::Key::Tab));
+        let tree = draw(&mut size, None)
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        assert_ne!(focused(), Some(target));
+        assert_eq!(size.to_bits(), original.to_bits());
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Apply Marker size") && node.is_disabled())
+        );
+    }
 }

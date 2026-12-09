@@ -27,6 +27,13 @@ pub(crate) struct Placement {
     pub instance: WidgetInstance,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkedUiWidget<'a> {
+    pub name: &'a str,
+    pub root: WidgetId,
+    pub overridden: bool,
+}
+
 impl Library {
     pub fn is_empty(&self) -> bool {
         self.definitions.is_empty() && self.placements.is_empty()
@@ -209,10 +216,21 @@ impl crate::Project {
     }
 
     pub fn linked_ui_component(&self, id: &AssetId, widget: WidgetId) -> Option<(&str, WidgetId)> {
+        self.linked_ui_widget(id, widget)
+            .map(|link| (link.name, link.root))
+    }
+
+    pub fn linked_ui_widget(&self, id: &AssetId, widget: WidgetId) -> Option<LinkedUiWidget<'_>> {
         self.runtime_ui_components
             .placements(id)
             .iter()
-            .find(|p| p.instance.contains(widget))
-            .map(|p| (p.name.as_str(), p.instance.root()))
+            .find_map(|placement| {
+                let overridden = placement.instance.member_is_overridden(widget)?;
+                Some(LinkedUiWidget {
+                    name: &placement.name,
+                    root: placement.instance.root(),
+                    overridden,
+                })
+            })
     }
 }

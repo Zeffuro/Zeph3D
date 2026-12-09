@@ -85,6 +85,11 @@ impl WidgetInstance {
         self.members().any(|member| member == id)
     }
 
+    pub fn member_is_overridden(&self, widget: WidgetId) -> Option<bool> {
+        self.source_id(widget)
+            .map(|source| self.overrides.contains_key(&source))
+    }
+
     pub fn refresh(&mut self, branch: WidgetBranch, document: &mut Document) -> Result<()> {
         branch.validate_structure()?;
         ensure!(

@@ -78,6 +78,63 @@ fn deleting_character_root_removes_the_controller_and_undo_restores_both() -> Re
     Ok(())
 }
 
+#[test]
+fn deleting_character_camera_pivot_keeps_framing_and_restores_the_link_on_undo() -> Result<()> {
+    for perspective in ["first_person", "third_person"] {
+        let manifest = serde_json::json!({
+            "version": 1, "title": "Remove camera pivot", "default_scene": "lab",
+            "scenes": [{"id": "lab", "title": "Lab", "background": [0, 0, 0], "geometry": {
+                "type": "entities",
+                "entities": [
+                    {"id": "actor", "name": "Player", "visual": {"type": "cube"}},
+                    {"id": "pivot", "name": "Camera Pivot", "parent": "actor",
+                     "transform": {"translation": [1.0, 2.0, -3.0]}},
+                    {"id": "body", "name": "Body", "parent": "actor", "visual": {"type": "cube"}}
+                ],
+                "character": {
+                    "actor": "actor", "camera_pivot": "pivot", "first_person_body": "body",
+                    "colliders": [],
+                    "camera": {"target_height": -0.5, "distance": 6.0, "look": {
+                        "perspective": perspective, "pivot_offset": [0.25, 0.5],
+                        "sensitivity": 0.75, "shoulder_offset": 0.625
+                    }}
+                }
+            }}]
+        });
+        let mut session = EditSession::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
+        let original = session.manifest_json()?;
+        let revision = session.revision();
+        let mut expected = session.project().scenes[0]
+            .entities()
+            .unwrap()
+            .character
+            .clone()
+            .unwrap();
+        expected.camera_pivot = None;
+        expected.camera.target_height = 1.5;
+        expected.camera.look.pivot_offset = [1.25, 3.5];
+
+        session.execute(EditCommand::DeleteEntity {
+            scene: "lab".into(),
+            entity: "pivot".into(),
+        })?;
+        let scene = session.project().scenes[0].entities().unwrap();
+        assert_eq!(scene.character.as_ref(), Some(&expected));
+        assert!(!scene.entities.iter().any(|entity| entity.id == "pivot"));
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(session.undo_history().count(), 1);
+        let saved = session.manifest_json()?;
+        let reopened = EditSession::read_manifest(saved.as_slice())?;
+        assert_eq!(reopened.manifest_json()?, saved);
+
+        session.execute(EditCommand::Undo {})?;
+        assert_eq!(session.manifest_json()?, original);
+        session.execute(EditCommand::Redo {})?;
+        assert_eq!(session.manifest_json()?, saved);
+    }
+    Ok(())
+}
+
 fn transform(entity: &str, transform: EntityTransform) -> EditCommand {
     EditCommand::SetEntityTransform {
         scene: "lab".into(),

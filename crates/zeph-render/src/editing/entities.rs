@@ -128,6 +128,10 @@ pub(super) fn apply(project: &mut Project, command: EditCommand) -> Result<Chang
                 );
                 draft.character = None;
             } else if let Some(character) = &mut draft.character {
+                if character.camera_pivot.as_deref() == Some(entity.as_str()) {
+                    character.camera = character.camera_config(source)?;
+                    character.camera_pivot = None;
+                }
                 if character
                     .resolved_foot_placement()
                     .is_some_and(|(visual, _)| visual == entity)

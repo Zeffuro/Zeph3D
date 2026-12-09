@@ -202,7 +202,7 @@ impl CharacterSettings {
         })
     }
 
-    fn camera_config(&self, scene: &EntityScene) -> Result<CameraRigConfig> {
+    pub(crate) fn camera_config(&self, scene: &EntityScene) -> Result<CameraRigConfig> {
         let mut config = self.camera;
         if let Some(pivot) = self.camera_pivot.as_deref() {
             let pivot = scene

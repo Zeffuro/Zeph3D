@@ -279,6 +279,7 @@ fn goal_scene(
             value: GameplayValue::Text(completion.into()),
         },
         once: true,
+        character_2d_only: draft.character.is_none(),
     };
     if let Some(character) = &draft.character {
         let marker = draft

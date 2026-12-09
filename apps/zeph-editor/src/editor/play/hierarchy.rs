@@ -4,7 +4,7 @@ use zeph_render::{
     AnimationControllerSample, AnimationInputValue, AnimationMachineSnapshot, LocomotionSnapshot,
 };
 
-use super::Editor;
+use super::{AuthoredObservation, Editor};
 use crate::editor::{
     entities::{EntityEditor, HierarchyAction, HierarchyOptions},
     ui_authoring,
@@ -16,7 +16,12 @@ mod tests;
 
 impl Editor {
     pub(in crate::editor) fn following_live_scene(&self) -> bool {
-        self.play.active() && self.play.authored_observation.is_none()
+        self.play.active()
+            && !self
+                .play
+                .authored_observation
+                .as_ref()
+                .is_some_and(|observation| observation.visible)
     }
 
     pub(in crate::editor) fn follow_live_scene_checkbox(&mut self, ui: &mut egui::Ui) {
@@ -39,14 +44,18 @@ impl Editor {
     }
 
     pub(in crate::editor) fn toggle_follow_live_scene(&mut self) {
-        if self.play.authored_observation.take().is_none() {
-            let entities = super::super::scene_entities(&self.session, &self.selected);
-            self.play.authored_observation = Some(Box::new(
-                entities.map_or_else(EntityEditor::default, |entities| {
-                    self.authored_hierarchy().play_view(entities)
-                }),
-            ));
+        if let Some(observation) = &mut self.play.authored_observation {
+            observation.visible = !observation.visible;
+            return;
         }
+        let entities = super::super::scene_entities(&self.session, &self.selected);
+        let hierarchy = entities.map_or_else(EntityEditor::default, |entities| {
+            self.authored_hierarchy().play_view(entities)
+        });
+        self.play.authored_observation = Some(AuthoredObservation {
+            hierarchy: Box::new(hierarchy),
+            visible: true,
+        });
     }
 
     pub(in crate::editor) fn prepare_play_hierarchy(&mut self) {
@@ -103,7 +112,12 @@ impl Editor {
     }
 
     pub(in crate::editor) fn play_hierarchy(&mut self, ui: &mut egui::Ui) {
-        if let Some(hierarchy) = self.play.authored_observation.as_deref_mut() {
+        if let Some(hierarchy) = self
+            .play
+            .authored_observation
+            .as_mut()
+            .and_then(AuthoredObservation::visible_hierarchy)
+        {
             let project = self.session.project();
             let Ok(index) = project.scene_index(Some(&self.selected)) else {
                 return;

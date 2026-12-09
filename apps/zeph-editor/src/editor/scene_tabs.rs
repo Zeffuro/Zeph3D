@@ -1,7 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 
-use super::{Editor, actions::CREATE_SCENE, theme};
+use super::{
+    Editor,
+    actions::CREATE_SCENE,
+    scene_browser::{scene_caption, scene_title_collides},
+    theme,
+};
 use zeph_render::editing::EditCommand;
 
 pub(super) struct SceneTabs {
@@ -232,13 +237,30 @@ impl Editor {
                                 let Some(index) = self.scene_browser.index(id) else {
                                     continue;
                                 };
-                                let title = &scenes[index].title;
+                                let scene = &scenes[index];
+                                let disambiguate = scene_title_collides(scene, scenes);
+                                let caption = scene_caption(scene, disambiguate);
                                 let active = id == &self.selected;
-                                if ui
-                                    .add(egui::Button::selectable(active, title).truncate())
-                                    .on_hover_text(id)
-                                    .clicked()
-                                {
+                                let row = egui::UiBuilder::new()
+                                    .id(ui.make_persistent_id(("open-scene", id)));
+                                let response = ui
+                                    .scope_builder(row, |ui| {
+                                        let width = ui.available_width()
+                                            - 2.0 * ui.spacing().button_padding.x;
+                                        let visible = tab_caption(
+                                            ui,
+                                            caption.as_ref(),
+                                            disambiguate.then_some(id.as_str()),
+                                            width,
+                                        );
+                                        ui.add(egui::Button::selectable(active, visible).truncate())
+                                    })
+                                    .inner;
+                                ui.ctx().accesskit_node_builder(response.id, |node| {
+                                    node.set_label(caption.as_ref());
+                                });
+                                let hover = if disambiguate { caption.as_ref() } else { id };
+                                if response.on_hover_text(hover).clicked() {
                                     if !active {
                                         action = Some(TabAction::Activate(id.clone()));
                                     }
@@ -251,6 +273,14 @@ impl Editor {
                 .on_hover_text("All open scene tabs. Scroll over the tab strip to see more.");
             });
             ui.style_mut().always_scroll_the_only_direction = true;
+            let tab_margin = egui::Margin::symmetric(5, 2);
+            let trailing = if can_close {
+                ui.spacing().interact_size.y
+            } else {
+                0.0
+            };
+            let label_width =
+                (ui.available_width() - tab_margin.sum().x - trailing).clamp(0.0, 190.0);
             egui::ScrollArea::horizontal()
                 .id_salt("scene-tabs")
                 .auto_shrink([false, true])
@@ -262,31 +292,45 @@ impl Editor {
                             let Some(index) = self.scene_browser.index(id) else {
                                 continue;
                             };
-                            let title = &scenes[index].title;
+                            let scene = &scenes[index];
+                            let disambiguate = scene_title_collides(scene, scenes);
+                            let caption = scene_caption(scene, disambiguate);
                             let active = id == &self.selected;
-                            let tab = ui.push_id(id, |ui| {
+                            let tab_id = egui::UiBuilder::new()
+                                .id(ui.make_persistent_id(("viewport-scene", id)));
+                            let tab = ui.scope_builder(tab_id, |ui| {
                                 egui::Frame::new()
                                     .fill(if active {
                                         ui.visuals().panel_fill
                                     } else {
                                         theme::chrome(ui)
                                     })
-                                    .inner_margin(egui::Margin::symmetric(5, 2))
+                                    .inner_margin(tab_margin)
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 2.0;
                                             let response = ui
                                                 .scope(|ui| {
                                                     ui.set_max_width(190.0);
-                                                    ui.add_enabled(
+                                                    let visible = tab_caption(
+                                                        ui,
+                                                        caption.as_ref(),
+                                                        disambiguate.then_some(id.as_str()),
+                                                        label_width,
+                                                    );
+                                                    let response = ui.add_enabled(
                                                         enabled,
-                                                        egui::Button::new(title)
+                                                        egui::Button::new(visible)
                                                             .frame(false)
                                                             .truncate()
                                                             .sense(egui::Sense::click_and_drag()),
-                                                    )
-                                                    .on_hover_ui(|ui| {
-                                                        ui.strong(title);
+                                                    );
+                                                    ui.ctx().accesskit_node_builder(
+                                                        response.id,
+                                                        |node| node.set_label(caption.as_ref()),
+                                                    );
+                                                    response.on_hover_ui(|ui| {
+                                                        ui.strong(&scene.title);
                                                         ui.weak(format!("Scene ID: {id}"));
                                                     })
                                                 })
@@ -328,13 +372,14 @@ impl Editor {
                                                         }
                                                     }
                                                 });
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new("×").frame(false).small(),
-                                                    )
-                                                    .on_hover_text(format!("Close {title}"))
-                                                    .clicked()
-                                                {
+                                                let close = ui.add(
+                                                    egui::Button::new("×").frame(false).small(),
+                                                );
+                                                let close_caption = format!("Close {caption}");
+                                                ui.ctx().accesskit_node_builder(close.id, |node| {
+                                                    node.set_label(close_caption.as_str());
+                                                });
+                                                if close.on_hover_text(close_caption).clicked() {
                                                     action = Some(TabAction::Close(id.clone()));
                                                 }
                                             }
@@ -406,6 +451,26 @@ impl Editor {
     }
 }
 
+fn tab_caption<'a>(
+    ui: &egui::Ui,
+    caption: &'a str,
+    fallback: Option<&'a str>,
+    width: f32,
+) -> &'a str {
+    if let Some(fallback) = fallback {
+        let galley = egui::WidgetText::from(caption).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            width.max(0.0),
+            egui::TextStyle::Button,
+        );
+        if galley.elided {
+            return fallback;
+        }
+    }
+    caption
+}
+
 pub(super) fn available_id(title: &str, fallback: &str, exists: impl Fn(&str) -> bool) -> String {
     let stem = title
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -431,6 +496,8 @@ mod tests {
 
     use super::*;
     use crate::editor::play;
+
+    mod identity;
 
     fn editor(root: &Path) -> Result<Editor> {
         let session = EditSession::read_manifest(

@@ -4,7 +4,7 @@ use zeph_rhi::{AlphaMode, Draw, HDR_TERRAIN_SURFACE_SHADER, INDEXED_HDR_WGSL, Mo
 
 use super::{
     HDR_FORMAT, Lighting, VERTEX_BUFFERS, bind_layout,
-    indexed::{RADIANCE_BINDING, bind_material},
+    indexed::RADIANCE_BINDING,
     pipeline::geometry_pipeline_targets,
     radiance::RADIANCE_BUFFERS,
     scene_uniform, texture_binding,
@@ -421,9 +421,16 @@ impl Lighting {
         let inputs = camera.inputs.as_ref().unwrap();
         geometry.bind_mesh(pass);
         pass.set_bind_group(0, &inputs.groups[previous_slot], &[]);
-        let mut active = None;
+        let mut last_pipeline = None;
+        let mut last_material = None;
         for (range, &draw) in draws.iter().enumerate() {
             if draw.alpha == AlphaMode::Blend {
+                continue;
+            }
+            if !geometry.camera.has_instances(range) {
+                if let Some(submission) = &mut submission {
+                    submission.record_range(0);
+                }
                 continue;
             }
             let pipeline = if draw.is_solid_hdr_material() {
@@ -433,19 +440,28 @@ impl Lighting {
             } else {
                 &pipelines[usize::from(draw.alpha.is_masked())]
             };
-            if active != Some(pipeline) {
+            if last_pipeline != Some(pipeline) {
                 pass.set_pipeline(pipeline);
-                active = Some(pipeline);
+                last_pipeline = Some(pipeline);
+                last_material = None;
                 if let Some(submission) = &mut submission {
                     submission.pipeline_binds += 1;
                 }
             }
-            bind_material(pass, geometry, draw);
+            let material = draw
+                .lighting_material_bindings()
+                .expect("indexed HDR material");
+            if last_material != Some(material) {
+                pass.set_bind_group(3, geometry.textures.lighting_material(material), &[]);
+                last_material = Some(material);
+                if let Some(submission) = &mut submission {
+                    submission.material_binds += 1;
+                }
+            }
             let calls = geometry
                 .camera
                 .draw(pass, range, draw.first_vertex, draw.vertex_count);
             if let Some(submission) = &mut submission {
-                submission.material_binds += 1;
                 submission.record_range(calls);
             }
         }

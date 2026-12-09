@@ -213,6 +213,12 @@ pub struct PluginModule {
 }
 
 impl PluginModule {
+    /// Bytes in the compiled image, excluding guest instances and host bookkeeping.
+    pub fn compiled_image_bytes(&self) -> usize {
+        let image = self.instance.module().image_range();
+        image.end.addr() - image.start.addr()
+    }
+
     pub fn uses_gameplay_catalog(&self) -> bool {
         self.uses_catalog
     }

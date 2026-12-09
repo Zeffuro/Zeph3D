@@ -78,6 +78,8 @@ mod sprite_facing;
 pub use sprite_animation::{SpriteAnimation, SpriteAnimationClip, SpriteAnimationFrame};
 mod terrain;
 mod trial_view;
+#[cfg(feature = "wasm")]
+mod wasm_module_cache;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
@@ -186,6 +188,7 @@ pub use skinned::{
 };
 pub use spatial_motors::SpatialMotorSnapshot;
 pub use terrain::{MAX_TERRAIN_LAYERS, TerrainBrush, TerrainLayer, TerrainSettings};
+pub use ui_components::LinkedUiWidget;
 pub use zeph_fs::{
     PROJECT_EXTENSION, PROJECT_MANIFEST, is_project_descriptor, project_manifest_path,
 };
@@ -317,6 +320,9 @@ pub struct Project {
     #[cfg(feature = "wasm")]
     #[serde(skip)]
     plugins: HashMap<AssetId, Vec<u8>>,
+    #[cfg(feature = "wasm")]
+    #[serde(skip)]
+    wasm_modules: wasm_module_cache::ModuleCache,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

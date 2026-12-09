@@ -170,9 +170,15 @@ impl EntityEditor {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             let popup_id = popup.get_id();
             let state_id = popup_id.with("page");
-            let (focused, escape) =
-                ui.input(|input| (input.focused, input.key_pressed(egui::Key::Escape)));
-            if popup.is_open() && (!focused || escape) {
+            // Accessibility can open the menu before the native window receives keyboard focus.
+            let (focused, close) = ui.input(|input| {
+                (
+                    input.focused,
+                    input.key_pressed(egui::Key::Escape)
+                        || input.events.contains(&egui::Event::WindowFocused(false)),
+                )
+            });
+            if popup.is_open() && close {
                 egui::Popup::close_id(ui.ctx(), popup_id);
                 if focused {
                     actions.request_focus();

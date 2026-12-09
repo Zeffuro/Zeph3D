@@ -5,11 +5,172 @@ use zeph_render::editing::EditCommand;
 use super::*;
 use crate::editor::Document;
 
+mod labels;
+
 const PROJECT: &[u8] = br#"{
     "version":1,"title":"Project","default_scene":"level",
     "scenes":[{"id":"level","title":"Level","background":[0,0,0],
         "geometry":{"type":"entities","entities":[]}}]
 }"#;
+
+#[test]
+fn manual_recovery_prefers_its_checkpoint_and_keeps_it_at_the_store_limit() -> Result<()> {
+    use crate::editor::actions::{RESTORE_DRAFT, WRITE_DRAFT};
+
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let manifest = root.path().join("project.json");
+    fs::write(&manifest, PROJECT)?;
+    let open = || -> Result<Box<Editor>> {
+        let (document, session) = Document::load(&manifest)?;
+        let mut editor = Box::new(Editor::from_session(session, root.path(), None));
+        editor.document = Some(document);
+        editor.load_recovery(Some(state.path()));
+        Ok(editor)
+    };
+    let mut editor = open()?;
+    editor.apply_edit(EditCommand::SetProjectTitle {
+        title: "Manual checkpoint".into(),
+    })?;
+    editor.invoke_action(WRITE_DRAFT, None)?;
+    let store = Store::new(state.path(), editor.document.as_ref().unwrap());
+    let manual = store.available()?.entries.remove(0);
+    assert!(manual.manual);
+    let original_copy = fs::read(&manual.path)?;
+
+    let context = egui::Context::default();
+    editor.recovery.due = Some(Instant::now());
+    editor.update_recovery(&context);
+    assert_eq!(store.usage()?.0, 1);
+    editor.apply_edit(EditCommand::SetProjectTitle {
+        title: "Later timed edit".into(),
+    })?;
+    editor.recovery.due = Some(Instant::now());
+    editor.update_recovery(&context);
+    let timed_path = editor.recovery.owned.as_ref().unwrap().path().to_owned();
+    drop(editor);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&timed_path)?
+        .set_modified(SystemTime::now() + Duration::from_secs(30))?;
+    assert_eq!(store.available()?.entries[0].path, timed_path);
+
+    for index in 0..MAX_FILES - 2 {
+        let path = root.path().join(format!("other-{index}.json"));
+        fs::write(&path, PROJECT)?;
+        let (document, mut session) = Document::load(&path)?;
+        session.execute(EditCommand::SetProjectTitle {
+            title: format!("Unrelated draft {index}"),
+        })?;
+        Store::new(state.path(), &document)
+            .write(&Snapshot::from_session(&document, &session)?, None)?;
+    }
+    for _ in 0..2 {
+        let mut reopened = open()?;
+        reopened.invoke_action(RESTORE_DRAFT, None)?;
+        assert_eq!(reopened.session.project().title, "Manual checkpoint");
+        assert!(reopened.session.is_dirty());
+        reopened.recovery.due = Some(Instant::now());
+        reopened.update_recovery(&context);
+        assert!(reopened.recovery.owned.is_none());
+        reopened.discard_session_recovery()?;
+        assert_eq!(store.usage()?.0, MAX_FILES);
+        assert_eq!(fs::read(&manual.path)?, original_copy);
+    }
+    assert_eq!(fs::read(&manifest)?, PROJECT);
+    Ok(())
+}
+
+#[test]
+fn restored_manual_recovery_survives_the_original_writer_updating_its_draft() -> Result<()> {
+    use crate::editor::actions::{RESTORE_DRAFT, WRITE_DRAFT};
+
+    let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
+    let manifest = root.path().join("project.json");
+    fs::write(&manifest, PROJECT)?;
+    let open = || -> Result<Box<Editor>> {
+        let (document, session) = Document::load(&manifest)?;
+        let mut editor = Box::new(Editor::from_session(session, root.path(), None));
+        editor.document = Some(document);
+        editor.load_recovery(Some(state.path()));
+        Ok(editor)
+    };
+
+    let mut writer = open()?;
+    writer.apply_edit(EditCommand::SetProjectTitle {
+        title: "First draft".into(),
+    })?;
+    writer.invoke_action(WRITE_DRAFT, None)?;
+    let store = Store::new(state.path(), writer.document.as_ref().unwrap());
+    let original = store.available()?.entries.remove(0);
+    let original_bytes = fs::read(&original.path)?;
+
+    let mut restored = open()?;
+    restored.invoke_action(RESTORE_DRAFT, None)?;
+    assert_eq!(restored.session.project().title, "First draft");
+    assert!(restored.session.is_dirty());
+    let mut observer = open()?;
+    assert!(observer.manual_recovery_available());
+    let error = observer.invoke_action(RESTORE_DRAFT, None).unwrap_err();
+    assert!(format!("{error:#}").contains("A manual recovery draft is in use or changed"));
+    assert!(!observer.session.is_dirty());
+    writer.apply_edit(EditCommand::SetProjectTitle {
+        title: "Later draft".into(),
+    })?;
+    writer.invoke_action(WRITE_DRAFT, None)?;
+    assert_eq!(store.read(&original.path)?.manifest["title"], "First draft");
+    assert_eq!(fs::read(&original.path)?, original_bytes);
+    let available = store.available()?.entries;
+    assert_eq!(available.len(), 1);
+    assert_eq!(
+        store.read(&available[0].path)?.manifest["title"],
+        "Later draft"
+    );
+    restored.open_recovery();
+    assert_eq!(
+        restored.recovery.choice.as_deref(),
+        Some(original.path.as_path())
+    );
+
+    drop(restored);
+    let mut reopened = open()?;
+    reopened.apply_recovery_choice(Choice::Select(original.path.clone()))?;
+    reopened.apply_recovery_choice(Choice::Restore)?;
+    assert_eq!(reopened.session.project().title, "First draft");
+    reopened.apply_edit(EditCommand::SetProjectTitle {
+        title: "Recovered with further changes".into(),
+    })?;
+    reopened.recovery.due = Some(Instant::now());
+    reopened.update_recovery(&egui::Context::default());
+    let timed = reopened
+        .recovery
+        .owned
+        .as_ref()
+        .context("Timely recovery copy")?;
+    assert_eq!(
+        store.read(timed.path())?.manifest["title"],
+        "Recovered with further changes"
+    );
+    assert!(
+        store
+            .available()?
+            .entries
+            .iter()
+            .any(|entry| entry.path == original.path)
+    );
+    assert_eq!(fs::read(&original.path)?, original_bytes);
+
+    let mut discarding = open()?;
+    discarding.apply_recovery_choice(Choice::Select(original.path.clone()))?;
+    discarding.apply_recovery_choice(Choice::Restore)?;
+    discarding.open_recovery();
+    discarding.apply_recovery_choice(Choice::Discard)?;
+    assert!(!original.path.exists());
+    assert_eq!(discarding.session.project().title, "First draft");
+    assert_eq!(fs::read(&manifest)?, PROJECT);
+    Ok(())
+}
 
 #[test]
 fn recovery_ticks_without_drawing_the_workbench() -> Result<()> {
@@ -421,6 +582,86 @@ fn recovery_keeps_the_reused_original_when_the_other_session_discards() -> Resul
         assert_eq!(store.usage()?.0, MAX_FILES - 1);
         assert_eq!(fs::read(&manifest)?, PROJECT);
         drop(second);
+    }
+    Ok(())
+}
+
+#[test]
+fn corrupt_recovery_copy_offers_only_a_verified_discard() -> Result<()> {
+    use egui::accesskit::{Action, ActionRequest, TreeId};
+
+    for oversized in [false, true] {
+        let project = tempfile::tempdir()?;
+        let state = tempfile::tempdir()?;
+        let manifest = project.path().join("project.json");
+        fs::write(&manifest, PROJECT)?;
+        let (document, mut session) = Document::load(&manifest)?;
+        let store = Store::new(state.path(), &document);
+        session.execute(EditCommand::SetProjectTitle {
+            title: "Draft".into(),
+        })?;
+        store.write_retained(&Snapshot::from_session(&document, &session)?, None)?;
+        let path = store.available()?.entries.remove(0).path;
+        fs::write(&path, b"{")?;
+        if oversized {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_len(MAX_SNAPSHOT + 1)?;
+        }
+
+        let (document, session) = Document::load(&manifest)?;
+        let mut editor = Box::new(Editor::from_session(session, project.path(), None));
+        editor.document = Some(document);
+        editor.load_recovery(Some(state.path()));
+        assert_eq!(editor.recovery.fingerprint(&path).is_err(), oversized);
+        let context = egui::Context::default();
+        let draw = |editor: &mut Editor, events| {
+            context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    editor.show_recovery(ui.ctx());
+                },
+            )
+        };
+        draw(&mut editor, Vec::new());
+        context.enable_accesskit();
+        let tree = draw(&mut editor, Vec::new())
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, node)| matches!(node.label(), Some("Restore" | "Compare / Open draft")))
+        );
+        let (discard, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Discard"))
+            .expect("Discard action for a corrupt recovery copy");
+        assert_eq!(node.is_disabled(), oversized);
+        draw(
+            &mut editor,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *discard,
+                data: None,
+            })],
+        );
+        assert_eq!(path.exists(), oversized);
+        assert_eq!(editor.recovery.visible, oversized);
+        assert!(!editor.session.is_dirty());
+        assert_eq!(fs::read(&manifest)?, PROJECT);
     }
     Ok(())
 }

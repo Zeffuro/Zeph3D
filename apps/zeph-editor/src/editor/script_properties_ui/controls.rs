@@ -16,6 +16,12 @@ pub(super) struct Drafts {
     slider: Option<SliderDraft>,
 }
 
+pub(super) struct FieldValue {
+    pub(super) current: ComponentValue,
+    pub(super) mixed: bool,
+    pub(super) stale: bool,
+}
+
 struct TextDraft {
     id: egui::Id,
     original: String,
@@ -46,13 +52,17 @@ impl Drafts {
         &mut self,
         ui: &mut egui::Ui,
         field: &ScriptProperty,
-        current: ComponentValue,
-        stale: bool,
+        value: FieldValue,
         id: egui::Id,
         label: egui::Id,
     ) -> Option<ComponentValue> {
         use ComponentValue::{Number, Script};
         use ScriptValue::{Integer, String, Vector3};
+        let FieldValue {
+            current,
+            mixed,
+            stale,
+        } = value;
         match current {
             Number(value) if field.kind == ScriptPropertyKind::NumberSlider => self
                 .slider(ui, id, label, f64::from(value), field.range?.map(f64::from), false)
@@ -81,10 +91,14 @@ impl Drafts {
                     })
                 })
             }
+            Script(Vector3(_)) if mixed => self.text(
+                ui, id, label, std::string::String::new(), (180.0, 128),
+                |text| vector_value(field, text),
+            ),
             Script(Vector3(value)) => self.vector(ui, id, value),
             _ => None,
         }
-        .filter(|value| stale || value != &current)
+        .filter(|value| mixed || stale || value != &current)
     }
 
     fn text<T>(
@@ -199,8 +213,20 @@ impl Drafts {
                 let slider = egui::Slider::new(&mut shown, min..=max).update_while_editing(false);
                 ui.style_mut().spacing.slider_width =
                     (ui.available_width() - 52.0).clamp(48.0, 170.0);
-                ui.add(if integer { slider.integer() } else { slider })
-                    .labelled_by(label)
+                let slider = if integer {
+                    slider.integer()
+                } else {
+                    let formatter = ui.style().number_formatter.clone();
+                    slider.custom_formatter(move |value, precision| {
+                        let text = formatter.format(value, precision);
+                        if text.parse::<f64>() == Ok(value) {
+                            text
+                        } else {
+                            value.to_string()
+                        }
+                    })
+                };
+                ui.add(slider).labelled_by(label)
             })
             .inner;
         if !ui.is_enabled()
@@ -221,6 +247,22 @@ impl Drafts {
             .then_some(shown)
         }
     }
+}
+
+fn vector_value(field: &ScriptProperty, text: &str) -> Result<ComponentValue, String> {
+    const ERROR: &str = "Enter three finite numbers separated by commas";
+    let mut parts = text.split(',');
+    let mut vector = [0.0; 3];
+    for axis in &mut vector {
+        *axis = parts
+            .next()
+            .and_then(|part| part.trim().parse::<f32>().ok())
+            .ok_or(ERROR)?;
+    }
+    let value = ComponentValue::Script(ScriptValue::Vector3(vector));
+    (parts.next().is_none() && field.accepts(&value))
+        .then_some(value)
+        .ok_or_else(|| ERROR.to_owned())
 }
 
 fn owns_text(row: egui::Id, text: egui::Id) -> bool {

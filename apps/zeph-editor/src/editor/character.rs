@@ -8,8 +8,10 @@ use zeph_render::{
 };
 
 use super::{
-    Editor, physics_colliders::edit_layer_selection, scene_entities,
-    workbench_inspector::property_row,
+    Editor,
+    physics_colliders::edit_layer_selection,
+    scene_entities,
+    workbench_inspector::{property_number_text, property_row},
 };
 
 pub(super) mod capsule_fit;
@@ -715,17 +717,7 @@ fn number(ui: &mut egui::Ui, label: &str, value: &mut f32) {
                 egui::DragValue::new(value)
                     .speed(0.01)
                     .custom_formatter(|value, precision| {
-                        // DragValue reparses this text on focus loss even if it was never edited.
-                        let text = formatter.format(value, precision);
-                        let value = value as f32;
-                        if text
-                            .parse::<f64>()
-                            .is_ok_and(|parsed| (parsed as f32).to_bits() == value.to_bits())
-                        {
-                            text
-                        } else {
-                            value.to_string()
-                        }
+                        property_number_text(&formatter, value, precision, None)
                     }),
             )
             .labelled_by(label);

@@ -121,7 +121,7 @@ fn recovery_store_repairs_interrupted_publication_before_staging_again() -> Resu
     let bytes = snapshot.bytes()?;
     let lock = store.try_lock()?;
     let interrupted = store
-        .write_locked(&lock, &snapshot, &bytes, None)?
+        .write_locked(&lock, &snapshot, &bytes, None, CopyKind::Timed)?
         .path()
         .to_owned();
     drop(lock);
@@ -261,6 +261,39 @@ fn recovery_store_checks_copy_identity_again_when_claiming_it() -> Result<()> {
             .contains("changed before it could be restored")
     );
     assert_eq!(store.read(&path)?.manifest["title"], "Updated by a peer");
+    Ok(())
+}
+
+#[test]
+fn recovery_store_retained_write_preserves_a_replaced_copy_at_the_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, source, mut snapshot) = draft(root.path(), "first")?;
+    let first = store.write_retained(&snapshot, None)?;
+    for index in 0..MAX_FILES - 1 {
+        let (other, _, draft) = draft(root.path(), &format!("other-{index}"))?;
+        other.write(&draft, None)?;
+    }
+    let peer = store.claim_retained_for_restore(&first.path, first.fingerprint)?;
+    assert_eq!(peer.path(), first.path);
+    snapshot.manifest["title"] = "Updated by a peer".into();
+    store.write(&snapshot, Some(&peer))?;
+    drop(peer);
+    let peer_bytes = fs::read(&first.path)?;
+
+    snapshot.manifest["title"] = "Next manual draft".into();
+    let held = store.try_lock()?;
+    assert!(store.write_retained(&snapshot, Some(&first)).is_err());
+    assert_eq!(fs::read(&first.path)?, peer_bytes);
+    drop(held);
+    let second = store.write_retained(&snapshot, Some(&first))?;
+    assert_ne!(first.path, second.path);
+    assert_eq!(fs::read(&first.path)?, peer_bytes);
+    assert_eq!(
+        store.read(&second.path)?.manifest["title"],
+        "Next manual draft"
+    );
+    assert_eq!(store.usage()?.0, MAX_FILES);
+    assert_eq!(fs::read(source)?, PROJECT);
     Ok(())
 }
 

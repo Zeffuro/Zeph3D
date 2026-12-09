@@ -7,6 +7,7 @@ use super::{
     Authoring, PanelAction, attachment, inspector, pages, scaling, scene_startup_page,
     startup_preview,
 };
+use crate::editor::scene_browser::{scene_caption, scene_title_collides};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DocumentSection {
@@ -40,9 +41,15 @@ impl Authoring {
         }
         ui.weak(egui::RichText::new(document_id.as_str()).monospace());
         if count > 1 {
-            let titles = uses.map(|scene| scene.title.as_str()).collect::<Vec<_>>();
-            ui.label(format!("Document edits apply to {count} scenes."))
-                .on_hover_text(titles.join("\n"));
+            let titles = uses
+                .map(|scene| scene_caption(scene, scene_title_collides(scene, &project.scenes)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let usage = ui.label(format!("Document edits apply to {count} scenes."));
+            ui.ctx().accesskit_node_builder(usage.id, |node| {
+                node.set_description(titles.as_str());
+            });
+            usage.on_hover_text(titles);
         } else if shared {
             ui.label("Document edits apply to scenes using Project Default UI.");
         }
@@ -57,7 +64,12 @@ impl Authoring {
         }
 
         ui.separator();
-        let heading = ui.strong("This scene").on_hover_text(&scene.title);
+        let caption = scene_caption(scene, scene_title_collides(scene, &project.scenes));
+        let heading = ui.strong("This scene");
+        ui.ctx().accesskit_node_builder(heading.id, |node| {
+            node.set_description(caption.as_ref());
+        });
+        let heading = heading.on_hover_text(caption.as_ref());
         if reveal == Some(DocumentSection::Scene) {
             heading.scroll_to_me(Some(egui::Align::TOP));
         }

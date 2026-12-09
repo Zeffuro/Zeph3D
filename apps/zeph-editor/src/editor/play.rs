@@ -62,12 +62,23 @@ pub(super) enum ViewCommand {
 pub(super) struct Play {
     pub session: Option<Session>,
     authored_hierarchy: Option<Box<super::EntityEditor>>,
-    pub(super) authored_observation: Option<Box<super::EntityEditor>>,
+    pub(super) authored_observation: Option<AuthoredObservation>,
     last_played_scene: Option<String>,
     pub(super) save_directory: Option<PathBuf>,
     pub(super) audio: audio::Controller,
     last_recording: Option<Recording>,
     recording_path: String,
+}
+
+pub(super) struct AuthoredObservation {
+    hierarchy: Box<super::EntityEditor>,
+    visible: bool,
+}
+
+impl AuthoredObservation {
+    pub(super) fn visible_hierarchy(&mut self) -> Option<&mut super::EntityEditor> {
+        self.visible.then_some(&mut *self.hierarchy)
+    }
 }
 
 pub(super) struct Session {
@@ -596,7 +607,7 @@ impl Editor {
     }
 
     pub(super) fn runtime_components_inspector(&self, ui: &mut egui::Ui) {
-        if self.play.authored_observation.is_some() {
+        if !self.following_live_scene() {
             return;
         }
         let hierarchy = self.inspected_hierarchy();

@@ -1,11 +1,4 @@
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    io::{Read, Write},
-    path::PathBuf,
-};
-use zeph_render::editing::EditSession;
+use anyhow::{Context, Result};
 pub(crate) use zeph_render::editing::document::{ProjectDocument as Document, install_copy};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,98 +50,23 @@ impl super::Editor {
     }
 }
 
-const MAX_DRAFT_BYTES: u64 = 4 * 1024 * 1024;
-const DRAFT_VERSION: u32 = 1;
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Draft {
-    version: u32,
-    source: String,
-    manifest: serde_json::Value,
-}
-
-pub(super) trait DraftRecovery {
-    fn draft_exists(&self) -> bool;
-    fn write_draft(&self, session: &EditSession) -> Result<()>;
-    fn restore_draft(&self, session: &mut EditSession) -> Result<()>;
-}
-
-fn draft_path(document: &Document) -> PathBuf {
-    let mut name = document.path().as_os_str().to_os_string();
-    name.push(".zeph-editor-draft");
-    PathBuf::from(name)
-}
-
-impl DraftRecovery for Document {
-    fn draft_exists(&self) -> bool {
-        draft_path(self).is_file()
-    }
-
-    fn write_draft(&self, session: &EditSession) -> Result<()> {
-        ensure!(
-            !session.has_active_transaction() && session.is_dirty(),
-            "a recovery draft requires committed unsaved edits"
-        );
-        self.check_source()
-            .context("project manifest changed on disk; use Save As to keep the current edits")?;
-        let manifest = serde_json::from_slice(&session.manifest_json()?)?;
-        let bytes = serde_json::to_vec(&Draft {
-            version: DRAFT_VERSION,
-            source: self.source_fingerprint(),
-            manifest,
-        })?;
-        ensure!(
-            bytes.len() as u64 <= MAX_DRAFT_BYTES,
-            "recovery draft exceeds 4 MiB"
-        );
-        let mut file = tempfile::NamedTempFile::new_in(self.root())?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        let path = draft_path(self);
-        file.persist(&path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("write recovery draft {}", path.display()))?;
-        Ok(())
-    }
-
-    fn restore_draft(&self, session: &mut EditSession) -> Result<()> {
-        self.check_source()
-            .context("project manifest changed on disk; reopen it before restoring a draft")?;
-        let path = draft_path(self);
-        let file =
-            fs::File::open(&path).with_context(|| format!("open draft {}", path.display()))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_DRAFT_BYTES + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= MAX_DRAFT_BYTES,
-            "recovery draft exceeds 4 MiB"
-        );
-        let draft: Draft = serde_json::from_slice(&bytes)?;
-        ensure!(
-            draft.version == DRAFT_VERSION,
-            "unsupported recovery draft version"
-        );
-        ensure!(
-            draft.source == self.source_fingerprint(),
-            "draft belongs to an older version of this manifest"
-        );
-        let bytes = serde_json::to_vec(&draft.manifest)?;
-        session.restore_manifest(self.root(), bytes.as_slice())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::editor::{
         Editor,
-        actions::{SAVE, SAVE_ALL},
+        actions::{RESTORE_DRAFT, SAVE, SAVE_ALL},
         play,
     };
     use eframe::egui;
-    use std::path::Path;
-    use zeph_render::{EntityTransform, SceneDocuments, editing::EditCommand};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+    use zeph_render::{
+        EntityTransform, SceneDocuments,
+        editing::{EditCommand, EditSession},
+    };
 
     #[test]
     fn save_as_native_descriptor_keeps_inline_source_and_becomes_folder_default() -> Result<()> {
@@ -274,6 +192,21 @@ mod tests {
         install_copy(&manifest, prepared.bytes())?;
         prepared.commit();
         Ok((root, manifest))
+    }
+
+    fn write_legacy_draft(document: &Document, session: &EditSession) -> Result<PathBuf> {
+        let mut name = document.path().as_os_str().to_os_string();
+        name.push(".zeph-editor-draft");
+        let path = PathBuf::from(name);
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "source": document.source_fingerprint(),
+                "manifest": serde_json::from_slice::<serde_json::Value>(&session.manifest_json()?)?,
+            }))?,
+        )?;
+        Ok(path)
     }
 
     fn scene_file(index: &Path) -> Result<PathBuf> {
@@ -434,7 +367,8 @@ mod tests {
             scene: "workshop".into(),
             title: "Draft".into(),
         })?;
-        doc.write_draft(&session)?;
+        let draft = write_legacy_draft(&doc, &session)?;
+        let draft_bytes = fs::read(&draft)?;
         let occupied = root.path().join("occupied.json");
         fs::write(&occupied, b"other project")?;
         assert!(doc.save_as(&mut session, &occupied).is_err());
@@ -451,15 +385,20 @@ mod tests {
         fs::write(&old_file, &external)?;
         assert!(format!("{:#}", doc.save(&mut session).unwrap_err()).contains("changed on disk"));
         assert_eq!(fs::read_to_string(&old_file)?, external);
-        let (reopened, mut clean) = Document::load(&original)?;
+        let (reopened, clean) = Document::load(&original)?;
         assert_eq!(clean.project().scenes[0].title, "External");
+        let state = tempfile::tempdir()?;
+        let mut editor = Editor::from_session(clean, root.path(), None);
+        editor.document = Some(reopened);
+        editor.load_recovery(Some(state.path()));
         assert!(
-            reopened
-                .restore_draft(&mut clean)
+            editor
+                .invoke_action(RESTORE_DRAFT, None)
                 .unwrap_err()
                 .to_string()
-                .contains("older version")
+                .contains("recovery base has changed")
         );
+        assert_eq!(fs::read(draft)?, draft_bytes);
         let rescue = root.path().join("rescue.json");
         doc.save_as(&mut session, &rescue)?;
         assert_eq!(
@@ -524,17 +463,21 @@ mod tests {
     #[test]
     fn recovery_restores_an_unsaved_revision_and_rejects_an_older_source() -> Result<()> {
         let (root, document, edited) = edited_document()?;
-        document.write_draft(&edited)?;
+        let draft = write_legacy_draft(&document, &edited)?;
+        let draft_bytes = fs::read(&draft)?;
         assert_eq!(fs::read(root.path().join("project.json"))?, MANIFEST);
-        let (mut document, mut session) = Document::load(root.path())?;
-        document.restore_draft(&mut session)?;
-        assert!(session.is_dirty());
-        assert_eq!(session.manifest_json()?, edited.manifest_json()?);
-        document.save(&mut session)?;
-        let saved = session.manifest_json()?;
-        assert!(document.restore_draft(&mut session).is_err());
-        assert_eq!(session.manifest_json()?, saved);
-        assert!(!session.is_dirty());
+        let (_, session) = Document::load(root.path())?;
+        let mut editor = Editor::from_session(session, root.path(), None);
+        editor.document = Some(document);
+        editor.invoke_action(RESTORE_DRAFT, None)?;
+        assert!(editor.session.is_dirty());
+        assert_eq!(editor.session.manifest_json()?, edited.manifest_json()?);
+        editor.invoke_action(SAVE, None)?;
+        let saved = editor.session.manifest_json()?;
+        assert!(editor.invoke_action(RESTORE_DRAFT, None).is_err());
+        assert_eq!(editor.session.manifest_json()?, saved);
+        assert!(!editor.session.is_dirty());
+        assert_eq!(fs::read(draft)?, draft_bytes);
         Ok(())
     }
 

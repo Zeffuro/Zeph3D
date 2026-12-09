@@ -17,12 +17,18 @@ use super::workbench_inspector::{
 };
 
 mod controls;
-use controls::Drafts;
+use controls::{Drafts, FieldValue};
 
 pub(super) enum Reference<'a> {
     Entity(Option<&'a str>),
     Asset(ScriptAssetKind, Option<&'a AssetId>),
     Prefab(Option<&'a str>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Records<'a> {
+    pub active: &'a ComponentRecord,
+    pub selected: &'a [&'a ComponentRecord],
 }
 
 #[derive(Default)]
@@ -124,6 +130,7 @@ impl Inspector {
     pub(super) fn matches(
         &self,
         record: &ComponentRecord,
+        single: bool,
         matches: impl Fn(&[&str]) -> bool,
     ) -> bool {
         self.schema
@@ -135,9 +142,10 @@ impl Inspector {
                     .any(|field| matches(&field_labels(schema, field))),
                 Err(_) => matches(&["Script Properties", schema.language]),
             })
-            || self
-                .unused_references(record)
-                .any(|reference| matches(&reference.labels()))
+            || (single
+                && self
+                    .unused_references(record)
+                    .any(|reference| matches(&reference.labels())))
     }
 
     fn unused_references<'a>(
@@ -184,11 +192,16 @@ impl Inspector {
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
-        record: &ComponentRecord,
+        records: Records<'_>,
         editable: bool,
         origin: Option<PropertyRowOrigin>,
         matches: impl Fn(&[&str]) -> bool,
-        mut choose_reference: impl FnMut(&mut egui::Ui, Reference<'_>, egui::Id) -> Option<ScriptValue>,
+        mut choose_reference: impl FnMut(
+            &mut egui::Ui,
+            Reference<'_>,
+            egui::Id,
+            bool,
+        ) -> Option<ScriptValue>,
     ) -> Option<(String, Option<ComponentValue>)> {
         ui.add_enabled_ui(editable, |ui| {
             let mut edit = None;
@@ -206,7 +219,7 @@ impl Inspector {
                                         ui,
                                         field,
                                         &schema.source,
-                                        record,
+                                        records,
                                         &mut self.drafts,
                                         &mut choose_reference,
                                         origin,
@@ -222,8 +235,11 @@ impl Inspector {
                     Err(_) => {}
                 }
             }
+            if records.selected.len() != 1 {
+                return edit;
+            }
             let unused: Vec<_> = self
-                .unused_references(record)
+                .unused_references(records.active)
                 .filter(|reference| matches(&reference.labels()))
                 .collect();
             for kind in [
@@ -280,24 +296,39 @@ fn property(
     ui: &mut egui::Ui,
     field: &ScriptProperty,
     source: &AssetId,
-    record: &ComponentRecord,
+    records: Records<'_>,
     drafts: &mut Drafts,
-    choose_reference: &mut impl FnMut(&mut egui::Ui, Reference<'_>, egui::Id) -> Option<ScriptValue>,
+    choose_reference: &mut impl FnMut(
+        &mut egui::Ui,
+        Reference<'_>,
+        egui::Id,
+        bool,
+    ) -> Option<ScriptValue>,
     origin: Option<PropertyRowOrigin>,
 ) -> Option<(String, Option<ComponentValue>)> {
     let key = override_key(source, &field.name);
-    let authored = record.fields().get(&key);
-    let current = field.value(source, record);
-    let stale = authored.is_some_and(|value| {
-        ComponentValue::deserialize(value).map_or(true, |value| !field.accepts(&value))
+    let current = field.value(source, records.active);
+    let mixed = records.selected.len() > 1
+        && records
+            .selected
+            .iter()
+            .any(|record| field.value(source, record) != current);
+    let authored = records
+        .selected
+        .iter()
+        .any(|record| record.fields().contains_key(&key));
+    let stale = records.selected.iter().any(|record| {
+        record.fields().get(&key).is_some_and(|value| {
+            ComponentValue::deserialize(value).map_or(true, |value| !field.accepts(&value))
+        })
     });
     let id = ui.make_persistent_id("script-property");
-    let reset_help = if authored.is_some() && origin.is_some() {
+    let reset_help = if authored && origin.is_some() {
         format!(
             "Set {} to its script default in this component",
             field.label
         )
-    } else if authored.is_some() {
+    } else if authored {
         format!("Reset {} to its script default", field.label)
     } else {
         "Using the script default".into()
@@ -311,35 +342,55 @@ fn property(
             toggle_label: matches!(current, ComponentValue::Bool(_)),
             action: Some(PropertyAction {
                 label: "Reset",
-                enabled: authored.is_some(),
+                enabled: authored,
                 help: &reset_help,
             }),
         },
         |ui, label| match current {
             ComponentValue::Bool(mut value) => {
+                value &= !mixed;
                 if label.clicked() {
                     value = !value;
                 }
-                let checkbox = ui.checkbox(&mut value, "").labelled_by(label.id);
+                let checkbox = ui
+                    .add(
+                        egui::Checkbox::new(&mut value, "")
+                            .indeterminate(mixed && !label.clicked()),
+                    )
+                    .labelled_by(label.id);
                 (checkbox.changed() || label.clicked()).then_some(ComponentValue::Bool(value))
             }
             ComponentValue::Script(ScriptValue::Entity(value)) => {
-                choose_reference(ui, Reference::Entity(value.as_deref()), label.id)
+                choose_reference(ui, Reference::Entity(value.as_deref()), label.id, mixed)
                     .map(ComponentValue::Script)
             }
             ComponentValue::Script(ScriptValue::Asset(value)) => choose_reference(
                 ui,
                 Reference::Asset(field.asset_kind?, value.as_ref()),
                 label.id,
+                mixed,
             )
             .map(ComponentValue::Script),
             ComponentValue::Script(ScriptValue::Prefab(value)) => {
-                choose_reference(ui, Reference::Prefab(value.as_deref()), label.id)
+                choose_reference(ui, Reference::Prefab(value.as_deref()), label.id, mixed)
                     .map(ComponentValue::Script)
             }
-            current => drafts.show(ui, field, current, stale, id, label.id),
+            current => drafts.show(
+                ui,
+                field,
+                FieldValue {
+                    current,
+                    mixed,
+                    stale,
+                },
+                id,
+                label.id,
+            ),
         },
     );
+    if mixed {
+        ui.label("Mixed values");
+    }
     if reset {
         drafts.reset(id);
     }
@@ -406,6 +457,63 @@ return function() return {} end
 "#;
 
     #[test]
+    fn untouched_inspector_script_slider_keeps_the_declared_value() -> anyhow::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        fs::write(root.join("project.json"), MANIFEST)?;
+        fs::create_dir_all(root.join("assets/script"))?;
+        fs::write(
+            root.join("assets/script/motion.luau"),
+            r#"--@property {"name":"speed","label":"Cruise speed","type":"number_slider","default":1.2345679,"min":0,"max":100}
+return function() return {} end
+"#,
+        )?;
+        let (document, session) = Document::load(root)?;
+        let mut editor = Editor::from_session(session, root, None);
+        editor.document = Some(document);
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let original = editor.session.manifest_json()?;
+        let frame = draw(&context, &mut editor, Vec::new());
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let target = tree
+            .nodes
+            .into_iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::SpinButton
+                    && node.numeric_value() == Some(f64::from(1.234_567_9_f32))
+            })
+            .expect("Cruise speed numeric input")
+            .0;
+        let focused = || context.memory(|memory| memory.focused().map(|id| id.accesskit_id()));
+        let tab = || {
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .to_vec()
+        };
+        for _ in 0..50 {
+            if focused() == Some(target) {
+                break;
+            }
+            draw(&context, &mut editor, tab());
+        }
+        assert_eq!(focused(), Some(target));
+        draw(&context, &mut editor, Vec::new());
+        draw(&context, &mut editor, tab());
+        assert_ne!(focused(), Some(target));
+        assert_eq!(editor.session.manifest_json()?, original);
+        assert!(!editor.session.is_dirty());
+        assert!(!editor.session.can_undo());
+        Ok(())
+    }
+
+    #[test]
     fn script_property_controls_edit_reset_and_reload_saved_source() -> anyhow::Result<()> {
         let project = tempfile::tempdir()?;
         let root = project.path();
@@ -458,6 +566,118 @@ return function() return {} end
         let output = draw(&context, &mut editor, Vec::new());
         assert!(position(&output, "Steering assistance").is_some());
         assert_eq!(authored(&editor, &key), Some(serde_json::Value::Bool(true)));
+        Ok(())
+    }
+
+    #[test]
+    fn declared_script_properties_present_mixed_values_and_apply_one_undo() -> anyhow::Result<()> {
+        use serde_json::json;
+
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let source = AssetId::parse("script/motion")?;
+        let steering = override_key(&source, "steering");
+        let target = override_key(&source, "target");
+        let mut manifest: serde_json::Value = serde_json::from_str(MANIFEST)?;
+        let entities = manifest["scenes"][0]["geometry"]["entities"]
+            .as_array_mut()
+            .unwrap();
+        entities.push(json!({
+            "id":"peer", "name":"Peer",
+            "components":[{"type":LUAU_SCRIPT_ID,"version":1,"fields":{
+                "source":"script/motion", (steering.as_str()):true,
+                (target.as_str()):{"type":"entity","value":"beacon"}
+            }}]
+        }));
+        entities.push(json!({
+            "id":"other", "name":"Other",
+            "components":[{"type":LUAU_SCRIPT_ID,"version":1,"fields":{"source":"script/other"}}]
+        }));
+        fs::write(root.join("project.json"), serde_json::to_vec(&manifest)?)?;
+        fs::create_dir_all(root.join("assets/script"))?;
+        let script = format!(
+            "--@property {{\"name\":\"target\",\"type\":\"entity\",\"default\":null}}\n{SCRIPT}"
+        );
+        fs::write(root.join("assets/script/motion.luau"), &script)?;
+        fs::write(root.join("assets/script/other.luau"), script)?;
+        let (document, session) = Document::load(root)?;
+        let mut editor = Editor::from_session(session, root, None);
+        editor.document = Some(document);
+        let context = egui::Context::default();
+        draw(&context, &mut editor, Vec::new());
+        let scene = scene_entities(&editor.session, "lab").unwrap().clone();
+        let original = editor.session.manifest_json()?;
+        let revision = editor.session.revision();
+
+        for (secondary, reason) in [
+            (
+                "beacon",
+                "Attach the script to every selected entity to edit its properties.",
+            ),
+            (
+                "other",
+                "Select entities that use the same script source to edit its properties.",
+            ),
+        ] {
+            assert!(
+                editor
+                    .entities
+                    .select_entity("lab", &scene, Some(secondary), false)
+            );
+            assert!(
+                editor
+                    .entities
+                    .select_entity("lab", &scene, Some("actor"), true)
+            );
+            let frame = draw(&context, &mut editor, Vec::new());
+            assert!(position(&frame, reason).is_some());
+            assert!(position(&frame, "Enable steering").is_none());
+        }
+
+        assert!(
+            editor
+                .entities
+                .select_entity("lab", &scene, Some("peer"), false)
+        );
+        assert!(
+            editor
+                .entities
+                .select_entity("lab", &scene, Some("actor"), true)
+        );
+        let frame = draw(&context, &mut editor, Vec::new());
+        assert!(position(&frame, "Enable steering").is_some());
+        assert!(position(&frame, "Mixed values").is_some());
+        assert_eq!(editor.session.revision(), revision);
+        assert_eq!(editor.session.manifest_json()?, original);
+
+        click(&context, &mut editor, "Enable steering");
+        assert_eq!(authored(&editor, &steering), Some(json!(true)));
+        assert_eq!(editor.session.undo_history().len(), 1);
+        editor.apply_edit(EditCommand::Undo {})?;
+        assert_eq!(editor.session.manifest_json()?, original);
+
+        click(&context, &mut editor, "Mixed");
+        click(&context, &mut editor, "Unset");
+        let unset = serde_json::to_value(ScriptValue::Entity(None))?;
+        let scene = scene_entities(&editor.session, "lab").unwrap();
+        for entity in scene
+            .entities
+            .iter()
+            .filter(|entity| matches!(entity.id.as_str(), "actor" | "peer"))
+        {
+            assert_eq!(
+                entity
+                    .components
+                    .get(LUAU_SCRIPT_ID)
+                    .unwrap()
+                    .fields()
+                    .get(&target),
+                Some(&unset)
+            );
+        }
+        assert_eq!(editor.session.undo_history().len(), 1);
+        editor.apply_edit(EditCommand::Undo {})?;
+        assert_eq!(editor.session.manifest_json()?, original);
         Ok(())
     }
 

@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use zeph_asset::read_file;
 
-use super::{MANIFEST, project_file};
+use super::{MANIFEST, is_link, project_file};
 
 #[derive(PartialEq, Eq)]
 pub(super) struct ExistingPackage {
@@ -28,7 +28,7 @@ impl ExistingPackage {
     ) -> Result<(PathBuf, fs::Metadata, fs::Metadata)> {
         let directory = fs::symlink_metadata(path).context("inspect previous package")?;
         ensure!(
-            directory.is_dir() && path.canonicalize()? == path,
+            directory.is_dir() && !is_link(&directory) && path.canonicalize()? == path,
             "replacement requires an ordinary package directory"
         );
         let manifest = project_file(path, Path::new(MANIFEST))?;

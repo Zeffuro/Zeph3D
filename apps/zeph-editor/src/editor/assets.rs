@@ -59,7 +59,7 @@ pub(super) use picker::AssetPicker;
 pub(super) use reimport::ReimportRequest;
 pub(super) use reimport_browser::PreviewRefresh;
 pub(super) use relocation::MoveRequest;
-pub(super) use runtime_ui_font::STARTER_FONT;
+pub(super) use runtime_ui_font::{STARTER_FONT, starter_font_atlas};
 
 #[derive(Clone)]
 pub(super) struct DraggedAsset {

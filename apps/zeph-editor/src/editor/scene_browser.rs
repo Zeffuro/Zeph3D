@@ -1,9 +1,29 @@
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+};
 
 use eframe::egui;
-use zeph_render::editing::{EditCommand, EditSession};
+use zeph_render::{
+    Scene,
+    editing::{EditCommand, EditSession},
+};
 
 use super::Editor;
+
+pub(super) fn scene_caption(scene: &Scene, disambiguate: bool) -> Cow<'_, str> {
+    if disambiguate {
+        Cow::Owned(format!("{} ({})", scene.title, scene.id))
+    } else {
+        Cow::Borrowed(&scene.title)
+    }
+}
+
+pub(super) fn scene_title_collides(scene: &Scene, scenes: &[Scene]) -> bool {
+    scenes
+        .iter()
+        .any(|other| other.id != scene.id && other.title == scene.title)
+}
 
 #[derive(Default)]
 pub(super) struct SceneBrowser {

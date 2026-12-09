@@ -95,14 +95,16 @@ impl ReferencePicker {
         &mut self,
         ui: &mut egui::Ui,
         selection: &SelectionView<'_>,
-        active: Option<&str>,
+        (active, mixed): (Option<&str>, bool),
         field_label: egui::Id,
     ) -> Option<Option<String>> {
         let entities = &selection.authored.entities;
+        let active = active.filter(|_| !mixed);
         let current = active.and_then(|id| selection.entity(id));
         let label = match (current, active) {
             (Some(entity), _) => entity_label(entity),
             (None, Some(id)) => format!("Missing ({id})"),
+            (None, None) if mixed => "Mixed".to_owned(),
             (None, None) => "Unset".to_owned(),
         };
         let mut text = egui::RichText::new(&label);
@@ -115,9 +117,12 @@ impl ReferencePicker {
                 ui.close();
                 return None;
             }
-            if ui.selectable_label(active.is_none(), "Unset").clicked() {
+            if ui
+                .selectable_label(!mixed && active.is_none(), "Unset")
+                .clicked()
+            {
                 ui.close();
-                return active.is_some().then_some(None);
+                return (mixed || active.is_some()).then_some(None);
             }
             self.choose_entity(ui, entities, active, |_| true).map(Some)
         });
@@ -150,19 +155,23 @@ impl ReferencePicker {
         ui: &mut egui::Ui,
         prefabs: &PrefabLibrary,
         project: Option<&Path>,
-        active: Option<&str>,
+        (active, mixed): (Option<&str>, bool),
         field_label: egui::Id,
     ) -> Option<Option<String>> {
-        let label = active.unwrap_or("Unset");
+        let active = active.filter(|_| !mixed);
+        let label = active.unwrap_or(if mixed { "Mixed" } else { "Unset" });
         let enabled = ui.is_enabled();
         let field = combo(ui, label, true).show_ui(ui, |ui| {
             if !enabled {
                 ui.close();
                 return None;
             }
-            if ui.selectable_label(active.is_none(), "Unset").clicked() {
+            if ui
+                .selectable_label(!mixed && active.is_none(), "Unset")
+                .clicked()
+            {
                 ui.close();
-                return active.is_some().then_some(None);
+                return (mixed || active.is_some()).then_some(None);
             }
             if prefabs.is_empty() {
                 ui.weak("Capture a prefab from the Hierarchy first.");
@@ -215,15 +224,16 @@ impl ReferencePicker {
         assets: &AssetBrowser,
         project: Option<&Path>,
         kind: ScriptAssetKind,
-        active: Option<&AssetId>,
+        (active, mixed): (Option<&AssetId>, bool),
         field_label: egui::Id,
     ) -> Option<Option<AssetId>> {
         let catalog = assets.script_reference_assets(kind);
         let browser_kind = BrowserKind::from(kind);
+        let active = active.filter(|_| !mixed);
         let (label, missing) = match active {
             Some(id) if catalog.binary_search(id).is_err() => (format!("Missing ({id})"), true),
             Some(id) => (id.as_str().to_owned(), false),
-            None => ("Unset".to_owned(), false),
+            None => (if mixed { "Mixed" } else { "Unset" }.to_owned(), false),
         };
         let mut text = egui::RichText::new(&label);
         if missing {
@@ -235,9 +245,12 @@ impl ReferencePicker {
                 ui.close();
                 return None;
             }
-            if ui.selectable_label(active.is_none(), "Unset").clicked() {
+            if ui
+                .selectable_label(!mixed && active.is_none(), "Unset")
+                .clicked()
+            {
                 ui.close();
-                return active.is_some().then_some(None);
+                return (mixed || active.is_some()).then_some(None);
             }
             let search = match kind {
                 ScriptAssetKind::Mesh => "meshes",

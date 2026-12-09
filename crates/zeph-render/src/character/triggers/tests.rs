@@ -79,6 +79,7 @@ fn trigger_connections_survive_undo_reload_and_run_on_character_edges() -> Resul
             variable: "score".into(),
             action: GameplayValueAction::AddInteger { amount: 5 },
             once: true,
+            character_2d_only: false,
         },
         TriggerConnection {
             event: Entered,
@@ -87,6 +88,7 @@ fn trigger_connections_survive_undo_reload_and_run_on_character_edges() -> Resul
                 value: GameplayValue::Toggle(true),
             },
             once: false,
+            character_2d_only: false,
         },
         TriggerConnection {
             event: Exited,
@@ -95,6 +97,7 @@ fn trigger_connections_survive_undo_reload_and_run_on_character_edges() -> Resul
                 value: GameplayValue::Toggle(false),
             },
             once: false,
+            character_2d_only: false,
         },
         TriggerConnection {
             event: Interacted,
@@ -103,6 +106,7 @@ fn trigger_connections_survive_undo_reload_and_run_on_character_edges() -> Resul
                 value: GameplayValue::Text("Activated".into()),
             },
             once: false,
+            character_2d_only: false,
         },
     ];
     let edit = |character| EditCommand::SetCharacter {

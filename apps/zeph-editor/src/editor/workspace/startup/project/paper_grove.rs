@@ -3,6 +3,8 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::editor::assets::starter_font_atlas;
+
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +28,6 @@ const FILES: &[(&str, &[u8])] = showcase_files![
     "assets/texture/grove-walker-idle.zasset",
     "assets/texture/grove-walker-step-a.zasset",
     "assets/texture/grove-walker-step-b.zasset",
-    "assets/texture/shaped-ui-font.zasset",
     "assets/texture/tree-pine-default-a.zasset",
     "assets/ui/paper-grove-trail.json",
     "source/grove-red-flag.png",
@@ -48,6 +49,13 @@ const ASSET_NOTICES: &str = concat!(
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../LICENSE")),
 );
 
+fn files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    FILES
+        .iter()
+        .copied()
+        .chain([("assets/texture/shaped-ui-font.zasset", starter_font_atlas())])
+}
+
 pub(super) fn write_files(root: &Path) -> Result<Value> {
     let manifest = serde_json::from_str(MANIFEST).context("Read the Paper Grove Trail template")?;
     for folder in [
@@ -58,7 +66,7 @@ pub(super) fn write_files(root: &Path) -> Result<Value> {
     ] {
         fs::create_dir(root.join(folder)).with_context(|| format!("Create {folder}"))?;
     }
-    for &(path, bytes) in FILES.iter().chain(&[
+    for (path, bytes) in files().chain([
         ("Asset Notices.txt", ASSET_NOTICES.as_bytes()),
         ("Font Notices.txt", zeph_render::FONT_NOTICES.as_bytes()),
     ]) {

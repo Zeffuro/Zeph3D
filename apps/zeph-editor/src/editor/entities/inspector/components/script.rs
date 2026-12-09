@@ -17,6 +17,32 @@ pub(super) fn source(selection: &SelectionView<'_>, component: &str) -> Option<A
     AssetId::parse(&source).ok()
 }
 
+pub(super) fn declared_source(
+    selection: &SelectionView<'_>,
+    component: &str,
+) -> Result<Option<AssetId>, &'static str> {
+    if selection.entities.len() == 1 {
+        return Ok(source(selection, component));
+    }
+    let active = selection
+        .active
+        .components
+        .get(component)
+        .and_then(source_reference);
+    for entity in &selection.entities {
+        let Some(record) = entity.components.get(component) else {
+            return Err("Attach the script to every selected entity to edit its properties.");
+        };
+        if record.descriptor().is_none() {
+            return Err("Select entities with a supported version of the script component.");
+        }
+        if source_reference(record) != active {
+            return Err("Select entities that use the same script source to edit its properties.");
+        }
+    }
+    Ok(active.and_then(|id| AssetId::parse(&id).ok()))
+}
+
 fn source_reference(record: &ComponentRecord) -> Option<String> {
     match record.field(record.field_descriptor("source")?) {
         ComponentValue::Reference(source) => Some(source),

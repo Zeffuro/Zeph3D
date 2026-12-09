@@ -2,7 +2,12 @@ use std::{fs, path::Path};
 
 use serde_json::json;
 use zeph_input::{Control, Device, DeviceKind, Event, Key, Modifiers, Router};
-use zeph_render::{GameplayValue, Project, SceneRenderer, action_replay::advance_replay_tick};
+use zeph_render::{
+    GameplayValue, Project, SceneRenderer,
+    action_replay::advance_replay_tick,
+    components::{CHARACTER_BODY_2D_ID, CIRCLE_COLLIDER_2D_ID, TOP_DOWN_MOVEMENT_ID},
+    editing::EntityPropertyEdit,
+};
 
 use super::*;
 use crate::editor::{
@@ -22,14 +27,7 @@ fn goal_setup_completes_in_2d_and_3d_with_new_and_existing_huds() -> Result<()> 
 fn run_goal(two_d: bool, existing_hud: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let manifest = root.path().join("project.json");
-    let font = "assets/texture/shaped-ui-font.zasset";
-    fs::create_dir_all(root.path().join("assets/texture"))?;
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../projects/showcase")
-            .join(font),
-        root.path().join(font),
-    )?;
+    install_goal_test_font(root.path())?;
     let geometry = if two_d {
         json!({"type":"entities","entities":[{"id":"actor","name":"Actor","components":[
             {"type":"zeph/character-body-2d","version":1},
@@ -130,21 +128,7 @@ fn run_goal(two_d: bool, existing_hud: bool) -> Result<()> {
         assert!(!world.has_character_collider(&goal));
     }
 
-    let mut player = SceneRenderer::new(&project, 0)?;
-    let mut router = Router::new(project.input_map())?;
-    router.event(Event::Button {
-        device: Device {
-            kind: DeviceKind::Keyboard,
-            id: 1,
-        },
-        control: Control::Keyboard(if two_d { Key::D } else { Key::W }),
-        pressed: true,
-        modifiers: Modifiers::default(),
-    })?;
-    for tick in 0..90 {
-        player.apply_action_input(&router.next_tick())?;
-        advance_replay_tick(&mut player, tick)?;
-    }
+    let player = drive_toward_goal(&project, if two_d { Key::D } else { Key::W })?;
     assert_eq!(
         player.gameplay_values().unwrap()["finish_status"],
         GameplayValue::Text("Finished! Pause to restart".into()),
@@ -156,4 +140,136 @@ fn run_goal(two_d: bool, existing_hud: bool) -> Result<()> {
         assert!(frame.locomotion.unwrap().walk_weight > 0.9);
     }
     Ok(())
+}
+
+#[test]
+fn goal_setup_2d_requires_a_movable_character() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut editor = parented_goal_editor(root.path())?;
+    let before = editor.session.manifest_json()?;
+    let remove = |component: &str| EntityPropertyEdit::ComponentPresence {
+        component: component.into(),
+        present: false,
+    };
+    let set = |component: &str, property: &str, value| EntityPropertyEdit::Component {
+        component: component.into(),
+        property: property.into(),
+        value: Some(value),
+    };
+    for property in [
+        set(CHARACTER_BODY_2D_ID, "enabled", ComponentValue::Bool(false)),
+        remove(CHARACTER_BODY_2D_ID),
+        remove(CIRCLE_COLLIDER_2D_ID),
+        set(CIRCLE_COLLIDER_2D_ID, "sensor", ComponentValue::Bool(true)),
+        set(TOP_DOWN_MOVEMENT_ID, "speed", ComponentValue::Number(0.0)),
+    ] {
+        editor.apply_edit(EditCommand::SetEntityProperty {
+            scene: "level".into(),
+            entities: vec!["actor".into()],
+            property,
+        })?;
+        assert_eq!(editor.action_unavailable(ADD_GOAL), Some(NEEDS_2D_ACTOR));
+        assert!(editor.invoke_action(ADD_GOAL, None).is_err());
+        assert!(editor.open_goal_setup(Some("flag".into())).is_err());
+        assert!(editor.goal_setup.is_none());
+
+        editor.invoke_action(UNDO, None)?;
+        assert_eq!(editor.session.manifest_json()?, before);
+        assert_eq!(editor.action_unavailable(ADD_GOAL), None);
+        editor.open_goal_setup(Some("flag".into()))?;
+        let setup = editor.goal_setup.take().context("missing goal setup")?;
+        assert_eq!(setup.marker.as_deref(), Some("flag"));
+    }
+    Ok(())
+}
+
+#[test]
+fn goal_setup_2d_places_a_new_marker_ahead_of_the_parented_actor() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    install_goal_test_font(root.path())?;
+    let mut editor = parented_goal_editor(root.path())?;
+    editor.invoke_action(ADD_GOAL, None)?;
+    let setup = editor.goal_setup.take().context("missing goal setup")?;
+    assert_eq!(setup.position, [13.0, 0.0, 1.0]);
+    editor.apply_goal_setup(&setup)?;
+    let goal = editor.entities.selected().unwrap();
+    let project = editor.session.project();
+    let world = project.scenes[0].entities().unwrap();
+    let marker = world
+        .entities
+        .iter()
+        .find(|entity| entity.id == goal)
+        .unwrap();
+    assert!(marker.parent.is_none());
+    assert_eq!(marker.transform.translation, setup.position);
+
+    let player = drive_toward_goal(project, Key::D)?;
+    assert_eq!(
+        player.gameplay_values().unwrap()["finish_status"],
+        GameplayValue::Text("Finished! Pause to restart".into())
+    );
+    Ok(())
+}
+
+fn parented_goal_editor(root: &Path) -> Result<Box<Editor>> {
+    let manifest = root.join("project.json");
+    let source = json!({
+        "version":1,"title":"Goals","default_scene":"level",
+        "scenes":[{"id":"level","title":"Level","projection":"orthographic","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[
+                {"id":"group","name":"Group","transform":{"translation":[8,-4,1],"scale":[2,2,1]}},
+                {"id":"movement-only","name":"Incomplete Actor","components":[
+                    {"type":"zeph/top-down-movement","version":1}
+                ]},
+                {"id":"actor","name":"Actor","parent":"group","transform":{"translation":[1,2,0]},
+                    "components":[
+                        {"type":"zeph/character-body-2d","version":1},
+                        {"type":"zeph/circle-collider-2d","version":1,"fields":{"radius":0.2}},
+                        {"type":"zeph/top-down-movement","version":1,"fields":{"speed":3.4}}
+                    ]},
+                {"id":"crate","name":"Crate","transform":{"translation":[-20,0,0]},"components":[
+                    {"type":"zeph/rigid-body-2d","version":1},
+                    {"type":"zeph/box-collider-2d","version":1}
+                ]},
+                {"id":"flag","name":"Flag","transform":{"translation":[30,0,0]},"components":[
+                    {"type":"zeph/box-collider-2d","version":1,"fields":{"sensor":true}}
+                ]}
+            ]}}]
+    });
+    fs::write(&manifest, serde_json::to_vec(&source)?)?;
+    let (document, session) = Document::load(&manifest)?;
+    let mut editor = Box::new(Editor::from_session(session, root, None));
+    editor.document = Some(document);
+    Ok(editor)
+}
+
+fn install_goal_test_font(root: &Path) -> Result<()> {
+    let font = "assets/texture/shaped-ui-font.zasset";
+    fs::create_dir_all(root.join("assets/texture"))?;
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/showcase")
+            .join(font),
+        root.join(font),
+    )?;
+    Ok(())
+}
+
+fn drive_toward_goal(project: &Project, key: Key) -> Result<SceneRenderer> {
+    let mut player = SceneRenderer::new(project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    router.event(Event::Button {
+        device: Device {
+            kind: DeviceKind::Keyboard,
+            id: 1,
+        },
+        control: Control::Keyboard(key),
+        pressed: true,
+        modifiers: Modifiers::default(),
+    })?;
+    for tick in 0..90 {
+        player.apply_action_input(&router.next_tick())?;
+        advance_replay_tick(&mut player, tick)?;
+    }
+    Ok(player)
 }

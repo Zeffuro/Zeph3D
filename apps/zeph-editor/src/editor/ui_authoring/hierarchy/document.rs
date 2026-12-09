@@ -1,3 +1,5 @@
+use std::{borrow::Cow, fmt::Write as _};
+
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_render::{RuntimeUiMode, Scene};
@@ -9,6 +11,7 @@ use crate::editor::{
         hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, hierarchy_row_menu,
         selectable_hierarchy_row,
     },
+    scene_browser::{scene_caption, scene_title_collides},
     ui_authoring::{
         PanelAction, attachment, inspector::layer_label, navigation::Destination,
         panel::WidgetCreation,
@@ -136,7 +139,12 @@ impl<'a> Tree<'a> {
 }
 
 impl<'a> Widgets<'a> {
-    pub(super) fn rebuild_document(&mut self, ui: &egui::Ui, filter: &str) {
+    pub(super) fn rebuild_document(
+        &mut self,
+        ui: &egui::Ui,
+        filter: &str,
+        search: &mut SearchBuffer,
+    ) {
         let base = self.disclosure;
         let document = RowKind::Document;
         let document_matches = filter.is_empty()
@@ -167,6 +175,7 @@ impl<'a> Widgets<'a> {
                     2,
                     if page_matches { "" } else { filter },
                     &|node| collapsed(ui, RowKind::Widget(node).id(base), false),
+                    search,
                 );
             }
             if !page_matches && self.rows.len() == start + 1 {
@@ -244,20 +253,29 @@ impl<'a> Widgets<'a> {
         let tree = self.document_tree.as_ref()?;
         let kind = row.kind;
         let id = kind.id(self.disclosure);
-        let text;
-        let (label, paint): (&str, fn(&egui::Ui, egui::Pos2)) = match kind {
-            RowKind::Document => ("UI Document", icons::document),
-            RowKind::Page(page) => {
-                text = layer_label(page);
-                (text.as_str(), icons::page)
-            }
-            RowKind::References => {
-                text = tree.reference_label();
-                (text.as_str(), icons::references)
-            }
-            RowKind::Scene(scene) => (scene.title.as_str(), icons::reference),
-            RowKind::Widget(_) => unreachable!(),
-        };
+        let text: Cow<'_, str>;
+        let (label, compact_label, paint): (&str, Option<&str>, fn(&egui::Ui, egui::Pos2)) =
+            match kind {
+                RowKind::Document => ("UI Document", Some("UI"), icons::document),
+                RowKind::Page(page) => {
+                    text = Cow::Owned(layer_label(page));
+                    (text.as_ref(), None, icons::page)
+                }
+                RowKind::References => {
+                    text = Cow::Owned(tree.reference_label());
+                    (text.as_ref(), None, icons::references)
+                }
+                RowKind::Scene(scene) => {
+                    let disambiguate = scene_title_collides(scene, &self.creation.project.scenes);
+                    text = scene_caption(scene, disambiguate);
+                    (
+                        text.as_ref(),
+                        disambiguate.then_some(scene.id.as_str()),
+                        icons::reference,
+                    )
+                }
+                RowKind::Widget(_) => unreachable!(),
+            };
         let selected = self
             .active_index()
             .is_some_and(|index| self.rows[index].kind.id(self.disclosure) == id);
@@ -298,7 +316,7 @@ impl<'a> Widgets<'a> {
                                 ui,
                                 height,
                                 label,
-                                is_document.then_some("UI"),
+                                compact_label,
                                 selected,
                                 egui::Sense::click(),
                                 paint,
@@ -342,6 +360,8 @@ impl<'a> Widgets<'a> {
                     };
                     let context = popup.show(|ui| tree.actions(ui, keyboard));
                     action = action.or_else(|| context.and_then(|menu| menu.inner));
+                } else {
+                    response.clone().on_hover_text(label);
                 }
                 action.or_else(|| {
                     response
@@ -353,6 +373,30 @@ impl<'a> Widgets<'a> {
             .inner
         })
         .inner
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SearchBuffer(String);
+
+impl SearchBuffer {
+    pub(super) fn contains(&mut self, value: &str, filter: &str) -> bool {
+        if !value.is_ascii() {
+            return value.to_lowercase().contains(filter);
+        }
+        self.0.clear();
+        self.0.push_str(value);
+        self.0.make_ascii_lowercase();
+        self.0.contains(filter)
+    }
+
+    pub(super) fn contains_id(&mut self, id: zeph_ui::WidgetId, filter: &str) -> bool {
+        if !filter.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        self.0.clear();
+        write!(&mut self.0, "{id}").expect("writing to a String cannot fail");
+        self.0.contains(filter)
     }
 }
 

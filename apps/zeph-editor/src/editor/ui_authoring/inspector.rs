@@ -366,10 +366,17 @@ pub(super) fn linked_widget(
     };
     sections.show(
         ui,
-        "Local overrides",
+        "Instance overrides",
         true,
         &[
-            "text", "header", "layout", "size", "offset", "width", "height",
+            "local overrides",
+            "text",
+            "header",
+            "layout",
+            "size",
+            "offset",
+            "width",
+            "height",
         ],
         |ui| {
             caption(ui, node, inputs);

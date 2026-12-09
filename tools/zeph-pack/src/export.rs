@@ -25,6 +25,7 @@ mod executable;
 mod font_notices;
 mod native_runner;
 mod nvidia;
+mod output_directory;
 mod receipt;
 mod replacement;
 mod resume;
@@ -36,6 +37,8 @@ pub use native_runner::{
     NativeReceipt, NativeReview, NativeRunnerInfo, ReceiptTimestamp, check_native,
 };
 pub use nvidia::{NvidiaExport, NvidiaReceipt};
+pub use output_directory::existing_output_directory;
+use output_directory::is_link;
 pub use receipt::{ContentFile, Delivery, Evidence, Target, Validation};
 use replacement::ExistingPackage;
 
@@ -188,14 +191,20 @@ pub fn execute_delivery(
     {
         return resume::verify_existing(req, nvidia, delivery, output, verify, on_progress);
     }
-    build_delivery(req, nvidia, delivery, false, on_progress)
+    build_delivery(req, nvidia, delivery, Preparation::Stage, on_progress)
+}
+
+#[derive(Clone, Copy)]
+enum Preparation {
+    Stage,
+    Resume { brand_player: bool },
 }
 
 fn build_delivery(
     req: Request<'_>,
     nvidia: NvidiaExport<'_>,
     delivery: Delivery<'_>,
-    fingerprint_branded_player: bool,
+    preparation: Preparation,
     mut on_progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<Receipt> {
     let started_at = SystemTime::now();
@@ -257,8 +266,10 @@ fn build_delivery(
     } else {
         scratch.path().join(delivery.target.directory())
     };
+    let fingerprint_only = matches!(preparation, Preparation::Resume { .. });
     let mut stage = Stage {
         root: &stage_root,
+        fingerprint_only,
         progress,
         report: &mut on_progress,
         buffer: vec![0; COPY_CHUNK],
@@ -266,7 +277,7 @@ fn build_delivery(
     };
     stage.phase(Phase::Stage)?;
     stage
-        .copy(
+        .add(
             Path::new(MANIFEST),
             standalone_manifest.as_deref().unwrap_or(req.manifest),
         )
@@ -278,7 +289,7 @@ fn build_delivery(
             .as_deref()
             .expect("icon has a project path");
         stage
-            .copy(Path::new(path), icon.png.as_slice())
+            .add(Path::new(path), icon.png.as_slice())
             .context("stage game icon")?;
     }
     let cooked_assets = CookedAssetDir::open(&project.join(ASSETS))?;
@@ -293,7 +304,7 @@ fn build_delivery(
         let source = zeph_render::project_shaders::read_source(&runtime_assets, id)?;
         let relative = Path::new(ASSETS).join(runtime_relative_path(id)?);
         zeph_render::project_shaders::validate_source(&relative, &source)?;
-        stage.copy(&relative, source.as_bytes())?;
+        stage.add(&relative, source.as_bytes())?;
     }
     for id in plan.runtime_ui_source_ids() {
         stage.poll()?;
@@ -315,7 +326,7 @@ fn build_delivery(
         .collect();
     export_audio(&runtime_assets, &mut stage, cues.into_iter(), true)?;
     let font_notices = export_assets(&cooked_assets, &mut stage, plan.cooked_asset_ids())?;
-    stage.copy(
+    stage.add(
         Path::new("Font Notices.txt"),
         font_notices.document().as_bytes(),
     )?;
@@ -324,7 +335,7 @@ fn build_delivery(
     let player_name = delivery.target.player_name();
     let staged_player = stage.root.join(player_name);
     let stage_player = output.is_some()
-        || (fingerprint_branded_player
+        || (matches!(preparation, Preparation::Resume { brand_player: true })
             && cfg!(windows)
             && delivery.target.local()
             && icon.is_some());
@@ -375,9 +386,9 @@ fn build_delivery(
     let nvidia = nvidia::stage(&mut stage, &plan, nvidia, abi_player)?;
 
     stage.phase(Phase::Validate)?;
-    Project::load(stage.root)
-        .and_then(|project| project.verify_script_property_assets())
-        .context("validate standalone project")?;
+    if !fingerprint_only {
+        validate_standalone(stage.root)?;
+    }
     stage.poll()?;
     if checked_player {
         stage.phase(Phase::Verify)?;
@@ -425,12 +436,17 @@ fn build_delivery(
         resumed: false,
     };
     let Some(output) = output else {
+        let prepared_bytes = if fingerprint_only {
+            evidence.content.iter().map(|file| file.bytes).sum()
+        } else {
+            stage.progress.staged_bytes
+        };
         return Ok(Receipt {
             output: None,
             player: None,
             previous_output: None,
             files: stage.progress.completed_files + usize::from(!stage_player),
-            bytes: stage.progress.staged_bytes + if stage_player { 0 } else { metadata.len() },
+            bytes: prepared_bytes + if stage_player { 0 } else { metadata.len() },
             checked_player: false,
             manifest_hash,
             evidence,
@@ -536,19 +552,20 @@ fn output_path(output: &Path, replace: bool) -> Result<PathBuf> {
         parent.display()
     );
     let output = parent.join(name);
+    if replace {
+        return existing_output_directory(&output)?
+            .with_context(|| format!("no existing package to replace at {}", output.display()));
+    }
     match fs::symlink_metadata(&output) {
-        Ok(_) if replace => Ok(output),
         Ok(_) => bail!("output {} already exists", output.display()),
-        Err(error) if error.kind() == ErrorKind::NotFound && !replace => Ok(output),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            bail!("no existing package to replace at {}", output.display())
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(output),
         Err(error) => Err(error).with_context(|| format!("inspect {}", output.display())),
     }
 }
 
 struct Stage<'a> {
     root: &'a Path,
+    fingerprint_only: bool,
     progress: Progress,
     report: &'a mut dyn FnMut(Progress) -> Result<()>,
     buffer: Vec<u8>,
@@ -565,10 +582,22 @@ impl Stage<'_> {
         (self.report)(self.progress)
     }
 
-    fn copy(&mut self, relative: &Path, mut source: impl Read) -> Result<u64> {
-        let destination = self.root.join(relative);
-        fs::create_dir_all(destination.parent().expect("package path has a parent"))?;
-        let mut output = File::create_new(&destination)?;
+    fn add(&mut self, relative: &Path, source: impl Read) -> Result<u64> {
+        self.transfer(relative, source, !self.fingerprint_only)
+    }
+
+    fn copy(&mut self, relative: &Path, source: impl Read) -> Result<u64> {
+        self.transfer(relative, source, true)
+    }
+
+    fn transfer(&mut self, relative: &Path, mut source: impl Read, write: bool) -> Result<u64> {
+        let mut output = if write {
+            let destination = self.root.join(relative);
+            fs::create_dir_all(destination.parent().expect("package path has a parent"))?;
+            Some(File::create_new(&destination)?)
+        } else {
+            None
+        };
         let mut copied = 0;
         let mut hash = blake3::Hasher::new();
         loop {
@@ -579,10 +608,12 @@ impl Stage<'_> {
             if count == 0 {
                 break;
             }
-            output.write_all(&self.buffer[..count])?;
+            if let Some(output) = &mut output {
+                output.write_all(&self.buffer[..count])?;
+                self.progress.staged_bytes += count as u64;
+            }
             hash.update(&self.buffer[..count]);
             copied += count as u64;
-            self.progress.staged_bytes += count as u64;
             self.poll()?;
         }
         self.progress.completed_files += 1;
@@ -598,6 +629,12 @@ impl Stage<'_> {
         self.poll()?;
         Ok(copied)
     }
+}
+
+fn validate_standalone(root: &Path) -> Result<()> {
+    Project::load(root)
+        .and_then(|project| project.verify_script_property_assets())
+        .context("validate standalone project")
 }
 
 fn project_file(root: &Path, relative: &Path) -> Result<PathBuf> {
@@ -677,7 +714,7 @@ fn export_assets<'a>(
         }
 
         stage
-            .copy(&relative, data.as_slice())
+            .add(&relative, data.as_slice())
             .with_context(|| format!("stage asset {id}"))?;
         exported.insert(id, asset.hash);
         pending.extend(
@@ -741,7 +778,7 @@ fn export_audio<'a>(
         }
         .with_context(|| format!("validate audio asset {id}"))?;
         let copied = stage
-            .copy(&relative, wave.take(size))
+            .add(&relative, wave.take(size))
             .with_context(|| format!("stage audio asset {id}"))?;
         ensure!(
             copied == size,
@@ -761,7 +798,7 @@ fn export_scripts<'a>(
         let relative = Path::new(ASSETS).join(runtime_relative_path(id)?);
         let source = assets.load_script(id)?;
         stage
-            .copy(&relative, source.as_bytes())
+            .add(&relative, source.as_bytes())
             .with_context(|| format!("stage script asset {id}"))?;
     }
     Ok(())
@@ -777,7 +814,7 @@ fn export_plugins<'a>(
         let relative = Path::new(ASSETS).join(runtime_relative_path(id)?);
         let source = assets.load_wasm_plugin(id)?;
         stage
-            .copy(&relative, source.as_slice())
+            .add(&relative, source.as_slice())
             .with_context(|| format!("stage Wasm plugin asset {id}"))?;
     }
     Ok(())

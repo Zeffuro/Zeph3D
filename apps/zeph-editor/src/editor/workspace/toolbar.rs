@@ -220,6 +220,7 @@ mod tests {
         let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
         let (document, session) = Document::load(&project)?;
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let mut app = EditorApp::new(
             &ctx,
             None,
@@ -234,11 +235,11 @@ mod tests {
             app.editor.session.inspect().default_scene
         );
         let tabs = app.editor.open_scene_tabs().to_vec();
-        let draw = |app: &mut EditorApp, events| {
+        let draw = |app: &mut EditorApp, width, events| {
             ctx.run_ui(
                 egui::RawInput {
                     focused: true,
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 420.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 420.0))),
                     events,
                     ..Default::default()
                 },
@@ -247,7 +248,7 @@ mod tests {
                 },
             )
         };
-        let output = draw(&mut app, Vec::new());
+        let output = draw(&mut app, 1100.0, Vec::new());
         let play = output
             .shapes
             .iter()
@@ -265,8 +266,12 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let start = |app: &mut EditorApp| {
-            draw(app, vec![egui::Event::PointerMoved(play), pointer(true)]);
-            let clicked = draw(app, vec![pointer(false)]);
+            draw(
+                app,
+                1100.0,
+                vec![egui::Event::PointerMoved(play), pointer(true)],
+            );
+            let clicked = draw(app, 1100.0, vec![pointer(false)]);
             assert!(clicked.platform_output.events.iter().any(|event| matches!(
                 event,
                 egui::output::OutputEvent::Clicked(info)
@@ -274,7 +279,7 @@ mod tests {
             )));
         };
         let shows = |app: &mut EditorApp, label| {
-            draw(app, Vec::new()).shapes.iter().any(|clipped| {
+            draw(app, 1100.0, Vec::new()).shapes.iter().any(|clipped| {
                 matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == label)
             })
         };
@@ -294,8 +299,35 @@ mod tests {
 
         app.editor.invoke_action(PLAY_STOP, None)?;
         assert!(!shows(&mut app, "Playing: Display and Graphics Exhibit"));
+        app.editor.apply_edit(EditCommand::SetSceneTitle {
+            scene: "player-settings".into(),
+            title: "Signal Workshop".into(),
+        })?;
         start(&mut app);
         assert!(shows(&mut app, "Playing: Signal Workshop"));
+        app.editor
+            .runtime_ui_command(zeph_ui::menu::Command::Activate)?;
+        for width in [410.0, 640.0, 1100.0] {
+            let output = draw(&mut app, width, Vec::new());
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 420.0));
+            let accessibility = output.platform_output.accesskit_update.unwrap();
+            for label in [
+                "Editing: Signal Workshop (title-screen)",
+                "Playing: Signal Workshop (player-settings)",
+            ] {
+                assert!(output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text)
+                        if text.galley.text() == label && !text.galley.elided
+                        && clipped.clip_rect.intersect(screen).contains_rect(text.visual_bounding_rect()))
+                }), "Toolbar label should fit at {width} points: {label}");
+                assert!(
+                    accessibility.nodes.iter().any(|(_, node)| {
+                        node.role() == egui::accesskit::Role::Label && node.value() == Some(label)
+                    }),
+                    "Toolbar label should be accessible at {width} points: {label}"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -35,6 +35,11 @@ impl EntityWasmModule {
             .map_err(|error| anyhow!("create Wasm plugin engine: {error:#}"))?;
         Ok(Self(engine.compile(bytes)?))
     }
+
+    /// Bytes in the compiled image before any guest instances are created.
+    pub fn compiled_image_bytes(&self) -> usize {
+        self.0.compiled_image_bytes()
+    }
 }
 
 pub struct SpawnedWasmRecipe {

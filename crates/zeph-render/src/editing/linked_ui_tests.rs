@@ -93,6 +93,20 @@ fn linked_component_propagates_to_two_documents_and_preserves_overrides_through_
     );
     assert!(
         session
+            .project()
+            .linked_ui_widget(&first, 2)
+            .unwrap()
+            .overridden
+    );
+    assert!(
+        !session
+            .project()
+            .linked_ui_widget(&second, 3)
+            .unwrap()
+            .overridden
+    );
+    assert!(
+        session
             .execute_for_scene(text(&source, 51, "New source"), "second")?
             .runtime_ui
     );
@@ -144,11 +158,32 @@ fn linked_component_propagates_to_two_documents_and_preserves_overrides_through_
     ))?;
     assert_eq!(node(&session, &first, 2).text, "New source");
     assert!(
+        !session
+            .project()
+            .linked_ui_widget(&first, 2)
+            .unwrap()
+            .overridden
+    );
+    assert!(
+        session
+            .project()
+            .linked_ui_widget(&first, 1)
+            .unwrap()
+            .overridden
+    );
+    assert!(
         session
             .execute_for_scene(EditCommand::Undo {}, "first")?
             .runtime_ui
     );
     assert_eq!(node(&session, &first, 2).text, "Local");
+    assert!(
+        session
+            .project()
+            .linked_ui_widget(&first, 2)
+            .unwrap()
+            .overridden
+    );
     session.execute(EditCommand::Redo {})?;
     let saved = session.manifest_json()?;
     let mut reopened = EditSession::read_manifest(saved.as_slice())?;

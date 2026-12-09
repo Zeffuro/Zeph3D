@@ -10,9 +10,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    ASSETS, ContentFile, Delivery, MANIFEST, Mode, NvidiaExport, PACKAGE_RECEIPT, Progress,
-    Receipt, Request, Validation, build_delivery, file_hash, native_runner, output_path,
-    project_file, receipt::SavedRecord,
+    ASSETS, ContentFile, Delivery, MANIFEST, Mode, NvidiaExport, PACKAGE_RECEIPT, Preparation,
+    Progress, Receipt, Request, Validation, build_delivery, file_hash, is_link, native_runner,
+    output_path, project_file, receipt::SavedRecord, validate_standalone,
 };
 
 pub(super) fn verify_existing(
@@ -21,13 +21,9 @@ pub(super) fn verify_existing(
     delivery: Delivery<'_>,
     output: &Path,
     verify: bool,
-    on_progress: impl FnMut(Progress) -> Result<()>,
+    mut on_progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<Receipt> {
     let output = output_path(output, true)?;
-    ensure!(
-        output.is_dir() && output.canonicalize()? == output,
-        "Resume requires an ordinary package directory"
-    );
     let receipt = assembly_bytes(&output)?;
     let saved: SavedRecord =
         serde_json::from_slice(&receipt).context("Read the prior export receipt")?;
@@ -35,6 +31,7 @@ pub(super) fn verify_existing(
     let profile = delivery
         .profile
         .unwrap_or(if verify { "checked" } else { "standalone" });
+    let mut last_progress = None;
     let fresh = build_delivery(
         Request {
             mode: Mode::Preflight,
@@ -46,8 +43,13 @@ pub(super) fn verify_existing(
             resume: false,
             ..delivery
         },
-        saved.evidence.validation != Validation::RequiresNativeRunner,
-        on_progress,
+        Preparation::Resume {
+            brand_player: saved.evidence.validation != Validation::RequiresNativeRunner,
+        },
+        |progress| {
+            last_progress = Some(progress);
+            on_progress(progress)
+        },
     )?;
     let mut evidence = saved.evidence;
     let player_entry = evidence
@@ -90,14 +92,24 @@ pub(super) fn verify_existing(
             && (!verify || evidence.validation == Validation::NativePlayerCheck),
         "The existing package was made from different inputs, profile or validation"
     );
+    let manifest = evidence
+        .content
+        .iter()
+        .find(|entry| entry.path == MANIFEST)
+        .context("The package manifest is missing from the export receipt")?;
+    let relative = Path::new(MANIFEST);
+    verify_file(
+        manifest,
+        relative,
+        File::open(project_file(&output, relative)?)?,
+    )?;
+    verify_paths(&output, &mut expected_paths(&evidence.content)?)?;
+    validate_standalone(&output)?;
+    on_progress(last_progress.expect("delivery reported progress"))?;
+    let files = evidence.content.len();
+    let mut bytes = 0u64;
     visit_package(&output, &evidence.content, |entry, relative, file| {
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.len() == entry.bytes
-                && file_hash(file.take(entry.bytes.saturating_add(1)))? == entry.blake3,
-            "Packaged file {} changed since export",
-            relative.display()
-        );
+        let metadata = verify_file(entry, relative, file)?;
         #[cfg(unix)]
         if entry.path == player_name && delivery.target.local() {
             ensure!(
@@ -106,8 +118,19 @@ pub(super) fn verify_existing(
                 relative.display()
             );
         }
+        bytes = bytes
+            .checked_add(metadata.len())
+            .context("Package byte total is too large")?;
         Ok(())
     })?;
+    ensure!(
+        files == saved.files && bytes == saved.bytes,
+        "The assembly receipt disagrees about its package totals"
+    );
+    ensure!(
+        assembly_bytes(&output)? == receipt,
+        "The assembly receipt changed during resume"
+    );
     let player = output.join(player_name);
     let native_runner = (evidence.validation == Validation::RequiresNativeRunner).then(|| {
         Box::new(native_runner::returned_check(
@@ -122,14 +145,25 @@ pub(super) fn verify_existing(
         output: Some(output),
         player: Some(player),
         previous_output: None,
-        files: saved.files,
-        bytes: saved.bytes,
+        files,
+        bytes,
         checked_player: evidence.validation == Validation::NativePlayerCheck,
         manifest_hash: saved.manifest_hash,
         evidence,
         native_runner,
         nvidia: fresh.nvidia,
     })
+}
+
+fn verify_file(entry: &ContentFile, relative: &Path, file: File) -> Result<fs::Metadata> {
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.len() == entry.bytes
+            && file_hash(file.take(entry.bytes.saturating_add(1)))? == entry.blake3,
+        "Packaged file {} changed since export",
+        relative.display()
+    );
+    Ok(metadata)
 }
 
 pub(super) fn assembly_bytes(root: &Path) -> Result<Vec<u8>> {
@@ -142,6 +176,15 @@ pub(super) fn visit_package(
     content: &[ContentFile],
     mut visit: impl FnMut(&ContentFile, &Path, File) -> Result<()>,
 ) -> Result<()> {
+    let mut expected = expected_paths(content)?;
+    for entry in content {
+        let relative = Path::new(&entry.path);
+        visit(entry, relative, File::open(project_file(root, relative)?)?)?;
+    }
+    verify_paths(root, &mut expected)
+}
+
+fn expected_paths(content: &[ContentFile]) -> Result<BTreeSet<PathBuf>> {
     let mut expected = BTreeSet::from([PathBuf::from(PACKAGE_RECEIPT)]);
     for entry in content {
         let relative = Path::new(&entry.path);
@@ -154,13 +197,12 @@ pub(super) fn visit_package(
                 && expected.insert(relative.to_path_buf()),
             "Invalid or repeated path in export receipt"
         );
-        visit(entry, relative, File::open(project_file(root, relative)?)?)?;
     }
     ensure!(
         expected.contains(Path::new(MANIFEST)),
         "The package manifest is missing from the export receipt"
     );
-    verify_paths(root, &mut expected)
+    Ok(expected)
 }
 
 fn verify_paths(root: &Path, expected: &mut BTreeSet<PathBuf>) -> Result<()> {
@@ -175,8 +217,13 @@ fn verify_paths(root: &Path, expected: &mut BTreeSet<PathBuf>) -> Result<()> {
             let entry = entry?;
             let path = entry.path();
             let relative = path.strip_prefix(root)?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
+            let metadata = entry.metadata()?;
+            ensure!(
+                !is_link(&metadata),
+                "Unexpected package entry {}",
+                relative.display()
+            );
+            if metadata.is_dir() {
                 ensure!(
                     relative == Path::new(ASSETS)
                         || expected.iter().any(|file| file.starts_with(relative)),
@@ -186,7 +233,7 @@ fn verify_paths(root: &Path, expected: &mut BTreeSet<PathBuf>) -> Result<()> {
                 pending.push(path);
             } else {
                 ensure!(
-                    kind.is_file() && expected.remove(relative),
+                    metadata.is_file() && expected.remove(relative),
                     "Unexpected package entry {}",
                     relative.display()
                 );

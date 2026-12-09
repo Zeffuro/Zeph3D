@@ -8,7 +8,7 @@ use zeph_asset::{
 
 use super::super::{Changes, Index, JobProgress, scan, source};
 use super::DependencyState;
-use crate::editor::assets::runtime_ui_font::ATLAS;
+use crate::editor::assets::starter_font_atlas;
 
 #[test]
 fn dependency_rows_explain_managed_inputs_and_resolved_targets() -> Result<()> {
@@ -174,11 +174,11 @@ fn dependency_rows_keep_legacy_roles_when_primary_is_missing() -> Result<()> {
 fn bundled_atlas_ignores_legacy_source_guessing_and_preserves_managed_diagnostics() -> Result<()> {
     let project = tempdir()?;
     let root = project.path();
-    let atlas = Asset::decode(ATLAS)?;
+    let atlas = Asset::decode(starter_font_atlas())?;
     let canonical = "assets/texture/shaped-ui-font.zasset";
     let moved = "assets/interface/font.zasset";
     let project_source = "source/shaped-ui-font.png";
-    put(root, canonical, ATLAS)?;
+    put(root, canonical, starter_font_atlas())?;
     let read = || {
         scan(
             root,
@@ -245,7 +245,7 @@ fn cooked_font_metadata_survives_missing_import_source_but_ignores_corrupt_conta
     let source_path = "source/fixture.ttf";
     let face = include_bytes!("../../../../../fonts/AtkinsonHyperlegible-Regular.ttf");
     let dependency = source_dep(source::path_id(Path::new(source_path))?, face);
-    let atlas = Asset::decode(ATLAS)?;
+    let atlas = Asset::decode(starter_font_atlas())?;
     let id = AssetId::parse("font/fixture")?;
     let mut cooked = FontAsset::encode(&id, &[dependency], face, atlas.payload)?;
     put(root, path, &cooked)?;

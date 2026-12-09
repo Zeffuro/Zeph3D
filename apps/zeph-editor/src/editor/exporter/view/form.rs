@@ -64,28 +64,14 @@ impl Exporter {
             });
             let local = form.preset.target.package_target().local();
             ui.collapsing(format!("{} options", form.preset.target.label()), |ui| {
-                property_row(ui, "Player executable", |ui, row| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.preset.player)
-                            .hint_text("Player beside the editor")
-                            .desired_width(ui.available_width()),
-                    )
-                    .labelled_by(row)
-                    .on_hover_text("Use an absolute path or a path relative to the project.");
-                });
-                if !local || form.preset.player_blake3.is_some() {
-                    let mut hash = form.preset.player_blake3.clone().unwrap_or_default();
-                    property_row(ui, "Player BLAKE3", |ui, row| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut hash)
-                                .desired_width(ui.available_width()),
-                        )
-                        .labelled_by(row)
-                        .on_hover_text("Expected hash from the player build or artifact receipt.");
-                    });
-                    form.preset.player_blake3 =
-                        (!hash.trim().is_empty()).then(|| hash.trim().to_owned());
-                }
+                let show_hash = !local || form.preset.player_blake3.is_some();
+                player_artifact_fields(
+                    ui,
+                    form.preset.target,
+                    &mut form.preset.player,
+                    &mut form.preset.player_blake3,
+                    show_hash,
+                );
                 ui.add_enabled_ui(local, |ui| {
                     property_row(ui, "NVIDIA runtime", |ui, row| {
                         egui::ComboBox::from_id_salt("export-nvidia")
@@ -345,20 +331,54 @@ fn additional_targets(ui: &mut egui::Ui, preset: &mut Preset) {
     });
     for plan in &mut preset.additional_targets {
         ui.collapsing(format!("{} options", plan.target.label()), |ui| {
-            property_row(ui, "Player executable", |ui, row| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut plan.player)
-                        .desired_width(ui.available_width()),
-                )
-                .labelled_by(row);
-            });
-            let mut hash = plan.player_blake3.clone().unwrap_or_default();
-            property_row(ui, "Player BLAKE3", |ui, row| {
-                ui.add(egui::TextEdit::singleline(&mut hash).desired_width(ui.available_width()))
-                    .labelled_by(row);
-            });
-            plan.player_blake3 = (!hash.trim().is_empty()).then(|| hash.trim().to_owned());
+            player_artifact_fields(
+                ui,
+                plan.target,
+                &mut plan.player,
+                &mut plan.player_blake3,
+                true,
+            );
         });
+    }
+}
+
+fn player_artifact_fields(
+    ui: &mut egui::Ui,
+    target: Target,
+    player: &mut String,
+    player_blake3: &mut Option<String>,
+    show_hash: bool,
+) {
+    let target_name = target.label();
+    property_row(ui, "Player executable", |ui, row| {
+        let mut field = egui::TextEdit::singleline(player).desired_width(ui.available_width());
+        if target.package_target().local() {
+            field = field.hint_text("Player beside the editor");
+        }
+        let response = ui.add(field).labelled_by(row);
+        accessible_text_edit(
+            response,
+            &format!("{target_name} player executable"),
+            player,
+            usize::MAX,
+        )
+        .on_hover_text("Use an absolute path or a path relative to the project.");
+    });
+    if show_hash {
+        let mut hash = player_blake3.clone().unwrap_or_default();
+        property_row(ui, "Player BLAKE3", |ui, row| {
+            let response = ui
+                .add(egui::TextEdit::singleline(&mut hash).desired_width(ui.available_width()))
+                .labelled_by(row);
+            accessible_text_edit(
+                response,
+                &format!("{target_name} player BLAKE3"),
+                &mut hash,
+                usize::MAX,
+            )
+            .on_hover_text("Expected hash from the player build or artifact receipt.");
+        });
+        *player_blake3 = (!hash.trim().is_empty()).then(|| hash.trim().to_owned());
     }
 }
 
@@ -519,6 +539,108 @@ mod tests {
         };
         assert_eq!(name, "Delivery");
         assert_eq!(preset.output, "packages/main");
+    }
+
+    #[test]
+    fn export_profile_accepts_target_specific_accessible_artifact_edits() {
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        context.global_style_mut(|style| style.animation_time = 0.0);
+        let mut exporter = Exporter::default();
+        exporter.form.preset.target = Target::Linux;
+        exporter.form.preset.player_blake3 = Some("old".into());
+        exporter
+            .form
+            .preset
+            .additional_targets
+            .push(TargetArtifact {
+                target: Target::Macos,
+                player: String::new(),
+                player_blake3: None,
+                nvidia: ExportPolicy::Omit,
+            });
+        let mut draw = |events| {
+            let mut action = None;
+            let output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 1000.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = exporter.show_form(ui, true, &BTreeMap::new(), false);
+                },
+            );
+            (
+                action,
+                output.platform_output.accesskit_update.unwrap().nodes,
+            )
+        };
+        let (_, initial) = draw(Vec::new());
+        let request = |target_node, action, data| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node,
+                data,
+            })
+        };
+        let open = ["Linux options", "macOS options"]
+            .into_iter()
+            .map(|label| {
+                let (id, _) = initial
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap_or_else(|| panic!("missing target options {label}"));
+                request(*id, AccessAction::Click, None)
+            })
+            .collect();
+        let (_, opened) = draw(open);
+        let replace = [
+            ("Linux player executable", "players/linux"),
+            ("Linux player BLAKE3", "  linux-hash  "),
+            ("macOS player executable", "players/macos"),
+            ("macOS player BLAKE3", "macos-hash"),
+            ("Profile name", "Delivery"),
+        ]
+        .into_iter()
+        .map(|(label, value)| {
+            let (id, _) = initial
+                .iter()
+                .chain(&opened)
+                .find(|(_, node)| {
+                    node.role() == Role::TextInput
+                        && node.label() == Some(label)
+                        && node.supports_action(AccessAction::SetValue)
+                })
+                .unwrap_or_else(|| panic!("missing SetValue input {label}"));
+            request(
+                *id,
+                AccessAction::SetValue,
+                Some(ActionData::Value(value.into())),
+            )
+        })
+        .collect();
+        let (_, edited) = draw(replace);
+        let (save, _) = edited
+            .iter()
+            .find(|(_, node)| node.label() == Some("Save profile") && !node.is_disabled())
+            .expect("enabled Save profile");
+        let (action, _) = draw(vec![request(*save, AccessAction::Click, None)]);
+        let Some(Action::EditPreset(PresetEdit::Save { name, preset })) = action else {
+            panic!("expected profile save action");
+        };
+        assert_eq!(name, "Delivery");
+        assert_eq!(preset.player, "players/linux");
+        assert_eq!(preset.player_blake3.as_deref(), Some("linux-hash"));
+        assert_eq!(preset.additional_targets[0].player, "players/macos");
+        assert_eq!(
+            preset.additional_targets[0].player_blake3.as_deref(),
+            Some("macos-hash")
+        );
     }
 
     #[test]

@@ -23,7 +23,8 @@ use crate::editor::{
     character::model_facing,
     script_properties_ui::{self, Reference},
     workbench_inspector::{
-        PropertyAction, PropertyRowOptions, PropertyRowOrigin, property_row_with,
+        PropertyAction, PropertyRowOptions, PropertyRowOrigin, property_number_text,
+        property_row_with,
     },
 };
 
@@ -86,7 +87,9 @@ impl ComponentControls<'_> {
 struct NumberSettings {
     range: RangeInclusive<f32>,
     units: &'static str,
-    label: Option<egui::Id>,
+    label: egui::Id,
+    help: Option<&'static str>,
+    origin: Option<PropertyRowOrigin>,
     integer: bool,
 }
 
@@ -182,7 +185,7 @@ impl ComponentInspector {
             (LUAU_SCRIPT_ID, &mut self.luau_properties),
             (WASM_SCRIPT_ID, &mut self.rust_properties),
         ] {
-            let source = script::source(selection, component);
+            let source = script::declared_source(selection, component).ok().flatten();
             let context = assets.script_details.as_ref().zip(assets.project_root);
             if let Some(((details, root), source)) = context.zip(source.as_ref()) {
                 inspector.refresh(root, source, details.assets);
@@ -214,13 +217,16 @@ impl ComponentInspector {
                     WASM_SCRIPT_ID => details.wasm_fault,
                     _ => None,
                 });
-            let script_properties_match = selection.entities.len() == 1
-                && self
-                    .script_properties(descriptor.id)
-                    .zip(selection.active.components.get(descriptor.id))
-                    .is_some_and(|(inspector, record)| {
-                        inspector.matches(record, |labels| matches_filter(filter, labels))
-                    });
+            let script_properties_match = self
+                .script_properties(descriptor.id)
+                .zip(selection.active.components.get(descriptor.id))
+                .is_some_and(|(inspector, record)| {
+                    inspector.matches(record, selection.entities.len() == 1, |labels| {
+                        matches_filter(filter, labels)
+                    })
+                })
+                || (is_script(descriptor.id)
+                    && matches_filter(filter, &[descriptor.label, "Script Properties"]));
             let sensor_events = physics_2d::matches_trigger_events(
                 selection,
                 descriptor.id,
@@ -399,6 +405,13 @@ impl ComponentInspector {
                     true,
                 )));
             }
+        }
+        if is_script(descriptor.id)
+            && (component.show_all
+                || matches_filter(filter, &[descriptor.label, "Script Properties"]))
+            && let Err(reason) = script::declared_source(selection, descriptor.id)
+        {
+            ui.weak(reason);
         }
         if partial {
             return None;
@@ -590,19 +603,21 @@ impl ComponentInspector {
             WASM_SCRIPT_ID => Some(&mut self.rust_properties),
             _ => None,
         };
-        if selection.entities.len() == 1
-            && let Some(inspector) = inspector
+        if let Some(inspector) = inspector
             && let Some(record) = selection.active.components.get(descriptor.id)
             && let Some((property, value)) = inspector.show(
                 ui,
-                record,
+                script_properties_ui::Records {
+                    active: record,
+                    selected: &component.records,
+                },
                 controls.idle(),
                 component.origin,
                 |labels| component.show_all || matches_filter(filter, labels),
-                |ui, reference, label| match reference {
+                |ui, reference, label, mixed| match reference {
                     Reference::Entity(active) => self
                         .references
-                        .script_entity(ui, selection, active, label)
+                        .script_entity(ui, selection, (active, mixed), label)
                         .map(ScriptValue::Entity),
                     Reference::Asset(kind, active) => self
                         .references
@@ -611,7 +626,7 @@ impl ComponentInspector {
                             controls.asset_browser?,
                             controls.project_root,
                             kind,
-                            active,
+                            (active, mixed),
                             label,
                         )
                         .map(ScriptValue::Asset),
@@ -621,7 +636,7 @@ impl ComponentInspector {
                             ui,
                             controls.project?.prefabs(),
                             controls.project_root,
-                            active,
+                            (active, mixed),
                             label,
                         )
                         .map(ScriptValue::Prefab),
@@ -705,6 +720,7 @@ impl ComponentInspector {
             && key != (CHARACTER_MOTOR_3D_ID, "box")
             && controls.idle()
             && toggle_conflict.is_none();
+        let help = zeph_render::components::field_description(descriptor.id, field.id);
         let value = |ui: &mut egui::Ui, row_label: egui::Response| {
             let label_id = row_label.id;
             match (field.kind, current) {
@@ -764,7 +780,9 @@ impl ComponentInspector {
                     let settings = NumberSettings {
                         range,
                         units,
-                        label: Some(label_id),
+                        label: label_id,
+                        help,
+                        origin: component.origin,
                         integer,
                     };
                     self.number(ui, key, current, mixed, settings, controls)
@@ -870,7 +888,6 @@ impl ComponentInspector {
                 _ => None,
             }
         };
-        let help = zeph_render::components::field_description(descriptor.id, field.id);
         let (edit, reset) = property_row_with(
             ui,
             field.label,
@@ -950,6 +967,8 @@ impl ComponentInspector {
             range,
             units,
             label,
+            help,
+            origin,
             integer,
         } = settings;
         let field = NumberField::Component(key.0, key.1);
@@ -972,7 +991,7 @@ impl ComponentInspector {
                 if show_mixed && value as f32 == current {
                     MIXED.to_owned()
                 } else {
-                    formatter.format(value, precision)
+                    property_number_text(&formatter, value, precision, Some(&numeric_range))
                 }
             })
             .custom_parser(|text| {
@@ -1005,9 +1024,25 @@ impl ComponentInspector {
         if integer {
             widget = widget.max_decimals(0);
         }
-        let mut response = ui.add_enabled(idle || editing.is_some(), widget);
-        if let Some(label) = label {
-            response = response.labelled_by(label);
+        let response = ui
+            .add_enabled(idle || editing.is_some(), widget)
+            .labelled_by(label);
+        if help.is_some() || !units.is_empty() || origin.is_some() {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                let unit_help = (!units.is_empty()).then(|| format!("Units: {units}."));
+                let origin_help = origin.map(|origin| origin.label_and_help().1);
+                let mut description = String::new();
+                for part in [help, unit_help.as_deref(), origin_help]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !description.is_empty() {
+                        description.push(' ');
+                    }
+                    description.push_str(part);
+                }
+                node.set_description(description);
+            });
         }
         let response = if show_mixed {
             response.on_hover_text(format!("Mixed values (active: {current})"))

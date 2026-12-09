@@ -283,6 +283,7 @@ fn hierarchy_2d_sensor_connection_edits_preserve_identity_and_undo() -> Result<(
                 value: GameplayValue::Toggle(true),
             },
             once: true,
+            character_2d_only: false,
         }],
     };
     let before = edit.manifest_json()?;
@@ -391,6 +392,7 @@ fn hierarchy_2d_sensor_connections_follow_a_reverted_collider_override() -> Resu
                 value: GameplayValue::Toggle(true),
             },
             once: true,
+            character_2d_only: false,
         }],
     })?;
     let saved = edit.manifest_json()?;

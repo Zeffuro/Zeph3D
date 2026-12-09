@@ -25,10 +25,8 @@ fn entity_wasm_runs_only_in_play_and_reopens_the_artifact_at_restart() -> Result
     let root = tempfile::tempdir()?;
     let artifact = root.path().join("assets/plugin/shuttle.wasm");
     fs::create_dir_all(artifact.parent().unwrap())?;
-    fs::write(
-        &artifact,
-        include_bytes!("../../../../projects/showcase/assets/plugin/shuttle.wasm"),
-    )?;
+    let original = include_bytes!("../../../../projects/showcase/assets/plugin/shuttle.wasm");
+    fs::write(&artifact, original)?;
     fs::write(root.path().join("project.json"), PROJECT)?;
     let project = Project::load(root.path())?;
     let sample = |renderer: &mut SceneRenderer| -> Result<_> {
@@ -46,14 +44,161 @@ fn entity_wasm_runs_only_in_play_and_reopens_the_artifact_at_restart() -> Result
         sample(&mut SceneRenderer::authored(&project, 0)?)?,
         [[0.0; 3]; 2]
     );
+    let expected = [[-1.8125, 0.375, -0.875], [0.0; 3]];
+    assert_eq!(sample(&mut SceneRenderer::new(&project, 0)?)?, expected);
+
+    let mut changed = original.to_vec();
+    let instruction = [0x43, 0, 0, 0xc0, 0x3e]; // f32.const 0.375 in shuttle.wat
+    let offsets: Vec<_> = changed
+        .windows(instruction.len())
+        .enumerate()
+        .filter_map(|(offset, bytes)| (bytes == instruction).then_some(offset))
+        .collect();
+    let &[offset] = offsets.as_slice() else {
+        anyhow::bail!("expected one Shuttle height instruction");
+    };
+    changed[offset + 1..offset + instruction.len()].copy_from_slice(&0.5_f32.to_le_bytes());
+    fs::write(&artifact, changed)?;
     assert_eq!(
         sample(&mut SceneRenderer::new(&project, 0)?)?,
-        [[-1.8125, 0.375, -0.875], [0.0; 3]]
+        [[-1.8125, 0.5, -0.875], [0.0; 3]]
     );
 
     fs::write(&artifact, b"\0asm\x01\0\0\0")?;
     let error = SceneRenderer::new(&project, 0).err().unwrap();
     assert!(format!("{error:#}").contains("find Wasm plugin ABI version"));
+    fs::remove_file(&artifact)?;
+    let error = SceneRenderer::new(&project, 0).err().unwrap();
+    assert!(format!("{error:#}").contains("plugin/shuttle"));
+    fs::write(&artifact, original)?;
+    assert_eq!(sample(&mut SceneRenderer::new(&project, 0)?)?, expected);
+    Ok(())
+}
+
+#[cfg(all(feature = "luau", feature = "wasm"))]
+#[test]
+fn placed_and_spawned_wasm_shuttles_update_on_fixed_steps() -> Result<()> {
+    use std::{fs, time::Duration};
+
+    use glam::Vec3;
+    use zeph_scene::Runtime;
+
+    use super::{EntitySkins, MeshSurfaces, ViewStyle, attach_runtime_components, spawn};
+
+    let root = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    fs::create_dir_all(assets.join("plugin"))?;
+    fs::create_dir_all(assets.join("script"))?;
+    fs::write(
+        assets.join("plugin/shuttle.wasm"),
+        include_bytes!("../../../../projects/showcase/assets/plugin/shuttle.wasm"),
+    )?;
+    fs::write(
+        assets.join("script/spawn.luau"),
+        r#"--!strict
+--@property {"name":"target","type":"prefab","default":null}
+return function(tick)
+    if tick == 1 then
+        assert(world.spawn(script.target, {x=-4,y=0,z=0}))
+        assert(world.spawn(script.target, {x=4,y=0,z=0}))
+    end
+    return {}
+end
+"#,
+    )?;
+    fs::write(
+        root.path().join("project.json"),
+        br#"{
+          "version":1,"title":"Wasm shuttle copies","default_scene":"lab",
+          "prefabs":{"shuttle":{"version":1,"entities":[
+            {"id":"base","name":"Base"},
+            {"id":"shuttle","name":"Shuttle","parent":"base","visual":{"type":"cube"},
+             "transform":{"translation":[0,1,0]},
+             "components":[{"type":"zeph/wasm-script","version":1,
+                            "fields":{"source":"plugin/shuttle"}}]}
+          ]}},
+          "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],
+            "geometry":{"type":"entities","entities":[
+              {"id":"placed","name":"Placed shuttle","visual":{"type":"cube"},
+               "components":[{"type":"zeph/wasm-script","version":1,
+                              "fields":{"source":"plugin/shuttle"}}]},
+              {"id":"spawner","name":"Spawner",
+               "components":[{"type":"zeph/luau-script","version":1,"fields":{"source":"script/spawn",
+                 "script_property/script/spawn/target":{"type":"prefab","value":"shuttle"}}}]}
+            ]}}]
+        }"#,
+    )?;
+    let project = Project::load(root.path())?;
+    let definition = &project.scenes[0];
+    let scene = definition.entities().unwrap();
+    let mut runtime = Runtime::default();
+    let mut surfaces = MeshSurfaces::default();
+    let mut skins = EntitySkins::new(false);
+    let ids = spawn(
+        &mut runtime,
+        &project,
+        scene,
+        &Default::default(),
+        &mut surfaces,
+        (ViewStyle::Standard, false),
+        &mut skins,
+    )?;
+    attach_runtime_components(
+        &mut runtime,
+        &project,
+        scene,
+        &ids,
+        definition,
+        &mut surfaces,
+        &mut skins,
+    )?;
+    let entity = |name| {
+        ids.iter()
+            .find_map(|(&entity, id)| (id == name).then_some(entity))
+            .unwrap()
+    };
+    let placed = entity("placed");
+    let position = |runtime: &Runtime, entity| runtime.fixed_rigid_transform(entity).unwrap().0;
+    let spawned = |runtime: &Runtime| {
+        let mut rows = Vec::new();
+        runtime.visit_spawned_hierarchy(|node| {
+            if node.name == "Shuttle" {
+                rows.push((node.instance, node.entity, position(runtime, node.entity)));
+            }
+        });
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    };
+    assert_eq!(runtime.advance_current_pose(Duration::ZERO)?.fixed_steps, 0);
+    assert_eq!(position(&runtime, placed), Vec3::ZERO);
+    assert!(spawned(&runtime).is_empty());
+
+    let tick = Duration::from_nanos(16_666_667);
+    assert_eq!(runtime.advance_current_pose(tick)?.fixed_steps, 1);
+    assert_eq!(
+        position(&runtime, placed),
+        Vec3::new(-1.8125, 0.375, -0.875)
+    );
+    let copies = spawned(&runtime);
+    assert_eq!(copies.len(), 2);
+    assert_ne!(copies[0].1, copies[1].1);
+    assert_eq!(copies[0].2, Vec3::new(-4.0, 1.0, 0.0));
+    assert_eq!(copies[1].2, Vec3::new(4.0, 1.0, 0.0));
+
+    for x in [-1.75, -1.6875] {
+        assert_eq!(runtime.advance_current_pose(tick)?.fixed_steps, 1);
+        let shuttle = Vec3::new(x, 0.375, -0.875);
+        assert_eq!(position(&runtime, placed), shuttle);
+        assert_eq!(
+            spawned(&runtime),
+            vec![
+                (copies[0].0, copies[0].1, shuttle - 4.0 * Vec3::X),
+                (copies[1].0, copies[1].1, shuttle + 4.0 * Vec3::X),
+            ]
+        );
+    }
+    assert_eq!(runtime.luau_fault(entity("spawner")), None);
+    assert_eq!(runtime.wasm_faults().next(), None);
     Ok(())
 }
 

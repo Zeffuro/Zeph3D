@@ -25,17 +25,7 @@ fn inspector_text(context: &egui::Context, editor: &mut Editor) -> Vec<String> {
 }
 
 fn painted_text(context: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
-    context
-        .run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(480.0, 360.0),
-                )),
-                ..Default::default()
-            },
-            draw,
-        )
+    panel_frame(context, Vec::new(), draw)
         .shapes
         .into_iter()
         .filter_map(|clipped| match clipped.shape {
@@ -43,6 +33,24 @@ fn painted_text(context: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> Vec
             _ => None,
         })
         .collect()
+}
+
+fn panel_frame(
+    context: &egui::Context,
+    events: Vec<egui::Event>,
+    draw: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    context.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 360.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        draw,
+    )
 }
 
 #[test]
@@ -147,14 +155,16 @@ fn play_hierarchy_shows_resolved_hud_caption_after_fixed_steps_and_scene_changes
 
 #[test]
 fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()> {
+    zeph_showcase_game::register()?;
     let scene = |id: &str, state: &str| {
         json!({"id": id, "title": id, "background": [0, 0, 0], "geometry": {
             "type": "entities", "entities": [
                 {"id": "shared", "name": state, "components": [{
                     "type": "zeph/behavior-state-machine", "version": 1,
                     "fields": {"initial": state, "states": [{"name": state}], "transitions": []}
-                }]},
-                {"id": "second", "name": "Second"}
+                }, {"type": "showcase/countdown", "version": 2}]},
+                {"id": "second", "name": "Second"},
+                {"id": "marker", "name": "Inspect marker"}
             ]
         }})
     };
@@ -162,6 +172,7 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
         "scenes": [scene("north", "Listening"), scene("south", "Reporting")]});
     let folder = tempfile::tempdir()?;
     let document = EditSession::read_manifest(serde_json::to_vec(&manifest)?.as_slice())?;
+    let original = document.manifest_json()?;
     let mut editor = Editor::from_session(document, folder.path(), None);
     assert!(editor.action_unavailable(FOLLOW_LIVE_SCENE).is_some());
     assert!(editor.action_unavailable(OPEN_LAST_PLAYED_SCENE).is_some());
@@ -170,6 +181,7 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
         entity: "second".into(),
         name: "Unsaved selection".into(),
     })?;
+    let dirty = editor.session.manifest_json()?;
     let location = |scene: &str, entity: &str| LogLocation {
         scene: scene.to_owned(),
         entity: entity.to_owned(),
@@ -213,21 +225,83 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
     assert!(authored.iter().any(|text| text == "Unsaved selection"));
     assert!(authored.iter().any(|text| text == "Authored"));
     assert!(!authored.iter().any(|text| text == "Reporting"));
+
+    let draw_hierarchy = |editor: &mut Editor, events| {
+        panel_frame(&ctx, events, |ui| {
+            editor.hierarchy(ui);
+        })
+    };
+    let point = draw_hierarchy(&mut editor, Vec::new())
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Inspect marker" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("authored hierarchy marker row");
+    let button = |pressed| egui::Event::PointerButton {
+        pos: point,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw_hierarchy(
+        &mut editor,
+        vec![egui::Event::PointerMoved(point), button(true)],
+    );
+    draw_hierarchy(&mut editor, vec![button(false)]);
+    let assert_authored_marker = |editor: &mut Editor| {
+        let authored = inspector_text(&ctx, editor);
+        assert!(authored.iter().any(|text| text == "Inspect marker"));
+        assert!(authored.iter().any(|text| text == "Authored"));
+        assert!(!authored.iter().any(|text| text == "Reporting"));
+        assert!(
+            painted_text(&ctx, |ui| editor.runtime_components_inspector(ui))
+                .iter()
+                .all(|text| text != "Runtime components")
+        );
+    };
+    assert_authored_marker(&mut editor);
+
     editor.invoke_action(FOLLOW_LIVE_SCENE, None)?;
     assert!(editor.following_live_scene());
     assert_eq!(editor.inspected_hierarchy().selected(), Some("shared"));
+    let live = inspector_text(&ctx, &mut editor);
+    assert!(live.iter().any(|text| text == "Reporting"));
+    assert!(live.iter().any(|text| text == "Live"));
+    let live_body = painted_text(&ctx, |ui| {
+        ui.add_enabled_ui(false, |ui| editor.inspector(ui));
+    });
+    assert!(
+        live_body.iter().any(|text| text == "Reporting"),
+        "{live_body:?}"
+    );
+    assert!(
+        painted_text(&ctx, |ui| editor.runtime_components_inspector(ui))
+            .iter()
+            .any(|text| text == "Runtime components")
+    );
+
+    editor.invoke_action(FOLLOW_LIVE_SCENE, None)?;
+    assert!(!editor.following_live_scene());
+    assert_authored_marker(&mut editor);
     editor.change_play(Command::Stop)?;
 
     assert_eq!(editor.selected, "north");
     assert_eq!(editor.entities.selected(), Some("second"));
+    assert!(editor.play.authored_observation.is_none());
     assert_eq!(editor.open_scene_tabs(), tabs);
     assert!(editor.session.is_dirty());
+    assert_eq!(editor.session.manifest_json()?, dirty);
     editor.invoke_action(OPEN_LAST_PLAYED_SCENE, None)?;
     assert_eq!(editor.selected, "south");
     assert!(editor.open_scene_tabs().iter().any(|id| id == "north"));
     assert!(editor.session.is_dirty());
     editor.invoke_action(UNDO, None)?;
     assert!(!editor.session.is_dirty());
+    assert_eq!(editor.session.manifest_json()?, original);
     Ok(())
 }
 

@@ -1,5 +1,7 @@
 use std::path::Path;
 
+mod numeric_focus;
+
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
 use zeph_render::components::{
     CIRCLE_COLLIDER_2D_ID, ColliderShape2d, PROJECTED_DECAL_ID, VISUAL_OFFSET_ID,

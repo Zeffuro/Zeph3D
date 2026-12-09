@@ -125,6 +125,7 @@ pub(super) fn attach_runtime_components(
                 let module = match plugins.entry(source) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert(wasm::Source::load(
+                        &_project.wasm_modules,
                         script_directory.as_ref().unwrap(),
                         source,
                     )?),
@@ -147,10 +148,11 @@ pub(super) fn attach_runtime_components(
     let instances = spawn_grants.enroll(
         runtime,
         _project,
-        _definition,
-        scene,
+        (_definition, scene),
         (_surfaces, _skins),
         &mut installed,
+        #[cfg(feature = "wasm")]
+        plugins,
     )?;
     #[cfg(not(any(feature = "luau", feature = "wasm")))]
     let instances = PrefabInstances::default();

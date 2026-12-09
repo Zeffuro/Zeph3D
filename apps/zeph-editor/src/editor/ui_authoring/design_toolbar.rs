@@ -2,16 +2,20 @@ use eframe::egui;
 use zeph_ui::Widget;
 
 use super::{
-    HierarchyReveal, document_for_scene, inspector::layer_label, navigation::Destination, pages,
+    HierarchyReveal, attached_document, inspector::layer_label, navigation::Destination, pages,
 };
-use crate::editor::{Editor, actions::TEST_UI};
+use crate::editor::{
+    Editor,
+    actions::TEST_UI,
+    scene_browser::{scene_caption, scene_title_collides},
+};
 
 impl Editor {
     pub(in crate::editor) fn ui_canvas_toolbar(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(mut settings) = self.runtime_ui_preview() else {
             return false;
         };
-        let Some((document_id, document)) = document_for_scene(&self.session, &self.selected)
+        let Some((scene, document_id, document)) = attached_document(&self.session, &self.selected)
         else {
             return false;
         };
@@ -26,12 +30,46 @@ impl Editor {
         let title = if super::attachment::document_is_shared(project, document_id, uses) {
             "Shared UI"
         } else {
-            "UI document"
+            "UI Document"
         };
-        let summary = format!("{title} ({document_id})");
-        ui.add(egui::Label::new(egui::RichText::new(&summary).weak()).truncate())
-            .on_hover_text(summary);
+        let disambiguate = scene_title_collides(scene, &project.scenes);
+        let caption = scene_caption(scene, disambiguate);
+        let scene_help = format!("Edit the UI attachment and startup page for {caption}");
+        let document_help =
+            format!("{title} ({document_id}). Edit document settings and see where it is used.");
+        let mut destination = None;
         ui.add_enabled_ui(self.scene_navigation_enabled(), |ui| {
+            let mut visible_caption = caption.as_ref();
+            if disambiguate {
+                let text_width = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+                let galley = egui::WidgetText::from(caption.as_ref()).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    text_width.max(0.0),
+                    egui::TextStyle::Button,
+                );
+                if galley.elided {
+                    visible_caption = &scene.id;
+                }
+            }
+            let scene_crumb = ui.add(egui::Button::new(visible_caption).small().truncate());
+            ui.ctx().accesskit_node_builder(scene_crumb.id, |node| {
+                node.set_label(caption.as_ref());
+                node.set_description(scene_help.as_str());
+            });
+            if scene_crumb.on_hover_text(&scene_help).clicked() {
+                destination = Some(Destination::Context);
+            }
+            ui.separator();
+            let document_crumb = ui.small_button(title);
+            ui.ctx().accesskit_node_builder(document_crumb.id, |node| {
+                node.set_label("UI Document");
+                node.set_description(document_help.as_str());
+            });
+            if document_crumb.on_hover_text(&document_help).clicked() {
+                destination = Some(Destination::Document);
+            }
+            ui.separator();
             egui::ComboBox::from_id_salt("canvas-page")
                 .selected_text(layer_label(settings.layer))
                 .show_ui(ui, |ui| {
@@ -114,14 +152,11 @@ impl Editor {
         {
             self.error = Some(format!("UI Canvas: {error:#}"));
         }
-        if ui
-            .button("UI Document")
-            .on_hover_text("Edit scaling and startup pages, and see where this UI is used")
-            .clicked()
+        if let Some(destination) = destination
             && self.finish_ui_widget_input(ui.ctx())
         {
-            if let Err(error) = self.navigate_ui_document(Destination::Document) {
-                self.error = Some(format!("UI Document: {error:#}"));
+            if let Err(error) = self.navigate_ui_document(destination) {
+                self.error = Some(format!("UI Canvas: {error:#}"));
             } else {
                 Self::request_ui_inspector(ui.ctx());
             }

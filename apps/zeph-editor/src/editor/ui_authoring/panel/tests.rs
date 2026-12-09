@@ -10,6 +10,7 @@ use crate::editor::{Document, Editor};
 
 mod button_appearance;
 mod image_drop;
+mod linked_scope;
 
 struct WidgetPanel {
     editor: Editor,

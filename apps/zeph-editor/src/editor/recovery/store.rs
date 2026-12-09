@@ -12,6 +12,7 @@ use zeph_render::editing::EditSession;
 
 use crate::editor::Document;
 
+pub(super) mod legacy;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +21,7 @@ pub(super) const MAX_STORAGE: u64 = 24 * 1024 * 1024;
 pub(super) const MAX_SNAPSHOT: u64 = 4 * 1024 * 1024;
 const VERSION: u32 = 1;
 const PREFIX: &str = "snapshot-";
+const MANUAL_PREFIX: &str = "manual-";
 const STAGE_PREFIX: &str = "snapshot-stage-v1-";
 const STAGE_SUFFIX: &str = ".tmp";
 const STAGE_RANDOM_LEN: usize = 12;
@@ -77,6 +79,32 @@ impl Snapshot {
         );
         Ok(snapshot)
     }
+
+    fn display_title(bytes: &[u8]) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Draft {
+            version: u32,
+            manifest: Manifest,
+        }
+        #[derive(Deserialize)]
+        struct Manifest {
+            title: String,
+        }
+        let draft: Draft = serde_json::from_slice(bytes).ok()?;
+        if draft.version != VERSION {
+            return None;
+        }
+        let mut chars = draft.manifest.title.trim().chars();
+        let mut title: String = chars
+            .by_ref()
+            .take(80)
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        if chars.next().is_some() {
+            title.push('…');
+        }
+        (!title.trim().is_empty()).then_some(title)
+    }
 }
 
 struct Entry {
@@ -89,6 +117,8 @@ pub(super) struct AvailableCopy {
     pub path: PathBuf,
     pub modified: SystemTime,
     pub fingerprint: Option<blake3::Hash>,
+    pub manual: bool,
+    pub title: Option<String>,
 }
 
 #[derive(Default)]
@@ -109,9 +139,19 @@ impl OwnedCopy {
     }
 }
 
+pub(super) struct RetainedCopy {
+    path: PathBuf,
+    fingerprint: blake3::Hash,
+}
+
 pub(super) struct Store {
     directory: PathBuf,
     key: String,
+}
+
+enum CopyKind {
+    Timed,
+    Manual,
 }
 
 struct StoreLock {
@@ -187,14 +227,13 @@ impl Store {
             match self.try_claim(&entry.path) {
                 Ok(Some(copy)) => {
                     // Keep unreadable copies selectable so the preview can show the read error.
-                    let fingerprint = self
-                        .read_bytes(copy.path())
-                        .ok()
-                        .map(|bytes| blake3::hash(&bytes));
+                    let bytes = self.read_bytes(copy.path()).ok();
                     available.entries.push(AvailableCopy {
+                        manual: self.is_manual_copy(&entry.path),
                         path: entry.path,
                         modified: entry.modified,
-                        fingerprint,
+                        fingerprint: bytes.as_deref().map(blake3::hash),
+                        title: bytes.as_deref().and_then(Snapshot::display_title),
                     });
                 }
                 Ok(None) => {}
@@ -212,14 +251,70 @@ impl Store {
         Ok(self.contents()?.usage())
     }
 
+    pub fn has_manual_copy(&self) -> Result<bool> {
+        Ok(self
+            .contents()?
+            .copies
+            .iter()
+            .any(|entry| self.is_manual_copy(&entry.path)))
+    }
+
+    pub fn is_manual_copy(&self, path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(&self.key))
+            .is_some_and(|suffix| suffix.starts_with(MANUAL_PREFIX))
+    }
+
     pub fn write(&self, snapshot: &Snapshot, previous: Option<&OwnedCopy>) -> Result<OwnedCopy> {
         if let Some(previous) = previous {
             self.check_path(previous.path())?;
         }
         let bytes = snapshot.bytes()?;
         let lock = self.try_lock()?;
+        self.write_with_lock(&lock, snapshot, &bytes, previous, CopyKind::Timed)
+    }
+
+    pub fn write_retained(
+        &self,
+        snapshot: &Snapshot,
+        previous: Option<&RetainedCopy>,
+    ) -> Result<RetainedCopy> {
+        let bytes = snapshot.bytes()?;
+        let lock = self.try_lock()?;
+        let current = match previous {
+            Some(previous) => {
+                self.check_path(&previous.path)?;
+                if previous.path.try_exists()? {
+                    self.try_claim(&previous.path)?
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let replace = current.as_ref().zip(previous).and_then(|(copy, previous)| {
+            self.read_bytes(copy.path())
+                .is_ok_and(|bytes| blake3::hash(&bytes) == previous.fingerprint)
+                .then_some(copy)
+        });
+        let copy = self.write_with_lock(&lock, snapshot, &bytes, replace, CopyKind::Manual)?;
+        Ok(RetainedCopy {
+            path: copy.path().to_owned(),
+            fingerprint: blake3::hash(&bytes),
+        })
+    }
+
+    fn write_with_lock(
+        &self,
+        lock: &StoreLock,
+        snapshot: &Snapshot,
+        bytes: &[u8],
+        previous: Option<&OwnedCopy>,
+        kind: CopyKind,
+    ) -> Result<OwnedCopy> {
         let mut contents = self.contents()?;
-        contents.remove_abandoned_stages(&lock)?;
+        contents.remove_abandoned_stages(lock)?;
         let (count, occupied) = contents.usage();
         if count > MAX_FILES || occupied > MAX_STORAGE {
             // An interruption may have left the completed publication in the write reserve.
@@ -229,7 +324,7 @@ impl Store {
             contents = self.contents()?;
         }
         let retire = self.plan_retirement(&contents.copies, bytes.len() as u64, previous, None)?;
-        let owned = self.write_locked(&lock, snapshot, &bytes, previous)?;
+        let owned = self.write_locked(lock, snapshot, bytes, previous, kind)?;
         for copy in &retire {
             self.remove_locked(copy)?;
         }
@@ -243,13 +338,7 @@ impl Store {
         fingerprint: blake3::Hash,
     ) -> Result<OwnedCopy> {
         let lock = self.try_lock()?;
-        self.check_path(source)?;
-        ensure!(source.is_file(), "The recovery copy is no longer available");
-        let source = self.claim(source)?;
-        ensure!(
-            blake3::hash(&self.read_bytes(source.path())?) == fingerprint,
-            "The recovery copy changed before it could be restored"
-        );
+        let source = self.claim_unchanged(source, fingerprint)?;
         let bytes = snapshot.bytes()?;
         let mut contents = self.contents()?;
         if contents.remove_abandoned_stages(&lock).is_err() {
@@ -260,7 +349,27 @@ impl Store {
             // Restoring an existing copy must not evict another draft.
             return Ok(source);
         }
-        self.write_locked(&lock, snapshot, &bytes, None)
+        self.write_locked(&lock, snapshot, &bytes, None, CopyKind::Timed)
+    }
+
+    pub fn claim_retained_for_restore(
+        &self,
+        path: &Path,
+        fingerprint: blake3::Hash,
+    ) -> Result<OwnedCopy> {
+        let _lock = self.try_lock()?;
+        self.claim_unchanged(path, fingerprint)
+    }
+
+    fn claim_unchanged(&self, path: &Path, fingerprint: blake3::Hash) -> Result<OwnedCopy> {
+        self.check_path(path)?;
+        ensure!(path.is_file(), "The recovery copy is no longer available");
+        let copy = self.claim(path)?;
+        ensure!(
+            blake3::hash(&self.read_bytes(copy.path())?) == fingerprint,
+            "The recovery copy changed before it could be restored"
+        );
+        Ok(copy)
     }
 
     fn write_locked(
@@ -269,6 +378,7 @@ impl Store {
         snapshot: &Snapshot,
         bytes: &[u8],
         previous: Option<&OwnedCopy>,
+        kind: CopyKind,
     ) -> Result<OwnedCopy> {
         // tempfile passes Windows rename paths directly to Win32.
         let directory = self.directory.canonicalize()?;
@@ -294,7 +404,11 @@ impl Store {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let name = format!("{}{timestamp:032}-{unique}.json", self.key);
+        let kind_prefix = match kind {
+            CopyKind::Timed => "",
+            CopyKind::Manual => MANUAL_PREFIX,
+        };
+        let name = format!("{}{kind_prefix}{timestamp:032}-{unique}.json", self.key);
         let path = self.directory.join(&name);
         finish_stage(stage.persist_noclobber(directory.join(name)))?;
         self.claim(&path)

@@ -17,6 +17,8 @@ pub struct TriggerConnection {
     pub action: GameplayValueAction,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub character_2d_only: bool,
 }
 
 pub fn validate_trigger_connections(
@@ -108,16 +110,32 @@ impl Connections {
         events: impl IntoIterator<Item = (&'a str, CharacterTriggerPhase)>,
         runtime: &mut Runtime,
     ) -> Result<()> {
+        self.dispatch_with_2d_characters(
+            events
+                .into_iter()
+                .map(|(trigger, phase)| (trigger, phase, false)),
+            runtime,
+        )
+    }
+
+    pub(crate) fn dispatch_with_2d_characters<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = (&'a str, CharacterTriggerPhase, bool)>,
+        runtime: &mut Runtime,
+    ) -> Result<()> {
         if self.by_trigger.is_empty() {
             return Ok(());
         }
-        for (trigger, phase) in events {
+        for (trigger, phase, character_2d) in events {
             let Some(connections) = self.by_trigger.get_mut(trigger) else {
                 continue;
             };
             for connection in connections {
                 let authored = &connection.authored;
-                if !connection.fired && authored.event == phase {
+                if !connection.fired
+                    && authored.event == phase
+                    && (!authored.character_2d_only || character_2d)
+                {
                     runtime
                         .apply_gameplay_action(&authored.variable, &authored.action)
                         .with_context(|| format!("trigger {trigger:?} {phase:?}"))?;

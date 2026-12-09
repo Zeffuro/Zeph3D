@@ -3,12 +3,10 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use crate::editor::assets::starter_font_atlas;
+
 const SCENE: &str = include_str!("top_down_starter/project.json");
 const UI: &[u8] = include_bytes!("top_down_starter/ui.json");
-const FONT: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../projects/showcase/assets/texture/shaped-ui-font.zasset"
-));
 const SPRITES: [(&str, &[u8], &[u8]); 4] = [
     (
         "relay-floor",
@@ -46,7 +44,7 @@ pub(super) fn write_files(root: &Path) -> Result<Value> {
             .with_context(|| format!("Write {cooked_path}"))?;
     }
     for (path, bytes) in [
-        ("assets/texture/shaped-ui-font.zasset", FONT),
+        ("assets/texture/shaped-ui-font.zasset", starter_font_atlas()),
         ("assets/ui/relay-room.json", UI),
     ] {
         fs::write(root.join(path), bytes).with_context(|| format!("Write {path}"))?;
@@ -142,6 +140,10 @@ mod tests {
         assert_eq!(scene.scene.cameras.play.as_deref(), Some("room-camera"));
         assert!(!reopened.is_dirty());
         assert!(!folder.join("assets/script").exists());
+        assert_eq!(
+            fs::read(folder.join("assets/texture/shaped-ui-font.zasset"))?.as_slice(),
+            starter_font_atlas()
+        );
         for (name, _, _) in SPRITES {
             assert!(folder.join(format!("source/{name}.png")).is_file());
         }

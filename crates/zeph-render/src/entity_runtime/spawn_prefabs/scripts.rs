@@ -30,6 +30,19 @@ pub(super) struct Sources {
 }
 
 impl Sources {
+    pub(super) fn new(
+        #[cfg(feature = "wasm")] placed_wasm: HashMap<&AssetId, entity_runtime::wasm::Source>,
+    ) -> Self {
+        Self {
+            #[cfg(feature = "wasm")]
+            wasm: placed_wasm
+                .into_iter()
+                .map(|(id, source)| (id.clone(), source))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn prepare(
         &mut self,
         project: &Project,
@@ -63,6 +76,7 @@ impl Sources {
             let source = match self.wasm.entry(id.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(entity_runtime::wasm::Source::load(
+                    &project.wasm_modules,
                     directory(project, &mut self.directory)?,
                     id,
                 )?),

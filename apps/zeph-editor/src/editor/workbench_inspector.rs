@@ -1,4 +1,4 @@
-use std::{fmt::Debug, hash::Hash};
+use std::{fmt::Debug, hash::Hash, ops::RangeInclusive};
 
 use eframe::egui::{self, RichText};
 use zeph_asset::AssetId;
@@ -6,6 +6,7 @@ use zeph_asset::AssetId;
 use super::{
     Editor,
     entities::{AnimationAssets, InspectorAssets, ScriptDetails},
+    play::AuthoredObservation,
     scene_entities, theme,
 };
 
@@ -48,7 +49,7 @@ impl PropertyState {
             Self::Authored => ("Authored", "These values belong to the editable project."),
             Self::Live => ("Live", "These values come from the running game."),
             Self::Shared => ("Shared", "Edits to this definition affect its references."),
-            Self::Override => ("Override", "This prefab member has local changes."),
+            Self::Override => ("Override", "This linked item has authored overrides."),
             Self::Inherited => ("Inherited", "These values come from a linked definition."),
         };
         ui.label(RichText::new(label).small().strong())
@@ -151,6 +152,29 @@ pub(super) fn property_row<T>(
     .0
 }
 
+pub(super) fn property_number_text(
+    formatter: &egui::style::NumberFormatter,
+    value: f64,
+    decimals: RangeInclusive<usize>,
+    bounds: Option<&RangeInclusive<f64>>,
+) -> String {
+    // DragValue reparses the displayed text when focus leaves an untouched field.
+    let authored = value as f32;
+    let text = formatter.format(value, decimals);
+    if text.parse::<f64>().is_ok_and(|parsed| {
+        (parsed as f32).to_bits() == authored.to_bits()
+            && bounds.is_none_or(|range| range.contains(&parsed))
+    }) {
+        return text;
+    }
+    let short = authored.to_string();
+    if bounds.is_none_or(|range| short.parse::<f64>().is_ok_and(|n| range.contains(&n))) {
+        short
+    } else {
+        value.to_string()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PropertyRowOptions<'a> {
     pub help: Option<&'a str>,
@@ -167,15 +191,19 @@ pub(super) enum PropertyRowOrigin {
 }
 
 impl PropertyRowOrigin {
-    pub(super) fn show(self, ui: &mut egui::Ui) {
-        let (name, help) = match self {
+    pub(super) fn label_and_help(self) -> (&'static str, &'static str) {
+        match self {
             Self::Inherited => ("Inherited", "This property follows its prefab source."),
             Self::Override => ("Override", "This property has a local prefab override."),
             Self::Mixed => (
                 "Mixed origins",
                 "The selection includes properties with different sources.",
             ),
-        };
+        }
+    }
+
+    pub(super) fn show(self, ui: &mut egui::Ui) {
+        let (name, help) = self.label_and_help();
         ui.label(RichText::new(name).small()).on_hover_text(help);
     }
 }
@@ -309,12 +337,13 @@ impl Editor {
         };
         let scene = &project.scenes[index];
         if let Some(entities) = scene.entities() {
-            let observing = self.play.authored_observation.is_some();
-            let hierarchy = self
+            let observation = self
                 .play
                 .authored_observation
-                .as_deref_mut()
-                .unwrap_or(&mut self.entities);
+                .as_mut()
+                .and_then(AuthoredObservation::visible_hierarchy);
+            let observing = observation.is_some();
+            let hierarchy = observation.unwrap_or(&mut self.entities);
             let (selected, add) = hierarchy.inspector_header(
                 ui,
                 &self.selected,
@@ -355,7 +384,12 @@ impl Editor {
         }
         let mode = self.inspector_mode();
         let project = self.session.project();
-        let observing = self.play.authored_observation.is_some();
+        let observation = self
+            .play
+            .authored_observation
+            .as_mut()
+            .and_then(AuthoredObservation::visible_hierarchy);
+        let observing = observation.is_some();
         let (definition, hierarchy, renderer) =
             match self.play.session.as_mut().filter(|_| !observing) {
                 Some(play) => (
@@ -369,11 +403,7 @@ impl Editor {
                     let Ok(index) = project.scene_index(Some(&self.selected)) else {
                         return;
                     };
-                    let hierarchy = self
-                        .play
-                        .authored_observation
-                        .as_deref_mut()
-                        .unwrap_or(&mut self.entities);
+                    let hierarchy = observation.unwrap_or(&mut self.entities);
                     (&project.scenes[index], hierarchy, None)
                 }
             };

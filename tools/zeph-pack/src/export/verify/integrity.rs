@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File, Metadata, Permissions},
+    fs::{self, File, Permissions},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 
-use crate::export::COPY_CHUNK;
+use crate::export::{COPY_CHUNK, is_link};
 
 pub(super) type Tree = BTreeMap<PathBuf, Entry>;
 
@@ -124,16 +124,4 @@ impl Scan<'_> {
         );
         Ok(hasher.finalize())
     }
-}
-
-fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    metadata.is_symlink()
 }

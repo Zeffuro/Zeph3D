@@ -69,10 +69,6 @@ pub fn check_native(package: &Path, expected_assembly_blake3: &str) -> Result<Na
     let expected = blake3::Hash::from_hex(expected_assembly_blake3)
         .context("Enter the assembly receipt BLAKE3 from the exporting editor")?;
     let package = output_path(package, true)?;
-    ensure!(
-        package.is_dir() && package.canonicalize()? == package,
-        "Native validation requires an ordinary package directory"
-    );
     let bytes = resume::assembly_bytes(&package)?;
     ensure!(
         blake3::hash(&bytes) == expected,
@@ -116,6 +112,7 @@ pub fn check_native(package: &Path, expected_assembly_blake3: &str) -> Result<Na
     fs::create_dir(root.join(ASSETS))?;
     let mut stage = Stage {
         root,
+        fingerprint_only: false,
         progress: Progress {
             phase: Phase::Stage,
             completed_files: 0,

@@ -14,6 +14,48 @@ use crate::editor::{
 use super::*;
 
 mod canvas_reveal;
+mod compact_actions;
+mod scene_identity;
+
+#[test]
+fn widget_search_buffer_preserves_unicode_and_decimal_substrings() {
+    let mut search = document::SearchBuffer::default();
+    for (value, filter) in [
+        ("Pause Settings", "se sett"),
+        ("Pause Settings", "settings!"),
+        ("SÉLECTION", "élec"),
+        ("ΟΣ", "ος"),
+        ("ΟΣ", "οσ"),
+        ("İ", "i\u{307}"),
+        ("Label", "é"),
+        ("", ""),
+    ] {
+        assert_eq!(
+            search.contains(value, filter),
+            value.to_lowercase().contains(filter),
+            "{value:?}, {filter:?}"
+        );
+    }
+    for id in [0_u32, 1, 120_030, u32::MAX] {
+        for filter in [
+            "",
+            "00",
+            "30",
+            "1200",
+            "0120",
+            "4294967295",
+            "٠",
+            "-1",
+            "99",
+        ] {
+            assert_eq!(
+                search.contains_id(id, filter),
+                id.to_string().contains(filter),
+                "{id}, {filter:?}"
+            );
+        }
+    }
+}
 
 fn text_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
     text_position(output, label).unwrap_or_else(|| panic!("Cannot locate {label}"))
@@ -50,17 +92,15 @@ fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::
     }
 }
 
-#[test]
-fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let manifest = root.path().join("project.json");
+fn shared_ui_editor(root: &Path, garden_title: &str, courtyard_title: &str) -> Result<Editor> {
+    let manifest = root.join("project.json");
     let font = "assets/texture/shaped-ui-font.zasset";
-    fs::create_dir_all(root.path().join("assets/texture"))?;
+    fs::create_dir_all(root.join("assets/texture"))?;
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../projects/showcase")
             .join(font),
-        root.path().join(font),
+        root.join(font),
     )?;
     let scene = |id, title| {
         json!({
@@ -73,7 +113,7 @@ fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits()
         &manifest,
         serde_json::to_vec(&json!({
             "version": 1, "title": "Lantern Trail", "default_scene": "garden",
-            "scenes": [scene("garden", "Signal Garden"), scene("courtyard", "Lantern Courtyard")],
+            "scenes": [scene("garden", garden_title), scene("courtyard", courtyard_title)],
             "runtime_ui_overrides": {
                 "ui/shared": {"schema_version": 3, "startup_layer": "hud", "nodes": [
                     {"id": 1, "layer": "hud", "kind": {"type":"label"}, "text": "Find the lantern"},
@@ -83,8 +123,15 @@ fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits()
         }))?,
     )?;
     let (document, session) = ProjectDocument::load(&manifest)?;
-    let mut editor = Editor::from_session(session, root.path(), None);
+    let mut editor = Editor::from_session(session, root, None);
     editor.document = Some(document);
+    Ok(editor)
+}
+
+#[test]
+fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut editor = shared_ui_editor(root.path(), "Signal Garden", "Lantern Courtyard")?;
     let ctx = egui::Context::default();
     let draw = |editor: &mut Editor, events| {
         ctx.run_ui(
@@ -110,6 +157,60 @@ fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits()
             vec![egui::Event::PointerMoved(pos), primary(pos, true)],
         );
         draw(editor, vec![primary(pos, false)]);
+    };
+    let toolbar = egui::Context::default();
+    let draw_toolbar = |editor: &mut Editor, events| {
+        toolbar.run_ui(
+            egui::RawInput {
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.horizontal_wrapped(|ui| editor.ui_canvas_toolbar(ui));
+            },
+        )
+    };
+    let click_toolbar = |editor: &mut Editor, label: &str| {
+        let pos = text_center(&draw_toolbar(editor, Vec::new()), label);
+        draw_toolbar(
+            editor,
+            vec![egui::Event::PointerMoved(pos), primary(pos, true)],
+        );
+        draw_toolbar(editor, vec![primary(pos, false)]);
+    };
+    let check_breadcrumb = |editor: &mut Editor, scene_title: &str| {
+        let selected = editor.selected.clone();
+        let history = (
+            editor.session.revision(),
+            editor.session.can_undo(),
+            editor.session.can_redo(),
+        );
+        let output = draw_toolbar(editor, Vec::new());
+        let scene = text_center(&output, scene_title);
+        let document = text_center(&output, "Shared UI");
+        let page = text_center(&output, "Pause");
+        assert!(scene.x < document.x && document.x < page.x);
+        click_toolbar(editor, scene_title);
+        assert!(matches!(
+            editor.ui_authoring.reveal_document_section,
+            Some(DocumentSection::Scene)
+        ));
+        click_toolbar(editor, "Shared UI");
+        assert!(matches!(
+            editor.ui_authoring.reveal_document_section,
+            Some(DocumentSection::Document)
+        ));
+        assert_eq!(editor.selected, selected);
+        assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
+        assert_eq!(
+            (
+                editor.session.revision(),
+                editor.session.can_undo(),
+                editor.session.can_redo()
+            ),
+            history
+        );
     };
     let press = |editor: &mut Editor, key| {
         for pressed in [true, false] {
@@ -208,6 +309,7 @@ fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits()
     assert_eq!(editor.selected, "courtyard");
     assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
     assert!(!editor.session.is_dirty());
+    check_breadcrumb(&mut editor, "Lantern Courtyard");
     click(&mut editor, "Continue the trail");
     let selected = editor.selected_ui_widget().unwrap().clone();
     assert_eq!(selected.widget, 2);
@@ -223,30 +325,13 @@ fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits()
     assert_eq!(editor.runtime_ui_preview().unwrap().layer, Layer::Pause);
     click(&mut editor, "Keep going");
     assert_eq!(editor.selected_ui_widget().unwrap().widget, 2);
+    check_breadcrumb(&mut editor, "Signal Garden");
     click(&mut editor, "Scenery");
     assert_eq!(editor.entities.selected(), Some("scenery"));
     click(&mut editor, "Filter hierarchy");
     draw(&mut editor, vec![egui::Event::Text("settings".into())]);
-    let toolbar = egui::Context::default();
-    let draw_toolbar = |editor: &mut Editor, events| {
-        toolbar.run_ui(
-            egui::RawInput {
-                focused: true,
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                ui.horizontal_wrapped(|ui| editor.ui_canvas_toolbar(ui));
-            },
-        )
-    };
     for label in ["Pause", "Settings"] {
-        let pos = text_center(&draw_toolbar(&mut editor, Vec::new()), label);
-        draw_toolbar(
-            &mut editor,
-            vec![egui::Event::PointerMoved(pos), primary(pos, true)],
-        );
-        draw_toolbar(&mut editor, vec![primary(pos, false)]);
+        click_toolbar(&mut editor, label);
     }
     assert_eq!(editor.hierarchy_ui_page(), Some(Layer::Settings));
     assert_eq!(editor.entities.selected(), None);
@@ -294,7 +379,7 @@ fn runtime_ui_hierarchy_opens_shared_pause_from_each_scene_and_preserves_edits()
     assert_eq!(editor.inspect_ui_authoring()?["startup_page"], "pause");
     drop(editor);
 
-    let (_, reopened) = ProjectDocument::load(&manifest)?;
+    let (_, reopened) = ProjectDocument::load(&root.path().join("project.json"))?;
     for scene in ["garden", "courtyard"] {
         let (_, document, ui) = attached_document(&reopened, scene).unwrap();
         assert_eq!(document.as_str(), "ui/shared");

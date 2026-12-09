@@ -877,15 +877,39 @@ impl Editor {
         }
         if let Some(play) = &self.play.session {
             let project = self.session.project();
-            let authored = project
+            let authored_scene = project
                 .scene_index(Some(&self.selected))
-                .map_or(self.selected.as_str(), |index| {
-                    project.scenes[index].title.as_str()
-                });
-            let editing = format!("Editing: {authored}");
-            let playing = format!("Playing: {}", project.scenes[play.scene].title);
-            ui.label(editing);
-            ui.colored_label(theme::play(ui), playing);
+                .ok()
+                .map(|index| &project.scenes[index]);
+            let live = &project.scenes[play.scene];
+            let play_color = theme::play(ui);
+            if let Some(authored) = authored_scene
+                && authored.id != live.id
+                && authored.title == live.title
+            {
+                ui.add(
+                    egui::Label::new(format!(
+                        "Editing: {}",
+                        scene_browser::scene_caption(authored, true)
+                    ))
+                    .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Playing: {}",
+                            scene_browser::scene_caption(live, true)
+                        ))
+                        .color(play_color),
+                    )
+                    .wrap(),
+                );
+            } else {
+                let authored =
+                    authored_scene.map_or(self.selected.as_str(), |scene| scene.title.as_str());
+                ui.label(format!("Editing: {authored}"));
+                ui.colored_label(play_color, format!("Playing: {}", live.title));
+            }
             if self.play.mode() == play::Mode::Paused {
                 ui.weak("Paused");
             }

@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use zeph_pack::export::existing_output_directory;
 use zeph_streamline::ExportPolicy;
 
 use super::{Exporter, Job, Mode, Outcome, Profile, Snapshot, Status, Target, job};
@@ -66,18 +67,16 @@ impl Batch {
         );
         validate_unique_targets(request.targets.iter().map(|plan| plan.target))?;
         let output = output_path(project, &request.output)?;
-        match fs::create_dir(&output) {
-            Ok(()) => {}
+        let output = match fs::create_dir(&output) {
+            Ok(()) => output,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                ensure!(
-                    output.is_dir() && output.canonicalize()? == output,
-                    "Choose an ordinary batch output folder"
-                );
+                existing_output_directory(&output)?
+                    .context("Choose an ordinary batch output folder")?
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("Create {}", output.display()));
             }
-        }
+        };
         let pending = request
             .targets
             .into_iter()
@@ -136,13 +135,7 @@ pub(super) fn output_path(project: &Path, path: &Path) -> Result<PathBuf> {
     );
     let name = output.file_name().context("Choose a batch output folder")?;
     let output = canonical_parent.join(name);
-    if output.symlink_metadata().is_ok() {
-        ensure!(
-            output.is_dir() && output.canonicalize()? == output,
-            "Choose an ordinary batch output folder"
-        );
-    }
-    Ok(output)
+    Ok(existing_output_directory(&output)?.unwrap_or(output))
 }
 
 impl Exporter {
@@ -194,6 +187,20 @@ mod tests {
         presets::Preset,
         readiness::{Check, Report, Verification, write_player_fixture},
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn export_output_directory_resolves_existing_windows_batch_root() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let output = root.join("delivery");
+        fs::create_dir(&output)?;
+        assert_eq!(
+            output_path(root, Path::new("DELIVERY"))?,
+            output.canonicalize()?
+        );
+        Ok(())
+    }
 
     #[test]
     fn batch_export_readiness_rejects_a_file_as_output_parent() -> Result<()> {

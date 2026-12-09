@@ -149,7 +149,7 @@ impl Authoring {
         widget: WidgetId,
     ) -> Option<PanelAction> {
         let draft = self.draft.as_mut()?;
-        let linked = project.linked_ui_component(document_id, widget);
+        let linked = project.linked_ui_widget(document_id, widget);
         let source = project.ui_component_source(document_id, widget);
         let layer = effective_layer(document, &draft.original);
         let bindable = layer == Layer::Hud && draft.original.kind == Widget::Label;
@@ -184,9 +184,14 @@ impl Authoring {
         );
         use crate::editor::workbench_inspector::PropertyState;
         let references = super::attachment::document_scenes(project, document_id).count();
-        if let Some((name, _)) = linked {
-            PropertyState::Inherited.show(ui);
-            ui.weak(format!("Linked component / {name}"))
+        if let Some(link) = linked {
+            let state = if link.overridden {
+                PropertyState::Override
+            } else {
+                PropertyState::Inherited
+            };
+            state.show(ui);
+            ui.weak(format!("Linked component / {}", link.name))
                 .on_hover_text("Edits override this component instance in the document.");
         } else {
             let shared = source.is_some()
@@ -202,7 +207,13 @@ impl Authoring {
             }
         }
         if references > 1 {
-            ui.weak(format!("This document is used by {references} scenes."));
+            if linked.is_some() {
+                ui.weak(format!(
+                    "Edits to this instance apply in {references} scenes."
+                ));
+            } else {
+                ui.weak(format!("This document is used by {references} scenes."));
+            }
         }
         let actions_width = inspector_button_width(ui, "Actions");
         let mut action = inspector_toolbar(
@@ -216,7 +227,7 @@ impl Authoring {
                     if let Some(edit) = component_actions(ui, project, document_id, widget) {
                         ui.close();
                         Some(PanelAction::Edit(edit))
-                    } else if linked.is_none_or(|(_, root)| root == widget)
+                    } else if linked.is_none_or(|link| link.root == widget)
                         && source.is_none()
                         && ui.button("Delete widget and children").clicked()
                     {

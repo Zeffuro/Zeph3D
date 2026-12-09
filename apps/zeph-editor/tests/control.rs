@@ -48,6 +48,8 @@ mod properties;
 mod recent_projects;
 #[path = "control/recipes.rs"]
 mod recipes;
+#[path = "control/recovery.rs"]
+mod recovery;
 #[path = "control/runtime_ui.rs"]
 mod runtime_ui;
 #[path = "control/terrain.rs"]
@@ -651,6 +653,7 @@ fn stdio_controls_the_authoring_session_and_saves_the_result() -> Result<()> {
 #[test]
 fn typed_camera_transform_and_document_operations_share_the_editor_state() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let state = tempfile::tempdir()?;
     let original = root.path().join("project.json");
     let alternate = root.path().join("alternate.json");
     write_fixture(&original)?;
@@ -676,8 +679,12 @@ fn typed_camera_transform_and_document_operations_share_the_editor_state() -> Re
         json!({"kind":"open_document","path":&alternate}),
         json!({"kind":"invoke","action":"restore_recovery_draft"}),
         json!({"kind":"inspect"}),
+        json!({"kind":"open_document","path":&original,"unsaved":"discard"}),
+        json!({"kind":"open_document","path":&alternate}),
+        json!({"kind":"invoke","action":"restore_recovery_draft"}),
+        json!({"kind":"inspect"}),
     ];
-    let replies = request_all(&original, &requests)?;
+    let replies = request_all_with_state(&original, Some(state.path()), &requests)?;
     for (id, reply) in replies.iter().enumerate() {
         assert_eq!(reply.get("error").is_some(), matches!(id, 8 | 9), "{reply}");
     }
@@ -693,10 +700,18 @@ fn typed_camera_transform_and_document_operations_share_the_editor_state() -> Re
         replies[14]["result"]["viewport"]["camera"]["projection"],
         "perspective"
     );
-    let recovered = &replies[17]["result"];
-    assert_eq!(recovered["project"]["title"], "Recover me");
-    assert_eq!(recovered["dirty"], true);
+    for reply in [&replies[17], &replies[21]] {
+        let recovered = &reply["result"];
+        assert_eq!(recovered["project"]["title"], "Recover me");
+        assert_eq!(recovered["dirty"], true);
+    }
     assert_eq!(fs::read(original)?, original_bytes);
+    assert!(
+        !root
+            .path()
+            .join("alternate.json.zeph-editor-draft")
+            .exists()
+    );
     let saved: Value = serde_json::from_slice(&fs::read(alternate)?)?;
     let transform = &saved["scenes"][0]["geometry"]["entities"][1]["transform"];
     assert!((transform["rotation_degrees"][2].as_f64().unwrap() - 30.0).abs() < 1e-4);

@@ -259,6 +259,7 @@ impl Draft {
                         value: value.clone(),
                     },
                     once: false,
+                    character_2d_only: false,
                 })
         });
         let changed = self.connections != self.source;

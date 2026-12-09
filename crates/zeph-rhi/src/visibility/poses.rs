@@ -101,6 +101,13 @@ impl ResidentVisibilityInstances {
                     .all(|&(slot, _)| { slot < self.len() && partition.is_moving(slot) })),
             "pose updates require sorted, distinct moving slots"
         );
+        let sparse_limit = MAX_SPARSE_UPDATES.min(self.len() / 4 + 1);
+        if !rest
+            && updates.len() > sparse_limit
+            && let InstanceValues::Dense(base) = self.values.as_ref()
+        {
+            return self.update_dense_poses(base, updates, sparse_limit);
+        }
         let (base, prior) = match self.values.as_ref() {
             InstanceValues::Sparse(poses) => (&poses.base, poses.updates.as_ref()),
             _ => (&self.values, &[][..]),
@@ -110,7 +117,6 @@ impl ResidentVisibilityInstances {
         let mut prior = prior.iter().copied().peekable();
         let mut changed = false;
         for &(slot, bounds) in updates {
-            self.validate_basis_bounds(slot, bounds)?;
             while prior.peek().is_some_and(|&(old_slot, _)| old_slot < slot) {
                 poses.push(prior.next().unwrap());
             }
@@ -120,14 +126,12 @@ impl ResidentVisibilityInstances {
             } else {
                 *original
             };
-            let updated = VisibilityInstance {
-                center_half_size: bounds,
-                ..before
-            };
-            if !same_bounds(&before, &updated) {
-                validate_instances(std::slice::from_ref(&updated))?;
+            let updated = if let Some(pose) = self.validated_pose_update(slot, before, bounds)? {
                 changed = true;
-            }
+                pose
+            } else {
+                before
+            };
             if !same_bounds(original, &updated) {
                 poses.push((slot, updated));
             }
@@ -143,7 +147,7 @@ impl ResidentVisibilityInstances {
         if changed {
             next.values = if poses.is_empty() {
                 Arc::clone(base)
-            } else if poses.len() > MAX_SPARSE_UPDATES.min(self.len() / 4 + 1) {
+            } else if poses.len() > sparse_limit {
                 let mut dense = base.as_slice().to_vec();
                 for (slot, pose) in poses {
                     dense[slot] = pose;
@@ -158,6 +162,65 @@ impl ResidentVisibilityInstances {
             };
         }
         Ok(next)
+    }
+
+    fn update_dense_poses(
+        &self,
+        base: &[VisibilityInstance],
+        updates: &[(usize, [f32; 4])],
+        sparse_limit: usize,
+    ) -> Result<Self> {
+        let mut sparse = Vec::with_capacity(sparse_limit + 1);
+        let mut updates = updates.iter().copied();
+        for (slot, bounds) in updates.by_ref() {
+            if let Some(pose) = self.validated_pose_update(slot, base[slot], bounds)? {
+                sparse.push((slot, pose));
+                if sparse.len() > sparse_limit {
+                    break;
+                }
+            }
+        }
+        if sparse.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut next = self.clone();
+        next.values = if sparse.len() > sparse_limit {
+            let mut dense = base.to_vec();
+            for (slot, pose) in sparse {
+                dense[slot] = pose;
+            }
+            for (slot, bounds) in updates {
+                if let Some(pose) = self.validated_pose_update(slot, base[slot], bounds)? {
+                    dense[slot] = pose;
+                }
+            }
+            Arc::new(InstanceValues::Dense(dense.into_boxed_slice()))
+        } else {
+            Arc::new(InstanceValues::Sparse(SparsePoses {
+                base: Arc::clone(&self.values),
+                updates: sparse.into_boxed_slice(),
+                resolved: OnceLock::new(),
+            }))
+        };
+        Ok(next)
+    }
+
+    fn validated_pose_update(
+        &self,
+        slot: usize,
+        before: VisibilityInstance,
+        bounds: [f32; 4],
+    ) -> Result<Option<VisibilityInstance>> {
+        self.validate_basis_bounds(slot, bounds)?;
+        let updated = VisibilityInstance {
+            center_half_size: bounds,
+            ..before
+        };
+        if same_bounds(&before, &updated) {
+            return Ok(None);
+        }
+        validate_instances(std::slice::from_ref(&updated))?;
+        Ok(Some(updated))
     }
 }
 
