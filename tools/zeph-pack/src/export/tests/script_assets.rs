@@ -15,7 +15,7 @@ fn script_prefab_reference_exports_unplaced_nested_prefab_with_cooked_dependenci
         },
         "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
             "type":"entities","entities":[{"id":"beacon","name":"Beacon","components":[
-                {"type":"zeph/luau-script","version":1,"fields":{
+                {"type":"zeph/luau-script","version":1,"required":false,"fields":{
                     "source":"script/spawner",
                     "script_property/script/spawner/pickup":{"type":"prefab","value":"pickup"}
                 }}
@@ -36,7 +36,10 @@ fn script_prefab_reference_exports_unplaced_nested_prefab_with_cooked_dependenci
     let script = b"--@property {\"name\":\"pickup\",\"type\":\"prefab\",\"default\":null}\nreturn function() return {} end\n";
     fs::write(&script_path, script)?;
     let error = fixture.pack().unwrap_err();
-    assert!(format!("{error:#}").contains("cooked asset mesh/pickup-model is missing"));
+    assert!(
+        format!("{error:#}").contains("cooked asset mesh/pickup-model is missing"),
+        "{error:#}"
+    );
     fixture.assert_absent()?;
 
     let dependent = mesh("mesh/runtime-only-dependency", &[], 1.0)?;
