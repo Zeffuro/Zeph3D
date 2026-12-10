@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use zeph_render::editing::EditSession;
+use zeph_render::{Project, editing::EditSession};
 
 use crate::editor::Document;
 
@@ -43,11 +43,9 @@ impl Snapshot {
             session.is_dirty() && !session.has_active_transaction(),
             "Recovery requires committed unsaved edits"
         );
-        let manifest = session.manifest_json()?;
-        ensure!(
-            manifest.len() as u64 <= MAX_SNAPSHOT,
-            "Recovery copy exceeds 4 MiB"
-        );
+        let manifest = serde_json::to_vec(session.project())?;
+        Project::read_manifest(manifest.as_slice())
+            .context("validate serialized project manifest")?;
         Ok(Self {
             version: VERSION,
             source: document.source_path().to_owned(),

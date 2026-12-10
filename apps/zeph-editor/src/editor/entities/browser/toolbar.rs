@@ -167,6 +167,8 @@ impl EntityEditor {
             let popup = egui::Popup::from_toggle_button_response(&actions)
                 .layout(egui::Layout::top_down(egui::Align::Min))
                 .gap(4.0)
+                // Keep the popup background out of the tab order.
+                .sense(egui::Sense::CLICK)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             let popup_id = popup.get_id();
             let state_id = popup_id.with("page");

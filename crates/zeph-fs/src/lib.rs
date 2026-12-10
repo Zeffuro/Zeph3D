@@ -5,6 +5,36 @@ pub use project::{
     PROJECT_EXTENSION, PROJECT_MANIFEST, is_project_descriptor, project_manifest_path,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn check_executable_access(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    use std::os::unix::fs::MetadataExt;
+
+    let opened = file.metadata()?;
+    let check_entry = || {
+        let entry = path.metadata()?;
+        if (entry.dev(), entry.ino()) != (opened.dev(), opened.ino()) {
+            return Err(io::Error::other(
+                "executable path no longer names the opened file",
+            ));
+        }
+        Ok(())
+    };
+    check_entry()?;
+    accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS)?;
+    check_entry()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn check_executable_access(file: &std::fs::File, _path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if file.metadata()?.permissions().mode() & 0o111 == 0 {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(())
+}
+
 #[cfg(not(windows))]
 pub use rename_no_replace as install_directory;
 

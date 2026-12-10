@@ -271,12 +271,61 @@ fn local_export_resume_requires_executable_packaged_player() -> Result<()> {
         );
         assert!(error.contains("Restore its execute permissions"), "{error}");
 
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            fs::set_permissions(player, fs::Permissions::from_mode(0o601))?;
+            let launch = std::process::Command::new(player)
+                .arg("--check-project")
+                .output();
+            let readiness = PlayerHeader::inspect_for_target(player, Target::CurrentHost);
+            match launch {
+                Ok(launched) => {
+                    assert!(launched.status.success());
+                    assert_eq!(readiness?, PlayerHeader::ShellLauncher);
+                    assert!(run(true)?.evidence.resumed);
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                    assert!(
+                        format!("{:#}", readiness.unwrap_err())
+                            .contains("needs executable permission")
+                    );
+                    let error = run(true).unwrap_err().to_string();
+                    assert!(
+                        error.contains("is no longer executable"),
+                        "{profile}: {error}"
+                    );
+                }
+            }
+        }
+
         fs::set_permissions(player, permissions)?;
         let reused = run(true)?;
         assert_eq!(reused.checked_player, verify);
         assert!(reused.evidence.resumed);
         assert_eq!(original.evidence.content, reused.evidence.content);
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn export_executable_access_rejects_replaced_path() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let opened = File::open(&fixture.player)?;
+    zeph_fs::check_executable_access(&opened, &fixture.player)?;
+    let parked = fixture.root.path().join("parked player");
+    fs::rename(&fixture.player, &parked)?;
+    fs::copy(&parked, &fixture.player)?;
+    let replacement = File::open(&fixture.player)?;
+    zeph_fs::check_executable_access(&replacement, &fixture.player)?;
+
+    let error = zeph_fs::check_executable_access(&opened, &fixture.player).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no longer names the opened file")
+    );
     Ok(())
 }
 

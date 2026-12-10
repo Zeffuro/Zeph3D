@@ -34,6 +34,90 @@ fn abandon_stage(store: &Store, _lock: &StoreLock, bytes: &[u8]) -> Result<PathB
 }
 
 #[test]
+fn recovery_store_restores_large_project_whose_compact_snapshot_fits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let project_directory = root.path().join("project");
+    fs::create_dir(&project_directory)?;
+    let source = project_directory.join("project.json");
+    let mut project: serde_json::Value = serde_json::from_slice(PROJECT)?;
+    project["scenes"][0]["geometry"]["entities"] = serde_json::Value::Array(
+        (0..10_000)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("group-{index}"),
+                    "name": format!("Group {index} for the moving platform in the lower workshop area"),
+                })
+            })
+            .collect(),
+    );
+    let base = serde_json::to_vec(&project)?;
+    fs::write(&source, &base)?;
+    let modified = fs::metadata(&source)?.modified()?;
+    let (document, mut session) = Document::load(&source)?;
+    session.execute(EditCommand::RenameEntity {
+        scene: "level".into(),
+        entity: "group-9999".into(),
+        name: "Recovered platform group".into(),
+    })?;
+    assert!(session.manifest_json()?.len() as u64 > MAX_SNAPSHOT);
+
+    let store = Store::new(&root.path().join("state"), &document);
+    let snapshot = Snapshot::from_session(&document, &session)?;
+    let copy = store.write(&snapshot, None)?;
+    assert!(fs::metadata(copy.path())?.len() < MAX_SNAPSHOT);
+    let draft = store.read(copy.path())?;
+    let (base_document, mut restored) = Document::load(&source)?;
+    assert!(draft.matches_source(&base_document));
+    let manifest = serde_json::to_vec(&draft.manifest)?;
+    restored.restore_manifest(&project_directory, manifest.as_slice())?;
+    let scene = restored.project().scenes[0]
+        .entities()
+        .context("entity scene")?;
+    assert!(restored.is_dirty());
+    assert_eq!(scene.entities.len(), 10_000);
+    assert_eq!(scene.entities[9_999].id, "group-9999");
+    assert_eq!(scene.entities[9_999].name, "Recovered platform group");
+    assert_eq!(fs::read(&source)?, base);
+    assert_eq!(fs::metadata(source)?.modified()?, modified);
+    Ok(())
+}
+
+#[test]
+fn recovery_store_caps_the_final_snapshot_envelope() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, source, mut snapshot) = draft(root.path(), "project")?;
+    snapshot.manifest["title"] = "".into();
+    let overhead = serde_json::to_vec(&snapshot)?.len();
+    let title = "x".repeat(MAX_SNAPSHOT as usize - overhead);
+    snapshot.manifest["title"] = serde_json::Value::String(title);
+    let accepted = store.write(&snapshot, None)?;
+    let accepted_bytes = fs::read(accepted.path())?;
+    assert_eq!(accepted_bytes.len() as u64, MAX_SNAPSHOT);
+
+    let title = snapshot.manifest["title"].as_str().context("draft title")?;
+    snapshot.manifest["title"] = serde_json::Value::String(format!("{title}x"));
+    assert!(serde_json::to_vec(&snapshot.manifest)?.len() as u64 <= MAX_SNAPSHOT);
+    assert_eq!(
+        serde_json::to_vec(&snapshot)?.len() as u64,
+        MAX_SNAPSHOT + 1
+    );
+    let timed_error = store
+        .write(&snapshot, Some(&accepted))
+        .err()
+        .context("Published an oversized timed draft")?;
+    let manual_error = store
+        .write_retained(&snapshot, None)
+        .err()
+        .context("Published an oversized manual draft")?;
+    assert_eq!(timed_error.to_string(), "Recovery copy exceeds 4 MiB");
+    assert_eq!(manual_error.to_string(), "Recovery copy exceeds 4 MiB");
+    assert_eq!(store.usage()?, (1, MAX_SNAPSHOT));
+    assert_eq!(fs::read(accepted.path())?, accepted_bytes);
+    assert_eq!(fs::read(source)?, PROJECT);
+    Ok(())
+}
+
+#[test]
 fn recovery_store_reclaims_abandoned_stages_only_after_writer_unlocks() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (store, source, snapshot) = draft(root.path(), "first")?;

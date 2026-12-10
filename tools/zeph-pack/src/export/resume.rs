@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
@@ -101,7 +99,7 @@ pub(super) fn verify_existing(
     verify_file(
         manifest,
         relative,
-        File::open(project_file(&output, relative)?)?,
+        &File::open(project_file(&output, relative)?)?,
     )?;
     verify_paths(&output, &mut expected_paths(&evidence.content)?)?;
     validate_standalone(&output)?;
@@ -109,14 +107,16 @@ pub(super) fn verify_existing(
     let files = evidence.content.len();
     let mut bytes = 0u64;
     visit_package(&output, &evidence.content, |entry, relative, file| {
-        let metadata = verify_file(entry, relative, file)?;
+        let metadata = verify_file(entry, relative, &file)?;
         #[cfg(unix)]
         if entry.path == player_name && delivery.target.local() {
-            ensure!(
-                metadata.permissions().mode() & 0o111 != 0,
-                "Packaged player {} is no longer executable. Restore its execute permissions or export a fresh package.",
-                relative.display()
-            );
+            let player = output.join(relative);
+            zeph_fs::check_executable_access(&file, &player).with_context(|| {
+                format!(
+                    "Packaged player {} is no longer executable. Restore its execute permissions or export a fresh package.",
+                    player.display()
+                )
+            })?;
         }
         bytes = bytes
             .checked_add(metadata.len())
@@ -155,7 +155,7 @@ pub(super) fn verify_existing(
     })
 }
 
-fn verify_file(entry: &ContentFile, relative: &Path, file: File) -> Result<fs::Metadata> {
+fn verify_file(entry: &ContentFile, relative: &Path, file: &File) -> Result<fs::Metadata> {
     let metadata = file.metadata()?;
     ensure!(
         metadata.len() == entry.bytes

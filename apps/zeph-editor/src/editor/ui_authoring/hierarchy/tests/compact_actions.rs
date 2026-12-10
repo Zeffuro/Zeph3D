@@ -66,7 +66,15 @@ fn compact_hierarchy_accessibility_can_reveal_ui_document_without_window_focus()
         true,
         vec![egui::Event::WindowFocused(true), press(egui::Key::Enter)],
     );
-    assert!(text_position(&draw(true, Vec::new()), show_document).is_some());
+    let keyboard_open = draw(true, Vec::new());
+    assert!(text_position(&keyboard_open, show_document).is_some());
+    let add_root = button_id(&keyboard_open, "Add root…");
+    draw(true, vec![press(egui::Key::Tab)]);
+    assert_eq!(
+        ctx.memory(|memory| memory.focused().map(|id| id.accesskit_id())),
+        Some(add_root),
+        "first Tab should move to a menu action"
+    );
     let lost = draw(false, vec![egui::Event::WindowFocused(false)]);
     assert!(text_position(&lost, show_document).is_some());
 

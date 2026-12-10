@@ -131,11 +131,13 @@ pub fn check_native(package: &Path, expected_assembly_blake3: &str) -> Result<Na
         );
         #[cfg(unix)]
         if entry.path == player_name {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                metadata.permissions().mode() & 0o111 != 0,
-                "Restore execute permission to {player_name} on the target before checking the package"
-            );
+            let player = package.join(relative);
+            zeph_fs::check_executable_access(&file, &player).with_context(|| {
+                format!(
+                    "Restore execute permission to {} on the target before checking the package",
+                    player.display()
+                )
+            })?;
         }
         stage.copy(relative, file.take(entry.bytes.saturating_add(1)))?;
         ensure!(

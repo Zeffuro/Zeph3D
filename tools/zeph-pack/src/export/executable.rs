@@ -103,13 +103,13 @@ fn inspect(path: &Path, expected_target: Option<Target>) -> Result<PlayerHeader>
         }
     };
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            !expected_target.is_some_and(|target| target.local())
-                || metadata.permissions().mode() & 0o111 != 0,
-            "Player file needs executable permission (chmod +x)"
-        );
+    if expected_target.is_some_and(|target| target.local()) {
+        zeph_fs::check_executable_access(&file, path).with_context(|| {
+            format!(
+                "Player file needs executable permission (chmod +x): {}",
+                path.display()
+            )
+        })?;
     }
     Ok(result)
 }
