@@ -50,28 +50,43 @@ fn compact_hierarchy_accessibility_can_reveal_ui_document_without_window_focus()
 
     draw(true, vec![egui::Event::WindowFocused(true)]);
     let lost = draw(false, vec![egui::Event::WindowFocused(false)]);
-    assert!(text_position(&lost, show_document).is_none());
+    assert!(text_position(&lost, show_document).is_some());
+
+    let escaped = draw(
+        false,
+        vec![egui::Event::WindowFocused(false), press(egui::Key::Escape)],
+    );
+    assert!(text_position(&escaped, show_document).is_none());
+    assert_eq!(
+        ctx.memory(|memory| memory.focused().map(|id| id.accesskit_id())),
+        Some(actions)
+    );
 
     draw(
         true,
-        vec![egui::Event::WindowFocused(true), invoke(actions)],
+        vec![egui::Event::WindowFocused(true), press(egui::Key::Enter)],
     );
     assert!(text_position(&draw(true, Vec::new()), show_document).is_some());
-    let escaped = draw(
-        true,
-        vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
-    assert!(text_position(&escaped, show_document).is_none());
+    let lost = draw(false, vec![egui::Event::WindowFocused(false)]);
+    assert!(text_position(&lost, show_document).is_some());
 
-    draw(false, vec![egui::Event::WindowFocused(false)]);
-    draw(false, vec![invoke(actions)]);
+    let outside = egui::pos2(420.0, 320.0);
+    draw(
+        true,
+        vec![
+            egui::Event::WindowFocused(true),
+            egui::Event::PointerMoved(outside),
+            pointer_button(outside, true),
+        ],
+    );
+    draw(true, vec![pointer_button(outside, false)]);
+    assert!(text_position(&draw(true, Vec::new()), show_document).is_none());
+
+    draw(false, vec![egui::Event::PointerGone, invoke(actions)]);
     let item = button_id(&draw(false, Vec::new()), show_document);
+    draw(true, vec![egui::Event::WindowFocused(true)]);
+    let lost = draw(false, vec![egui::Event::WindowFocused(false)]);
+    assert_eq!(button_id(&lost, show_document), item);
     draw(false, vec![invoke(item)]);
     assert!(text_position(&draw(false, Vec::new()), show_document).is_none());
     assert!(editor.runtime_ui_preview().is_some());
@@ -101,4 +116,23 @@ fn invoke(id: NodeId) -> egui::Event {
         target_node: id,
         data: None,
     })
+}
+
+fn press(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
 }
