@@ -208,6 +208,19 @@ impl crate::Project {
             .map(|(name, _)| name)
     }
 
+    pub fn ui_component_roots(&self, id: &AssetId) -> impl Iterator<Item = (WidgetId, &str)> {
+        self.runtime_ui_components
+            .definitions()
+            .filter(move |(_, source)| &source.document == id)
+            .map(|(name, source)| (source.widget, name))
+            .chain(
+                self.runtime_ui_components
+                    .placements(id)
+                    .iter()
+                    .map(|placement| (placement.instance.root(), placement.name.as_str())),
+            )
+    }
+
     pub fn ui_component_source(&self, id: &AssetId, widget: WidgetId) -> Option<&str> {
         self.runtime_ui_components
             .definitions()

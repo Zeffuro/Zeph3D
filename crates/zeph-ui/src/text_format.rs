@@ -67,4 +67,15 @@ impl TextFormat {
             alignment: self.alignment.layout(),
         }
     }
+
+    /// Horizontal advance and total width of a single line of bitmap cells.
+    pub fn bitmap_metrics(self, cells: usize, glyph_size: f32, scale: f32) -> (f32, f32) {
+        let advance = (glyph_size + self.letter_spacing * scale).max(0.0);
+        let width = if cells == 0 {
+            0.0
+        } else {
+            (cells - 1) as f32 * advance + glyph_size
+        };
+        (advance, width)
+    }
 }

@@ -60,15 +60,23 @@ impl Profiler {
         adapter: Option<&str>,
         timestamps: ConsoleTimestamps,
     ) -> Option<LogTarget> {
+        let copy = self.console_filters(ui, adapter);
+        ui.separator();
+        self.console_messages(ui, timestamps, copy)
+    }
+
+    fn console_filters(&mut self, ui: &mut egui::Ui, adapter: Option<&str>) -> bool {
         let console = &mut self.console;
         let mut copy = false;
         ui.horizontal_wrapped(|ui| {
-            ui.add(
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut console.query)
                     .hint_text("Search messages")
                     .desired_width(152.0)
                     .char_limit(128),
             );
+            ui.ctx()
+                .accesskit_node_builder(search.id, |node| node.set_label("Search messages"));
             for (level, title) in [
                 (None, "All"),
                 (Some(LogLevel::Status), "Messages"),
@@ -90,8 +98,16 @@ impl Profiler {
                 ui.weak(adapter);
             }
         });
-        ui.separator();
+        copy
+    }
 
+    fn console_messages(
+        &mut self,
+        ui: &mut egui::Ui,
+        timestamps: ConsoleTimestamps,
+        copy: bool,
+    ) -> Option<LogTarget> {
+        let console = &mut self.console;
         let query = console.query.trim().to_lowercase();
         console.visible.clear();
         console

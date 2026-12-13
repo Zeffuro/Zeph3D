@@ -51,11 +51,13 @@ Add terrain for a sculpted level. In **Select**, dropped models sit on their ren
 
 For a prop that should fall, give it **Rigid Body 3D** and **Box Collider 3D**. [Make a 3D crate fall](gameplay.md#make-a-3d-crate-fall).
 
-Use **Grid** beside the viewport heading to see the construction grid and the spacing between its lines. The label uses metres in 3D scenes and scene units in 2D. New editor profiles show the grid by default. Change it in the viewport, **View → Construction grid**, or Preferences. Zooming out can widen the visible spacing, and enabled move snapping makes the grid follow the chosen increment.
+Use **Grid** in the viewport toolbar to show the construction grid. The spacing beside the checkbox uses metres in 3D scenes and scene units in 2D. New editor profiles show the grid by default. Change it in the viewport, **View → Construction grid**, or Preferences. Zooming out can widen the visible spacing, and enabled move snapping makes the grid follow the chosen increment.
 
 To use a fixed or Follow camera, place a **Camera** through **Add root** and select **Use for Play** in its Inspector. Its lens and **Follow target** are editable on the Camera entity. With **Camera yaw** movement, WASD follows the chosen camera's horizontal facing. **Use automatic Play camera** restores the built-in orbit rig required for Story Shots.
 
-To give the player a goal, choose **Add → Gameplay → Goal / Finish**. Set the marker position and review the goal state, HUD and Restart options. Select the marker in the Hierarchy to edit its appearance and **Box Trigger 3D**. In Play, reach the marker to complete the goal. **Pause → Restart** resets the scene when the action is available. [Goal setup and trigger editing](gameplay.md#make-a-finish-marker)
+To give the player a goal, choose **Add → Gameplay → Goal / Finish**. Choose **Two posts** or **Cube**, set the position and review the HUD and Restart options. Select **Goal** in the Hierarchy to edit its **Box Trigger 3D**. Expand it to edit individual posts. In Play, reach the marker to complete the goal. **Pause → Restart** resets the scene when the action is available. [Goal setup and trigger editing](gameplay.md#make-a-finish-marker)
+
+For a longer first-person walk along the Z axis, select **Floor** and increase **Transform → Scale Z** from 8 to 16. This extends the ground beyond the finish.
 
 Press **F5**, click the game view and use **WASD** to move. For a game that uses jumping, enable **Jump** in the Character Controller. You can also opt in with **Enable Jump** when creating a Third Person project. The default binding is **Space**. Right mouse drag orbits the automatic camera. Adjust walkable slope, step height, and ground snap under **Character Controller → Terrain Movement**. The automatic camera checks the same world collision geometry. Under **Scene Settings → Character → Camera rig**, **Obstruction response** offers **Pull in** and **Raise when close**. The raised view tries a higher angle when the camera would otherwise get too close and returns to the requested angle when clear. Save, then run a **Checked** export to test the result outside the editor.
 
@@ -204,7 +206,7 @@ Click an authored object in the viewport to select it in the hierarchy. Choose *
 
 Alt-drag orbits, middle drag pans, and the wheel dollies. Hold right mouse to look around and fly with WASD, Q and E. Hold **Shift** to move at three times the current fly speed. Release the mouse button or press **Escape** to end the gesture. **F** frames the current selection when the viewport has focus. **View → Camera → Axis views** offers Front, Back, Left, Right, Top and Bottom orthographic views. The Camera menu also has perspective, free orthographic projection and fly speed controls.
 
-Left-drag the center of the orientation ring to orbit. Click a signed axis to snap to its view, or use the button below the ring to switch projection.
+Left-drag the center of the orientation ring to orbit. Click a signed axis to snap to its view, or use the button below the ring to switch projection. The ring moves to avoid visible game UI and the camera preview. If neither side has room, use **View → Camera**.
 
 ### Place a camera
 

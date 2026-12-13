@@ -87,18 +87,18 @@ pub(super) fn widget_label(node: &Node) -> String {
     format!("{} ({})", widget_name(node), node.id)
 }
 
-struct DocumentTree<'a> {
+pub(in crate::editor) struct DocumentTree<'a> {
     widgets: BTreeMap<WidgetId, &'a Node>,
 }
 
 impl<'a> DocumentTree<'a> {
-    fn new(document: &'a Document) -> Self {
+    pub(in crate::editor) fn new(document: &'a Document) -> Self {
         Self {
             widgets: document.nodes.iter().map(|node| (node.id, node)).collect(),
         }
     }
 
-    fn ancestry(&self, node: &'a Node) -> impl Iterator<Item = &'a Node> {
+    pub(in crate::editor) fn ancestry(&self, node: &'a Node) -> impl Iterator<Item = &'a Node> {
         std::iter::successors(Some(node), |node| self.widgets.get(&node.parent?).copied())
     }
 
@@ -140,8 +140,12 @@ impl WidgetInputs<'_> {
         }
     }
 
-    pub(super) fn number(&mut self, ui: &mut egui::Ui, value: egui::DragValue<'_>) {
-        self.formatted_number(ui, value, |number| (number as f32).to_string());
+    pub(super) fn number(
+        &mut self,
+        ui: &mut egui::Ui,
+        value: egui::DragValue<'_>,
+    ) -> egui::Response {
+        self.formatted_number(ui, value, |number| (number as f32).to_string())
     }
 
     pub(super) fn number_f64(&mut self, ui: &mut egui::Ui, value: egui::DragValue<'_>) {
@@ -153,22 +157,27 @@ impl WidgetInputs<'_> {
         ui: &mut egui::Ui,
         value: egui::DragValue<'_>,
         format: impl Fn(f64) -> String + 'static,
-    ) {
-        let value = value.clamp_existing_to_range(false);
+    ) -> egui::Response {
         let id = ui.next_auto_id();
-        let value = if ui.memory(|memory| memory.has_focus(id)) {
-            // DragValue parses its edit buffer on blur, even when it was never changed.
-            value.custom_formatter(move |number, _| format(number))
-        } else {
-            value
-        };
-        let response = ui.add(value);
+        let context = ui.ctx().clone();
+        let display = ui.style().number_formatter.clone();
+        let response = ui.add(value.clamp_existing_to_range(false).custom_formatter(
+            move |number, decimals| {
+                // DragValue can move focus before creating the buffer it parses on blur.
+                if context.memory(|memory| memory.has_focus(id)) {
+                    format(number)
+                } else {
+                    display.format(number, decimals)
+                }
+            },
+        ));
         if response.enabled() && response.dragged() {
             self.dragging = true;
             self.active = Some(response.id);
         } else {
             self.track(&response);
         }
+        response
     }
 }
 
@@ -395,9 +404,10 @@ pub(super) fn linked_widget(
 }
 
 fn caption(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>) {
+    let id = ui.make_persistent_id(("widget-caption", node.id));
     if matches!(node.kind, Widget::ShapedLabel { .. }) {
         property_row(ui, "Text", |ui, row| {
-            let text = caption_input(ui, &mut node.text, true)
+            let text = caption_input(ui, id, &mut node.text, true)
                 .labelled_by(row)
                 .on_hover_text(
                     "Enter or Shift+Enter adds a line. Click away or press Ctrl+Enter to apply.",
@@ -424,16 +434,20 @@ fn caption(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>) {
             "Text"
         };
         property_row(ui, label, |ui, row| {
-            inputs.text(&caption_input(ui, &mut node.text, false).labelled_by(row));
+            inputs.text(&caption_input(ui, id, &mut node.text, false).labelled_by(row));
         });
     }
 }
 
-fn caption_input(ui: &mut egui::Ui, value: &mut String, multiline: bool) -> egui::Response {
+fn caption_input(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    value: &mut String,
+    multiline: bool,
+) -> egui::Response {
     use egui::accesskit::{Action, ActionData};
 
     // Reserve the same ID slot as an ordinary TextEdit.
-    let id = ui.next_auto_id();
     ui.skip_ahead_auto_ids(1);
     if ui.is_enabled() {
         let replacement = ui.input_mut(|input| {
@@ -555,6 +569,37 @@ pub(super) fn layer_focus(
     .then_some(RuntimeUiEdit::SetLayerFocus { layer, focus })
 }
 
+pub(super) fn selector(
+    ui: &mut egui::Ui,
+    id: impl egui::AsIdSalt,
+    label: egui::Id,
+    caption: impl Into<egui::WidgetText>,
+    choices: impl FnOnce(&mut egui::Ui),
+) {
+    let width = ui
+        .available_rect_before_wrap()
+        .intersect(ui.clip_rect())
+        .width()
+        .max(0.0);
+    ui.set_max_width(width);
+    if width < ui.spacing().combo_width {
+        let spacing = ui.spacing_mut();
+        spacing.button_padding.x = 2.0;
+        spacing.icon_width = 10.0;
+        spacing.icon_spacing = 2.0;
+    }
+    let response = egui::ComboBox::from_id_salt(id)
+        .width(width.min(ui.spacing().combo_width))
+        .wrap()
+        .selected_text(caption)
+        .show_ui(ui, choices)
+        .response
+        .labelled_by(label);
+    if response.gained_focus() && !ui.clip_rect().contains_rect(response.rect) {
+        response.scroll_to_me(None);
+    }
+}
+
 fn widget_choice<'a>(
     ui: &mut egui::Ui,
     label: &str,
@@ -571,18 +616,14 @@ fn widget_choice<'a>(
         );
     property_row(ui, label, |ui, row| {
         let mut changed = false;
-        egui::ComboBox::from_id_salt("ui-widget-choice")
-            .selected_text(caption)
-            .show_ui(ui, |ui| {
-                changed |= ui.selectable_value(value, None, none).changed();
-                for node in choices {
-                    changed |= ui
-                        .selectable_value(value, Some(node.id), widget_label(node))
-                        .changed();
-                }
-            })
-            .response
-            .labelled_by(row);
+        selector(ui, "ui-widget-choice", row, caption, |ui| {
+            changed |= ui.selectable_value(value, None, none).changed();
+            for node in choices {
+                changed |= ui
+                    .selectable_value(value, Some(node.id), widget_label(node))
+                    .changed();
+            }
+        });
         changed
     })
 }

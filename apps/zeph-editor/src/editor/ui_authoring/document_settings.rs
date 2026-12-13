@@ -24,6 +24,11 @@ impl Authoring {
         document: &Document,
         project: &Project,
     ) -> Option<PanelAction> {
+        let width = ui
+            .available_rect_before_wrap()
+            .intersect(ui.clip_rect())
+            .width();
+        ui.set_max_width(width.max(0.0));
         let reveal = self.reveal_document_section.take();
         let settings = self
             .settings
@@ -39,7 +44,9 @@ impl Authoring {
         if reveal == Some(DocumentSection::Document) {
             heading.scroll_to_me(Some(egui::Align::TOP));
         }
-        ui.weak(egui::RichText::new(document_id.as_str()).monospace());
+        ui.add(
+            egui::Label::new(egui::RichText::new(document_id.as_str()).monospace().weak()).wrap(),
+        );
         if count > 1 {
             let titles = uses
                 .map(|scene| scene_caption(scene, scene_title_collides(scene, &project.scenes)))
@@ -73,7 +80,7 @@ impl Authoring {
         if reveal == Some(DocumentSection::Scene) {
             heading.scroll_to_me(Some(egui::Align::TOP));
         }
-        ui.weak(attachment::summary(scene));
+        ui.add(egui::Label::new(egui::RichText::new(attachment::summary(scene)).weak()).wrap());
         if scene.runtime_ui_mode() == RuntimeUiMode::Inherit
             && !scene.has_runtime_ui_override()
             && ui.button("Attach another UI document…").clicked()

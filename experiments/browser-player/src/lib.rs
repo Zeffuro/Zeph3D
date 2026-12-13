@@ -34,7 +34,7 @@ pub struct Renderer {
     camera_buffer: gpu::Buffer,
     depth_view: gpu::TextureView,
     surface_view_format: gpu::TextureFormat,
-    failure: Arc<Mutex<Option<String>>>,
+    failure: Arc<RenderFailure>,
 }
 
 #[wasm_bindgen]
@@ -154,17 +154,20 @@ pub async fn open_renderer(
     require_limits(&required_limits, &device_limits)
         .map_err(|message| probe.blocked("device_limits", message))?;
 
-    let failure = Arc::new(Mutex::new(None));
+    let failure = Arc::new(RenderFailure {
+        message: Mutex::new(None),
+        on_probe: probe.on_probe.clone(),
+    });
     let device_loss = Arc::clone(&failure);
     device.set_device_lost_callback(move |reason, message| {
-        record_failure(
-            &device_loss,
+        device_loss.record(
+            "device_lost",
             format!("WebGPU device was lost ({reason:?}). {message}"),
         );
     });
     let uncaptured_error = Arc::clone(&failure);
     device.on_uncaptured_error(Arc::new(move |error| {
-        record_failure(&uncaptured_error, format!("WebGPU draw failed. {error}"));
+        uncaptured_error.record("draw_error", format!("WebGPU draw failed. {error}"));
     }));
 
     let internal = device.push_error_scope(gpu::ErrorFilter::Internal);
@@ -254,7 +257,7 @@ pub async fn open_renderer(
             ));
         }
     }
-    if let Some(message) = read_failure(&failure) {
+    if let Some(message) = failure.message() {
         return Err(probe.blocked("renderer_setup", message));
     }
     probe.report["surfaceFormat"] = json!(format!("{surface_view_format:?}"));
@@ -278,7 +281,7 @@ pub async fn open_renderer(
 #[wasm_bindgen]
 impl Renderer {
     pub fn draw(&self, x: f32, z: f32, yaw: f32, pitch: f32) -> Result<bool, JsValue> {
-        if let Some(message) = read_failure(&self.failure) {
+        if let Some(message) = self.failure.message() {
             return Err(js_error(&message));
         }
         if ![x, z, yaw, pitch].iter().all(|value| value.is_finite()) {
@@ -566,10 +569,28 @@ fn js_error(message: &str) -> JsValue {
     js_sys::Error::new(message).into()
 }
 
-fn record_failure(failure: &Mutex<Option<String>>, message: String) {
-    failure.lock().unwrap().get_or_insert(message);
+struct RenderFailure {
+    message: Mutex<Option<String>>,
+    on_probe: Function,
 }
 
-fn read_failure(failure: &Mutex<Option<String>>) -> Option<String> {
-    failure.lock().unwrap().clone()
+impl RenderFailure {
+    fn message(&self) -> Option<String> {
+        self.message.lock().unwrap().clone()
+    }
+
+    fn record(&self, reason: &str, message: String) {
+        {
+            let mut first = self.message.lock().unwrap();
+            if first.is_some() {
+                return;
+            }
+            *first = Some(message.clone());
+        }
+        // A lost surface can stop animation frames before the next draw.
+        let event = json!({"stage": "blocked", "reason": reason, "message": message});
+        let _ = self
+            .on_probe
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str(&event.to_string()));
+    }
 }

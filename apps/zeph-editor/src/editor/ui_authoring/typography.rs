@@ -84,22 +84,25 @@ pub(super) fn entry_controls(
 }
 
 fn font_size(ui: &mut egui::Ui, node: &mut Node, inputs: &mut WidgetInputs<'_>, before: f32) {
-    property_row(ui, "Font size", |ui, _| {
+    property_row(ui, "Font size", |ui, row| {
         ui.horizontal_wrapped(|ui| {
             let mut size = before;
-            inputs.number(
-                ui,
-                egui::DragValue::new(&mut size)
-                    .range(Node::FONT_SIZE_RANGE)
-                    .suffix(" px"),
-            );
+            inputs
+                .number(
+                    ui,
+                    egui::DragValue::new(&mut size)
+                        .range(Node::FONT_SIZE_RANGE)
+                        .suffix(" px"),
+                )
+                .labelled_by(row);
             if size != before {
                 node.font_size = Some(size);
             }
-            if ui
-                .add_enabled(node.font_size.is_some(), egui::Button::new("Reset"))
-                .clicked()
-            {
+            let reset = ui.add_enabled(node.font_size.is_some(), egui::Button::new("Reset"));
+            ui.ctx().accesskit_node_builder(reset.id, |node| {
+                node.set_label("Reset Font size");
+            });
+            if reset.clicked() {
                 node.font_size = None;
             }
         })
@@ -114,13 +117,16 @@ fn effects(ui: &mut egui::Ui, effects: &mut TextEffects, inputs: &mut WidgetInpu
     if let Some(outline) = &mut effects.outline {
         property_row(ui, "Width", |ui, _| {
             ui.horizontal_wrapped(|ui| {
-                inputs.number(
+                let width = inputs.number(
                     ui,
                     egui::DragValue::new(&mut outline.width)
                         .range(TextOutline::WIDTH_RANGE)
                         .speed(0.1)
                         .suffix(" px"),
                 );
+                ui.ctx().accesskit_node_builder(width.id, |node| {
+                    node.set_label("Outline width");
+                });
                 ui.color_edit_button_rgba_unmultiplied(&mut outline.color)
                     .on_hover_text("Outline color");
             })
@@ -133,15 +139,22 @@ fn effects(ui: &mut egui::Ui, effects: &mut TextEffects, inputs: &mut WidgetInpu
     if let Some(shadow) = &mut effects.shadow {
         property_row(ui, "Offset", |ui, _| {
             ui.horizontal_wrapped(|ui| {
-                for (label, value) in ["X ", "Y "].into_iter().zip(&mut shadow.offset) {
-                    inputs.number(
+                for ((prefix, name), value) in
+                    [("X ", "Shadow offset X"), ("Y ", "Shadow offset Y")]
+                        .into_iter()
+                        .zip(&mut shadow.offset)
+                {
+                    let offset = inputs.number(
                         ui,
                         egui::DragValue::new(value)
                             .range(TextShadow::OFFSET_RANGE)
                             .speed(0.25)
-                            .prefix(label)
+                            .prefix(prefix)
                             .suffix(" px"),
                     );
+                    ui.ctx().accesskit_node_builder(offset.id, |node| {
+                        node.set_label(name);
+                    });
                 }
                 ui.color_edit_button_rgba_unmultiplied(&mut shadow.color)
                     .on_hover_text("Shadow color");
@@ -151,14 +164,16 @@ fn effects(ui: &mut egui::Ui, effects: &mut TextEffects, inputs: &mut WidgetInpu
 }
 
 fn spacing(ui: &mut egui::Ui, label: &str, value: &mut f32, inputs: &mut WidgetInputs<'_>) {
-    property_row(ui, label, |ui, _| {
-        inputs.number(
-            ui,
-            egui::DragValue::new(value)
-                .range(TextFormat::SPACING_RANGE)
-                .speed(0.25)
-                .suffix(" px"),
-        );
+    property_row(ui, label, |ui, row| {
+        inputs
+            .number(
+                ui,
+                egui::DragValue::new(value)
+                    .range(TextFormat::SPACING_RANGE)
+                    .speed(0.25)
+                    .suffix(" px"),
+            )
+            .labelled_by(row);
     });
 }
 

@@ -355,6 +355,21 @@ impl ScriptEditor {
         }
         let shader_changed = files::Kind::of(&doc.id) == files::Kind::Wgsl;
         if let Err(error) = doc.save(assets, session) {
+            #[cfg(windows)]
+            let error = {
+                use windows_sys::Win32::Foundation::{
+                    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+                };
+                let code = error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error)
+                    .map(|code| code as u32);
+                if matches!(code, Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)) {
+                    error.context("Close the app locking the file, then save again")
+                } else {
+                    error
+                }
+            };
             doc.save_error = Some(format!("{error:#}"));
             return Err(error);
         }

@@ -1713,6 +1713,8 @@ unsafe fn public_window_callback_inner(
             use crate::event::WindowEvent::CursorLeft;
             {
                 let mut w = userdata.window_state_lock();
+                // Consumers discard the position on CursorLeft, even for same-pixel reentry.
+                w.mouse.last_position = None;
                 w.mouse.set_cursor_flags(window, |f| f.set(CursorFlags::IN_WINDOW, false)).ok();
             }
 

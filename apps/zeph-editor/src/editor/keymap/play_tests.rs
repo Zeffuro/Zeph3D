@@ -26,6 +26,7 @@ fn key(logical: Key, physical: Key, modifiers: Modifiers, pressed: bool) -> egui
 }
 
 fn frame(ctx: &egui::Context, editor: &mut Editor, events: Vec<egui::Event>) -> Result<bool> {
+    editor.use_synthetic_game_input();
     let mut used = false;
     let mut sampled = Ok(());
     let modifiers = events

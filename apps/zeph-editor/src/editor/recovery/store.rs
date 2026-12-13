@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use zeph_render::{Project, editing::EditSession};
 
 use crate::editor::Document;
@@ -28,36 +29,61 @@ const STAGE_RANDOM_LEN: usize = 12;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Snapshot {
+pub(super) struct Snapshot<M = serde_json::Value> {
     version: u32,
     source: PathBuf,
     base_hash: String,
     pub base_modified: Option<SystemTime>,
     pub created: SystemTime,
-    pub manifest: serde_json::Value,
+    pub manifest: M,
 }
 
-impl Snapshot {
+impl Snapshot<Box<RawValue>> {
     pub fn from_session(document: &Document, session: &EditSession) -> Result<Self> {
+        Self::capture(document, session)?.validate()
+    }
+
+    pub fn capture(document: &Document, session: &EditSession) -> Result<Self> {
         ensure!(
             session.is_dirty() && !session.has_active_transaction(),
             "Recovery requires committed unsaved edits"
         );
-        let manifest = serde_json::to_vec(session.project())?;
-        Project::read_manifest(manifest.as_slice())
-            .context("validate serialized project manifest")?;
         Ok(Self {
             version: VERSION,
             source: document.source_path().to_owned(),
             base_hash: document.source_fingerprint(),
             base_modified: document.source_modified(),
             created: SystemTime::now(),
-            manifest: serde_json::from_slice(&manifest)?,
+            manifest: to_raw_value(session.project())?,
         })
     }
 
-    pub fn matches_source(&self, document: &Document) -> bool {
-        self.source == document.source_path() && self.base_hash == document.source_fingerprint()
+    fn validate(mut self) -> Result<Self> {
+        Project::read_manifest_bytes(self.manifest.get().as_bytes())
+            .context("validate serialized project manifest")?;
+        // The V1 Value reader treats this key specially inside opaque component data.
+        if self
+            .manifest
+            .get()
+            .contains(r#""$serde_json::private::RawValue":"#)
+        {
+            let value: serde_json::Value = serde_json::from_str(self.manifest.get())?;
+            self.manifest = to_raw_value(&value)?;
+        }
+        Ok(self)
+    }
+
+    pub fn prepare(self) -> Result<PreparedSnapshot> {
+        self.validate()?.encode()
+    }
+}
+
+impl<M: Serialize> Snapshot<M> {
+    fn encode(&self) -> Result<PreparedSnapshot> {
+        Ok(PreparedSnapshot {
+            created: self.created,
+            bytes: self.bytes()?,
+        })
     }
 
     fn bytes(&self) -> Result<Vec<u8>> {
@@ -67,6 +93,17 @@ impl Snapshot {
             "Recovery copy exceeds 4 MiB"
         );
         Ok(bytes)
+    }
+}
+
+pub(super) struct PreparedSnapshot {
+    created: SystemTime,
+    bytes: Vec<u8>,
+}
+
+impl Snapshot {
+    pub fn matches_source(&self, document: &Document) -> bool {
+        self.source == document.source_path() && self.base_hash == document.source_fingerprint()
     }
 
     fn from_bytes(bytes: &[u8]) -> Result<Self> {
@@ -140,6 +177,12 @@ impl OwnedCopy {
 pub(super) struct RetainedCopy {
     path: PathBuf,
     fingerprint: blake3::Hash,
+}
+
+impl RetainedCopy {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 pub(super) struct Store {
@@ -264,18 +307,36 @@ impl Store {
             .is_some_and(|suffix| suffix.starts_with(MANUAL_PREFIX))
     }
 
-    pub fn write(&self, snapshot: &Snapshot, previous: Option<&OwnedCopy>) -> Result<OwnedCopy> {
+    #[cfg(test)]
+    pub fn write(
+        &self,
+        snapshot: &Snapshot<impl Serialize>,
+        previous: Option<&OwnedCopy>,
+    ) -> Result<OwnedCopy> {
+        self.publish(snapshot.encode()?, previous)
+    }
+
+    pub fn publish(
+        &self,
+        snapshot: PreparedSnapshot,
+        previous: Option<&OwnedCopy>,
+    ) -> Result<OwnedCopy> {
         if let Some(previous) = previous {
             self.check_path(previous.path())?;
         }
-        let bytes = snapshot.bytes()?;
         let lock = self.try_lock()?;
-        self.write_with_lock(&lock, snapshot, &bytes, previous, CopyKind::Timed)
+        self.write_with_lock(
+            &lock,
+            snapshot.created,
+            &snapshot.bytes,
+            previous,
+            CopyKind::Timed,
+        )
     }
 
     pub fn write_retained(
         &self,
-        snapshot: &Snapshot,
+        snapshot: &Snapshot<impl Serialize>,
         previous: Option<&RetainedCopy>,
     ) -> Result<RetainedCopy> {
         let bytes = snapshot.bytes()?;
@@ -296,7 +357,8 @@ impl Store {
                 .is_ok_and(|bytes| blake3::hash(&bytes) == previous.fingerprint)
                 .then_some(copy)
         });
-        let copy = self.write_with_lock(&lock, snapshot, &bytes, replace, CopyKind::Manual)?;
+        let copy =
+            self.write_with_lock(&lock, snapshot.created, &bytes, replace, CopyKind::Manual)?;
         Ok(RetainedCopy {
             path: copy.path().to_owned(),
             fingerprint: blake3::hash(&bytes),
@@ -306,7 +368,7 @@ impl Store {
     fn write_with_lock(
         &self,
         lock: &StoreLock,
-        snapshot: &Snapshot,
+        created: SystemTime,
         bytes: &[u8],
         previous: Option<&OwnedCopy>,
         kind: CopyKind,
@@ -322,7 +384,7 @@ impl Store {
             contents = self.contents()?;
         }
         let retire = self.plan_retirement(&contents.copies, bytes.len() as u64, previous, None)?;
-        let owned = self.write_locked(lock, snapshot, bytes, previous, kind)?;
+        let owned = self.write_locked(lock, created, bytes, previous, kind)?;
         for copy in &retire {
             self.remove_locked(copy)?;
         }
@@ -336,8 +398,7 @@ impl Store {
         fingerprint: blake3::Hash,
     ) -> Result<OwnedCopy> {
         let lock = self.try_lock()?;
-        let source = self.claim_unchanged(source, fingerprint)?;
-        let bytes = snapshot.bytes()?;
+        let (source, bytes) = self.claim_unchanged(source, fingerprint)?;
         let mut contents = self.contents()?;
         if contents.remove_abandoned_stages(&lock).is_err() {
             return Ok(source);
@@ -347,7 +408,7 @@ impl Store {
             // Restoring an existing copy must not evict another draft.
             return Ok(source);
         }
-        self.write_locked(&lock, snapshot, &bytes, None, CopyKind::Timed)
+        self.write_locked(&lock, snapshot.created, &bytes, None, CopyKind::Timed)
     }
 
     pub fn claim_retained_for_restore(
@@ -357,23 +418,29 @@ impl Store {
     ) -> Result<OwnedCopy> {
         let _lock = self.try_lock()?;
         self.claim_unchanged(path, fingerprint)
+            .map(|(copy, _)| copy)
     }
 
-    fn claim_unchanged(&self, path: &Path, fingerprint: blake3::Hash) -> Result<OwnedCopy> {
+    fn claim_unchanged(
+        &self,
+        path: &Path,
+        fingerprint: blake3::Hash,
+    ) -> Result<(OwnedCopy, Vec<u8>)> {
         self.check_path(path)?;
         ensure!(path.is_file(), "The recovery copy is no longer available");
         let copy = self.claim(path)?;
+        let bytes = self.read_bytes(copy.path())?;
         ensure!(
-            blake3::hash(&self.read_bytes(copy.path())?) == fingerprint,
+            blake3::hash(&bytes) == fingerprint,
             "The recovery copy changed before it could be restored"
         );
-        Ok(copy)
+        Ok((copy, bytes))
     }
 
     fn write_locked(
         &self,
         _lock: &StoreLock,
-        snapshot: &Snapshot,
+        created: SystemTime,
         bytes: &[u8],
         previous: Option<&OwnedCopy>,
         kind: CopyKind,
@@ -397,8 +464,7 @@ impl Store {
             .and_then(|name| name.to_str())
             .and_then(stage_id)
             .context("Invalid recovery stage name")?;
-        let timestamp = snapshot
-            .created
+        let timestamp = created
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
@@ -412,6 +478,7 @@ impl Store {
         self.claim(&path)
     }
 
+    #[cfg(test)]
     pub fn read(&self, path: &Path) -> Result<Snapshot> {
         Snapshot::from_bytes(&self.read_bytes(path)?)
     }
@@ -419,6 +486,10 @@ impl Store {
     pub fn read_for_restore(&self, path: &Path) -> Result<(Snapshot, blake3::Hash)> {
         let bytes = self.read_bytes(path)?;
         Ok((Snapshot::from_bytes(&bytes)?, blake3::hash(&bytes)))
+    }
+
+    pub fn fingerprint(&self, path: &Path) -> Result<blake3::Hash> {
+        Ok(blake3::hash(&self.read_bytes(path)?))
     }
 
     fn read_bytes(&self, path: &Path) -> Result<Vec<u8>> {
@@ -449,9 +520,15 @@ impl Store {
         Ok(false)
     }
 
-    pub fn remove_owned(&self, copy: &OwnedCopy) -> Result<()> {
+    pub fn remove_owned(&self, copy: &OwnedCopy, expected: Option<blake3::Hash>) -> Result<()> {
         let _lock = self.try_lock()?;
         self.check_path(copy.path())?;
+        if let Some(expected) = expected {
+            ensure!(
+                self.fingerprint(copy.path())? == expected,
+                "The recovery copy changed. Reopen Recovery Copies to review it."
+            );
+        }
         self.remove_locked(copy)
     }
 

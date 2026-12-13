@@ -78,13 +78,12 @@ impl Inspector {
             let available = bounds.width();
             let axis_overhead = AXIS_WIDTH + 2.0 * CONTROL_GAP;
             let column_width = (available - 2.0 * COLUMN_GAP) / 3.0;
-            let min_column_width = if linked {
-                118.0
-            } else {
-                axis_overhead + ICON_WIDTH + MIN_NUMBER_WIDTH
-            };
+            let single_width = axis_overhead + ICON_WIDTH + MIN_NUMBER_WIDTH;
+            let min_column_width = if linked { 118.0 } else { single_width };
             let compact = column_width >= min_column_width;
-            let (reset_text, reset_width) = if compact || available < 115.0 {
+            let (reset_text, reset_width) = if available < single_width {
+                ("↺", ui.spacing().interact_size.y.min(ICON_WIDTH))
+            } else if compact || available < 115.0 {
                 ("↺", ICON_WIDTH)
             } else {
                 ("Default", 53.0)
@@ -192,12 +191,16 @@ impl Inspector {
         let mut row = |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = CONTROL_GAP;
+                if layout.number_width < MIN_NUMBER_WIDTH {
+                    ui.spacing_mut().button_padding.x = 1.0;
+                }
                 let label = ui
                     .add_sized(
                         [AXIS_WIDTH, height],
                         egui::Label::new(theme::axis_text(ui, axis)),
                     )
                     .on_hover_text(format!("{property_label} {axis}"));
+                theme::qualify_axis_label(&label, property_label, axis);
                 let number_size = egui::vec2(layout.number_width, height);
                 if mode == InspectorMode::ExternalPreview {
                     let value = if mixed {
@@ -246,13 +249,12 @@ impl Inspector {
                 );
                 number.shrink_clip_rect(rect);
                 number.spacing_mut().interact_size = number_size;
+                let hint = value_hint(show_mixed, editing.map_or(current, |drag| drag.value));
                 let response = number
                     .add_enabled(idle || editing.is_some(), drag)
                     .labelled_by(label.id)
-                    .on_hover_text(value_hint(
-                        show_mixed,
-                        editing.map_or(current, |drag| drag.value),
-                    ));
+                    .on_hover_text(&hint)
+                    .on_disabled_hover_text(hint);
                 if editing.is_some() {
                     let mark = rect.shrink(2.0);
                     ui.painter().line_segment(

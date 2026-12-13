@@ -203,18 +203,12 @@ impl EntitySkins {
             return None;
         }
         let binding = self.bindings.get(spawned.slot as usize)?;
-        let asset = &self.assets[binding.asset].asset;
-        let index = usize::from(binding.playback.clip);
-        let duration = asset.clips().get(index)?.duration;
-        let seconds = binding
-            .playback
-            .clip_seconds(spawned.seconds(sampled_seconds), duration);
-        Some(crate::SpawnedClipSnapshot {
-            index,
-            name: asset.clip_name(index),
-            seconds,
-            progress: seconds / duration,
-        })
+        crate::DirectClipSnapshot::from_playback(
+            &self.assets[binding.asset].asset,
+            binding.playback,
+            binding.playback.clip,
+            spawned.seconds(sampled_seconds),
+        )
     }
 
     pub(crate) fn take_machines(&mut self) -> AnimationMachines {
@@ -251,6 +245,31 @@ impl EntitySkins {
                 .is_some_and(|placed| placed.entity == entity)
         })?;
         Some((slot as u32, &self.assets[binding.asset].asset))
+    }
+
+    pub(in crate::presenter) fn placed_direct_playback(
+        &self,
+        entity: &str,
+        sampled_seconds: f64,
+        character: Option<&CharacterScene>,
+    ) -> Option<(&SkinAsset, AnimationPlayback, f64)> {
+        if self.authored {
+            return None;
+        }
+        let (slot, asset) = self.placed_skin(entity)?;
+        let sample = self
+            .select_sample(
+                slot,
+                &self.bindings[slot as usize],
+                None,
+                (sampled_seconds, sampled_seconds),
+                character,
+            )
+            .ok()?;
+        match sample {
+            SkinSample::Playback(playback, seconds) => Some((asset, playback, seconds)),
+            _ => None,
+        }
     }
 
     pub(in crate::presenter) fn sample_joints(

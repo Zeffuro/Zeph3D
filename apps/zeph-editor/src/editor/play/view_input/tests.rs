@@ -12,16 +12,18 @@ const OUTSIDE: egui::Pos2 = pos2(680.0, 325.0);
 fn editor(bind_right_button: bool) -> Result<Editor> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
     let mut editor = Editor::from_session(EditSession::load(&path)?, &path, None);
+    let mut map = editor.session.project().input_map().clone();
+    map.bindings
+        .retain(|binding| !matches!(binding.control, Control::Gamepad(_)));
     if bind_right_button {
-        let mut map = editor.session.project().input_map().clone();
         map.bindings.push(Binding {
             action: Action::MoveRight,
             context: Context::Gameplay,
             control: Control::Mouse(MouseControl::Right),
             modifiers: Default::default(),
         });
-        editor.session.execute(EditCommand::SetInputMap { map })?;
     }
+    editor.session.execute(EditCommand::SetInputMap { map })?;
     editor.select("character-course".into());
     editor.change_play(Command::Start)?;
     editor.change_play(Command::Pause)?;
@@ -48,7 +50,8 @@ fn frame(
         |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 editor.validate_game_input_capture(ui.ctx(), true);
-                let view = ui.allocate_response(vec2(480.0, 300.0), egui::Sense::click_and_drag());
+                let (rect, _) = ui.allocate_exact_size(vec2(480.0, 300.0), egui::Sense::hover());
+                let view = editor.viewport_image_response(ui, rect);
                 result = editor.game_view_input(ui, &view);
             });
         },
@@ -85,8 +88,204 @@ fn camera(editor: &Editor) -> [f32; 3] {
         .camera_eye
 }
 
+fn click_view(editor: &mut Editor, ctx: &egui::Context) -> Result<()> {
+    let press = |pressed| Event::PointerButton {
+        pos: INSIDE,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        editor,
+        ctx,
+        true,
+        vec![Event::PointerMoved(INSIDE), press(true), press(false)],
+    )?;
+    assert!(editor.game_input_captured(ctx));
+    Ok(())
+}
+
+fn check_inactive_view(editor: &mut Editor, ctx: &egui::Context) -> Result<()> {
+    let key = |pressed| Event::Key {
+        key: Key::W,
+        physical_key: Some(Key::W),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    frame(editor, ctx, true, vec![key(true), key(false)])?;
+    editor.change_play(Command::Step)?;
+    let actions: InputFrame =
+        serde_json::from_value(editor.inspect_game_input()["last_tick"].clone())?;
+    assert!(!actions.players[0].pressed(Action::MoveForward));
+    assert!(!editor.game_input_captured(ctx));
+    Ok(())
+}
+
 #[test]
-fn play_camera_drag_uses_relative_motion_until_the_matching_release() -> Result<()> {
+fn play_activation_does_not_survive_stop() -> Result<()> {
+    let ctx = egui::Context::default();
+    let mut editor = editor(false)?;
+    frame(&mut editor, &ctx, true, vec![])?;
+    click_view(&mut editor, &ctx)?;
+    editor.change_play(Command::Stop)?;
+    editor.change_play(Command::Start)?;
+    editor.change_play(Command::Pause)?;
+    check_inactive_view(&mut editor, &ctx)?;
+    click_view(&mut editor, &ctx)?;
+    Ok(())
+}
+
+#[test]
+fn play_activation_requires_a_new_press_after_focus_loss() -> Result<()> {
+    let ctx = egui::Context::default();
+    let mut editor = editor(false)?;
+    frame(&mut editor, &ctx, true, vec![])?;
+    click_view(&mut editor, &ctx)?;
+    frame(&mut editor, &ctx, false, vec![Event::WindowFocused(false)])?;
+    frame(&mut editor, &ctx, true, vec![Event::WindowFocused(true)])?;
+    check_inactive_view(&mut editor, &ctx)?;
+    frame(&mut editor, &ctx, true, vec![button(INSIDE, true)])?;
+    assert!(editor.game_input_captured(&ctx) && editor.game_camera_dragging());
+    Ok(())
+}
+
+#[test]
+fn play_activation_ignores_keyboard_clicks_on_return() -> Result<()> {
+    let ctx = egui::Context::default();
+    let mut editor = editor(false)?;
+    frame(&mut editor, &ctx, true, vec![])?;
+    for key in [Key::Space, Key::Enter] {
+        click_view(&mut editor, &ctx)?;
+        frame(&mut editor, &ctx, false, vec![Event::WindowFocused(false)])?;
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut editor,
+            &ctx,
+            true,
+            vec![Event::WindowFocused(true), event(true), event(false)],
+        )?;
+        assert!(!editor.game_input_captured(&ctx), "{key:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn play_activation_cannot_finish_a_click_started_before_blur() -> Result<()> {
+    let ctx = egui::Context::default();
+    let mut editor = editor(false)?;
+    frame(&mut editor, &ctx, true, vec![])?;
+    let press = |pressed| Event::PointerButton {
+        pos: INSIDE,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &mut editor,
+        &ctx,
+        true,
+        vec![Event::PointerMoved(INSIDE), press(true)],
+    )?;
+    assert!(editor.game_input_captured(&ctx));
+    frame(&mut editor, &ctx, false, vec![Event::WindowFocused(false)])?;
+    frame(
+        &mut editor,
+        &ctx,
+        true,
+        vec![Event::WindowFocused(true), press(false)],
+    )?;
+    assert!(!editor.game_input_captured(&ctx));
+    click_view(&mut editor, &ctx)?;
+    Ok(())
+}
+
+#[test]
+fn play_activation_samples_only_keys_after_the_press() -> Result<()> {
+    for (button, blur) in [
+        (PointerButton::Primary, false),
+        (PointerButton::Primary, true),
+        (PointerButton::Secondary, false),
+        (PointerButton::Secondary, true),
+    ] {
+        let ctx = egui::Context::default();
+        let mut editor = editor(false)?;
+        frame(&mut editor, &ctx, true, vec![])?;
+        if blur {
+            click_view(&mut editor, &ctx)?;
+            frame(&mut editor, &ctx, false, vec![Event::WindowFocused(false)])?;
+        }
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut editor,
+            &ctx,
+            true,
+            vec![
+                Event::WindowFocused(true),
+                key(Key::W, true),
+                key(Key::W, false),
+                Event::PointerMoved(INSIDE),
+                Event::PointerButton {
+                    pos: INSIDE,
+                    button,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                key(Key::D, true),
+            ],
+        )?;
+        editor.change_play(Command::Step)?;
+        let actions: InputFrame =
+            serde_json::from_value(editor.inspect_game_input()["last_tick"].clone())?;
+        assert!(actions.players[0].pressed(Action::MoveRight));
+        assert!(
+            !actions.players[0].pressed(Action::MoveForward),
+            "{button:?} blur={blur}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn play_activation_across_travel_respects_pending_focus_loss() -> Result<()> {
+    for blur in [true, false] {
+        let ctx = egui::Context::default();
+        let mut editor = editor(false)?;
+        editor.change_play(Command::Stop)?;
+        editor.select("title-screen".into());
+        editor.change_play(Command::Start)?;
+        frame(&mut editor, &ctx, true, vec![])?;
+        click_view(&mut editor, &ctx)?;
+        if blur {
+            frame(&mut editor, &ctx, false, vec![Event::WindowFocused(false)])?;
+        }
+        editor.runtime_ui_command(zeph_ui::menu::Command::Activate)?;
+        assert_eq!(
+            editor.play.session.as_ref().unwrap().scene,
+            editor
+                .session
+                .project()
+                .scene_index(Some("player-settings"))?
+        );
+        frame(&mut editor, &ctx, true, vec![])?;
+        assert_eq!(editor.game_input_captured(&ctx), !blur);
+    }
+    Ok(())
+}
+
+fn camera_after_relative_mouse_drag() -> Result<[f32; 3]> {
     let ctx = egui::Context::default();
     let mut actual = editor(false)?;
     frame(&mut actual, &ctx, true, vec![])?;
@@ -123,16 +322,24 @@ fn play_camera_drag_uses_relative_motion_until_the_matching_release() -> Result<
     assert_eq!(commands, [GrabMode::None]);
     assert!(!actual.game_camera_dragging());
     actual.change_play(Command::Step)?;
+    Ok(camera(&actual))
+}
 
+fn camera_after_direct_orbit() -> Result<[f32; 3]> {
     let mut expected = editor(false)?;
     expected.change_game_view(ViewCommand::Orbit {
         yaw: -0.18,
         pitch: 0.0,
     })?;
     expected.change_play(Command::Step)?;
-    assert!(
-        (glam::Vec3::from(camera(&actual)) - glam::Vec3::from(camera(&expected))).length() < 1e-5
-    );
+    Ok(camera(&expected))
+}
+
+#[test]
+fn play_camera_drag_uses_relative_motion_until_the_matching_release() -> Result<()> {
+    let actual = glam::Vec3::from(camera_after_relative_mouse_drag()?);
+    let expected = glam::Vec3::from(camera_after_direct_orbit()?);
+    assert!((actual - expected).length() < 1e-5);
     Ok(())
 }
 

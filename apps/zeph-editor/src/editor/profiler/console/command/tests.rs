@@ -38,6 +38,188 @@ fn console_command_recall_restores_the_draft_and_bounds_history() {
 }
 
 #[test]
+fn narrow_console_keeps_command_entry_and_run_available() -> Result<()> {
+    let session = EditSession::read_manifest(FIXTURE)?;
+    let mut editor = Editor::from_session(session, Path::new("."), None);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    let draw = |editor: &mut Editor, width, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(920.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let dock =
+                    egui::Rect::from_min_size(egui::pos2(10.0, 320.0), egui::vec2(width, 50.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(dock), |ui| {
+                    ui.shrink_clip_rect(dock);
+                    editor.show_interactive_console(ui, true);
+                });
+            },
+        )
+    };
+    let button = |frame: &egui::FullOutput, name| {
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(name))
+            .unwrap_or_else(|| panic!("Missing {name}"));
+        let rect = node.bounds().unwrap();
+        egui::Rect::from_min_max(
+            egui::pos2(rect.x0 as f32, rect.y0 as f32),
+            egui::pos2(rect.x1 as f32, rect.y1 as f32),
+        )
+    };
+    for width in [77.0, 95.0, 120.0, 160.0] {
+        let frame = draw(&mut editor, width, vec![]);
+        let entry = button(&frame, "Console command");
+        assert!(
+            entry.width() >= 35.0 && entry.right() <= 10.0 + width,
+            "Console command at {width}: {entry:?}"
+        );
+    }
+    let click = |editor: &mut Editor, label| {
+        let pos = button(&draw(editor, 77.0, vec![]), label).center();
+        for pressed in [true, false] {
+            draw(
+                editor,
+                77.0,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    click(&mut editor, "Console command");
+    draw(&mut editor, 77.0, vec![egui::Event::Text("help".into())]);
+    click(&mut editor, "Console actions");
+    let menu = draw(&mut editor, 77.0, vec![]);
+    assert!(link_rect(&menu, MSAA_WARNING).is_some());
+    click(&mut editor, "Run");
+    assert_eq!(
+        editor.profiler.console.command.history.back().unwrap(),
+        "help"
+    );
+    assert!(
+        editor
+            .profiler
+            .logs
+            .back()
+            .unwrap()
+            .message
+            .contains("Clear messages")
+    );
+    Ok(())
+}
+
+#[test]
+fn compact_console_keeps_the_last_message_and_prompt_readable() -> Result<()> {
+    let session = EditSession::read_manifest(FIXTURE)?;
+    let mut editor = Editor::from_session(session, Path::new("."), None);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    ctx.all_styles_mut(|style| style.animation_time = 0.0);
+    editor.profiler.note_status("Last message", None);
+    let draw = |editor: &mut Editor, width, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(920.0, 400.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let dock =
+                    egui::Rect::from_min_size(egui::pos2(10.0, 320.0), egui::vec2(width, 58.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(dock), |ui| {
+                    ui.shrink_clip_rect(dock);
+                    editor.show_interactive_console(ui, width == 280.0);
+                });
+            },
+        )
+    };
+    for width in [450.0, 280.0, 850.0] {
+        draw(&mut editor, width, vec![]);
+        let frame = draw(&mut editor, width, vec![]);
+        let prompt = link_rect(&frame, "Type help for commands").unwrap();
+        let message = link_rect(&frame, "Last message").expect("visible log row");
+        let clip = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Last message" => Some(s.clip_rect),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            clip.contains_rect(message) && message.bottom() < prompt.top(),
+            "width {width}, log {message:?}, clip {clip:?}, prompt {prompt:?}"
+        );
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Console command"))
+        );
+    }
+    let click = |editor: &mut Editor, label| {
+        let pos = link_rect(&draw(editor, 450.0, vec![]), label)
+            .unwrap_or_else(|| panic!("Missing {label}"))
+            .center();
+        let mouse = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(
+            editor,
+            450.0,
+            vec![egui::Event::PointerMoved(pos), mouse(true)],
+        );
+        draw(editor, 450.0, vec![mouse(false)])
+    };
+    click(&mut editor, "Filters");
+    click(&mut editor, "Search messages");
+    draw(
+        &mut editor,
+        450.0,
+        vec![egui::Event::Text("unmatched".into())],
+    );
+    assert!(editor.profiler.console.visible.is_empty());
+    editor.profiler.console.query.clear();
+    click(&mut editor, "Errors");
+    let frame = draw(&mut editor, 450.0, vec![]);
+    assert!(link_rect(&frame, "Filtered").is_some());
+    assert!(link_rect(&frame, "No matching messages").is_some());
+    click(&mut editor, "All");
+    let copied = click(&mut editor, "Copy");
+    assert!(copied.platform_output.commands.iter().any(|command| {
+        matches!(command, egui::OutputCommand::CopyText(text) if text.ends_with("Last message\n"))
+    }));
+    assert_eq!(editor.profiler.console.visible.len(), 1);
+    click(&mut editor, "Clear");
+    assert!(editor.profiler.logs.is_empty());
+    assert!(!editor.session.is_dirty());
+    Ok(())
+}
+
+#[test]
 fn console_command_input_runs_existing_editor_actions() -> Result<()> {
     let session = EditSession::read_manifest(FIXTURE)?;
     let mut editor = Editor::from_session(session, Path::new("."), None);
@@ -57,7 +239,7 @@ fn console_command_input_runs_existing_editor_actions() -> Result<()> {
                 ..Default::default()
             },
             |ui| {
-                editor.show_interactive_console(ui);
+                editor.show_interactive_console(ui, false);
             },
         )
     }

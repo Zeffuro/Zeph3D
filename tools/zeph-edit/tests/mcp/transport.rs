@@ -8,6 +8,9 @@ use std::{
 use anyhow::Result;
 use serde_json::{Value, json};
 
+#[path = "script_overrides.rs"]
+mod script_overrides;
+
 const PROJECT: &str = r#"{"version":1,"title":"Studio","default_scene":"main","scenes":[{
     "id":"main","title":"Main","background":[0,0,0],"geometry":{"type":"entities",
     "entities":[{"id":"actor","name":"Actor","visual":{"type":"cube"}}]}}]}"#;
@@ -170,18 +173,28 @@ fn marker_size_property_alias_matches_cli_and_mcp() -> Result<()> {
             .arg(&cli_copy)
             .output()?)
     };
+    let zero = patch(vec![marker], json!({(field):0}));
     for rejected in [
         patch(vec![marker, other], json!({(field):0.5})),
         patch(vec![marker], json!({(field):0.5,"scale":[1,1,1]})),
-        patch(vec![marker], json!({(field):0})),
+        zero.clone(),
         patch(vec![marker], json!({(field):1.0e7})),
         patch(vec![marker], json!({(field):1.0e40})),
     ] {
-        assert_eq!(
-            mcp.call("set_properties", rejected.clone())?["isError"],
-            true
-        );
-        assert!(!set_cli(&rejected)?.status.success());
+        let response = mcp.call("set_properties", rejected.clone())?;
+        assert_eq!(response["isError"], true);
+        let output = set_cli(&rejected)?;
+        assert!(!output.status.success());
+        if rejected == zero {
+            let reason = "Enter a finite, nonzero scale multiplier.";
+            assert!(
+                response["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(reason)
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+        }
         assert!(!cli_copy.exists());
         assert_eq!(
             mcp.call("inspect_properties", target.clone())?["structuredContent"],

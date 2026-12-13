@@ -7,7 +7,10 @@ use zeph_render::editing::{EditCommand, EditSession};
 use super::*;
 
 mod axis_scale;
+mod framing;
+mod grid_spacing;
 mod indexed_motion_bench;
+mod play_toolbar;
 mod scale_bench;
 
 const MANIFEST: &[u8] = br#"{
@@ -86,7 +89,9 @@ fn narrow_viewport_grid_toggle_keeps_the_document_clean() -> Result<()> {
                 events,
                 ..Default::default()
             },
-            |ui| editor.viewport_toolbar(ui),
+            |ui| {
+                editor.viewport_toolbar(ui);
+            },
         )
     };
     let grid_position = |output: &egui::FullOutput| {
@@ -114,6 +119,101 @@ fn narrow_viewport_grid_toggle_keeps_the_document_clean() -> Result<()> {
     assert!(editor.extensions.current().construction_grid);
     editor.set_motion_vectors(true);
     assert!(grid_position(&render(&mut editor, Vec::new())).is_none());
+    Ok(())
+}
+
+#[test]
+fn viewport_toolbar_leaves_room_for_the_scene_preview() -> Result<()> {
+    let mut editor = fixture()?;
+    for (width, height, expected) in [
+        (780.0, 575.0, "Editor camera"),
+        (640.0, 360.0, "Editor camera"),
+        (640.0, 250.0, "Viewport tools"),
+        (620.0, 360.0, "Viewport tools"),
+        (450.0, 250.0, "Viewport tools"),
+        (450.0, 190.0, "Viewport tools"),
+        (420.0, 160.0, "Viewport tools"),
+        (366.0, 250.0, "Viewport tools"),
+        (264.0, 145.0, "Viewport tools"),
+    ] {
+        let context = egui::Context::default();
+        crate::editor::theme::configure(&context, crate::editor::theme::Palette::default());
+        let pane = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, height));
+        let mut available = Rect::NOTHING;
+        let output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(pane),
+                ..Default::default()
+            },
+            |ui| {
+                editor.viewport_toolbar(ui);
+                ui.add_space(6.0);
+                available = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+            },
+        );
+        assert!(
+            available.height() >= 64.0,
+            "Viewport toolbar left only {} points for the scene in a {width} by {height} pane",
+            available.height()
+        );
+        assert!(
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == expected
+                    && shape.clip_rect.contains(text.visual_bounding_rect().center()))
+            }),
+            "Missing visible {expected} in a {width} by {height} pane"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_viewport_tools_keep_display_choices_reachable() -> Result<()> {
+    let mut editor = fixture()?;
+    let context = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(440.0, 380.0));
+    let render = |editor: &mut Editor, events| {
+        context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(264.0);
+                editor.viewport_toolbar(ui);
+            },
+        )
+    };
+    let label_position = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let center = text.visual_bounding_rect().center();
+                shape.clip_rect.contains(center).then_some(center)
+            }
+            _ => None,
+        })
+    };
+    for label in ["Viewport tools", "Scene color", "ASCII color", "Close"] {
+        let output = render(&mut editor, Vec::new());
+        let position = label_position(&output, label).with_context(|| {
+            format!("Missing visible {label} control in compact viewport tools")
+        })?;
+        render(
+            &mut editor,
+            vec![egui::Event::PointerMoved(position), button(position, true)],
+        );
+        render(&mut editor, vec![button(position, false)]);
+    }
+    assert_eq!(
+        editor.viewport_ascii_source(),
+        Some(zeph_rhi::ascii::Source::Color)
+    );
+    assert!(!editor.viewport_tools.compact_toolbar_open);
+    assert_eq!(editor.session.revision(), 0);
+    assert!(!editor.session.is_dirty());
+    assert!(!editor.session.can_undo());
     Ok(())
 }
 

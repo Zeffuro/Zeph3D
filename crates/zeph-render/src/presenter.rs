@@ -69,7 +69,7 @@ pub(crate) use navigation::BLOCKER_GUIDE_BUDGET as NAVIGATION_BLOCKER_GUIDE_BUDG
 pub use navigation::NavigationPointer;
 pub(crate) use navigation::guide_budget as navigation_guide_budget;
 use particles::ParticleScene;
-pub use skin_pose_readout::SkinPoseSnapshot;
+pub use skin_pose_readout::{DirectClipSnapshot, SkinPoseSnapshot};
 pub(crate) use skinning::EntitySkins;
 use skinning::{Avatar, SkinnedDraw};
 pub use submit::{IndexedTextureDemand, SceneFrame};

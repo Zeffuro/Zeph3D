@@ -3,6 +3,7 @@ use zeph_render::{RuntimeUiMode, Scene, editing::RuntimeUiEdit};
 use zeph_ui::{Document, Layer, MAX_PAGES};
 
 use super::{PanelAction, inspector};
+use crate::editor::workbench_inspector::{PropertyRowOptions, property_row_with};
 
 #[derive(Default)]
 pub(super) struct Draft {
@@ -56,31 +57,32 @@ pub(super) fn scene_startup(
         return super::attachment::local_binding_hint(ui);
     }
     let mut startup = current;
-    ui.horizontal_wrapped(|ui| {
-        let label = ui
-            .label("This scene starts on")
-            .on_hover_text("Changes apply only to this scene.");
-        let subject = startup.map_or_else(
-            || {
-                format!(
-                    "Document default ({})",
-                    inspector::layer_label(document.startup_layer)
-                )
-            },
-            inspector::layer_label,
-        );
-        egui::ComboBox::from_id_salt("runtime-ui-scene-startup")
-            .selected_text(subject)
-            .show_ui(ui, |ui| {
+    property_row_with(
+        ui,
+        "This scene starts on",
+        PropertyRowOptions {
+            help: Some("Changes apply only to this scene."),
+            ..Default::default()
+        },
+        |ui, label| {
+            let subject = startup.map_or_else(
+                || {
+                    format!(
+                        "Document default ({})",
+                        inspector::layer_label(document.startup_layer)
+                    )
+                },
+                inspector::layer_label,
+            );
+            inspector::selector(ui, "runtime-ui-scene-startup", label.id, subject, |ui| {
                 ui.selectable_value(&mut startup, None, "Document default");
                 for layer in startup_layers(document).filter(|layer| document.can_start_at(*layer))
                 {
                     ui.selectable_value(&mut startup, Some(layer), inspector::layer_label(layer));
                 }
-            })
-            .response
-            .labelled_by(label.id);
-    });
+            });
+        },
+    );
     (startup != current).then_some(PanelAction::SceneStartup(startup))
 }
 
@@ -92,20 +94,29 @@ impl Draft {
         page: Layer,
     ) -> Option<PanelAction> {
         let mut startup = document.startup_layer;
-        ui.horizontal(|ui| {
-            let label = ui.label("Document startup page").on_hover_text(
-                "Default for every scene using this document without a startup page override.",
-            );
-            egui::ComboBox::from_id_salt("runtime-ui-startup")
-                .selected_text(inspector::layer_label(startup))
-                .show_ui(ui, |ui| {
-                    for layer in startup_layers(document) {
-                        ui.selectable_value(&mut startup, layer, inspector::layer_label(layer));
-                    }
-                })
-                .response
-                .labelled_by(label.id);
-        });
+        property_row_with(
+            ui,
+            "Document startup page",
+            PropertyRowOptions {
+                help: Some(
+                    "Default for every scene using this document without a startup page override.",
+                ),
+                ..Default::default()
+            },
+            |ui, label| {
+                inspector::selector(
+                    ui,
+                    "runtime-ui-startup",
+                    label.id,
+                    inspector::layer_label(startup),
+                    |ui| {
+                        for layer in startup_layers(document) {
+                            ui.selectable_value(&mut startup, layer, inspector::layer_label(layer));
+                        }
+                    },
+                );
+            },
+        );
         if startup != document.startup_layer {
             return Some(PanelAction::Edit(RuntimeUiEdit::SetStartupLayer {
                 layer: startup,

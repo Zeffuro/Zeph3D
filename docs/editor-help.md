@@ -36,7 +36,7 @@ For automatic camera rotation, open **Character Controller > Orbit Camera** and 
 
 ## Make a finish marker
 
-Once your 2D actor can move or your 3D scene has a Character Controller, choose **Add > Gameplay > Goal / Finish**. Set the marker position and review the trigger, goal state, HUD and Restart options before choosing **Add Goal**. Select the marker in the Hierarchy to edit its appearance or **Trigger events**. Press **F5** and move into the goal to try it.
+Once your 2D actor can move or your 3D scene has a Character Controller, choose **Add > Gameplay > Goal / Finish**. Set the marker position and review the trigger, goal state, HUD and Restart options before choosing **Add Goal**. In 3D, choose **Two posts** or **Cube**. Expand **Goal** in the Hierarchy to edit the posts. Select **Goal** itself to edit **Trigger events**. Press **F5** and move into the goal to try it.
 
 ## Remove a component
 

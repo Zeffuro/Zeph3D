@@ -30,7 +30,9 @@ impl Editor {
         .flatten();
         let mut bounds = None;
         let mut orbit_handled = false;
-        if let Some((camera, area)) = camera.zip(widget_bounds(response.interact_rect)) {
+        if let Some(camera) = camera
+            && let Some(area) = self.orientation_bounds(response)
+        {
             bounds = Some(area);
             let enabled = !captured
                 && self.scene_navigation_enabled()
@@ -63,11 +65,42 @@ impl Editor {
         let overlay_blocks = blocks_viewport(ui, id.with("buttons"), bounds, captured);
         orbit_handled || overlay_blocks
     }
+
+    fn orientation_bounds(&self, response: &egui::Response) -> Option<Rect> {
+        let monitor = self.camera_monitor_bounds(response.interact_rect);
+        place_widget(
+            response.interact_rect,
+            self.scene_hud(response.rect),
+            monitor,
+        )
+    }
 }
 
 fn widget_bounds(scene: Rect) -> Option<Rect> {
     (scene.width() >= SIZE.x + MARGIN && scene.height() >= SIZE.y + MARGIN)
         .then(|| Rect::from_min_size(scene.right_top() + vec2(-SIZE.x - MARGIN, MARGIN), SIZE))
+}
+
+fn place_widget(
+    scene: Rect,
+    occupied: impl Iterator<Item = Rect> + Clone,
+    monitor: Option<Rect>,
+) -> Option<Rect> {
+    let start = widget_bounds(scene)?;
+    let left = (scene.left() + MARGIN).min(start.left());
+    let bottom = (scene.bottom() - MARGIN - SIZE.y).max(start.top());
+    let middle = f32::midpoint(start.top(), bottom);
+    [start.left(), left]
+        .into_iter()
+        .flat_map(|x| {
+            [start.top(), bottom, middle].map(|y| Rect::from_min_size(egui::pos2(x, y), SIZE))
+        })
+        .find(|area| {
+            !monitor.is_some_and(|rect| rect.intersects(*area))
+                && !occupied
+                    .clone()
+                    .any(|rect| rect.intersects(area.expand(2.0)))
+        })
 }
 
 fn show(

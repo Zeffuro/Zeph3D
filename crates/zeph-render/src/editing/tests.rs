@@ -6,6 +6,8 @@ use zeph_rhi::Extent;
 use super::*;
 use crate::SceneRenderer;
 
+mod rename_history;
+
 fn showcase() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase")
 }

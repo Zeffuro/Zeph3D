@@ -27,17 +27,19 @@ mod hierarchy;
 pub(super) use hierarchy::{
     HierarchyReveal, Widgets as HierarchyWidgets,
     for_authoring_scene as authored_hierarchy_widgets, for_live_scene as live_hierarchy_widgets,
+    scene_hierarchy_heading,
 };
 mod image;
 mod inspector;
 mod item_list;
 mod navigation;
-pub(super) use inspector::widget_kind;
+pub(super) use inspector::{DocumentTree, widget_kind};
 mod pages;
 mod panel;
 pub(super) mod preview;
 mod progress;
 mod scaling;
+mod scene_selection;
 mod script_name;
 mod starter;
 mod style_picker;
@@ -73,6 +75,8 @@ pub(super) fn next_widget_id(document: &Document) -> Option<WidgetId> {
 #[derive(Default)]
 pub(super) struct Authoring {
     selection: Option<WidgetSelection>,
+    scene_selections: BTreeMap<String, scene_selection::SceneSelection>,
+    page_selected: bool,
     document_focus: Option<hierarchy::DocumentFocus>,
     settings: Option<PreviewSettings>,
     initial_section_states: bool,
@@ -131,21 +135,6 @@ impl Draft {
 }
 
 impl Authoring {
-    fn retain_page_selection(&mut self, document: &Document, layer: Layer) {
-        if self.selection.as_ref().is_some_and(|selection| {
-            document
-                .nodes
-                .iter()
-                .find(|node| node.id == selection.widget)
-                .is_some_and(|node| effective_layer(document, node) != layer)
-        }) {
-            self.selection = None;
-            self.draft = None;
-            self.script_name = Default::default();
-            self.show_widget_properties = false;
-        }
-    }
-
     pub fn invalidate(&mut self) {
         self.inspection = None;
         self.canvas_drag = None;
@@ -154,55 +143,6 @@ impl Authoring {
 
     fn abort_scroll_drag(&mut self) {
         self.scroll_release_pending |= self.scroll_drag.take().is_some();
-    }
-
-    fn select(&mut self, document: &AssetId, node: Option<&Node>) {
-        self.focus_text = false;
-        let selection = node.map(|node| WidgetSelection {
-            document: document.clone(),
-            widget: node.id,
-        });
-        if selection != self.selection {
-            self.script_name = Default::default();
-        }
-        self.selection = selection;
-        self.show_widget_properties &= node.is_some();
-        self.draft = node.map(|node| Draft {
-            original: node.clone(),
-            value: node.clone(),
-            active_input: None,
-            named_action: None,
-            action_list: None,
-            error: None,
-        });
-    }
-
-    fn synchronize_selection(&mut self, current: Option<(&AssetId, &Document)>) {
-        let Some((id, document)) = current else {
-            self.selection = None;
-            self.draft = None;
-            self.script_name = Default::default();
-            self.show_widget_properties = false;
-            return;
-        };
-        let selected = self
-            .selection
-            .as_ref()
-            .filter(|selection| &selection.document == id)
-            .and_then(|selection| {
-                document
-                    .nodes
-                    .iter()
-                    .find(|node| node.id == selection.widget)
-            });
-        let current = match (selected, self.draft.as_ref()) {
-            (Some(node), Some(draft)) => node.same_authored_values(&draft.original),
-            (None, None) => true,
-            _ => false,
-        };
-        if !current {
-            self.select(id, selected);
-        }
     }
 }
 
@@ -226,17 +166,10 @@ fn attached_document<'a>(
 }
 
 impl Editor {
-    pub(super) fn use_scene_ui_startup_in_preview(&mut self) {
-        if let Some(settings) = self.ui_authoring.settings
-            && let Some((scene, _, document)) = attached_document(&self.session, &self.selected)
-        {
-            let layer = scene_startup_page(scene, document);
-            self.ui_authoring.retain_page_selection(document, layer);
-            self.change_ui_preview(Some(PreviewSettings { layer, ..settings }));
-        }
-    }
-
     pub(super) fn invalidate_ui_authoring(&mut self) {
+        if let Some(setup) = &mut self.goal_setup {
+            setup.invalidate_caption();
+        }
         if let Some((scene, _, document)) = attached_document(&self.session, &self.selected)
             && let Some(settings) = self.ui_authoring.settings
             && !document.has_layer(settings.layer)
@@ -247,6 +180,7 @@ impl Editor {
             }));
         }
         let project = self.session.project();
+        self.ui_authoring.reconcile_scene_selections(&self.session);
         self.ui_authoring.scroll_offsets.retain(|id, pages| {
             let Some(document) = project.runtime_ui(id) else {
                 return false;
@@ -337,6 +271,7 @@ impl Editor {
             }
         }
         self.ui_authoring.inspect_document = settings.is_some();
+        self.ui_authoring.page_selected = settings.is_some();
         if settings.is_none() {
             self.ui_authoring.creation = None;
         }
@@ -457,11 +392,7 @@ impl Editor {
         let discard_preview = self.ui_authoring.selection != selection
             && (self.ui_preview_text().is_some() || self.ui_progress_preview().is_some());
         let Some(selection) = selection else {
-            self.ui_authoring.selection = None;
-            self.ui_authoring.document_focus = None;
-            self.ui_authoring.draft = None;
-            self.ui_authoring.script_name = Default::default();
-            self.ui_authoring.show_widget_properties = false;
+            self.ui_authoring.clear_selection();
             self.preview_pending |= discard_preview;
             return Ok(());
         };
@@ -784,6 +715,8 @@ impl Editor {
             self.ui_authoring
                 .script_name
                 .set_error(format!("{error:#}"));
+        } else {
+            self.ui_authoring.script_name = Default::default();
         }
         result
     }
@@ -857,6 +790,8 @@ impl Editor {
                 layer,
                 ..self.ui_authoring.settings.unwrap_or_default()
             }))?;
+            // Showing a newly created page doesn't replace the scene's startup choice.
+            self.ui_authoring.page_selected = false;
         }
         Ok(())
     }

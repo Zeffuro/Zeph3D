@@ -89,6 +89,7 @@ fn perspective_grid_keeps_a_bounded_mesh_and_fades_its_depth_cutoff() -> anyhow:
                 DVec2::new(f64::from(rect.width()), -f64::from(rect.height())) * 0.5,
                 rect.center(),
                 &mut ribbon,
+                &mut GridMask::default(),
             );
             if at_cutoff && !ribbon.is_empty() {
                 fading_lines += 1;
@@ -104,7 +105,7 @@ fn perspective_grid_keeps_a_bounded_mesh_and_fades_its_depth_cutoff() -> anyhow:
         if translation == 0.25 {
             assert!(fading_lines > 0);
         }
-        let mesh = mesh(view, camera, scale, rect);
+        let mesh = mesh(view, camera, scale, rect, &mut GridMask::default());
         assert!(mesh.is_valid() && !mesh.is_empty());
         assert!(
             mesh.vertices
@@ -131,7 +132,7 @@ fn perspective_grid_follows_the_visible_plane_after_flying_away() -> anyhow::Res
     for_lines(view, camera, scale, |line| {
         let [a, b] = line.segment.map(|p| p.truncate().truncate() / p.w);
         let mut ribbon = Mesh::default();
-        line.paint(viewport, Pos2::ZERO, &mut ribbon);
+        line.paint(viewport, Pos2::ZERO, &mut ribbon, &mut GridMask::default());
         if !ribbon.is_empty() {
             directions.push((b - a).normalize());
         }
@@ -143,4 +144,38 @@ fn perspective_grid_follows_the_visible_plane_after_flying_away() -> anyhow::Res
             .any(|d| d.perp_dot(directions[0]).abs() > 0.1)
     );
     Ok(())
+}
+
+#[test]
+fn perspective_mesh_leaves_a_gap_across_the_whole_hud_without_joining_its_edges()
+-> anyhow::Result<()> {
+    let camera = camera();
+    let view = projection(camera)?;
+    let scale = GridScale::new(view, camera, SnapSettings::default()).unwrap();
+    let rect = Rect::from_min_max(pos2(20.0, 20.0), pos2(980.0, 620.0));
+    let hud = Rect::from_min_max(pos2(450.0, 20.0), pos2(550.0, 620.0));
+    let mut mask = GridMask::new(std::iter::once(hud));
+    let cut = mesh(view, camera, scale, rect, &mut mask);
+    assert!(!cut.is_empty() && cut.is_valid());
+    assert!(cut.vertices.iter().any(|v| v.pos.x < hud.left()));
+    assert!(cut.vertices.iter().any(|v| v.pos.x > hud.right()));
+    for tri in cut.indices.as_chunks::<3>().0 {
+        let xs = || tri.iter().map(|&idx| cut.vertices[idx as usize].pos.x);
+        assert!(xs().all(|x| x < hud.left()) || xs().all(|x| x > hud.right()));
+    }
+    let mut full = GridMask::new(std::iter::once(rect));
+    assert!(mesh(view, camera, scale, rect, &mut full).is_empty());
+    Ok(())
+}
+
+#[test]
+fn clipping_preserves_the_original_grid_fade_between_stops() {
+    let clear = Color32::TRANSPARENT;
+    let white = Color32::WHITE;
+    let stops = [(0.0, clear), (0.5, white), (0.5, white), (1.0, clear)];
+    let half = clear.lerp_to_gamma(white, 0.5);
+    assert_eq!(
+        clipped_stops(&stops, [0.25, 0.75]).collect::<Vec<_>>(),
+        [(0.25, half), (0.5, white), (0.5, white), (0.75, half)]
+    );
 }

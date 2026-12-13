@@ -502,12 +502,15 @@ impl ScriptProperty {
         }
     }
 
+    pub fn decode_override(&self, raw: &Value) -> Option<ComponentValue> {
+        decode_value(raw).ok().filter(|value| self.accepts(value))
+    }
+
     pub fn value(&self, source: &AssetId, record: &ComponentRecord) -> ComponentValue {
         record
             .fields()
             .get(&override_key(source, &self.name))
-            .and_then(|value| decode_value(value).ok())
-            .filter(|value| self.accepts(value))
+            .and_then(|raw| self.decode_override(raw))
             .unwrap_or_else(|| self.default.clone())
     }
 }
@@ -607,9 +610,10 @@ pub(crate) fn decode_value(value: &Value) -> Result<ComponentValue> {
 }
 
 fn number(value: &Value) -> Result<f32> {
+    // JSON can round a packed open bound one f64 step past f32::MAX.
     value
         .as_f64()
-        .filter(|value| value.is_finite() && value.abs() <= f64::from(f32::MAX))
+        .filter(|value| value.abs() <= f64::from(f32::MAX).next_up())
         .map(|value| value as f32)
         .context("expected a finite number in the f32 range")
 }

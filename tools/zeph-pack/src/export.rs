@@ -21,6 +21,7 @@ const ASSETS: &str = "assets";
 const PACKAGE_RECEIPT: &str = ".zeph-export-receipt.json";
 const COPY_CHUNK: usize = 128 * 1024;
 
+mod delivery;
 mod executable;
 mod font_notices;
 mod native_runner;
@@ -32,6 +33,7 @@ mod resume;
 mod verify;
 #[cfg(windows)]
 mod windows_icon;
+pub use delivery::{execute_delivery, execute_delivery_checking_project};
 pub use executable::{MachArchitectures, PlayerHeader, inspect_player_header};
 pub use native_runner::{
     NativeReceipt, NativeReview, NativeRunnerInfo, ReceiptTimestamp, check_native,
@@ -90,6 +92,15 @@ pub struct Receipt {
     pub native_runner: Option<Box<NativeRunnerInfo>>,
     #[serde(skip_serializing_if = "NvidiaReceipt::is_omitted")]
     pub nvidia: NvidiaReceipt,
+    #[serde(skip)]
+    assembly: Option<(u64, String)>,
+}
+
+impl Receipt {
+    /// Verify the installed package against this receipt and return its bundled player.
+    pub fn verify_launch(&self) -> Result<PathBuf> {
+        resume::verify_launch(self)
+    }
 }
 
 pub fn pack(player: &Path, project: &Path, output: &Path) -> Result<()> {
@@ -179,25 +190,10 @@ pub fn execute_with_nvidia(
     execute_delivery(req, nvidia, Delivery::default(), on_progress)
 }
 
-pub fn execute_delivery(
-    req: Request<'_>,
-    nvidia: NvidiaExport<'_>,
-    delivery: Delivery<'_>,
-    on_progress: impl FnMut(Progress) -> Result<()>,
-) -> Result<Receipt> {
-    if delivery.resume
-        && let Mode::Export { output, verify } = req.mode
-        && output.exists()
-    {
-        return resume::verify_existing(req, nvidia, delivery, output, verify, on_progress);
-    }
-    build_delivery(req, nvidia, delivery, Preparation::Stage, on_progress)
-}
-
 #[derive(Clone, Copy)]
 enum Preparation {
     Stage,
-    Resume { brand_player: bool },
+    Resume,
 }
 
 fn build_delivery(
@@ -205,6 +201,7 @@ fn build_delivery(
     nvidia: NvidiaExport<'_>,
     delivery: Delivery<'_>,
     preparation: Preparation,
+    check_project: impl FnOnce(&[ContentFile]) -> Result<()>,
     mut on_progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<Receipt> {
     let started_at = SystemTime::now();
@@ -223,10 +220,7 @@ fn build_delivery(
         delivery.target.local() || delivery.expected_player_hash.is_some(),
         "Cross-platform export requires a verified player artifact hash"
     );
-    ensure!(
-        delivery.target.local() || !checked_player,
-        "A native runner is required to check this target player"
-    );
+    let validation = Validation::requested(delivery.target, checked_player)?;
     ensure!(
         delivery.target.local() || nvidia.policy == zeph_streamline::ExportPolicy::Omit,
         "Cross-platform package assembly requires the NVIDIA runtime to be omitted"
@@ -266,7 +260,7 @@ fn build_delivery(
     } else {
         scratch.path().join(delivery.target.directory())
     };
-    let fingerprint_only = matches!(preparation, Preparation::Resume { .. });
+    let fingerprint_only = matches!(preparation, Preparation::Resume);
     let mut stage = Stage {
         root: &stage_root,
         fingerprint_only,
@@ -331,14 +325,12 @@ fn build_delivery(
         font_notices.document().as_bytes(),
     )?;
     stage.poll()?;
+    check_project(&stage.content)?;
     let (player, metadata) = open_player(req.player)?;
     let player_name = delivery.target.player_name();
     let staged_player = stage.root.join(player_name);
     let stage_player = output.is_some()
-        || (matches!(preparation, Preparation::Resume { brand_player: true })
-            && cfg!(windows)
-            && delivery.target.local()
-            && icon.is_some());
+        || (fingerprint_only && cfg!(windows) && delivery.target.local() && icon.is_some());
     let source_player_hash;
     if stage_player {
         let copied = stage
@@ -422,13 +414,7 @@ fn build_delivery(
         player_blake3: bundled_player_hash,
         source_player_hash_verified: delivery.expected_player_hash.is_some(),
         profile_blake3,
-        validation: if checked_player {
-            Validation::NativePlayerCheck
-        } else if delivery.target.local() {
-            Validation::Structural
-        } else {
-            Validation::RequiresNativeRunner
-        },
+        validation,
         needs_executable_permission: cfg!(windows) && !delivery.target.local(),
         content: std::mem::take(&mut stage.content),
         started_at,
@@ -452,6 +438,7 @@ fn build_delivery(
             evidence,
             native_runner: None,
             nvidia,
+            assembly: None,
         });
     };
     let progress = stage.progress;
@@ -466,26 +453,26 @@ fn build_delivery(
         evidence,
         native_runner: None,
         nvidia,
+        assembly: None,
     };
-    let receipt_path = stage.root.join(PACKAGE_RECEIPT);
-    let mut receipt_file = File::create_new(&receipt_path)?;
-    serde_json::to_writer_pretty(
-        &mut receipt_file,
-        &receipt::PackageRecord {
-            manifest_hash: &receipt.manifest_hash,
-            files: receipt.files,
-            bytes: receipt.bytes,
-            evidence: &receipt.evidence,
-        },
-    )?;
+    let assembly = serde_json::to_vec_pretty(&receipt::PackageRecord {
+        manifest_hash: &receipt.manifest_hash,
+        files: receipt.files,
+        bytes: receipt.bytes,
+        evidence: &receipt.evidence,
+    })?;
+    let assembly_blake3 = blake3::hash(&assembly).to_hex().to_string();
+    let mut receipt_file = File::create_new(stage.root.join(PACKAGE_RECEIPT))?;
+    receipt_file.write_all(&assembly)?;
     receipt_file.sync_all()?;
     drop(receipt_file);
     if receipt.evidence.validation == Validation::RequiresNativeRunner {
         receipt.native_runner = Some(Box::new(NativeRunnerInfo {
-            assembly_blake3: file_hash(File::open(receipt_path)?)?,
+            assembly_blake3: assembly_blake3.clone(),
             review: None,
         }));
     }
+    receipt.assembly = Some((assembly.len() as u64, assembly_blake3));
     stage.phase(Phase::Install)?;
     let installed = if let Some(previous) = previous {
         previous.verify_for(&output, player_name)?;

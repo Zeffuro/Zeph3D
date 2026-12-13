@@ -1,5 +1,6 @@
 mod box_shape;
 mod dynamic_props;
+mod flat_ground;
 mod platform_launch;
 
 use std::f32::consts::FRAC_PI_2;

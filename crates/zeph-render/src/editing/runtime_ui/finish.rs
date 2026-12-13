@@ -1,13 +1,17 @@
 use anyhow::{Context, Result};
+use glam::Vec3;
 use zeph_asset::AssetId;
+use zeph_gameplay::character::CameraRig;
 use zeph_ui::Document;
 #[cfg(test)]
 use zeph_ui::{Intent, Widget};
 
 use super::{Change, create::attach_created_ui};
 use crate::{
-    CharacterTriggerPhase, Entity, EntityScene, EntityVisual, GameplayValue, GameplayValueAction,
-    HudGameplayLabelBinding, MAX_TRIGGER_CONNECTIONS, Project, Scene, TriggerConnection, UiRoot,
+    CharacterTriggerPhase, CollisionLayer, Entity, EntityScene, EntityVisual, GameplayValue,
+    GameplayValueAction, HudGameplayLabelBinding, MAX_TRIGGER_CONNECTIONS, MovementBasis, Project,
+    Scene, SceneCamera, TriggerConnection, UiRoot,
+    character::{facing_yaw, heading_direction},
     components::{BOX_TRIGGER_3D_ID, BoxTrigger3d},
     editing::{changes, entities},
 };
@@ -16,10 +20,52 @@ const START: &str = "Walk to the finish marker";
 const COMPLETE: &str = "Finished! Pause to restart";
 const STATUS_LABEL: u32 = 2;
 
+mod caption;
 #[cfg(test)]
 mod tests_2d;
 
+fn goal_messages(offers_restart: bool) -> [&'static str; 2] {
+    [
+        START,
+        if offers_restart {
+            COMPLETE
+        } else {
+            "Finished!"
+        },
+    ]
+}
+
 impl Scene {
+    pub fn character_goal_pose(&self, layers: &[CollisionLayer]) -> Result<([f32; 3], f32)> {
+        let world = self
+            .entities()
+            .context("Open a scene with editable entities")?;
+        let character = world.character.as_ref().context("Add a player rig first")?;
+        let actor = world
+            .entities
+            .iter()
+            .find(|e| e.id == character.actor)
+            .context("Player actor is missing")?;
+        let feet = character.authored_feet(actor);
+        let forward = match character.resolved_movement_basis() {
+            MovementBasis::World => Vec3::NEG_Z,
+            MovementBasis::ActorHeading => heading_direction(actor.transform.local().rotation),
+            MovementBasis::CameraYaw => match self.play_camera_view() {
+                Some(view) => SceneCamera::ground_heading(
+                    view.authored_camera_with_layers(self, layers)?.rotation(),
+                ),
+                None => CameraRig::new(character.camera_config(world)?, feet)?.facing(),
+            },
+        };
+        let position = feet + forward * 3.0 + Vec3::Y * 0.7;
+        let yaw = if forward == Vec3::NEG_Z {
+            0.0
+        } else {
+            facing_yaw(forward).to_degrees()
+        };
+        Ok((position.to_array(), yaw))
+    }
+
     pub fn finish_marker_unavailable(&self, entity: &str) -> Option<&'static str> {
         self.goal_trigger_unavailable(entity).or_else(|| {
             (self.has_runtime_ui() || self.has_runtime_ui_override()).then_some(
@@ -264,14 +310,10 @@ fn goal_scene(
     }
     let authored = scene.entities().expect("checked authored scene");
     let mut draft = authored.clone();
+    let [start, completion] = goal_messages(offers_restart);
     draft
         .gameplay_values
-        .insert(variable.clone(), GameplayValue::Text(START.into()));
-    let completion = if offers_restart {
-        COMPLETE
-    } else {
-        "Finished!"
-    };
+        .insert(variable.clone(), GameplayValue::Text(start.into()));
     let connection = TriggerConnection {
         event: CharacterTriggerPhase::Entered,
         variable,
@@ -313,6 +355,25 @@ fn goal_scene(
             .push(connection);
     }
     Ok(draft)
+}
+
+#[cfg(test)]
+fn assert_status_panel(document: &Document) -> Result<()> {
+    let mut ui = zeph_ui::Ui::new(document.clone())?;
+    ui.layout([960.0, 540.0], 1.0, [0.0; 4])?;
+    let item = |id| ui.items().iter().find(|item| item.id == id).unwrap();
+    let label = item(STATUS_LABEL);
+    let status = &document.nodes[label.node_index];
+    assert!(matches!(status.kind, Widget::Label));
+    let parent = item(status.parent.unwrap());
+    let panel = &document.nodes[parent.node_index];
+    assert!(matches!(panel.kind, Widget::Panel));
+    assert!(panel.style.is_empty() && panel.image.is_none());
+    let visible = label.rect.intersect(label.clip);
+    assert!(!visible.is_empty());
+    let backing = parent.rect.intersect(parent.clip);
+    assert_eq!(backing.intersect(visible), visible);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -467,6 +528,7 @@ mod tests {
         )?;
         let effects = session.execute_for_scene(create.clone(), "course")?;
         assert!(effects.runtime_ui && effects.entities);
+        assert_status_panel(session.project().runtime_ui(&document).unwrap())?;
         let after = session.manifest_json()?;
         let revision = session.revision();
         assert!(session.execute(create).is_err());
@@ -504,6 +566,7 @@ mod tests {
             "finish_status_1"
         );
         let ui = project.runtime_ui(&document).unwrap();
+        assert_status_panel(ui)?;
         assert!(
             ui.nodes
                 .iter()

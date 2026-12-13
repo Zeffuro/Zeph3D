@@ -1,22 +1,22 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use serde::Deserialize;
 use zeph_asset::AssetId;
 use zeph_render::{
     components::{ComponentRecord, ComponentValue},
     script_properties::{
         ScriptAssetKind, ScriptProperties, ScriptProperty, ScriptPropertyKind, ScriptValue,
-        override_key, split_override_key,
+        override_key,
     },
 };
 
 use super::assets::{AssetBrowser, BrowserKind};
 use super::workbench_inspector::{
-    PropertyAction, PropertyRowOptions, PropertyRowOrigin, property_row_with,
+    PropertyAction, PropertyRowOptions, PropertyRowOrigin, property_checkbox, property_row_with,
 };
 
 mod controls;
+mod unused;
 use controls::{Drafts, FieldValue};
 
 pub(super) enum Reference<'a> {
@@ -43,48 +43,6 @@ struct CachedSchema {
     revision: (u64, u64),
     properties: Result<ScriptProperties, String>,
     language: &'static str,
-}
-
-struct UnusedReference<'a> {
-    key: &'a str,
-    source: &'a str,
-    name: &'a str,
-    target: Option<String>,
-    kind: ScriptPropertyKind,
-}
-
-impl UnusedReference<'_> {
-    fn heading(&self) -> &'static str {
-        match self.kind {
-            ScriptPropertyKind::Asset => "Unused asset references",
-            ScriptPropertyKind::Prefab => "Unused prefab references",
-            _ => "Unused entity references",
-        }
-    }
-
-    fn labels(&self) -> [&str; 4] {
-        [
-            self.heading(),
-            self.source,
-            self.name,
-            self.target.as_deref().unwrap_or("Unset"),
-        ]
-    }
-
-    fn show(&self, ui: &mut egui::Ui) -> bool {
-        let [_, source, name, target] = self.labels();
-        let details = format!("{name} ({source}, {target})");
-        ui.horizontal(|ui| {
-            let clear = ui
-                .small_button("Clear")
-                .on_hover_text(format!("Clear saved reference {name} from {source}"))
-                .clicked();
-            ui.add(egui::Label::new(&details).truncate())
-                .on_hover_text(details);
-            clear
-        })
-        .inner
-    }
 }
 
 impl Inspector {
@@ -142,51 +100,7 @@ impl Inspector {
                     .any(|field| matches(&field_labels(schema, field))),
                 Err(_) => matches(&["Script Properties", schema.language]),
             })
-            || (single
-                && self
-                    .unused_references(record)
-                    .any(|reference| matches(&reference.labels())))
-    }
-
-    fn unused_references<'a>(
-        &'a self,
-        record: &'a ComponentRecord,
-    ) -> impl Iterator<Item = UnusedReference<'a>> {
-        record.fields().iter().filter_map(move |(key, value)| {
-            let (source, name) = split_override_key(key)?;
-            let (kind, target, asset_kind) = match ScriptValue::deserialize(value).ok()? {
-                ScriptValue::Entity(target) => (ScriptPropertyKind::Entity, target, None),
-                ScriptValue::Asset(target) => {
-                    let asset_kind = target.as_ref().and_then(ScriptAssetKind::of);
-                    (
-                        ScriptPropertyKind::Asset,
-                        target.map(String::from),
-                        asset_kind,
-                    )
-                }
-                ScriptValue::Prefab(target) => (ScriptPropertyKind::Prefab, target, None),
-                _ => return None,
-            };
-            let active = self.schema.as_ref().is_some_and(|schema| {
-                schema.source.as_str() == source
-                    && schema.properties.as_ref().is_ok_and(|properties| {
-                        properties.fields().iter().any(|field| {
-                            field.name == name
-                                && field.kind == kind
-                                && (kind != ScriptPropertyKind::Asset
-                                    || target.is_none()
-                                    || asset_kind == field.asset_kind)
-                        })
-                    })
-            });
-            (!active).then_some(UnusedReference {
-                key,
-                source,
-                name,
-                target,
-                kind,
-            })
-        })
+            || (single && self.matches_unused(record, matches))
     }
 
     pub(super) fn show(
@@ -238,27 +152,9 @@ impl Inspector {
             if records.selected.len() != 1 {
                 return edit;
             }
-            let unused: Vec<_> = self
-                .unused_references(records.active)
-                .filter(|reference| matches(&reference.labels()))
-                .collect();
-            for kind in [
-                ScriptPropertyKind::Entity,
-                ScriptPropertyKind::Asset,
-                ScriptPropertyKind::Prefab,
-            ] {
-                let mut heading = true;
-                for reference in unused.iter().filter(|reference| reference.kind == kind) {
-                    if heading {
-                        ui.weak(reference.heading());
-                        heading = false;
-                    }
-                    if reference.show(ui) {
-                        edit = Some((reference.key.to_owned(), None));
-                    }
-                }
-            }
-            edit
+            self.show_unused(ui, records.active, matches)
+                .map(|key| (key, None))
+                .or(edit)
         })
         .inner
     }
@@ -318,9 +214,10 @@ fn property(
         .iter()
         .any(|record| record.fields().contains_key(&key));
     let stale = records.selected.iter().any(|record| {
-        record.fields().get(&key).is_some_and(|value| {
-            ComponentValue::deserialize(value).map_or(true, |value| !field.accepts(&value))
-        })
+        record
+            .fields()
+            .get(&key)
+            .is_some_and(|raw| field.decode_override(raw).is_none())
     });
     let id = ui.make_persistent_id("script-property");
     let reset_help = if authored && origin.is_some() {
@@ -345,20 +242,13 @@ fn property(
                 enabled: authored,
                 help: &reset_help,
             }),
+            ..Default::default()
         },
         |ui, label| match current {
             ComponentValue::Bool(mut value) => {
-                value &= !mixed;
-                if label.clicked() {
-                    value = !value;
-                }
-                let checkbox = ui
-                    .add(
-                        egui::Checkbox::new(&mut value, "")
-                            .indeterminate(mixed && !label.clicked()),
-                    )
-                    .labelled_by(label.id);
-                (checkbox.changed() || label.clicked()).then_some(ComponentValue::Bool(value))
+                property_checkbox(ui, &label, &field.label, &mut value, mixed, true)
+                    .changed()
+                    .then_some(ComponentValue::Bool(value))
             }
             ComponentValue::Script(ScriptValue::Entity(value)) => {
                 choose_reference(ui, Reference::Entity(value.as_deref()), label.id, mixed)
@@ -433,6 +323,7 @@ fn typed_value(field: &ScriptProperty, text: &str) -> Result<ComponentValue, Str
 mod tests {
     mod asset_reference;
     mod prefab_reference;
+    mod unused;
 
     use std::fs;
 
@@ -458,34 +349,19 @@ return function() return {} end
 
     #[test]
     fn untouched_inspector_script_slider_keeps_the_declared_value() -> anyhow::Result<()> {
+        use egui::accesskit::Role;
+
+        const LABEL: &str = "Maximale Geschwindigkeit der Spielfigur bei seitlicher Bewegung";
         let project = tempfile::tempdir()?;
         let root = project.path();
         fs::write(root.join("project.json"), MANIFEST)?;
         fs::create_dir_all(root.join("assets/script"))?;
         fs::write(
             root.join("assets/script/motion.luau"),
-            r#"--@property {"name":"speed","label":"Cruise speed","type":"number_slider","default":1.2345679,"min":0,"max":100}
-return function() return {} end
-"#,
+            format!(
+                "--@property {{\"name\":\"speed\",\"label\":\"{LABEL}\",\"type\":\"number_slider\",\"default\":1.2345679,\"min\":0,\"max\":100}}\nreturn function() return {{}} end\n"
+            ),
         )?;
-        let (document, session) = Document::load(root)?;
-        let mut editor = Editor::from_session(session, root, None);
-        editor.document = Some(document);
-        let context = egui::Context::default();
-        context.enable_accesskit();
-        let original = editor.session.manifest_json()?;
-        let frame = draw(&context, &mut editor, Vec::new());
-        let tree = frame.platform_output.accesskit_update.unwrap();
-        let target = tree
-            .nodes
-            .into_iter()
-            .find(|(_, node)| {
-                node.role() == egui::accesskit::Role::SpinButton
-                    && node.numeric_value() == Some(f64::from(1.234_567_9_f32))
-            })
-            .expect("Cruise speed numeric input")
-            .0;
-        let focused = || context.memory(|memory| memory.focused().map(|id| id.accesskit_id()));
         let tab = || {
             [true, false]
                 .map(|pressed| egui::Event::Key {
@@ -497,19 +373,51 @@ return function() return {} end
                 })
                 .to_vec()
         };
-        for _ in 0..50 {
-            if focused() == Some(target) {
-                break;
+        for width in [175.0, 380.0] {
+            let (document, session) = Document::load(root)?;
+            let mut editor = Editor::from_session(session, root, None);
+            editor.document = Some(document);
+            let context = egui::Context::default();
+            context.enable_accesskit();
+            let original = editor.session.manifest_json()?;
+            let draw = |editor: &mut Editor, events| draw_at_width(&context, editor, events, width);
+            let tree = draw(&mut editor, vec![])
+                .platform_output
+                .accesskit_update
+                .unwrap();
+            let (label, _) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Label && node.value() == Some(LABEL))
+                .expect("expanded property label");
+            let control = |role| {
+                let (id, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == role && node.labelled_by().contains(label))
+                    .expect("named slider control");
+                assert_eq!(node.numeric_value(), Some(f64::from(1.234_567_9_f32)));
+                assert!(node.bounds().unwrap().x1 <= f64::from(width));
+                *id
+            };
+            let rail = control(Role::Slider);
+            let target = control(Role::SpinButton);
+            assert_ne!(rail, target);
+            let focused = || context.memory(|memory| memory.focused().map(|id| id.accesskit_id()));
+            for _ in 0..50 {
+                if focused() == Some(target) {
+                    break;
+                }
+                draw(&mut editor, tab());
             }
-            draw(&context, &mut editor, tab());
+            assert_eq!(focused(), Some(target));
+            draw(&mut editor, vec![]);
+            draw(&mut editor, tab());
+            assert_ne!(focused(), Some(target));
+            assert_eq!(editor.session.manifest_json()?, original);
+            assert!(!editor.session.is_dirty());
+            assert!(!editor.session.can_undo());
         }
-        assert_eq!(focused(), Some(target));
-        draw(&context, &mut editor, Vec::new());
-        draw(&context, &mut editor, tab());
-        assert_ne!(focused(), Some(target));
-        assert_eq!(editor.session.manifest_json()?, original);
-        assert!(!editor.session.is_dirty());
-        assert!(!editor.session.can_undo());
         Ok(())
     }
 
@@ -604,6 +512,7 @@ return function() return {} end
         let mut editor = Editor::from_session(session, root, None);
         editor.document = Some(document);
         let context = egui::Context::default();
+        context.enable_accesskit();
         draw(&context, &mut editor, Vec::new());
         let scene = scene_entities(&editor.session, "lab").unwrap().clone();
         let original = editor.session.manifest_json()?;
@@ -647,6 +556,12 @@ return function() return {} end
         let frame = draw(&context, &mut editor, Vec::new());
         assert!(position(&frame, "Enable steering").is_some());
         assert!(position(&frame, "Mixed values").is_some());
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::CheckBox
+                && node.label() == Some("Enable steering")
+                && node.toggled() == Some(egui::accesskit::Toggled::Mixed)
+        }));
         assert_eq!(editor.session.revision(), revision);
         assert_eq!(editor.session.manifest_json()?, original);
 
@@ -788,11 +703,20 @@ return function() return {} end
         editor: &mut Editor,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
+        draw_at_width(context, editor, events, 380.0)
+    }
+
+    fn draw_at_width(
+        context: &egui::Context,
+        editor: &mut Editor,
+        events: Vec<egui::Event>,
+        width: f32,
+    ) -> egui::FullOutput {
         context.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(380.0, 850.0),
+                    egui::vec2(width, 850.0),
                 )),
                 events,
                 ..Default::default()

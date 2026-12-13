@@ -219,14 +219,15 @@ impl FontEdit {
         });
         let mut focus_custom = false;
         ui.horizontal(|ui| {
-            ui.label("Editor font");
+            let font_label = "Editor font";
+            ui.label(font_label);
             let active = candidate.active_preset();
             let label = candidate
                 .system_font
                 .as_ref()
                 .map(Face::label)
                 .unwrap_or_else(|| active.map_or("Custom font file", FontPreset::label).into());
-            egui::ComboBox::from_id_salt("editor-font-choice")
+            let choice = egui::ComboBox::from_id_salt("editor-font-choice")
                 .selected_text(label)
                 .show_ui(ui, |ui| {
                     for preset in FontPreset::ALL {
@@ -247,6 +248,9 @@ impl FontEdit {
                         focus_custom = true;
                     }
                 });
+            ui.ctx().accesskit_node_builder(choice.response.id, |node| {
+                node.set_label(font_label);
+            });
         });
         let path_input = ui.add(
             egui::TextEdit::singleline(&mut self.text)
@@ -254,6 +258,9 @@ impl FontEdit {
                 .desired_width(300.0)
                 .char_limit(4096),
         );
+        ui.ctx().accesskit_node_builder(path_input.id, |node| {
+            node.set_label("Custom font file");
+        });
         if focus_custom {
             path_input.request_focus();
         }
@@ -367,6 +374,30 @@ fn read_font_file(path: &Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_font_inputs_expose_accessible_names() {
+        use egui::accesskit::Role;
+
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let mut editor = FontEdit::default();
+        let output = context.run_ui(Default::default(), |ui| {
+            editor.show(ui, &Settings::default());
+        });
+        let tree = output.platform_output.accesskit_update.unwrap();
+        for (role, label) in [
+            (Role::ComboBox, "Editor font"),
+            (Role::TextInput, "Custom font file"),
+        ] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == role && node.label() == Some(label)),
+                "missing accessible {label}"
+            );
+        }
+    }
 
     #[test]
     fn bundled_faces_are_valid_and_keep_fallbacks() -> Result<()> {

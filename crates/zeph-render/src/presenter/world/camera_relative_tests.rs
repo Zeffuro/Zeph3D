@@ -58,6 +58,17 @@ fn travel(project: &Project, key: Key) -> Result<Vec3> {
     Ok((feet(&scene) - origin).with_y(0.0))
 }
 
+fn goal_direction(project: &Project) -> Result<Vec3> {
+    let scene = &project.scenes[0];
+    let (position, yaw) = scene.character_goal_pose(project.collision_layers())?;
+    let origin = feet(&SceneRenderer::new(project, 0)?);
+    let delta = (Vec3::from_array(position) - origin).with_y(0.0);
+    assert!((delta.length() - 3.0).abs() < 1e-5);
+    let forward = delta.normalize();
+    assert!(forward.dot(glam::Quat::from_rotation_y(yaw.to_radians()) * Vec3::NEG_Z) > 0.99999);
+    Ok(forward)
+}
+
 #[test]
 fn placed_camera_yaw_uses_fixed_mount_and_keeps_other_bases() -> Result<()> {
     let mut manifest = source();
@@ -65,6 +76,7 @@ fn placed_camera_yaw_uses_fixed_mount_and_keeps_other_bases() -> Result<()> {
     assert!(SceneRenderer::new(&active, 0)?.requires_input_tick_simulation());
     let movement = travel(&active, Key::W)?;
     assert!(movement.x < -0.4 && movement.z.abs() < 1e-5, "{movement}");
+    assert!(goal_direction(&active)?.dot(movement.normalize()) > 0.99999);
     let strafe = travel(&active, Key::D)?;
     assert!(strafe.z < -0.4 && strafe.x.abs() < 1e-5, "{strafe}");
 
@@ -74,6 +86,7 @@ fn placed_camera_yaw_uses_fixed_mount_and_keeps_other_bases() -> Result<()> {
     active = load(&manifest)?;
     let vertical = travel(&active, Key::W)?;
     assert!((vertical - movement).length() < 1e-5, "{vertical}");
+    assert!(goal_direction(&active)?.dot(vertical.normalize()) > 0.99999);
 
     let mut unmounted = source();
     unmounted["scenes"][0]["cameras"]["views"][0]
@@ -82,8 +95,10 @@ fn placed_camera_yaw_uses_fixed_mount_and_keeps_other_bases() -> Result<()> {
         .remove("attached_to");
     unmounted["scenes"][0]["cameras"]["views"][0]["pose"]["yaw"] =
         json!(std::f32::consts::FRAC_PI_2);
-    let static_pose = travel(&load(&unmounted)?, Key::W)?;
+    let fixed = load(&unmounted)?;
+    let static_pose = travel(&fixed, Key::W)?;
     assert!((static_pose - movement).length() < 1e-5, "{static_pose}");
+    assert!(goal_direction(&fixed)?.dot(static_pose.normalize()) > 0.99999);
 
     for basis in ["world", "actor_heading"] {
         manifest["scenes"][0]["geometry"]["character"]["movement_basis"] = json!(basis);
@@ -91,6 +106,26 @@ fn placed_camera_yaw_uses_fixed_mount_and_keeps_other_bases() -> Result<()> {
         assert!(!SceneRenderer::new(&active, 0)?.requires_input_tick_simulation());
         let legacy = travel(&active, Key::W)?;
         assert!(legacy.z < -0.4 && legacy.x.abs() < 1e-5, "{legacy}");
+        assert_eq!(goal_direction(&active)?, Vec3::NEG_Z);
+    }
+    Ok(())
+}
+
+#[test]
+fn goal_uses_the_movement_basis_when_camera_and_actor_disagree() -> Result<()> {
+    let mut manifest = source();
+    manifest["scenes"][0]["geometry"]["entities"][0]["transform"] =
+        json!({"translation":[2,1,-1],"rotation_degrees":[0,-90,0]});
+    for (basis, expected) in [
+        ("actor_heading", Vec3::X),
+        ("camera_yaw", Vec3::NEG_X),
+        ("world", Vec3::NEG_Z),
+    ] {
+        manifest["scenes"][0]["geometry"]["character"]["movement_basis"] = json!(basis);
+        let project = load(&manifest)?;
+        let forward = goal_direction(&project)?;
+        assert!(forward.dot(expected) > 0.99999, "{basis}: {forward}");
+        assert!(forward.dot(travel(&project, Key::W)?.normalize()) > 0.99999);
     }
     Ok(())
 }
@@ -216,6 +251,8 @@ fn placed_camera_yaw_reads_last_fixed_follow_pose_even_after_other_views_draw() 
     let final_heading = (plain.sampled_camera(scene, play_camera)?.rotation() * Vec3::NEG_Z)
         .with_y(0.0)
         .normalize();
-    assert!(final_heading.dot(first_heading.unwrap()) < 0.99);
+    let initial = first_heading.unwrap();
+    assert!(final_heading.dot(initial) < 0.99);
+    assert!(goal_direction(&project)?.dot(initial) > 0.99999);
     Ok(())
 }

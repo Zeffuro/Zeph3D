@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 
 use eframe::egui::{self, Pos2, Stroke, layers::ShapeIdx, pos2, vec2};
 use zeph_render::editing::ReparentMode;
@@ -76,11 +76,11 @@ impl RowPaint {
 }
 
 impl SelectionShapes {
-    fn new(
+    fn new<'a>(
         ui: &egui::Ui,
         response: &egui::Response,
         name: &str,
-        compact_name: Option<&str>,
+        compact_name: impl FnOnce(&egui::Ui, &egui::Galley) -> Option<Cow<'a, str>>,
         icon: impl FnOnce(Pos2),
     ) -> Option<Self> {
         let rect = response.rect;
@@ -99,8 +99,10 @@ impl SelectionShapes {
             )
         };
         let mut galley = layout(name);
-        if let Some(compact_name) = compact_name.filter(|_| galley.elided) {
-            galley = layout(compact_name);
+        if galley.elided
+            && let Some(short) = compact_name(ui, &galley)
+        {
+            galley = layout(&short);
         }
         Some(Self {
             rect,
@@ -247,9 +249,15 @@ impl EntityEditor {
                 let (_, response) = ui.allocate_exact_size(vec2(width, height), sense);
                 // Reserve the label before its controls in the accessibility tree.
                 let _ = ui.ctx().accesskit_node_builder(response.id, |_| {});
-                let shapes = SelectionShapes::new(ui, &response, name, None, |center| {
-                    kind.paint(ui, center, instance.is_some(), overridden);
-                });
+                let shapes = SelectionShapes::new(
+                    ui,
+                    &response,
+                    name,
+                    |_, _| None,
+                    |center| {
+                        kind.paint(ui, center, instance.is_some(), overridden);
+                    },
+                );
                 let response = response.on_hover_ui(|ui| {
                     ui.strong(name);
                     ui.label(format!("Type: {}", kind.label()));
@@ -476,29 +484,6 @@ pub(in crate::editor) fn hierarchy_row_height(ui: &egui::Ui) -> f32 {
     ui.spacing().interact_size.y.max(22.0)
 }
 
-pub(in crate::editor) fn hierarchy_scroll_offset(
-    ui: &egui::Ui,
-    id: egui::IdSalt,
-    row_height: f32,
-    view_height: f32,
-    rows: usize,
-    position: usize,
-    from_start: bool,
-) -> f32 {
-    let current = if from_start {
-        0.0
-    } else {
-        egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(id))
-            .map_or(0.0, |state| state.offset.y)
-    };
-    let gap = ui.spacing().item_spacing.y;
-    let pitch = row_height + gap;
-    let top = position as f32 * pitch;
-    let free_height = (view_height - row_height).max(0.0);
-    let limit = (rows as f32 * pitch - gap - view_height).max(0.0);
-    current.clamp(top - free_height, top).clamp(0.0, limit)
-}
-
 pub(in crate::editor) fn hierarchy_indent(ui: &mut egui::Ui, depth: usize, trailing: f32) {
     let max_indent = (ui.available_width() - trailing - 86.0).max(0.0);
     ui.add_space((depth as f32 * 14.0).min(max_indent));
@@ -517,11 +502,11 @@ pub(in crate::editor) fn hierarchy_disclosure(
     }
 }
 
-pub(in crate::editor) fn selectable_hierarchy_row(
+pub(in crate::editor) fn selectable_hierarchy_row<'a>(
     ui: &mut egui::Ui,
     height: f32,
     label: &str,
-    compact_label: Option<&str>,
+    compact_label: impl FnOnce(&egui::Ui, &egui::Galley) -> Option<Cow<'a, str>>,
     selected: bool,
     sense: egui::Sense,
     icon: impl FnOnce(&egui::Ui, Pos2),

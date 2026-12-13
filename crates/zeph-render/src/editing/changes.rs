@@ -72,6 +72,7 @@ pub(super) enum Change {
     },
     LightingSettings(usize, Option<Box<HdrSettings>>),
     Entities(usize, Box<EntityScene>),
+    EntityName(usize, usize, String),
     Transform(usize, usize, EntityTransform),
     AppendedScene(usize, Option<Box<Scene>>),
     ConvertedScene(usize, Box<Scene>),
@@ -121,6 +122,27 @@ enum Target<'a> {
 }
 
 impl Change {
+    pub(super) fn compact_entity_name(mut self, id: &str) -> Self {
+        let Self::Entities(scene, before) = &mut self else {
+            return self;
+        };
+        // Prefab overrides and resolved behavior graphs can change during scene replacement.
+        if !before.prefab_instances.is_empty()
+            || before
+                .entities
+                .iter()
+                .any(|entity| entity.components.behavior_graph_binding().is_some())
+        {
+            return self;
+        }
+        let entity = before
+            .entities
+            .iter()
+            .position(|entity| entity.id == id)
+            .expect("validated rename targets an existing entity");
+        Self::EntityName(*scene, entity, mem::take(&mut before.entities[entity].name))
+    }
+
     pub(super) fn affects_item_icons(&self) -> bool {
         matches!(
             self,
@@ -131,6 +153,7 @@ impl Change {
                 | Self::DefaultRuntimeUi(_)
                 | Self::FinishMarker(..)
                 | Self::Entities(..)
+                | Self::EntityName(..)
                 | Self::BehaviorGraph { .. }
                 | Self::AppendedScene(..)
                 | Self::ConvertedScene(..)
@@ -201,6 +224,7 @@ impl Change {
             Self::AnimationMarkers(scene, _) => Target::AnimationMarkers(scene),
             Self::LightingSettings(scene, _) => Target::LightingSettings(scene),
             Self::Entities(scene, _) => Target::Entities(scene),
+            Self::EntityName(..) => unreachable!("compact rename history cannot be previewed"),
             Self::Transform(scene, entity, _) => Target::Transform(scene, entity),
             Self::AppendedScene(..)
             | Self::RuntimeUiAttachment(..)
@@ -401,6 +425,10 @@ impl Change {
             Self::Entities(scene, value) => {
                 mem::swap(entity_scene_mut(project, *scene), value.as_mut())
             }
+            Self::EntityName(scene, entity, value) => mem::swap(
+                &mut entity_scene_mut(project, *scene).entities[*entity].name,
+                value,
+            ),
             Self::Transform(scene, entity, value) => mem::swap(
                 &mut entity_scene_mut(project, *scene).entities[*entity].transform,
                 value,
@@ -554,6 +582,9 @@ impl Change {
                         .iter()
                         .zip(&value.entities)
                         .any(|(a, b)| !same_transform(a.transform, b.transform))
+            }
+            Self::EntityName(scene, entity, value) => {
+                entity_scene(project, *scene).entities[*entity].name != *value
             }
             Self::Transform(scene, entity, value) => !same_transform(
                 entity_scene(project, *scene).entities[*entity].transform,

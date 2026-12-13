@@ -10,6 +10,9 @@ use egui_dock::{DockState, Node, NodeIndex, TabIndex, Tree};
 use serde::{Deserialize, Serialize};
 use zeph_editor::extensions::PanelId;
 
+mod tabs;
+pub(super) use tabs::{TabButtons, TabHistory};
+
 const FILE_NAME: &str = ".zeph-editor-layout.json";
 const VERSION: u32 = 1;
 const MAX_FILE_BYTES: u64 = 16 * 1024;
@@ -95,6 +98,7 @@ impl Panel {
 
 pub(super) struct Layout {
     pub docks: DockState<Panel>,
+    pub tab_history: TabHistory,
     path: PathBuf,
     saved: Option<LayoutFile>,
     file_invalid: bool,
@@ -112,6 +116,7 @@ impl Layout {
         let file_invalid = error.is_some();
         let mut layout = Self {
             docks,
+            tab_history: TabHistory::default(),
             path,
             saved,
             file_invalid,
@@ -129,6 +134,7 @@ impl Layout {
 
     pub fn reset(&mut self) {
         self.docks = default_docks();
+        self.tab_history = TabHistory::default();
         if self.file_invalid {
             self.saved = None;
         }
@@ -233,6 +239,7 @@ impl Layout {
         let layout: LayoutFile = serde_json::from_value(data).context("Read layout settings")?;
         layout.validate()?;
         self.docks = layout.docks();
+        self.tab_history = TabHistory::default();
         if self.file_invalid {
             self.saved = None;
         }

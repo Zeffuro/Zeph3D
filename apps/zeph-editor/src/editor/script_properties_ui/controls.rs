@@ -95,7 +95,7 @@ impl Drafts {
                 ui, id, label, std::string::String::new(), (180.0, 128),
                 |text| vector_value(field, text),
             ),
-            Script(Vector3(value)) => self.vector(ui, id, value),
+            Script(Vector3(value)) => self.vector(ui, id, &field.label, value),
             _ => None,
         }
         .filter(|value| mixed || stale || value != &current)
@@ -149,6 +149,7 @@ impl Drafts {
         &mut self,
         ui: &mut egui::Ui,
         id: egui::Id,
+        property: &str,
         mut vector: [f32; 3],
     ) -> Option<ComponentValue> {
         let width = ui.available_width();
@@ -169,6 +170,7 @@ impl Drafts {
                 for (axis, component) in ["X", "Y", "Z"].into_iter().zip(&mut vector) {
                     ui.horizontal(|ui| {
                         let label = ui.label(theme::axis_text(ui, axis));
+                        theme::qualify_axis_label(&label, property, axis);
                         if let Some(value) = self.text(
                             ui,
                             id.with(axis),
@@ -210,23 +212,99 @@ impl Drafts {
         let mut shown = draft.as_ref().map_or(original, |draft| draft.displayed);
         let response = ui
             .push_id(id, |ui| {
-                let slider = egui::Slider::new(&mut shown, min..=max).update_while_editing(false);
-                ui.style_mut().spacing.slider_width =
-                    (ui.available_width() - 52.0).clamp(48.0, 170.0);
-                let slider = if integer {
-                    slider.integer()
+                let available = ui.available_width();
+                let sample = if integer {
+                    "-2147483648"
                 } else {
-                    let formatter = ui.style().number_formatter.clone();
-                    slider.custom_formatter(move |value, precision| {
-                        let text = formatter.format(value, precision);
-                        if text.parse::<f64>() == Ok(value) {
-                            text
-                        } else {
-                            value.to_string()
-                        }
-                    })
+                    "-1.23456789e-45"
                 };
-                ui.add(slider).labelled_by(label)
+                let value_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        sample.into(),
+                        ui.style().drag_value_text_style.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x
+                    + 2.0 * ui.spacing().button_padding.x;
+                let space_for_rail = available - value_width - ui.spacing().item_spacing.x;
+                let (layout, width) = if space_for_rail >= 48.0 {
+                    (
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        space_for_rail,
+                    )
+                } else {
+                    (egui::Layout::top_down(egui::Align::Min), available)
+                };
+                ui.with_layout(layout, |ui| {
+                    ui.spacing_mut().slider_width = width.min(170.0);
+                    let slider = egui::Slider::new(&mut shown, min..=max).show_value(false);
+                    let slider = if integer { slider.integer() } else { slider };
+                    let rail = ui.add(slider).labelled_by(label);
+                    let handle_aspect = match ui.visuals().handle_shape {
+                        egui::style::HandleShape::Circle => 1.0,
+                        egui::style::HandleShape::Rect { aspect_ratio } => aspect_ratio,
+                    };
+                    let travel =
+                        (rail.rect.width() - 0.8 * rail.rect.height() * handle_aspect).max(1.0);
+                    let arrow = ui.input(|input| {
+                        [
+                            egui::Key::ArrowUp,
+                            egui::Key::ArrowDown,
+                            egui::Key::ArrowLeft,
+                            egui::Key::ArrowRight,
+                        ]
+                        .into_iter()
+                        .any(|key| input.key_pressed(key))
+                    });
+                    let speed = if integer && arrow {
+                        1.0
+                    } else {
+                        let half_step = (max - min) / (2.0 * f64::from(travel));
+                        (shown + half_step).min(max) - (shown - half_step).max(min)
+                    };
+                    let control = egui::DragValue::new(&mut shown)
+                        .range(min..=max)
+                        .speed(speed)
+                        .update_while_editing(false);
+                    let control = if integer {
+                        control.fixed_decimals(0)
+                    } else {
+                        let formatter = ui.style().number_formatter.clone();
+                        control
+                            .custom_formatter(move |value, precision| {
+                                let value = value as f32;
+                                let text = formatter.format(f64::from(value), precision);
+                                if text.len() <= 15 && text.parse::<f32>() == Ok(value) {
+                                    text
+                                } else {
+                                    let decimal = value.to_string();
+                                    if decimal.len() <= 15 {
+                                        decimal
+                                    } else {
+                                        format!("{value:e}")
+                                    }
+                                }
+                            })
+                            .custom_parser(|text| {
+                                text.chars()
+                                    .filter(|character| !character.is_whitespace())
+                                    .map(|character| if character == '−' { '-' } else { character })
+                                    .collect::<String>()
+                                    .parse::<f32>()
+                                    .ok()
+                                    .map(f64::from)
+                            })
+                    };
+                    let number = ui.add(control).labelled_by(label);
+                    shown = shown.clamp(min, max);
+                    if integer {
+                        shown = min + (shown - min).round();
+                    }
+                    rail.union(number)
+                })
+                .inner
             })
             .inner;
         if !ui.is_enabled()
@@ -270,4 +348,43 @@ fn owns_text(row: egui::Id, text: egui::Id) -> bool {
         || ["X", "Y", "Z"]
             .into_iter()
             .any(|axis| row.with(axis) == text)
+}
+
+#[test]
+fn inspector_axes_use_the_script_property_label() -> anyhow::Result<()> {
+    let schema = super::ScriptProperties::parse(
+        r#"--@property {"name":"offset","label":"Investigation offset","type":"vector3","default":[0,0,0]}"#,
+    )?;
+    let field = &schema.fields()[0];
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    for width in [120.0, 340.0] {
+        let frame = ctx.run_ui(Default::default(), |ui| {
+            ui.set_max_width(width);
+            let label = ui.label(&field.label);
+            let value = FieldValue {
+                current: ComponentValue::Script(ScriptValue::Vector3([0.0; 3])),
+                mixed: false,
+                stale: false,
+            };
+            assert!(
+                Drafts::default()
+                    .show(ui, field, value, label.id.with("field"), label.id)
+                    .is_none()
+            );
+        });
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        for axis in ["X", "Y", "Z"] {
+            let name = format!("Investigation offset {axis}");
+            let (id, _) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.value() == Some(&name))
+                .unwrap_or_else(|| panic!("Missing {name}"));
+            assert!(tree.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::TextInput && node.labelled_by().contains(id)
+            }));
+        }
+    }
+    Ok(())
 }

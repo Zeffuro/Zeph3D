@@ -137,19 +137,24 @@ fn runtime_ui_canvas_pick_reveals_same_page_widget_in_compact_hierarchy() -> Res
         let revealed = reveal(&mut editor, settings_point);
         assert_eq!(context.zoom_factor(), zoom);
         assert_selected_caption(&revealed, &settings);
-        let settings_row = painted_caption(&revealed, &settings, true)
-            .expect("the Settings row should elide the caption");
+        let settings_row = selected_row_text(&context, &revealed);
+        assert!(painted_caption(&revealed, &settings, false).is_none());
         let revealed = reveal(&mut editor, quit_point);
         assert_eq!(editor.selected_ui_widget().unwrap().widget, widget);
         assert_selected_caption(&revealed, &quit);
         assert_selected_row_fits(&context, &revealed);
-        let quit_row =
-            painted_caption(&revealed, &quit, true).expect("the Quit row should elide the caption");
-        assert_eq!(
-            settings_row.galley.rows[0].text(),
-            quit_row.galley.rows[0].text(),
-            "narrow sibling rows should have identical visible prefixes at {zoom}x zoom",
+        let quit_row = selected_row_text(&context, &revealed);
+        let visible_settings = settings_row.galley.rows[0].text();
+        let visible_quit = quit_row.galley.rows[0].text();
+        assert_ne!(
+            visible_settings, visible_quit,
+            "sibling captions at {zoom}x"
         );
+        assert!(
+            visible_settings.contains("uebernehmen"),
+            "{visible_settings}"
+        );
+        assert!(visible_quit.contains("verwerfen"), "{visible_quit}");
         assert!(painted_caption(&revealed, &quit, false).is_none());
         draw(
             &mut editor,
@@ -203,54 +208,164 @@ fn runtime_ui_canvas_pick_keeps_generated_hierarchy_row_visible() -> Result<()> 
         ]
     };
 
-    let context = egui::Context::default();
-    let draw = |editor: &mut Editor| {
-        let reveal = editor.take_ui_page_reveal();
-        context.run_ui(
-            egui::RawInput {
-                focused: true,
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(260.0, 130.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let pane = egui::Rect::from_min_size(
-                        ui.available_rect_before_wrap().min,
-                        egui::vec2(228.0, 32.0),
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
-                        ui.shrink_clip_rect(pane);
-                        let mut widgets = for_authoring_scene(
-                            &editor.session,
-                            &editor.selected,
-                            &[],
-                            &editor.ui_authoring,
-                            editor.hierarchy_ui_page(),
-                            false,
-                        )
-                        .unwrap();
-                        assert!(widgets.show_document_only(ui, reveal).is_none());
+    for height in [32.0, 280.0] {
+        let context = egui::Context::default();
+        let panel_height = Cell::new(height);
+        let draw = |editor: &mut Editor| {
+            let reveal = editor.take_ui_page_reveal();
+            context.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(260.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let pane = egui::Rect::from_min_size(
+                            ui.available_rect_before_wrap().min,
+                            egui::vec2(228.0, panel_height.get()),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                            ui.shrink_clip_rect(pane);
+                            let mut widgets = for_authoring_scene(
+                                &editor.session,
+                                &editor.selected,
+                                &[],
+                                &editor.ui_authoring,
+                                editor.hierarchy_ui_page(),
+                                false,
+                            )
+                            .unwrap();
+                            assert!(widgets.show_document_only(ui, reveal).is_none());
+                        });
                     });
-                });
-            },
-        )
-    };
-    assert!(text_position(&draw(&mut editor), "BACK").is_none());
-    assert_eq!(editor.pick_ui_widget(point)?["hit"], widget);
-    let _ = draw(&mut editor);
-    for _ in 0..2 {
-        let settled = draw(&mut editor);
-        assert!(text_position(&settled, "BACK").is_some());
-        assert_selected_row_fits(&context, &settled);
+                },
+            )
+        };
+        if height == 32.0 {
+            assert!(text_position(&draw(&mut editor), "BACK").is_none());
+        }
+        assert_eq!(editor.pick_ui_widget(point)?["hit"], widget);
+        let _ = draw(&mut editor);
+        assert_selected_row_fits(&context, &draw(&mut editor));
+        panel_height.set(32.0);
+        for _ in 0..2 {
+            let settled = draw(&mut editor);
+            assert!(text_position(&settled, "BACK").is_some());
+            assert_selected_row_fits(&context, &settled);
+        }
     }
     assert_eq!(editor.session.revision(), revision);
     Ok(())
 }
 
+#[test]
+fn runtime_ui_hierarchy_keeps_a_visible_selection_through_resize() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
+    let scratch = tempfile::tempdir()?;
+    let mut editor = Editor::from_session(EditSession::load(&root)?, scratch.path(), None);
+    editor.activate_scene_tab("title-screen".into())?;
+    editor.open_ui_authoring()?;
+    let revision = editor.session.revision();
+    let point = {
+        let (scene, id, document) = attached_document(&editor.session, &editor.selected).unwrap();
+        let inspection =
+            editor
+                .ui_authoring
+                .preview(id, document, scene_startup_page(scene, document))?;
+        let bounds = inspection
+            .items
+            .iter()
+            .find(|item| item.id == 6)
+            .unwrap()
+            .bounds;
+        [
+            (bounds.min[0] + bounds.max[0]) * 0.5,
+            (bounds.min[1] + bounds.max[1]) * 0.5,
+        ]
+    };
+    let context = egui::Context::default();
+    context.enable_accesskit();
+    context.all_styles_mut(|style| style.animation_time = 0.0);
+    let draw = |editor: &mut Editor, size, events| {
+        context.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                editor.hierarchy(ui);
+            },
+        )
+    };
+    let large = egui::vec2(210.0, 372.0);
+    let small = egui::vec2(92.0, 81.0);
+    let settle = |editor: &mut Editor, size| {
+        draw(editor, size, vec![]);
+        draw(editor, size, vec![])
+    };
+    assert_eq!(editor.pick_ui_widget(point)?["hit"], 6);
+    let first = settle(&mut editor, large);
+    assert_selected_caption(&first, "Quit game");
+    assert_selected_row_fits(&context, &first);
+    for (zoom, size) in [
+        (1.25, egui::vec2(157.0, 230.0)),
+        (1.5, egui::vec2(119.0, 167.0)),
+        (2.0, small),
+    ] {
+        context.set_zoom_factor(zoom);
+        let frame = settle(&mut editor, size);
+        assert_selected_caption(&frame, "Quit game");
+        assert_selected_row_fits(&context, &frame);
+    }
+    for _ in 0..5 {
+        draw(
+            &mut editor,
+            small,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(40.0, 69.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+        );
+    }
+    for _ in 0..30 {
+        if !context.input(|i| i.is_scrolling()) {
+            break;
+        }
+        draw(&mut editor, small, vec![]);
+    }
+    assert!(!context.input(|i| i.is_scrolling()));
+    for size in [small, egui::vec2(115.0, 109.0)] {
+        let frame = settle(&mut editor, size);
+        assert!(text_position(&frame, "Quit game").is_none());
+    }
+    assert_eq!(editor.selected_ui_widget().unwrap().widget, 6);
+    assert_eq!(editor.pick_ui_widget(point)?["hit"], 6);
+    let again = settle(&mut editor, small);
+    assert_selected_caption(&again, "Quit game");
+    assert_selected_row_fits(&context, &again);
+    assert_eq!(editor.session.revision(), revision);
+    Ok(())
+}
+
 fn assert_selected_row_fits(context: &egui::Context, output: &egui::FullOutput) {
+    let _ = selected_row_text(context, output);
+}
+
+fn selected_row_text<'a>(
+    context: &egui::Context,
+    output: &'a egui::FullOutput,
+) -> &'a egui::epaint::TextShape {
     let selection_fill = context.style_of(context.theme()).visuals.selection.bg_fill;
     let (row, clip) = output
         .shapes
@@ -266,6 +381,19 @@ fn assert_selected_row_fits(context: &egui::Context, output: &egui::FullOutput) 
         clip.contains_rect(row),
         "selected widget {row:?} is clipped by {clip:?}"
     );
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text)
+                if row.contains_rect(text.visual_bounding_rect())
+                    && clipped.clip_rect.contains_rect(text.visual_bounding_rect()) =>
+            {
+                Some(text)
+            }
+            _ => None,
+        })
+        .expect("selected caption fits inside its visible row")
 }
 
 fn assert_selected_caption(output: &egui::FullOutput, caption: &str) {

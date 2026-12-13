@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use anyhow::{Context, Result};
 use eframe::egui;
 use zeph_asset::AssetId;
@@ -6,39 +8,54 @@ use zeph_render::{
     components::{BOX_COLLIDER_2D_ID, ComponentValue},
     editing::{EditCommand, RuntimeUiEdit},
 };
-use zeph_ui::{Anchor, Intent, Layer, Layout, Node, Widget, WidgetId};
+use zeph_ui::{Layer, Node, Widget, WidgetId};
+
+use self::restart::{Restart, is_restart, restart_node};
 
 use super::{
     Editor,
     assets::STARTER_FONT,
     entities::Preset,
-    ui_authoring::{document_for_scene, next_widget_id},
-    workbench_inspector::property_row,
+    ui_authoring::{DocumentTree, attachment, next_widget_id},
+    workbench_inspector::{property_number_text, property_row},
 };
 
 pub(super) const ADD_GOAL: &str = "add_goal";
 pub(super) const ADD_GOAL_TRIGGER: &str = "add_goal_trigger";
 const NEEDS_2D_ACTOR: &str = "Set up Top-Down Movement with positive speed, an enabled Character Body 2D and a solid 2D collider";
 
+mod hud;
+mod restart;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Appearance {
+    Posts,
+    Cube,
+}
+
 pub(super) struct Setup {
     scene: String,
+    document: Option<AssetId>,
+    new_document: Option<AssetId>,
     marker: Option<String>,
+    appearance: Appearance,
     position: [f32; 3],
+    yaw_degrees: f32,
     label: Option<WidgetId>,
+    caption: Option<(hud::CaptionCheck, bool)>,
     restart: bool,
-    error: Option<String>,
+    error: Option<anyhow::Error>,
 }
 
 struct UiChoices<'a> {
     document: Option<&'a AssetId>,
-    new_hud: bool,
     labels: Vec<(WidgetId, String)>,
-    restart_exists: bool,
+    hidden_labels: bool,
+    restart: Restart,
     restart_widget: Option<WidgetId>,
-    references: usize,
+    restart_scope: Option<String>,
 }
 
 impl Editor {
@@ -80,31 +97,33 @@ impl Editor {
         let world = scene
             .entities()
             .context("Open a scene with editable entities")?;
-        let mut position = if let Some(character) = &world.character {
-            let actor = world
-                .entities
-                .iter()
-                .find(|entity| entity.id == character.actor)
-                .context("Player actor is missing")?;
-            character.authored_feet(actor).to_array()
+        let (position, yaw_degrees) = if marker.is_some() {
+            ([0.0; 3], 0.0)
+        } else if world.character.is_some() {
+            scene.character_goal_pose(self.session.project().collision_layers())?
         } else {
             let actor = goal_actor_2d(world).context(NEEDS_2D_ACTOR)?;
             let (origin, _) = world
                 .world_rigid_transform(&actor.id)?
                 .context("Player actor is missing")?;
-            origin.to_array()
+            ([origin.x + 3.0, origin.y, origin.z], 0.0)
         };
-        if world.character.is_some() {
-            position[1] += 0.7;
-            position[2] -= 3.0;
-        } else {
-            position[0] += 3.0;
-        }
         self.goal_setup = Some(Setup {
             scene: self.selected.clone(),
+            document: scene.runtime_ui_id().cloned(),
+            new_document: needs_goal_hud(scene)
+                .then(|| self.session.project().next_finish_document(&self.selected))
+                .transpose()?,
+            appearance: if marker.is_none() && world.character.is_some() {
+                Appearance::Posts
+            } else {
+                Appearance::Cube
+            },
             marker,
             position,
+            yaw_degrees,
             label: None,
+            caption: None,
             restart: false,
             error: None,
         });
@@ -142,23 +161,39 @@ impl Editor {
                     ui.label(format!("Add a Box Trigger 3D to {name}"));
                 }
             } else {
-                let shape = if is_2d {
-                    "2D box sensor"
+                if is_2d {
+                    ui.label("Create a cube marker with a 2D box sensor");
                 } else {
-                    "Box Trigger 3D"
-                };
-                ui.label(format!("Create a cube marker with a {shape}"));
-                property_row(ui, "Position", |ui, label| {
+                    property_row(ui, "Appearance", |ui, _| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(&mut setup.appearance, Appearance::Posts, "Two posts");
+                            ui.radio_value(&mut setup.appearance, Appearance::Cube, "Cube");
+                        });
+                    });
+                    ui.label(match setup.appearance {
+                        Appearance::Posts => {
+                            "Create a Box Trigger 3D. Expand Goal to edit Left post and Right post."
+                        }
+                        Appearance::Cube => "Create a cube marker with a Box Trigger 3D.",
+                    });
+                }
+                property_row(ui, "Position", |ui, _| {
                     ui.horizontal_wrapped(|ui| {
+                        let formatter = ui.style().number_formatter.clone();
                         for (axis, coordinate) in
                             ["X", "Y", "Z"].into_iter().zip(&mut setup.position)
                         {
-                            ui.add(
+                            let field = ui.add(
                                 egui::DragValue::new(coordinate)
                                     .speed(0.1)
+                                    .custom_formatter(|value, precision| {
+                                        property_number_text(&formatter, value, precision, None)
+                                    })
                                     .prefix(format!("{axis} ")),
-                            )
-                            .labelled_by(label);
+                            );
+                            ui.ctx().accesskit_node_builder(field.id, |node| {
+                                node.set_label(format!("Position {axis}"));
+                            });
                         }
                     });
                 });
@@ -171,43 +206,18 @@ impl Editor {
                     "Goal state {signal} changes when the player enters."
                 ));
             }
-            if choices.new_hud {
+            if let Some(document) = &setup.new_document {
+                ui.add(egui::Label::new(format!("New UI Document ({document})")).truncate())
+                    .on_hover_text(document.as_str());
                 ui.label("Create a HUD status label and a Pause page with Restart.");
             } else if let Some(document) = choices.document {
-                let label_text = |id| {
-                    choices
-                        .labels
-                        .iter()
-                        .find(|(widget, _)| Some(*widget) == id)
-                        .map_or("No HUD label", |(_, label)| label.as_str())
-                };
-                property_row(ui, "HUD status", |ui, label| {
-                    egui::ComboBox::from_id_salt("goal-hud-label")
-                        .selected_text(label_text(setup.label))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut setup.label, None, "No HUD label");
-                            for (id, name) in &choices.labels {
-                                ui.selectable_value(&mut setup.label, Some(*id), name);
-                            }
-                        })
-                        .response
-                        .labelled_by(label)
-                        .on_hover_text("A label binding applies to this scene.");
-                });
-                if choices.restart_exists {
-                    ui.label("Keep the existing Restart action on Pause.");
-                } else if choices.restart_widget.is_some() {
-                    ui.checkbox(&mut setup.restart, "Add Restart to Pause");
-                    if setup.restart && choices.references > 1 {
-                        ui.weak(format!(
-                            "{document} is used by {} scenes.",
-                            choices.references
-                        ));
-                    }
-                }
+                ui.separator();
+                ui.add(egui::Label::new(format!("UI Document ({document})")).truncate())
+                    .on_hover_text(document.as_str());
+                choices.show(ui, &mut setup, self, scene);
             }
             if let Some(error) = &setup.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
             }
             ui.horizontal(|ui| {
                 let create = ui.add_enabled(unavailable.is_none(), egui::Button::new("Add Goal"));
@@ -226,7 +236,7 @@ impl Editor {
         if modal.inner {
             match self.apply_goal_setup(&setup) {
                 Ok(()) => return true,
-                Err(error) => setup.error = Some(format!("{error:#}")),
+                Err(error) => setup.error = Some(error),
             }
         }
         if !modal.should_close() {
@@ -235,21 +245,25 @@ impl Editor {
         true
     }
 
-    fn goal_ui_choices<'a>(&'a self, scene: &Scene) -> UiChoices<'a> {
-        let attached = document_for_scene(&self.session, &scene.id);
+    fn goal_ui_choices<'a>(&self, scene: &'a Scene) -> UiChoices<'a> {
+        let project = self.session.project();
+        let attached = scene
+            .runtime_ui_id()
+            .and_then(|id| Some((id, project.runtime_ui(id)?)));
         let mut choices = UiChoices {
             document: attached.map(|(id, _)| id),
-            new_hud: attached.is_none() && !scene.has_runtime_ui_override(),
             labels: Vec::new(),
-            restart_exists: false,
+            hidden_labels: false,
+            restart: Restart::Unavailable,
             restart_widget: None,
-            references: 0,
+            restart_scope: None,
         };
         let Some((id, document)) = attached else {
             return choices;
         };
         let can_bind =
             scene.runtime_ui_mode() == RuntimeUiMode::Override || !scene.has_runtime_ui_override();
+        let tree = OnceCell::new();
         let _ = document.visit_widgets(|node, layer| {
             if can_bind
                 && layer == Layer::Hud
@@ -257,23 +271,31 @@ impl Editor {
                 && !scene.hud_label_has_builtin_binding(node.id)
                 && scene.hud_gameplay_label(node.id).is_none()
             {
-                let label = if node.text.is_empty() {
-                    format!("Label #{}", node.id)
+                let tree = tree.get_or_init(|| DocumentTree::new(document));
+                if let Some(label) = goal_label(scene, tree, node) {
+                    choices.labels.push((node.id, label));
                 } else {
-                    format!("{} (#{})", node.text, node.id)
-                };
-                choices.labels.push((node.id, label));
+                    choices.hidden_labels = true;
+                }
             }
-            choices.restart_exists |= layer == Layer::Pause && is_restart(node);
+            if choices.restart != Restart::Available && layer == Layer::Pause && is_restart(node) {
+                let tree = tree.get_or_init(|| DocumentTree::new(document));
+                choices.restart = choices
+                    .restart
+                    .max(Restart::availability(scene, tree, node));
+            }
         });
         choices.restart_widget = next_widget_id(document);
-        choices.references = self
-            .session
-            .project()
-            .scenes
-            .iter()
-            .filter(|reference| reference.runtime_ui_id() == Some(id))
-            .count();
+        if choices.restart != Restart::Available && choices.restart_widget.is_some() {
+            let uses = attachment::document_scenes(project, id).count();
+            if attachment::document_is_shared(project, id, uses) {
+                choices.restart_scope = Some(if uses > 1 {
+                    format!("Adding Restart changes the shared Pause page for {uses} scenes.")
+                } else {
+                    "Adding Restart changes the Pause page in Project Default UI.".into()
+                });
+            }
+        }
         choices
     }
 
@@ -284,6 +306,18 @@ impl Editor {
             anyhow::bail!("{reason}");
         }
         let scene = self.session.inspect_scene(&setup.scene)?.scene;
+        anyhow::ensure!(
+            scene.runtime_ui_id() == setup.document.as_ref()
+                && needs_goal_hud(scene) == setup.new_document.is_some(),
+            "The UI document changed. Reopen Goal / Finish to review the HUD."
+        );
+        let choices = self.goal_ui_choices(scene);
+        if let Some(widget) = setup.label {
+            anyhow::ensure!(
+                choices.labels.iter().any(|(id, _)| *id == widget),
+                "Choose an available HUD label"
+            );
+        }
         let is_2d = uses_2d_sensor(scene);
         let mut edits = Vec::new();
         let marker = if let Some(marker) = &setup.marker {
@@ -292,6 +326,7 @@ impl Editor {
             let mut marker = self.entities.new_entity(None, &Preset::Cube)?;
             marker.name = "Goal".into();
             marker.transform.translation = setup.position;
+            marker.transform.rotation_degrees[1] = setup.yaw_degrees;
             marker.transform.scale = [0.6, 0.7, 0.6];
             if is_2d {
                 marker.components.set_present(BOX_COLLIDER_2D_ID, true)?;
@@ -308,13 +343,11 @@ impl Editor {
             });
             id
         };
-        let choices = self.goal_ui_choices(scene);
-        if choices.new_hud {
-            let stem = setup.scene.get(..237).unwrap_or(&setup.scene);
-            let document = AssetId::parse(format!("ui/{stem}-finish-ui"))?;
+        if let Some(document) = &setup.new_document {
             self.session
                 .project()
-                .validate_runtime_ui_creation(&setup.scene, &document)?;
+                .validate_runtime_ui_creation(&setup.scene, document)
+                .context("Reopen Goal / Finish to review the new UI document")?;
             let font = AssetId::parse(STARTER_FONT)?;
             let root = self
                 .document
@@ -325,21 +358,17 @@ impl Editor {
             edits.push(EditCommand::MakeFinishMarker {
                 scene: setup.scene.clone(),
                 entity: marker.clone(),
-                document,
+                document: document.clone(),
                 font,
             });
         } else {
-            let add_restart = setup.restart && !choices.restart_exists;
+            let add_restart = setup.restart && choices.restart != Restart::Available;
             edits.push(EditCommand::AddGoalTrigger {
                 scene: setup.scene.clone(),
                 entity: marker.clone(),
-                offers_restart: choices.restart_exists || add_restart,
+                offers_restart: choices.restart == Restart::Available || add_restart,
             });
             if let Some(widget) = setup.label {
-                anyhow::ensure!(
-                    choices.labels.iter().any(|(id, _)| *id == widget),
-                    "Choose an unbound HUD label"
-                );
                 if scene.runtime_ui_mode() == RuntimeUiMode::Inherit {
                     edits.push(EditCommand::SetSceneRuntimeUiMode {
                         scene: setup.scene.clone(),
@@ -360,16 +389,25 @@ impl Editor {
                     .document
                     .context("Attach a UI document first")?
                     .clone();
-                let node = restart_node(
+                let mut node = restart_node(
                     choices
                         .restart_widget
                         .context("The UI document has no free widgets")?,
+                )?;
+                restart::place(
+                    &mut node,
+                    self.session.project(),
+                    &document,
+                    self.runtime_ui_preview().unwrap_or_default(),
                 )?;
                 edits.push(EditCommand::EditRuntimeUi {
                     document,
                     operation: RuntimeUiEdit::AddWidget { node },
                 });
             }
+        }
+        if setup.marker.is_none() && !is_2d && setup.appearance == Appearance::Posts {
+            self.add_goal_posts(&setup.scene, &marker, &mut edits)?;
         }
         self.session.execute_batch("Add Goal", edits)?;
         self.refresh_entities(Some(&marker));
@@ -378,6 +416,33 @@ impl Editor {
         self.preview_pending = true;
         self.status = "Goal added".into();
         self.error = None;
+        Ok(())
+    }
+
+    fn add_goal_posts(
+        &mut self,
+        scene: &str,
+        marker: &str,
+        edits: &mut Vec<EditCommand>,
+    ) -> Result<()> {
+        // Goal binding validates a root cube. Replace only its visual after binding the trigger.
+        edits.push(EditCommand::SetEntityVisual {
+            scene: scene.into(),
+            entity: marker.into(),
+            visual: None,
+        });
+        for (name, x) in [("Left post", -1.0), ("Right post", 1.0)] {
+            let mut post = self
+                .entities
+                .new_entity(Some(marker.into()), &Preset::Cube)?;
+            post.name = name.into();
+            post.transform.translation = [x, 0.0, 0.0];
+            post.transform.scale = [0.09, 1.0, 0.09];
+            edits.push(EditCommand::CreateEntity {
+                scene: scene.into(),
+                entity: post,
+            });
+        }
         Ok(())
     }
 
@@ -403,6 +468,43 @@ impl Editor {
     }
 }
 
+fn goal_label<'a>(scene: &Scene, tree: &DocumentTree<'a>, node: &'a Node) -> Option<String> {
+    let mut conditional = false;
+    let mut needs_expansion = false;
+    let mut toggles = std::collections::BTreeMap::new();
+    for member in tree.ancestry(node) {
+        let scripted = scene.script_widget_name(member.id).is_some();
+        // Disabled text still renders, but a disabled section cannot be opened.
+        if let Widget::Section { initially_open } = member.kind {
+            needs_expansion |= !initially_open;
+            conditional = true;
+        }
+        if !scripted && (member.hidden || (needs_expansion && member.disabled)) {
+            return None;
+        }
+        if let Some(rule) = scene.gameplay_visibility(member.id) {
+            if toggles
+                .insert(rule.variable, rule.visible_when)
+                .is_some_and(|earlier| earlier != rule.visible_when)
+            {
+                return None;
+            }
+            conditional = true;
+        }
+        conditional |= scripted || member.visible_if.is_some();
+    }
+    let suffix = if conditional { ", conditional" } else { "" };
+    Some(if node.text.is_empty() {
+        format!("Label #{}{suffix}", node.id)
+    } else {
+        format!("{} (#{}{suffix})", node.text, node.id)
+    })
+}
+
+fn needs_goal_hud(scene: &Scene) -> bool {
+    scene.runtime_ui_id().is_none() && !scene.has_runtime_ui_override()
+}
+
 fn goal_actor_2d(world: &EntityScene) -> Option<&Entity> {
     world.entities.iter().find(|entity| {
         entity
@@ -416,36 +518,4 @@ fn uses_2d_sensor(scene: &Scene) -> bool {
         && scene
             .entities()
             .is_some_and(|world| world.character.is_none())
-}
-
-fn is_restart(node: &Node) -> bool {
-    match &node.kind {
-        Widget::Button {
-            intent: Intent::HostAction { id },
-        } => id.as_str() == "scene/restart",
-        Widget::Button {
-            intent: Intent::ActionList { actions },
-        } => actions.iter().any(|id| id.as_str() == "scene/restart"),
-        _ => false,
-    }
-}
-
-fn restart_node(id: WidgetId) -> Result<Node> {
-    Ok(Node {
-        id,
-        layer: Some(Layer::Pause),
-        kind: Widget::Button {
-            intent: Intent::HostAction {
-                id: AssetId::parse("scene/restart")?,
-            },
-        },
-        text: "Restart".into(),
-        layout: Layout {
-            anchor: [Anchor::End, Anchor::End],
-            offset: [-20.0, -20.0],
-            size: Some([116.0, 42.0]),
-            ..Layout::default()
-        },
-        ..Node::default()
-    })
 }

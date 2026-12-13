@@ -16,7 +16,6 @@ use crate::{
     behavior_machine_runtime::BehaviorMachines,
     camera::ObstacleBox,
     character::CharacterScene,
-    components::{RuntimeComponentSnapshot, inspect_game_components},
     demo_pose::{HIERARCHY_CHILDREN, spin},
     entity_runtime,
     navigation::NavigationScene,
@@ -33,6 +32,7 @@ mod camera_motion_tests;
 #[cfg(test)]
 mod camera_relative_tests;
 mod camera_tracking;
+mod inspection;
 #[cfg(test)]
 mod placed_camera_tests;
 #[cfg(all(test, feature = "luau"))]
@@ -115,68 +115,6 @@ impl SceneRenderer {
         } else {
             view.authored_camera_with_layers(scene, &self.collision_layers)
         }
-    }
-
-    pub fn entity_script_faults(&self) -> impl Iterator<Item = (&str, &str)> {
-        #[cfg(feature = "luau")]
-        {
-            self.runtime.iter().flat_map(move |runtime| {
-                runtime.luau_faults().filter_map(move |(entity, fault)| {
-                    let name = runtime
-                        .spawned_script_name(entity)
-                        .or_else(|| self.authored_geometry.as_ref()?.name(entity))?;
-                    Some((name, fault))
-                })
-            })
-        }
-        #[cfg(not(feature = "luau"))]
-        std::iter::empty()
-    }
-
-    pub fn entity_script_fault(&self, _authored_id: &str) -> Option<&str> {
-        #[cfg(feature = "luau")]
-        {
-            let runtime = self.runtime.as_ref()?;
-            let (entity, _) = self
-                .authored_geometry
-                .as_ref()?
-                .entities()
-                .find(|(_, id)| *id == _authored_id)?;
-            runtime.luau_fault(entity)
-        }
-        #[cfg(not(feature = "luau"))]
-        None
-    }
-
-    pub fn entity_wasm_faults(&self) -> impl Iterator<Item = (&str, &str)> {
-        #[cfg(feature = "wasm")]
-        {
-            self.runtime.iter().flat_map(move |runtime| {
-                runtime.wasm_faults().filter_map(move |(entity, fault)| {
-                    let name = runtime
-                        .spawned_script_name(entity)
-                        .or_else(|| self.authored_geometry.as_ref()?.name(entity))?;
-                    Some((name, fault))
-                })
-            })
-        }
-        #[cfg(not(feature = "wasm"))]
-        std::iter::empty()
-    }
-
-    pub fn entity_wasm_fault(&self, authored_id: &str) -> Option<&str> {
-        self.entity_wasm_faults()
-            .find_map(|(id, fault)| (id == authored_id).then_some(fault))
-    }
-
-    pub fn runtime_components(&self, authored_id: &str) -> Option<Vec<RuntimeComponentSnapshot>> {
-        let runtime = self.runtime.as_ref()?;
-        let (entity, _) = self
-            .authored_geometry
-            .as_ref()?
-            .entities()
-            .find(|(_, id)| *id == authored_id)?;
-        Some(inspect_game_components(runtime, entity))
     }
 
     pub fn entity_animation_events(&self) -> Option<EntityAnimationEventSnapshot<'_>> {

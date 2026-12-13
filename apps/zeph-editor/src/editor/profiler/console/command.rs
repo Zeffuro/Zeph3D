@@ -16,6 +16,13 @@ mod prompt;
 use catalog::Command;
 pub(super) use prompt::Prompt;
 
+const MSAA_WARNING: &str = "MSAA 4× unavailable on this device";
+
+enum RunButton {
+    Inline,
+    Menu { clicked: bool },
+}
+
 const HISTORY: usize = 32;
 const CHAR_LIMIT: usize = 2048;
 const LIST_LIMIT: usize = 12;
@@ -42,15 +49,34 @@ impl Editor {
     pub(in crate::editor) fn show_interactive_console(
         &mut self,
         ui: &mut egui::Ui,
+        msaa_unavailable: bool,
     ) -> Option<LogTarget> {
         let height = ui.spacing().interact_size.y + 6.0;
+        let narrow = ui.available_width() < 170.0;
+        let compact = ui.available_height() < (if msaa_unavailable { 5.0 } else { 4.0 }) * height
+            || ui.available_width() < 420.0;
+        if msaa_unavailable && !compact {
+            ui.colored_label(ui.visuals().warn_fg_color, MSAA_WARNING);
+        }
+        let mut copy = false;
         let mut prompt = mem::take(&mut self.profiler.console.command);
         let command = egui::Panel::bottom("console-command")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 2)))
             .exact_size(height)
             .show(ui, |ui| {
-                ui.horizontal(|ui| prompt.show(ui, |input| self.console_suggestions(input)))
-                    .inner
+                ui.horizontal(|ui| {
+                    let mut run = RunButton::Inline;
+                    if compact {
+                        (copy, run) = self.console_actions(
+                            ui,
+                            narrow,
+                            msaa_unavailable,
+                            !prompt.input.trim().is_empty(),
+                        );
+                    }
+                    prompt.show(ui, run, |input| self.console_suggestions(input))
+                })
+                .inner
             })
             .inner;
         self.profiler.console.command = prompt;
@@ -64,10 +90,77 @@ impl Editor {
                     .note_command_error(&format!("{error:#}"), Some(&self.selected));
             }
         }
-        self.profiler.show_console(
-            ui,
-            self.preview.as_ref().map(|preview| preview.adapter_name()),
-            self.extensions.current().console_timestamps,
+        let timestamps = self.extensions.current().console_timestamps;
+        if compact {
+            self.profiler.console_messages(ui, timestamps, copy)
+        } else {
+            self.profiler.show_console(
+                ui,
+                self.preview.as_ref().map(|p| p.adapter_name()),
+                timestamps,
+            )
+        }
+    }
+
+    fn console_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        narrow: bool,
+        msaa_unavailable: bool,
+        can_run: bool,
+    ) -> (bool, RunButton) {
+        let mut copy = false;
+        let mut run = false;
+        let console = &self.profiler.console;
+        let filtered = console.level.is_some() || !console.query.trim().is_empty();
+        let label = match (narrow, filtered, msaa_unavailable) {
+            (true, _, true) => "!",
+            (true, _, false) => "...",
+            (false, true, true) => "Filtered !",
+            (false, false, true) => "Filters !",
+            (false, true, false) => "Filtered",
+            (false, false, false) => "Filters",
+        };
+        let filters = ui.add(egui::Button::new(label).selected(filtered));
+        ui.ctx().accesskit_node_builder(filters.id, |node| {
+            if narrow {
+                node.set_label("Console actions");
+            }
+            if msaa_unavailable {
+                node.set_description(MSAA_WARNING);
+            }
+        });
+        egui::Popup::menu(&filters)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(232.0);
+                if msaa_unavailable {
+                    ui.colored_label(ui.visuals().warn_fg_color, MSAA_WARNING);
+                }
+                if narrow && ui.add_enabled(can_run, egui::Button::new("Run")).clicked() {
+                    run = true;
+                    ui.close();
+                }
+                copy = self
+                    .profiler
+                    .console_filters(ui, self.preview.as_ref().map(|p| p.adapter_name()));
+            });
+        filters.on_hover_ui(|ui| {
+            if msaa_unavailable {
+                ui.colored_label(ui.visuals().warn_fg_color, MSAA_WARNING);
+            }
+            if narrow {
+                ui.label("Run a command");
+            }
+            ui.label("Search, filter, copy or clear Console messages");
+        });
+        (
+            copy,
+            if narrow {
+                RunButton::Menu { clicked: run }
+            } else {
+                RunButton::Inline
+            },
         )
     }
 

@@ -14,6 +14,7 @@ pub(super) struct PropertyDraft {
     entity: String,
     revision: u64,
     size: f32,
+    error: Option<String>,
 }
 
 impl Editor {
@@ -84,20 +85,28 @@ impl Editor {
                     entity: entity.id.clone(),
                     revision,
                     size: original[0],
+                    error: None,
                 })
         });
         let mut size = draft.as_ref().map_or(original[0], |draft| draft.size);
+        let error = draft.as_ref().and_then(|draft| draft.error.as_deref());
         let apply = ui
             .push_id(
                 (MarkerSize::ID, &self.selected, &entity.id, revision),
-                |ui| marker_size_row(ui, &mut size, original, unavailable),
+                |ui| marker_size_row(ui, &mut size, original, unavailable, error),
             )
             .inner;
         if let Some(draft) = draft {
+            if draft.size.to_bits() != size.to_bits() {
+                draft.error = None;
+            }
             draft.size = size;
         }
-        if apply && let Err(error) = self.set_extension_property(MarkerSize::ID, size) {
-            self.error = Some(format!("{error:#}"));
+        if apply
+            && let Err(error) = self.set_extension_property(MarkerSize::ID, size)
+            && let Some(draft) = self.extensions.marker_size_draft.as_mut()
+        {
+            draft.error = Some(format!("{error:#}"));
         }
     }
 }
@@ -107,7 +116,13 @@ fn marker_size_row(
     size: &mut f32,
     original: [f32; 3],
     unavailable: Option<&str>,
+    edit_error: Option<&str>,
 ) -> bool {
+    let previous = size.to_bits();
+    let draft_error = |value: f32| match MarkerSize::validate_value(value) {
+        Ok(()) => edit_error.filter(|_| value.to_bits() == previous),
+        Err(error) => Some(error),
+    };
     let unchanged = [*size; 3] == original;
     let [x, y, z] = original;
     let mixed = (x != y || x != z) && *size == x;
@@ -116,21 +131,22 @@ fn marker_size_row(
     } else {
         MarkerSize::HELP
     });
-    let apply_help = unavailable.unwrap_or(if unchanged {
+    let blocked = unavailable.or_else(|| draft_error(*size));
+    let apply_help = blocked.unwrap_or(if unchanged {
         "Change the size to enable Apply."
     } else if mixed {
         "Use the X scale for all three axes or enter a new multiplier."
     } else {
         "Apply the multiplier to all three scale axes."
     });
-    property_row_with(
+    let (_, apply) = property_row_with(
         ui,
         MarkerSize::LABEL,
         PropertyRowOptions {
             help: Some(help),
             action: Some(PropertyAction {
                 label: "Apply",
-                enabled: unavailable.is_none() && !unchanged,
+                enabled: blocked.is_none() && !unchanged,
                 help: apply_help,
             }),
             ..Default::default()
@@ -152,16 +168,22 @@ fn marker_size_row(
                             }
                         }),
                 )
-                .labelled_by(label.id)
-                .on_hover_text(help)
-                .on_disabled_hover_text(help);
+                .labelled_by(label.id);
+            let description = unavailable.or_else(|| draft_error(*size)).unwrap_or(help);
+            let response = response
+                .on_hover_text(description)
+                .on_disabled_hover_text(description);
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_label(MarkerSize::LABEL);
-                node.set_description(help);
+                node.set_description(description);
             });
         },
-    )
-    .1
+    );
+    let error = draft_error(*size);
+    if let Some(error) = error.filter(|_| unavailable.is_none()) {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    apply && error.is_none() && [*size; 3] != original
 }
 
 #[cfg(test)]
@@ -193,7 +215,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    assert!(!marker_size_row(ui, size, [original; 3], None));
+                    assert!(!marker_size_row(ui, size, [original; 3], None, None));
                     let _ = ui.button("Next field");
                 },
             )

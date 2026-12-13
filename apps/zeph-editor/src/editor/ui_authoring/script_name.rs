@@ -7,6 +7,8 @@ use super::{PanelAction, attachment, inspector::Sections};
 use crate::editor::workbench_inspector::property_row;
 
 const NAME_HELP: &str = "Start with a lowercase letter. Use up to 64 lowercase letters, digits, hyphens or underscores. Clear the field to remove the name.";
+const NAME_SCOPE: &str = "Script names apply only to this scene.";
+const INHERITED_NAME_SCOPE: &str = "Script names come from Project Default UI.";
 
 #[derive(Default)]
 pub(super) struct Draft(Option<Field>);
@@ -65,12 +67,14 @@ impl Draft {
                 &["script name", "widget target"],
                 |ui| {
                     if scene.runtime_ui_mode() == RuntimeUiMode::Inherit {
+                        ui.weak(INHERITED_NAME_SCOPE);
                         property_row(ui, "Script name", |ui, _| {
                             ui.label(saved.unwrap_or("None"));
                         });
                         return attachment::local_binding_hint(ui);
                     }
                     if let Some(field) = &mut self.0 {
+                        ui.weak(NAME_SCOPE);
                         field.show(ui);
                     }
                     None
@@ -161,6 +165,9 @@ impl Field {
             )
             .labelled_by(row)
             .on_hover_text(NAME_HELP)
+        });
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(format!("{NAME_SCOPE} {NAME_HELP}"));
         });
         if response.changed() {
             self.error = None;

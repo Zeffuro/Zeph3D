@@ -14,7 +14,7 @@ pub(in crate::editor) fn summary(scene: &Scene) -> String {
     }
 }
 
-pub(super) fn document_scenes<'a>(
+pub(in crate::editor) fn document_scenes<'a>(
     project: &'a Project,
     document: &'a AssetId,
 ) -> impl Iterator<Item = &'a Scene> + Clone {
@@ -24,7 +24,11 @@ pub(super) fn document_scenes<'a>(
         .filter(move |scene| scene.runtime_ui_id() == Some(document))
 }
 
-pub(super) fn document_is_shared(project: &Project, document: &AssetId, uses: usize) -> bool {
+pub(in crate::editor) fn document_is_shared(
+    project: &Project,
+    document: &AssetId,
+    uses: usize,
+) -> bool {
     uses > 1 || project.default_runtime_ui_id() == Some(document)
 }
 

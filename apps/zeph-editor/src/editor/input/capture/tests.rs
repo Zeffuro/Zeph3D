@@ -81,6 +81,7 @@ fn touch_play_frame(
                     &response,
                     MenuTarget::Menu(menu.as_deref_mut()),
                     dimensions,
+                    false,
                 )
                 .unwrap();
             primary_consumed = mouse_use.button(egui::PointerButton::Primary);
@@ -413,7 +414,8 @@ fn gameplay_visibility_applies_between_clicks_in_one_egui_batch() -> Result<()> 
                         &mut router,
                         &response,
                         MenuTarget::Scene(&mut scene),
-                        dimensions
+                        dimensions,
+                        false
                     )
                     .unwrap()
                     .0
@@ -462,7 +464,13 @@ fn composition_and_window_focus_loss_clear_both_duel_keyboards() -> Result<()> {
                 let response = ui.interact(ui.max_rect(), id, egui::Sense::click());
                 response.request_focus();
                 capture
-                    .sample(&mut router, &response, MenuTarget::Menu(None), [100.0; 2])
+                    .sample(
+                        &mut router,
+                        &response,
+                        MenuTarget::Menu(None),
+                        [100.0; 2],
+                        false,
+                    )
                     .unwrap();
                 let pending = router.pending();
                 assert!(pending.players[0].held(Action::MoveRight));
@@ -479,7 +487,13 @@ fn composition_and_window_focus_loss_clear_both_duel_keyboards() -> Result<()> {
                 assert!(capture.validate(&mut router, ui.ctx(), true));
                 let response = ui.interact(ui.max_rect(), id, egui::Sense::click());
                 capture
-                    .sample(&mut router, &response, MenuTarget::Menu(None), [100.0; 2])
+                    .sample(
+                        &mut router,
+                        &response,
+                        MenuTarget::Menu(None),
+                        [100.0; 2],
+                        false,
+                    )
                     .unwrap();
                 assert_eq!(router.pending(), InputFrame::default());
             },
@@ -524,6 +538,7 @@ fn profile_editor_consumes_text_commands_and_keeps_tab_inside_play() -> Result<(
                 &response,
                 MenuTarget::Menu(Some(&mut menu)),
                 dimensions,
+                false,
             )
             .unwrap();
     });
@@ -545,6 +560,7 @@ fn profile_editor_consumes_text_commands_and_keeps_tab_inside_play() -> Result<(
                     &response,
                     MenuTarget::Menu(Some(&mut menu)),
                     dimensions,
+                    false,
                 )
                 .unwrap();
             assert_eq!(menu.ui().text_view(23).unwrap().text, "ac");
@@ -565,6 +581,7 @@ fn profile_editor_consumes_text_commands_and_keeps_tab_inside_play() -> Result<(
                     &response,
                     MenuTarget::Menu(Some(&mut menu)),
                     dimensions,
+                    false,
                 )
                 .unwrap();
             let state = menu.snapshot();
@@ -615,6 +632,7 @@ fn unicode_profile_keeps_play_capture_through_ime_preedit_and_commit() -> Result
                         &response,
                         MenuTarget::Menu(Some(&mut menu)),
                         dimensions,
+                        false,
                     )
                     .unwrap();
                 let view = menu.ui().text_view(23).unwrap();
@@ -712,6 +730,7 @@ fn play_routes_clipboard_events_to_the_focused_profile_and_records_only_edits() 
                         &response,
                         MenuTarget::Menu(Some(&mut menu)),
                         dimensions,
+                        false,
                     )
                     .unwrap();
                 assert_eq!(menu.ui().text_view(23).unwrap().text, draft);

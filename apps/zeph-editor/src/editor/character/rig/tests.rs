@@ -1,5 +1,6 @@
 use std::fs;
 
+use egui::accesskit::{Action, ActionData, ActionRequest, Role, TreeId};
 use zeph_input::{Control, Device, DeviceKind, Event, Key, Modifiers};
 use zeph_render::editing::EditSession;
 
@@ -21,12 +22,24 @@ const PROJECT: &[u8] = br#"{
 }"#;
 
 fn camera_distance(editor: &mut Editor) -> Result<f64> {
+    Ok(play_camera(editor)?.0)
+}
+
+fn play_camera(editor: &mut Editor) -> Result<(f64, bool)> {
     editor.change_play(play::Command::Start)?;
     let frame = editor.inspect_play_frame(None)?;
+    let capture = editor
+        .play
+        .session
+        .as_ref()
+        .unwrap()
+        .renderer
+        .camera_captures_pointer();
     editor.change_play(play::Command::Stop)?;
-    frame["character"]["camera_distance"]
+    let distance = frame["character"]["camera_distance"]
         .as_f64()
-        .context("missing live camera distance")
+        .context("missing live camera distance")?;
+    Ok((distance, capture))
 }
 
 #[test]
@@ -41,6 +54,7 @@ fn camera_pitch_focus_preserves_authored_values() -> Result<()> {
     let mut editor = Editor::from_session(session, root.path(), None);
     let mut original = default_character("actor".into());
     original.camera.pitch = -0.375;
+    original.camera.look.pivot_offset = [1.234567, -3.456789];
     editor.apply_edit(EditCommand::SetCharacter {
         scene: "level".into(),
         character: Some(Box::new(original.clone())),
@@ -103,6 +117,8 @@ fn camera_pitch_focus_preserves_authored_values() -> Result<()> {
             .to_vec()
     };
     for (label, value) in [
+        ("Pivot right offset", original.camera.look.pivot_offset[0]),
+        ("Pivot forward offset", original.camera.look.pivot_offset[1]),
         ("Minimum pitch", original.camera.look.pitch_limits[0]),
         ("Maximum pitch", original.camera.look.pitch_limits[1]),
         ("Starting pitch", original.camera.pitch),
@@ -131,6 +147,10 @@ fn camera_pitch_focus_preserves_authored_values() -> Result<()> {
         );
     }
     let current = editor.editable_character_settings().unwrap();
+    assert_eq!(
+        current.camera.look.pivot_offset,
+        original.camera.look.pivot_offset
+    );
     assert_eq!(
         current.camera.look.pitch_limits,
         original.camera.look.pitch_limits
@@ -265,6 +285,259 @@ fn player_rig_actions_create_distinct_cameras_and_preserve_edit_history() -> Res
     assert!(controller.first_person_body.is_some());
     assert_eq!(controller.locomotion.as_ref(), Some(&locomotion));
     Ok(())
+}
+
+#[test]
+fn camera_authoring_surfaces_edit_independent_perspectives() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let manifest = root.path().join("project.json");
+    fs::write(&manifest, PROJECT)?;
+    let (document, session) = Document::load(&manifest)?;
+    let mut editor = Box::new(Editor::from_session(session, root.path(), None));
+    editor.document = Some(document);
+    editor.invoke_action(THIRD_PERSON_RIG, None)?;
+    let legacy = editor.editable_character_settings().unwrap();
+
+    let context = egui::Context::default();
+    context.enable_accesskit();
+    context.global_style_mut(|style| style.animation_time = 0.0);
+    let draw = |editor: &mut Editor, settings: bool, events| {
+        context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.push_id(settings, |ui| {
+                    if settings {
+                        editor.character_settings(ui);
+                    } else {
+                        editor.character_controller_inspector(ui);
+                    }
+                });
+            },
+        )
+    };
+    let click_at = |editor: &mut Editor, settings, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            editor,
+            settings,
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+        );
+    };
+    let click = |editor: &mut Editor, settings, label| {
+        let output = draw(editor, settings, Vec::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| camera_label_position(&shape.shape, label))
+            .unwrap_or_else(|| panic!("missing {label}"));
+        click_at(editor, settings, pos);
+    };
+    let action = |action, target_node, data| {
+        egui::Event::AccessKitActionRequest(ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data,
+        })
+    };
+    let offset_control = |editor: &mut Editor, settings, label: &str| {
+        let nodes = draw(editor, settings, Vec::new())
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        let (id, field) = nodes
+            .iter()
+            .find(|(_, field)| {
+                field.role() == Role::SpinButton
+                    && nodes.iter().any(|(id, node)| {
+                        field.labelled_by().contains(id) && node.value() == Some(label)
+                    })
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let bounds = field.bounds().unwrap();
+        (
+            *id,
+            egui::pos2(
+                (bounds.x0 + bounds.x1) as f32 * 0.5,
+                (bounds.y0 + bounds.y1) as f32 * 0.5,
+            ),
+        )
+    };
+    let edit_offset = |editor: &mut Editor, label, value| {
+        let (id, _) = offset_control(editor, false, label);
+        draw(
+            editor,
+            false,
+            vec![action(
+                Action::SetValue,
+                id,
+                Some(ActionData::NumericValue(value)),
+            )],
+        );
+    };
+    let reset_offset = |editor: &mut Editor, settings, label| {
+        let nodes = draw(editor, settings, Vec::new())
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        let name = format!("Reset {label}");
+        let (id, _) = nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        draw(editor, settings, vec![action(Action::Click, *id, None)]);
+    };
+
+    click(&mut editor, true, "Character");
+    click(&mut editor, true, "Camera rig");
+    let nodes = draw(&mut editor, true, Vec::new())
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes;
+    let (distance, _) = nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == Role::SpinButton
+                && node.numeric_value() == Some(f64::from(legacy.camera.distance))
+        })
+        .expect("Camera rig Distance control");
+    draw(
+        &mut editor,
+        true,
+        vec![action(
+            Action::SetValue,
+            *distance,
+            Some(ActionData::NumericValue(6.25)),
+        )],
+    );
+    click(&mut editor, true, "Third person");
+    click(&mut editor, true, "First person");
+    assert_eq!(editor.editable_character_settings().unwrap(), legacy);
+    click(&mut editor, true, "Apply character");
+    let inherited = editor.editable_character_settings().unwrap();
+    assert_eq!(
+        inherited.camera.look.perspective,
+        CameraPerspective::FirstPerson
+    );
+    assert_eq!(inherited.camera.distance, 6.25);
+    assert!(inherited.first_person_camera.is_none());
+    assert_eq!(play_camera(&mut editor)?, (0.0, true));
+
+    click(&mut editor, false, "Gameplay Camera");
+    let nodes = draw(&mut editor, false, Vec::new())
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes;
+    let (capture, _) = nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::CheckBox && node.label() == Some("Capture pointer"))
+        .expect("Gameplay Camera Capture pointer checkbox");
+    draw(
+        &mut editor,
+        false,
+        vec![action(Action::Click, *capture, None)],
+    );
+    let first = editor.editable_character_settings().unwrap();
+    assert!(first.first_person_camera.is_some());
+    assert_eq!(first.camera, inherited.camera);
+    assert_eq!(play_camera(&mut editor)?, (0.0, false));
+
+    click(&mut editor, false, "First person");
+    click(&mut editor, false, "Third person");
+    let third = editor.editable_character_settings().unwrap();
+    let mut expected = first.clone();
+    expected.camera.look.perspective = CameraPerspective::ThirdPerson;
+    assert_eq!(third, expected);
+    assert_eq!(play_camera(&mut editor)?, (6.25, true));
+    editor.invoke_action(UNDO, None)?;
+    assert_eq!(editor.editable_character_settings().unwrap(), first);
+    editor.invoke_action(UNDO, None)?;
+    assert_eq!(editor.editable_character_settings().unwrap(), inherited);
+    editor.invoke_action(REDO, None)?;
+    editor.invoke_action(REDO, None)?;
+    assert_eq!(editor.editable_character_settings().unwrap(), third);
+    edit_offset(&mut editor, "Pivot right offset", 1.25);
+    edit_offset(&mut editor, "Pivot forward offset", -3.5);
+    let mut shifted = third.clone();
+    shifted.camera.look.pivot_offset = [1.25, -3.5];
+    assert_eq!(editor.editable_character_settings().unwrap(), shifted);
+    reset_offset(&mut editor, false, "Pivot right offset");
+    assert_eq!(
+        editor
+            .editable_character_settings()
+            .unwrap()
+            .camera
+            .look
+            .pivot_offset,
+        [0.0, -3.5]
+    );
+    editor.invoke_action(UNDO, None)?;
+    assert_eq!(editor.editable_character_settings().unwrap(), shifted);
+    click(&mut editor, true, "Third person");
+    click(&mut editor, true, "First person");
+    let (id, pos) = offset_control(&mut editor, true, "Pivot forward offset");
+    click_at(&mut editor, true, pos);
+    draw(&mut editor, true, Vec::new());
+    assert_eq!(
+        context.memory(|m| m.focused().map(|id| id.accesskit_id())),
+        Some(id)
+    );
+    draw(&mut editor, true, vec![egui::Event::Text("0.75".into())]);
+    assert_eq!(editor.editable_character_settings().unwrap(), shifted);
+    click(&mut editor, true, "Apply character");
+    let mut eyes = shifted.clone();
+    eyes.camera.look.perspective = CameraPerspective::FirstPerson;
+    eyes.first_person_camera.as_mut().unwrap().pivot_offset = [0.0, 0.75];
+    assert_eq!(editor.editable_character_settings().unwrap(), eyes);
+    editor.invoke_action(UNDO, None)?;
+    assert_eq!(editor.editable_character_settings().unwrap(), shifted);
+    editor.invoke_action(REDO, None)?;
+    assert_eq!(editor.editable_character_settings().unwrap(), eyes);
+    click(&mut editor, false, "First person");
+    click(&mut editor, false, "Third person");
+    let mut third = eyes.clone();
+    third.camera.look.perspective = CameraPerspective::ThirdPerson;
+    assert_eq!(editor.editable_character_settings().unwrap(), third);
+    editor.save_project()?;
+    drop(editor);
+
+    let (document, session) = Document::load(&manifest)?;
+    let mut editor = Box::new(Editor::from_session(session, root.path(), None));
+    editor.document = Some(document);
+    assert_eq!(editor.editable_character_settings().unwrap(), third);
+    assert_eq!(play_camera(&mut editor)?, (6.25, true));
+    editor.create_player_rig(CameraPerspective::FirstPerson, Some(&third.actor))?;
+    assert_eq!(editor.editable_character_settings().unwrap(), eyes);
+    assert_eq!(play_camera(&mut editor)?, (0.0, false));
+    Ok(())
+}
+
+fn camera_label_position(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+    match shape {
+        egui::Shape::Text(text) if text.galley.text() == label => {
+            Some(text.visual_bounding_rect().center())
+        }
+        egui::Shape::Vec(shapes) => shapes
+            .iter()
+            .find_map(|shape| camera_label_position(shape, label)),
+        _ => None,
+    }
 }
 
 fn verify_animation(editor: &mut Editor, actor: &str, body: &str) -> Result<()> {

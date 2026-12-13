@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, sync::mpsc};
 
 use zeph_render::editing::EditCommand;
 
@@ -6,12 +6,30 @@ use super::*;
 use crate::editor::Document;
 
 mod labels;
+mod timed;
 
 const PROJECT: &[u8] = br#"{
     "version":1,"title":"Project","default_scene":"level",
     "scenes":[{"id":"level","title":"Level","background":[0,0,0],
         "geometry":{"type":"entities","entities":[]}}]
 }"#;
+
+fn run_timer(editor: &mut Editor, ctx: &egui::Context) -> Result<()> {
+    editor.update_recovery(ctx);
+    if let Some(pending) = &mut editor.recovery.pending {
+        wait_for_preparation(pending)?;
+        editor.update_recovery(ctx);
+    }
+    Ok(())
+}
+
+fn wait_for_preparation(pending: &mut PendingSnapshot) -> Result<()> {
+    let result = pending.receiver.recv_timeout(Duration::from_secs(5))?;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    sender.send(result)?;
+    pending.receiver = receiver;
+    Ok(())
+}
 
 #[test]
 fn manual_recovery_prefers_its_checkpoint_and_keeps_it_at_the_store_limit() -> Result<()> {
@@ -46,7 +64,7 @@ fn manual_recovery_prefers_its_checkpoint_and_keeps_it_at_the_store_limit() -> R
         title: "Later timed edit".into(),
     })?;
     editor.recovery.due = Some(Instant::now());
-    editor.update_recovery(&context);
+    run_timer(&mut editor, &context)?;
     let timed_path = editor.recovery.owned.as_ref().unwrap().path().to_owned();
     drop(editor);
     fs::OpenOptions::new()
@@ -142,7 +160,7 @@ fn restored_manual_recovery_survives_the_original_writer_updating_its_draft() ->
         title: "Recovered with further changes".into(),
     })?;
     reopened.recovery.due = Some(Instant::now());
-    reopened.update_recovery(&egui::Context::default());
+    run_timer(&mut reopened, &egui::Context::default())?;
     let timed = reopened
         .recovery
         .owned
@@ -165,7 +183,8 @@ fn restored_manual_recovery_survives_the_original_writer_updating_its_draft() ->
     discarding.apply_recovery_choice(Choice::Select(original.path.clone()))?;
     discarding.apply_recovery_choice(Choice::Restore)?;
     discarding.open_recovery();
-    discarding.apply_recovery_choice(Choice::Discard)?;
+    let selected = store.fingerprint(&original.path)?;
+    discarding.apply_recovery_choice(Choice::Discard(selected))?;
     assert!(!original.path.exists());
     assert_eq!(discarding.session.project().title, "First draft");
     assert_eq!(fs::read(&manifest)?, PROJECT);
@@ -208,7 +227,10 @@ fn recovery_ticks_without_drawing_the_workbench() -> Result<()> {
     app.editor.session.begin_transaction()?;
     tick(&mut app);
     assert!(app.editor.recovery.owned.is_none());
+    assert!(app.editor.recovery.pending.is_none());
     app.editor.session.cancel_transaction()?;
+    tick(&mut app);
+    wait_for_preparation(app.editor.recovery.pending.as_mut().unwrap())?;
     tick(&mut app);
 
     let recovery = &app.editor.recovery;
@@ -325,7 +347,8 @@ fn recovery_can_select_an_older_matching_copy_without_discarding_the_latest() ->
         title: "Earlier draft".into(),
     })?;
     let snapshot = Snapshot::from_session(&document, &session)?;
-    let earlier = store.write(&snapshot, None)?.path().to_owned();
+    let earlier_draft: Snapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?;
+    let earlier = store.write(&earlier_draft, None)?.path().to_owned();
     let active = (0..MAX_FILES - 2)
         .map(|_| store.write(&snapshot, None))
         .collect::<Result<Vec<_>>>()?;
@@ -354,7 +377,7 @@ fn recovery_can_select_an_older_matching_copy_without_discarding_the_latest() ->
     editor.apply_recovery_choice(Choice::Select(earlier.clone()))?;
     assert!(editor.recovery.visible);
     editor.apply_recovery_choice(Choice::Compare)?;
-    assert!(editor.recovery.compare);
+    assert!(editor.recovery.compare.is_some());
     editor.apply_recovery_choice(Choice::Restore)?;
     assert_eq!(editor.session.project().title, "Earlier draft");
     assert_eq!(editor.recovery.owned.as_ref().unwrap().path(), earlier);
@@ -406,7 +429,11 @@ fn recovery_lists_a_healthy_copy_even_if_another_lock_cannot_open() -> Result<()
 
 #[test]
 fn recovery_timer_records_failed_writes_and_retry_keeps_snapshot_outside_project() -> Result<()> {
-    for newer_error in [None, Some("A separate editor error")] {
+    for (newer_error, change_selection) in [
+        (None, false),
+        (Some("A separate editor error"), false),
+        (None, true),
+    ] {
         let root = tempfile::tempdir()?;
         let state = tempfile::tempdir()?;
         let manifest = root.path().join("project.json");
@@ -422,7 +449,7 @@ fn recovery_timer_records_failed_writes_and_retry_keeps_snapshot_outside_project
         })?;
         let ctx = egui::Context::default();
         editor.recovery.due = Some(Instant::now());
-        editor.update_recovery(&ctx);
+        run_timer(&mut editor, &ctx)?;
         assert!(
             editor
                 .recovery
@@ -434,10 +461,15 @@ fn recovery_timer_records_failed_writes_and_retry_keeps_snapshot_outside_project
         if let Some(error) = newer_error {
             editor.error = Some(error.into());
         }
+        if change_selection {
+            editor.apply_recovery_choice(Choice::Select(obstruction.join("another.json")))?;
+            assert!(editor.recovery.error.is_none());
+            assert!(editor.error.is_some());
+        }
         assert_eq!(fs::read(&obstruction)?, b"blocked");
         fs::remove_file(obstruction)?;
         editor.recovery.due = Some(Instant::now());
-        editor.update_recovery(&ctx);
+        run_timer(&mut editor, &ctx)?;
         assert!(editor.recovery.error.is_none());
         assert_eq!(editor.error.as_deref(), newer_error);
         assert!(
@@ -500,7 +532,7 @@ fn recovery_restored_by_two_sessions_survives_the_first_session_discarding() -> 
     let second_path = owned(&second);
     let (_, fingerprint) = store.read_for_restore(&second_path)?;
     assert!(!store.remove_if_unchanged(&second_path, fingerprint)?);
-    first.apply_recovery_choice(Choice::Discard)?;
+    first.apply_recovery_choice(Choice::Discard(store.fingerprint(&owned(&first))?))?;
 
     assert_eq!(
         store.read(&owned(&second))?.manifest["title"],
@@ -565,7 +597,7 @@ fn recovery_keeps_the_reused_original_when_the_other_session_discards() -> Resul
             title: "Second session draft".into(),
         })?;
         second.recovery.due = Some(Instant::now());
-        second.update_recovery(&egui::Context::default());
+        run_timer(&mut second, &egui::Context::default())?;
         assert_eq!(
             store.read(&original)?.manifest["title"],
             "Second session draft"
@@ -573,7 +605,7 @@ fn recovery_keeps_the_reused_original_when_the_other_session_discards() -> Resul
         let second = keep_second_live.then_some(second);
 
         first.open_recovery();
-        first.apply_recovery_choice(Choice::Discard)?;
+        first.apply_recovery_choice(Choice::Discard(store.fingerprint(&first_copy)?))?;
         assert!(!first_copy.exists());
         assert_eq!(
             store.read(&original)?.manifest["title"],
@@ -687,10 +719,17 @@ fn recovery_chooser_keeps_a_replaced_copy_until_it_is_reopened() -> Result<()> {
     editor.load_recovery(Some(state.path()));
     assert_eq!(editor.recovery.choice.as_deref(), Some(path.as_path()));
 
+    editor.apply_recovery_choice(Choice::Compare)?;
+    let selected = store.fingerprint(&path)?;
     let mut replacement = store.read(&path)?;
     replacement.manifest["title"] = "Newer draft".into();
     fs::write(&path, serde_json::to_vec(&replacement)?)?;
-    for action in [Choice::Restore, Choice::Discard] {
+    assert_eq!(
+        editor.recovery.compare.as_ref().unwrap().snapshot.manifest["title"],
+        "First draft"
+    );
+    editor.apply_recovery_choice(Choice::Compare)?;
+    for action in [Choice::Compare, Choice::Restore, Choice::Discard(selected)] {
         let error = editor.apply_recovery_choice(action).unwrap_err();
         assert!(error.to_string().contains("The recovery copy changed"));
         editor.recovery.error = Some(error.to_string());
@@ -699,7 +738,12 @@ fn recovery_chooser_keeps_a_replaced_copy_until_it_is_reopened() -> Result<()> {
     }
     editor.open_recovery();
     assert!(editor.recovery.error.is_none());
-    editor.apply_recovery_choice(Choice::Discard)?;
+    editor.apply_recovery_choice(Choice::Compare)?;
+    assert_eq!(
+        editor.recovery.compare.as_ref().unwrap().snapshot.manifest["title"],
+        "Newer draft"
+    );
+    editor.apply_recovery_choice(Choice::Discard(store.fingerprint(&path)?))?;
     assert!(!path.exists());
     assert_eq!(fs::read(&manifest)?, PROJECT);
     Ok(())
@@ -715,21 +759,24 @@ fn recovery_retention_respects_both_count_and_size() -> Result<()> {
     session.execute(EditCommand::SetProjectTitle {
         title: "Draft".into(),
     })?;
-    let mut snapshot = Snapshot::from_session(&document, &session)?;
+    let snapshot = Snapshot::from_session(&document, &session)?;
     let store = Store::new(state.path(), &document);
     for _ in 0..MAX_FILES + 2 {
         let new = store.write(&snapshot, None)?;
         assert!(new.path().is_file());
     }
     assert_eq!(store.usage()?.0, MAX_FILES);
-    snapshot.manifest["payload"] = serde_json::Value::String("x".repeat(4_000_000));
+    let size_state = tempfile::tempdir()?;
+    let size_store = Store::new(size_state.path(), &document);
+    let mut large_draft: Snapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?;
+    large_draft.manifest["payload"] = serde_json::Value::String("x".repeat(4_000_000));
     for _ in 0..7 {
-        let new = store.write(&snapshot, None)?;
+        let new = size_store.write(&large_draft, None)?;
         assert!(new.path().is_file());
     }
-    let (count, bytes) = store.usage()?;
-    assert!(count < MAX_FILES && bytes <= MAX_STORAGE);
-    snapshot.manifest.as_object_mut().unwrap().remove("payload");
+    let (count, bytes) = size_store.usage()?;
+    assert_eq!(count, 6);
+    assert!(bytes <= MAX_STORAGE);
     let live: Vec<_> = (0..MAX_FILES)
         .map(|_| store.write(&snapshot, None))
         .collect::<Result<_>>()?;

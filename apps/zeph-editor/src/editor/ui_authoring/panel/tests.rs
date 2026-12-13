@@ -9,8 +9,12 @@ use super::super::{WidgetSelection, document_for_scene};
 use crate::editor::{Document, Editor};
 
 mod button_appearance;
+mod compact;
+mod document_width;
 mod image_drop;
 mod linked_scope;
+mod scene_switch;
+mod typography;
 
 struct WidgetPanel {
     editor: Editor,

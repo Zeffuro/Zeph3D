@@ -60,6 +60,19 @@ pub enum Validation {
     RequiresNativeRunner,
 }
 
+impl Validation {
+    pub(super) fn requested(target: Target, verify: bool) -> anyhow::Result<Self> {
+        match (target.local(), verify) {
+            (true, false) => Ok(Self::Structural),
+            (true, true) => Ok(Self::NativePlayerCheck),
+            (false, false) => Ok(Self::RequiresNativeRunner),
+            (false, true) => {
+                anyhow::bail!("A native runner is required to check this target player")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ContentFile {
     pub path: String,

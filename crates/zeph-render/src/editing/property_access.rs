@@ -403,6 +403,11 @@ fn component_snapshot(project: &Project, entity: &Entity, record: &ComponentReco
             }),
         );
     }
+    let mut stored_fields: BTreeMap<_, _> = record
+        .fields()
+        .iter()
+        .filter(|(id, _)| definition.is_none() && !fields.contains_key(*id))
+        .collect();
     let mut schema_error = None;
     if let Some(source) = script_source(entity, record.id()) {
         match script_properties(project, source) {
@@ -417,23 +422,23 @@ fn component_snapshot(project: &Project, entity: &Entity, record: &ComponentReco
                         "component": script_properties::COMPONENT_ID,
                         "field": field.name,
                     });
-                    fields.insert(
-                        id.clone(),
-                        json!({
-                            "schema": schema, "value": field.value(source, record),
-                            "authored": record.has_authored_field(&id),
-                        }),
-                    );
+                    let raw = record.fields().get(&id);
+                    let value = raw.and_then(|raw| field.decode_override(raw));
+                    let mut entry = json!({
+                        "schema": schema, "value": value.as_ref().unwrap_or(&field.default),
+                        "authored": raw.is_some(),
+                    });
+                    if value.is_some() {
+                        stored_fields.remove(&id);
+                    } else if raw.is_some() {
+                        entry["stale"] = json!(true);
+                    }
+                    fields.insert(id, entry);
                 }
             }
             Err(error) => schema_error = Some(format!("{error:#}")),
         }
     }
-    let stored_fields: BTreeMap<_, _> = record
-        .fields()
-        .iter()
-        .filter(|(id, _)| definition.is_none() && !fields.contains_key(*id))
-        .collect();
     let mut snapshot = json!({
         "version": record.version(),
         "required": record.required(),

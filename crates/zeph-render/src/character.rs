@@ -33,6 +33,7 @@ use crate::{
     skinned::SkinSample,
 };
 
+mod cameras;
 mod checkpoint_shot;
 mod collision;
 mod foot_placement;
@@ -46,6 +47,7 @@ mod trial;
 mod trigger_connections;
 mod triggers;
 
+pub use cameras::FirstPersonCameraSettings;
 use checkpoint_shot::CheckpointShot;
 pub use collision::CharacterCollisionSettings;
 pub(crate) use foot_placement::FootPlacementPose;
@@ -144,6 +146,8 @@ pub struct CharacterSettings {
     pub locomotion: Option<Box<LocomotionSettings>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foot_placement: Option<Box<FootPlacementBinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_person_camera: Option<Box<FirstPersonCameraSettings>>,
 }
 
 fn is_zero(value: &f32) -> bool {
@@ -202,25 +206,6 @@ impl CharacterSettings {
         })
     }
 
-    pub(crate) fn camera_config(&self, scene: &EntityScene) -> Result<CameraRigConfig> {
-        let mut config = self.camera;
-        if let Some(pivot) = self.camera_pivot.as_deref() {
-            let pivot = scene
-                .entities
-                .iter()
-                .find(|entity| {
-                    entity.id == pivot && entity.parent.as_deref() == Some(self.actor.as_str())
-                })
-                .context("Camera pivot must be a direct child of the character actor")?;
-            let [right, height, back] = pivot.transform.translation;
-            config.target_height += height;
-            config.look.pivot_offset[0] += right;
-            config.look.pivot_offset[1] -= back;
-        }
-        config.validate()?;
-        Ok(config)
-    }
-
     fn extracts_root_yaw(&self) -> bool {
         self.root_motion
             .as_ref()
@@ -229,7 +214,7 @@ impl CharacterSettings {
 
     pub(crate) fn validate(&self, scene: &EntityScene) -> Result<()> {
         self.motor.validate()?;
-        self.camera_config(scene)?;
+        self.validate_cameras(scene)?;
         if let Some(body) = &self.first_person_body {
             ensure!(
                 scene

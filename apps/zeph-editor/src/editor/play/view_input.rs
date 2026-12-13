@@ -13,6 +13,14 @@ const ORBIT_BUTTON: PointerButton = PointerButton::Secondary;
 #[cfg(test)]
 mod tests;
 
+#[derive(Default)]
+pub(super) enum ViewFocus {
+    #[default]
+    Preserve,
+    Request,
+    Release,
+}
+
 pub(super) struct CameraDrag {
     view: egui::Id,
     last: egui::Pos2,
@@ -65,6 +73,11 @@ impl CameraDrag {
 }
 
 impl Session {
+    pub(in crate::editor) fn release_view_focus(&mut self) {
+        self.camera_drag = None;
+        self.view_focus = ViewFocus::Release;
+    }
+
     fn sample_camera_drag(
         &mut self,
         response: &egui::Response,
@@ -144,6 +157,25 @@ impl Editor {
         }
     }
 
+    pub(in crate::editor) fn viewport_image_response(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+    ) -> egui::Response {
+        let id = ui.make_persistent_id("scene-image");
+        // Clear inherited focus before egui can convert Space or Enter into a click.
+        if let Some(session) = self.play.session.as_mut()
+            && ui.input(viewport_input_available)
+        {
+            match std::mem::take(&mut session.view_focus) {
+                ViewFocus::Release => ui.memory_mut(|memory| memory.surrender_focus(id)),
+                ViewFocus::Request => ui.memory_mut(|memory| memory.request_focus(id)),
+                ViewFocus::Preserve => {}
+            }
+        }
+        ui.interact(rect, id, egui::Sense::click_and_drag())
+    }
+
     pub(in crate::editor) fn game_view_input(
         &mut self,
         ui: &egui::Ui,
@@ -188,15 +220,16 @@ impl Editor {
                 let camera_press = (can_orbit && session.camera_drag.is_none())
                     .then(|| CameraDrag::press(response, 0))
                     .flatten();
-                if std::mem::take(&mut session.focus_test_view)
-                    || camera_press.is_some()
+                let focus_on_secondary = camera_press.is_some()
                     || (navigation
                         && !menu_had_input
-                        && response.clicked_by(egui::PointerButton::Secondary))
-                {
-                    response.request_focus();
-                }
-                let mouse_used = match input.sample(response, &mut session.renderer, dimensions) {
+                        && response.clicked_by(egui::PointerButton::Secondary));
+                let mouse_used = match input.sample(
+                    response,
+                    &mut session.renderer,
+                    dimensions,
+                    focus_on_secondary,
+                ) {
                     Ok((changed, mouse_used)) => {
                         self.preview_pending |= changed;
                         mouse_used

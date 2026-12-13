@@ -4,7 +4,10 @@ use zeph_render::{EditorAxisView, EditorCamera, EditorProjection, ViewportProjec
 
 use super::{super::Editor, SnapSettings};
 
+mod mask;
 mod perspective;
+
+use mask::GridMask;
 
 const HALF_LINES: i64 = 24;
 const X: Color32 = Color32::from_rgba_premultiplied(133, 60, 53, 146);
@@ -69,18 +72,29 @@ impl Editor {
         self.extensions.current().construction_grid && self.construction_grid_available()
     }
 
-    pub(super) fn construction_grid_toggle(&mut self, ui: &mut egui::Ui) {
-        if self.construction_grid_available() {
-            let mut enabled = self.extensions.current().construction_grid;
-            if ui
-                .checkbox(&mut enabled, "Grid")
-                .on_hover_text("Show the construction grid and its line spacing")
-                .changed()
-                && let Err(error) = self.set_workspace_construction_grid(enabled)
-            {
-                self.error = Some(format!("Construction grid: {error:#}"));
-            }
+    pub(super) fn construction_grid_toggle(&mut self, ui: &mut egui::Ui) -> Option<GridReadout> {
+        if !self.construction_grid_available() {
+            return None;
         }
+        let mut enabled = self.extensions.current().construction_grid;
+        if ui
+            .checkbox(&mut enabled, "Grid")
+            .on_hover_text("Show the construction grid and its line spacing")
+            .changed()
+            && let Err(error) = self.set_workspace_construction_grid(enabled)
+        {
+            self.error = Some(format!("Construction grid: {error:#}"));
+        }
+        // The current projection arrives after layout. Zoom must not reflow the toolbar.
+        let size = ui
+            .painter()
+            .layout_no_wrap(
+                "0.001 units".into(),
+                egui::TextStyle::Small.resolve(ui.style()),
+                ui.visuals().text_color(),
+            )
+            .size();
+        Some(GridReadout(ui.allocate_space(size).1))
     }
 
     pub(in super::super) fn construction_grid_plane(&self) -> Option<&'static str> {
@@ -91,7 +105,12 @@ impl Editor {
         }
     }
 
-    pub(super) fn draw_construction_grid(&self, ui: &egui::Ui, rect: Rect) {
+    pub(super) fn draw_construction_grid(
+        &self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        readout: GridReadout,
+    ) {
         if !self.construction_grid_requested() || !ui.is_rect_visible(rect) {
             return;
         }
@@ -113,31 +132,40 @@ impl Editor {
         let Some(scale) = GridScale::new(view, camera, self.transform_settings().snap) else {
             return;
         };
+        let mut mask = GridMask::new(self.scene_hud(rect));
         if camera.projection() == EditorProjection::Perspective {
-            let mesh = perspective::mesh(view, camera, scale, rect);
+            let mesh = perspective::mesh(view, camera, scale, rect, &mut mask);
             if !mesh.is_empty() {
                 painter.add(egui::Shape::mesh(mesh));
             }
         } else {
             for_grid_lines(view, camera, scale, |segment, color| {
-                painter.line_segment(segment.map(pixel), Stroke::new(1.0, color));
+                let line = segment.map(pixel);
+                for span in mask.visible(line) {
+                    let points = span.map(|t| line[0].lerp(line[1], t as f32));
+                    painter.line_segment(points, Stroke::new(1.0, color));
+                }
             });
         }
         let label = scale.label(
             self.camera_scene()
                 .is_some_and(zeph_render::Scene::supports_physics_2d),
         );
-        let style = egui::TextStyle::Small;
-        let text =
-            painter.layout_no_wrap(label, style.resolve(ui.style()), ui.visuals().text_color());
-        let padding = egui::vec2(6.0, 3.0);
-        let mut offset = egui::vec2(8.0, 8.0);
-        if self.motion_status().is_some() {
-            offset.y += ui.text_style_height(&style) + padding.y;
-        }
-        let background = Rect::from_min_size(rect.left_top() + offset, text.size() + padding * 2.0);
-        painter.rect_filled(background, 4.0, ui.visuals().panel_fill);
-        painter.galley(background.min + padding, text, ui.visuals().text_color());
+        readout.show(ui, label);
+    }
+}
+
+pub(super) struct GridReadout(Rect);
+
+impl GridReadout {
+    pub(super) fn show(self, ui: &mut egui::Ui, label: String) {
+        let response = ui.place(
+            self.0,
+            egui::Label::new(egui::RichText::new(&label).small()).truncate(),
+        );
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            node.set_value(format!("Grid spacing {label}"));
+        });
     }
 }
 

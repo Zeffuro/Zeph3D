@@ -1,6 +1,7 @@
 use std::{fs, path::Path};
 
 use super::*;
+mod save_failures;
 use crate::editor::{
     Document,
     entities::InspectorEdit,
@@ -470,7 +471,12 @@ fn script_workspace_switches_between_dirty_buffers_from_the_sidebar() -> Result<
     fs::create_dir_all(&scripts)?;
     fs::write(scripts.join("pilot.luau"), "return 1")?;
     fs::write(scripts.join("terrain.luau"), "return 1")?;
-    let mut app = project(root.path())?;
+    // The watched browser retries startup scans when all asset workers are busy.
+    fs::write(root.path().join("project.json"), MANIFEST)?;
+    let (document, session) = Document::load(root.path())?;
+    let mut editor = Editor::open_session(session, root.path(), None, None);
+    editor.document = Some(document);
+    let mut app = EditorApp::from_editor(editor, root.path(), None);
     let first = AssetId::parse("script/pilot")?;
     let second = AssetId::parse("script/terrain")?;
     let scan_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

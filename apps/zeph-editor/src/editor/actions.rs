@@ -1259,8 +1259,11 @@ impl Editor {
                 args["starter"] = json!({"kind": "hud"});
             }
             super::character::MAKE_FINISH_MARKER => {
-                let scene = self.selected.get(..237).unwrap_or(&self.selected);
-                args["document"] = json!(format!("ui/{scene}-finish-ui"));
+                args["document"] = json!(
+                    self.session
+                        .project()
+                        .next_finish_document(&self.selected)?
+                );
                 args["font"] = json!(super::assets::STARTER_FONT);
             }
             LINK_RUNTIME_UI => {
@@ -1793,6 +1796,15 @@ impl Editor {
             CREATE_SCENE => return self.open_new_scene_dialog(),
             CONVERT_DEMO_GEOMETRY => return self.invoke_action(id, None),
             APPLY_PLAY_POSITIONS => return self.open_play_position_dialog(),
+            OPEN_LAST_PLAYED_SCENE => {
+                if self.last_played_scene() != Some(&self.selected) {
+                    ensure!(
+                        self.finish_ui_widget_input(ctx),
+                        "Finish or cancel the current UI widget edit before switching scenes"
+                    );
+                }
+                return self.invoke_action(id, None);
+            }
             PASTE => {
                 self.request_entity_paste(ctx);
                 return Ok(());

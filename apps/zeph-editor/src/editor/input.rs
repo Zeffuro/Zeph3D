@@ -100,17 +100,26 @@ impl RuntimeInput {
         response: &egui::Response,
         scene: &mut SceneRenderer,
         dimensions: [f32; 2],
+        focus_on_secondary: bool,
     ) -> Result<(bool, capture::MouseUse)> {
         self.capture.sample(
             &mut self.router,
             response,
             capture::MenuTarget::Scene(scene),
             dimensions,
+            focus_on_secondary,
         )
     }
 }
 
 impl Editor {
+    #[cfg(test)]
+    pub(super) fn use_synthetic_game_input(&mut self) {
+        if let Some(input) = self.runtime_input() {
+            input.capture.use_synthetic_input = true;
+        }
+    }
+
     fn runtime_input(&mut self) -> Option<&mut RuntimeInput> {
         self.play.session.as_mut()?.input.as_mut()
     }
@@ -138,8 +147,10 @@ impl Editor {
     }
 
     pub(super) fn validate_game_input_capture(&mut self, ctx: &egui::Context, visible: bool) {
-        if !visible || !ctx.input(super::viewport::viewport_input_available) {
-            self.cancel_game_camera_drag();
+        if (!visible || !ctx.input(super::viewport::viewport_input_available))
+            && let Some(session) = self.play.session.as_mut()
+        {
+            session.release_view_focus();
         }
         if let Some(session) = self.play.session.as_mut()
             && session.renderer.uses_visual_pointer()
@@ -160,8 +171,8 @@ impl Editor {
     }
 
     pub(super) fn release_game_input(&mut self) {
-        self.cancel_game_camera_drag();
         if let Some(session) = self.play.session.as_mut() {
+            session.release_view_focus();
             self.preview_pending |= session
                 .renderer
                 .update_visual_pointer(session.extent(), None);

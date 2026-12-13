@@ -210,7 +210,7 @@ impl Draft {
         let mut remove = None;
         for (index, connection) in self.connections.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
-                property_row(ui, "Event", |ui, _| {
+                property_row(ui, "Event", |ui, label| {
                     ui.horizontal_wrapped(|ui| {
                         egui::ComboBox::from_id_salt("phase")
                             .selected_text(phase_label(connection.event))
@@ -222,14 +222,19 @@ impl Draft {
                                         phase_label(phase),
                                     );
                                 }
-                            });
+                            })
+                            .response
+                            .labelled_by(label);
                         if ui.small_button("Remove").clicked() {
                             remove = Some(index);
                         }
                     });
                 });
-                property_row(ui, "Variable", |ui, _| {
-                    choose_variable(ui, values, &mut connection.variable, &mut connection.action);
+                property_row(ui, "Variable", |ui, label| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    choose_variable(ui, values, &mut connection.variable, &mut connection.action)
+                        .labelled_by(label)
+                        .on_hover_text(connection.variable.as_str());
                 });
                 if let Some(initial) = values.get(&connection.variable) {
                     edit_action(ui, &mut connection.action, initial, assets);
@@ -322,7 +327,13 @@ fn edit_action(
     initial: &GameplayValue,
     assets: Option<&AssetBrowser>,
 ) {
-    property_row(ui, "Action", |ui, _| choose_action(ui, action, initial));
+    property_row(ui, "Action", |ui, label| {
+        if let Some(response) = choose_action(ui, action, initial) {
+            response.labelled_by(label);
+        }
+    });
     let label = action_value_label(action);
-    property_row(ui, label, |ui, _| action_value_field(ui, action, assets));
+    property_row(ui, label, |ui, label| {
+        action_value_field(ui, action, assets).labelled_by(label);
+    });
 }

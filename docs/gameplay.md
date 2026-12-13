@@ -32,6 +32,20 @@ The box uses the entity’s scale as its half extents. To make a crate with an o
 
 Choose **Add → Gameplay → Goal / Finish** in a [2D (XY) scene with a moving actor](editor.md#start-a-2d-scene) or a [3D scene with a Character Controller](editor.md#compose-a-controllable-character). Set the marker position and review the preview before choosing **Add Goal**. The setup shows the marker, trigger, goal state, HUD binding and Restart options. With no HUD, it creates a status label and a Pause page with Restart. With an existing HUD, choose an available label if you want to show the goal state and use **Add Restart to Pause** if you need a Restart button. The whole setup is one Undo step.
 
+In 3D, a new goal starts three units ahead of the player in the direction the Forward action moves them at startup. The posts span that path. Check **Position** for obstacles or gaps in the floor. Setting up an existing marker keeps its position and rotation.
+
+**New UI Document** shows the proposed HUD name. If the usual name is taken, the editor suggests a numbered name. If another file takes that name while the dialog is open, reopen **Goal / Finish** to review the next available name.
+
+Choosing a **HUD status** label binds it to the goal in this scene only. If the scene inherits Project Default UI, this creates a scene attachment to the same document. Adding **Restart** changes the Pause page for every scene that uses the document. An existing Restart button stays in place.
+
+If **Control hints** or a gameplay toggle can hide Restart, choose **Add another Restart to Pause** to keep a button available in either state. Both buttons can appear together. Check their placement in **UI Design**. If you keep only the conditional button, the finish message says **Finished!**.
+
+Goal setup checks the starting and finishing messages against the HUD preview. If it warns that text may clip, check the label and its parent bounds in **UI Design**. Widen the label, choose a different label or use a smaller font. The warning leaves the shared layout unchanged. Check both messages again in Play at the intended resolution.
+
+If a label is missing from the picker, check **Hidden** on the label and its parents in **UI Design**. A **conditional** label can depend on a section, a script, control hints or a gameplay toggle. To change or remove the binding on a linked label, select it in **UI Design** and open **Gameplay text**. Choose **Static text** and **Apply binding** to restore its authored text in this scene.
+
+A new 3D goal defaults to **Two posts**. Expand **Goal** in the Hierarchy to edit **Left post** and **Right post** independently. Moving a post changes the appearance. Move or scale **Goal** to change the trigger and both posts together. Choose **Cube** in the setup sheet for a single solid-looking marker.
+
 A new 2D marker comes with a box sensor that responds to a moving 2D body entering it. A 3D marker gets a **Box Trigger 3D**. In **Trigger events**, its **Actor scope** starts at **Scene Character Controller only** and follows the scene's current controller. In Play, move to the marker to update the goal state. When Restart is available, **Pause → Restart** returns the actor to its starting point and rearms the finish.
 
 To use a suitable entity you already placed, select it and choose **Set up as goal…** in the Inspector. Select the marker in the Hierarchy to edit its transform, appearance and **Trigger events**. Edit the initial goal text in **Scene Settings → Gameplay variables** and its label or Restart button in **UI Design**.

@@ -46,6 +46,10 @@ impl EditorApp {
     pub(super) fn poll_export(&mut self, ctx: &egui::Context) {
         let player_was_running = self.exporter.player_running();
         self.exporter.poll();
+        self.exporter.poll_package_launch(
+            self.package_launch_available()
+                && !ctx.input(|input| input.viewport().close_requested()),
+        );
         if player_was_running
             && !self.exporter.player_running()
             && let Some(error) = self.exporter.source_player_error()
@@ -53,13 +57,22 @@ impl EditorApp {
             self.editor.error = Some(error.to_owned());
             ctx.request_repaint();
         }
-        if self.exporter.is_busy() {
+        if self.exporter.is_busy() || self.exporter.checking_package() {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if std::mem::take(&mut self.close_after_export) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if self.exporter.player_running() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+    }
+
+    fn package_launch_available(&self) -> bool {
+        !self.confirm_close
+            && !self.close_after_export
+            && !self.allow_close
+            && !self.return_to_projects
+            && self.document_dialog.is_none()
+            && self.document_open.is_none()
     }
 
     pub(super) fn dispatch_export_action(&mut self, action: ExportAction) {
@@ -83,16 +96,10 @@ impl EditorApp {
             ExportAction::OpenBranding => self.open_tool(super::Panel::ProjectSettings).map(|()| {
                 self.editor.show_project_branding();
             }),
-            ExportAction::Launch(_)
-                if self.confirm_close
-                    || self.close_after_export
-                    || self.document_dialog.is_some() =>
-            {
-                Err(anyhow::anyhow!(
-                    "Finish the editor dialog before running a package"
-                ))
-            }
-            ExportAction::Launch(request) => self.exporter.launch(request),
+            ExportAction::Launch(_) if !self.package_launch_available() => Err(anyhow::anyhow!(
+                "Finish the editor dialog before running a package"
+            )),
+            ExportAction::Launch(request) => self.exporter.start_package_launch(request),
             ExportAction::StopPlayer => {
                 self.exporter.stop_player();
                 Ok(())

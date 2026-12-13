@@ -11,6 +11,7 @@ use super::{PhysicsWorld3d, from_backend, rapier, to_backend};
 use crate::{BodyHandle, PhysicsError};
 
 mod config;
+mod ground;
 pub use config::{MotorConfig3d, MotorShape3d};
 
 const CONTACT_EPSILON: f32 = 1.0e-5;
@@ -485,71 +486,6 @@ impl CharacterMotor3d {
             stop_at_penetration: false,
             compute_impact_geometry_on_penetration: true,
         }
-    }
-
-    fn ground_below(&self, queries: QueryPipeline<'_>, pose: &Pose, range: f32) -> Option<Ground> {
-        let (handle, hit) = queries.cast_shape(
-            pose,
-            -Vector::Y,
-            self.hull.as_shape(),
-            self.cast_options(range),
-        )?;
-        let normal = from_backend(hit.normal1);
-        if !normal.is_finite() || !(0.0..=range).contains(&hit.time_of_impact) {
-            return None;
-        }
-        let min_up = self.config.max_slope_angle.cos() - CONTACT_EPSILON;
-        if normal.y < min_up {
-            return self.ground_near_contact(queries, pose, range, hit.time_of_impact, min_up);
-        }
-        Some(Ground {
-            handle,
-            normal,
-            distance: hit.time_of_impact,
-        })
-    }
-
-    fn ground_near_contact(
-        &self,
-        queries: QueryPipeline<'_>,
-        pose: &Pose,
-        range: f32,
-        blocked_at: f32,
-        min_up: f32,
-    ) -> Option<Ground> {
-        // A wall at the skin distance can hide a simultaneous floor contact. Keep the
-        // nearest impact as the limit for translation, even when a different shape supports us.
-        let range = range.min(blocked_at + self.contact_probe());
-        let shape = self.hull.as_shape();
-        let mut aabb = shape.compute_aabb(pose).loosened(self.config.skin);
-        aabb.mins.y -= range;
-        let options = self.cast_options(range);
-        queries
-            .intersect_aabb_conservative(aabb)
-            .filter_map(|(handle, collider)| {
-                let base = collider.position();
-                let hit = queries
-                    .dispatcher
-                    .cast_shapes(
-                        &base.inv_mul(pose),
-                        base.rotation.inverse() * -Vector::Y,
-                        collider.shape(),
-                        shape,
-                        options,
-                    )
-                    .ok()??;
-                let normal = from_backend(base.rotation * hit.normal1);
-                (normal.is_finite()
-                    && normal.y >= min_up
-                    && (0.0..=range).contains(&hit.time_of_impact))
-                .then_some((hit.time_of_impact, collider.user_data, handle, normal))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-            .map(|(_, _, handle, normal)| Ground {
-                handle,
-                normal,
-                distance: blocked_at,
-            })
     }
 
     fn resolve_state(

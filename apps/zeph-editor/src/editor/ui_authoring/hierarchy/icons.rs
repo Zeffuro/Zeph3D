@@ -62,6 +62,15 @@ pub(super) fn reference(ui: &egui::Ui, center: Pos2) {
     ));
 }
 
+pub(super) fn branch_guide(ui: &egui::Ui, center: Pos2) {
+    let corner = center - vec2(14.5, 0.0);
+    let stroke = Stroke::new(1.0, ui.visuals().weak_text_color());
+    ui.painter()
+        .line_segment([corner - vec2(0.0, 5.0), corner], stroke);
+    ui.painter()
+        .line_segment([corner, corner + vec2(3.0, 0.0)], stroke);
+}
+
 pub(super) fn paint(ui: &egui::Ui, center: Pos2, node: &Node) {
     let painter = ui.painter();
     let color = if node.disabled || node.hidden {

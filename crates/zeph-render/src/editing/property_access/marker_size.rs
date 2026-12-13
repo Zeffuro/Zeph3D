@@ -27,6 +27,7 @@ impl MarkerSize {
 
     pub fn command(scene: &str, entity: &str, value: f32) -> Result<EditCommand> {
         Self::validate_target(entity)?;
+        Self::validate_value(value).map_err(anyhow::Error::msg)?;
         Ok(EditCommand::SetEntityProperty {
             scene: scene.to_owned(),
             entities: vec![entity.to_owned()],
@@ -34,6 +35,14 @@ impl MarkerSize {
                 fields: BTreeMap::from([(EntityTransformField::Scale, Some([value; 3]))]),
             },
         })
+    }
+
+    pub fn validate_value(value: f32) -> Result<(), &'static str> {
+        if value.is_finite() && value != 0.0 {
+            Ok(())
+        } else {
+            Err("Enter a finite, nonzero scale multiplier.")
+        }
     }
 
     pub(super) fn schema() -> Value {
@@ -76,6 +85,9 @@ impl MarkerSize {
                 "use {} or scale in the same transform edit",
                 Self::ID
             );
+            if let Some(size) = size {
+                Self::validate_value(size).map_err(anyhow::Error::msg)?;
+            }
         }
         Ok(fields)
     }

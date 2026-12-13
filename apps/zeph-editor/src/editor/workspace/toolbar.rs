@@ -15,6 +15,7 @@ const MIN_INLINE_HEADER_WIDTH: f32 = 220.0;
 
 impl EditorApp {
     pub(super) fn workbench_toolbar(&mut self, ui: &mut egui::Ui) -> bool {
+        let show_viewport_focus = self.editor.play.active() || self.viewport_focused;
         let header = ui
             .horizontal(|ui| {
                 self.workbench_edit_tools(ui);
@@ -28,11 +29,13 @@ impl EditorApp {
                 self.editor_mode_switch(ui);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let run_width = 4.0 * ICON_SIZE.x + 3.0 * ui.spacing().item_spacing.x;
+                    let tool_count = if show_viewport_focus { 5.0 } else { 4.0 };
+                    let run_width =
+                        tool_count * ICON_SIZE.x + (tool_count - 1.0) * ui.spacing().item_spacing.x;
                     ui.allocate_ui_with_layout(
                         vec2(run_width, ICON_SIZE.y),
                         Layout::left_to_right(Align::Center),
-                        |ui| self.workbench_run_tools(ui),
+                        |ui| self.workbench_run_tools(ui, show_viewport_focus),
                     );
                     if ui.available_width() < MIN_INLINE_HEADER_WIDTH {
                         return None;
@@ -66,7 +69,17 @@ impl EditorApp {
         }
     }
 
-    fn workbench_run_tools(&mut self, ui: &mut egui::Ui) {
+    fn workbench_run_tools(&mut self, ui: &mut egui::Ui, show_viewport_focus: bool) {
+        if show_viewport_focus {
+            let (icon, label) = if self.viewport_focused {
+                (Icon::RestoreDocks, "Restore dock layout")
+            } else {
+                (Icon::FocusViewport, "Focus viewport")
+            };
+            if icon.button(ui, label).on_hover_text(label).clicked() {
+                self.toggle_viewport_focus();
+            }
+        }
         let (id, label, icon) = match self.editor.play.mode() {
             Mode::Editing => {
                 self.editor.scene_browser.sync(&self.editor.session);
@@ -104,6 +117,11 @@ impl EditorApp {
             .show(|ui| self.scene_run_menu(ui));
         response.on_hover_text(label);
     }
+
+    pub(super) fn toggle_viewport_focus(&mut self) {
+        self.editor.release_game_input();
+        self.viewport_focused = !self.viewport_focused;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +132,8 @@ enum Icon {
     Play,
     Pause,
     Stop,
+    FocusViewport,
+    RestoreDocks,
     ExternalRun,
     RunOptions,
     Search,
@@ -183,6 +203,17 @@ impl Icon {
             }
             Self::Stop => {
                 painter.rect_filled(Rect::from_center_size(center, vec2(10.0, 10.0)), 0.0, color);
+            }
+            Self::FocusViewport | Self::RestoreDocks => {
+                let focus = matches!(self, Self::FocusViewport);
+                let (corner, arm) = if focus { (6.0, 2.0) } else { (2.0, 6.0) };
+                for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    path(vec![
+                        point(x * arm, y * corner),
+                        point(x * corner, y * corner),
+                        point(x * corner, y * arm),
+                    ]);
+                }
             }
             Self::ExternalRun => {
                 painter.rect_stroke(

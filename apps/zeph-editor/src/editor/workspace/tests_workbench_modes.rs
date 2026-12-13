@@ -6,6 +6,137 @@ use eframe::App;
 use zeph_asset::AssetId;
 
 #[test]
+fn compact_play_preview_keeps_scene_context_and_restores_the_docks() -> Result<()> {
+    use crate::editor::play::{Command, Mode};
+
+    let fixture = tempfile::tempdir()?;
+    let manifest = fixture.path().join("project.json");
+    fs::write(
+        &manifest,
+        br#"{"version":1,"title":"Lantern Crossing","default_scene":"courtyard","scenes":[
+        {"id":"courtyard","title":"Lantern Courtyard","background":[0,0,0],
+        "geometry":{"type":"entities","entities":[]}}]}"#,
+    )?;
+    let (document, session) = Document::load(&manifest)?;
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = EditorApp::new(
+        &ctx,
+        None,
+        document,
+        session,
+        fixture.path(),
+        recents::RecentProjects::load(None),
+    );
+    let draw = |app: &mut EditorApp, size, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.workbench_toolbar(ui);
+            },
+        )
+    };
+    let short = egui::vec2(470.0, 380.0);
+    let shows = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label
+                && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
+        })
+    };
+    let focus_button = |output: egui::FullOutput, label: &str| {
+        output
+            .platform_output
+            .accesskit_update
+            .expect("Workbench accessibility tree")
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                if node.role() == egui::accesskit::Role::Button && node.label() == Some(label) {
+                    node.bounds()
+                } else {
+                    None
+                }
+            })
+            .map(|bounds| {
+                egui::pos2(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                )
+            })
+            .unwrap_or_else(|| panic!("Missing {label} button"))
+    };
+    let click = |app: &mut EditorApp, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(
+            app,
+            short,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        draw(app, short, vec![button(false)]);
+    };
+    let has_scene_tab = |app: &mut EditorApp, height| {
+        // This fixture paints the workbench without a GPU preview.
+        app.editor.preview_pending = false;
+        let pane = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(264.0, height));
+        let viewport = egui::Context::default().run_ui(
+            egui::RawInput {
+                screen_rect: Some(pane),
+                ..Default::default()
+            },
+            |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                    ui.set_clip_rect(pane);
+                    assert!((ui.available_height() - height).abs() < 1.0);
+                    super::show_viewport(ui, &mut app.editor);
+                });
+            },
+        );
+        shows(&viewport, "+")
+    };
+
+    assert!(has_scene_tab(&mut app, 155.0));
+    let tabs = app.editor.open_scene_tabs().to_vec();
+    app.editor.change_play(Command::Start)?;
+    app.editor.change_play(Command::Pause)?;
+    assert!(has_scene_tab(&mut app, 240.0));
+    assert!(
+        !has_scene_tab(&mut app, 155.0),
+        "Inactive scene tabs take space from short Play previews"
+    );
+    let playing = draw(&mut app, short, Vec::new());
+    for label in ["Editing: Lantern Courtyard", "Playing: Lantern Courtyard"] {
+        assert!(shows(&playing, label), "Missing {label} in compact Play");
+    }
+    let dock_layout = app.layout.snapshot()?;
+    click(&mut app, focus_button(playing, "Focus viewport"));
+    assert!(app.viewport_focused);
+    assert!(app.editor.play.mode() == Mode::Paused);
+    assert!(!app.editor.game_input_captured(&ctx));
+    let focused = draw(&mut app, short, Vec::new());
+    assert!(shows(&focused, "Editing: Lantern Courtyard"));
+    assert!(shows(&focused, "Playing: Lantern Courtyard"));
+    click(&mut app, focus_button(focused, "Restore dock layout"));
+    assert!(!app.viewport_focused);
+    assert_eq!(app.layout.snapshot()?, dock_layout);
+    app.editor.change_play(Command::Stop)?;
+    assert!(has_scene_tab(&mut app, 155.0));
+    assert_eq!(app.editor.open_scene_tabs(), tabs);
+    assert!(!app.editor.session.is_dirty());
+    assert!(!app.editor.session.can_undo());
+    Ok(())
+}
+
+#[test]
 fn first_sprite_without_textures_opens_the_assets_dock_without_an_edit() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let manifest = fixture.path().join("project.json");

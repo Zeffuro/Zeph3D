@@ -982,6 +982,10 @@ impl EditSession {
                             | EditCommand::SculptTerrain { .. }
                     );
                 let label = command.history_label();
+                let renamed_entity = match &command {
+                    EditCommand::RenameEntity { entity, .. } => Some(entity.clone()),
+                    _ => None,
+                };
                 let inverse = apply(&mut self.project, command)?;
                 let changed = inverse.differs(&self.project);
                 let mut effects = SceneEditEffects::default();
@@ -989,6 +993,10 @@ impl EditSession {
                     effects.include(&self.project, &inverse, scene, || changed);
                 }
                 if changed || !ignore_noop {
+                    let inverse = match renamed_entity {
+                        Some(entity) => inverse.compact_entity_name(&entity),
+                        None => inverse,
+                    };
                     self.record(label, vec![inverse], changed);
                 }
                 return Ok(effects);

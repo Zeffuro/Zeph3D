@@ -45,8 +45,12 @@ impl Player {
         self.child.is_some()
     }
 
-    pub fn launch(&mut self, receipt: Option<&Receipt>, request: LaunchRequest) -> Result<()> {
-        let receipt = receipt.context("Export a standalone package first")?;
+    pub fn package_path(receipt: &Receipt) -> Result<PathBuf> {
+        if receipt.checked_player {
+            return receipt.verify_launch().context(
+                "Cannot run the Checked package. Restore its exported files or export it again",
+            );
+        }
         let path = receipt
             .player
             .as_ref()
@@ -60,7 +64,10 @@ impl Player {
             "Standalone package is missing its player or project at {}",
             output.display()
         );
+        Ok(path.clone())
+    }
 
+    pub fn launch(&mut self, path: &Path, request: LaunchRequest) -> Result<()> {
         let editor = std::env::current_exe().context("Locate editor executable")?;
         let working_dir = editor.parent().context("Editor has no working directory")?;
         self.spawn(path, working_dir, None, request, None, None)
@@ -174,9 +181,11 @@ impl Player {
         if let Some(runtime) = runtime {
             command.env("ZEPH_STREAMLINE_RUNTIME", runtime);
         }
-        if let Some(project) = project {
-            command.arg("--project").arg(project);
-        }
+        command.arg("--project");
+        match project {
+            Some(project) => command.arg(project),
+            None => command.arg(path.with_file_name("project.json")),
+        };
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

@@ -294,6 +294,7 @@ fn default_character(actor: String) -> CharacterSettings {
             ..Default::default()
         },
         camera_pivot: None,
+        first_person_camera: None,
         first_person_body: None,
         movement_basis: None,
         facing: None,
@@ -387,11 +388,7 @@ fn edit_settings(
         }
     });
     ui.collapsing("Camera rig", |ui| {
-        rig::pivot_picker(ui, scene, &draft.actor, &mut draft.camera_pivot);
-        if draft.camera.look.perspective == zeph_render::CameraPerspective::FirstPerson {
-            rig::first_person_body_picker(ui, scene, &draft.actor, &mut draft.first_person_body);
-        }
-        rig::camera_fields(ui, &mut draft.camera, project, &mut draft.collision.camera);
+        rig::camera_fields(ui, scene, project, draft);
     });
     ui.collapsing("Interaction and respawn", |ui| {
         number(ui, "Interaction range", &mut draft.interaction.range);
@@ -729,8 +726,9 @@ fn number(ui: &mut egui::Ui, label: &str, value: &mut f32) {
 
 fn actor_root_picker(ui: &mut egui::Ui, scene: &EntityScene, character: &mut CharacterSettings) {
     let can_change = character.locomotion.is_none() && character.foot_placement.is_none();
+    let mut actor = character.actor.clone();
     let response = ui.add_enabled_ui(can_change, |ui| {
-        entity_picker(ui, "Actor root", scene, &mut character.actor, |entity| {
+        entity_picker(ui, "Actor root", scene, &mut actor, |entity| {
             character_controller_unavailable(entity, 1).or_else(|| {
                 scene
                     .editor_state(&entity.id)
@@ -743,7 +741,8 @@ fn actor_root_picker(ui: &mut egui::Ui, scene: &EntityScene, character: &mut Cha
         .response
         .on_disabled_hover_text("Disable Locomotion and Foot Placement before changing the actor.");
     if response.inner {
-        character.camera_pivot = None;
+        character.clear_camera_pivots(scene);
+        character.actor = actor;
         character.first_person_body = None;
         if let Some(motion) = &mut character.root_motion {
             motion.avatar = None;

@@ -387,12 +387,9 @@ pub(super) fn append(
         };
         origin[0] += pad;
         origin[1] += ((height - glyph_size) * 0.5).max(0.0);
-        let advance = (glyph_size + node.text_format.letter_spacing * scale).max(0.0);
-        let width = if text.is_empty() {
-            0.0
-        } else {
-            (text.len() - 1) as f32 * advance + glyph_size
-        };
+        let (advance, width) = node
+            .text_format
+            .bitmap_metrics(text.len(), glyph_size, scale);
         origin[0] += node.text_format.alignment.layout().offset(
             (item.rect.max[0] - pad).min(label_right) - origin[0] - width,
             false,

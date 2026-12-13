@@ -71,13 +71,7 @@ impl PlayCameraHeading {
                     .fixed_rotation()
             }
         };
-        let forward = (rotation * Vec3::NEG_Z).with_y(0.0);
-        // A vertical view has no ground-facing forward. Use its screen-right axis.
-        if forward.length_squared() <= 1e-8 {
-            Ok(Vec3::Y.cross(rotation * Vec3::X).normalize())
-        } else {
-            Ok(forward.normalize())
-        }
+        Ok(SceneCamera::ground_heading(rotation))
     }
 }
 

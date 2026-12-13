@@ -49,6 +49,8 @@ Save the commands in a JSON file and run `zeph-edit apply PROJECT COMMANDS.json`
 
 Run `zeph-edit inspect-properties PROJECT` to discover registered component IDs and the field types, defaults and ranges. Run `zeph-edit inspect-properties PROJECT SCENE ENTITY` for that entity's effective values, including defaults and linked prefab values. The response includes the revision and the schema version of each attached component. The matching editor requests work in both `--control-live` and `--control-stdio`.
 
+If a script property changes type or bounds and its saved value no longer fits, inspection reports `stale: true` and `authored: true` on that field. Its `value` is the current script default. Look up the same key in the component's `stored_fields` to see the saved value. For inherited entity links, the ID identifies the target in that prefab instance. Restoring a compatible declaration makes the value active again. To clear it, set the field to `null`.
+
 For a registered game component, the entity response includes `referenced_fields` with the names, types and read or write access available through entity references in Play. For example, Patrol lists writable `speed` and read-only `distance`. Authored values are under `fields`. Computed values such as Patrol's current distance are available during Play.
 
 ```jsonl

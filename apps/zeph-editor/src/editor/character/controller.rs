@@ -2,7 +2,7 @@ use std::ops::RangeInclusive;
 
 use eframe::egui;
 use zeph_render::{
-    CameraPerspective, CharacterFacing, CharacterJumpSource, CharacterSettings, MovementBasis,
+    CharacterFacing, CharacterJumpSource, CharacterSettings, MovementBasis,
     components::MotorShape3d,
 };
 
@@ -10,7 +10,7 @@ use super::{
     Editor, actor_root_picker, capsule_fit, foot_placement, locomotion, model_facing,
     movement_basis_name, rig, scene_entities,
 };
-use crate::editor::workbench_inspector::{property_row, property_section};
+use crate::editor::workbench_inspector::{property_number_text, property_row, property_section};
 
 impl Editor {
     pub(in crate::editor) fn character_controller_inspector(&mut self, ui: &mut egui::Ui) {
@@ -30,6 +30,9 @@ impl Editor {
             "camera pivot",
             "perspective",
             "eye height offset",
+            "target height offset",
+            "pivot right offset",
+            "pivot forward offset",
             "look sensitivity",
             "minimum pitch (rad)",
             "maximum pitch (rad)",
@@ -107,21 +110,7 @@ impl Editor {
                     }
                     Self::input_map_link(ui);
                     property_section(ui, "Gameplay Camera", false, searching, |ui| {
-                        rig::pivot_picker(ui, scene, &config.actor, &mut config.camera_pivot);
-                        rig::camera_fields(
-                            ui,
-                            &mut config.camera,
-                            self.session.project(),
-                            &mut config.collision.camera,
-                        );
-                        if config.camera.look.perspective == CameraPerspective::FirstPerson {
-                            rig::first_person_body_picker(
-                                ui,
-                                scene,
-                                &config.actor,
-                                &mut config.first_person_body,
-                            );
-                        }
+                        rig::camera_fields(ui, scene, self.session.project(), &mut config);
                     });
                     property_section(ui, "Terrain Movement", false, searching, |ui| {
                         ui.push_id(self.session.revision(), |ui| {
@@ -477,7 +466,7 @@ struct NumberDraft {
     value: f32,
 }
 
-fn number_edit(
+pub(super) fn number_edit(
     ui: &mut egui::Ui,
     label: egui::Id,
     original: f32,
@@ -491,6 +480,7 @@ fn number_edit(
         .data_mut(|data| data.remove_temp::<NumberDraft>(id))
         .filter(|draft| frame.saturating_sub(draft.frame) <= 1 && ui.is_enabled());
     let mut value = draft.map_or(original, |draft| draft.value);
+    let formatter = ui.style().number_formatter.clone();
     let response = ui
         .add(
             egui::DragValue::new(&mut value)
@@ -498,6 +488,9 @@ fn number_edit(
                 .range(range)
                 .clamp_existing_to_range(false)
                 .update_while_editing(false)
+                .custom_formatter(|value, precision| {
+                    property_number_text(&formatter, value, precision, None)
+                })
                 .custom_parser(|text| text.trim().parse::<f64>().ok().filter(|v| v.is_finite())),
         )
         .labelled_by(label)
@@ -505,10 +498,16 @@ fn number_edit(
     let (cancelled, submitted) = ui.input(|input| {
         (
             !input.focused || input.key_pressed(egui::Key::Escape),
-            input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Tab),
+            input.key_pressed(egui::Key::Enter)
+                || input.key_pressed(egui::Key::Tab)
+                || input.pointer.primary_clicked()
+                || input.pointer.primary_pressed(),
         )
     });
     let edit = if cancelled || !ui.is_enabled() {
+        // DragValue reparses its buffered text on the frame after focus leaves.
+        ui.data_mut(|data| data.remove::<String>(response.id));
+        response.surrender_focus();
         if response.dragged() || response.is_pointer_button_down_on() {
             ui.ctx().stop_dragging();
         }
@@ -584,6 +583,62 @@ mod tests {
         assert!(text_position(&draw(vec![]), "Jump source").is_none());
         assert!(!enabled);
         assert_eq!(source, CharacterJumpSource::StateMachine);
+    }
+
+    #[test]
+    fn character_number_discards_unfinished_text_on_escape_or_window_focus_loss() {
+        for escape in [true, false] {
+            let ctx = egui::Context::default();
+            let draw = |focused, events| {
+                let mut position = egui::Pos2::ZERO;
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        focused,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let label = ui.label("Pivot right offset");
+                        let (response, edit) =
+                            number_edit(ui, label.id, 1.25, f32::MIN..=f32::MAX, 0.01, "");
+                        position = response.rect.center();
+                        assert_eq!(edit, None, "escape={escape}, focused={focused}");
+                    },
+                );
+                position
+            };
+            let pos = draw(true, Vec::new());
+            let click = |pos| {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+            };
+            draw(true, click(pos));
+            draw(true, Vec::new());
+            assert!(ctx.memory(|m| m.focused().is_some()));
+            draw(true, vec![egui::Event::Text("-4.5".into())]);
+            if escape {
+                draw(
+                    true,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            } else {
+                draw(false, vec![egui::Event::WindowFocused(false)]);
+            }
+            assert!(ctx.memory(|m| m.focused().is_none()));
+            draw(true, click(pos + egui::vec2(200.0, 0.0)));
+            draw(true, Vec::new());
+        }
     }
 
     #[test]

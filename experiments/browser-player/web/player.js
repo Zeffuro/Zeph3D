@@ -13,11 +13,13 @@ const buttons = new Map(Object.entries({KeyW: 1, ArrowUp: 1, KeyS: 2, ArrowDown:
     KeyA: 4, ArrowLeft: 4, KeyD: 8, ArrowRight: 8}));
 const held = new Set();
 const tick = 1000 / 60;
+const playingPrompt = "Reach the signal gate";
 const maxFinishes = 1_000_000;
 const storageKey = "zeph.signal-crossing.v1";
 const report = {
     state: "loading", gpu: [], contentId: null, documentReadyMs: null, firstInputMs: null, firstInputLatencyMs: null,
     position: null, frames: 0, intervals: [], skippedFrames: 0, finishes: 0,
+    activeIntervals: {count: 0, longestMs: 0, budgetMs: 16.7, overBudget: 0},
     storage: "unread", audio: "inactive", soundsPlayed: 0, pointerLocked: false, error: null,
 };
 Object.defineProperty(window, "zephProbe", {get: () => structuredClone(report)});
@@ -27,10 +29,18 @@ let renderer;
 let yaw = 0;
 let pitch = 0;
 let dragged = null;
+let lockRequest = null;
 let playing = false;
 let audio;
+let audioAttempt = 0;
+let pendingCue = false;
 let firstKeyMs = null;
 let movementPending = false;
+let framePending = false;
+let previousFrame;
+let debt = 0;
+let savedFinishes = 0;
+let pendingFinishes = 0;
 
 function show(message, state) {
     status.textContent = message;
@@ -38,11 +48,17 @@ function show(message, state) {
 }
 
 function fail(error) {
+    if (report.error !== null) return;
     report.error = error instanceof Error ? error.message : String(error);
     const reason = report.gpu.at(-1)?.reason;
-    const message = reason === "adapter_unavailable" ? "No WebGPU adapter is available in this browser session." : report.error;
+    let message = report.error;
+    if (reason === "adapter_unavailable") message = "No WebGPU adapter is available in this browser session.";
+    if (reason === "device_lost") message = "The game lost its graphics device. Reload the page to try again.";
     show(message, "blocked");
     playing = false;
+    pendingCue = false;
+    audioAttempt++;
+    releaseInput();
     play.hidden = restart.hidden = capture.hidden = sound.hidden = true;
     byId("instructions").hidden = true;
 }
@@ -98,7 +114,11 @@ async function openRuntime(payload) {
         const vertices = new Float32Array(geometry.byteLength / 4);
         for (let i = 0; i < vertices.length; i++) vertices[i] = geometry.getFloat32(i * 4, true);
         renderer = await bindings.open_renderer(canvas, vertices, new Uint8Array(payload["texture.rgba"]),
-            ...scene.texture_size, (details) => report.gpu.push(JSON.parse(details)));
+            ...scene.texture_size, (details) => {
+                const event = JSON.parse(details);
+                report.gpu.push(event);
+                if (event.stage === "blocked") fail(event.message);
+            });
         byId("title").textContent = scene.title;
         document.title = `${scene.title} | Zeph3D`;
         report.wasmGuestBytes = payload["guest.wasm"].byteLength;
@@ -108,50 +128,118 @@ async function openRuntime(payload) {
     }
 }
 
+function storedCount() {
+    const raw = localStorage.getItem(storageKey);
+    if (raw === null) return 0;
+    const stored = JSON.parse(raw);
+    const value = stored?.finishes;
+    if (stored?.version !== 1 || !Number.isInteger(value) || value < 0 || value > maxFinishes) {
+        throw new Error("Unrecognized finish record");
+    }
+    return value;
+}
+
 function readFinishes() {
+    if (report.storage === "saving") return;
     try {
-        const stored = JSON.parse(localStorage.getItem(storageKey));
-        const value = stored?.finishes;
-        if (stored?.version === 1 && Number.isInteger(value) && value >= 0 && value <= maxFinishes) report.finishes = value;
-        report.storage = "available";
+        const latest = storedCount();
+        if (latest !== savedFinishes || report.storage !== "saved") {
+            report.storage = pendingFinishes ? "session-only" : "available";
+        }
+        savedFinishes = latest;
     } catch {
         report.storage = "session-only";
     }
     showFinishes();
 }
 
-function showFinishes() {
-    const count = byId("finishes");
-    count.textContent = `Finishes ${report.finishes}`;
-    count.hidden = false;
+function commitFinishes() {
+    try {
+        // Merge only this tab's unsaved finishes with the latest shared total.
+        savedFinishes = storedCount();
+        const finishes = Math.min(maxFinishes, savedFinishes + pendingFinishes);
+        localStorage.setItem(storageKey, JSON.stringify({version: 1, finishes}));
+        savedFinishes = finishes;
+        pendingFinishes = 0;
+        report.storage = "saved";
+    } catch {
+        report.storage = "session-only";
+    }
+    showFinishes();
 }
 
-function unlockAudio() {
-    if (!window.AudioContext) {
-        report.audio = "unsupported";
+async function saveFinish() {
+    pendingFinishes = Math.min(maxFinishes, pendingFinishes + 1);
+    if (report.storage === "saving") {
+        showFinishes();
         return;
     }
     try {
-        audio ??= new AudioContext();
-        if (audio.state !== "running") {
-            report.audio = "waiting";
-            sound.hidden = false;
+        if (navigator.locks) {
+            report.storage = "saving";
+            showFinishes();
+            await navigator.locks.request(storageKey, commitFinishes);
+        } else {
+            commitFinishes();
         }
-        audio.resume().then(() => {
-            report.audio = "ready";
-            sound.hidden = true;
-        }, () => {
-            report.audio = "blocked";
-            sound.hidden = false;
-        });
     } catch {
-        report.audio = "blocked";
-        sound.hidden = false;
+        report.storage = "session-only";
+        showFinishes();
+    }
+}
+
+function showFinishes() {
+    const count = byId("finishes");
+    report.finishes = Math.min(maxFinishes, savedFinishes + pendingFinishes);
+    const storageNote = report.storage === "session-only" ? " (this session only)"
+        : report.storage === "saving" ? " (saving)" : "";
+    count.textContent = `Finishes ${report.finishes}${storageNote}`;
+    count.hidden = false;
+}
+
+function setAudioState(state) {
+    report.audio = state;
+    sound.hidden = state !== "waiting" && state !== "blocked";
+}
+
+function syncAudio() {
+    if (report.error !== null || report.audio === "blocked") return;
+    if (audio.state !== "running") {
+        setAudioState("waiting");
+        return;
+    }
+    setAudioState("ready");
+    if (!pendingCue) return;
+    try {
+        cue();
+    } catch {
+        setAudioState("blocked");
+    }
+}
+
+async function unlockAudio() {
+    if (!window.AudioContext) {
+        setAudioState("unsupported");
+        return;
+    }
+    const attempt = ++audioAttempt;
+    try {
+        if (!audio || audio.state === "closed") {
+            const context = new AudioContext();
+            audio = context;
+            context.addEventListener("statechange", () => {
+                if (context === audio) syncAudio();
+            });
+        }
+        if (audio.state !== "running" || report.audio !== "ready") setAudioState("waiting");
+        await audio.resume();
+        if (attempt === audioAttempt) syncAudio();
+    } catch {
+        if (attempt === audioAttempt) setAudioState("blocked");
     }
 }
 
 function cue() {
-    if (audio?.state !== "running") return;
     const now = audio.currentTime;
     const tone = audio.createOscillator();
     const volume = audio.createGain();
@@ -162,86 +250,111 @@ function cue() {
     tone.connect(volume).connect(audio.destination);
     tone.onended = () => { tone.disconnect(); volume.disconnect(); };
     tone.start(now);
-    tone.stop(now + 0.26);
+    pendingCue = false;
     report.soundsPlayed++;
+    tone.stop(now + 0.26);
 }
 
 function lockState() {
     const locked = document.pointerLockElement === canvas;
-    if (report.pointerLocked && !locked) held.clear();
+    if (locked && !lockRequest?.active) {
+        document.exitPointerLock();
+        return;
+    }
+    if (locked) {
+        show(playingPrompt, "playing");
+    } else {
+        lockRequest = null;
+        if (report.pointerLocked) held.clear();
+    }
     report.pointerLocked = locked;
     capture.textContent = locked ? "Release pointer" : "Capture pointer";
     capture.setAttribute("aria-pressed", String(locked));
 }
 
-function releasePointer() {
+function releaseInput() {
+    held.clear();
+    if (lockRequest) lockRequest.active = false;
+    if (dragged !== null && canvas.hasPointerCapture(dragged)) canvas.releasePointerCapture(dragged);
     dragged = null;
     if (document.pointerLockElement === canvas) document.exitPointerLock();
 }
 
 function start() {
+    if (report.state !== "ready" && report.state !== "finished") return;
     guest.restart();
-    held.clear();
+    pendingCue = false;
+    releaseInput();
     yaw = pitch = 0;
     playing = true;
-    show("Reach the signal gate", "playing");
+    show(playingPrompt, "playing");
     play.hidden = restart.hidden = true;
     capture.hidden = !canvas.requestPointerLock;
     canvas.focus();
+    resumeFrames();
     unlockAudio();
 }
 
 function complete() {
     playing = false;
-    held.clear();
-    releasePointer();
-    report.finishes = Math.min(maxFinishes, report.finishes + 1);
-    try {
-        localStorage.setItem(storageKey, JSON.stringify({version: 1, finishes: report.finishes}));
-        report.storage = "saved";
-    } catch {
-        report.storage = "session-only";
-    }
-    showFinishes();
-    cue();
-    show("Signal reached", "finished");
+    report.state = "finishing";
+    releaseInput();
     capture.hidden = true;
-    restart.hidden = false;
-    restart.focus();
+    saveFinish();
+    pendingCue = report.audio !== "unsupported";
+    if (audio) syncAudio();
+}
+
+function lockRefused(request) {
+    if (lockRequest !== request) return;
+    lockRequest = null;
+    if (request.active) show("Pointer capture is unavailable. Drag to look.", "playing");
 }
 
 play.addEventListener("click", start);
 restart.addEventListener("click", start);
 sound.addEventListener("click", unlockAudio);
 capture.addEventListener("click", () => {
-    if (document.pointerLockElement === canvas) return releasePointer();
-    const refused = () => show("Pointer capture is unavailable. Drag to look.", "playing");
+    if (!playing || document.hidden) return;
+    if (document.pointerLockElement === canvas) return releaseInput();
+    // Older browsers only report the result via events, with no request ID.
+    if (lockRequest) return;
+    const request = {active: true, legacy: false};
+    lockRequest = request;
     try {
         canvas.focus();
-        canvas.requestPointerLock()?.catch(refused);
-    } catch { refused(); }
+        const result = canvas.requestPointerLock();
+        if (result) result.catch(() => lockRefused(request));
+        else request.legacy = true;
+    } catch { lockRefused(request); }
 });
 document.addEventListener("pointerlockchange", lockState);
 document.addEventListener("pointerlockerror", () => {
-    if (playing) show("Pointer capture is unavailable. Drag to look.", "playing");
+    if (lockRequest?.legacy) lockRefused(lockRequest);
 });
 canvas.addEventListener("pointerdown", (event) => {
-    if (!playing || event.button !== 0 || document.pointerLockElement === canvas) return;
+    if (!playing || dragged !== null || event.button !== 0 || document.pointerLockElement === canvas) return;
     canvas.focus();
     dragged = event.pointerId;
     canvas.setPointerCapture(event.pointerId);
 });
-canvas.addEventListener("lostpointercapture", () => { dragged = null; });
+canvas.addEventListener("lostpointercapture", (event) => {
+    if (dragged === event.pointerId) dragged = null;
+});
 document.addEventListener("pointermove", (event) => {
-    if (!playing || !(document.pointerLockElement === canvas || dragged === event.pointerId)) return;
+    const locked = lockRequest?.active && document.pointerLockElement === canvas;
+    if (!playing || !(locked || dragged === event.pointerId)) return;
     yaw = (yaw + event.movementX * 0.003) % (2 * Math.PI);
     pitch = Math.min(1.25, Math.max(-1.25, pitch - event.movementY * 0.003));
 });
-window.addEventListener("blur", () => { held.clear(); releasePointer(); });
-document.addEventListener("visibilitychange", () => { if (document.hidden) held.clear(); });
+window.addEventListener("blur", releaseInput);
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) releaseInput();
+    else resumeFrames();
+});
 window.addEventListener("keydown", (event) => {
-    if (event.code === "Escape" && document.pointerLockElement === canvas) {
-        releasePointer();
+    if (event.code === "Escape") {
+        releaseInput();
         return;
     }
     if (!playing || !buttons.has(event.code) || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -251,49 +364,67 @@ window.addEventListener("keydown", (event) => {
 });
 window.addEventListener("keyup", (event) => { held.delete(event.code); });
 
-function runFrames() {
-    let previous;
-    let debt = 0;
-    function frame(now) {
-        if (report.error) return;
-        try {
-            const elapsed = previous === undefined ? 0 : now - previous;
-            previous = now;
-            if (playing && !document.hidden) {
-                let keys = 0;
-                for (const key of held) keys |= buttons.get(key);
-                debt += Math.min(elapsed, 100);
-                while (playing && debt >= tick) {
-                    debt -= tick;
-                    if (guest.step(keys, yaw)) complete();
-                    movementPending ||= keys !== 0 && report.firstInputMs === null;
-                }
-            } else {
-                debt = 0;
-            }
-            const position = [guest.position_x(), guest.position_z()];
-            if (renderer.draw(...position, yaw, pitch)) {
-                report.frames++;
-                if (movementPending && report.position?.some((value, i) => value !== position[i])) {
-                    const inputNow = performance.now();
-                    report.firstInputMs = inputNow;
-                    report.firstInputLatencyMs = inputNow - firstKeyMs;
-                    movementPending = false;
-                }
-                report.position = position;
-                if (report.documentReadyMs === null) {
-                    report.documentReadyMs = performance.now();
-                    play.hidden = false;
-                    show("Ready to play", "ready");
-                }
-                if (elapsed > 0 && !document.hidden && report.intervals.length < 400) report.intervals.push(elapsed);
-            } else {
-                report.skippedFrames++;
-            }
-            requestAnimationFrame(frame);
-        } catch (error) { fail(error); }
-    }
+function resumeFrames() {
+    previousFrame = undefined;
+    debt = 0;
+    requestFrame();
+}
+
+function requestFrame() {
+    if (framePending || !renderer || document.hidden || report.error !== null) return;
+    framePending = true;
     requestAnimationFrame(frame);
+}
+
+function frame(now) {
+    framePending = false;
+    if (document.hidden || report.error !== null) return;
+    try {
+        if (playing) {
+            const elapsed = previousFrame === undefined ? 0 : now - previousFrame;
+            previousFrame = now;
+            if (elapsed > 0) {
+                if (report.intervals.length < 400) report.intervals.push(elapsed);
+                const timing = report.activeIntervals;
+                timing.count++;
+                timing.longestMs = Math.max(timing.longestMs, elapsed);
+                if (elapsed > timing.budgetMs) timing.overBudget++;
+            }
+            let keys = 0;
+            for (const key of held) keys |= buttons.get(key);
+            debt += Math.min(elapsed, 100);
+            while (playing && debt >= tick) {
+                debt -= tick;
+                if (guest.step(keys, yaw)) complete();
+                movementPending ||= keys !== 0 && report.firstInputMs === null;
+            }
+        }
+        const position = [guest.position_x(), guest.position_z()];
+        if (!renderer.draw(...position, yaw, pitch)) {
+            // The first or final image still needs to reach the surface before we can idle.
+            report.skippedFrames++;
+            requestFrame();
+            return;
+        }
+        report.frames++;
+        if (movementPending && report.position?.some((value, i) => value !== position[i])) {
+            const inputNow = performance.now();
+            report.firstInputMs = inputNow;
+            report.firstInputLatencyMs = inputNow - firstKeyMs;
+            movementPending = false;
+        }
+        report.position = position;
+        if (report.documentReadyMs === null) {
+            report.documentReadyMs = performance.now();
+            play.hidden = false;
+            show("Ready to play", "ready");
+        } else if (report.state === "finishing") {
+            show("Signal reached", "finished");
+            restart.hidden = false;
+            restart.focus();
+        }
+        if (playing) requestFrame();
+    } catch (error) { fail(error); }
 }
 
 try {
@@ -302,5 +433,11 @@ try {
     const payload = await readPackage();
     await openRuntime(payload);
     readFinishes();
-    runFrames();
+    window.addEventListener("storage", event => {
+        if (event.key === storageKey || event.key === null) readFinishes();
+    });
+    window.addEventListener("pageshow", event => {
+        if (event.persisted) readFinishes();
+    });
+    requestFrame();
 } catch (error) { fail(error); }

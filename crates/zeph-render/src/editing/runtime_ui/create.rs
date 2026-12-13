@@ -1,4 +1,4 @@
-use std::{io::ErrorKind, mem};
+use std::{collections::HashSet, io::ErrorKind, mem};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,28 @@ impl AttachmentChange {
 }
 
 impl Project {
+    pub fn next_finish_document(&self, scene: &str) -> Result<AssetId> {
+        unattached_scene(self, scene)?;
+        let assets = self.ui_asset_directory()?;
+        let used: HashSet<_> = self.runtime_ui_asset_ids().collect();
+        for number in 1..=usize::MAX {
+            let suffix = if number == 1 {
+                String::new()
+            } else {
+                format!("-{number}")
+            };
+            let stem = scene.get(..237 - suffix.len()).unwrap_or(scene);
+            let id = AssetId::parse(format!("ui/{stem}-finish-ui{suffix}"))?;
+            if !used.contains(&id)
+                && self.runtime_ui(&id).is_none()
+                && source_conflict(&assets, &id)?.is_none()
+            {
+                return Ok(id);
+            }
+        }
+        anyhow::bail!("No available finish UI document name for {scene}")
+    }
+
     pub fn validate_runtime_ui_creation(&self, scene: &str, document: &AssetId) -> Result<()> {
         self.runtime_ui_creation_target(scene, document).map(drop)
     }
@@ -65,31 +87,53 @@ impl Project {
         document: &AssetId,
     ) -> Result<usize> {
         let index = unattached_scene(self, scene)?;
-        let relative = runtime_ui::runtime_ui_relative_path(document)?;
         ensure!(
             !self.runtime_ui_asset_ids().any(|id| id == document)
                 && self.runtime_ui(document).is_none(),
             "Runtime UI document {document} is already in use"
         );
-        let root = self
-            .cooked_asset_root
-            .as_deref()
-            .context("Open a project directory first")?;
-        let assets = RuntimeAssetDir::open(root)?;
-        ensure!(
-            assets.relative_path(document)?.as_ref()
-                == relative.to_str().context("invalid UI asset path")?,
-            "Runtime UI document {document} has a registered source path"
-        );
-        match assets.require(document) {
-            Ok(_) => anyhow::bail!("Runtime UI document {document} already exists on disk"),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == ErrorKind::NotFound) => {}
-            Err(error) => return Err(error),
+        if let Some(reason) = source_conflict(&self.ui_asset_directory()?, document)? {
+            anyhow::bail!("{reason}");
         }
         Ok(index)
+    }
+
+    fn ui_asset_directory(&self) -> Result<RuntimeAssetDir> {
+        RuntimeAssetDir::open(
+            self.cooked_asset_root
+                .as_deref()
+                .context("Open a project directory first")?,
+        )
+    }
+}
+
+fn source_conflict(assets: &RuntimeAssetDir, document: &AssetId) -> Result<Option<String>> {
+    let relative = runtime_ui::runtime_ui_relative_path(document)?;
+    let path = relative.to_str().context("invalid UI asset path")?;
+    if let Some(owner) = assets.registered_id(path)
+        && owner != document
+    {
+        return Ok(Some(format!(
+            "Runtime UI path {path} is registered to {owner}"
+        )));
+    }
+    if assets.relative_path(document)? != path {
+        return Ok(Some(format!(
+            "Runtime UI document {document} has a registered source path"
+        )));
+    }
+    match assets.require(document) {
+        Ok(_) => Ok(Some(format!(
+            "Runtime UI document {document} already exists on disk"
+        ))),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 

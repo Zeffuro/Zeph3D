@@ -81,6 +81,7 @@ impl Editor {
             next.renderer.continue_gameplay_from(&session.renderer);
             next.allow_scene_actions()?;
             next.paused = session.paused;
+            next.view_focus = std::mem::take(&mut session.view_focus);
             self.install_play_session(next);
             self.status = status;
         } else {
@@ -147,6 +148,7 @@ mod tests {
             ..PreviewSettings::default()
         }))?;
         editor.change_play(Command::StartUiTest)?;
+        editor.use_synthetic_game_input();
 
         let ctx = egui::Context::default();
         let frame = |editor: &mut Editor, focus_outside, events| {
@@ -162,10 +164,9 @@ mod tests {
                         outside.request_focus();
                     }
                     editor.validate_game_input_capture(ui.ctx(), true);
-                    let (_, view) = ui.allocate_exact_size(
-                        egui::vec2(480.0, 300.0),
-                        egui::Sense::click_and_drag(),
-                    );
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(480.0, 300.0), egui::Sense::hover());
+                    let view = editor.viewport_image_response(ui, rect);
                     result = editor
                         .drive_play(ui.ctx())
                         .and_then(|()| editor.game_view_input(ui, &view));

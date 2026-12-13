@@ -108,8 +108,12 @@ impl Exporter {
                 if let Some(root) = project_root {
                     ui.weak(root.display().to_string());
                 }
-                let mut action =
-                    self.show_form(ui, available && !self.is_busy(), presets, nvidia_enabled);
+                let mut action = self.show_form(
+                    ui,
+                    available && !self.is_busy() && !self.checking_package(),
+                    presets,
+                    nvidia_enabled,
+                );
                 if let Some(job) = &self.job {
                     let state = job.inspect();
                     ui.horizontal_wrapped(|ui| {
@@ -145,16 +149,27 @@ impl Exporter {
                         ui.weak(counts(progress.completed_files, progress.staged_bytes));
                     }
                 }
-                self.show_outcome(ui);
-                if let Some(batch_action) = self.show_batch(ui) {
-                    action = Some(batch_action);
+                if self.batch.is_some() {
+                    if let Some(batch_action) = self.show_batch(ui) {
+                        action = Some(batch_action);
+                    }
+                } else {
+                    self.show_outcome(ui);
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 if let Some(package) = &self.package {
                     ui.separator();
-                    ui.strong("Latest package");
+                    let target = package.snapshot.target;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Latest package");
+                        ui.label(if target.is_current() {
+                            Target::host().label()
+                        } else {
+                            target.label()
+                        });
+                    });
                     if let Some(output) = &package.receipt.output {
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("Open package folder").clicked() {
@@ -164,12 +179,20 @@ impl Exporter {
                         });
                     }
                     show_source(ui, &package.snapshot.source, package.snapshot.revision);
-                    show_receipt(ui, &package.receipt);
-                    if package.receipt.evidence.target.local()
-                        && let Some(run_action) = self.show_player(ui)
-                    {
-                        action = Some(run_action);
+                    let already_listed = self.batch.as_ref().is_some_and(|batch| {
+                        batch.outcomes.iter().any(|outcome| {
+                            outcome
+                                .receipt
+                                .as_ref()
+                                .is_some_and(|receipt| receipt.output == package.receipt.output)
+                        })
+                    });
+                    if !already_listed {
+                        show_receipt(ui, &package.receipt);
                     }
+                }
+                if let Some(run_action) = self.show_player(ui) {
+                    action = Some(run_action);
                 }
                 action
             })
@@ -216,6 +239,33 @@ impl Exporter {
         }
         let mut action = None;
         ui.separator();
+        let summary = batch.summary();
+        let heading = if self.is_busy() {
+            "Batch in progress"
+        } else if summary.cancelled > 0 {
+            "Batch cancelled"
+        } else if summary.failed > 0 {
+            "Batch finished with failures"
+        } else {
+            "Batch complete"
+        };
+        let counts = [
+            (summary.succeeded, "succeeded"),
+            (summary.failed, "failed"),
+            (summary.cancelled, "cancelled"),
+            (summary.skipped, "skipped"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+        let status = format!("{heading} ({counts})");
+        if summary.failed > 0 {
+            ui.colored_label(ui.visuals().error_fg_color, status);
+        } else {
+            ui.label(status);
+        }
         ui.heading("Target receipts");
         for outcome in &batch.outcomes {
             ui.push_id(outcome.snapshot.target.label(), |ui| {
@@ -234,50 +284,115 @@ impl Exporter {
                 }
             });
         }
+        for skipped in &batch.skipped {
+            ui.push_id(skipped.target.label(), |ui| {
+                ui.strong(skipped.target.label());
+                ui.label("Skipped after cancellation");
+            });
+        }
         action
     }
 
     fn show_player(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        if let Some(launch) = &self.package_launch {
+            return ui
+                .horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    if launch.request.is_some() {
+                        ui.label("Verifying exported package…");
+                        ui.button("Cancel package check")
+                            .clicked()
+                            .then_some(Action::StopPlayer)
+                    } else {
+                        ui.label("Cancelling package check…");
+                        None
+                    }
+                })
+                .inner;
+        }
         let running = self.player_running();
-        let player = self.player.inspect();
+        let launch_enabled = self.package.as_ref().and_then(|package| {
+            (package.receipt.evidence.target.local() && !running)
+                .then(|| !self.is_busy() || !package.receipt.checked_player)
+        });
+        self.form
+            .show_player_actions(ui, launch_enabled, self.player.inspect())
+    }
+}
+
+impl Form {
+    fn show_player_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        launch_enabled: Option<bool>,
+        player: Option<&player::PlayerInspection>,
+    ) -> Option<Action> {
+        let action = launch_enabled.and_then(|enabled| self.show_launch_controls(ui, enabled));
         if let Some(player) = player {
-            ui.label(match player.state {
-                player::State::Running => "Player running",
-                player::State::Stopping => "Stopping player…",
-                player::State::Exited => "Player exited",
-                player::State::Stopped => "Player stopped",
-                player::State::Failed => "Player failed",
-            })
-            .on_hover_text(player.path.display().to_string());
-            if let Some(error) = &player.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+            show_player_origin(ui, player);
+            if matches!(
+                player.state,
+                player::State::Running | player::State::Stopping
+            ) {
+                return ui
+                    .add_enabled(
+                        player.state == player::State::Running,
+                        egui::Button::new("Stop player"),
+                    )
+                    .clicked()
+                    .then_some(Action::StopPlayer);
             }
         }
-        if running {
-            let can_stop = player.is_some_and(|player| player.state != player::State::Stopping);
-            return ui
-                .add_enabled(can_stop, egui::Button::new("Stop player"))
-                .clicked()
-                .then_some(Action::StopPlayer);
-        }
+        action
+    }
+
+    fn show_launch_controls(&mut self, ui: &mut egui::Ui, can_run: bool) -> Option<Action> {
         ui.horizontal_wrapped(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.form.scene)
+                egui::TextEdit::singleline(&mut self.scene)
                     .hint_text("Scene ID (optional)")
                     .desired_width(150.0),
             );
-            ui.checkbox(&mut self.form.mute, "Mute");
-            ui.button("Run package").clicked().then(|| {
-                let scene = self.form.scene.trim();
-                Action::Launch(LaunchRequest {
-                    scene: (!scene.is_empty()).then(|| scene.to_owned()),
-                    frames: None,
-                    mute: self.form.mute,
-                    ..Default::default()
+            ui.checkbox(&mut self.mute, "Mute");
+            ui.add_enabled(can_run, egui::Button::new("Run package"))
+                .on_disabled_hover_text("Wait for the export job to finish")
+                .clicked()
+                .then(|| {
+                    ui.ctx().request_repaint();
+                    let scene = self.scene.trim();
+                    Action::Launch(LaunchRequest {
+                        scene: (!scene.is_empty()).then(|| scene.to_owned()),
+                        frames: None,
+                        mute: self.mute,
+                        ..Default::default()
+                    })
                 })
-            })
         })
         .inner
+    }
+}
+
+fn show_player_origin(ui: &mut egui::Ui, player: &player::PlayerInspection) {
+    let (kind, path) = match &player.project {
+        Some(project) => ("project", project),
+        None => ("package", &player.path),
+    };
+    let host = Target::host().label();
+    ui.separator();
+    ui.strong(match player.state {
+        player::State::Running => format!("Running {kind} on {host}"),
+        player::State::Stopping => format!("Stopping {kind} on {host}…"),
+        player::State::Exited => format!("{host} {kind} player exited"),
+        player::State::Stopped => format!("{host} {kind} player stopped"),
+        player::State::Failed => format!("{host} {kind} player failed"),
+    });
+    ui.add(
+        egui::Label::new(path.display().to_string())
+            .selectable(true)
+            .wrap(),
+    );
+    if let Some(error) = &player.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
     }
 }
 
@@ -309,7 +424,7 @@ fn show_receipt(ui: &mut egui::Ui, receipt: &Receipt) {
     ui.weak(counts(receipt.files, receipt.bytes));
     match receipt.evidence.validation {
         zeph_pack::Validation::NativePlayerCheck => {
-            ui.label("Standalone player check passed");
+            ui.label("Standalone player check passed at export");
         }
         zeph_pack::Validation::Structural => {
             ui.label("Dependencies and package structure validated");
@@ -375,4 +490,100 @@ fn show_native_runner(ui: &mut egui::Ui, receipt: &Receipt) {
 
 fn counts(files: usize, bytes: u64) -> String {
     format!("{files} files, {bytes} bytes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player_labels(
+        width: f32,
+        launch_enabled: Option<bool>,
+        player: &player::PlayerInspection,
+    ) -> Vec<String> {
+        let output = egui::Context::default().run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 420.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                Form::default().show_player_actions(ui, launch_enabled, Some(player));
+            },
+        );
+        output
+            .shapes
+            .iter()
+            .filter_map(|row| match &row.shape {
+                egui::Shape::Text(text) => {
+                    assert!(text.pos.x + text.galley.size().x <= width + 1.0);
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn previous_player(state: player::State) -> player::PlayerInspection {
+        player::PlayerInspection {
+            path: "exports/previous-local/zeph-player.exe".into(),
+            pid: 1,
+            state,
+            project: None,
+            exit_code: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn player_origin_identifies_the_launch_without_hover() {
+        let host = Target::host().label();
+        let mut player = previous_player(player::State::Running);
+        let manifest = "source/another-project/project.zephproject";
+        for (project, kind, expected) in [
+            (None, "package", player.path.display().to_string()),
+            (
+                Some(PathBuf::from(manifest)),
+                "project",
+                manifest.to_owned(),
+            ),
+        ] {
+            player.project = project;
+            for width in [190.0, 720.0] {
+                assert_eq!(
+                    player_labels(width, None, &player),
+                    [
+                        format!("Running {kind} on {host}"),
+                        expected.clone(),
+                        "Stop player".to_owned()
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn launch_controls_stay_with_the_package_after_another_player_exits() {
+        let mut player = previous_player(player::State::Exited);
+        player.exit_code = Some(0);
+        let labels = player_labels(720.0, Some(true), &player);
+        let index = |name: &str| labels.iter().position(|label| label == name).unwrap();
+        let history = format!("{} package player exited", Target::host().label());
+        assert!(index("Run package") < index(&history));
+        assert!(index(&history) < index(&player.path.display().to_string()));
+        assert!(!labels.iter().any(|label| label == "Stop player"));
+
+        player.state = player::State::Failed;
+        player.exit_code = Some(1);
+        player.error = Some("Previous launch failed".into());
+        let labels = player_labels(190.0, None, &player);
+        assert!(labels.iter().any(|label| label == "Previous launch failed"));
+        assert!(
+            !labels
+                .iter()
+                .any(|label| matches!(label.as_str(), "Run package" | "Stop player"))
+        );
+    }
 }

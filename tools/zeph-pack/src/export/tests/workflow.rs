@@ -1,5 +1,7 @@
 use super::*;
 
+mod resume_validation;
+
 #[test]
 fn export_receipt_resume_matches_inputs_and_checks_every_packaged_file() -> Result<()> {
     let fixture = Fixture::new()?;

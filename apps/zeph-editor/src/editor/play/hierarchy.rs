@@ -1,14 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use zeph_render::{
-    AnimationControllerSample, AnimationInputValue, AnimationMachineSnapshot, LocomotionSnapshot,
+    AnimationControllerSample, AnimationInputValue, AnimationMachineSnapshot, DirectClipSnapshot,
+    LocomotionSnapshot,
 };
 
 use super::{AuthoredObservation, Editor};
 use crate::editor::{
     entities::{EntityEditor, HierarchyAction, HierarchyOptions},
     ui_authoring,
-    workbench_inspector::{inspector_identity, property_row},
+    workbench_inspector::{PropertyState, inspector_identity, inspector_scroll, property_row},
 };
 
 #[cfg(test)]
@@ -124,7 +125,7 @@ impl Editor {
             };
             let scene = &project.scenes[index];
             ui.strong(&scene.title);
-            super::super::workbench_inspector::PropertyState::Authored.show(ui);
+            PropertyState::Authored.show(ui);
             if let Some(entities) = scene.entities() {
                 let action = hierarchy.browser_with_widgets(
                     ui,
@@ -150,7 +151,7 @@ impl Editor {
         let project = self.session.project();
         let scene = &project.scenes[play.scene];
         ui.strong(&scene.title).on_hover_text(&scene.id);
-        super::super::workbench_inspector::PropertyState::Live.show(ui);
+        PropertyState::Live.show(ui);
         let Some(entities) = scene.entities() else {
             ui.weak("This scene has no authored entities.");
             return;
@@ -206,7 +207,27 @@ impl Editor {
         let Some(play) = self.play.session.as_ref() else {
             return;
         };
-        super::super::workbench_inspector::PropertyState::Live.show(ui);
+        PropertyState::Live.show(ui);
+        let selection = self.inspected_hierarchy().selected();
+        let spawned = play.spawned_hierarchy.selected().map(|row| row.entity);
+        let height = ui.available_height();
+        let limit = if spawned.is_some() {
+            height
+        } else {
+            height * 0.6
+        };
+        let show_authored = inspector_scroll(ui, limit)
+            .id_salt(("live-details", play.scene, selection, spawned))
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.live_inspector_details(ui, play))
+            .inner;
+        ui.separator();
+        if show_authored {
+            PropertyState::Authored.show(ui);
+        }
+    }
+
+    fn live_inspector_details(&self, ui: &mut egui::Ui, play: &super::Session) -> bool {
         if let Some(entity) = play.spawned_hierarchy.selected() {
             let instance = format!("Spawned prefab instance #{}", entity.instance);
             inspector_identity(ui, &entity.name, &instance, &entity.source, None, false);
@@ -228,18 +249,10 @@ impl Editor {
             if machine.is_none() {
                 play.renderer
                     .inspect_spawned_direct_clip(entity.entity, |clip| {
-                        property_row(ui, "Current clip", |ui, label| {
-                            let name = clip
-                                .name
-                                .map_or_else(|| format!("Clip {}", clip.index + 1), str::to_owned);
-                            ui.label(format!("{name} ({:.2} s)", clip.seconds))
-                                .labelled_by(label);
-                        });
-                        clip_progress(ui, clip.progress);
+                        direct_clip_rows(ui, "Current clip", "Clip progress", clip, None);
                     });
             }
-            ui.separator();
-            return;
+            return false;
         }
         let scene = &self.session.project().scenes[play.scene];
         let hierarchy = self.inspected_hierarchy();
@@ -257,6 +270,15 @@ impl Editor {
                 false,
             );
             if count == 1 {
+                if let Some([x, y, z]) = play.renderer.runtime_local_translation(&entity.id) {
+                    property_row(ui, "Local position", |ui, label| {
+                        ui.label(format!("{x:.2}, {y:.2}, {z:.2}"))
+                            .labelled_by(label)
+                            .on_hover_text(
+                                "X, Y and Z relative to the parent at the latest simulation step.",
+                            );
+                    });
+                }
                 if let Some(body) = play.renderer.rigid_body_3d_snapshot(&entity.id) {
                     for (title, [x, y, z]) in [
                         ("World position", body.position),
@@ -280,7 +302,7 @@ impl Editor {
                 if let Some(locomotion) = locomotion {
                     locomotion_rows(ui, locomotion);
                 } else {
-                    play.renderer.inspect_animation_machine_with_inputs(
+                    let machine = play.renderer.inspect_animation_machine_with_inputs(
                         &entity.id,
                         |snapshot, inputs| {
                             animation_rows(
@@ -290,6 +312,27 @@ impl Editor {
                             );
                         },
                     );
+                    if machine.is_none() {
+                        play.renderer
+                            .inspect_placed_direct_clips(&entity.id, |clip, blend| {
+                                direct_clip_rows(
+                                    ui,
+                                    "Current clip",
+                                    "Clip progress",
+                                    clip,
+                                    blend.as_ref().map(|(_, weight)| 1.0 - weight),
+                                );
+                                if let Some((clip, weight)) = blend {
+                                    direct_clip_rows(
+                                        ui,
+                                        "Blend clip",
+                                        "Blend clip progress",
+                                        clip,
+                                        Some(weight),
+                                    );
+                                }
+                            });
+                    }
                 }
                 if let Some((state, ticks)) = play.renderer.behavior_machine_status(&entity.id) {
                     property_row(ui, "Gameplay state", |ui, label| {
@@ -301,8 +344,29 @@ impl Editor {
         } else {
             ui.heading(&scene.title);
         }
-        ui.separator();
+        entity.is_some() || scene.id == self.selected
     }
+}
+
+fn direct_clip_rows(
+    ui: &mut egui::Ui,
+    title: &str,
+    progress_title: &str,
+    clip: DirectClipSnapshot<'_>,
+    weight: Option<f32>,
+) {
+    property_row(ui, title, |ui, label| {
+        let text = match clip.name {
+            Some(name) => format!("{name} ({:.2} s)", clip.seconds),
+            None => format!("Clip {} ({:.2} s)", clip.index + 1, clip.seconds),
+        };
+        ui.label(text).labelled_by(label);
+        if let Some(weight) = weight {
+            ui.label(format!("{:.0}%", weight * 100.0))
+                .labelled_by(label);
+        }
+    });
+    clip_progress(ui, progress_title, clip.progress);
 }
 
 fn locomotion_rows(ui: &mut egui::Ui, snapshot: LocomotionSnapshot<'_>) {
@@ -337,7 +401,7 @@ fn animation_rows<'a>(
         ui.label(format!("{} ({:.2} s)", snapshot.state, snapshot.seconds))
             .labelled_by(label);
     });
-    clip_progress(ui, snapshot.clip_progress);
+    clip_progress(ui, "Clip progress", snapshot.clip_progress);
     if let Some(previous) = snapshot.previous {
         property_row(ui, "Active transition", |ui, label| {
             ui.label(format!(
@@ -367,8 +431,8 @@ fn animation_rows<'a>(
     }
 }
 
-fn clip_progress(ui: &mut egui::Ui, progress: f32) {
-    property_row(ui, "Clip progress", |ui, label| {
+fn clip_progress(ui: &mut egui::Ui, title: &str, progress: f32) {
+    property_row(ui, title, |ui, label| {
         ui.label(format!("{:.0}%", progress * 100.0))
             .labelled_by(label);
     });

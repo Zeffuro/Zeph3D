@@ -729,9 +729,7 @@ fn identity(
                 delete.on_hover_text(
                     "Also removes the entity's Character Controller. Undo restores both.",
                 )
-            } else if character
-                .is_some_and(|config| config.camera_pivot.as_deref() == Some(active.id.as_str()))
-            {
+            } else if character.is_some_and(|config| config.is_camera_pivot(&active.id)) {
                 delete.on_hover_text(
                     "Keeps the current camera framing. Undo restores the pivot and its link.",
                 )

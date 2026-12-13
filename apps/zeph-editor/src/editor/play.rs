@@ -91,7 +91,7 @@ pub(super) struct Session {
     clock: Option<Instant>,
     remainder: u128,
     ui_test: Option<PreviewSettings>,
-    focus_test_view: bool,
+    view_focus: view_input::ViewFocus,
     instance: u64,
     position_dialog: Option<positions::PositionDialog>,
     pub(super) input: Option<super::input::RuntimeInput>,
@@ -170,7 +170,7 @@ impl Session {
             clock: None,
             remainder: 0,
             ui_test,
-            focus_test_view: false,
+            view_focus: view_input::ViewFocus::Preserve,
             instance: NEXT_PLAY_SESSION.fetch_add(1, Ordering::Relaxed),
             position_dialog: None,
             recording: None,
@@ -309,7 +309,11 @@ impl Editor {
                 None
             };
             let mut session = Session::new(project, scene, ui_test)?;
-            session.focus_test_view = ui_test.is_some();
+            session.view_focus = if ui_test.is_some() {
+                view_input::ViewFocus::Request
+            } else {
+                view_input::ViewFocus::Release
+            };
             if matches!(command, Command::StartRecording) {
                 ensure!(
                     session.input.is_some(),

@@ -128,11 +128,7 @@ impl Editor {
                 .apply_entity_translations(&changes.scene, &translations)?,
             "The selected positions did not change"
         );
-        let completed = self.play.session.take();
-        self.return_to_editing(false);
-        if let Some(session) = completed {
-            self.finish_recording(session);
-        }
+        self.stop_play(false)?;
         self.restart_preview = Some(PreviewRestart::PreserveTick);
         self.refresh_entities(None);
         self.recipe_packages.clear_preview();
@@ -146,7 +142,13 @@ impl Editor {
 
     pub(in crate::editor) fn open_play_position_dialog(&mut self) -> Result<()> {
         let changes = self.inspect_play_positions()?;
-        let selection: HashSet<_> = self.entities.selected_ids().collect();
+        let hierarchy = self
+            .play
+            .authored_observation
+            .as_ref()
+            .filter(|view| view.visible)
+            .map_or(&self.entities, |view| &view.hierarchy);
+        let selection: HashSet<_> = hierarchy.selected_ids().collect();
         let selected = changes
             .positions
             .iter()

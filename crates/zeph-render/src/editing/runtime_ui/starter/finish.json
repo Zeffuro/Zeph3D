@@ -9,7 +9,7 @@
   },
   "nodes": [
     {
-      "id": 1, "layer": "hud", "kind": {"type": "panel"}, "style": "container",
+      "id": 1, "layer": "hud", "kind": {"type": "panel"},
       "layout": {"size": [410, 48], "offset": [20, 20], "padding": [14, 8, 14, 8], "clip": true}
     },
     {

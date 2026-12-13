@@ -13,6 +13,7 @@ mod icons;
 mod pointer;
 pub(in crate::editor) use pointer::DraggedEntity;
 mod row;
+mod scroll;
 mod spawned;
 mod state;
 #[cfg(test)]
@@ -24,8 +25,9 @@ pub(super) use pointer::RowDrag;
 use row::RowFrame;
 pub(in crate::editor) use row::{
     hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, hierarchy_row_menu,
-    hierarchy_scroll_offset, selectable_hierarchy_row,
+    selectable_hierarchy_row,
 };
+pub(in crate::editor) use scroll::hierarchy_scroll;
 pub(in crate::editor) use spawned::SpawnedHierarchy;
 use toolbar::{ToolbarContext, ToolbarResult};
 
@@ -456,30 +458,31 @@ impl EntityEditor {
         // Keep the scrollbar hit area clear of the row controls.
         ui.spacing_mut().scroll.floating = false;
         let scroll_id = egui::IdSalt::new(("entity-tree", scene_id));
-        let view_height = ui
-            .available_rect_before_wrap()
-            .intersect(ui.clip_rect())
-            .height()
-            .max(0.0);
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(scroll_id)
-            .min_scrolled_height(0.0)
-            .max_height(view_height)
-            .animated(false);
-        if let Some(position) = reveal {
-            let offset = hierarchy_scroll_offset(
-                ui,
-                scroll_id,
-                row_height,
-                view_height,
-                layout.len(),
-                position,
-                filter_changed,
-            );
-            scroll = scroll.vertical_scroll_offset(offset);
-        } else if filter_changed {
-            scroll = scroll.vertical_scroll_offset(0.0);
-        }
+        let selected = widgets
+            .as_ref()
+            .and_then(|widgets| widgets.scroll_selection())
+            .map(|(key, index)| (key, layout.position(HierarchyRow::Widget(index))))
+            .or_else(|| {
+                let spawned = spawned.as_ref()?;
+                let index = spawned.active_index()?;
+                let key = ui.make_persistent_id(("spawned", spawned.selected()?.entity));
+                Some((key, layout.position(HierarchyRow::Spawned(index))))
+            })
+            .or_else(|| {
+                let id = self.selected()?;
+                Some((
+                    ui.make_persistent_id(("entity", id)),
+                    self.tree.row_index(id)?,
+                ))
+            });
+        let scroll = hierarchy_scroll(
+            ui,
+            scroll_id,
+            layout.len(),
+            selected,
+            reveal,
+            filter_changed,
+        );
         let character_colliders: HashMap<_, _> = scene
             .character
             .iter()

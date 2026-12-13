@@ -2,7 +2,7 @@ use std::{collections::VecDeque, mem};
 
 use eframe::egui::{self, Key, Modifiers};
 
-use super::{CHAR_LIMIT, HISTORY, catalog::SUGGESTION_LIMIT};
+use super::{CHAR_LIMIT, HISTORY, RunButton, catalog::SUGGESTION_LIMIT};
 use crate::editor::profiler::push_bounded;
 
 #[derive(Default)]
@@ -55,6 +55,7 @@ impl Prompt {
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
+        run_button: RunButton,
         suggest: impl Fn(&str) -> Vec<String>,
     ) -> Option<String> {
         let id = ui.make_persistent_id("editor-command-input");
@@ -62,22 +63,36 @@ impl Prompt {
         if focused {
             self.handle_keys(ui, id, &suggest);
         }
-        let width = (ui.available_width() - 42.0 - ui.spacing().item_spacing.x).max(0.0);
+        let inline_run = matches!(run_button, RunButton::Inline);
+        let width = if inline_run {
+            (ui.available_width() - 42.0 - ui.spacing().item_spacing.x).max(0.0)
+        } else {
+            ui.available_width()
+        };
         let output = egui::TextEdit::singleline(&mut self.input)
             .id(id)
             .desired_width(width)
-            .hint_text("Type help for commands")
+            .hint_text(if inline_run {
+                "Type help for commands"
+            } else {
+                "help"
+            })
             .font(egui::TextStyle::Monospace)
             .char_limit(CHAR_LIMIT)
             .show(ui);
+        ui.ctx()
+            .accesskit_node_builder(output.response.id, |node| node.set_label("Console command"));
         if output.response.changed() {
             self.suggestions_hidden = false;
         }
         let enter = output.response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-        let run = ui
-            .add_enabled(!self.input.trim().is_empty(), egui::Button::new("Run"))
-            .on_hover_text("Tab completes. Enter runs a command. Up and Down recall commands.")
-            .clicked();
+        let run = match run_button {
+            RunButton::Inline => ui
+                .add_enabled(!self.input.trim().is_empty(), egui::Button::new("Run"))
+                .on_hover_text("Tab completes. Enter runs a command. Up and Down recall commands.")
+                .clicked(),
+            RunButton::Menu { clicked } => clicked,
+        };
         if enter || run {
             output.response.request_focus();
             return self.submit();
@@ -229,7 +244,7 @@ mod tests {
                             let id = ui.make_persistent_id("editor-command-input");
                             ui.memory_mut(|memory| memory.request_focus(id));
                         }
-                        submitted = prompt.show(ui, |input| {
+                        submitted = prompt.show(ui, RunButton::Inline, |input| {
                             ["save", "scene", "select"]
                                 .into_iter()
                                 .filter(|choice| !input.is_empty() && choice.starts_with(input))

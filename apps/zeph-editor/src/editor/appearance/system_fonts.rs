@@ -86,9 +86,12 @@ impl Picker {
             }
         };
         let search = &mut self.search;
-        ui.add(
+        let filter = ui.add(
             egui::TextEdit::singleline(search).hint_text("Filter installed families and styles"),
         );
+        ui.ctx().accesskit_node_builder(filter.id, |node| {
+            node.set_label("Filter installed fonts");
+        });
         let search = search.trim().to_lowercase();
         let filtered: Vec<_> = faces
             .iter()
@@ -145,6 +148,31 @@ fn supported(path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_font_filter_keeps_its_accessible_name_with_text() {
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let mut picker = Picker {
+            catalog: Some(Ok(Vec::new())),
+            ..Default::default()
+        };
+        for search in ["", "georgia"] {
+            picker.search = search.into();
+            let output = context.run_ui(Default::default(), |ui| {
+                picker.show(ui, None, &[]);
+            });
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let filter = tree
+                .nodes
+                .iter()
+                .map(|(_, node)| node)
+                .find(|node| node.role() == egui::accesskit::Role::TextInput)
+                .expect("installed font filter");
+            assert_eq!(filter.label(), Some("Filter installed fonts"));
+            assert_eq!(filter.value(), Some(search));
+        }
+    }
 
     #[test]
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

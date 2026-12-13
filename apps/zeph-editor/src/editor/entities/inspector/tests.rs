@@ -14,6 +14,7 @@ use zeph_render::{
 use crate::editor::{Editor, scene_entities};
 
 mod pointer_area;
+mod trigger_event_labels;
 
 const SCENE: &str = "workshop";
 const MANIFEST: &[u8] = br#"{
@@ -351,7 +352,10 @@ fn property_search_reveals_gameplay_camera_controls() -> anyhow::Result<()> {
     }"#;
     for (query, label) in [
         ("camera pivot", "Camera pivot"),
-        ("eye height offset", "Eye height offset"),
+        ("eye height offset", "Target height offset"),
+        ("target height offset", "Target height offset"),
+        ("pivot right offset", "Pivot right offset"),
+        ("pivot forward offset", "Pivot forward offset"),
         ("look sensitivity", "Look sensitivity"),
         ("capture pointer", "Capture pointer"),
         ("minimum pitch", "Minimum pitch (rad)"),

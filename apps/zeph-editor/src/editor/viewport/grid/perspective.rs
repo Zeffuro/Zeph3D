@@ -2,7 +2,7 @@ use eframe::egui::{Color32, Mesh, Pos2, Rect, pos2};
 use glam::{DMat4, DVec2, DVec3, DVec4, Mat4};
 use zeph_render::{EditorCamera, ViewportProjection};
 
-use super::{GridScale, Plane, clip_planes, line_color};
+use super::{GridMask, GridScale, Plane, clip_planes, line_color};
 
 #[cfg(test)]
 mod tests;
@@ -19,11 +19,12 @@ pub(super) fn mesh(
     camera: EditorCamera,
     scale: GridScale,
     rect: Rect,
+    mask: &mut GridMask,
 ) -> Mesh {
     let mut mesh = Mesh::default();
     let viewport = DVec2::new(f64::from(rect.width()), -f64::from(rect.height())) * 0.5;
     for_lines(view, camera, scale, |line| {
-        line.paint(viewport, rect.center(), &mut mesh);
+        line.paint(viewport, rect.center(), &mut mesh, mask);
     });
     mesh
 }
@@ -151,7 +152,7 @@ struct Line {
 }
 
 impl Line {
-    fn paint(self, viewport: DVec2, center: Pos2, mesh: &mut Mesh) {
+    fn paint(self, viewport: DVec2, center: Pos2, mesh: &mut Mesh, mask: &mut GridMask) {
         let raster = |p: DVec4| (p.truncate().truncate() * viewport).extend(p.w);
         let points = self.segment.map(|p| raster(p).truncate() / p.w);
         let pixels = points.map(|p| center + pos2(p.x as f32, p.y as f32).to_vec2());
@@ -220,25 +221,51 @@ impl Line {
             return;
         }
         let normal = delta.normalized().rot90();
-        let mut previous = None;
-        for (t, color) in stops {
-            if previous == Some(t) {
-                continue;
-            }
-            let point = pixels[0] + delta * t as f32;
-            let row = mesh.vertices.len() as u32;
-            mesh.colored_vertex(point - normal, Color32::TRANSPARENT);
-            mesh.colored_vertex(point, color);
-            mesh.colored_vertex(point + normal, Color32::TRANSPARENT);
-            if previous.is_some() {
-                for i in [row, row + 1] {
-                    mesh.add_triangle(i - 3, i - 2, i);
-                    mesh.add_triangle(i, i - 2, i + 1);
+        for range in mask.visible(pixels) {
+            let mut previous = None;
+            for (t, color) in clipped_stops(&stops, range) {
+                if previous == Some(t) {
+                    continue;
                 }
+                let point = pixels[0] + delta * t as f32;
+                let row = mesh.vertices.len() as u32;
+                mesh.colored_vertex(point - normal, Color32::TRANSPARENT);
+                mesh.colored_vertex(point, color);
+                mesh.colored_vertex(point + normal, Color32::TRANSPARENT);
+                if previous.is_some() {
+                    for i in [row, row + 1] {
+                        mesh.add_triangle(i - 3, i - 2, i);
+                        mesh.add_triangle(i, i - 2, i + 1);
+                    }
+                }
+                previous = Some(t);
             }
-            previous = Some(t);
         }
     }
+}
+
+fn clipped_stops(
+    stops: &[(f64, Color32)],
+    [lo, hi]: [f64; 2],
+) -> impl Iterator<Item = (f64, Color32)> + '_ {
+    // Cutting a strip must preserve the original fade on both sides of the gap.
+    let sample = |t| {
+        let index = stops.partition_point(|(p, _)| *p < t);
+        let (end, b) = stops[index];
+        if end == t {
+            return (t, b);
+        }
+        let (start, a) = stops[index - 1];
+        (t, a.lerp_to_gamma(b, ((t - start) / (end - start)) as f32))
+    };
+    std::iter::once(sample(lo))
+        .chain(
+            stops
+                .iter()
+                .copied()
+                .filter(move |(t, _)| lo < *t && *t < hi),
+        )
+        .chain([sample(hi)])
 }
 
 fn position([start, end]: [f64; 2], value: f64) -> f64 {

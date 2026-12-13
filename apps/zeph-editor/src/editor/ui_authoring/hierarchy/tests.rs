@@ -14,8 +14,12 @@ use crate::editor::{
 use super::*;
 
 mod canvas_reveal;
+mod canvas_toolbar;
 mod compact_actions;
+mod compact_widget_rows;
+mod component_search;
 mod scene_identity;
+mod scene_return;
 
 #[test]
 fn widget_search_buffer_preserves_unicode_and_decimal_substrings() {

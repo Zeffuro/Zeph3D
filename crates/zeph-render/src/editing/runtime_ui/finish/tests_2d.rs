@@ -88,6 +88,7 @@ fn finish_marker_2d_is_atomic_and_completes_again_after_restart() -> Result<()> 
         install_font(temp.path())?;
         let effects = session.execute_for_scene(command("marker")?, "main")?;
         assert!(effects.runtime_ui && effects.entities);
+        assert_status_panel(session.project().runtime_ui(&document).unwrap())?;
         let after = session.manifest_json()?;
         let revision = session.revision();
         assert!(session.execute(command("marker")?).is_err());
@@ -132,6 +133,7 @@ fn finish_marker_2d_is_atomic_and_completes_again_after_restart() -> Result<()> 
             GameplayValue::Toggle(false)
         );
         let ui = project.runtime_ui(&document).unwrap();
+        assert_status_panel(ui)?;
         assert_eq!(ui.startup_layer, Layer::Hud);
         assert!(ui.nodes.iter().any(|node| matches!(
             &node.kind,

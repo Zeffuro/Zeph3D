@@ -349,6 +349,9 @@ impl Editor {
         self.particle_preview = None;
         self.terrain_tools.leave_scene();
         let changed_scene = self.selected != id;
+        if changed_scene {
+            self.remember_scene_ui();
+        }
         self.selected = id;
         #[cfg(target_os = "linux")]
         if changed_scene {
@@ -358,7 +361,7 @@ impl Editor {
         self.reload_inspector();
         self.refresh_entities(None);
         if changed_scene {
-            self.use_scene_ui_startup_in_preview();
+            self.restore_scene_ui();
         }
         self.invalidate_ui_authoring();
         self.preview_ready = false;
@@ -512,6 +515,9 @@ impl Editor {
         let revision = self.session.revision();
         let effects = self.session.execute_for_scene(command, &self.selected)?;
         if self.session.revision() != revision {
+            if self.session.revision() < revision {
+                self.cancel_timed_recovery();
+            }
             self.clear_recipe_preview();
             self.recipe_packages.clear_preview();
         }
@@ -914,7 +920,7 @@ impl Editor {
                 ui.weak("Paused");
             }
         }
-        if viewport_focused || self.navigation.focused(ui.ctx()) {
+        if viewport_focused || (!self.play.active() && self.navigation.focused(ui.ctx())) {
             ui.colored_label(theme::accent(ui), "Focused viewport");
         }
         self.error.as_deref().is_some_and(|error| {
@@ -930,15 +936,11 @@ impl Editor {
             return None;
         }
         self.scene_browser.sync(&self.session);
-        if let Some(index) = self.scene_browser.index(&self.selected) {
-            let scene = &self.session.project().scenes[index];
-            ui.add(egui::Label::new(RichText::new(&scene.title).strong()).truncate())
-                .on_hover_ui(|ui| {
-                    ui.strong(&scene.title);
-                    ui.weak(&scene.id);
-                });
-        }
         let reveal_ui_page = self.take_ui_page_reveal();
+        let title = self
+            .scene_browser
+            .index(&self.selected)
+            .map(|index| self.session.project().scenes[index].title.as_str());
         if let Some(scene) = scene_entities(&self.session, &self.selected) {
             let availability = PresetAvailability::for_editor(self, self.assets.textures());
             let widgets = ui_authoring::authored_hierarchy_widgets(
@@ -949,6 +951,16 @@ impl Editor {
                 self.hierarchy_ui_page(),
                 self.entities.selected().is_some(),
             );
+            let heading_action = title
+                .and_then(|title| {
+                    ui_authoring::scene_hierarchy_heading(
+                        ui,
+                        title,
+                        &self.selected,
+                        widgets.as_ref(),
+                    )
+                })
+                .map(HierarchyAction::Widget);
             let create_ui_document = widgets.is_none()
                 && self.scene_navigation_enabled()
                 && self.runtime_ui_creation_unavailable().is_none();
@@ -972,6 +984,7 @@ impl Editor {
                     ..Default::default()
                 },
             );
+            let action = heading_action.or(action);
             if matches!(
                 &action,
                 Some(
@@ -1042,6 +1055,9 @@ impl Editor {
                 self.error = Some(format!("{error:#}"));
             }
         } else {
+            if let Some(title) = title {
+                let _ = ui_authoring::scene_hierarchy_heading(ui, title, &self.selected, None);
+            }
             if ui.button("Scene Settings").clicked() {
                 return Some(layout::Panel::SceneSettings);
             }
@@ -1070,16 +1086,12 @@ impl Editor {
     }
 
     fn diagnostics(&mut self, ui: &mut egui::Ui) -> Option<profiler::LogTarget> {
-        if let Some(preview) = &self.preview
-            && self.preview_ready
-            && self.preview_spatial_aa() != preview.anti_aliasing()
-        {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "MSAA 4× unavailable on this device",
-            );
-        }
-        self.show_interactive_console(ui)
+        let fallback = self.preview_ready
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| self.preview_spatial_aa() != preview.anti_aliasing());
+        self.show_interactive_console(ui, fallback)
     }
 
     fn note_console_status(&mut self) {
@@ -1115,9 +1127,12 @@ impl Editor {
             self.select_play_entity(Some(&location.entity), false)?;
             self.status = format!("Selected {}", location.entity);
             return Ok(());
-        } else if self.selected != location.scene {
+        }
+        self.ui_authoring.ensure_widget_input_finished()?;
+        if self.selected != location.scene {
             self.select(location.scene);
         }
+        self.select_ui_widget(None)?;
         anyhow::ensure!(
             self.entities.select_entity(
                 &self.selected,

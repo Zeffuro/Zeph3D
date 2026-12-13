@@ -6,10 +6,13 @@ use zeph_render::{
     EntityScene, EntityVisual, LocomotionSettings, MovementBasis, Project, editing::EditCommand,
 };
 
-use super::{character_controller_unavailable, default_character, locomotion, number};
+use super::{character_controller_unavailable, controller, default_character, locomotion, number};
 use crate::editor::{
-    Editor, entities::Preset, physics_colliders::edit_layer_selection, scene_entities,
-    workbench_inspector::property_row,
+    Editor,
+    entities::Preset,
+    physics_colliders::edit_layer_selection,
+    scene_entities,
+    workbench_inspector::{PropertyAction, PropertyRowOptions, property_row, property_row_with},
 };
 
 pub(in crate::editor) const FIRST_PERSON_RIG: &str = "add_first_person_rig";
@@ -26,12 +29,7 @@ pub(super) fn perspective_label(perspective: CameraPerspective) -> &'static str 
     }
 }
 
-pub(super) fn pivot_picker(
-    ui: &mut egui::Ui,
-    scene: &EntityScene,
-    actor: &str,
-    pivot: &mut Option<String>,
-) {
+fn pivot_picker(ui: &mut egui::Ui, scene: &EntityScene, actor: &str, pivot: &mut Option<String>) {
     let pivots = || {
         scene
             .entities
@@ -53,12 +51,12 @@ pub(super) fn pivot_picker(
             .response
             .labelled_by(label)
             .on_hover_text(
-                "The child entity's translation positions the camera relative to the character.",
+                "The height, right and forward offsets add to the selected pivot's position.",
             );
     });
 }
 
-pub(super) fn first_person_body_picker(
+fn first_person_body_picker(
     ui: &mut egui::Ui,
     scene: &EntityScene,
     actor: &str,
@@ -314,29 +312,96 @@ impl Editor {
 
 pub(super) fn camera_fields(
     ui: &mut egui::Ui,
-    camera: &mut CameraRigConfig,
+    scene: &EntityScene,
     project: &Project,
-    layer_mask: &mut Option<Vec<AssetId>>,
+    character: &mut CharacterSettings,
 ) {
+    let perspective = &mut character.camera.look.perspective;
     property_row(ui, "Perspective", |ui, label| {
         egui::ComboBox::from_id_salt("character-camera-perspective")
-            .selected_text(perspective_label(camera.look.perspective))
+            .selected_text(perspective_label(*perspective))
             .show_ui(ui, |ui| {
-                for perspective in [
+                for mode in [
                     CameraPerspective::FirstPerson,
                     CameraPerspective::ThirdPerson,
                 ] {
-                    ui.selectable_value(
-                        &mut camera.look.perspective,
-                        perspective,
-                        perspective_label(perspective),
-                    );
+                    ui.selectable_value(perspective, mode, perspective_label(mode));
                 }
             })
             .response
             .labelled_by(label);
     });
-    number(ui, "Eye height offset", &mut camera.target_height);
+    let perspective = *perspective;
+    let (mut camera, pivot) = character.authored_camera(perspective);
+    let mut pivot = pivot.map(str::to_owned);
+    ui.push_id(perspective_label(perspective), |ui| {
+        pivot_picker(ui, scene, &character.actor, &mut pivot);
+        let height_label = match perspective {
+            CameraPerspective::FirstPerson => "Eye height offset",
+            CameraPerspective::ThirdPerson => "Target height offset",
+        };
+        number(ui, height_label, &mut camera.target_height);
+        let [right, forward] = &mut camera.look.pivot_offset;
+        pivot_offset(
+            ui, "Pivot right offset", right,
+            "Positive values move right with the camera. Third person adds the shoulder offset separately.",
+        );
+        pivot_offset(
+            ui, "Pivot forward offset", forward,
+            "Positive values move forward with the camera, along -Z at zero yaw. Negative values move back.",
+        );
+        camera_look_fields(ui, &mut camera);
+        match perspective {
+            CameraPerspective::FirstPerson => {
+                first_person_body_picker(
+                    ui,
+                    scene,
+                    &character.actor,
+                    &mut character.first_person_body,
+                );
+            }
+            CameraPerspective::ThirdPerson => {
+                third_person_camera_fields(
+                    ui,
+                    &mut camera,
+                    project,
+                    &mut character.collision.camera,
+                );
+            }
+        }
+    });
+    if (camera, pivot.as_deref()) != character.authored_camera(perspective) {
+        character.set_authored_camera(camera, pivot);
+    }
+}
+
+fn pivot_offset(ui: &mut egui::Ui, title: &str, value: &mut f32, help: &str) {
+    let options = PropertyRowOptions {
+        help: Some(help),
+        min_value_width: 80.0,
+        action: Some(PropertyAction {
+            label: "Reset",
+            enabled: *value != 0.0,
+            help: "Set this offset to zero for the current perspective.",
+        }),
+        ..Default::default()
+    };
+    let (edit, reset) = property_row_with(ui, title, options, |ui, label| {
+        let (response, edit) =
+            controller::number_edit(ui, label.id, *value, f32::MIN..=f32::MAX, 0.01, help);
+        if response.gained_focus() && !ui.clip_rect().contains_rect(response.rect) {
+            response.scroll_to_me(None);
+        }
+        edit
+    });
+    if reset {
+        *value = 0.0;
+    } else if let Some(edit) = edit {
+        *value = edit;
+    }
+}
+
+fn camera_look_fields(ui: &mut egui::Ui, camera: &mut CameraRigConfig) {
     number(ui, "Look sensitivity", &mut camera.look.sensitivity);
     number(ui, "Minimum pitch (rad)", &mut camera.look.pitch_limits[0]);
     number(ui, "Maximum pitch (rad)", &mut camera.look.pitch_limits[1]);
@@ -345,9 +410,14 @@ pub(super) fn camera_fields(
     camera_checkbox(ui, "Capture pointer", &mut camera.look.capture_on_drag).on_hover_text(
         "Confine the gameplay pointer while you right-drag to look. Escape releases it.",
     );
-    if camera.look.perspective == CameraPerspective::FirstPerson {
-        return;
-    }
+}
+
+fn third_person_camera_fields(
+    ui: &mut egui::Ui,
+    camera: &mut CameraRigConfig,
+    project: &Project,
+    layer_mask: &mut Option<Vec<AssetId>>,
+) {
     number(ui, "Distance", &mut camera.distance);
     number(ui, "Shoulder offset", &mut camera.look.shoulder_offset);
     number(ui, "Follow damping", &mut camera.look.follow_damping);

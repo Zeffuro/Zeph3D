@@ -54,8 +54,7 @@ impl Target {
         }
     }
 
-    #[cfg(test)]
-    fn host() -> Self {
+    pub(super) fn host() -> Self {
         match std::env::consts::OS {
             "windows" => Self::Windows,
             "linux" => Self::Linux,

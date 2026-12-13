@@ -13,11 +13,13 @@ use super::{
     panel::WidgetCreation, scene_startup_page,
 };
 use crate::editor::entities::{
-    hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, hierarchy_scroll_offset,
+    hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, hierarchy_scroll,
     selectable_hierarchy_row,
 };
 use crate::editor::theme;
+use crate::editor::workbench_inspector::inspector_button_width;
 
+mod captions;
 mod document;
 pub(super) use document::{DocumentFocus, FocusRow};
 mod icons;
@@ -28,6 +30,54 @@ mod tests;
 pub(in crate::editor) enum HierarchyReveal {
     Unfiltered,
     Selection,
+}
+
+pub(in crate::editor) fn scene_hierarchy_heading(
+    ui: &mut egui::Ui,
+    title: &str,
+    scene_id: &str,
+    widgets: Option<&Widgets<'_>>,
+) -> Option<PanelAction> {
+    let caption = |ui: &mut egui::Ui| {
+        ui.add(
+            egui::Label::new(egui::RichText::new(title).strong())
+                .halign(egui::Align::Min)
+                .truncate(),
+        )
+        .on_hover_ui(|ui| {
+            ui.strong(title);
+            ui.weak(scene_id);
+        });
+    };
+    let width = ui.available_width();
+    let action = widgets.and_then(Widgets::document_action);
+    if let Some(action) = action
+        && width < inspector_button_width(ui, "Show UI Document")
+    {
+        let height = ui.text_style_height(&egui::TextStyle::Body);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width.max(0.0), height),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let button = ui
+                    .small_button("UI")
+                    .on_hover_text("Show attached UI document");
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        ui.is_enabled(),
+                        "Show attached UI document",
+                    )
+                });
+                caption(ui);
+                button.clicked().then_some(action)
+            },
+        )
+        .inner
+    } else {
+        caption(ui);
+        None
+    }
 }
 
 pub(super) fn show(
@@ -249,6 +299,9 @@ impl<'a> Widgets<'a> {
         let filter = filter.trim().to_lowercase();
         self.filtered = !filter.is_empty();
         let mut search = document::SearchBuffer::default();
+        if self.filtered {
+            search.find_component_roots(&self.creation, &filter);
+        }
         if self.document_tree.is_some() {
             self.rebuild_document(ui, &filter, &mut search);
         } else {
@@ -257,7 +310,11 @@ impl<'a> Widgets<'a> {
                 &self.children,
                 self.layer,
                 0,
-                &filter,
+                if self.filtered {
+                    WidgetFilter::Matches(&filter)
+                } else {
+                    WidgetFilter::Unfiltered
+                },
                 &|node| collapsed(ui, RowKind::Widget(node).id(self.disclosure), false),
                 &mut search,
             );
@@ -275,6 +332,25 @@ impl<'a> Widgets<'a> {
 
     pub fn active_index(&self) -> Option<usize> {
         self.active
+    }
+
+    pub fn scroll_selection(&self) -> Option<(egui::Id, usize)> {
+        let index = self.active?;
+        let kind = self.rows[index].kind;
+        if let Some(widget) = self.selected {
+            if kind.widget() != Some(widget) {
+                return None;
+            }
+        } else if let Some(tree) = &self.document_tree {
+            let selected = match tree.focus {
+                Some(focus) => focus.matches(kind),
+                None => matches!(kind, RowKind::Page(page) if Some(page) == tree.active_page),
+            };
+            if !selected {
+                return None;
+            }
+        }
+        Some((kind.id(self.disclosure), index))
     }
 
     fn find_active(&self) -> Option<usize> {
@@ -449,27 +525,14 @@ impl<'a> Widgets<'a> {
         }
         let height = hierarchy_row_height(ui);
         let scroll_id = egui::IdSalt::new("demo-ui-tree");
-        let view_height = ui
-            .available_rect_before_wrap()
-            .intersect(ui.clip_rect())
-            .height();
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(scroll_id)
-            .min_scrolled_height(0.0)
-            .max_height(view_height.max(0.0));
-        if let Some(position) = reveal.and(self.active_index()) {
-            scroll = scroll
-                .animated(false)
-                .vertical_scroll_offset(hierarchy_scroll_offset(
-                    ui,
-                    scroll_id,
-                    height,
-                    view_height,
-                    self.len(),
-                    position,
-                    false,
-                ));
-        }
+        let scroll = hierarchy_scroll(
+            ui,
+            scroll_id,
+            self.len(),
+            self.scroll_selection(),
+            reveal.and(self.active_index()),
+            false,
+        );
         scroll
             .show_rows(ui, height, self.len(), |ui, visible| {
                 let mut action = None;
@@ -514,18 +577,36 @@ impl<'a> Widgets<'a> {
             .push_id(disclosure, |ui| {
                 ui.horizontal(|ui| {
                     let height = hierarchy_row_height(ui);
-                    hierarchy_indent(ui, row.depth, 0.0);
                     let collapsed = self.is_collapsed(ui, row.kind);
                     let branches = self.has_children(row.kind) && !self.filtered;
-                    let toggle = hierarchy_disclosure(ui, height, branches.then_some(collapsed));
+                    let compact_leaf = !branches
+                        && ui
+                            .available_rect_before_wrap()
+                            .intersect(ui.clip_rect())
+                            .width()
+                            < 86.0;
+                    let toggle = if compact_leaf {
+                        if row.depth > 0 {
+                            ui.add_space(4.0 + row.depth.min(6) as f32);
+                        }
+                        false
+                    } else {
+                        hierarchy_indent(ui, row.depth, 0.0);
+                        hierarchy_disclosure(ui, height, branches.then_some(collapsed))
+                    };
                     let response = selectable_hierarchy_row(
                         ui,
                         height,
                         label,
-                        None,
+                        |ui, galley| {
+                            captions::compact(ui, &self.children[&node.parent], node, galley)
+                        },
                         selected,
                         egui::Sense::click_and_drag(),
                         |ui, center| {
+                            if compact_leaf && row.depth > 0 {
+                                icons::branch_guide(ui, center);
+                            }
                             icons::paint(ui, center, node);
                             if linked.is_some() || source.is_some() {
                                 icons::component_badge(ui, center, linked.is_some());
@@ -651,12 +732,20 @@ fn collapsed(ui: &egui::Ui, key: egui::Id, default: bool) -> bool {
     ui.data(|data| data.get_temp(key)).unwrap_or(default)
 }
 
+#[derive(Clone, Copy)]
+enum WidgetFilter<'a> {
+    Unfiltered,
+    Matches(&'a str),
+    MatchingPage,
+    ComponentBranch,
+}
+
 fn append_page<'a>(
     rows: &mut Vec<TreeRow<'a>>,
     children: &BTreeMap<Option<WidgetId>, Vec<&'a Node>>,
     page: Layer,
     depth: usize,
-    filter: &str,
+    filter: WidgetFilter<'_>,
     collapsed: &impl Fn(&Node) -> bool,
     search: &mut document::SearchBuffer,
 ) {
@@ -675,21 +764,45 @@ fn append_rows<'a>(
     node: &'a Node,
     depth: usize,
     children: &BTreeMap<Option<WidgetId>, Vec<&'a Node>>,
-    filter: &str,
-    collapsed: &impl Fn(&Node) -> bool,
+    filter: WidgetFilter<'_>,
+    is_collapsed: &impl Fn(&Node) -> bool,
     search: &mut document::SearchBuffer,
 ) {
+    let filter = match filter {
+        WidgetFilter::Matches(_) | WidgetFilter::MatchingPage
+            if search.matches_component_root(node.id) =>
+        {
+            WidgetFilter::ComponentBranch
+        }
+        filter => filter,
+    };
     let start = rows.len();
     rows.push(TreeRow {
         kind: RowKind::Widget(node),
         depth,
     });
-    if !filter.is_empty() || !collapsed(node) {
+    let collapsed = matches!(
+        filter,
+        WidgetFilter::Unfiltered | WidgetFilter::MatchingPage
+    ) && is_collapsed(node);
+    if !collapsed
+        || matches!(filter, WidgetFilter::MatchingPage) && search.on_component_path(node.id)
+    {
         for child in children.get(&Some(node.id)).into_iter().flatten() {
-            append_rows(rows, child, depth + 1, children, filter, collapsed, search);
+            if !collapsed || search.on_component_path(child.id) {
+                append_rows(
+                    rows,
+                    child,
+                    depth + 1,
+                    children,
+                    filter,
+                    is_collapsed,
+                    search,
+                );
+            }
         }
     }
-    if !filter.is_empty()
+    if let WidgetFilter::Matches(filter) = filter
         && rows.len() == start + 1
         && !search.contains(inspector::widget_name(node), filter)
         && !search.contains(inspector::widget_kind(node), filter)

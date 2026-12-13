@@ -113,12 +113,12 @@ pub use camera::{
 pub use character::{
     AirborneClipSnapshot, CharacterCollider, CharacterCollisionSettings, CharacterFacing,
     CharacterJumpSource, CharacterSettings, CharacterSnapshot, CharacterTriggerEvent,
-    CharacterTriggerPhase, CheckpointTarget, FootContactSnapshot, FootEdgeSnapshot,
-    FootPlacementBinding, FootPlacementJoint, FootPlacementSettings, FootPlacementSnapshot,
-    LocomotionSettings, LocomotionSnapshot, MAX_TRIGGER_CONNECTIONS, MovementBasis, PlatformMotion,
-    ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot, TrialContactSettings,
-    TrialDelivery, TrialSettings, TrialSnapshot, TrialSummary, TrialTargetSettings,
-    TrialTargetSnapshot, TriggerConnection, validate_trigger_connections,
+    CharacterTriggerPhase, CheckpointTarget, FirstPersonCameraSettings, FootContactSnapshot,
+    FootEdgeSnapshot, FootPlacementBinding, FootPlacementJoint, FootPlacementSettings,
+    FootPlacementSnapshot, LocomotionSettings, LocomotionSnapshot, MAX_TRIGGER_CONNECTIONS,
+    MovementBasis, PlatformMotion, ProjectileSnapshot, RootMotionSettings, RootMotionSnapshot,
+    TrialContactSettings, TrialDelivery, TrialSettings, TrialSnapshot, TrialSummary,
+    TrialTargetSettings, TrialTargetSnapshot, TriggerConnection, validate_trigger_connections,
 };
 pub use components::BEHAVIOR_STATE_MACHINE_ID;
 pub use duel::{DuelBox, DuelInputFrame, DuelRules, DuelSettings, DuelSnapshot, DuelStrike};
@@ -151,8 +151,9 @@ pub use prefab::{
     validate_prefab_library,
 };
 pub use presenter::{
-    DecalReport, DuelReport, IndexedTextureDemand, MeshLodReport, MotionFrame, MotionHistory,
-    NavigationPointer, SceneFrame, SceneRenderer, SkinPoseSnapshot, SpawnedClipSnapshot,
+    DecalReport, DirectClipSnapshot, DuelReport, IndexedTextureDemand, MeshLodReport, MotionFrame,
+    MotionHistory, NavigationPointer, SceneFrame, SceneRenderer, SkinPoseSnapshot,
+    SpawnedClipSnapshot,
 };
 pub use project_meshes::AuthoredBatching;
 pub use recipe::{
@@ -566,6 +567,11 @@ impl Project {
         Self::read_manifest_with_root(None, reader)
     }
 
+    /// Reads an inline project from a manifest already held in memory.
+    pub fn read_manifest_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::validate_manifest(None, serde_json::from_slice(bytes)?)
+    }
+
     pub fn read_manifest_from(directory: &Path, reader: impl std::io::Read) -> Result<Self> {
         Self::read_manifest_with_root(Some(directory), reader)
     }
@@ -574,7 +580,10 @@ impl Project {
         directory: Option<&Path>,
         reader: impl std::io::Read,
     ) -> Result<Self> {
-        let mut project: Self = serde_json::from_reader(reader)?;
+        Self::validate_manifest(directory, serde_json::from_reader(reader)?)
+    }
+
+    fn validate_manifest(directory: Option<&Path>, mut project: Self) -> Result<Self> {
         ensure!(
             project.version == 1,
             "unsupported project version {}",
@@ -1439,6 +1448,10 @@ fn read_showcase_manifest() -> Result<Project> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/showcase");
     Project::read_manifest_from(&root, std::fs::File::open(root.join(PROJECT_MANIFEST))?)
 }
+
+#[cfg(test)]
+#[path = "tests/manifest_bytes.rs"]
+mod manifest_bytes;
 
 #[cfg(test)]
 mod tests {

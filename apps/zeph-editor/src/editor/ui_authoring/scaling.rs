@@ -17,16 +17,15 @@ pub(super) fn controls(
     let canvas = [preview.width, preview.height];
     let mut fit = current.is_some();
     property_row(ui, "UI scaling", |ui, row| {
-        egui::ComboBox::from_id_salt(row)
-            .selected_text(if fit {
-                "Fit to reference"
-            } else {
-                "Window DPI"
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut fit, false, "Window DPI");
-                ui.selectable_value(&mut fit, true, "Fit to reference");
-            });
+        let caption = if fit {
+            "Fit to reference"
+        } else {
+            "Window DPI"
+        };
+        super::inspector::selector(ui, row, row, caption, |ui| {
+            ui.selectable_value(&mut fit, false, "Window DPI");
+            ui.selectable_value(&mut fit, true, "Fit to reference");
+        });
     });
     let operation = |resolution| RuntimeUiEdit::SetReferenceResolution { resolution };
     if fit != current.is_some() {
@@ -53,7 +52,10 @@ pub(super) fn controls(
             {
                 Some(operation(Some(draft)))
             } else if ui
-                .add_enabled(reference != canvas, egui::Button::new("Use canvas size"))
+                .add_enabled(
+                    reference != canvas,
+                    egui::Button::new("Use canvas size").wrap(),
+                )
                 .clicked()
             {
                 Some(operation(Some(canvas)))

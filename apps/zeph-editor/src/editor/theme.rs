@@ -285,6 +285,13 @@ pub(super) fn axis_text(ui: &egui::Ui, label: &str) -> egui::RichText {
     }
 }
 
+pub(super) fn qualify_axis_label(label: &egui::Response, property: &str, axis: &str) {
+    // AccessKit derives the field name from the linked label's value.
+    label.ctx.accesskit_node_builder(label.id, |node| {
+        node.set_value(format!("{property} {axis}"));
+    });
+}
+
 pub(super) fn axis_drag(
     ui: &mut egui::Ui,
     axis: &str,

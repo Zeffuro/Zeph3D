@@ -5,6 +5,7 @@ use std::{ffi::OsString, io};
 use tempfile::TempDir;
 use zeph_asset::{Dependency, MeshMaterial, MeshPrimitive, MeshVertex, encode, load_script};
 
+mod launch;
 mod output_directory;
 mod runtime_locations;
 mod runtime_ui;

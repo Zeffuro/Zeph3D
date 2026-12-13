@@ -1,11 +1,15 @@
-use std::{borrow::Cow, fmt::Write as _};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 use eframe::egui;
 use zeph_asset::AssetId;
 use zeph_render::{RuntimeUiMode, Scene};
-use zeph_ui::Layer;
+use zeph_ui::{Document, Layer, WidgetId};
 
-use super::{RowKind, TreeRow, Widgets, append_page, collapsed, icons};
+use super::{RowKind, TreeRow, WidgetFilter, Widgets, append_page, collapsed, icons};
 use crate::editor::{
     entities::{
         hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, hierarchy_row_menu,
@@ -16,6 +20,7 @@ use crate::editor::{
         PanelAction, attachment, inspector::layer_label, navigation::Destination,
         panel::WidgetCreation,
     },
+    workbench_inspector::inspector_button_width,
 };
 
 pub(in crate::editor::ui_authoring) struct DocumentFocus {
@@ -49,6 +54,30 @@ pub(super) struct Tree<'a> {
     pub(super) active_page: Option<Layer>,
     pub(super) entity_selected: bool,
     pub(super) focus: Option<&'a FocusRow>,
+}
+
+fn document_scope_badge(ui: &egui::Ui, label: &str, room: f32) -> Option<(egui::WidgetText, f32)> {
+    let text = egui::WidgetText::from(egui::RichText::new(label).small().strong()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let width = text.size().x.ceil() + ui.spacing().item_spacing.x;
+    (width <= room).then(|| (text.into(), width))
+}
+
+#[cfg(test)]
+#[test]
+fn document_scope_badge_reserves_only_the_width_it_can_fit() {
+    let context = egui::Context::default();
+    let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let expanded = "Szenenuebergreifend gemeinsam verwendet";
+        assert!(document_scope_badge(ui, "Shared", 70.0).is_some());
+        assert!(document_scope_badge(ui, expanded, 70.0).is_none());
+        let (_, width) = document_scope_badge(ui, expanded, 255.0).unwrap();
+        assert!(width > 70.0);
+    });
 }
 
 impl<'a> Tree<'a> {
@@ -168,12 +197,17 @@ impl<'a> Widgets<'a> {
                 depth: 1,
             });
             if !self.is_collapsed(ui, page) || !filter.is_empty() {
+                let widget_filter = if page_matches {
+                    search.matching_page_filter(self.creation.document)
+                } else {
+                    WidgetFilter::Matches(filter)
+                };
                 append_page(
                     &mut self.rows,
                     &self.children,
                     layer,
                     2,
-                    if page_matches { "" } else { filter },
+                    widget_filter,
                     &|node| collapsed(ui, RowKind::Widget(node).id(base), false),
                     search,
                 );
@@ -286,8 +320,21 @@ impl<'a> Widgets<'a> {
             ui.horizontal(|ui| {
                 let height = hierarchy_row_height(ui);
                 let is_document = matches!(kind, RowKind::Document);
-                let trailing = if is_document { 24.0 } else { 0.0 };
-                hierarchy_indent(ui, row.depth, trailing);
+                let compact_page = matches!(kind, RowKind::Page(_))
+                    && ui
+                        .available_rect_before_wrap()
+                        .intersect(ui.clip_rect())
+                        .width()
+                        < 86.0;
+                if compact_page {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                }
+                let menu_width = if is_document {
+                    inspector_button_width(ui, "...") + ui.spacing().item_spacing.x
+                } else {
+                    0.0
+                };
+                hierarchy_indent(ui, row.depth, menu_width);
                 let collapsible = self.has_children(kind) && !self.filtered;
                 let collapsed = self.is_collapsed(ui, kind);
                 if hierarchy_disclosure(ui, height, collapsible.then_some(collapsed)) {
@@ -298,10 +345,14 @@ impl<'a> Widgets<'a> {
                     .available_rect_before_wrap()
                     .intersect(ui.clip_rect())
                     .width();
-                let metadata = metadata.filter(|_| available >= 158.0);
-                let show_menu = is_document && available >= trailing + 52.0;
+                let show_menu = is_document && available >= menu_width + 52.0;
+                let badge = metadata
+                    .filter(|_| show_menu && available >= 158.0)
+                    .and_then(|label| {
+                        document_scope_badge(ui, label, available - menu_width - 52.0)
+                    });
                 let reserved = if show_menu {
-                    trailing + metadata.map_or(0.0, |_| 58.0)
+                    menu_width + badge.as_ref().map_or(0.0, |(_, width)| *width)
                 } else {
                     0.0
                 };
@@ -312,11 +363,19 @@ impl<'a> Widgets<'a> {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_width(width);
+                            if compact_page {
+                                ui.spacing_mut().button_padding.x = 2.0;
+                                return ui.add(
+                                    egui::Button::selectable(selected, label)
+                                        .truncate()
+                                        .min_size(egui::vec2(width, height)),
+                                );
+                            }
                             selectable_hierarchy_row(
                                 ui,
                                 height,
                                 label,
-                                compact_label,
+                                |_, _| compact_label.map(Cow::Borrowed),
                                 selected,
                                 egui::Sense::click(),
                                 paint,
@@ -326,6 +385,21 @@ impl<'a> Widgets<'a> {
                     .inner;
                 let mut action = None;
                 if is_document {
+                    ui.ctx().accesskit_node_builder(response.id, |node| {
+                        let scope = if tree.shared {
+                            "Shared UI document. Changes apply to every scene that uses it."
+                        } else {
+                            "Scene-specific UI document. Changes apply only to this scene."
+                        };
+                        let actions = if show_menu {
+                            "Open Document actions for more options."
+                        } else {
+                            "Press Shift+F10 for document actions."
+                        };
+                        node.set_description(format!(
+                            "{scope} Edit in context opens this scene's UI settings. {actions}"
+                        ));
+                    });
                     let mut details = format!("{label}\n{}", self.creation.document_id);
                     if let Some(binding) = tree.binding {
                         details.push_str(&format!("\n{binding}"));
@@ -337,8 +411,8 @@ impl<'a> Widgets<'a> {
                         details.push_str("\nRight-click or press Shift+F10 for document actions.");
                     }
                     response.clone().on_hover_text(details);
-                    if let Some(metadata) = metadata {
-                        ui.label(egui::RichText::new(metadata).small().strong());
+                    if let Some((badge, _)) = badge {
+                        ui.label(badge);
                     }
                     if show_menu {
                         let menu = ui.menu_button("...", |ui| tree.actions(ui, false));
@@ -377,26 +451,73 @@ impl<'a> Widgets<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct SearchBuffer(String);
+pub(super) struct SearchBuffer {
+    text: String,
+    component_roots: BTreeSet<WidgetId>,
+    component_paths: Option<BTreeSet<WidgetId>>,
+}
 
 impl SearchBuffer {
+    pub(super) fn find_component_roots(&mut self, creation: &WidgetCreation<'_>, filter: &str) {
+        for (root, name) in creation.project.ui_component_roots(creation.document_id) {
+            if self.contains(name, filter) {
+                self.component_roots.insert(root);
+            }
+        }
+    }
+
+    pub(super) fn matches_component_root(&self, id: WidgetId) -> bool {
+        self.component_roots.contains(&id)
+    }
+
+    fn matching_page_filter(&mut self, document: &Document) -> WidgetFilter<'static> {
+        if self.component_roots.is_empty() {
+            return WidgetFilter::Unfiltered;
+        }
+        self.component_paths.get_or_insert_with(|| {
+            let parents: BTreeMap<_, _> = document
+                .nodes
+                .iter()
+                .filter_map(|node| node.parent.map(|parent| (node.id, parent)))
+                .collect();
+            let mut paths = self.component_roots.clone();
+            for root in &self.component_roots {
+                let mut current = root;
+                while let Some(parent) = parents.get(current) {
+                    if !paths.insert(*parent) {
+                        break;
+                    }
+                    current = parent;
+                }
+            }
+            paths
+        });
+        WidgetFilter::MatchingPage
+    }
+
+    pub(super) fn on_component_path(&self, id: WidgetId) -> bool {
+        self.component_paths
+            .as_ref()
+            .is_some_and(|paths| paths.contains(&id))
+    }
+
     pub(super) fn contains(&mut self, value: &str, filter: &str) -> bool {
         if !value.is_ascii() {
             return value.to_lowercase().contains(filter);
         }
-        self.0.clear();
-        self.0.push_str(value);
-        self.0.make_ascii_lowercase();
-        self.0.contains(filter)
+        self.text.clear();
+        self.text.push_str(value);
+        self.text.make_ascii_lowercase();
+        self.text.contains(filter)
     }
 
-    pub(super) fn contains_id(&mut self, id: zeph_ui::WidgetId, filter: &str) -> bool {
+    pub(super) fn contains_id(&mut self, id: WidgetId, filter: &str) -> bool {
         if !filter.bytes().all(|byte| byte.is_ascii_digit()) {
             return false;
         }
-        self.0.clear();
-        write!(&mut self.0, "{id}").expect("writing to a String cannot fail");
-        self.0.contains(filter)
+        self.text.clear();
+        write!(&mut self.text, "{id}").expect("writing to a String cannot fail");
+        self.text.contains(filter)
     }
 }
 

@@ -30,7 +30,7 @@ pub(super) struct Capture {
     gamepads: Gamepads,
     step_prefix_presses: Option<(u64, Vec<egui::Key>)>,
     #[cfg(test)]
-    use_synthetic_input: bool,
+    pub(super) use_synthetic_input: bool,
 }
 
 pub(super) enum MenuTarget<'a> {
@@ -242,6 +242,7 @@ impl Capture {
         response: &egui::Response,
         mut target: MenuTarget<'_>,
         dimensions: [f32; 2],
+        focus_on_secondary: bool,
     ) -> Result<(bool, MouseUse)> {
         let ctx = &response.ctx;
         let mut mouse_used = MouseUse::default();
@@ -254,12 +255,12 @@ impl Capture {
             self.mouse.add_held(&mut mouse_used);
             return Ok((false, mouse_used));
         }
-        let started_inside = ctx.input(|input| {
+        let activation = ctx.input(|input| {
             input
                 .events
                 .iter()
                 .enumerate()
-                .any(|(index, event)| match event {
+                .position(|(index, event)| match event {
                     egui::Event::Touch {
                         phase: egui::TouchPhase::Start,
                         pos,
@@ -270,17 +271,27 @@ impl Capture {
                         button,
                         pressed: true,
                         modifiers: mods,
-                    } if !emulated_pointer(&input.events, index) => {
-                        response.hovered()
-                            && response.rect.contains(*pos)
-                            && (*button == egui::PointerButton::Primary
-                                || router
-                                    .has_mouse_binding(mouse_button(*button), modifiers(*mods)))
+                    } if response.rect.contains(*pos)
+                        && !emulated_pointer(&input.events, index) =>
+                    {
+                        (focus_on_secondary && *button == egui::PointerButton::Secondary)
+                            || response.hovered()
+                                && (*button == egui::PointerButton::Primary
+                                    || router
+                                        .has_mouse_binding(mouse_button(*button), modifiers(*mods)))
                     }
                     _ => false,
                 })
         });
-        if started_inside || (!touch_frame && response.clicked()) {
+        let start = if self.view.is_none() && !response.has_focus() {
+            activation.unwrap_or(0)
+        } else {
+            0
+        };
+        let non_pointer_click = !touch_frame
+            && response.clicked()
+            && !response.clicked_by(egui::PointerButton::Primary);
+        if activation.is_some() || focus_on_secondary || non_pointer_click {
             response.request_focus();
         }
         if response.has_focus() {
@@ -322,7 +333,7 @@ impl Capture {
         let mut copied = None;
         let line_scroll = ctx.options(|options| options.input_options.line_scroll_speed);
         let sampled = ctx.input(|input| {
-            for (index, event) in input.events.iter().enumerate() {
+            for (index, event) in input.events.iter().enumerate().skip(start) {
                 let editing_text = target.menu().is_some_and(|menu| menu.ui().editing_text());
                 if let Some(menu) = target.menu_mut()
                     && editing_text

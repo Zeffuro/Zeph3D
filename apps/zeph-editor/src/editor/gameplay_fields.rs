@@ -16,7 +16,7 @@ pub(super) fn choose_variable(
     choices: &BTreeMap<String, GameplayValue>,
     name: &mut String,
     action: &mut Action,
-) {
+) -> egui::Response {
     egui::ComboBox::from_id_salt("gameplay-variable")
         .selected_text(name.as_str())
         .show_ui(ui, |ui| {
@@ -35,10 +35,15 @@ pub(super) fn choose_variable(
                     };
                 }
             }
-        });
+        })
+        .response
 }
 
-pub(super) fn choose_action(ui: &mut egui::Ui, action: &mut Action, initial: &GameplayValue) {
+pub(super) fn choose_action(
+    ui: &mut egui::Ui,
+    action: &mut Action,
+    initial: &GameplayValue,
+) -> Option<egui::Response> {
     let operations = match initial {
         GameplayValue::Integer(_) => [
             Action::AddInteger { amount: 1 },
@@ -55,10 +60,10 @@ pub(super) fn choose_action(ui: &mut egui::Ui, action: &mut Action, initial: &Ga
         .map(|(operation, operand)| Action::Number { operation, operand }),
         _ => {
             ui.label("Set");
-            return;
+            return None;
         }
     };
-    egui::ComboBox::from_id_salt("gameplay-operation")
+    let response = egui::ComboBox::from_id_salt("gameplay-operation")
         .selected_text(operation_label(action))
         .show_ui(ui, |ui| {
             for choice in std::iter::once(Action::Set {
@@ -72,7 +77,9 @@ pub(super) fn choose_action(ui: &mut egui::Ui, action: &mut Action, initial: &Ga
                     *action = choice;
                 }
             }
-        });
+        })
+        .response;
+    Some(response)
 }
 
 fn operation_label(action: &Action) -> &'static str {
@@ -113,27 +120,26 @@ pub(super) fn action_value_field(
     ui: &mut egui::Ui,
     action: &mut Action,
     assets: Option<&AssetBrowser>,
-) {
-    let zero = match action {
-        Action::Set { value } => {
-            value_field_with_assets(ui, value, assets);
-            false
-        }
+) -> egui::Response {
+    let response = match action {
+        Action::Set { value } => value_field_with_assets(ui, value, assets),
         Action::AddInteger { amount }
         | Action::SubtractInteger { amount }
         | Action::MultiplyInteger { factor: amount }
         | Action::DivideInteger { divisor: amount } => {
-            ui.add(egui::DragValue::new(amount).speed(1.0));
-            matches!(action, Action::DivideInteger { divisor: 0 })
+            ui.add(egui::DragValue::new(amount).speed(1.0))
         }
-        Action::Number { operation, operand } => {
-            number_field(ui, operand);
-            *operation == NumberOp::Divide && operand.get() == 0.0
-        }
+        Action::Number { operand, .. } => number_field(ui, operand),
     };
-    if zero {
+    if matches!(action, Action::DivideInteger { divisor: 0 })
+        || matches!(
+            action,
+            Action::Number { operation: NumberOp::Divide, operand } if operand.get() == 0.0
+        )
+    {
         ui.colored_label(ui.visuals().error_fg_color, "Divisor must be nonzero");
     }
+    response
 }
 
 fn number_field(ui: &mut egui::Ui, number: &mut GameplayNumber) -> egui::Response {

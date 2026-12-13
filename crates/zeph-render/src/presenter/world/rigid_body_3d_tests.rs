@@ -82,6 +82,13 @@ fn rigid_body_3d_falls_and_tumbles_in_a_reflected_branch_without_editing_the_sce
     );
     assert!(initial_rotation.angle_between(Quat::from_array(settled.rotation)) > 0.3);
     let body = pose(&scene, "body");
+    let local = Vec3::from_array(scene.runtime_local_translation("body").unwrap());
+    assert!(
+        pose(&scene, "parent")
+            .transform_point3(local)
+            .abs_diff_eq(Vec3::from_array(settled.position), 1e-5)
+    );
+    assert_eq!(scene.runtime_local_translation("missing"), None);
     assert!(pose(&scene, "visual").abs_diff_eq(body * child_local, 2e-5));
     assert!(
         body.w_axis

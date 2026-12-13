@@ -207,26 +207,49 @@ impl AssetBrowser {
         ensure!(!text.contains('\0'), "Script contains a NUL byte");
         ensure!(
             resolved == path,
-            "Script moved on disk. Reload its current location before saving."
+            "Script moved on disk from {}. Reload its current location before saving.",
+            path.display()
         );
-        let permissions = std::fs::metadata(path)?.permissions();
-        ensure!(!permissions.readonly(), "Script is read-only");
-        let mut stage =
-            tempfile::NamedTempFile::new_in(path.parent().context("Script has no parent")?)?;
-        stage.write_all(text.as_bytes())?;
-        stage.as_file().set_permissions(permissions)?;
-        stage.as_file().sync_all()?;
-        let (latest_path, latest_source) = read_latest(self)?;
+        let stage = stage_source(path, text)?;
+        let (latest_path, latest_source) = read_latest(self)
+            .with_context(|| format!("Could not check {} before saving", path.display()))?;
         ensure!(
             latest_path == path && latest_source == saved,
-            "Script changed on disk. Copy your edits before reloading the file."
+            "Script changed on disk. Copy your edits before reloading {}.",
+            path.display()
         );
         stage
             .persist(path)
-            .with_context(|| format!("Save {}", path.display()))?;
+            .map_err(|error| error.error)
+            .with_context(|| {
+                format!(
+                    "Could not replace {}. Check write permissions and file locks, then save again",
+                    path.display()
+                )
+            })?;
         self.script_save_generation = self.script_save_generation.saturating_add(1);
         Ok(())
     }
+}
+
+fn stage_source(path: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
+    let permissions = std::fs::metadata(path)
+        .with_context(|| format!("Could not check permissions for {}", path.display()))?
+        .permissions();
+    ensure!(
+        !permissions.readonly(),
+        "Script is read-only. Check write permissions for {} before saving again.",
+        path.display()
+    );
+    let parent = path.parent().context("Script has no parent")?;
+    let mut stage = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Could not create a temporary file for {}", path.display()))?;
+    stage
+        .write_all(text.as_bytes())
+        .and_then(|()| stage.as_file().set_permissions(permissions))
+        .and_then(|()| stage.as_file().sync_all())
+        .with_context(|| format!("Could not prepare {} for saving", path.display()))?;
+    Ok(stage)
 }
 
 #[cfg(feature = "wasm")]

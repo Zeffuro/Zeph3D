@@ -5,12 +5,7 @@ use super::SceneRenderer;
 use crate::animation_machine_runtime::AnimationMachines;
 use crate::{AnimationMachineSnapshot, EntityId, SpawnedHierarchyNode};
 
-pub struct SpawnedClipSnapshot<'a> {
-    pub index: usize,
-    pub name: Option<&'a str>,
-    pub seconds: f32,
-    pub progress: f32,
-}
+pub use super::skin_pose_readout::DirectClipSnapshot as SpawnedClipSnapshot;
 
 impl SceneRenderer {
     pub fn spawned_hierarchy_revision(&self) -> u64 {

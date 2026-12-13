@@ -15,17 +15,13 @@ impl Editor {
     ) -> Option<(&AssetId, Vec<(WidgetId, String)>)> {
         let (scene, id, document) = attached_document(&self.session, &self.selected)?;
         scene.entities()?;
-        let project = self.session.project();
         let labels = document
             .nodes
             .iter()
             .filter(|node| {
                 node.kind == Widget::Label && effective_layer(document, node) == Layer::Hud
             })
-            .filter(|node| {
-                !scene.hud_label_has_builtin_binding(node.id)
-                    && project.linked_ui_component(id, node.id).is_none()
-            })
+            .filter(|node| !scene.hud_label_has_builtin_binding(node.id))
             .map(|node| (node.id, inspector::widget_label(node)))
             .collect();
         Some((id, labels))
@@ -129,6 +125,7 @@ impl Draft {
         }
         let saved = scene.hud_gameplay_label(widget);
         if scene.runtime_ui_mode() == RuntimeUiMode::Inherit {
+            ui.weak("Gameplay text comes from Project Default UI.");
             if let Some(binding) = saved {
                 ui.label(&binding.variable);
                 if !binding.prefix.is_empty() {
@@ -136,6 +133,9 @@ impl Draft {
                 }
             }
             return attachment::local_binding_hint(ui);
+        }
+        if project.linked_ui_component(document, widget).is_some() {
+            ui.weak("Gameplay text applies only to this scene.");
         }
         let variables = project.gameplay_variables_for(Some(scene.entities()?));
         let scalar = || {

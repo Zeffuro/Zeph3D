@@ -12,7 +12,8 @@ use serde::Serialize;
 use zeph_pack::{Phase, Progress, Receipt};
 
 use super::{
-    Mode, Outcome, Profile, Snapshot, Status, adjacent_player, readiness::check_player_for,
+    Mode, Outcome, Profile, Snapshot, Status, adjacent_player, batch::ProjectInputs,
+    readiness::check_player_for,
 };
 
 const RUNNING: u8 = 0;
@@ -99,14 +100,25 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub fn start(snapshot: Snapshot, manifest: Arc<[u8]>, player: PathBuf) -> Result<Self> {
+    pub fn start(
+        snapshot: Snapshot,
+        manifest: Arc<[u8]>,
+        player: PathBuf,
+        inputs: Option<Arc<ProjectInputs>>,
+    ) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         let worker_shared = shared.clone();
         let worker_snapshot = snapshot.clone();
         let thread = thread::Builder::new()
             .name("zeph-export".into())
             .spawn(move || {
-                let result = execute(&worker_snapshot, &manifest, &player, &worker_shared);
+                let result = execute(
+                    &worker_snapshot,
+                    &manifest,
+                    &player,
+                    &worker_shared,
+                    inputs.as_deref(),
+                );
                 worker_shared.finish(result)
             })
             .context("Start export worker")?;
@@ -166,6 +178,7 @@ fn execute(
     manifest: &[u8],
     player: &Path,
     shared: &Shared,
+    inputs: Option<&ProjectInputs>,
 ) -> Result<Receipt> {
     snapshot
         .target
@@ -216,7 +229,7 @@ fn execute(
             ..
         } => Some("standalone"),
     };
-    zeph_pack::execute_delivery(
+    zeph_pack::export::execute_delivery_checking_project(
         zeph_pack::Request {
             project_root: root,
             manifest,
@@ -233,6 +246,7 @@ fn execute(
             profile,
             resume: snapshot.resume,
         },
+        |inventory| inputs.map_or(Ok(()), |inputs| inputs.check(inventory)),
         |progress| shared.advance(progress),
     )
 }
@@ -289,12 +303,12 @@ mod tests {
             resume: false,
         };
         let shared = Shared::default();
-        let explicit = execute(&snapshot, &[], &player, &shared).unwrap_err();
+        let explicit = execute(&snapshot, &[], &player, &shared, None).unwrap_err();
         assert!(format!("{explicit:#}").contains("Choose a compatible player executable"));
         assert_eq!(shared.observe().1, None);
 
         snapshot.target = Target::CurrentHost;
-        let default = execute(&snapshot, &[], &player, &shared).unwrap_err();
+        let default = execute(&snapshot, &[], &player, &shared, None).unwrap_err();
         assert!(format!("{default:#}").contains("Choose a compatible player executable"));
         assert_eq!(shared.observe().1, None);
         Ok(())

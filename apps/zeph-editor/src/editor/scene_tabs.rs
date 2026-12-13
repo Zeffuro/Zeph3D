@@ -134,6 +134,7 @@ impl Editor {
         let catalog = &self.scene_browser;
         let project = self.session.project();
         self.scene_tabs.ids.retain(|id| catalog.index(id).is_some());
+        self.ui_authoring.reconcile_scene_selections(&self.session);
         if catalog.index(&self.selected).is_none() {
             let next = self.scene_tabs.ids.first().map_or_else(
                 || {
@@ -163,6 +164,9 @@ impl Editor {
     pub(super) fn activate_scene_tab(&mut self, scene: String) -> Result<()> {
         self.ensure_scene_navigation()?;
         self.session.project().scene_index(Some(&scene))?;
+        if scene != self.selected {
+            self.ui_authoring.ensure_widget_input_finished()?;
+        }
         self.select(scene);
         Ok(())
     }
@@ -207,9 +211,10 @@ impl Editor {
                 .get(index + 1)
                 .unwrap_or_else(|| &tabs[index - 1])
                 .clone();
-            self.select(next);
+            self.activate_scene_tab(next)?;
         }
         self.scene_tabs.ids.remove(index);
+        self.ui_authoring.forget_scene(scene);
         Ok(())
     }
 

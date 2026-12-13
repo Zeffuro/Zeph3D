@@ -10,6 +10,22 @@ use super::{
     scene_entities, theme,
 };
 
+mod boolean;
+pub(super) use boolean::property_checkbox;
+
+pub(super) fn inspector_scroll(ui: &egui::Ui, height: f32) -> egui::ScrollArea {
+    let line = ui
+        .ctx()
+        .options(|options| options.input_options.line_scroll_speed);
+    // Keep a row of overlap on a two-line wheel step in short panes.
+    let step = (height - ui.spacing().interact_size.y).max(height * 0.25);
+    let scale = (step / (2.0 * line).max(1.0)).min(1.0);
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .min_scrolled_height(0.0)
+        .wheel_scroll_multiplier(egui::vec2(1.0, scale))
+}
+
 pub(super) fn inspector_identity(
     ui: &mut egui::Ui,
     name: &str,
@@ -20,6 +36,16 @@ pub(super) fn inspector_identity(
 ) {
     ui.add(egui::Label::new(RichText::new(name).heading()).truncate())
         .on_hover_text(name);
+    inspector_id(ui, stable_id, id_hover, selection_summary, previewing);
+}
+
+pub(super) fn inspector_id(
+    ui: &mut egui::Ui,
+    stable_id: &str,
+    id_hover: &str,
+    selection_summary: Option<&str>,
+    previewing: bool,
+) {
     ui.horizontal(|ui| {
         let identity = match selection_summary {
             Some(summary) => RichText::new(summary).weak(),
@@ -99,13 +125,17 @@ pub(super) fn inspector_toolbar<T>(
 }
 
 pub(super) fn inspector_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    button_text_width(ui, label).max(ui.spacing().interact_size.x)
+}
+
+pub(super) fn button_text_width(ui: &egui::Ui, label: &str) -> f32 {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let text_width = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, egui::Color32::WHITE)
         .size()
         .x;
-    (text_width.ceil() + 2.0 * ui.spacing().button_padding.x).max(ui.spacing().interact_size.x)
+    text_width.ceil() + 2.0 * ui.spacing().button_padding.x
 }
 
 pub(super) fn matches_property_filter(filter: &str, labels: &[&str]) -> bool {
@@ -180,6 +210,8 @@ pub(super) struct PropertyRowOptions<'a> {
     pub help: Option<&'a str>,
     pub origin: Option<PropertyRowOrigin>,
     pub toggle_label: bool,
+    pub axis_property: Option<&'a str>,
+    pub min_value_width: f32,
     pub action: Option<PropertyAction<'a>>,
 }
 
@@ -220,13 +252,14 @@ pub(super) fn property_row_with<T>(
     options: PropertyRowOptions<'_>,
     contents: impl FnOnce(&mut egui::Ui, egui::Response) -> T,
 ) -> (T, bool) {
+    let axis_property = options.axis_property;
     let wide = ui.available_width() >= 230.0;
     let label = |ui: &mut egui::Ui| {
         let label =
             egui::Label::new(title)
                 .halign(egui::Align::Min)
                 .sense(if options.toggle_label {
-                    egui::Sense::click()
+                    egui::Sense::CLICK
                 } else {
                     egui::Sense::hover()
                 });
@@ -236,6 +269,9 @@ pub(super) fn property_row_with<T>(
         } else {
             ui.add(label.wrap())
         };
+        if let Some(property) = axis_property {
+            theme::qualify_axis_label(&response, property, title);
+        }
         response.on_hover_text(options.help.unwrap_or(title))
     };
     let field = |ui: &mut egui::Ui, label| {
@@ -245,20 +281,27 @@ pub(super) fn property_row_with<T>(
         let mut bounds = ui.available_rect_before_wrap();
         bounds.set_height(ui.spacing().interact_size.y);
         ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(bounds)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            egui::UiBuilder::new().max_rect(bounds).layout(
+                egui::Layout::right_to_left(egui::Align::Center)
+                    .with_main_wrap(options.min_value_width > 0.0),
+            ),
             |ui| {
                 let button =
                     ui.add_enabled(action.enabled, egui::Button::new(action.label).small());
                 ui.ctx().accesskit_node_builder(button.id, |node| {
-                    node.set_label(format!("{} {title}", action.label));
+                    node.set_label(match axis_property {
+                        Some(property) => format!("{} {property} {title}", action.label),
+                        None => format!("{} {title}", action.label),
+                    });
                     node.set_description(action.help);
                 });
                 let clicked = button
                     .on_hover_text(action.help)
                     .on_disabled_hover_text(action.help)
                     .clicked();
+                if ui.available_rect_before_wrap().width() < options.min_value_width {
+                    ui.end_row();
+                }
                 let value = ui
                     .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         contents(ui, label)

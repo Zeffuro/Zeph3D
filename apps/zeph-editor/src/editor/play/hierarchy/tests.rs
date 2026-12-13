@@ -17,6 +17,7 @@ use crate::{
     preview::tick_time,
 };
 
+mod position;
 #[cfg(feature = "luau")]
 mod spawned;
 
@@ -256,6 +257,7 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
         let authored = inspector_text(&ctx, editor);
         assert!(authored.iter().any(|text| text == "Inspect marker"));
         assert!(authored.iter().any(|text| text == "Authored"));
+        assert!(!authored.iter().any(|text| text == "Local position"));
         assert!(!authored.iter().any(|text| text == "Reporting"));
         assert!(
             painted_text(&ctx, |ui| editor.runtime_components_inspector(ui))
@@ -271,6 +273,7 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
     let live = inspector_text(&ctx, &mut editor);
     assert!(live.iter().any(|text| text == "Reporting"));
     assert!(live.iter().any(|text| text == "Live"));
+    assert_eq!(live.last().map(String::as_str), Some("Authored"));
     let live_body = painted_text(&ctx, |ui| {
         ui.add_enabled_ui(false, |ui| editor.inspector(ui));
     });
@@ -302,6 +305,83 @@ fn play_hierarchy_keeps_same_named_entities_scoped_to_their_scene() -> Result<()
     editor.invoke_action(UNDO, None)?;
     assert!(!editor.session.is_dirty());
     assert_eq!(editor.session.manifest_json()?, original);
+    Ok(())
+}
+
+#[test]
+fn play_inspector_shows_direct_clips_on_a_converted_rig_body() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let asset = "assets/anim/gltf-signal-arm.zasset";
+    fs::create_dir_all(folder.path().join("assets/anim"))?;
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../projects/showcase")
+            .join(asset),
+        folder.path().join(asset),
+    )?;
+    let manifest = json!({
+        "version": 1, "title": "Signal Rig", "default_scene": "signals",
+        "scenes": [{"id": "signals", "title": "Signals", "projection": "perspective",
+            "background": [0, 0, 0], "geometry": {"type": "entities", "entities": [
+                {"id": "actor", "name": "Controller", "transform": {"translation": [0, 1, 0]}},
+                {"id": "signal-body", "name": "Signal Body", "parent": "actor",
+                    "visual": {"type": "skinned", "asset": "anim/gltf-signal-arm",
+                        "playback": {"clip": 1, "blend_to": 0, "blend_weight": 0.4,
+                                     "speed": 0.5, "looping": false}}}
+            ]}
+        }]
+    });
+    fs::write(
+        folder.path().join("project.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    let session = EditSession::load(folder.path())?;
+    let mut editor = Editor::from_session(session, folder.path(), None);
+    editor.create_player_rig(zeph_render::CameraPerspective::FirstPerson, Some("actor"))?;
+    let revision = editor.session.revision();
+    let authored = editor.session.manifest_json()?;
+    let context = egui::Context::default();
+
+    editor.change_play(Command::Start)?;
+    editor.change_play(Command::Pause)?;
+    editor.select_play_entity(Some("signal-body"), false)?;
+    position::assert_compact_inspector(&mut editor, &["Live", "Authored"]);
+    let initial = inspector_text(&context, &mut editor);
+    for text in [
+        "Live",
+        "Current clip",
+        "Counter Signal (0.00 s)",
+        "60%",
+        "Blend clip",
+        "Wide Sweep (0.00 s)",
+        "40%",
+        "Clip progress",
+        "Blend clip progress",
+    ] {
+        assert!(
+            initial.iter().any(|row| row == text),
+            "missing {text:?}: {initial:?}"
+        );
+    }
+
+    editor.change_play(Command::Advance { ticks: 12 })?;
+    let advanced = inspector_text(&context, &mut editor);
+    for text in ["Counter Signal (0.10 s)", "Wide Sweep (0.10 s)"] {
+        assert!(
+            advanced.iter().any(|row| row == text),
+            "missing {text:?}: {advanced:?}"
+        );
+    }
+
+    editor.invoke_action(FOLLOW_LIVE_SCENE, None)?;
+    assert!(
+        !inspector_text(&context, &mut editor)
+            .iter()
+            .any(|row| row == "Current clip")
+    );
+    editor.change_play(Command::Stop)?;
+    assert_eq!(editor.session.revision(), revision);
+    assert_eq!(editor.session.manifest_json()?, authored);
     Ok(())
 }
 

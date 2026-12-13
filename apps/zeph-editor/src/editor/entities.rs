@@ -19,7 +19,7 @@ pub(in crate::editor) use browser::SpawnedHierarchy;
 pub(super) use browser::{HierarchyAction, HierarchyOptions};
 pub(super) use browser::{
     hierarchy_disclosure, hierarchy_indent, hierarchy_row_height, hierarchy_row_menu,
-    hierarchy_scroll_offset, selectable_hierarchy_row,
+    hierarchy_scroll, selectable_hierarchy_row,
 };
 pub(super) use inspector::{
     AnimationAssets, InspectorAssets, RigidBody3dTarget, ScriptDetails, StateMachine,

@@ -13,11 +13,13 @@ use super::{
     actions::SAVE,
     control::LiveControl,
     exporter::{Action as ExportAction, Exporter},
-    layout::{Layout, Panel},
+    layout::{Layout, Panel, TabButtons},
     profiler::LogTarget,
     theme,
+    workbench_inspector::inspector_scroll,
 };
 
+mod dividers;
 pub(super) mod documents;
 mod edit_history;
 mod exports;
@@ -373,6 +375,7 @@ impl EditorApp {
                 && !self.confirm_close,
         );
         let mut tabs = EditorTabs {
+            buttons: TabButtons::default(),
             editor: &mut self.editor,
             exporter: &mut self.exporter,
             source_control: &mut self.source_control,
@@ -398,20 +401,12 @@ impl EditorApp {
                             tabs.viewport_drawn = show_viewport(ui, tabs.editor);
                         });
                 } else {
-                    let mut style = Style::from_egui(ui.style());
-                    style.separator.width = theme::SPLITTER_WIDTH;
-                    style.separator.extra_interact_width = 8.0;
-                    style.separator.extra = 95.0;
-                    style.separator.color_idle =
-                        ui.visuals().widgets.noninteractive.bg_stroke.color;
-                    style.tab.tab_body.inner_margin = egui::Margin::same(theme::DOCK_PADDING);
-                    style.tab.tab_body.bg_fill = ui.visuals().panel_fill;
-                    DockArea::new(&mut self.layout.docks)
-                        .id(egui::Id::new("editor-docks"))
-                        .style(style)
-                        .show_leaf_close_all_buttons(false)
-                        .show_leaf_collapse_buttons(false)
-                        .show_inside(ui, &mut tabs);
+                    show_docks(ui, &mut self.layout, &mut tabs);
+                    tabs.buttons.settle(
+                        ui.ctx(),
+                        &mut self.layout.docks,
+                        &mut self.layout.tab_history,
+                    );
                 }
             });
         let viewport_drawn = tabs.viewport_drawn;
@@ -633,6 +628,7 @@ impl EditorApp {
 }
 
 struct EditorTabs<'a> {
+    buttons: TabButtons,
     editor: &'a mut Editor,
     exporter: &'a mut Exporter,
     source_control: &'a mut source_control::SourceControl,
@@ -648,6 +644,17 @@ struct EditorTabs<'a> {
     detach: Option<Panel>,
 }
 
+impl EditorTabs<'_> {
+    fn panel_label(editor: &Editor, panel: Panel) -> &str {
+        if let Panel::Plugin(id) = panel
+            && let Some(label) = editor.extensions.dock_label(id)
+        {
+            return label;
+        }
+        panel.label()
+    }
+}
+
 impl TabViewer for EditorTabs<'_> {
     type Tab = Panel;
 
@@ -656,12 +663,12 @@ impl TabViewer for EditorTabs<'_> {
     }
 
     fn title(&mut self, panel: &mut Panel) -> egui::WidgetText {
-        if let Panel::Plugin(id) = *panel
-            && let Some(label) = self.editor.extensions.dock_label(id)
-        {
-            return label.into();
-        }
-        panel.label().into()
+        Self::panel_label(self.editor, *panel).into()
+    }
+
+    fn on_tab_button(&mut self, panel: &mut Panel, response: &egui::Response) {
+        self.buttons
+            .record(*panel, Self::panel_label(self.editor, *panel), response);
     }
 
     fn context_menu(&mut self, ui: &mut egui::Ui, panel: &mut Panel, _path: NodePath) {
@@ -718,7 +725,7 @@ impl TabViewer for EditorTabs<'_> {
                         self.editor.ui_authoring_inspector(ui);
                     } else {
                         self.editor.inspector_header(ui);
-                        let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
+                        let scroll = inspector_scroll(ui, ui.available_height()).show(ui, |ui| {
                             ui.add_enabled_ui(!self.editor.play.active(), |ui| {
                                 self.editor.inspector(ui)
                             });
@@ -787,11 +794,36 @@ fn main_menu(ui: &mut egui::Ui, title: &'static str, contents: impl FnOnce(&mut 
     }
 }
 
+fn show_docks(ui: &mut egui::Ui, layout: &mut Layout, tabs: &mut impl TabViewer<Tab = Panel>) {
+    let mut style = Style::from_egui(ui.style());
+    style.separator.width = theme::SPLITTER_WIDTH;
+    style.separator.extra_interact_width = dividers::EXTRA_INTERACT;
+    style.separator.extra = dividers::MIN_PANE;
+    style.separator.color_idle = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    style.tab.tab_body.inner_margin = egui::Margin::same(theme::DOCK_PADDING);
+    style.tab.tab_body.bg_fill = ui.visuals().panel_fill;
+    let id = egui::Id::new("editor-docks");
+    let dividers = dividers::Preferences::apply(layout.docks.main_surface_mut(), ui.ctx(), id);
+    DockArea::new(&mut layout.docks)
+        .id(id)
+        .style(style)
+        .show_leaf_close_all_buttons(false)
+        .show_leaf_collapse_buttons(false)
+        .show_inside(ui, tabs);
+    if dividers.restore(layout.docks.main_surface_mut(), ui, id) {
+        ui.ctx().request_repaint();
+    }
+}
+
 fn show_viewport(ui: &mut egui::Ui, editor: &mut Editor) -> bool {
+    const PLAY_SCENE_TABS_MIN_HEIGHT: f32 = 175.0;
+
     if !has_drawable_area(ui) {
         return false;
     }
-    editor.scene_tab_bar(ui);
+    if !editor.play.active() || ui.available_height() >= PLAY_SCENE_TABS_MIN_HEIGHT {
+        editor.scene_tab_bar(ui);
+    }
     editor.viewport(ui);
     true
 }
@@ -811,188 +843,4 @@ fn settle_inspector_scrollbar<R>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
-    use egui_dock::{DockState, NodeIndex};
-
-    struct TestTabs;
-
-    #[test]
-    fn menubar_keeps_direct_actions_open_and_dismisses_window_actions() {
-        fn location(output: &egui::FullOutput, label: &str) -> Pos2 {
-            output
-                .shapes
-                .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) if text.galley.text() == label => {
-                        Some(text.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing menu item {label}"))
-        }
-
-        let ctx = egui::Context::default();
-        let mut toggled = false;
-        let mut opened_dialog = false;
-        let group = std::cell::Cell::new(None);
-        let mut frame = |events| {
-            ctx.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0))),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    egui::MenuBar::new().ui(ui, |ui| {
-                        group.set(Some(ui.make_persistent_id("main-menus")));
-                        main_menu(ui, "View", |ui| {
-                            ui.checkbox(&mut toggled, "Construction grid");
-                            ui.menu_button("Camera", |ui| {
-                                if ui.button("Camera settings…").clicked() {
-                                    opened_dialog = true;
-                                    ui.close();
-                                }
-                            });
-                        });
-                    });
-                },
-            )
-        };
-        let click = |frame: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput, pos| {
-            let button = |pressed| Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            };
-            frame(vec![Event::PointerMoved(pos), button(true)]);
-            frame(vec![button(false)]);
-            frame(vec![])
-        };
-        let open =
-            |ctx: &egui::Context| egui::Popup::is_id_open(ctx, group.get().unwrap().with("View"));
-
-        let output = frame(vec![]);
-        let output = click(&mut frame, location(&output, "View"));
-        let output = click(&mut frame, location(&output, "Construction grid"));
-        assert!(open(&ctx));
-
-        frame(vec![Event::PointerMoved(location(&output, "Camera"))]);
-        let output = frame(vec![]);
-        click(&mut frame, location(&output, "Camera settings…"));
-        assert!(!open(&ctx));
-        assert!(toggled);
-        assert!(opened_dialog);
-    }
-
-    impl TabViewer for TestTabs {
-        type Tab = Panel;
-
-        fn id(&mut self, panel: &mut Panel) -> egui::Id {
-            egui::Id::new(*panel)
-        }
-
-        fn title(&mut self, panel: &mut Panel) -> egui::WidgetText {
-            panel.label().into()
-        }
-
-        fn ui(&mut self, _ui: &mut egui::Ui, _panel: &mut Panel) {}
-
-        fn allowed_in_windows(&self, _panel: &mut Panel) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn inspector_scrollbar_appears_and_disappears_on_the_next_pass() {
-        let context = egui::Context::default();
-        context.global_style_mut(|style| {
-            style.animation_time = 0.2;
-            style.spacing.scroll.floating = false;
-        });
-        let bar_width = context.global_style().spacing.scroll.allocated_width();
-        let mut time = 0.0;
-        let mut frame = |content_height| {
-            time += 1.0 / 60.0;
-            let mut width = 0.0;
-            let _ = context.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240.0, 160.0))),
-                    time: Some(time),
-                    ..Default::default()
-                },
-                |ui| {
-                    let scroll = egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            ui.allocate_space(vec2(30.0, content_height));
-                        });
-                    width = scroll.inner_rect.width();
-                    settle_inspector_scrollbar(ui.ctx(), &scroll);
-                },
-            );
-            width
-        };
-
-        let unobstructed_width = frame(40.0);
-        frame(480.0);
-        assert_eq!(frame(480.0), unobstructed_width - bar_width);
-        frame(40.0);
-        assert_eq!(frame(40.0), unobstructed_width);
-    }
-
-    #[test]
-    fn dock_tab_pointer_drop_joins_an_existing_group() {
-        let context = egui::Context::default();
-        let mut docks = DockState::new(vec![Panel::Project]);
-        docks
-            .main_surface_mut()
-            .split_below(NodeIndex::root(), 0.5, vec![Panel::Hierarchy]);
-        let mut time = 0.0;
-        let mut frame = |docks: &mut DockState<Panel>, events| {
-            time += 1.0 / 30.0;
-            let _ = context.run_ui(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 720.0))),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        DockArea::new(docks)
-                            .id(egui::Id::new("editor-docks"))
-                            .show_inside(ui, &mut TestTabs);
-                    });
-                },
-            );
-        };
-        frame(&mut docks, vec![]);
-        let project = docks.find_tab(&Panel::Project).unwrap().node_path().node;
-        let hierarchy = docks.find_tab(&Panel::Hierarchy).unwrap().node_path().node;
-        let first = docks.main_surface()[hierarchy].rect().unwrap().min + vec2(28.0, 12.0);
-        let target = docks.main_surface()[project].rect().unwrap().min + vec2(120.0, 12.0);
-        let button = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        frame(&mut docks, vec![Event::PointerMoved(first)]);
-        frame(&mut docks, vec![button(first, true)]);
-        frame(
-            &mut docks,
-            vec![Event::PointerMoved(first + vec2(25.0, 0.0))],
-        );
-        frame(&mut docks, vec![Event::PointerMoved(target)]);
-        frame(&mut docks, vec![]);
-        frame(&mut docks, vec![button(target, false)]);
-        frame(&mut docks, vec![]);
-
-        let project = docks.find_tab(&Panel::Project).unwrap().node_path();
-        let hierarchy = docks.find_tab(&Panel::Hierarchy).unwrap().node_path();
-        assert_eq!(project, hierarchy);
-    }
-}
+mod tests;

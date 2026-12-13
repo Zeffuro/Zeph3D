@@ -157,6 +157,51 @@ fn orientation_overlay_fits_the_image_without_taking_toolbar_space() {
 }
 
 #[test]
+fn orientation_avoids_the_visible_hud_and_camera_monitor() -> Result<()> {
+    use super::super::hud::painted_rects;
+    let mut hud = zeph_ui::Ui::new(zeph_ui::Document::from_json(
+        br#"{"schema_version":3,"nodes":[
+          {"id":2,"kind":{"type":"panel"},"style":"container","layout":{"anchor":["stretch","stretch"]}},
+          {"id":1,"parent":2,"layer":"hud","layout":{"anchor":["end","start"],"offset":[-20,20],
+           "size":[112,42]},"kind":{"type":"button","intent":"back"},"text":"Pause"}
+        ]}"#,
+    )?)?;
+    let size = vec2(960.0, 600.0);
+    hud.layout(size.into(), 1.0, [0.0; 4])?;
+    for scale in [0.5, 0.825, 1.0] {
+        let image = Rect::from_min_size(Pos2::new(267.0, 194.0), size * scale);
+        let pause = Rect::from_min_size(
+            image.min + vec2(828.0, 20.0) * scale,
+            vec2(112.0, 42.0) * scale,
+        );
+        let normal = widget_bounds(image).unwrap();
+        assert!(normal.intersects(pause));
+        let occupied = painted_rects(Some(&hud), image, size);
+        let clear = place_widget(image, occupied.clone(), None).unwrap();
+        assert!(image.contains_rect(clear) && !clear.intersects(pause));
+        let alternate = place_widget(image, occupied, Some(clear)).unwrap();
+        assert!(image.contains_rect(alternate));
+        assert!(!alternate.intersects(clear) && !alternate.intersects(pause));
+        assert_eq!(
+            place_widget(image, painted_rects(None, image, size), None),
+            Some(normal)
+        );
+    }
+    hud.set_hidden(1, true)?;
+    let image = Rect::from_min_size(Pos2::ZERO, size);
+    assert_eq!(
+        place_widget(image, painted_rects(Some(&hud), image, size), None),
+        widget_bounds(image)
+    );
+    let mut filled = hud.document().clone();
+    filled.nodes[0].style.clear();
+    hud.replace_document(filled)?;
+    hud.layout(size.into(), 1.0, [0.0; 4])?;
+    assert!(place_widget(image, painted_rects(Some(&hud), image, size), None).is_none());
+    Ok(())
+}
+
+#[test]
 fn orientation_center_orbits_and_releases_without_editing_the_scene() -> Result<()> {
     let context = egui::Context::default();
     let mut editor = Editor::from_session(EditSession::read_manifest(SCENE)?, Path::new("."), None);

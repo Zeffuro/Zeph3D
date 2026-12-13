@@ -19,7 +19,7 @@ pub(super) enum SceneRunDialog {
 impl EditorApp {
     pub(super) fn scene_run_menu(&mut self, ui: &mut egui::Ui) {
         let running = self.exporter.player_running();
-        ui.add_enabled_ui(!running, |ui| {
+        ui.add_enabled_ui(!running && !self.exporter.checking_package(), |ui| {
             if cfg!(all(windows, target_arch = "x86_64")) {
                 ui.label("Standalone Play backend");
                 ui.radio_value(

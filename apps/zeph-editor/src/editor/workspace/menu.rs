@@ -104,7 +104,7 @@ impl EditorApp {
             .selectable_label(self.viewport_focused, "Focus viewport")
             .clicked()
         {
-            self.viewport_focused = !self.viewport_focused;
+            self.toggle_viewport_focus();
         }
         self.editor.action_button(ui, FRAME_SELECTION);
         self.editor.navigation_menu(ui);

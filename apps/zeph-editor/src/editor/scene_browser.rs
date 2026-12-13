@@ -9,7 +9,7 @@ use zeph_render::{
     editing::{EditCommand, EditSession},
 };
 
-use super::Editor;
+use super::{Editor, actions::CREATE_SCENE, theme, workbench_inspector::inspector_button_width};
 
 pub(super) fn scene_caption(scene: &Scene, disambiguate: bool) -> Cow<'_, str> {
     if disambiguate {
@@ -109,8 +109,12 @@ impl SceneBrowser {
         );
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, session: &EditSession, active: &str) -> Option<String> {
-        self.sync(session);
+    fn filters(
+        &mut self,
+        ui: &mut egui::Ui,
+        compact: bool,
+        search_id: egui::Id,
+    ) -> (bool, egui::Response) {
         let folder_changed = if self.folders.is_empty() && self.folder.is_none() {
             false
         } else {
@@ -120,16 +124,31 @@ impl SceneBrowser {
                 Some("") => "Project root",
                 Some(path) => path,
             };
-            egui::ComboBox::from_id_salt("project-scene-folders")
-                .selected_text(label)
-                .truncate()
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut next, None, "All scenes");
-                    ui.selectable_value(&mut next, Some(""), "Project root");
-                    for folder in &self.folders {
-                        ui.selectable_value(&mut next, Some(folder.as_str()), folder);
-                    }
+            let choices = |ui: &mut egui::Ui| {
+                ui.selectable_value(&mut next, None, "All scenes");
+                ui.selectable_value(&mut next, Some(""), "Project root");
+                for folder in &self.folders {
+                    ui.selectable_value(&mut next, Some(folder.as_str()), folder);
+                }
+            };
+            if compact {
+                let menu = ui.menu_button("…", |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, choices);
                 });
+                ui.ctx().accesskit_node_builder(menu.response.id, |node| {
+                    node.set_label("Scene folders");
+                    node.set_description(label);
+                });
+                menu.response
+                    .on_hover_text(format!("Scene folders: {label}"));
+            } else {
+                egui::ComboBox::from_id_salt("project-scene-folders")
+                    .selected_text(label)
+                    .truncate()
+                    .show_ui(ui, choices);
+            }
             let changed = next != self.folder.as_deref();
             if changed {
                 self.folder = next.map(str::to_owned);
@@ -138,22 +157,35 @@ impl SceneBrowser {
         };
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search scenes")
+                .id(search_id)
+                .hint_text(if compact { "Find" } else { "Search scenes" })
                 .desired_width(ui.available_width())
                 .char_limit(256),
         );
+        let search = theme::accessible_text_edit(search, "Search scenes", &mut self.query, 256);
         if std::mem::take(&mut self.focus_search) {
             search.request_focus();
         }
+        (folder_changed, search)
+    }
+
+    fn show_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: &EditSession,
+        active: &str,
+        (folder_changed, search): (bool, egui::Response),
+    ) -> Option<String> {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("project-scenes")
+            .min_scrolled_height(0.0)
             .auto_shrink([false, false]);
         if search.changed() || folder_changed {
             self.filter(session);
             scroll = scroll.vertical_scroll_offset(0.0);
         }
         if self.matches.is_empty() {
-            ui.weak("No matching scenes");
+            ui.add(egui::Label::new(egui::RichText::new("No matching scenes").weak()).truncate());
             return None;
         }
         let mut selection =
@@ -209,10 +241,42 @@ impl SceneBrowser {
 impl Editor {
     pub(super) fn project_browser(&mut self, ui: &mut egui::Ui) -> bool {
         let enabled = self.scene_navigation_enabled();
-        self.tool_action(ui, super::actions::CREATE_SCENE, Some("+ New scene"));
+        self.scene_browser.sync(&self.session);
+        let search_id = ui.make_persistent_id("scene-search");
+        let title = "+ New scene";
+        let width = inspector_button_width(ui, title)
+            + self
+                .action_shortcut_text(ui.ctx(), CREATE_SCENE)
+                .map_or(0.0, |key| {
+                    inspector_button_width(ui, &key) + ui.spacing().item_spacing.x
+                });
+        let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        let filters = if ui.available_width() < width || ui.available_height() < 4.0 * row_height {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                self.toolbar_action(ui, CREATE_SCENE, "New scene", |ui, label| {
+                    let button = ui.button("+");
+                    ui.ctx()
+                        .accesskit_node_builder(button.id, |node| node.set_label(label));
+                    button
+                });
+                ui.add_enabled_ui(enabled, |ui| {
+                    self.scene_browser.filters(ui, true, search_id)
+                })
+                .inner
+            })
+            .inner
+        } else {
+            self.tool_action(ui, CREATE_SCENE, Some(title));
+            ui.add_enabled_ui(enabled, |ui| {
+                self.scene_browser.filters(ui, false, search_id)
+            })
+            .inner
+        };
         let selection = ui
             .add_enabled_ui(enabled, |ui| {
-                self.scene_browser.show(ui, &self.session, &self.selected)
+                self.scene_browser
+                    .show_rows(ui, &self.session, &self.selected, filters)
             })
             .inner;
         self.show_scene_folder_dialog(ui.ctx());
@@ -289,6 +353,145 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use serde_json::json;
+
+    fn browser_editor(root: &std::path::Path) -> Result<Editor> {
+        let session = EditSession::read_manifest(
+            br#"{
+                "version":1,"title":"Project","default_scene":"first",
+                "scenes":[
+                    {"id":"first","title":"First","background":[0,0,0],"geometry":{"type":"triangle"}},
+                    {"id":"second","title":"Second","background":[0,0,0],"geometry":{"type":"triangle"}}
+                ]
+            }"#.as_slice(),
+        )?;
+        Ok(Editor::from_session(session, root, None))
+    }
+
+    fn draw(
+        ctx: &egui::Context,
+        editor: &mut Editor,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 360.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let pane = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), size);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                    ui.shrink_clip_rect(pane);
+                    editor.project_browser(ui);
+                });
+                editor.show_new_scene_dialog(ui.ctx());
+            },
+        )
+    }
+
+    fn press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn scenes_toolbar_keeps_the_first_row_visible_and_searchable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut editor = browser_editor(root.path())?;
+        editor.session.execute(EditCommand::SetSceneFolder {
+            scene: "second".into(),
+            folder: Some("Chapter 1".into()),
+        })?;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let narrow = egui::vec2(74.0, 52.0);
+        for size in [narrow, egui::vec2(110.0, 220.0), egui::vec2(320.0, 220.0)] {
+            let frame = draw(&ctx, &mut editor, size, vec![]);
+            let tree = frame.platform_output.accesskit_update.unwrap();
+            let bounds = |label: &str| {
+                let (_, node) = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label().is_some_and(|s| s.trim().starts_with(label)))
+                    .unwrap_or_else(|| panic!("Missing {label} at {size:?}"));
+                let rect = node.bounds().unwrap();
+                assert!(
+                    rect.x0 >= 20.0
+                        && rect.x1 <= f64::from(20.0 + size.x)
+                        && rect.y0 >= 20.0
+                        && rect.y1 <= f64::from(20.0 + size.y),
+                    "{label} clipped at {size:?}: {rect:?}"
+                );
+                rect
+            };
+            let search = bounds("Search scenes");
+            let first = bounds("First");
+            assert!(search.y1 <= first.y0 && first.height() >= 16.0);
+            if size.x < 120.0 {
+                let create = bounds("New scene");
+                let folders = bounds("Scene folders");
+                assert!(create.x1 <= folders.x0 && folders.x1 <= search.x0);
+            } else {
+                assert!(bounds("+ New scene").y1 <= search.y0);
+            }
+        }
+        editor.scene_browser.focus_search();
+        draw(&ctx, &mut editor, narrow, vec![]);
+        draw(
+            &ctx,
+            &mut editor,
+            narrow,
+            vec![egui::Event::Text("second".into())],
+        );
+        assert_eq!(editor.scene_browser.matches, [1]);
+        draw(&ctx, &mut editor, narrow, vec![press(egui::Key::Enter)]);
+        assert_eq!(editor.selected, "second");
+        Ok(())
+    }
+
+    #[test]
+    fn compact_scene_creation_opens_by_keyboard() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut editor = browser_editor(root.path())?;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let size = egui::vec2(74.0, 52.0);
+        let frame = draw(&ctx, &mut editor, size, vec![]);
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        let (create, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("New scene"))
+            .unwrap();
+        draw(&ctx, &mut editor, size, vec![press(egui::Key::Tab)]);
+        assert_eq!(
+            ctx.memory(|m| m.focused().map(|id| id.accesskit_id())),
+            Some(*create)
+        );
+        draw(&ctx, &mut editor, size, vec![press(egui::Key::Enter)]);
+        let opened = draw(&ctx, &mut editor, size, vec![]);
+        assert!(
+            opened
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Create scene"))
+        );
+        assert_eq!(editor.session.project().scenes.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn scene_search_matches_titles_and_ids_across_document_edits() -> Result<()> {

@@ -1,8 +1,35 @@
 use anyhow::Result;
 use serde::Serialize;
-use zeph_asset::SkinPose;
+use zeph_asset::{SkinAsset, SkinPose};
 
 use super::SceneRenderer;
+use crate::AnimationPlayback;
+
+pub struct DirectClipSnapshot<'a> {
+    pub index: usize,
+    pub name: Option<&'a str>,
+    pub seconds: f32,
+    pub progress: f32,
+}
+
+impl<'a> DirectClipSnapshot<'a> {
+    pub(in crate::presenter) fn from_playback(
+        asset: &'a SkinAsset,
+        playback: AnimationPlayback,
+        clip: u16,
+        sampled_seconds: f64,
+    ) -> Option<Self> {
+        let index = usize::from(clip);
+        let duration = asset.clips().get(index)?.duration;
+        let seconds = playback.clip_seconds(sampled_seconds, duration);
+        Some(Self {
+            index,
+            name: asset.clip_name(index),
+            seconds,
+            progress: seconds / duration,
+        })
+    }
+}
 
 #[derive(Serialize)]
 pub struct SkinPoseSnapshot<'a> {
@@ -12,6 +39,26 @@ pub struct SkinPoseSnapshot<'a> {
 }
 
 impl SceneRenderer {
+    pub fn inspect_placed_direct_clips<R>(
+        &self,
+        entity: &str,
+        inspect: impl FnOnce(DirectClipSnapshot<'_>, Option<(DirectClipSnapshot<'_>, f32)>) -> R,
+    ) -> Option<R> {
+        let runtime = self.runtime.as_ref()?;
+        let sampled_seconds = runtime.with_render_world(|world| world.sample_seconds());
+        let (asset, playback, seconds) = self.entity_skins.placed_direct_playback(
+            entity,
+            sampled_seconds,
+            self.character.as_deref(),
+        )?;
+        let current = DirectClipSnapshot::from_playback(asset, playback, playback.clip, seconds)?;
+        let blend = playback.blend_to.and_then(|clip| {
+            DirectClipSnapshot::from_playback(asset, playback, clip, seconds)
+                .map(|clip| (clip, playback.blend_weight))
+        });
+        Some(inspect(current, blend))
+    }
+
     pub fn fixed_skin_pose<'a>(&self, entity: &'a str) -> Result<Option<SkinPoseSnapshot<'a>>> {
         let Some((id, _)) = self
             .authored_geometry

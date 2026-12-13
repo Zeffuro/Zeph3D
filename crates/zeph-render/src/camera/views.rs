@@ -366,6 +366,16 @@ fn zero_rotation(value: &f32) -> bool {
 }
 
 impl SceneCamera {
+    pub(crate) fn ground_heading(rotation: Quat) -> Vec3 {
+        let forward = (rotation * Vec3::NEG_Z).with_y(0.0);
+        // A vertical view has no ground-facing forward. Use its screen-right axis.
+        if forward.length_squared() <= 1e-8 {
+            Vec3::Y.cross(rotation * Vec3::X).normalize()
+        } else {
+            forward.normalize()
+        }
+    }
+
     fn is_shot_pose(&self) -> bool {
         self.display == CameraDisplay::Scene
             && self.pose.projection == EditorProjection::Perspective

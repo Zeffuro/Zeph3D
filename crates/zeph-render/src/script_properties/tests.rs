@@ -4,6 +4,31 @@ use super::*;
 use crate::components::{ComponentSet, LUAU_SCRIPT_ID, WASM_SCRIPT_ID};
 
 #[test]
+fn rust_script_override_bounds_round_trip_with_one_open_end() -> Result<()> {
+    let fields = ScriptProperties::parse_rust(
+        r#"//@property {"name":"floor","default":1,"min":0}
+//@property {"name":"ceiling","default":1,"max":5}"#,
+    )?;
+    assert_eq!(fields.fields()[0].range, Some([0.0, f32::MAX]));
+    assert_eq!(fields.fields()[1].range, Some([f32::MIN, 5.0]));
+    assert_eq!(
+        ScriptProperties::decode_rust(&fields.encode_rust()?)?,
+        fields
+    );
+    let beyond = f64::from(f32::MAX).next_up().next_up();
+    for outside in [
+        beyond,
+        -beyond,
+        3.4028235e38_f64,
+        -3.4028235e38_f64,
+        1e40_f64,
+    ] {
+        assert!(number(&json!(outside)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn script_prefab_property_schemas_keep_project_keys_distinct_from_asset_and_entity_ids()
 -> Result<()> {
     let declaration = r#"@property {"name":"pickup","type":"prefab","default":null}"#;

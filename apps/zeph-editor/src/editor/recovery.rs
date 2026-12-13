@@ -8,16 +8,20 @@ use eframe::egui;
 
 use super::Editor;
 
+mod chooser;
+mod compare;
 mod store;
 #[cfg(test)]
 mod tests;
+mod timed;
+use compare::Comparison;
 use store::{
     AvailableCopy, MAX_FILES, MAX_SNAPSHOT, MAX_STORAGE, OwnedCopy, RetainedCopy, Snapshot, Store,
     legacy,
 };
+use timed::PendingSnapshot;
 
 const SAVE_DELAY: Duration = Duration::from_secs(12);
-const MAX_COMPARE_BYTES: usize = 64 * 1024;
 const WRITE_ERROR_PREFIX: &str = "Write recovery copy: ";
 pub(super) const SHOW_RECOVERY: &str = "show_recovery";
 pub(super) const NO_MANUAL_DRAFT: &str =
@@ -35,16 +39,18 @@ pub(super) struct Recovery {
     choice: Option<PathBuf>,
     revision: Option<u64>,
     due: Option<Instant>,
+    pending: Option<PendingSnapshot>,
     visible: bool,
-    compare: bool,
+    compare: Option<Comparison>,
     error: Option<String>,
+    timed_error: Option<String>,
 }
 
 enum Choice {
     Select(PathBuf),
     Restore,
     Compare,
-    Discard,
+    Discard(blake3::Hash),
     Keep,
 }
 
@@ -108,7 +114,7 @@ impl Editor {
                     .first()
                     .map(|entry| entry.path.clone())
             });
-        self.recovery.compare = false;
+        self.recovery.compare = None;
     }
 
     pub(super) fn recovery_available(&self) -> bool {
@@ -143,6 +149,13 @@ impl Editor {
         .context("Write recovery copy");
         match result {
             Ok(copy) => {
+                if let Some(comparison) = &mut self.recovery.compare
+                    && comparison.path == copy.path()
+                {
+                    comparison.copy_changed = true;
+                }
+                self.recovery.pending = None;
+                self.recovery.timed_error = None;
                 self.recovery.manual = Some(copy);
                 self.recovery.restored_manual = None;
                 self.recovery.revision = Some(self.session.revision());
@@ -198,20 +211,34 @@ impl Editor {
     }
 
     pub(super) fn discard_session_recovery(&mut self) -> Result<()> {
+        self.discard_session_recovery_matching(None)
+    }
+
+    fn discard_session_recovery_matching(&mut self, expected: Option<blake3::Hash>) -> Result<()> {
+        self.recovery.pending = None;
         if let Some((store, copy)) = self
             .recovery
             .store
             .as_ref()
             .zip(self.recovery.owned.as_ref())
         {
-            if let Some((original, fingerprint)) = self.recovery.restored_from.as_ref() {
+            // A chooser discard can retire the original only while it duplicates the selection.
+            if let Some((original, fingerprint)) = self.recovery.restored_from.as_ref()
+                && expected.is_none_or(|selected| selected == *fingerprint)
+            {
+                if let Some(expected) = expected {
+                    ensure!(
+                        store.fingerprint(copy.path())? == expected,
+                        "The recovery copy changed. Reopen Recovery Copies to review it."
+                    );
+                }
                 store.remove_if_unchanged(original, *fingerprint)?;
                 if self.recovery.choice.as_deref() == Some(original.as_path()) {
                     self.recovery.choice = None;
                 }
-                self.recovery.restored_from = None;
             }
-            store.remove_owned(copy)?;
+            store.remove_owned(copy, expected)?;
+            self.recovery.restored_from = None;
             if self.recovery.choice.as_deref() == Some(copy.path()) {
                 self.recovery.choice = None;
             }
@@ -224,7 +251,12 @@ impl Editor {
         }
         self.recovery.revision = None;
         self.recovery.due = None;
+        self.clear_timed_recovery_error();
         Ok(())
+    }
+
+    pub(super) fn cancel_timed_recovery(&mut self) {
+        self.recovery.pending = None;
     }
 
     pub(super) fn update_recovery(&mut self, ctx: &egui::Context) {
@@ -241,19 +273,37 @@ impl Editor {
             }
             return;
         }
-        let revision = self.session.revision();
-        if self.recovery.revision == Some(revision) {
-            return;
-        }
         let now = Instant::now();
-        let due = *self.recovery.due.get_or_insert(now + SAVE_DELAY);
-        if now < due {
-            ctx.request_repaint_after(due - now);
-            return;
-        }
-        self.recovery.due = Some(now + SAVE_DELAY);
-        let snapshot = Snapshot::from_session(document, &self.session)
-            .and_then(|snapshot| store.write(&snapshot, self.recovery.owned.as_ref()));
+        let current_revision = self.session.revision();
+        let (revision, prepared) = if let Some(pending) = &self.recovery.pending {
+            let Some(result) = pending.poll() else {
+                return;
+            };
+            self.recovery.pending = None;
+            result
+        } else {
+            if self.recovery.revision == Some(current_revision) {
+                return;
+            }
+            let due = *self.recovery.due.get_or_insert(now + SAVE_DELAY);
+            if now < due {
+                ctx.request_repaint_after(due - now);
+                return;
+            }
+            self.recovery.due = Some(now + SAVE_DELAY);
+            let start = Snapshot::capture(document, &self.session)
+                .and_then(|snapshot| PendingSnapshot::start(current_revision, snapshot, ctx));
+            match start {
+                Ok(pending) => {
+                    self.recovery.pending = Some(pending);
+                    ctx.request_repaint_after(SAVE_DELAY);
+                    return;
+                }
+                Err(error) => (current_revision, Err(error)),
+            }
+        };
+        let snapshot =
+            prepared.and_then(|snapshot| store.publish(snapshot, self.recovery.owned.as_ref()));
         match snapshot {
             Ok(copy) => {
                 if self.recovery.choice.is_some()
@@ -261,31 +311,61 @@ impl Editor {
                         == self.recovery.current_copy().map(OwnedCopy::path)
                 {
                     self.recovery.choice = Some(copy.path().to_owned());
+                    if let Some(comparison) = &mut self.recovery.compare {
+                        comparison.copy_changed = true;
+                    }
                 }
                 self.recovery.owned = Some(copy);
                 self.recovery.restored_manual = None;
                 self.recovery.revision = Some(revision);
-                self.recovery.error = None;
-                if self
-                    .error
-                    .as_deref()
-                    .is_some_and(|error| error.starts_with(WRITE_ERROR_PREFIX))
+                if current_revision != revision
+                    && let Some(due) = self.recovery.due
                 {
-                    self.error = None;
+                    ctx.request_repaint_after(due.saturating_duration_since(now));
+                }
+                if self.clear_timed_recovery_error() {
                     ctx.request_repaint();
                 }
             }
             Err(error) => {
-                self.recovery.error = Some(format!("{WRITE_ERROR_PREFIX}{error:#}"));
-                self.error.clone_from(&self.recovery.error);
+                let message = format!("{WRITE_ERROR_PREFIX}{error:#}");
+                if self.error.is_none() || self.error == self.recovery.timed_error {
+                    self.error = Some(message.clone());
+                } else {
+                    self.profiler
+                        .note_command_error(&message, Some(&self.selected));
+                }
+                self.recovery.error = Some(message.clone());
+                self.recovery.timed_error = Some(message);
                 ctx.request_repaint_after(SAVE_DELAY);
             }
         }
     }
 
+    fn clear_timed_recovery_error(&mut self) -> bool {
+        let Some(previous) = self.recovery.timed_error.take() else {
+            return false;
+        };
+        if self.recovery.error.as_ref() == Some(&previous) {
+            self.recovery.error = None;
+        }
+        if self.error.as_ref() == Some(&previous) {
+            self.error = None;
+        }
+        true
+    }
+
     pub(super) fn show_recovery(&mut self, ctx: &egui::Context) -> bool {
         if !self.recovery.visible {
             return false;
+        }
+        if self
+            .recovery
+            .compare
+            .as_ref()
+            .is_some_and(|comparison| !comparison.matches_session(&self.session))
+        {
+            self.recovery.compare = None;
         }
         let Some((store, document)) = self.recovery.store.as_ref().zip(self.document.as_ref())
         else {
@@ -299,24 +379,39 @@ impl Editor {
             .choice
             .as_deref()
             .is_some_and(|path| store.is_manual_copy(path));
-        let snapshot = self.recovery.choice.as_deref().map(|path| {
-            if is_legacy {
-                legacy::read(document, path).map(|(snapshot, _)| snapshot)
-            } else {
-                store.read(path)
-            }
-        });
+        let snapshot = self
+            .recovery
+            .choice
+            .as_deref()
+            .filter(|_| self.recovery.compare.is_none())
+            .map(|path| {
+                if is_legacy {
+                    legacy::read(document, path)
+                } else {
+                    store.read_for_restore(path)
+                }
+            });
         let can_restore = !self.session.is_dirty() && self.scene_navigation_enabled();
+        let screen = ctx.content_rect().size();
         let modal = egui::Modal::new(egui::Id::new("recover-project")).show(ctx, |ui| {
             ui.set_min_width(340.0);
-            ui.heading("Project recovery");
+            if self.recovery.compare.is_some() {
+                ui.set_width((screen.x - 32.0).clamp(340.0, 900.0));
+            }
+            if let Some(comparison) = &mut self.recovery.compare {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("Project recovery");
+                    comparison.navigation(ui);
+                });
+            } else {
+                ui.heading("Project recovery");
+            }
             if let Ok((files, bytes)) = usage {
-                let mib = 1024.0 * 1024.0;
-                ui.weak(format!("{files} recovery files, {:.1} MiB in use", bytes as f64 / mib))
+                ui.weak(chooser::usage_label(files, bytes))
                     .on_hover_text(format!(
-                        "Retains up to {MAX_FILES} copies and {:.0} MiB, with up to {:.0} MiB reserved for one write.",
-                        MAX_STORAGE as f64 / mib,
-                        MAX_SNAPSHOT as f64 / mib
+                        "Recovery files use {bytes} B. This editor retains up to {MAX_FILES} copies and {} MiB across projects. Up to {} MiB extra is reserved during a write. Legacy drafts in project folders are excluded.",
+                        MAX_STORAGE / (1024 * 1024),
+                        MAX_SNAPSHOT / (1024 * 1024),
                     ));
             }
             if let Some(error) = &self.recovery.error {
@@ -325,28 +420,15 @@ impl Editor {
             if let Some(path) = self.recovery.select_copy(ui, &legacy_path) {
                 return Some(Choice::Select(path));
             }
-            let snapshot = match snapshot.as_ref() {
-                Some(Ok(snapshot)) => snapshot,
+            let snapshot = match self.recovery.compare.as_ref() {
+                Some(comparison) => Some(Ok((&comparison.snapshot, comparison.fingerprint))),
+                None => snapshot.as_ref().map(|result| result.as_ref().map(|(draft, hash)| (draft, *hash))),
+            };
+            let (snapshot, fingerprint) = match snapshot {
+                Some(Ok(copy)) => copy,
                 Some(Err(error)) => {
                     ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
-                    let can_discard = !is_legacy
-                        && self
-                            .recovery
-                            .choice
-                            .as_deref()
-                            .is_some_and(|path| self.recovery.fingerprint(path).is_ok());
-                    return ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(can_discard, egui::Button::new("Discard"))
-                            .on_disabled_hover_text("This recovery copy could not be verified.")
-                            .clicked()
-                        {
-                            return Some(Choice::Discard);
-                        }
-                        ui.button("Keep for later")
-                            .clicked()
-                            .then_some(Choice::Keep)
-                    }).inner;
+                    return self.recovery.damaged_actions(ui, is_legacy);
                 }
                 None => {
                     ui.label("No recovery copy is available for this project.");
@@ -371,34 +453,14 @@ impl Editor {
             if !matches {
                 ui.label("The source has changed since this copy was captured.");
             }
-            if self.recovery.compare {
-                self.recovery_comparison(ui, snapshot);
+            let copy_changed = self.recovery.compared_copy_changed();
+            if copy_changed {
+                ui.label("The recovery copy changed. Close the comparison to review the available copy.");
             }
-            ui.horizontal_wrapped(|ui| {
-                let restore = ui
-                    .add_enabled(matches && can_restore, egui::Button::new("Restore"))
-                    .on_hover_text(
-                        "Load the recovered edits into the open project as unsaved changes.",
-                    )
-                    .on_disabled_hover_text(
-                        "Restore requires a clean session and the same base files.",
-                    );
-                if restore.clicked() {
-                    return Some(Choice::Restore);
-                }
-                if ui.button("Compare / Open draft").clicked() {
-                    return Some(Choice::Compare);
-                }
-                if ui.add_enabled(!is_legacy, egui::Button::new("Discard"))
-                    .on_disabled_hover_text("Legacy recovery drafts are preserved in the project folder.")
-                    .clicked() {
-                    return Some(Choice::Discard);
-                }
-                ui.button("Keep for later")
-                    .clicked()
-                    .then_some(Choice::Keep)
-            })
-            .inner
+            if let Some(comparison) = &mut self.recovery.compare {
+                comparison.show(ui, (screen.y - 270.0).clamp(96.0, 280.0));
+            }
+            self.recovery.actions(ui, matches && can_restore, is_legacy, fingerprint)
         });
         if let Some(choice) = modal.inner {
             match self.apply_recovery_choice(choice) {
@@ -407,32 +469,25 @@ impl Editor {
             }
         } else if modal.should_close() {
             self.recovery.visible = false;
+            self.recovery.compare = None;
         }
         true
-    }
-
-    fn recovery_comparison(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
-        let current = self.session.manifest_json().and_then(|bytes| {
-            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-            Ok(serde_json::to_string_pretty(&value)?)
-        });
-        let recovered =
-            serde_json::to_string_pretty(&snapshot.manifest).map_err(anyhow::Error::from);
-        ui.columns(2, |columns| {
-            recovery_preview(&mut columns[0], "Current project", current);
-            recovery_preview(&mut columns[1], "Recovery copy", recovered);
-        });
     }
 
     fn apply_recovery_choice(&mut self, choice: Choice) -> Result<()> {
         if let Choice::Select(path) = choice {
             self.recovery.choice = Some(path);
             self.recovery.error = None;
+            self.recovery.compare = None;
+            return Ok(());
+        }
+        if matches!(choice, Choice::Compare) && self.recovery.compare.take().is_some() {
             return Ok(());
         }
         let Some((path, document)) = self.recovery.choice.as_ref().zip(self.document.as_ref())
         else {
             self.recovery.visible = false;
+            self.recovery.compare = None;
             return Ok(());
         };
         let is_legacy = *path == legacy::draft_path(document);
@@ -441,16 +496,39 @@ impl Editor {
             Choice::Select(_) => unreachable!(),
             Choice::Keep => {}
             Choice::Compare => {
-                self.recovery.compare = !self.recovery.compare;
+                let (snapshot, fingerprint) = if is_legacy {
+                    legacy::read(document, path)?
+                } else {
+                    store
+                        .context("No editor state directory is configured")?
+                        .read_for_restore(path)?
+                };
+                if self
+                    .recovery
+                    .current_copy()
+                    .is_none_or(|copy| copy.path() != path)
+                {
+                    ensure!(
+                        fingerprint == self.recovery.fingerprint(path)?,
+                        "The recovery copy changed. Reopen Recovery Copies to review it."
+                    );
+                }
+                self.recovery.compare = Some(Comparison::new(
+                    snapshot,
+                    path.clone(),
+                    fingerprint,
+                    &self.session,
+                ));
                 return Ok(());
             }
-            Choice::Discard => {
+            Choice::Discard(selected) => {
                 ensure!(
                     !is_legacy,
                     "Legacy recovery drafts are preserved in the project folder"
                 );
+                self.recovery.check_compared_copy(selected)?;
                 if self.recovery.owned.as_ref().map(OwnedCopy::path) == Some(path.as_path()) {
-                    self.discard_session_recovery()?;
+                    self.discard_session_recovery_matching(Some(selected))?;
                     self.recovery.revision = Some(self.session.revision());
                 } else if let Some(copy) = self
                     .recovery
@@ -460,14 +538,14 @@ impl Editor {
                 {
                     store
                         .context("No editor state directory is configured")?
-                        .remove_owned(copy)?;
+                        .remove_owned(copy, Some(selected))?;
                     self.recovery.restored_manual = None;
                 } else {
-                    let fingerprint = self.recovery.fingerprint(path)?;
                     ensure!(
-                        store
-                            .context("No editor state directory is configured")?
-                            .remove_if_unchanged(path, fingerprint)?,
+                        selected == self.recovery.fingerprint(path)?
+                            && store
+                                .context("No editor state directory is configured")?
+                                .remove_if_unchanged(path, selected)?,
                         "The recovery copy changed or is in use. Reopen Recovery Copies to review it."
                     );
                 }
@@ -482,6 +560,7 @@ impl Editor {
                         .context("No editor state directory is configured")?
                         .read_for_restore(path)?
                 };
+                self.recovery.check_compared_copy(fingerprint)?;
                 ensure!(
                     fingerprint == self.recovery.fingerprint(path)?,
                     "The recovery copy changed. Reopen Recovery Copies to review it."
@@ -498,6 +577,9 @@ impl Editor {
                     document.root(),
                     source.as_slice(),
                     || {
+                        document
+                            .check_source()
+                            .context("The base project has changed on disk")?;
                         if is_legacy {
                             ensure!(
                                 legacy::fingerprint(path)? == fingerprint,
@@ -524,6 +606,8 @@ impl Editor {
                     self.recovery.owned = Some(owned);
                 }
                 self.recovery.restored_manual = retained;
+                self.recovery.pending = None;
+                self.clear_timed_recovery_error();
                 self.recovery.revision = Some(self.session.revision());
                 self.reconcile_scene_tabs();
                 let id = self.selected.clone();
@@ -533,11 +617,30 @@ impl Editor {
         }
         self.recovery.error = None;
         self.recovery.visible = false;
+        self.recovery.compare = None;
         Ok(())
     }
 }
 
 impl Recovery {
+    fn compared_copy_changed(&self) -> bool {
+        self.compare.as_ref().is_some_and(|comparison| {
+            comparison.copy_changed || self.choice.as_deref() != Some(comparison.path.as_path())
+        })
+    }
+
+    fn check_compared_copy(&self, fingerprint: blake3::Hash) -> Result<()> {
+        ensure!(
+            !self.compared_copy_changed()
+                && self
+                    .compare
+                    .as_ref()
+                    .is_none_or(|comparison| comparison.fingerprint == fingerprint),
+            "The recovery copy changed. Reopen Recovery Copies to review it."
+        );
+        Ok(())
+    }
+
     fn current_copy(&self) -> Option<&OwnedCopy> {
         self.owned.as_ref().or(self.restored_manual.as_ref())
     }
@@ -548,57 +651,6 @@ impl Recovery {
             .find(|copy| copy.path == path)
             .and_then(|copy| copy.fingerprint)
             .context("This draft could not be verified. Reopen Recovery Copies.")
-    }
-
-    fn select_copy(&self, ui: &mut egui::Ui, legacy_path: &Path) -> Option<PathBuf> {
-        if self.available.len() + usize::from(self.current_copy().is_some()) < 2 {
-            return None;
-        }
-        ui.label("Recovery copies");
-        let choices = self
-            .current_copy()
-            .into_iter()
-            .map(|copy| (copy.path(), "Current session".into()))
-            .chain(self.available.iter().enumerate().map(|(index, entry)| {
-                if entry.path == legacy_path {
-                    return (entry.path.as_path(), "Legacy draft".into());
-                }
-                let age = timestamp_label(Some(entry.modified));
-                let kind = if entry.manual { "Manual draft" } else { "Copy" };
-                let number = index + 1;
-                let caption = match entry.title.as_deref() {
-                    Some(title) => format!("{kind} {number} ({title}, {age})"),
-                    None => format!("{kind} {number} ({age})"),
-                };
-                (entry.path.as_path(), caption)
-            }));
-        let selected = self.choice.as_deref();
-        egui::ScrollArea::vertical()
-            .id_salt("recovery-copies")
-            .max_height(4.0 * ui.spacing().interact_size.y)
-            .show(ui, |ui| {
-                let mut changed = None;
-                for (path, caption) in choices {
-                    let row = egui::UiBuilder::new().id(ui.make_persistent_id(path));
-                    let clicked = ui
-                        .scope_builder(row, |ui| {
-                            let response = ui.add(
-                                egui::Button::selectable(Some(path) == selected, &caption)
-                                    .truncate(),
-                            );
-                            ui.ctx().accesskit_node_builder(response.id, |node| {
-                                node.set_label(caption.as_str())
-                            });
-                            response.on_hover_text(&caption).clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        changed = Some(path.to_owned());
-                    }
-                }
-                changed
-            })
-            .inner
     }
 }
 
@@ -614,31 +666,5 @@ fn timestamp_label(time: Option<SystemTime>) -> String {
         60..3600 => format!("{} min ago", seconds / 60),
         3600..86400 => format!("{} hr ago", seconds / 3600),
         _ => format!("{}d ago", seconds / 86400),
-    }
-}
-
-fn recovery_preview(ui: &mut egui::Ui, heading: &str, body: Result<String>) {
-    ui.strong(heading);
-    match body {
-        Ok(mut text) => {
-            if text.len() > MAX_COMPARE_BYTES {
-                text.truncate(text.floor_char_boundary(MAX_COMPARE_BYTES));
-                ui.weak("Showing the first 64 KiB");
-            }
-            egui::ScrollArea::both()
-                .id_salt(heading)
-                .max_height(280.0)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut text)
-                            .code_editor()
-                            .interactive(false)
-                            .desired_width(300.0),
-                    );
-                });
-        }
-        Err(error) => {
-            ui.colored_label(ui.visuals().error_fg_color, format!("{error:#}"));
-        }
     }
 }

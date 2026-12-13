@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use eframe::egui::{self, Pos2, Rect, RichText};
+use eframe::egui::{self, Pos2, Rect};
 use zeph_render::{AuthoredPickFrame, EntityScene};
 use zeph_rhi::AntiAliasing;
 
@@ -15,6 +15,7 @@ mod collider_2d;
 mod gesture;
 mod gizmo;
 mod grid;
+mod hud;
 mod light_guide;
 mod orientation;
 mod overlap;
@@ -22,6 +23,7 @@ mod player_guide;
 mod pointer_area;
 mod resolution;
 mod tool_icons;
+mod toolbar;
 mod transform;
 
 pub(super) use resolution::{AdaptiveResolution, ResolutionMode, reduced_extent};
@@ -46,6 +48,7 @@ pub(super) enum IndexedPreviewUpdate {
 #[derive(Default)]
 pub(super) struct Tools {
     settings: TransformSettings,
+    compact_toolbar_open: bool,
     target: Option<SelectionTarget>,
     gesture: Option<Gesture>,
     pub(super) pending_indexed_update: Option<IndexedPreviewUpdate>,
@@ -288,7 +291,7 @@ impl Editor {
     }
 
     pub(super) fn viewport(&mut self, ui: &mut egui::Ui) {
-        self.viewport_toolbar(ui);
+        let grid = self.viewport_toolbar(ui);
         ui.add_space(6.0);
         self.update_viewport_resolution(ui);
         self.prepare_camera_monitor(ui);
@@ -327,19 +330,17 @@ impl Editor {
                     let scale = (available.x / size.x).min(available.y / size.y).max(0.0);
                     let (rect, _) = ui.allocate_exact_size(size * scale, egui::Sense::hover());
                     egui::Image::new((preview.texture_id(), size * scale)).paint_at(ui, rect);
-                    Some(ui.interact(
-                        rect,
-                        ui.make_persistent_id("scene-image"),
-                        egui::Sense::click_and_drag(),
-                    ))
+                    Some(self.viewport_image_response(ui, rect))
                 } else {
                     ui.weak("Scene preview unavailable");
                     None
                 }
             })
             .inner;
-        if let Some(response) = response.as_ref().filter(|_| !self.preview_pending) {
-            self.draw_construction_grid(ui, response.rect);
+        if let Some(response) = response.as_ref().filter(|_| !self.preview_pending)
+            && let Some(readout) = grid
+        {
+            self.draw_construction_grid(ui, response.rect, readout);
         }
         if let Some(label) = self.motion_status()
             && let Some(response) = &response
@@ -399,163 +400,6 @@ impl Editor {
             ui.ctx().request_repaint();
         }
         self.schedule_camera_monitor(ui);
-    }
-
-    fn viewport_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            if self.ui_canvas_toolbar(ui) {
-                return;
-            }
-            if let Some(session) = &self.play.session {
-                ui.heading(&self.session.project().scenes[session.scene].title);
-                ui.label(
-                    RichText::new(format!("Play tick {}", session.tick))
-                        .monospace()
-                        .color(super::theme::play(ui)),
-                );
-                let paused = self.play.mode() == super::play::Mode::Paused;
-                self.tool_action(
-                    ui,
-                    super::actions::PLAY_PAUSE,
-                    Some(if paused { "Resume" } else { "Pause" }),
-                );
-                self.tool_action(ui, super::actions::PLAY_STEP, Some("Step"));
-                self.tool_action(ui, super::actions::PLAY_STOP, Some("Stop"));
-                self.play_audio_toolbar(ui);
-                self.viewport_display_control(ui);
-                if !paused
-                    && self
-                        .play
-                        .session
-                        .as_ref()
-                        .is_some_and(|play| play.input.is_some())
-                    && !self.game_input_captured(ui.ctx())
-                {
-                    ui.weak("Click the game view to control it.");
-                }
-                if paused {
-                    self.tool_action(
-                        ui,
-                        super::actions::APPLY_PLAY_POSITIONS,
-                        Some("Apply Positions"),
-                    );
-                }
-                return;
-            }
-            ui.heading("Viewport");
-            self.construction_grid_toggle(ui);
-            let tick = self.preview.as_ref().map_or(0, Preview::tick);
-            ui.label(
-                RichText::new(format!("Tick {tick}"))
-                    .monospace()
-                    .color(ui.visuals().weak_text_color()),
-            );
-            if self.showing_recipe_preview() {
-                ui.label("Recipe preview");
-                if ui.button("Apply").clicked()
-                    && let Err(error) = self.apply_recipe_preview()
-                {
-                    self.error = Some(format!("Recipe: {error:#}"));
-                }
-                if ui.button("Cancel").clicked() {
-                    self.clear_recipe_preview();
-                }
-                return;
-            }
-            let editing = self.session.has_active_transaction();
-            ui.add_enabled_ui(!editing, |ui| self.viewport_camera_controls(ui));
-            self.camera_monitor_toggle(ui);
-            ui.add_enabled_ui(self.transform_tools_enabled(), |ui| {
-                self.transform_controls(ui);
-            });
-            if ui
-                .add_enabled(self.preview_ready && !editing, egui::Button::new("Step"))
-                .clicked()
-                && let Err(error) = self.step_preview()
-            {
-                self.error = Some(format!("{error:#}"));
-            }
-            let reset_label = if self.preview_ready { "Reset" } else { "Retry" };
-            if ui
-                .add_enabled(!editing, egui::Button::new(reset_label))
-                .clicked()
-                && let Err(error) = self.reset_preview()
-            {
-                self.error = Some(format!("{error:#}"));
-            }
-            let mut selected_aa = self.anti_aliasing;
-            let mut temporal = self.temporal_aa;
-            ui.add_enabled_ui(!editing, |ui| {
-                egui::ComboBox::from_id_salt("viewport-anti-aliasing")
-                    .selected_text(if self.lightweight_preview_active() {
-                        "AA Off (reduced preview)"
-                    } else if temporal && self.viewport_ascii_source().is_some() {
-                        "TAA (paused)"
-                    } else if temporal {
-                        "TAA"
-                    } else {
-                        anti_aliasing_label(selected_aa)
-                    })
-                    .show_ui(ui, |ui| {
-                        for mode in AntiAliasing::SPATIAL {
-                            if ui
-                                .selectable_label(
-                                    !temporal && selected_aa == mode,
-                                    anti_aliasing_label(mode),
-                                )
-                                .clicked()
-                            {
-                                selected_aa = mode;
-                                temporal = false;
-                                ui.close();
-                            }
-                        }
-                        if ui.selectable_label(temporal, "Temporal AA").clicked() {
-                            temporal = true;
-                            ui.close();
-                        }
-                    });
-            });
-            if self.anti_aliasing != selected_aa
-                && let Err(error) = self.set_workspace_aa(selected_aa)
-            {
-                self.error = Some(format!("{error:#}"));
-            } else {
-                self.set_temporal_aa(temporal);
-            }
-            ui.add_enabled_ui(!editing, |ui| self.viewport_preview_options(ui));
-            self.tool_action(ui, super::actions::PLAY_START, None);
-            if let Some(lod) = self
-                .mesh_lod_reports()
-                .find(|lod| lod.entity == self.entities.selected())
-            {
-                ui.label(format!("LOD {}, {} triangles", lod.level, lod.triangles))
-                    .on_hover_text(format!("Full detail uses {} triangles", lod.base_triangles));
-            }
-        });
-    }
-
-    fn viewport_preview_options(&mut self, ui: &mut egui::Ui) {
-        let preferences = self.extensions.current();
-        let mut lightweight = preferences.lightweight_preview;
-        let mut fast_drag = preferences.fast_indexed_drag();
-        let mut placement = !preferences.hide_asset_drop_preview;
-        ui.menu_button("Preview", |ui| {
-            ui.label("Viewport quality");
-            let scene = ui.radio_value(&mut lightweight, false, "Scene quality");
-            let reduced = ui.radio_value(&mut lightweight, true, "Reduced resolution")
-                .on_hover_text("Use a smaller render target and skip anti-aliasing while editing");
-            ui.separator();
-            let drag = ui.checkbox(&mut fast_drag, "Guide-only dragging")
-                .on_hover_text("Update the guide and Inspector during Move, Rotate, and Scale. Apply the scene view on release.");
-            let marker = ui.checkbox(&mut placement, "Asset placement preview");
-            if (scene.changed() || reduced.changed() || drag.changed() || marker.changed())
-                && let Err(error) = self.set_workspace_preview_options(lightweight, fast_drag, placement)
-            {
-                self.error = Some(format!("Viewport preferences: {error:#}"));
-            }
-        });
     }
 
     fn transform_controls(&mut self, ui: &mut egui::Ui) {
@@ -629,11 +473,18 @@ impl Editor {
                 ui.label("Local scale axes")
                     .on_hover_text("Scaling on world axes would shear the selected object");
             }
+            let pivot = match settings.pivot {
+                TransformPivot::Active => "Active pivot",
+                TransformPivot::Median => "Median pivot",
+            };
+            let snap = if settings.snap.enabled {
+                "Snap on"
+            } else {
+                "Snap off"
+            };
+            toolbar::wrap_picker(ui, pivot, snap);
             egui::ComboBox::from_id_salt("transform-pivot")
-                .selected_text(match settings.pivot {
-                    TransformPivot::Active => "Active pivot",
-                    TransformPivot::Median => "Median pivot",
-                })
+                .selected_text(pivot)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
                         &mut settings.pivot,
@@ -646,16 +497,9 @@ impl Editor {
                         "Median of selected roots",
                     );
                 });
-            ui.menu_button(
-                if settings.snap.enabled {
-                    "Snap on"
-                } else {
-                    "Snap off"
-                },
-                |ui| {
-                    snap_controls(ui, &mut settings.snap);
-                },
-            );
+            ui.menu_button(snap, |ui| {
+                snap_controls(ui, &mut settings.snap);
+            });
         }
         if (settings != current || sculpt && clicked_transform)
             && let Err(error) = self.set_transform_settings(settings)

@@ -30,6 +30,7 @@ impl SceneEditEffects {
             }
             Change::LightingSettings(index, ..) if scene == index => &mut self.lighting,
             Change::Entities(index, ..)
+            | Change::EntityName(index, ..)
             | Change::ScriptVisualPointerEvents(index, ..)
             | Change::WorldSelection(index, ..)
             | Change::Transform(index, ..)

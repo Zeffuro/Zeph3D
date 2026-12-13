@@ -49,7 +49,10 @@ impl EditSession {
         let affects = |change: &Change| {
             matches!(
                 change,
-                Change::Entities(..) | Change::AppendedScene(..) | Change::ConvertedScene(..)
+                Change::Entities(..)
+                    | Change::EntityName(..)
+                    | Change::AppendedScene(..)
+                    | Change::ConvertedScene(..)
             )
         };
         let result = result
@@ -249,6 +252,7 @@ impl<'a> Constraints<'a> {
                 | Change::BehaviorGraph { .. }
                 | Change::LightingSettings(..)
                 | Change::Entities(..)
+                | Change::EntityName(..)
                 | Change::AppendedScene(..)
                 | Change::ConvertedScene(..)
                 | Change::Prefabs(..)
