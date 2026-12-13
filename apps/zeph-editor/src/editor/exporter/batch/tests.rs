@@ -386,7 +386,7 @@ fn sequential_batch_detects_changed_selected_content_before_install() -> Result<
     let manifest = br#"{"version":1,"title":"Project","default_scene":"level",
       "scenes":[{"id":"level","title":"Level","background":[0,0,0],
        "geometry":{"type":"entities","entities":[{"id":"actor","name":"Actor","components":[
-         {"type":"zeph/luau-script","version":1,"fields":{"source":"script/selected"}}
+         {"type":"zeph/luau-script","version":1,"required":false,"fields":{"source":"script/selected"}}
        ]}]}}]}"#;
     const SELECTED: &str = "assets/script/selected.luau";
     for (resume, reuse_foreign, changed_input) in [
@@ -480,6 +480,11 @@ fn sequential_batch_detects_changed_selected_content_before_install() -> Result<
         )?;
         wait_for(|| exporter.job.as_ref().is_some_and(Job::is_finished))?;
         let first_receipt = local_output.join(".zeph-export-receipt.json");
+        if !first_receipt.is_file() {
+            wait_for_batch(&mut exporter)?;
+            let first = &exporter.batch.as_ref().unwrap().outcomes[0];
+            anyhow::bail!("First export produced no receipt: {:?}", first.error);
+        }
         let preserved_receipt = fs::read(&first_receipt)?;
         assert_eq!(fs::read(local_output.join(SELECTED))?, b"return 1\n");
         let changed = if changed_input {
