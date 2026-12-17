@@ -24,6 +24,7 @@ macro_rules! impl_bundle {
                     assert!(!types[..index].contains(id), "duplicate component in spawn bundle");
                 }
                 let entity = world.storage.spawn(self);
+                world.changed_structure();
                 EntityId::new(world.id, entity)
             }
         }

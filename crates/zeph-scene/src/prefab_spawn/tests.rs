@@ -33,6 +33,63 @@ fn workshop() -> Result<(Runtime, EntityId)> {
 }
 
 #[test]
+fn retiring_a_prefab_reindexes_surviving_pose_samples() -> Result<()> {
+    let (mut scene, owner) = workshop()?;
+    for _ in 0..7 {
+        scene.spawn(None, LocalTransform::default(), None, None)?;
+    }
+    let first = {
+        let mut state = scene.resources.get_mut::<ScriptState>().unwrap();
+        let spawns = &mut state.prefab_spawns;
+        let first = spawns.spawn(owner, "crate", Vec3::X)?;
+        spawns.spawn(owner, "crate", Vec3::Z)?;
+        first
+    };
+    let step = Duration::from_millis(17);
+    scene.advance_current_pose(step)?;
+    let [retired, survivor] =
+        scene.with_render_world(|world| [world.instances()[0].entity, world.instances()[1].entity]);
+    let mut retired_slot = crate::VisualSlot::default();
+    let mut survivor_slot = crate::VisualSlot::default();
+    {
+        let read = scene.visual_transform_reader();
+        assert!(read(retired, &mut retired_slot).is_some());
+        assert!(read(survivor, &mut survivor_slot).is_some());
+    }
+    let host = scene.spawn(Some(owner), LocalTransform::default(), None, None)?;
+    scene.insert_component(host, 42_u32)?;
+    {
+        let mut state = scene.resources.get_mut::<ScriptState>().unwrap();
+        assert!(state.prefab_spawns.despawn(owner, first));
+    }
+    scene.advance_current_pose(step)?;
+    assert!(scene.extracted_transform(retired).is_none());
+    let read = scene.visual_transform_reader();
+    assert!(read(retired, &mut retired_slot).is_none());
+    assert_eq!(
+        read(survivor, &mut survivor_slot)
+            .unwrap()
+            .w_axis
+            .truncate(),
+        Vec3::Z + Vec3::Y
+    );
+    assert_eq!(
+        scene.extracted_visual_position(survivor),
+        Some(Vec3::Z + Vec3::Y)
+    );
+    let extraction = scene.resources.get::<Extraction>().unwrap();
+    assert_eq!(extraction.local_samples.len(), extraction.nodes.len());
+    for (index, node) in extraction.nodes.iter().enumerate() {
+        assert_eq!(scene.world.get::<Pose>(node.entity)?.node_index, index);
+        assert_eq!(
+            extraction.local_samples[index].is_some(),
+            node.entity != host
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn packed_prefab_spawn_reserves_independent_draw_budgets_until_commit() -> Result<()> {
     let mut scene = Runtime::default();
     let owner = scene.spawn(None, LocalTransform::default(), None, None)?;
@@ -536,6 +593,12 @@ fn script_prefab_observed_rejection_releases_only_that_branch() -> Result<()> {
     assert!(scene.local_translation(entities[0]).is_none());
     assert!(!scene.is_visible_pointer_area(entities[0]));
     assert_eq!(scene.with_visible_pointer_areas(|areas| areas.count()), 1);
+    scene.advance_current_pose(Duration::ZERO)?;
+    scene.with_render_world(|world| {
+        assert_eq!(world.tick(), 1);
+        assert_eq!(world.instances().len(), 1);
+        assert_eq!(world.instances()[0].entity, survivors[0]);
+    });
     scene.advance_current_pose(Duration::from_millis(17))?;
     assert_eq!(scene.luau_fault(owner), None);
     assert!(matches!(

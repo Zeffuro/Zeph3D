@@ -8,12 +8,14 @@ pub const LIGHTING_PASSES: usize = 6;
 pub const LIGHTING_SHADER: &str = concat!(
     include_str!("../shaders/geometry/coverage.wgsl"),
     include_str!("../shaders/lighting/lighting.wgsl"),
+    include_str!("../shaders/lighting/directional_shadow.wgsl"),
     include_str!("../shaders/lighting/local_shadow.wgsl"),
     include_str!("../shaders/lighting/material_decals.wgsl"),
 );
 pub const LIGHTING_BASE_SHADER: &str = concat!(
     include_str!("../shaders/geometry/coverage.wgsl"),
     include_str!("../shaders/lighting/lighting.wgsl"),
+    include_str!("../shaders/lighting/directional_shadow.wgsl"),
     include_str!("../shaders/lighting/local_shadow.wgsl"),
     include_str!("../shaders/lighting/material_decals_disabled.wgsl"),
 );
@@ -24,6 +26,7 @@ pub const HDR_OVERLAY_SHADER: &str = concat!(
     include_str!("../shaders/composition/hdr_overlay.wgsl")
 );
 
+mod camera_lights;
 mod cascades;
 mod material_decals;
 pub use material_decals::*;
@@ -32,7 +35,7 @@ mod graph;
 mod inputs;
 mod local_shadow;
 mod local_shadow_cache;
-pub use cascades::ShadowCascadeUniform;
+pub use cascades::{ShadowCascadeUniform, cascade_tile_size};
 pub use environment::*;
 pub use graph::*;
 pub use inputs::LightingInputs;
@@ -71,6 +74,7 @@ pub struct LightingUniforms {
     pub shadow_cascades: ShadowCascadeUniform,
     pub local_shadows: LocalShadowUniform,
     pub sky_matrix: [[f32; 4]; 4],
+    // The first w stores intensity minus one so zeroed uniforms keep neutral fill.
     pub environment_irradiance: [[f32; 4]; 9],
     pub grade_ranges: [[f32; 4]; 3],
     pub screen_edges: ScreenEdgeUniform,
@@ -384,11 +388,19 @@ impl LightingFrame<'_> {
                 && matches!(encoding, 0.0 | 1.0),
             "invalid lighting uniforms"
         );
+        ensure!(
+            (-1.0..=3.0).contains(&u.environment_irradiance[0][3]),
+            "invalid environment intensity uniform"
+        );
         if environment == 3.0 {
             ensure!(
-                u.environment_irradiance.iter().all(|coefficient| {
-                    coefficient[3] == 0.0 && coefficient[..3].iter().all(|value| value.is_finite())
-                }),
+                u.environment_irradiance
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite())
+                    && u.environment_irradiance[1..]
+                        .iter()
+                        .all(|coefficient| coefficient[3] == 0.0),
                 "invalid environment irradiance uniforms"
             );
         }
@@ -482,6 +494,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validates_environment_fill_for_presets_and_imported_maps() {
+        let mut frame = LightingFrame {
+            radiance_3d: None,
+            material_decals: None,
+            environment: None,
+            vertices: &[],
+            uniforms: LightingUniforms::zeroed(),
+        };
+        frame.uniforms.sun[2] = 1.0;
+        let handle = crate::TextureSlots::default().insert(());
+        for mode in [0.0, 1.0, 2.0, 3.0] {
+            frame.uniforms.settings[1] = mode;
+            frame.environment = (mode >= 2.0).then_some(handle);
+            for offset in [-1.0, 0.0, 3.0] {
+                frame.uniforms.environment_irradiance[0][3] = offset;
+                frame.validate().unwrap();
+            }
+            for invalid in [-1.01, 3.01, f32::NAN, f32::INFINITY] {
+                frame.uniforms.environment_irradiance[0][3] = invalid;
+                assert!(frame.validate().is_err());
+            }
+        }
+        frame.uniforms.environment_irradiance[0][3] = 0.0;
+        frame.uniforms.environment_irradiance[1][3] = 0.5;
+        assert!(frame.validate().is_err());
     }
 
     #[test]

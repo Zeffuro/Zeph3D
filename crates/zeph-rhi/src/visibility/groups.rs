@@ -21,6 +21,7 @@ pub(super) const MAX_AUTHORED_VERTICES: usize =
 #[derive(Clone, Debug)]
 pub(super) struct MeshGroups {
     pub(super) draw_ends: Box<[u32]>,
+    group_by_draw: Box<[u16]>,
     pub(super) draw_counts: Box<[u32]>,
     pub(super) base_index_count: usize,
     pub(super) lods: Box<[MeshLodLayout]>,
@@ -28,6 +29,16 @@ pub(super) struct MeshGroups {
 }
 
 impl MeshGroups {
+    fn draw_lookup(ends: &[u32]) -> Box<[u16]> {
+        const { assert!(MAX_AUTHORED_GROUPS <= u16::MAX as usize) };
+        const { assert!(MAX_VISIBILITY_MESH_GROUPS <= u16::MAX as usize) };
+        let mut lookup = Vec::with_capacity(ends.last().copied().unwrap_or(0) as usize);
+        for (group, &end) in ends.iter().enumerate() {
+            lookup.resize(end as usize, group as u16);
+        }
+        lookup.into_boxed_slice()
+    }
+
     fn matches_draw_groups(&self, groups: &[Vec<u32>]) -> bool {
         if self.draw_ends.len() != groups.len() {
             return false;
@@ -209,6 +220,7 @@ impl VisibilityMesh {
             retained_vertices,
             lods: MeshLodLayout::default(),
             groups: Some(Arc::new(MeshGroups {
+                group_by_draw: MeshGroups::draw_lookup(&draw_ends),
                 draw_ends: draw_ends.into(),
                 draw_counts: draw_counts.into(),
                 base_index_count,
@@ -284,6 +296,7 @@ impl VisibilityMesh {
         let data = Arc::get_mut(&mut packed.0).unwrap();
         data.indices.extend(detail_indices);
         data.groups = Some(Arc::new(MeshGroups {
+            group_by_draw: MeshGroups::draw_lookup(&draw_ends),
             draw_ends: draw_ends.into(),
             draw_counts: draw_counts.into(),
             base_index_count,
@@ -300,9 +313,15 @@ impl VisibilityMesh {
             .map_or(&[], |groups| &groups.draw_ends)
     }
 
+    #[inline]
     pub fn draw_group(&self, draw: usize) -> usize {
-        self.draw_group_ends()
-            .partition_point(|&end| (end as usize) <= draw)
+        let Some(groups) = &self.0.groups else {
+            return 0;
+        };
+        groups
+            .group_by_draw
+            .get(draw)
+            .map_or(groups.draw_ends.len(), |&group| usize::from(group))
     }
 
     pub(super) fn group_draw_start(&self, group: usize) -> usize {

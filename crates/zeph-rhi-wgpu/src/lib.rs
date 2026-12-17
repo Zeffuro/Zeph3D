@@ -599,14 +599,29 @@ impl WgpuRenderer {
             return frame.with_cpu_visibility(|frame| self.draw_normal(frame, acquired));
         }
         self.render.validate_frame(frame)?;
+        let mut mark = self
+            .render
+            .timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let mut lap = || {
+            mark.as_mut().map_or(0, |previous| {
+                let now = std::time::Instant::now();
+                let elapsed = now.duration_since(*previous);
+                *previous = now;
+                elapsed.as_nanos() as u64
+            })
+        };
         let Some(output) = (match acquired {
             Some(surface) => Some(surface),
             None => self.acquire_surface()?,
         }) else {
             return Ok(FrameStatus::Skipped);
         };
+        let acquire_ns = lap();
         self.render
             .prepare_passes(self.extent, frame, FrameOutput::Surface)?;
+        let prepare_ns = lap();
         let view = output
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -632,8 +647,14 @@ impl WgpuRenderer {
         if viewport && let Some(timing) = &self.render.timing {
             timing.begin_interval(&mut encoder);
         }
-        self.render
-            .encode_target(&mut encoder, target, frame, None, None)?;
+        let mut shade = None;
+        self.render.encode_target(
+            &mut encoder,
+            target,
+            frame,
+            None,
+            self.render.timing.is_some().then_some(&mut shade),
+        )?;
         if let Some(lighting) = frame.lighting {
             if let Some(timing) = &self.render.timing {
                 timing.resolve_lighting_frame(&mut encoder, lighting, gpu_visibility, viewport);
@@ -649,19 +670,31 @@ impl WgpuRenderer {
         }
         Self::encode_overlay(self.overlay.as_ref(), &mut encoder, &view);
         output.prepare_present(&mut encoder);
+        let encode_ns = lap();
         let submission = self.render.submit_target(encoder, frame, false)?;
+        let submit_ns = lap();
         if !self.present(output)? {
             return Ok(FrameStatus::Skipped);
         }
+        let present_ns = lap();
         let gpu_ns = if let Some(timing) = &self.render.timing {
             if let Some(lighting) = frame.lighting {
-                let result = timing.read_lighting_frame(
+                let mut result = timing.read_lighting_frame(
                     &self.render.device,
                     submission,
                     lighting,
                     gpu_visibility,
                     viewport,
                 )?;
+                result.surface_cpu = Some(zeph_rhi::SurfaceCpuTimings {
+                    acquire_ns,
+                    prepare_ns,
+                    encode_ns,
+                    submit_ns,
+                    present_ns,
+                    timestamp_completion_ns: lap(),
+                });
+                result.indexed_visibility = self.render.indexed_visibility(frame, shade);
                 self.presented_lighting = Some(result);
                 Some(
                     result.lighting_pass_ns.into_iter().sum::<f64>()

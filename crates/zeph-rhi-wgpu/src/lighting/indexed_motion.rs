@@ -13,10 +13,7 @@ use super::{
 use crate::{
     gpu_errors,
     render::{radiance_3d::VERTEX_STRIDE, temporal_pose_capacity},
-    visibility::{
-        INDEXED_BASIS_BUFFERS, INDEXED_MATERIAL_BUFFERS, IndexedCamera, IndexedGeometry,
-        IndexedShadeSubmission,
-    },
+    visibility::{IndexedCamera, IndexedGeometry, IndexedShadeSubmission},
 };
 
 type Matrix = [[f32; 4]; 4];
@@ -102,6 +99,7 @@ impl Lighting {
                     IndexedMotion::new(
                         device,
                         capacity,
+                        self.screen_scale,
                         self.ray_shadows.is_some(),
                         self.material_decals.is_some(),
                     )
@@ -191,11 +189,18 @@ impl Lighting {
                 "vs_hdr_indexed_motion_direct_radiance_mask",
             ],
         };
-        let buffers = if basis {
-            &INDEXED_BASIS_BUFFERS[..]
+        let layout = self.indexed.packing.layout();
+        let mut vertex_buffers = layout.buffers();
+        if basis && crate::visibility::prepared_normals(device) {
+            vertex_buffers[2].array_stride = crate::visibility::HDR_BASIS.array_stride;
+        }
+        let buffers = &vertex_buffers[..if basis {
+            3
+        } else if indirect {
+            1
         } else {
-            &INDEXED_MATERIAL_BUFFERS[..if indirect { 1 } else { 2 }]
-        };
+            2
+        }];
         let create = |vertex, fragment| {
             geometry_pipeline_targets(
                 device,
@@ -469,12 +474,18 @@ impl Lighting {
 }
 
 impl IndexedMotion {
-    fn new(device: &wgpu::Device, capacity: u64, ray_shadows: bool, material_decals: bool) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        capacity: u64,
+        screen_scale: Option<u32>,
+        ray_shadows: bool,
+        material_decals: bool,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Indexed HDR motion shader"),
             source: wgpu::ShaderSource::Wgsl(
                 [
-                    super::lighting_source(ray_shadows, material_decals).as_ref(),
+                    super::lighting_source(screen_scale, ray_shadows, material_decals).as_ref(),
                     INDEXED_HDR_WGSL,
                     concat!(
                         include_str!("../../shaders/viewport/reprojection.wgsl"),

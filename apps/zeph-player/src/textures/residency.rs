@@ -3,8 +3,7 @@ use std::{collections::BTreeMap, ops::RangeInclusive, time::Instant};
 use anyhow::{Context, Result, ensure};
 use zeph_asset::{AssetId, Texture};
 use zeph_render::{
-    IndexedTextureDemand, PreparedTexture, Project, SceneFrame, SceneRenderer, SceneTextureCache,
-    TextureSource,
+    IndexedTextureDemand, Project, SceneFrame, SceneRenderer, SceneTextureCache, TextureSource,
 };
 use zeph_rhi::{Extent, Renderer, TextureFormat, TextureHandle};
 
@@ -93,6 +92,7 @@ impl Residency {
         );
         let candidates = scene.texture_mip_candidates(project)
             .context("texture mip budgeting requires an authored indexed HDR scene without radiance cascades")?;
+        let formats = super::compact(project);
         let entries: BTreeMap<_, _> = project
             .texture_assets()
             .filter(|(id, texture)| {
@@ -100,10 +100,13 @@ impl Residency {
             })
             .filter_map(|(id, texture)| {
                 let layout = |first_level| {
-                    let (format, bytes) =
-                        PreparedTexture::mip_layout(texture, first_level, force_rgba8, |format| {
-                            target.supports_texture_format(format)
-                        })?;
+                    let (format, bytes) = super::blocks::layout(
+                        texture,
+                        first_level,
+                        formats.get(id).copied(),
+                        force_rgba8,
+                        |format| target.supports_texture_format(format),
+                    )?;
                     Some(Payload { format, bytes })
                 };
                 let full_mips = layout(0)?;
@@ -140,7 +143,12 @@ impl Residency {
                 target,
                 sources,
                 force_rgba8,
-                |id| u32::from(entries.contains_key(id)),
+                |id| {
+                    (
+                        u32::from(entries.contains_key(id)),
+                        formats.get(id).copied(),
+                    )
+                },
                 0..=steady_limit - minimum,
             )?;
             minimum += bytes;
@@ -172,10 +180,16 @@ impl Residency {
         limit: u64,
         force_rgba8: bool,
     ) -> Result<u64> {
+        let formats = super::compact(project);
         let mut total = 0;
         scene.prepare_textures_batched(project, cache, |sources| {
-            let (handles, bytes) =
-                upload_selected(target, sources, force_rgba8, |_| 0, 0..=limit - total)?;
+            let (handles, bytes) = upload_selected(
+                target,
+                sources,
+                force_rgba8,
+                |id| (0, formats.get(id).copied()),
+                0..=limit - total,
+            )?;
             total += bytes;
             Ok(handles)
         })?;
@@ -238,7 +252,8 @@ impl Residency {
     fn request(&mut self, id: AssetId, promote: bool, tick: u32) -> Result<()> {
         let (old_bytes, next, _) = self.replacement_sizes(&id, promote)?;
         let texture = self.entries[&id].texture.clone();
-        let preparation = Preparation::start(texture, u32::from(!promote), next.format)?;
+        let preparation =
+            Preparation::start(texture, u32::from(!promote), next.format, next.bytes)?;
         println!(
             "Texture mip request {tick}: {} {id}, {} bytes",
             action(promote),
@@ -394,7 +409,7 @@ impl Residency {
             target,
             &[TextureSource::Cooked(id, &self.entries[id].texture)],
             next.format.block_extent() == 1,
-            |_| u32::from(!promote),
+            |_| (u32::from(!promote), Some(next.format)),
             next.bytes..=next.bytes,
         )?;
         let [handle] = handles.as_slice() else {
@@ -449,7 +464,7 @@ fn upload_selected(
     target: &mut (impl Target + ?Sized),
     sources: &[TextureSource<'_>],
     force_rgba8: bool,
-    first_level: impl Fn(&AssetId) -> u32,
+    first_level: impl Fn(&AssetId) -> (u32, Option<TextureFormat>),
     allowed_bytes: RangeInclusive<u64>,
 ) -> Result<(Vec<TextureHandle>, u64)> {
     super::upload(

@@ -1,8 +1,74 @@
+use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use zeph_gameplay::{GameplayValue, properties::EntityAnimationProperties};
 use zeph_input::Action;
 
 use super::AnimationCondition;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationDirection {
+    Forward,
+    ForwardRight,
+    Right,
+    BackwardRight,
+    Backward,
+    BackwardLeft,
+    Left,
+    ForwardLeft,
+}
+
+impl AnimationDirection {
+    pub const ALL: [Self; 8] = [
+        Self::Forward,
+        Self::ForwardRight,
+        Self::Right,
+        Self::BackwardRight,
+        Self::Backward,
+        Self::BackwardLeft,
+        Self::Left,
+        Self::ForwardLeft,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Forward => "Forward",
+            Self::ForwardRight => "Forward right",
+            Self::Right => "Right",
+            Self::BackwardRight => "Backward right",
+            Self::Backward => "Backward",
+            Self::BackwardLeft => "Backward left",
+            Self::Left => "Left",
+            Self::ForwardLeft => "Forward left",
+        }
+    }
+
+    pub(crate) fn from_motion(delta: Vec2, heading: Vec3) -> Option<Self> {
+        let forward = Vec2::new(heading.x, heading.z);
+        let along = forward.dot(delta);
+        let right = forward.perp_dot(delta);
+        if !along.is_finite() || !right.is_finite() || (along == 0.0 && right == 0.0) {
+            return None;
+        }
+        let diagonal = std::f32::consts::SQRT_2 - 1.0;
+        Some(if right.abs() <= along.abs() * diagonal {
+            if along > 0.0 {
+                Self::Forward
+            } else {
+                Self::Backward
+            }
+        } else if along.abs() <= right.abs() * diagonal {
+            if right > 0.0 { Self::Right } else { Self::Left }
+        } else {
+            match (along > 0.0, right > 0.0) {
+                (true, true) => Self::ForwardRight,
+                (true, false) => Self::ForwardLeft,
+                (false, true) => Self::BackwardRight,
+                (false, false) => Self::BackwardLeft,
+            }
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +89,7 @@ pub enum AnimationControllerSample {
     Spatial {
         grounded: bool,
         auto_stepping: bool,
+        direction: Option<AnimationDirection>,
         horizontal_speed: f32,
         vertical_speed: f32,
     },
@@ -74,6 +141,9 @@ where
             ),
             AnimationCondition::ControllerAirborneOutsideStep => matches!(
                 self.controller, Some(AnimationControllerSample::Spatial { grounded: false, auto_stepping: false, .. })
+            ),
+            AnimationCondition::ControllerDirection { direction } => matches!(
+                self.controller, Some(AnimationControllerSample::Spatial { direction: Some(value), .. }) if value == *direction
             ),
             AnimationCondition::ControllerSpeed {
                 speed,

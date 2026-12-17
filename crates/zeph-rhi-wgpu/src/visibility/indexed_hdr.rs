@@ -24,12 +24,14 @@ pub(crate) enum IndexedCamera<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum IndexedIndirectRanges<'a> {
     Uniform(u32),
+    Counted(&'a super::counted::Counted),
     MixedLods(&'a MixedLodView),
 }
 
 impl IndexedIndirectRanges<'_> {
     pub(super) fn pipeline_index(self) -> usize {
         match self {
+            Self::Counted(_) => 0,
             Self::Uniform(levels) => usize::from(levels > 1),
             Self::MixedLods(_) => 2,
         }
@@ -37,6 +39,7 @@ impl IndexedIndirectRanges<'_> {
 
     fn arguments(self, draw: usize) -> (u64, u32) {
         let (first, levels) = match self {
+            Self::Counted(_) => (draw as u64, 1),
             Self::Uniform(levels) => (draw as u64 * u64::from(levels), levels),
             Self::MixedLods(layout) => {
                 let (first, levels) = layout.draw_arguments(draw);
@@ -63,7 +66,36 @@ pub(crate) struct IndexedGeometry<'a> {
     pub(crate) textures: &'a Textures,
 }
 
-impl IndexedCamera<'_> {
+impl<'a> IndexedCamera<'a> {
+    pub(crate) fn slot_stream(self) -> Option<&'a wgpu::Buffer> {
+        match self {
+            Self::Indirect {
+                storage,
+                ranges: IndexedIndirectRanges::Counted(_),
+                ..
+            } => Some(storage[1]),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn single_level_arguments(
+        self,
+    ) -> Option<(&'a wgpu::Buffer, Option<&'a super::counted::Counted>)> {
+        match self {
+            Self::Indirect {
+                arguments,
+                ranges: IndexedIndirectRanges::Uniform(1),
+                ..
+            } => Some((arguments, None)),
+            Self::Indirect {
+                arguments,
+                ranges: IndexedIndirectRanges::Counted(counted),
+                ..
+            } => Some((arguments, Some(counted))),
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_basis(self) -> bool {
         matches!(self, Self::Direct { basis: Some(_), .. })
     }
@@ -134,6 +166,10 @@ impl IndexedCamera<'_> {
 }
 
 impl<'a> IndexedGeometry<'a> {
+    pub(crate) fn bind_shadow_mesh(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.mesh.bind_shadow(pass);
+    }
+
     pub(crate) fn bind_mesh(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.mesh.bind(pass);
     }

@@ -159,6 +159,36 @@ fn manifest() -> Value {
 }
 
 #[test]
+fn environment_intensity_is_independent_of_direct_light_and_exposure() -> Result<()> {
+    let mut definition = manifest();
+    for (intensity, offset) in [(0.0, -1.0), (1.0, 0.0), (4.0, 3.0)] {
+        definition["scenes"][0]["geometry"]["environment_intensity"] = json!(intensity);
+        let project =
+            Project::read_with_assets(&showcase(), serde_json::to_vec(&definition)?.as_slice())?;
+        let mut scene = SceneRenderer::new(&project, project.scene_index(Some(SCENE))?)?;
+        let (initial, _, _) = sample(&project, &mut scene, 0)?;
+        assert_eq!(initial.environment_irradiance[0], [0.0, 0.0, 0.0, offset]);
+        assert_eq!(initial.settings, [0.0; 4]);
+        assert_eq!(initial.sun[3], 2.0);
+        scene.configure_lighting(LightingOverrides {
+            environment: Some(LightingEnvironment::Courtyard),
+            view: Some(LightingView::Environment),
+            ..Default::default()
+        })?;
+        let (changed, _, _) = sample(&project, &mut scene, 0)?;
+        assert_eq!(changed.settings, [0.0, 1.0, 4.0, 0.0]);
+        assert_eq!(
+            changed.environment_irradiance,
+            initial.environment_irradiance
+        );
+        assert_eq!(changed.sun, initial.sun);
+    }
+    definition["scenes"][0]["geometry"]["environment_intensity"] = json!(4.1);
+    assert!(Project::read_manifest(serde_json::to_vec(&definition)?.as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
 fn runtime_effect_overrides_restore_authored_gpu_uniforms() -> Result<()> {
     use crate::settings::{SceneEffect, SettingsLayers, SettingsPatch};
 

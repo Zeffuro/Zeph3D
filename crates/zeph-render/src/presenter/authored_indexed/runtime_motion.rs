@@ -3,7 +3,7 @@ use std::{collections::HashSet, time::Duration};
 use anyhow::{Context, Result};
 use glam::Vec3;
 use zeph_rhi::VisibilityMesh;
-use zeph_scene::{DrawInstance, EntityId, Runtime};
+use zeph_scene::{DrawInstance, EntityId, Runtime, VisualSlot};
 
 use crate::{BehaviorStateMachine, Entity, EntityScene, physics_2d, picking::AuthoredGeometry};
 
@@ -29,6 +29,7 @@ pub(super) struct RuntimeMotion {
 
 struct Placement {
     entity: EntityId,
+    visual_slot: VisualSlot,
     slot: usize,
     geometry_center: Vec3,
     skin: Option<usize>,
@@ -136,6 +137,7 @@ impl AuthoredIndexed {
             } else if moves {
                 placements.push(Placement {
                     entity: pick.entity,
+                    visual_slot: VisualSlot::default(),
                     slot: pick.slot,
                     geometry_center: pick.geometry_center,
                     skin: pick.skin,
@@ -213,13 +215,14 @@ impl AuthoredIndexed {
         let mut updates = VertexUpdates::default();
         let mut skin_poses = Vec::new();
         let mut rigid_poses = Vec::new();
-        for (placement, &previous) in motion.placements.iter().zip(&motion.previous) {
+        let read_transform = runtime.visual_transform_reader();
+        for (placement, &previous) in motion.placements.iter_mut().zip(&motion.previous) {
             if placement.rigid_body.is_some() && !motion.changed_visuals.contains(&placement.entity)
             {
                 motion.samples.push(previous);
                 continue;
             }
-            let transform = runtime.extracted_visual_transform(placement.entity);
+            let transform = read_transform(placement.entity, &mut placement.visual_slot);
             let sample = match (transform, placement.skin, placement.rigid_body) {
                 (Some(model), Some(index), _) => {
                     let input = input.as_mut().context("missing indexed skin sampler")?;

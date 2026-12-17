@@ -2,7 +2,7 @@ use std::mem::{self, size_of};
 use std::ptr;
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
+    HID_USAGE_GENERIC_KEYBOARD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC, MOUSE_MOVE_ABSOLUTE,
 };
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,6 +26,24 @@ use crate::event::ElementState;
 use crate::event_loop::DeviceEvents;
 use crate::keyboard::{KeyCode, PhysicalKey};
 use crate::platform_impl::platform::util;
+
+pub(super) fn is_relative_mouse_motion(flags: u16) -> bool {
+    // MOUSE_MOVE_RELATIVE is zero, so a flag-presence test always succeeds.
+    !util::has_flag(u32::from(flags), MOUSE_MOVE_ABSOLUTE)
+}
+
+#[test]
+fn absolute_mouse_packets_do_not_produce_relative_motion() {
+    use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+        MOUSE_MOVE_NOCOALESCE, MOUSE_MOVE_RELATIVE, MOUSE_VIRTUAL_DESKTOP,
+    };
+
+    for extra in [0, MOUSE_MOVE_NOCOALESCE] {
+        assert!(is_relative_mouse_motion((MOUSE_MOVE_RELATIVE | extra) as u16));
+        assert!(!is_relative_mouse_motion((MOUSE_MOVE_ABSOLUTE | extra) as u16));
+    }
+    assert!(!is_relative_mouse_motion((MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP) as u16));
+}
 
 #[allow(dead_code)]
 pub fn get_raw_input_device_list() -> Option<Vec<RAWINPUTDEVICELIST>> {

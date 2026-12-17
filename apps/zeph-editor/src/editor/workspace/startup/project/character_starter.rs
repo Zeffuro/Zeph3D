@@ -133,26 +133,28 @@ mod tests {
         };
         let (_, session) = draft.create()?;
         let project = session.project();
-        let mut renderer = SceneRenderer::new(project, project.scene_index(None)?)?;
-        let mut input = Router::new(project.input_map())?;
-        input.keyboard_button(Key::J, true, Default::default())?;
-        for tick in 1..=45 {
-            step(project, &mut renderer, &mut input, tick)?;
+        for (key, sign) in [(Key::J, -1.0), (Key::L, 1.0)] {
+            let mut renderer = SceneRenderer::new(project, project.scene_index(None)?)?;
+            let mut input = Router::new(project.input_map())?;
+            input.keyboard_button(key, true, Default::default())?;
+            for tick in 1..=45 {
+                step(project, &mut renderer, &mut input, tick)?;
+            }
+            input.keyboard_button(key, false, Default::default())?;
+            let before = renderer.character_snapshot().context("missing player")?;
+            let [x, _, z] = before.feet;
+            assert!(
+                sign * (before.camera_target[0] - before.camera_eye[0]) > 4.0,
+                "{before:?}"
+            );
+            input.keyboard_button(Key::W, true, Default::default())?;
+            for tick in 46..=60 {
+                step(project, &mut renderer, &mut input, tick)?;
+            }
+            let after = renderer.character_snapshot().context("missing player")?;
+            assert!(sign * (after.feet[0] - x) > 0.6, "{after:?}");
+            assert!((after.feet[2] - z).abs() < 0.04, "{after:?}");
         }
-        input.keyboard_button(Key::J, false, Default::default())?;
-        let before = renderer.character_snapshot().context("missing player")?;
-        let [x, _, z] = before.feet;
-        assert!(
-            before.camera_target[0] - before.camera_eye[0] > 4.0,
-            "{before:?}"
-        );
-        input.keyboard_button(Key::W, true, Default::default())?;
-        for tick in 46..=60 {
-            step(project, &mut renderer, &mut input, tick)?;
-        }
-        let after = renderer.character_snapshot().context("missing player")?;
-        assert!(after.feet[0] - x > 0.6, "{after:?}");
-        assert!((after.feet[2] - z).abs() < 0.04, "{after:?}");
         Ok(())
     }
 

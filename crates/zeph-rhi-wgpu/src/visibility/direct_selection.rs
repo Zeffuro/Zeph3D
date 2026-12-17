@@ -8,6 +8,7 @@ pub(super) struct DirectSelection {
     static_slots: Vec<u32>,
     moving_slots: Vec<u32>,
     next_moving_slots: Vec<u32>,
+    packed_slots: Vec<usize>,
     changed: Vec<Range<usize>>,
 }
 
@@ -26,12 +27,20 @@ impl DirectSelection {
                 && same_selection_view(resident, *view, batch.view)
         });
         if !same_static {
+            batch.select_camera(slots);
             self.static_slots.clear();
-            self.static_slots.extend(
-                (0..resident.len())
-                    .filter(|&slot| !partition.is_moving(slot) && batch.camera_contains(slot))
-                    .map(|slot| slot as u32),
-            );
+            self.moving_slots.clear();
+            self.packed_slots.clear();
+            for (packed, &slot) in slots.iter().enumerate() {
+                if partition.is_moving(slot as usize) {
+                    self.moving_slots.push(slot);
+                    self.packed_slots.push(packed);
+                } else {
+                    self.static_slots.push(slot);
+                }
+            }
+            self.key = Some((resident.clone(), batch.view));
+            return false;
         }
         self.next_moving_slots.clear();
         self.next_moving_slots.extend(
@@ -42,15 +51,17 @@ impl DirectSelection {
                 .filter(|&slot| batch.camera_contains(slot))
                 .map(|slot| slot as u32),
         );
-        let unchanged = same_static && self.moving_slots == self.next_moving_slots;
+        let unchanged = self.moving_slots == self.next_moving_slots;
         if !unchanged {
             std::mem::swap(&mut self.moving_slots, &mut self.next_moving_slots);
             slots.clear();
+            self.packed_slots.clear();
             let mut stationary = self.static_slots.iter().copied().peekable();
             for &moving in &self.moving_slots {
                 while let Some(slot) = stationary.next_if(|&slot| slot < moving) {
                     slots.push(slot);
                 }
+                self.packed_slots.push(slots.len());
                 slots.push(moving);
             }
             slots.extend(stationary);
@@ -66,8 +77,8 @@ impl DirectSelection {
         poses: &mut [VisibilityInstance],
     ) -> &[Range<usize>] {
         self.changed.clear();
-        for &slot in &self.moving_slots {
-            let packed = slots.binary_search(&slot).unwrap();
+        for &packed in &self.packed_slots {
+            let slot = slots[packed];
             let incoming = batch.instance(slot as usize);
             if bytemuck::bytes_of(&poses[packed]) == bytemuck::bytes_of(incoming) {
                 continue;

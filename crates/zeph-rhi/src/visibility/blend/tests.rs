@@ -263,6 +263,22 @@ fn authored_visibility_compacts_wide_groups_for_blending_and_shadows() -> Result
     for mode in [IndexedTransparency::Sorted, IndexedTransparency::Weighted] {
         blend.prepare_for(with_resident(&moving), mode)?;
         assert_eq!(blend.visible_ids(), Some(&[1, 2][..]));
+        let current = with_resident(&moving);
+        for (mask, ids) in [
+            (&[false, true, false][..], &[2][..]),
+            (&[false, false, true][..], &[1][..]),
+            (&[][..], &[1, 2][..]),
+        ] {
+            let batch = current.visibility.unwrap().with_camera_occlusion(mask);
+            blend.prepare_for(
+                Frame {
+                    visibility: Some(batch),
+                    ..current
+                },
+                mode,
+            )?;
+            assert_eq!(blend.visible_ids(), Some(ids));
+        }
         blend.prepare_for(with_resident(&hidden), mode)?;
         assert_eq!(blend.visible_ids(), Some(&[][..]));
         assert!(blend.runs().is_empty());

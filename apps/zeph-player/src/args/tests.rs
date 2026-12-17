@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn rigid_batching_is_opt_in_and_yields_to_ray_shadows() -> Result<()> {
+    let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));
+    let player = parse(&[])?.unwrap();
+    assert_eq!(player.rigid_batching(None), RigidBatching::Disabled);
+    assert_eq!(player.rigid_batching(Some("yes")), RigidBatching::Disabled);
+    assert_eq!(player.rigid_batching(Some("1")), RigidBatching::Adjacent);
+    assert_eq!(
+        player.rigid_batching(Some("reorder")),
+        RigidBatching::Reorder
+    );
+    let ray = parse(&["--capture", "frame.png", "--aa", "taa", "--ray-shadows"])?.unwrap();
+    for value in ["1", "reorder"] {
+        assert_eq!(ray.rigid_batching(Some(value)), RigidBatching::Disabled);
+    }
+    Ok(())
+}
+
+#[test]
 fn launch_graphics_presets_have_precedence_without_changing_saved_settings() -> Result<()> {
     use zeph_render::settings::{FoliageDensityMode, SceneEffect, SettingsSource};
     let parse = |values: &[&str]| Args::parse(values.iter().map(OsString::from));

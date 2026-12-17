@@ -1095,6 +1095,7 @@ fn append_scene(
         cameras: Default::default(),
         camera_terrain_probe: Default::default(),
         source_mesh_coordinates: false,
+        occlusion_culling: false,
         background: [0.012, 0.021, 0.033],
         style: Default::default(),
         projection,

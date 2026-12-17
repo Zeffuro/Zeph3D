@@ -295,6 +295,7 @@ impl EditorApp {
             self.editor.terrain_tools.enabled = false;
             self.editor.cancel_terrain_stroke();
         }
+        self.editor.assets.ask_mesh_textures = self.editor.extensions.current().ask_mesh_textures;
         if self.editor.poll_assets() {
             Editor::request_ui_inspector(ui.ctx());
         }
@@ -532,7 +533,7 @@ impl EditorApp {
             self.show_document_dialog(ui.ctx());
             return;
         }
-        if self.editor.show_recovery(ui.ctx()) {
+        if self.editor.assets.show_texture_prompt(ui.ctx()) || self.editor.show_recovery(ui.ctx()) {
             return;
         }
         if let Some(created) = self.editor.show_new_scene_dialog(ui.ctx()) {

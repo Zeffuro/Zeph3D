@@ -486,8 +486,13 @@ impl Controller {
                     "lighting_preview": lighting_preview,
                     "recipe_preview": editor.showing_recipe_preview(),
                 });
+                #[cfg(feature = "wasm")]
+                let rust_build = editor.project_rust.inspect();
+                #[cfg(not(feature = "wasm"))]
+                let rust_build = serde_json::Value::Null;
                 return Ok(json!({
                     "project": editor.session.inspect(),
+                    "rust_build": rust_build,
                     "scene": editor.session.inspect_scene(&editor.selected)?,
                     "demo_conversion": editor.demo_conversion_preview(),
                     "animation": editor.inspect_animation(),

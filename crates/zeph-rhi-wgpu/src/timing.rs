@@ -15,6 +15,7 @@ pub(crate) struct Timing {
     resolve: wgpu::Buffer,
     readback: Option<wgpu::Buffer>,
     ns_per_tick: f64,
+    directional_reused: Cell<bool>,
     local_atlas_reused: Cell<bool>,
     hdr_screen_edges: Cell<bool>,
 }
@@ -58,6 +59,7 @@ impl Timing {
             resolve,
             readback,
             ns_per_tick,
+            directional_reused: Cell::new(false),
             local_atlas_reused: Cell::new(false),
             hdr_screen_edges: Cell::new(false),
         })
@@ -184,6 +186,8 @@ impl Timing {
                 })
                 .transpose()?;
             Ok(PresentedLightingTimings {
+                surface_cpu: None,
+                indexed_visibility: None,
                 viewport_ns,
                 lighting_pass_ns: indices.map(|index| index.map_or(0.0, |i| durations[i as usize])),
                 lighting_pass_active: indices.map(|index| index.is_some()),
@@ -209,8 +213,9 @@ impl Timing {
         ))
     }
 
-    pub(crate) fn set_local_atlas_reused(&self, reused: bool) {
-        self.local_atlas_reused.set(reused);
+    pub(crate) fn set_shadow_reuse(&self, directional: bool, local: bool) {
+        self.directional_reused.set(directional);
+        self.local_atlas_reused.set(local);
     }
 
     pub(crate) fn set_hdr_screen_edges(&self, active: bool) {
@@ -229,7 +234,7 @@ impl Timing {
         lighting: LightingFrame<'_>,
     ) -> [Option<u32>; LIGHTING_PASSES] {
         let active = [
-            true,
+            !self.directional_reused.get(),
             true,
             true,
             lighting.uses_bloom(),

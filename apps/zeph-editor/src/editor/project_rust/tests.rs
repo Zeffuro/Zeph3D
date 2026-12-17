@@ -3,6 +3,9 @@ use std::{fs, thread, time::Instant};
 use super::*;
 use crate::editor::Document;
 
+#[cfg(feature = "luau")]
+mod locations;
+
 const PROJECT: &str = r#"{"version":1,"title":"Project Rust","default_scene":"lab",
     "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
         "type":"entities","entities":[{"id":"actor","name":"Actor","visual":{"type":"cube"},
@@ -119,6 +122,8 @@ fn rust_build_preflight_and_output_keep_the_source_pane_stable() -> Result<()> {
         failed: true,
         log: "Compiler output example".into(),
         diagnostics: Vec::new(),
+        last_location: None,
+        output_page: None,
     });
     let failed = rust_panel(&ctx, &mut editor, Vec::new());
     assert_eq!(painted_text(&failed, &source), Some(origin));
@@ -350,11 +355,13 @@ fn project_rust_editor_build_attach_play_and_rebuild() -> Result<()> {
     let broken = source.with_file_name("broken.rs");
     let invalid = "// café\r\n    compile_error!(\"intentional rebuild test\");\r\n";
     fs::write(&broken, invalid)?;
+    let other = "/* λ */ compile_error!(\"second module error\");\n";
+    fs::write(source.with_file_name("other.rs"), other)?;
     editor.assets.save_script(
         &id,
         &source,
         &configured,
-        &format!("{configured}\nmod broken;\n"),
+        &format!("{configured}\nmod broken;\nmod other;\n"),
     )?;
     editor.start_rust_build(&id, true)?;
     let failed = finish(&mut editor, &ctx)?;
@@ -370,6 +377,24 @@ fn project_rust_editor_build_attach_play_and_rebuild() -> Result<()> {
         .context("Missing compiler span in sibling module")?
         .clone();
     assert!(location.label.ends_with(":2:5"), "{}", location.label);
+    let diagnostic = &failed.diagnostics[0];
+    assert!(
+        failed
+            .status
+            .ends_with(&format!("{} ({})", diagnostic.message, diagnostic.label)),
+        "{}",
+        failed.status
+    );
+    assert_eq!(location.message.as_ref(), "intentional rebuild test");
+    let second = failed
+        .diagnostics
+        .iter()
+        .find(|d| d.relative == Path::new("other.rs"))
+        .context("Missing second compiler location")?;
+    assert_eq!(second.message.as_ref(), "second module error");
+    assert_eq!(second.byte, other.find("compile_error").unwrap());
+    assert!(second.label.ends_with(":1:9"), "{}", second.label);
+    assert!(failed.log.contains("Cargo failed"));
     assert_eq!(location.byte, invalid.find("compile_error").unwrap());
     editor
         .script_editor

@@ -20,6 +20,7 @@ const SETTINGS_REQUEST: &str = "open-project-settings-category";
 enum Category {
     #[default]
     General,
+    Imports,
     Branding,
     InputMap,
     CollisionLayers,
@@ -64,6 +65,10 @@ impl Editor {
             "general project default ui hud inherit runtime user interface",
         );
         let general = name || default_scene || default_ui;
+        let imports = matches_query(
+            &query,
+            "imports assets gltf glb mesh textures encoding compression default rgba8 uastc etc1s balanced auto",
+        );
         let branding = matches_query(&query, "branding export window title icon png package");
         let input_map = matches_query(
             &query,
@@ -96,6 +101,7 @@ impl Editor {
         );
         let categories = [
             (Category::General, "General", general),
+            (Category::Imports, "Imports", imports),
             (Category::Branding, "Branding", branding),
             (Category::InputMap, "Input Map", input_map),
             (
@@ -162,6 +168,10 @@ impl Editor {
                 {
                     self.execute(command);
                 }
+            }
+            Category::Imports => {
+                let enabled = editable && !self.assets.is_busy();
+                ui.add_enabled_ui(enabled, |ui| self.assets.show_texture_settings(ui));
             }
             Category::InputMap => self.input_panel(ui),
             Category::Branding => {

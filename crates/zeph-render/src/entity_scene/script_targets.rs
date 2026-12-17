@@ -21,7 +21,7 @@ impl EntityScene {
         }
         branches.extend(script_owners);
         if let Some(character) = &self.character
-            && character.resolved_facing() == CharacterFacing::Movement
+            && character.resolved_facing() != CharacterFacing::Fixed
         {
             branches.insert(character.actor.as_str());
         }

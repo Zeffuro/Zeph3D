@@ -148,3 +148,111 @@ fn ancestors(
             .map(|index| extraction.nodes[index].entity),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, time::Duration};
+
+    use super::*;
+    use crate::{LocalTransform, Spin, Visual};
+
+    #[test]
+    fn dense_pose_samples_follow_entities_across_archetypes_and_visibility() -> anyhow::Result<()> {
+        let mut scene = Runtime::default();
+        let root = scene.spawn(
+            None,
+            LocalTransform::default(),
+            Some(Spin {
+                yaw: 0.3,
+                pitch: -0.5,
+                yaw_rate: 2.0,
+                pitch_rate: 0.6,
+            }),
+            None,
+        )?;
+        let mut children = Vec::new();
+        for i in 1..=12 {
+            let local = LocalTransform {
+                translation: Vec3::X * i as f32,
+                scale: Vec3::new(1.0, 0.6, 0.5),
+                ..Default::default()
+            };
+            children.push(scene.spawn(Some(root), local, None, Some(Visual::Mesh(i)))?);
+        }
+        scene.advance(Duration::ZERO)?;
+        scene.track_extracted_visual_changes([children[0]])?;
+        for &id in children.iter().step_by(3) {
+            scene.insert_component(id, 1_u32)?;
+        }
+        scene.world.get_mut::<Pose>(children[0])?.node_index = 2;
+        scene.world.get_mut::<Pose>(children[1])?.node_index = usize::MAX;
+        scene
+            .world
+            .get_mut::<Pose>(children[0])?
+            .set_fixed_translation(Vec3::Y)?;
+        let timing = scene.advance(Duration::from_millis(25))?;
+        assert_eq!(timing.time.interpolation_alpha, 0.5);
+        {
+            let extraction = scene.resources.get::<Extraction>().unwrap();
+            let samples = &extraction.local_samples;
+            assert_eq!(samples.len(), 13);
+            assert!(samples[0].is_some());
+            assert!(samples[1..3].iter().all(Option::is_none));
+            assert!(samples[3..].iter().all(Option::is_some));
+        }
+        let check_draws = |scene: &Runtime| {
+            let parent = Mat4::IDENTITY * scene.extracted_local_transform(root).unwrap();
+            scene.with_render_world(|world| {
+                assert_eq!(world.instances().len(), children.len());
+                for (draw, &id) in world.instances().iter().zip(&children) {
+                    let expected = parent * scene.extracted_local_transform(id).unwrap();
+                    assert_eq!(draw.entity, id);
+                    assert_eq!(
+                        draw.transform.to_cols_array().map(f32::to_bits),
+                        expected.to_cols_array().map(f32::to_bits)
+                    );
+                }
+            });
+        };
+        check_draws(&scene);
+        let mut changes = HashSet::new();
+        scene.take_extracted_visual_changes(&mut changes);
+        assert_eq!(changes, HashSet::from([children[0]]));
+        scene.set_subtree_visible(root, false)?;
+        scene.advance(Duration::ZERO)?;
+        scene.take_extracted_visual_changes(&mut changes);
+        assert_eq!(changes, HashSet::from([children[0]]));
+        scene.with_render_world(|world| assert!(world.instances().is_empty()));
+        scene.publish_translation(root, Vec3::Z)?;
+        scene.set_subtree_visible(root, true)?;
+        scene.advance_current_pose(Duration::ZERO)?;
+        check_draws(&scene);
+        scene.take_extracted_visual_changes(&mut changes);
+        assert_eq!(changes, HashSet::from([children[0]]));
+        scene.advance_current_pose(Duration::ZERO)?;
+        check_draws(&scene);
+        scene.take_extracted_visual_changes(&mut changes);
+        assert!(changes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recycled_pose_cannot_supply_a_missing_generation() -> anyhow::Result<()> {
+        let mut scene = Runtime::default();
+        let stale = scene.spawn(None, LocalTransform::default(), None, Some(Visual::Cube))?;
+        for _ in 0..7 {
+            scene.spawn(None, LocalTransform::default(), None, None)?;
+        }
+        scene.advance(Duration::ZERO)?;
+        let pose = scene.world.remove::<Pose>(stale)?;
+        scene.world.despawn(stale)?;
+        let replacement = scene.world.spawn((pose,));
+        assert_ne!(replacement, stale);
+        let error = scene.advance(Duration::ZERO).unwrap_err();
+        assert_eq!(
+            error.root_cause().downcast_ref::<zeph_ecs::EntityError>(),
+            Some(&zeph_ecs::EntityError::NoSuchEntity(stale))
+        );
+        Ok(())
+    }
+}

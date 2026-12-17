@@ -57,7 +57,8 @@ async function loseDevice(page) {
     const frames = await page.evaluate(() => window.zephProbe.frames);
     const blocked = await snapshot(page);
     assert.match(blocked.error, /WebGPU device was lost/i);
-    assert.match(blocked.status, /Reload the page/);
+    assert.match(blocked.status, /Restore graphics/);
+    assert.ok(await page.locator("#restore").isVisible());
     const event = await page.evaluate(() => window.zephProbe.gpu.at(-1));
     assert.equal(event.reason, "device_lost");
     assert.equal(event.message, blocked.error);
@@ -110,12 +111,29 @@ async function verify(page, url) {
     await page.locator("#capture").click();
     // A lost presentation surface can stop animation callbacks before the next draw.
     await page.evaluate(() => {
+        window.originalFrame = window.requestAnimationFrame;
         window.requestAnimationFrame = () => { window.drawStopped = true; return 0; };
     });
     await page.waitForFunction(() => window.drawStopped, null, {polling: 50});
     const lost = await loseDevice(page);
     await page.evaluate(() => window.refuse());
     assert.deepEqual(await snapshot(page), lost);
+    await page.evaluate(() => {
+        const submit = GPUQueue.prototype.submit;
+        GPUQueue.prototype.submit = function (...args) {
+            const result = submit.apply(this, args);
+            window.requestAnimationFrame = window.originalFrame;
+            GPUQueue.prototype.submit = submit;
+            return result;
+        };
+    });
+    await page.locator("#restore").click();
+    await page.waitForFunction(frames => window.zephProbe.frames > frames + 1, lost.frames);
+    const resumed = await snapshot(page);
+    assert.equal(resumed.state, "playing");
+    assert.equal(resumed.error, null);
+    assert.equal(resumed.locked, false);
+    assert.equal(resumed.dragging, false);
     assert.deepEqual(errors, []);
 }
 

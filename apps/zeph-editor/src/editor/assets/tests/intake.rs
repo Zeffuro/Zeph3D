@@ -1,7 +1,7 @@
 use super::{asset_fixture, inspect, put, settle, settle_using, wait_for_job_progress};
 use crate::editor::assets::{
     AssetBrowser, BrowserKind, ImportDestination, ImportPlacement, IntakeDisposition,
-    ReimportRequest, browse::Area, intake, jobs::JobProgress, source,
+    ReimportRequest, browse::Area, intake, jobs::JobProgress, source, texture_policy::Encoding,
 };
 use std::{
     fs,
@@ -12,7 +12,7 @@ use anyhow::Result;
 use eframe::egui;
 use serde_json::{Value, json};
 use tempfile::tempdir;
-use zeph_asset::{Asset, AssetId, AssetKind, Mesh, Texture};
+use zeph_asset::{Asset, AssetId, AssetKind, CookedAssetDir, Mesh, Texture, TextureEncoding};
 use zeph_ui::{Layer, Layout};
 
 const SWATCH: &[u8] =
@@ -314,7 +314,9 @@ fn asset_intake_cooks_external_model_and_reimports_managed_dependencies() -> Res
     let sign_output = root.path().join("assets").join(sign.relative_path());
     browser.set_filter("texture-only query".into(), Some(BrowserKind::Texture))?;
     browser.change_area(Area::Files);
+    browser.form.texture_encoding = Some(Encoding::Rgba8);
     browser.start_intake(paths.clone(), Some(cooker.clone()))?;
+    assert!(browser.form.texture_encoding.is_none());
     settle(&mut browser);
     let data = inspect(&browser);
     let errors = data["outcome"]["message"]["errors"].as_array().unwrap();
@@ -353,6 +355,14 @@ fn asset_intake_cooks_external_model_and_reimports_managed_dependencies() -> Res
     let asset = Asset::decode(&raw)?;
     let mesh = Mesh::decode(&asset)?;
     assert_eq!(mesh.shared_texture_dependencies().len(), 1);
+    let settings = root.path().join("zeph-import.json");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(
+        policy["mesh_overrides"],
+        json!({"mesh/painted-panel": "rgba8"})
+    );
+    policy["mesh_textures"] = json!("uastc");
+    fs::write(&settings, serde_json::to_vec(&policy)?)?;
 
     let modified = fs::metadata(&output)?.modified()?;
     browser.start_intake(paths, Some(cooker.clone()))?;
@@ -397,6 +407,10 @@ fn asset_intake_cooks_external_model_and_reimports_managed_dependencies() -> Res
     assert_eq!(data["selected"]["row"]["id"], json!(expected));
     assert_eq!(data["selected"]["row"]["problems"], 0);
     assert_ne!(fs::read(&output)?, raw);
+    let updated = Mesh::decode(&Asset::decode(&fs::read(&output)?)?)?;
+    let assets = CookedAssetDir::open(&root.path().join("assets"))?;
+    let map = assets.load_shared_texture(&updated.shared_texture_dependencies()[0])?;
+    assert_eq!(map.encoding(), TextureEncoding::Rgba8);
     Ok(())
 }
 
@@ -517,7 +531,10 @@ fn asset_intake_distinguishes_same_named_gl_tf_bundles_and_reuses_for_placement(
     let staged = intake::stage(
         root.path(),
         vec![paths[1].clone()],
-        Some(root.path().join("missing-cooker.exe")),
+        intake::Options {
+            cooker: Some(root.path().join("missing-cooker.exe")),
+            ..Default::default()
+        },
         &JobProgress::default(),
     )?;
     fs::copy(&relocated, cooked(&ids[1]))?;

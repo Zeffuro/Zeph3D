@@ -64,6 +64,8 @@ pub(super) struct Values {
     pub hide_asset_drop_preview: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hide_asset_thumbnails: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ask_mesh_textures: bool,
     #[serde(skip_serializing_if = "ConsoleTimestamps::is_default")]
     pub console_timestamps: ConsoleTimestamps,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -97,6 +99,7 @@ impl Default for Values {
             fast_indexed_drag: None,
             hide_asset_drop_preview: false,
             hide_asset_thumbnails: false,
+            ask_mesh_textures: false,
             console_timestamps: ConsoleTimestamps::default(),
             search_double_shift: false,
             script_diagnostic_delay_ms: DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS,
@@ -164,7 +167,7 @@ impl Document {
     }
 }
 
-fn unique_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
+pub(super) fn unique_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
 where
     D: Deserializer<'de>,
     V: Deserialize<'de>,

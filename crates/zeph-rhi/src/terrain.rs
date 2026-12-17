@@ -78,6 +78,7 @@ pub const STANDARD_TERRAIN_SAMPLING_SHADER: &str = concat!(
 pub const HDR_TERRAIN_SHADER: &str = concat!(
     include_str!("../shaders/geometry/coverage.wgsl"),
     include_str!("../shaders/lighting/lighting.wgsl"),
+    include_str!("../shaders/lighting/directional_shadow.wgsl"),
     include_str!("../shaders/lighting/local_shadow.wgsl"),
     include_str!("../shaders/lighting/material_decals.wgsl"),
     "\nconst TERRAIN_SET: u32 = 3u;\n",

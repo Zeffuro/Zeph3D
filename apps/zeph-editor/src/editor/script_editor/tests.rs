@@ -1,6 +1,10 @@
 use std::{fs, path::Path};
 
 use super::*;
+#[cfg(feature = "wasm")]
+mod compiler_navigation;
+#[cfg(feature = "luau")]
+mod play_recovery;
 mod save_failures;
 use crate::editor::{
     Document,
@@ -41,6 +45,7 @@ fn rust_module_buffers_keep_identity_and_check_external_edits() -> Result<()> {
     assert_eq!(dock.documents.len(), 2);
     assert_eq!(dock.active, Some(module));
     assert!(dock.documents[module].is_dirty());
+    assert_eq!(dock.dirty_game_script(), Some(&asset));
 
     fs::write(src.join(&sibling), "pub fn external() {}")?;
     assert!(

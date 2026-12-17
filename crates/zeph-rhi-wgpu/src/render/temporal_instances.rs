@@ -1,4 +1,6 @@
-use zeph_rhi::{Frame, ResidentVisibilityInstances, VisibilityLodView, VisibilityView};
+use zeph_rhi::{
+    Frame, ResidentVisibilityInstances, VisibilityBasis, VisibilityLodView, VisibilityView,
+};
 
 use super::RenderDevice;
 use crate::visibility::{has_solid_ranges, temporal_cull_view};
@@ -55,11 +57,7 @@ impl RenderDevice {
     ) {
         poses.clear();
         if self.uses_visibility_compute(frame) {
-            poses.extend(
-                previous_slots
-                    .iter()
-                    .map(|instance| instance.center_half_size),
-            );
+            pack_indirect_poses(previous_slots, poses);
         } else {
             let batch = frame.visibility.unwrap();
             let resident = batch.resident_instances().unwrap();
@@ -128,6 +126,14 @@ impl RenderDevice {
     }
 }
 
+fn pack_indirect_poses(previous: &ResidentVisibilityInstances, poses: &mut Vec<[f32; 4]>) {
+    // Both indirect shaders recover the source slot from the compacted visible ID.
+    poses.extend(previous.iter().map(|instance| instance.center_half_size));
+    for (slot, basis) in previous.bases() {
+        append_basis(poses, *slot, basis);
+    }
+}
+
 fn pack_basis_tail(
     previous: &ResidentVisibilityInstances,
     visible: &[u32],
@@ -140,9 +146,58 @@ fn pack_basis_tail(
         if poses[index][3] > 0.0
             && let Some(basis) = previous.basis(slot as usize)
         {
-            // A negative fourth component points past the packed pose rows to three basis columns.
-            poses[index][3] = -((poses.len() + 1) as f32);
-            poses.extend(basis.vertex_columns());
+            append_basis(poses, index, basis);
         }
+    }
+}
+
+fn append_basis(poses: &mut Vec<[f32; 4]>, index: usize, basis: &VisibilityBasis) {
+    // A negative fourth component points past the packed pose rows to three basis columns.
+    poses[index][3] = -((poses.len() + 1) as f32);
+    poses.extend(basis.vertex_columns());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeph_rhi::{VisibilityBasisUpdate, VisibilityInstance};
+
+    #[test]
+    fn indirect_history_addresses_sparse_bases_by_source_slot() -> anyhow::Result<()> {
+        let instances = [4.0, -0.5, 0.0, 0.5].map(|x| VisibilityInstance {
+            center_half_size: [x, 0.0, 0.5, 0.5],
+            color: [1.0; 4],
+        });
+        let rest = ResidentVisibilityInstances::new_authored_groups(vec![instances.to_vec()])?;
+        let updates = [(1, 0.125), (3, -0.125)].map(|(slot, skew)| VisibilityBasisUpdate {
+            slot,
+            bounds: instances[slot].center_half_size,
+            basis: Some(
+                VisibilityBasis::from_columns([
+                    [0.25, skew, 0.0],
+                    [0.0, 0.25, 0.0],
+                    [0.0, 0.0, 0.25],
+                ])
+                .unwrap(),
+            ),
+        });
+        let previous = rest
+            .with_motion_partition([1, 3])?
+            .with_rest_basis_updates(&updates)?;
+        assert!(rest.shares_authored_slot_order(&previous));
+        let mut poses = Vec::new();
+        pack_indirect_poses(&previous, &mut poses);
+        assert_eq!(poses.len(), 4 + 3 * previous.bases().len());
+        assert_eq!(poses[0], instances[0].center_half_size);
+        assert_eq!(poses[2], instances[2].center_half_size);
+        for (slot, tail) in [(1, 4), (3, 7)] {
+            assert_eq!(poses[slot][..3], instances[slot].center_half_size[..3]);
+            assert_eq!(poses[slot][3], -((tail + 1) as f32));
+            assert_eq!(
+                poses[tail..tail + 3],
+                previous.basis(slot).unwrap().vertex_columns()
+            );
+        }
+        Ok(())
     }
 }

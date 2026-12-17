@@ -38,11 +38,12 @@ fn native_perspective_ao_is_invariant_to_clip_scaling() -> Result<()> {
     let _gpu = crate::NATIVE_GPU_TEST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let extent = Extent {
+        width: 161,
+        height: 97,
+    };
     let mut target = WgpuOffscreen::new_with_options(
-        Extent {
-            width: 161,
-            height: 97,
-        },
+        extent,
         Options {
             validation: true,
             ..Default::default()
@@ -116,6 +117,15 @@ fn native_perspective_ao_is_invariant_to_clip_scaling() -> Result<()> {
     );
     assert!(contacts > 40, "missing AO contact pixels");
     assert!(max_delta <= 1, "homogeneous clip scaling changed AO");
+
+    // A one-pixel strip on the left must not extend into off-screen AO taps.
+    let edge_vertices = [quad(-4.25, 4.25, 4.25, -4.0), quad(-3.8, -3.75, 2.0, -3.8)].concat();
+    let mut edge = frame(1.0);
+    edge.lighting.as_mut().unwrap().vertices = &edge_vertices;
+    let image = target.draw_rgba8(edge)?;
+    let mut adjacent = (38..=58).map(|y| image[4 * (y * extent.width as usize + 1)]);
+    assert!(adjacent.clone().any(|v| (1..=245).contains(&v)));
+    assert!(adjacent.any(|v| v == 255), "AO repeated the border texel");
     Ok(())
 }
 

@@ -1,6 +1,12 @@
 const assert = require("node:assert/strict");
 
 function observeAudio() {
+    const request = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function (...args) {
+        const device = await request.apply(this, args);
+        window.loseDevice = () => device.destroy();
+        return device;
+    };
     window.tones = {started: 0, ended: 0};
     window.AudioContext = class extends AudioContext {
         constructor(...args) {
@@ -45,6 +51,16 @@ async function verify(page, url) {
     await page.goto(url);
     await page.locator("#play").click();
     const retry = page.getByRole("button", {name: "Enable sound"});
+    async function recoverGraphics() {
+        const before = await page.evaluate(() => window.tones.started);
+        await page.evaluate(() => window.loseDevice());
+        await page.waitForFunction(() => window.zephProbe.state === "blocked", null, {polling: 50});
+        assert.ok(await retry.isHidden());
+        await page.locator("#restore").click();
+        await page.waitForFunction(() => window.zephProbe.state === "finished");
+        assert.ok(await retry.isVisible());
+        assert.equal(await page.evaluate(() => window.tones.started), before);
+    }
     const ready = () => page.waitForFunction(() =>
         window.zephProbe.audio === "ready" && window.context.state === "running");
     await ready();
@@ -56,6 +72,7 @@ async function verify(page, url) {
     assert.equal(first.soundsPlayed, 0);
     assert.ok(await retry.isVisible(), "Suspended sound must offer a retry");
     assert.notEqual(first.audio, "ready");
+    await recoverGraphics();
 
     await page.evaluate(() => { window.context.resume = () => Promise.resolve(); });
     await retry.click();
@@ -93,6 +110,7 @@ async function verify(page, url) {
     const third = await finish(page, 3);
     assert.equal(third.soundsPlayed, 1);
     assert.ok(await retry.isVisible());
+    await recoverGraphics();
     await page.evaluate(() => { delete window.context.createOscillator; });
     await retry.click();
     await page.waitForFunction(() => window.tones.ended === 2);

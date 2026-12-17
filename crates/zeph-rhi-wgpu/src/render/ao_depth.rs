@@ -1,5 +1,14 @@
 use zeph_rhi::{AlphaMode, AntiAliasing, Frame, FrameOutput};
 
+#[cfg(test)]
+impl super::RenderDevice {
+    pub(crate) fn compact_msaa_ao(&self) -> bool {
+        self.lighting[1]
+            .as_ref()
+            .is_some_and(|lighting| lighting.reconstructs_ao())
+    }
+}
+
 pub(super) fn eligible(
     frame: Frame<'_>,
     output: FrameOutput,

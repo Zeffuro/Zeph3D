@@ -4,6 +4,7 @@ use std::ops::{Deref, DerefMut};
 
 use zeph_ecs::{
     AliasedQuery, Component, EntityError, EntityId, PairQuery, Query, SharedAccess, World,
+    WriteQuery,
 };
 
 use crate::{Access, AccessKind, AccessMode, SystemTime};
@@ -174,6 +175,23 @@ impl ComponentAccess<'_> {
         self.access
             .require::<T>(AccessKind::Component, AccessMode::Read)?;
         Ok(self.world.query())
+    }
+
+    /// Applies repeated writes in order, preserving earlier changes on the first failure.
+    pub fn try_update<T: Component, V, E: From<SystemError>>(
+        &mut self,
+        query: &mut WriteQuery<T>,
+        updates: impl IntoIterator<Item = (EntityId, V)>,
+        mut apply: impl FnMut(&mut T, V) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.access
+            .require::<T>(AccessKind::Component, AccessMode::Write)?;
+        self.world.with_write_view(query, |mut view| {
+            for (id, value) in updates {
+                apply(view.get_mut(id).map_err(SystemError::from)?, value)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn query_pair<A: Component, B: Component>(

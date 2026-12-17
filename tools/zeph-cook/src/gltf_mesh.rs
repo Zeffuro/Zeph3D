@@ -12,6 +12,7 @@ use crate::{
     gltf_shared_texture::SharedTextures,
     gltf_source::SourceDocument,
     gltf_uv::UvSelection,
+    mesh_import::MeshTextures,
     preflight::{self, AccessorKind},
 };
 
@@ -19,14 +20,12 @@ mod lod;
 #[cfg(test)]
 mod material_tests;
 
+#[cfg(test)]
 pub fn cook(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
-    cook_internal(path, id, false, None)
+    cook_internal(path, id, false, None, &MeshTextures::default())
 }
 
-pub fn cook_with_lods(path: &Path, id: &AssetId) -> Result<Vec<u8>> {
-    cook_internal(path, id, true, None)
-}
-
+#[cfg(test)]
 pub fn cook_shared(
     path: &Path,
     id: &AssetId,
@@ -35,17 +34,24 @@ pub fn cook_shared(
     cache: Option<&Path>,
 ) -> Result<Vec<u8>> {
     let shared = SharedTextures::open(root, cache)?;
-    cook_internal(path, id, generate_lods, Some(&shared))
+    cook_internal(
+        path,
+        id,
+        generate_lods,
+        Some(&shared),
+        &MeshTextures::default(),
+    )
 }
 
-fn cook_internal(
+pub(crate) fn cook_internal(
     path: &Path,
     id: &AssetId,
     generate_lods: bool,
     shared: Option<&SharedTextures>,
+    textures: &MeshTextures,
 ) -> Result<Vec<u8>> {
     let mut source = crate::gltf_source::load(path, id)?;
-    let mesh = import_scene(&mut source, shared)?;
+    let mesh = import_scene(&mut source, shared, textures)?;
     let mesh = if generate_lods {
         lod::generate(mesh)?
     } else {
@@ -60,7 +66,11 @@ fn cook_internal(
     )
 }
 
-fn import_scene(source: &mut SourceDocument, shared: Option<&SharedTextures>) -> Result<Mesh> {
+fn import_scene(
+    source: &mut SourceDocument,
+    shared: Option<&SharedTextures>,
+    textures: &MeshTextures,
+) -> Result<Mesh> {
     let model = &source.model;
     let scene = model
         .default_scene()
@@ -147,6 +157,7 @@ fn import_scene(source: &mut SourceDocument, shared: Option<&SharedTextures>) ->
         source,
         MAX_FILE_BYTES.saturating_sub(total_bytes),
         shared,
+        textures,
     )? {
         mesh.with_material_dependencies(materials, &source.dependencies)
     } else {

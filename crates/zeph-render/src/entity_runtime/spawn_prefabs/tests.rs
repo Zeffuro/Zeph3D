@@ -18,6 +18,196 @@ mod outlines;
 mod trails;
 
 #[test]
+fn spawned_luau_faults_track_assets_across_retirement() -> Result<()> {
+    check_fault_sources(
+        "zeph/luau-script",
+        "script",
+        "luau",
+        b"return function() return {{2,1,2,3}} end",
+    )
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn spawned_wasm_faults_track_assets_across_retirement() -> Result<()> {
+    check_fault_sources(
+        "zeph/wasm-script",
+        "plugin",
+        "wasm",
+        include_bytes!("../wasm_tests/ray_guest.wasm"),
+    )
+}
+
+#[cfg(feature = "wasm")]
+#[test]
+fn wasm_candidate_reaches_shared_and_prefab_only_scripts() -> Result<()> {
+    let (_root, project) = fault_sources_project(
+        "zeph/wasm-script",
+        "plugin",
+        "wasm",
+        include_bytes!("../wasm_tests/ray_guest.wasm"),
+    )?;
+    let fixed = include_bytes!("../../../../../projects/showcase/assets/plugin/shuttle.wasm");
+    let faults = |mut scene: SceneRenderer| -> Result<_> {
+        scene.advance_simulation(Duration::from_millis(34))?;
+        assert_eq!(scene.entity_script_fault("spawner"), None);
+        let mut instances = std::collections::BTreeSet::new();
+        scene.visit_spawned_hierarchy(|node| {
+            instances.insert(node.instance);
+        });
+        assert_eq!(instances.into_iter().collect::<Vec<_>>(), [1, 2]);
+        let mut failures: Vec<_> = scene
+            .entity_wasm_fault_details()
+            .map(|(name, _, asset)| (name.to_owned(), asset.unwrap().to_owned()))
+            .collect();
+        failures.sort_unstable();
+        Ok(failures)
+    };
+    let original = SceneRenderer::new(&project, 0)?;
+    let candidate = |asset| {
+        SceneRenderer::with_wasm_candidate(&project, 0, &zeph_asset::AssetId::parse(asset)?, fixed)
+    };
+    let placed = ("placed".to_owned(), "plugin/first".to_owned());
+    let left = ("Twin (spawn 1)".to_owned(), "plugin/first".to_owned());
+    let right = ("Twin (spawn 2)".to_owned(), "plugin/second".to_owned());
+    assert_eq!(
+        faults(candidate("plugin/first")?)?,
+        std::slice::from_ref(&right)
+    );
+    assert_eq!(
+        faults(candidate("plugin/second")?)?,
+        [left.clone(), placed.clone()]
+    );
+    let all = [left, right, placed];
+    assert_eq!(faults(original)?, all);
+    assert_eq!(faults(SceneRenderer::new(&project, 0)?)?, all);
+    Ok(())
+}
+
+fn fault_sources_project(
+    component: &str,
+    directory: &str,
+    extension: &str,
+    guest: &[u8],
+) -> Result<(tempfile::TempDir, Project)> {
+    let root = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    fs::create_dir_all(assets.join("script"))?;
+    fs::create_dir_all(assets.join(directory))?;
+    for name in ["first", "second"] {
+        fs::write(
+            assets.join(directory).join(format!("{name}.{extension}")),
+            guest,
+        )?;
+    }
+    fs::write(
+        assets.join("script/spawn.luau"),
+        r#"--!strict
+--@property {"name":"left","type":"prefab","default":null}
+--@property {"name":"right","type":"prefab","default":null}
+local first, early
+return function(tick)
+    if tick == 1 then
+        first = assert(world.spawn(script.left, {x=-1,y=0,z=0}))
+        assert(world.spawn(script.right, {x=1,y=0,z=0}))
+    elseif tick == 3 then
+        assert(world.despawn(first))
+        assert(world.spawn(script.right, {x=-1,y=0,z=0}))
+    elseif tick == 4 then
+        early = assert(world.spawn(script.left, {x=2,y=0,z=0}))
+    elseif tick == 5 then
+        assert(world.despawn(early))
+    end
+    return {}
+end
+"#,
+    )?;
+    let first = format!("{directory}/first");
+    let second = format!("{directory}/second");
+    let member = |source: &str| {
+        json!({
+            "id":"placed","name":"Twin","components":[{"type":component,"version":1,"fields":{"source":source}}]
+        })
+    };
+    let manifest = json!({
+        "version":1,"title":"Fault sources","default_scene":"lab",
+        "prefabs":{
+            "left":{"version":1,"entities":[member(&first)]},
+            "right":{"version":1,"entities":[member(&second)]}
+        },
+        "scenes":[{"id":"lab","title":"Lab","background":[0,0,0],"geometry":{
+            "type":"entities","entities":[member(&first),
+                {"id":"spawner","name":"Spawner","components":[{"type":"zeph/luau-script","version":1,"fields":{
+                    "source":"script/spawn",
+                    "script_property/script/spawn/left":{"type":"prefab","value":"left"},
+                    "script_property/script/spawn/right":{"type":"prefab","value":"right"}
+                }}]}
+            ]
+        }}]
+    });
+    fs::write(root.path().join("project.json"), manifest.to_string())?;
+    let project = Project::load(root.path())?;
+    Ok((root, project))
+}
+
+fn check_fault_sources(
+    component: &str,
+    directory: &str,
+    extension: &str,
+    guest: &[u8],
+) -> Result<()> {
+    let (_root, project) = fault_sources_project(component, directory, extension, guest)?;
+    let first = format!("{directory}/first");
+    let second = format!("{directory}/second");
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    let mut check = |millis, expected: &[(&str, &str)], retired: &[(&str, &str)]| -> Result<()> {
+        scene.advance_simulation(Duration::from_millis(millis))?;
+        assert_eq!(scene.entity_script_fault("spawner"), None);
+        let mut actual: Vec<_> = scene
+            .entity_script_fault_details()
+            .chain(scene.entity_wasm_fault_details())
+            .map(|(name, message, source)| {
+                assert!(!message.is_empty());
+                (name, source.unwrap())
+            })
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        let removed: Vec<_> = scene
+            .retired_entity_script_fault_details()
+            .chain(scene.retired_entity_wasm_fault_details())
+            .map(|(name, message, source)| {
+                assert!(!message.is_empty());
+                (name, source.unwrap())
+            })
+            .collect();
+        assert_eq!(removed, retired);
+        assert_eq!(
+            scene.retired_entity_wasm_fault_details().count(),
+            if extension == "wasm" {
+                retired.len()
+            } else {
+                0
+            }
+        );
+        Ok(())
+    };
+    let placed = ("placed", first.as_str());
+    let left = ("Twin (spawn 1)", first.as_str());
+    let right = ("Twin (spawn 2)", second.as_str());
+    let replacement = ("Twin (spawn 3)", second.as_str());
+    let early = ("Twin (spawn 4)", first.as_str());
+    check(17, &[placed], &[])?;
+    check(34, &[left, right, placed], &[])?;
+    check(51, &[right, placed], &[left])?;
+    let survivors = [right, replacement, placed];
+    check(68, &survivors, &[])?;
+    check(101, &survivors, &[early])?;
+    check(101, &survivors, &[early])?;
+    check(117, &survivors, &[])
+}
+
+#[test]
 fn script_prefab_bone_trigger_prepares_layers_and_connections_for_the_destination() -> Result<()> {
     let manifest = json!({
         "version":1,"title":"Spawned sensor recipe","default_scene":"room",
@@ -174,8 +364,8 @@ end
         scene,
         &ids,
         definition,
-        &mut surfaces,
-        &mut skins,
+        (&mut surfaces, &mut skins),
+        &mut Default::default(),
     )?;
     assert!(!instances.physics.has_planar && !instances.physics.has_spatial);
     assert!(runtime.enable_visual_pointer_events());

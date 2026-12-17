@@ -159,6 +159,10 @@ impl ResidentVisibilityInstances {
         slot < self.len() && self.inactive_slots().binary_search(&slot).is_err()
     }
 
+    pub fn has_inactive_slots(&self) -> bool {
+        !self.inactive_slots().is_empty()
+    }
+
     pub fn same_active_slots(&self, other: &Self) -> bool {
         let a = self.inactive_slots();
         let b = other.inactive_slots();

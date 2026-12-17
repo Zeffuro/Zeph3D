@@ -77,23 +77,46 @@ fn shade_projected_surface(
     vertex: LitVertex, ambient: f32, material_occlusion: f32, emission: vec3f,
     geometric: vec3f, projector_face: vec3f,
 ) -> vec4f {
-    if stamps.count_and_grid.x == 0u {
-        return shade_surface_base(vertex, ambient, material_occlusion, emission, geometric);
+    return shade_projected_surface_grad(vertex, ambient, material_occlusion, emission, geometric,
+        projector_face, dpdx(vertex.position), dpdy(vertex.position), true);
+}
+
+struct ProjectedMaterial {
+    vertex: LitVertex,
+    occlusion: f32,
+    emission: vec3f,
+};
+
+fn shade_projected_surface_grad(
+    vertex: LitVertex, ambient: f32, material_occlusion: f32, emission: vec3f,
+    geometric: vec3f, projector_face: vec3f,
+    world_dx: vec3f, world_dy: vec3f, receive_decals: bool,
+) -> vec4f {
+    // Keep a single lighting call so DXC does not inline it for every decal exit.
+    var material = ProjectedMaterial(vertex, material_occlusion, emission);
+    if receive_decals && stamps.count_and_grid.x != 0u {
+        let mask = projector_mask(vertex.clip.xy);
+        if mask != 0u {
+            material = apply_projectors(material, geometric, projector_face, world_dx, world_dy, mask);
+        }
     }
-    let world_dx = dpdx(vertex.position);
-    let world_dy = dpdy(vertex.position);
-    var candidates = projector_mask(vertex.clip.xy);
-    if candidates == 0u {
-        return shade_surface_base(vertex, ambient, material_occlusion, emission, geometric);
-    }
+    return shade_surface_base(material.vertex, ambient, material.occlusion, material.emission, geometric);
+}
+
+fn apply_projectors(
+    material: ProjectedMaterial, geometric: vec3f, projector_face: vec3f,
+    world_dx: vec3f, world_dy: vec3f, mask: u32,
+) -> ProjectedMaterial {
+    var candidates = mask;
+    let vertex = material.vertex;
     let raw_face = unit(cross(world_dx, world_dy));
     let face = select(-raw_face, raw_face, dot(raw_face, projector_face) >= 0.0);
     let facing = select(-1.0, 1.0, dot(geometric, face) >= 0.0);
     var albedo_metallic = vertex.albedo_metallic;
     var surface_normal = vertex.normal;
     var roughness = vertex.roughness;
-    var occlusion = material_occlusion;
-    var radiance = emission;
+    var occlusion = material.occlusion;
+    var radiance = material.emission;
     while candidates != 0u {
         let index = countTrailingZeros(candidates);
         candidates &= candidates - 1u;
@@ -137,5 +160,5 @@ fn shade_projected_surface(
     }
     let surface = LitVertex(vertex.clip, vertex.position, surface_normal, albedo_metallic, roughness,
         vertex.emission, vertex.radiance);
-    return shade_surface_base(surface, ambient, occlusion, radiance, geometric);
+    return ProjectedMaterial(surface, occlusion, radiance);
 }

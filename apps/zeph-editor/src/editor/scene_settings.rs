@@ -129,7 +129,7 @@ impl Editor {
             );
         }
         let environment_terms = if has_hdr {
-            "skybox sky image hdr linear rgb clear color exposure sun intensity direction"
+            "skybox sky image hdr linear rgb clear color exposure sun intensity direction light sky fill day night azimuth elevation shadows quality"
         } else {
             "linear rgb clear color"
         };

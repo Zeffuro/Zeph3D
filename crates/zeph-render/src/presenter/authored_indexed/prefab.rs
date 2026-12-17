@@ -213,6 +213,7 @@ impl Placements {
                 let geometry = &self.geometry.groups[group];
                 IndexedPick {
                     entity,
+                    cube: false,
                     slot: pose.slot,
                     indices: geometry.indices.clone(),
                     geometry_center: geometry.center,

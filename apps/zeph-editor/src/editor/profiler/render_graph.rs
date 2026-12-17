@@ -54,7 +54,7 @@ struct Transition {
 impl Profiler {
     pub(in crate::editor) fn inspect_render_graph(&self, id: Option<u64>) -> Result<Value> {
         let sample = match id {
-            Some(id) => self.samples.iter().rev().find(|sample| sample.id == id),
+            Some(id) => self.sample_by_id(id),
             None => self.samples.back(),
         };
         let plan = sample.and_then(|sample| sample.graph.map(|graph| snapshot(sample, graph)));
@@ -62,7 +62,7 @@ impl Profiler {
     }
 
     pub(super) fn show_render_graph(&self, ui: &mut egui::Ui) {
-        let Some(sample) = self.samples.back() else {
+        let Some(sample) = self.displayed_sample() else {
             ui.weak("Capture a viewport frame to inspect its graph.");
             return;
         };

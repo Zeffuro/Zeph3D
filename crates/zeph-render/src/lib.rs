@@ -4,7 +4,7 @@ mod animation_machine;
 mod animation_machine_runtime;
 pub use animation_graph::AnimationGraphBinding;
 pub use animation_machine::{
-    AnimationCondition, AnimationControllerSample, AnimationControllerSpeed,
+    AnimationCondition, AnimationControllerSample, AnimationControllerSpeed, AnimationDirection,
     AnimationMachineSnapshot, AnimationSpeedComparison, AnimationState, AnimationStateMachine,
     AnimationTransition,
 };
@@ -152,7 +152,7 @@ pub use prefab::{
 };
 pub use presenter::{
     DecalReport, DirectClipSnapshot, DuelReport, IndexedTextureDemand, MeshLodReport, MotionFrame,
-    MotionHistory, NavigationPointer, SceneFrame, SceneRenderer, SkinPoseSnapshot,
+    MotionHistory, NavigationPointer, RigidBatching, SceneFrame, SceneRenderer, SkinPoseSnapshot,
     SpawnedClipSnapshot,
 };
 pub use project_meshes::AuthoredBatching;
@@ -175,7 +175,8 @@ pub use scene_documents::{PreparedManifest, SceneDocuments};
 pub use scene_lighting::{
     AmbientOcclusionSettings, BloomSettings, ColorBalance, FogSettings, GradeSettings, HdrSettings,
     HeightFogSettings, LightingEnvironment, LightingOverrides, LightingView, LocalLight,
-    RadianceCascades, SceneEffects, ScreenEdgeSettings, ShadowCascadeSettings, SpotCone,
+    RadianceCascades, SceneEffects, ScreenEdgeSettings, ShadowCascadeSettings, ShadowFilter,
+    SpotCone, SunPreview,
 };
 pub use scene_physics::{
     ColliderFilter, CollisionLayer, ConstraintMotion, MAX_COLLISION_LAYERS, MAX_PHYSICS_HINGES,
@@ -339,6 +340,8 @@ pub struct Scene {
     camera_terrain_probe: camera::TerrainProbeCache,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     source_mesh_coordinates: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    occlusion_culling: bool,
     background: [f32; 3],
     #[serde(default)]
     style: ViewStyle,
@@ -1159,6 +1162,10 @@ impl Scene {
         ensure!(
             !self.source_mesh_coordinates || matches!(self.geometry, Geometry::Entities(_)),
             "source mesh coordinates require an authored entity scene"
+        );
+        ensure!(
+            !self.occlusion_culling || matches!(self.geometry, Geometry::Entities(_)),
+            "occlusion culling requires an authored entity scene"
         );
         self.validate_material_anisotropy(self.material_anisotropy)?;
         validate_color(self.background)?;

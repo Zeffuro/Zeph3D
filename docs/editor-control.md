@@ -119,7 +119,9 @@ On HDR scenes, invoke `set_ambient_occlusion` with a `scene` and an `ambient_occ
 
 Invoke `set_height_fog` with a `scene` and `height_fog` settings containing `enabled`, `color`, `density`, `base_height` and `half_height`, or null to remove them. Use `set_fog_preview` to toggle the fog-factor diagnostic.
 
-Invoke `set_shadow_cascades` with a `scene` and `shadow_cascades` settings containing `enabled`, `split_depth`, `blend_width` and `far_depth`, or null to restore the single shadow map. Pass `shadow_cascades` or `shadow` to `set_lighting_preview` for the diagnostic views.
+Invoke `set_shadow_cascades` with a `scene` and `shadow_cascades` settings containing `enabled`, `split_depth`, `blend_width` and `far_depth`, or null to restore the single shadow map. The optional `filter` accepts `box` (nine equal weights), `tent` (nine interpolated weights) or `bilinear` (four comparisons). An omitted filter preserves `box`. New cascades added in the editor use `tent`. Pass `shadow_cascades` or `shadow` to `set_lighting_preview` for the diagnostic views.
+
+Each cascade uses a 1024 × 1024 tile by default. Set `ZEPH_CASCADE_SIZE=2048` before starting the process to use 2048 × 2048 tiles. This requires a 4096 × 2048 depth atlas and increases its storage from 8 to 32 MiB. On devices that cannot allocate it, restart without the override. Single shadow maps stay at 1024 × 1024.
 
 Use `inspect_materials` to list authored materials. The `set_entity_property` action accepts a Visual edit with `value:{"type":"mesh","asset":"mesh/material-swatch","material":"swatch-both"}`. Omit `material` to use the materials stored in the cooked mesh.
 
@@ -151,6 +153,10 @@ Use `select_scene`, `close_scene_tab`, and `move_scene_tab` to manage scene tabs
 Use `inspect_recipes` with an optional `recipe` ID to read recipe parameters and dependencies. Send `preview_recipe` with a `request` containing `recipe`, `scene`, `instance`, and optional `parent`, `transform`, `mode`, and `parameters`. The mode is `linked` or `detached`. For `preview_recipe_refresh`, supply `scene`, `instance`, and an optional replacement `parameters` map. Use `inspect_recipe_preview`, `apply_recipe_preview`, or `cancel_recipe_preview` to manage the staged result. The action catalog also exposes `define_recipe`, `apply_recipe`, and `refresh_recipe`.
 
 Send `{"kind":"play","command":{"operation":"start"}}` to start play. The same command accepts `pause`, `resume`, `step`, `advance` with `ticks`, and `stop`. The windowless session advances through explicit steps while paused. Use `inspect_play_frame` to sample projected geometry and read `indexed_instance_pose_hash` for indexed scenes. Use `game_view` for runtime camera changes.
+
+Play state includes `script_fault_count` and the first 32 `script_faults` for the current scene session. Each entry gives the scene, entity, language, source asset when known, message and first observed tick. After a fault, send `{"kind":"play","command":{"operation":"restart_scripts"}}` to reset that scene to tick zero using saved Luau and built Rust scripts. A successful restart discards runtime changes and preserves pause. Resolve unsaved script edits, recording and pending position changes first.
+
+For a paused Rust fault, **Script errors → Rebuild & Restart** builds saved source and restarts only after the new module and scene load successfully. Editor state includes `rust_build` with `asset`, `message` and `status` (`building`, `failed` or `succeeded`). It is null without a build or WebAssembly support.
 
 Send `{"kind":"inspect_play_frame","skin_pose_for":"actor-visual"}` to read the authored skinned entity's fixed Play pose. The `skin_pose` result contains its world `model` matrix and model-space skinning `palette` in cooked joint order. Each matrix is a flat, column-major array. The result is `null` when the entity has no live skin.
 
@@ -220,6 +226,8 @@ Use `inspect_extensions` to get activation status and contribution IDs, and `set
 Send `install_extension_package` with a local manifest `path`. Relative paths resolve from the project directory. A manifest declares an owner, version, engine range, exact dependency versions, capabilities, editor dock and command, and optional actor Wasm bytes. Use `activate_panel` with `{"plugin":"survey-tools/survey"}` for the sample's named dock.
 
 Use `activate_panel` with `panel:"profiler"` in the visible editor. `inspect_profiler` returns timings, submission counters, resources and recent messages. Pass `limit` to bound the returned rows. `set_profiler_capture` and `set_collider_view` take `enabled`. `clear_profiler_samples` resets the sample history. GPU timing values are null until a supported query completes.
+
+Select a point in **Overview** or a row in **Samples** to pin its frame. You can also pin the latest frame or the highest measured CPU or GPU time in the current history. **Render Graph** follows that selection while capture continues. **Follow latest** releases it. Clearing samples also removes the pin. `inspect_profiler` includes the separate `pinned_sample` even after it leaves the rolling history. Pass its ID to `inspect_render_graph` to inspect it. Omitting the ID still returns the latest frame.
 
 Invoke `set_physics_hinges` with `scene` and `joints` to replace the list shown under `inspect.scene.geometry.joints`. Each hinge uses two zero-based `bodies` indices and two `local_anchors` as XYZ triples. Set Z to zero in 2D. In 3D, optional `local_axes` are normalized and default to +Z on both bodies. The same edit works in a `zeph-edit apply` command array.
 

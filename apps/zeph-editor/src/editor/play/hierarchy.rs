@@ -448,6 +448,7 @@ fn animation_controller_rows(ui: &mut egui::Ui, controller: AnimationControllerS
         AnimationControllerSample::Spatial {
             grounded,
             auto_stepping,
+            direction,
             horizontal_speed,
             vertical_speed,
         } => {
@@ -462,6 +463,10 @@ fn animation_controller_rows(ui: &mut egui::Ui, controller: AnimationControllerS
             });
             speed_row(ui, "Horizontal speed", horizontal_speed, "m/s");
             speed_row(ui, "Vertical speed", vertical_speed, "m/s");
+            property_row(ui, "Movement direction", |ui, label| {
+                ui.label(direction.map_or("None", |value| value.label()))
+                    .labelled_by(label);
+            });
         }
         AnimationControllerSample::Planar { speed } => {
             speed_row(ui, "Movement speed", speed, "units/s");

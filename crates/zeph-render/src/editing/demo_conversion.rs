@@ -113,6 +113,7 @@ fn candidate(project: &Project, index: usize, tick: u32) -> Result<(Scene, &'sta
         cameras: scene.cameras.clone(),
         camera_terrain_probe: Default::default(),
         source_mesh_coordinates: false,
+        occlusion_culling: false,
         background: scene.background,
         style: scene.style,
         projection: scene.projection,

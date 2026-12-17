@@ -83,6 +83,8 @@ Open `overview.svg` in the output directory to see all scenes together. Each thu
 
 For a moving shot, pass `--camera-path route.json --capture-sequence target/tour --capture-size 1920x1080 --aa taa`. The output is a numbered PNG sequence at 60 FPS. A route uses `version: 1`, a vertical `fov_y_degrees`, and `keys` with increasing integer `tick` values starting at zero. Each key supplies an `eye` position and a `target` in world coordinates. Use the same path with `--headless --frames COUNT --gpu-timing --timings-json FILE` to profile the move, where COUNT includes tick zero and the last key.
 
+In Showcase, play **Meridian | Sunlit Passage** or **Meridian | Lantern Passage** to travel through the gallery. For a matched pair of captures, use `--scene passage-day` and `--scene passage-night` with `--camera-path projects/showcase/cameras/meridian-passage.json` and separate output directories. Ticks 0, 120, 180, 240 and 330 correspond to the five saved views from Approach to Meridian.
+
 Open **Hybrid Mesh and World Sprites** and choose **View → ASCII glyphs → Color** or **Depth**. Depth selects denser glyphs for nearer camera depth and uses the rendered scene color as ink. Cells with no depth draw as blank. The player uses colored 8×10 pixel cells and defaults to wgpu in ASCII mode. Use `--backend vulkan` for native Vulkan on Windows or Linux.
 
 ```powershell

@@ -891,14 +891,23 @@ mod tests {
         };
         let forward = render(&mut target, uniforms)?;
         let times = target.last_lighting_timings().unwrap();
+        let direct_only = |mut light: LightingUniforms| {
+            light.environment_irradiance[0][3] = -1.0;
+            light
+        };
+        let left = render(&mut target, direct_only(uniforms))?;
         uniforms.light_matrix[2][0] = -1.0;
         uniforms.sun[0] = 0.6;
         let reverse = render(&mut target, uniforms)?;
+        let right = render(&mut target, direct_only(uniforms))?;
+        // The studio reflections are directional. Mirror pixel centers with only the sun enabled.
+        assert!(pixel(&forward, 29, 32)[0] > pixel(&forward, 67, 32)[0]);
+        assert!(pixel(&reverse, 67, 32)[0] > pixel(&reverse, 29, 32)[0]);
         let probes = [
-            pixel(&forward, 29, 32),
-            pixel(&forward, 67, 32),
-            pixel(&reverse, 29, 32),
-            pixel(&reverse, 67, 32),
+            pixel(&left, 28, 32),
+            pixel(&left, 67, 32),
+            pixel(&right, 28, 32),
+            pixel(&right, 67, 32),
         ];
         assert!(probes[0][0] > probes[1][0], "{probes:?}");
         assert!(probes[3][0] > probes[2][0], "{probes:?}");
@@ -908,7 +917,7 @@ mod tests {
         uniforms.settings[0] = 0.0;
         let bright = render(&mut target, uniforms)?;
         let exposed = pixel(&bright, 67, 32);
-        assert!(exposed[0] > probes[3][0]);
+        assert!(exposed[0] > pixel(&reverse, 67, 32)[0]);
         uniforms.settings[2] = 3.0;
         let clipped = render(&mut target, uniforms)?;
         assert_ne!(pixel(&clipped, 67, 32), exposed);
@@ -917,6 +926,13 @@ mod tests {
         uniforms.settings[1] = 1.0;
         let environment_b = render(&mut target, uniforms)?;
         assert_ne!(pixel(&environment_a, 67, 32), pixel(&environment_b, 67, 32));
+        let mut no_fill = uniforms;
+        no_fill.environment_irradiance[0][3] = -1.0;
+        let unlit = render(&mut target, no_fill)?;
+        assert_eq!(pixel(&unlit, 67, 32), [0, 0, 0, 255]);
+        no_fill.settings[2] = 0.0;
+        let direct = render(&mut target, no_fill)?;
+        assert!(pixel(&direct, 67, 32)[0] > pixel(&direct, 29, 32)[0]);
 
         let upload = |target: &mut WgpuOffscreen, format, bytes| {
             target.upload_texture(TextureUpload {
@@ -979,6 +995,18 @@ mod tests {
             pixel(&filtered_pixels, 48, 32),
             [203..=208, 0, 0, 255]
         ));
+        light.uniforms.environment_irradiance[0][3] = -0.5;
+        filtered.lighting = Some(light);
+        let half_reflection = target.draw_rgba8(filtered)?;
+        assert!(matches!(
+            pixel(&half_reflection, 48, 32),
+            [148..=154, 0, 0, 255]
+        ));
+        light.uniforms.environment_irradiance[0][3] = -1.0;
+        filtered.lighting = Some(light);
+        let no_reflection = target.draw_rgba8(filtered)?;
+        assert_eq!(pixel(&no_reflection, 48, 32), [0, 0, 0, 255]);
+        assert_eq!(pixel(&no_reflection, 0, 0), pixel(&filtered_pixels, 0, 0));
 
         let pole_quad = quad(0.9, 0.8, 0.35, [0.0, 1.0, 0.0]).map(|mut vertex| {
             vertex.albedo_metallic = [1.0; 4];

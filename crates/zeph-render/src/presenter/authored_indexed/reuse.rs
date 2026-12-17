@@ -8,6 +8,7 @@ use crate::{Project, presenter::source_id};
 
 pub(in crate::presenter) enum GeometryReuse<'a> {
     Discard,
+    BatchRigid(crate::RigidBatching),
     Retain(Option<&'a AuthoredIndexed>),
 }
 

@@ -4,7 +4,7 @@ use zeph_scene::FIXED_HZ;
 
 use crate::{CheckpointShotSettings, EditorCamera, camera::ShotCamera};
 
-use super::{CharacterScene, facing_yaw, heading_direction};
+use super::{CharacterScene, facing_yaw};
 
 pub(super) struct CheckpointShot {
     camera: ShotCamera,
@@ -199,9 +199,7 @@ impl CharacterScene {
         }
         let turned = self.shot_yaw_offset.is_some();
         if turned && rotation.is_none() {
-            let yaw =
-                facing_yaw(self.facing) - facing_yaw(heading_direction(self.authored_rotation));
-            *rotation = Some(Quat::from_rotation_y(yaw) * self.authored_rotation);
+            *rotation = Some(self.facing_rotation());
         }
         turned
     }

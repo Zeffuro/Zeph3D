@@ -4,8 +4,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "wasm")]
-use zeph_asset::AssetId;
 use zeph_gameplay::script_properties::Instance;
 use zeph_scene::{
     EntityId, PointerArea, Runtime, Visual, WorldSelectable,
@@ -14,7 +12,7 @@ use zeph_scene::{
 
 use super::prefab_instances::{AnimatedMember, PackedMember};
 use super::prefab_physics::{PhysicsRecipe, allowed_component};
-use super::{PrefabInstances, local_visual_transform};
+use super::{PrefabInstances, ScriptSources, local_visual_transform};
 
 mod scripts;
 #[cfg(all(test, feature = "luau"))]
@@ -52,7 +50,7 @@ impl Grants {
         (definition, scene): (&Scene, &EntityScene),
         (surfaces, skins): (&mut MeshSurfaces, &mut EntitySkins),
         installed: &mut BTreeSet<&'static str>,
-        #[cfg(feature = "wasm")] placed_wasm: HashMap<&AssetId, super::wasm::Source>,
+        scripts: &mut ScriptSources,
     ) -> Result<PrefabInstances> {
         let mut instances = PrefabInstances::default();
         if self.0.is_empty() {
@@ -75,10 +73,6 @@ impl Grants {
             .flat_map(|(_, keys)| keys.iter().cloned())
             .collect();
         let mut seen = BTreeSet::new();
-        let mut scripts = scripts::Sources::new(
-            #[cfg(feature = "wasm")]
-            placed_wasm,
-        );
         while let Some(key) = pending.pop_first() {
             if !seen.insert(key.clone()) {
                 continue;
@@ -107,7 +101,7 @@ impl Grants {
                 &branch,
                 &values,
                 (surfaces, skins),
-                &mut scripts,
+                scripts,
             )
             .with_context(|| format!("spawn prefab {key:?}"))?;
             let recipe =
@@ -228,7 +222,7 @@ fn prepare_nodes<'scene>(
     scene: &'scene EntityScene,
     values: &BTreeMap<String, zeph_gameplay::GameplayValue>,
     (surfaces, skins): (&mut MeshSurfaces, &mut EntitySkins),
-    script_sources: &mut scripts::Sources,
+    script_sources: &mut ScriptSources,
 ) -> Result<PreparedNodes<'scene>> {
     let (ordered, parents) = scene.layout()?;
     let mut resolved_indices = vec![0; ordered.len()];

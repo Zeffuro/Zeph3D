@@ -201,20 +201,33 @@ impl Exporter {
 
     fn show_outcome(&self, ui: &mut egui::Ui) {
         if let Some(result) = &self.result {
+            ui.separator();
+            let job = match result.snapshot.mode {
+                Mode::Export { .. } => "Last export",
+                Mode::Preflight => "Last dependency check",
+            };
+            let target = match result.snapshot.target {
+                Target::CurrentHost => Target::host(),
+                explicit => explicit,
+            };
+            ui.strong(format!("{job} · {}", target.label()));
             match result.status {
                 Status::Succeeded => match result.snapshot.mode {
                     Mode::Preflight => {
-                        ui.label(format!(
-                            "Dependencies validated for {}",
-                            result.snapshot.target.label()
-                        ));
+                        ui.label("Dependencies validated");
                         show_source(ui, &result.snapshot.source, result.snapshot.revision);
                         if let Some(receipt) = &result.receipt {
                             ui.weak(counts(receipt.files, receipt.bytes));
                         }
                     }
                     Mode::Export { .. } => {
-                        ui.label("Export complete");
+                        ui.label(
+                            if result.receipt.as_ref().is_some_and(|r| r.evidence.resumed) {
+                                "Existing package reused"
+                            } else {
+                                "Package built"
+                            },
+                        );
                     }
                 },
                 Status::Cancelled => {
@@ -240,6 +253,9 @@ impl Exporter {
         let mut action = None;
         ui.separator();
         let summary = batch.summary();
+        if !self.is_busy() {
+            ui.strong("Last batch");
+        }
         let heading = if self.is_busy() {
             "Batch in progress"
         } else if summary.cancelled > 0 {
@@ -495,6 +511,91 @@ fn counts(files: usize, bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_output_blocks_the_next_export_without_changing_the_previous_result()
+    -> anyhow::Result<()> {
+        use crate::editor::exporter::{Request, readiness::write_player_fixture};
+        use std::{
+            fs,
+            time::{Duration, Instant},
+        };
+
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        let player = root.join("local-player");
+        let output = root.join("delivery");
+        let source = root.join("project.json");
+        let manifest = br#"{"version":1,"title":"Project","default_scene":"level",
+          "scenes":[{"id":"level","title":"Level","background":[0,0,0],
+           "geometry":{"type":"entities","entities":[]}}]}"#;
+        fs::create_dir(root.join("assets"))?;
+        fs::write(&source, manifest)?;
+        write_player_fixture(&player, Target::CurrentHost, cfg!(target_arch = "aarch64"))?;
+        let mut exporter = Exporter::default();
+        exporter.form.set_root(Some(root));
+        exporter.form.preset.output = "delivery".into();
+        exporter.form.preset.player = "local-player".into();
+        exporter.start(
+            source,
+            manifest.to_vec(),
+            1,
+            Request {
+                player,
+                target: Target::CurrentHost,
+                player_blake3: None,
+                nvidia: zeph_streamline::ExportPolicy::Omit,
+                resume: false,
+                mode: Mode::Export {
+                    output: output.clone(),
+                    profile: Profile::Standalone,
+                    replace: false,
+                },
+            },
+        )?;
+        let until = Instant::now() + Duration::from_secs(8);
+        while exporter.is_busy() {
+            anyhow::ensure!(Instant::now() < until, "Export timed out");
+            std::thread::sleep(Duration::from_millis(10));
+            exporter.poll();
+        }
+        let receipt = output.join(".zeph-export-receipt.json");
+        let saved = fs::read(&receipt)?;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        for (next, blocked) in [("delivery", true), ("another", false)] {
+            exporter.form.preset.output = next.into();
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540.0, 1500.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(
+                        exporter
+                            .show(ui, true, Some(root), &Default::default(), false)
+                            .is_none()
+                    );
+                },
+            );
+            let tree = frame.platform_output.accesskit_update.unwrap();
+            let has = |s: &str| {
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.value() == Some(s) || n.label() == Some(s))
+            };
+            assert!(has(&format!("Last export · {}", Target::host().label())));
+            assert!(has("Package built") && has("Run package"));
+            assert_eq!(has("Next export blocked"), blocked);
+            assert!(tree.nodes.iter().any(|(_,n)| n.label()==Some("Export package") && n.is_disabled()==blocked));
+            assert!(!exporter.form.replace);
+            assert_eq!(fs::read(&receipt)?, saved);
+        }
+        Ok(())
+    }
 
     fn player_labels(
         width: f32,

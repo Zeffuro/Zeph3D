@@ -14,8 +14,10 @@ use zeph_wasm::{
 };
 
 use crate::{
-    EntityId, MAX_ENTITY_SCRIPTS, Pose, Runtime, entity_references::ReferenceBindings,
-    native_properties::NativeGroups, script_state::ScriptState,
+    EntityId, MAX_ENTITY_SCRIPTS, Pose, Runtime,
+    entity_references::ReferenceBindings,
+    native_properties::NativeGroups,
+    script_state::{ScriptFault, ScriptState},
 };
 
 const SELF_ACTOR: u32 = 1;
@@ -44,6 +46,7 @@ impl EntityWasmModule {
 
 pub struct SpawnedWasmRecipe {
     module: Arc<EntityWasmModule>,
+    source: Option<Arc<str>>,
     declared: Option<DeclaredProperties>,
     needs_topology: bool,
 }
@@ -77,9 +80,15 @@ impl SpawnedWasmRecipe {
             || plugin.with_entity_references(|frame| !frame.target_ids().is_empty());
         Ok(Self {
             module,
+            source: None,
             declared,
             needs_topology,
         })
+    }
+
+    pub fn with_source(mut self, source: Arc<str>) -> Self {
+        self.source = Some(source);
+        self
     }
 
     pub(super) fn stage(
@@ -94,7 +103,7 @@ impl SpawnedWasmRecipe {
             .module
             .0
             .instantiate_with_declared_properties(GRANTS, declared)?;
-        let mut attachment = Attachment::new(entity, plugin, catalog, true);
+        let mut attachment = Attachment::new(entity, plugin, catalog, self.source.clone(), true);
         let native = native.filter(|_| attachment.plugin.uses_native_component_fields());
         attachment.references = attachment.plugin.with_entity_references(|frame| {
             let bindings = ReferenceBindings::resolve(frame, native, &mut resolve)?;
@@ -111,11 +120,9 @@ pub fn validate_entity_wasm(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-type Fault = Arc<OnceLock<String>>;
-
 #[derive(Default)]
 pub(super) struct EntityWasm {
-    faults: BTreeMap<EntityId, Fault>,
+    faults: BTreeMap<EntityId, Arc<ScriptFault>>,
     registered: bool,
     reads_action_input: bool,
     reads_catalog: bool,
@@ -127,7 +134,7 @@ pub(super) struct Attachment {
     pub(super) entity: EntityId,
     pub(super) plugin: Plugin,
     pub(super) references: ReferenceBindings,
-    fault: Fault,
+    fault: Arc<ScriptFault>,
     spawned: bool,
 }
 
@@ -136,6 +143,7 @@ impl Attachment {
         entity: EntityId,
         mut plugin: Plugin,
         catalog: Option<&GameplayCatalog>,
+        source: Option<Arc<str>>,
         spawned: bool,
     ) -> Self {
         plugin.set_gameplay_catalog(catalog);
@@ -143,7 +151,10 @@ impl Attachment {
             entity,
             plugin,
             references: ReferenceBindings::default(),
-            fault: Fault::default(),
+            fault: Arc::new(ScriptFault {
+                source,
+                message: Default::default(),
+            }),
             spawned,
         }
     }
@@ -165,14 +176,16 @@ impl EntityWasm {
         attachments.push(attachment);
     }
 
-    pub(super) fn remove_spawned(&mut self, attachments: &mut Vec<Attachment>, entity: EntityId) {
-        if let Some(index) = attachments
+    pub(super) fn remove_spawned(
+        &mut self,
+        attachments: &mut Vec<Attachment>,
+        entity: EntityId,
+    ) -> Option<Arc<ScriptFault>> {
+        let index = attachments
             .iter()
-            .position(|attachment| attachment.spawned && attachment.entity == entity)
-        {
-            attachments.remove(index);
-            self.faults.remove(&entity);
-        }
+            .position(|attachment| attachment.spawned && attachment.entity == entity)?;
+        attachments.remove(index);
+        self.faults.remove(&entity)
     }
 }
 
@@ -188,7 +201,7 @@ impl Runtime {
         module: &EntityWasmModule,
         properties: Option<BTreeMap<String, PropertyValue>>,
     ) -> Result<()> {
-        self.attach_wasm_inner(entity, module, properties, None)
+        self.attach_wasm_inner(entity, module, properties, None, None)
     }
 
     pub fn attach_wasm_with_declared_properties(
@@ -197,7 +210,17 @@ impl Runtime {
         module: &EntityWasmModule,
         declared: Option<DeclaredProperties>,
     ) -> Result<()> {
-        self.attach_wasm_inner(entity, module, None, declared)
+        self.attach_wasm_inner(entity, module, None, declared, None)
+    }
+
+    pub fn attach_wasm_with_source(
+        &mut self,
+        entity: EntityId,
+        module: &EntityWasmModule,
+        declared: Option<DeclaredProperties>,
+        source: Arc<str>,
+    ) -> Result<()> {
+        self.attach_wasm_inner(entity, module, None, declared, Some(source))
     }
 
     fn attach_wasm_inner(
@@ -206,6 +229,7 @@ impl Runtime {
         module: &EntityWasmModule,
         properties: Option<BTreeMap<String, PropertyValue>>,
         declared: Option<DeclaredProperties>,
+        source: Option<Arc<str>>,
     ) -> Result<()> {
         ensure!(
             !self.fixed_started,
@@ -247,7 +271,7 @@ impl Runtime {
             .resources
             .get_mut::<ScriptState>()
             .expect("entity Wasm attachments");
-        let attachment = Attachment::new(entity, plugin, state.catalog.as_ref(), false);
+        let attachment = Attachment::new(entity, plugin, state.catalog.as_ref(), source, false);
         self.entity_wasm.install(&mut state.wasm, attachment);
         state.prefab_spawns.reserve_authored_script(1);
         Ok(())
@@ -302,15 +326,26 @@ impl Runtime {
         self.entity_wasm
             .faults
             .get(&entity)?
+            .message
             .get()
             .map(String::as_str)
     }
 
     pub fn wasm_faults(&self) -> impl Iterator<Item = (EntityId, &str)> {
+        self.wasm_fault_details().map(|(id, fault, _)| (id, fault))
+    }
+
+    pub fn wasm_fault_details(&self) -> impl Iterator<Item = (EntityId, &str, Option<&str>)> {
         self.entity_wasm
             .faults
             .iter()
-            .filter_map(|(&entity, error)| Some((entity, error.get()?.as_str())))
+            .filter_map(|(&entity, error)| {
+                Some((
+                    entity,
+                    error.message.get()?.as_str(),
+                    error.source.as_deref(),
+                ))
+            })
     }
 
     pub(super) fn has_attached_wasm(&self, entity: EntityId) -> bool {
@@ -372,7 +407,7 @@ fn step(
         } else {
             pose.previous.translation = pose.current.translation;
         }
-        if attachment.fault.get().is_some() {
+        if attachment.fault.message.get().is_some() {
             continue;
         }
         let actor = Actor {
@@ -449,7 +484,7 @@ fn step(
                     if let Err(error) = result {
                         prefab_spawns.rollback(spawn_checkpoint);
                         attachment.plugin.finish_declared_properties(false);
-                        let _ = attachment.fault.set(error.to_string());
+                        let _ = attachment.fault.message.set(error.to_string());
                         continue;
                     }
                 } else if let Some((before, after)) = before.zip(properties) {
@@ -462,7 +497,7 @@ fn step(
                     ) {
                         prefab_spawns.rollback(spawn_checkpoint);
                         attachment.plugin.finish_declared_properties(false);
-                        let _ = attachment.fault.set(error.to_string());
+                        let _ = attachment.fault.message.set(error.to_string());
                         continue;
                     }
                     if outline == current_outline {
@@ -488,7 +523,7 @@ fn step(
             }
             Err(error) => {
                 prefab_spawns.rollback(spawn_checkpoint);
-                let _ = attachment.fault.set(error.to_string());
+                let _ = attachment.fault.message.set(error.to_string());
             }
         }
     }

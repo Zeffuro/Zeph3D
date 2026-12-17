@@ -19,6 +19,7 @@ fn raster_source_switches_suggested_ids_between_texture_and_environment() -> any
             source: path.clone(),
             cooker: None,
             mesh_lods: false,
+            texture_encoding: None,
         }
         .validate()?;
 

@@ -10,8 +10,10 @@ use zeph_rhi::{
 use crate::{attachments::DEPTH_FORMAT, gpu_errors, texture::Textures, timing::Timing};
 
 mod affine_preparation;
+mod authored_cull;
 mod basis_stream;
 mod blend;
+pub(crate) mod counted;
 mod cull;
 mod diagnostics;
 mod direct_selection;
@@ -20,6 +22,7 @@ mod lod_cull;
 mod material;
 mod mixed_cull;
 mod mixed_lod_cull;
+mod packing;
 mod shadows;
 mod stable;
 mod temporal;
@@ -28,9 +31,9 @@ mod upload;
 
 use affine_preparation::AffinePreparation;
 use basis_stream::CameraBasisStream;
+pub(crate) use basis_stream::{HDR_BASIS, prepared_normals};
 use blend::BlendInstances;
 pub(super) use blend::{IndexedBlendWork, draw_run};
-use cull::InstanceUpdate;
 pub(super) use cull::UploadDiagnostic;
 pub(super) use cull::{Culler, DRAW_BYTES};
 pub(super) use cull::{capacity, supports_draw_count};
@@ -40,6 +43,7 @@ pub(super) use indexed_hdr::{IndexedCamera, IndexedGeometry};
 pub(super) use material::{INDEXED_BASIS_BUFFERS, INDEXED_MATERIAL_BUFFERS};
 use material::{MaterialPass, MaterialPipelines};
 pub(crate) use mixed_lod_cull::FUSED_TRANSLATION_STORAGE_BUFFERS;
+pub(crate) use packing::MaterialPacking;
 pub(super) use shadows::IndexedShadowWork;
 use shadows::ShadowInstances;
 pub(crate) use temporal::IndexedTemporalPass;
@@ -51,14 +55,9 @@ pub(super) fn compute_batch_limit(
     batch: VisibilityFrame<'_>,
     draws: &[Draw],
 ) -> Option<VisibilityComputeLimit> {
-    if batch
-        .mesh()
-        .is_some_and(|mesh| mesh.wide_indices().is_some())
-    {
-        return Some(VisibilityComputeLimit::WideIndices);
-    }
     let levels = lod_cull::level_count(batch);
     let supported = match (is_grouped(batch), levels > 1) {
+        _ if authored_cull::wide(batch) => authored_cull::supported(device, batch),
         (true, true) => mixed_lod_cull::supported(device),
         (true, false) => mixed_cull::supported(device),
         (false, true) => lod_cull::supported(device),
@@ -119,6 +118,8 @@ const INDEXED_PLAIN_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
 #[derive(Default)]
 pub(super) struct Visibility {
     ray_shadows: bool,
+    wide_culling: bool,
+    compact_vertices: bool,
     frame_inputs: IndexedFrameInputs,
     pub(super) upload_diagnostic: Option<UploadDiagnostic>,
     culler: Option<Culler>,
@@ -138,6 +139,10 @@ impl Visibility {
     pub(super) fn new(ray_shadows: bool, backend: wgpu::Backend) -> Self {
         Self {
             ray_shadows,
+            wide_culling: !ray_shadows
+                && std::env::var_os("ZEPH_WIDE_CULLING").is_some_and(|value| value == "1"),
+            compact_vertices: !ray_shadows
+                && std::env::var_os("ZEPH_COMPACT_VERTICES").is_none_or(|value| value != "0"),
             affine_preparation: AffinePreparation::new(backend),
             shared_affine_material: backend == wgpu::Backend::Dx12,
             ..Self::default()
@@ -183,7 +188,7 @@ impl Visibility {
             !basis || !gpu,
             "indexed instance bases require direct raster"
         );
-        self.prepare_mesh(device, queue, batch.mesh())?;
+        self.prepare_mesh(device, queue, batch.mesh(), frame.lighting.is_some())?;
 
         if frame.lighting.is_none() {
             MaterialPipelines::prepare_textures(
@@ -211,6 +216,16 @@ impl Visibility {
                 culler.invalidate_lods();
             }
             return Ok(());
+        }
+
+        if batch.mesh().is_some()
+            && frame.lighting.is_some_and(|scene| {
+                scene.needs_directional_shadow_depth() || scene.uses_local_shadows()
+            })
+        {
+            self.prepare_shadow_vertices(device, queue, batch.has_deforming_geometry(), || {
+                std::env::var("ZEPH_COMPACT_SHADOWS").ok()
+            })?;
         }
 
         if gpu {
@@ -251,18 +266,7 @@ impl Visibility {
                 )?;
             }
             let index_count_uploaded = index_count_uploaded || recreated;
-            self.frame_inputs.camera = match update {
-                InstanceUpdate::Dense(instances) => VisibilityInputs::Indirect {
-                    instances,
-                    index_count_uploaded,
-                    ranges,
-                },
-                InstanceUpdate::Translated(source) => VisibilityInputs::TranslatedIndirect {
-                    source,
-                    index_count_uploaded,
-                    ranges,
-                },
-            };
+            self.frame_inputs.camera = update.camera(index_count_uploaded, ranges);
         } else {
             if let Some(culler) = self.culler.as_mut() {
                 culler.invalidate_lods();
@@ -290,6 +294,13 @@ impl Visibility {
             }
             let direct = self.direct.as_mut().unwrap();
             let visible = raster.mode.and_then(|_| self.blend.visible_ids());
+            if direct
+                .basis
+                .set_normals(basis && frame.lighting.is_some() && prepared_normals(device))
+            {
+                direct.resident = None;
+                direct.selection.invalidate();
+            }
             self.frame_inputs.camera = direct.write(device, queue, batch, visible)?;
             direct.prepare_rest_basis(device, rest_basis)?;
         }
@@ -541,6 +552,7 @@ impl DrawPipelines {
 
 struct CpuBatch {
     pipelines: DrawPipelines,
+    camera_occlusion: Vec<bool>,
     view: wgpu::Buffer,
     instances: Option<wgpu::Buffer>,
     visible: Vec<VisibilityInstance>,
@@ -560,6 +572,7 @@ impl CpuBatch {
     fn new(device: &wgpu::Device) -> Self {
         Self {
             pipelines: DrawPipelines::default(),
+            camera_occlusion: Vec::new(),
             view: buffer(
                 device,
                 "Indexed visibility camera",
@@ -619,6 +632,13 @@ impl CpuBatch {
     ) -> Result<VisibilityInputs> {
         let resident = batch.resident_instances();
         let lod = batch.lod_view().zip(batch.mesh());
+        if self.camera_occlusion != batch.camera_occlusion() {
+            self.resident = None;
+            self.selection.invalidate();
+            batch
+                .camera_occlusion()
+                .clone_into(&mut self.camera_occlusion);
+        }
         let same_lod = match (&self.lod_key, lod) {
             (None, None) => true,
             (Some((view, mesh)), Some((next_view, next_mesh))) => {
@@ -738,13 +758,9 @@ impl CpuBatch {
             self.visible
                 .extend(ids.iter().map(|&id| *batch.instance(id as usize)));
         } else {
-            self.visible.extend(
-                batch
-                    .instances()
-                    .iter()
-                    .copied()
-                    .filter(|instance| batch.view.contains(instance)),
-            );
+            batch
+                .view
+                .select_instances(batch.instances(), &mut self.visible);
         }
         let bytes = bytemuck::cast_slice(&self.visible);
         if !bytes.is_empty() {

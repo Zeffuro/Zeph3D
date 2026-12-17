@@ -138,6 +138,65 @@ fn entity_hdr_manifest_defaults_preserve_legacy_lighting_shape_and_validation() 
 }
 
 #[test]
+fn environment_intensity_and_sun_direction_have_independent_history() -> Result<()> {
+    let mut document = manifest();
+    document["scenes"][0]["hdr"] = json!({});
+    let mut session = EditSession::read_manifest(serde_json::to_vec(&document)?.as_slice())?;
+    let original = session.manifest_json()?;
+    let serialized: Value = serde_json::from_slice(&original)?;
+    assert!(
+        serialized["scenes"][0]["hdr"]
+            .get("environment_intensity")
+            .is_none()
+    );
+    assert_eq!(
+        session.project().scenes[0]
+            .hdr()
+            .unwrap()
+            .environment_intensity,
+        1.0
+    );
+
+    let fill = HdrSettings {
+        environment_intensity: 0.25,
+        ..Default::default()
+    };
+    session.begin_transaction()?;
+    session.preview_transaction([set_hdr(Some(fill.clone()))])?;
+    assert!(session.commit_transaction()?);
+    let saved = session.manifest_json()?;
+    assert_eq!(
+        Project::read_manifest(saved.as_slice())?.scenes[0].hdr(),
+        Some(&fill)
+    );
+
+    let turned = HdrSettings {
+        sun_direction: Some([-1.0, 0.5, 0.0]),
+        ..fill
+    };
+    session.execute(set_hdr(Some(turned.clone())))?;
+    assert_eq!(session.project().scenes[0].hdr(), Some(&turned));
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, saved);
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, original);
+
+    for environment_intensity in [-0.01, 4.01, f32::NAN, f32::INFINITY] {
+        let invalid = HdrSettings {
+            environment_intensity,
+            ..Default::default()
+        };
+        assert!(session.execute(set_hdr(Some(invalid))).is_err());
+        assert_eq!(session.manifest_json()?, original);
+    }
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, saved);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.project().scenes[0].hdr(), Some(&turned));
+    Ok(())
+}
+
+#[test]
 fn entity_hdr_preview_recovers_and_coalesces_effects_with_enable_and_disable() -> Result<()> {
     let mut session = EditSession::read_manifest(serde_json::to_vec(&manifest())?.as_slice())?;
     let initial = session.manifest_json()?;

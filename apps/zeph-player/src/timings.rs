@@ -29,6 +29,8 @@ struct Sample {
 
 #[derive(Default, Serialize)]
 pub(super) struct Scopes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexed_visibility: Option<zeph_rhi::IndexedVisibility>,
     pub cpu_update_ns: Option<u64>,
     pub cpu_scene_prepare_ns: Option<u64>,
     pub cpu_renderer_prepare_ns: Option<u64>,
@@ -39,12 +41,26 @@ pub(super) struct Scopes {
     pub gpu_visibility_draw_ns: Option<f64>,
     pub visibility_upload: Option<&'static str>,
     pub cpu_visibility_upload_ns: Option<u64>,
+    pub cpu_surface_acquire_ns: Option<u64>,
+    pub cpu_surface_encode_ns: Option<u64>,
+    pub cpu_surface_submit_ns: Option<u64>,
+    pub cpu_surface_present_ns: Option<u64>,
     pub cpu_encode_submit_ns: Option<u64>,
     pub cpu_timestamp_completion_ns: Option<u64>,
 }
 
 impl Scopes {
     pub fn record_lighting(&mut self, lighting: PresentedLightingTimings) {
+        if let Some(cpu) = lighting.surface_cpu {
+            self.cpu_renderer_prepare_ns = Some(cpu.prepare_ns);
+            self.cpu_surface_acquire_ns = Some(cpu.acquire_ns);
+            self.cpu_surface_encode_ns = Some(cpu.encode_ns);
+            self.cpu_surface_submit_ns = Some(cpu.submit_ns);
+            self.cpu_surface_present_ns = Some(cpu.present_ns);
+            self.cpu_encode_submit_ns = Some(cpu.encode_ns.saturating_add(cpu.submit_ns));
+            self.cpu_timestamp_completion_ns = Some(cpu.timestamp_completion_ns);
+        }
+        self.indexed_visibility = lighting.indexed_visibility;
         self.gpu_viewport_ns = lighting.viewport_ns;
         self.gpu_lighting_pass_ns = Some(lighting.lighting_pass_ns);
         self.gpu_lighting_pass_active = Some(lighting.lighting_pass_active);
@@ -371,7 +387,7 @@ impl Timings {
             ]),
             cpu_update_scope: "Player update and scene scheduler advance, including scheduled ECS extraction",
             cpu_renderer_prepare_scope: match (&run.mode, run.args.backend) {
-                (Mode::Headless, Backend::Wgpu) => {
+                (Mode::Headless | Mode::Presented, Backend::Wgpu) => {
                     Some("wgpu frame preparation before command encoding")
                 }
                 (Mode::Headless, Backend::Vulkan) => {
@@ -408,6 +424,10 @@ struct Summary {
     gpu_visibility_compute_ns: Option<Percentiles>,
     gpu_visibility_draw_ns: Option<Percentiles>,
     cpu_visibility_upload_ns: Option<Percentiles>,
+    cpu_surface_acquire_ns: Option<Percentiles>,
+    cpu_surface_encode_ns: Option<Percentiles>,
+    cpu_surface_submit_ns: Option<Percentiles>,
+    cpu_surface_present_ns: Option<Percentiles>,
     cpu_encode_submit_ns: Option<Percentiles>,
     cpu_timestamp_completion_ns: Option<Percentiles>,
     present_complete_interval_ns: Option<Percentiles>,
@@ -438,6 +458,10 @@ impl Summary {
             cpu_scene_prepare_ns: durations(|s| s.scopes.cpu_scene_prepare_ns),
             cpu_renderer_prepare_ns: durations(|s| s.scopes.cpu_renderer_prepare_ns),
             cpu_visibility_upload_ns: durations(|s| s.scopes.cpu_visibility_upload_ns),
+            cpu_surface_acquire_ns: durations(|s| s.scopes.cpu_surface_acquire_ns),
+            cpu_surface_encode_ns: durations(|s| s.scopes.cpu_surface_encode_ns),
+            cpu_surface_submit_ns: durations(|s| s.scopes.cpu_surface_submit_ns),
+            cpu_surface_present_ns: durations(|s| s.scopes.cpu_surface_present_ns),
             cpu_encode_submit_ns: durations(|s| s.scopes.cpu_encode_submit_ns),
             cpu_timestamp_completion_ns: durations(|s| s.scopes.cpu_timestamp_completion_ns),
             gpu_visibility_compute_ns: Percentiles::new(
@@ -499,6 +523,61 @@ mod tests {
         let data = Percentiles::new([2.0, 1.0].into_iter()).unwrap();
         assert_eq!((data.p50, data.p95, data.p99), (1.0, 2.0, 2.0));
         assert!(Percentiles::new(std::iter::empty()).is_none());
+    }
+
+    #[test]
+    fn indexed_visibility_reports_cpu_fallback_and_keeps_unknown_counts_absent() {
+        let mut scopes = Scopes::default();
+        let mut frame = PresentedLightingTimings {
+            surface_cpu: Some(zeph_rhi::SurfaceCpuTimings {
+                acquire_ns: 2,
+                prepare_ns: 3,
+                encode_ns: 5,
+                submit_ns: 7,
+                present_ns: 11,
+                timestamp_completion_ns: 13,
+            }),
+            viewport_ns: None,
+            lighting_pass_ns: [0.; LIGHTING_PASSES],
+            lighting_pass_active: [false; LIGHTING_PASSES],
+            visibility_compute_ns: None,
+            indexed_visibility: Some(zeph_rhi::IndexedVisibility {
+                candidates: 8,
+                geometry_groups: 3,
+                draw_ranges: 4,
+                index_bits: 32,
+                cpu_fallback: Some(zeph_rhi::VisibilityComputeLimit::WideIndices),
+                cpu_visible_instances: Some(2),
+                mesh_upload_bytes: 0,
+                mesh_copy_bytes: 0,
+                hdr_camera_shade: Some(zeph_rhi::IndexedShadeSubmission {
+                    draw_calls: 2,
+                    empty_ranges: 2,
+                    submitted_ranges: 2,
+                    prepass_draw_calls: 0,
+                    pipeline_binds: 1,
+                    material_binds: 1,
+                }),
+            }),
+        };
+        scopes.record_lighting(frame);
+        let sample = serde_json::to_value(&scopes).unwrap();
+        assert_eq!(sample["cpu_encode_submit_ns"], 12);
+        assert_eq!(sample["cpu_surface_present_ns"], 11);
+        assert_eq!(sample["cpu_timestamp_completion_ns"], 13);
+        let stats = &sample["indexed_visibility"];
+        assert_eq!(stats["cpu_fallback"], "wide_indices");
+        assert_eq!(stats["cpu_visible_instances"], 2);
+        assert_eq!(stats["candidates"], 8);
+        assert_eq!(stats["hdr_camera_shade"]["material_binds"], 1);
+        frame.indexed_visibility = None;
+        scopes.record_lighting(frame);
+        assert!(
+            serde_json::to_value(scopes)
+                .unwrap()
+                .get("indexed_visibility")
+                .is_none()
+        );
     }
 
     #[test]

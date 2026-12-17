@@ -77,6 +77,7 @@ impl WindMotion {
         mut slots: Vec<usize>,
     ) -> Result<ResidentVisibilityInstances> {
         slots.extend(self.slots.iter().map(|&(slot, _)| slot));
+        slots.extend(self.rest.bases().iter().map(|&(slot, _)| slot));
         slots.sort_unstable();
         slots.dedup();
         self.rest.with_motion_partition(slots)

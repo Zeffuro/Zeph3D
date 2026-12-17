@@ -287,6 +287,7 @@ impl ScriptEditor {
             self.documents.len() - 1
         });
         self.activate(Some(index));
+        self.request_focus = true;
         self.focus_source = true;
         self.rust_language
             .jump_to_byte(&self.documents[index], diagnostic.byte);
@@ -341,6 +342,13 @@ impl ScriptEditor {
 
     pub(super) fn is_dirty(&self) -> bool {
         self.documents.iter().any(ScriptDocument::is_dirty)
+    }
+
+    pub(super) fn dirty_game_script(&self) -> Option<&AssetId> {
+        self.documents
+            .iter()
+            .find(|doc| doc.is_dirty() && files::Kind::of(&doc.id) != files::Kind::Wgsl)
+            .map(|doc| &doc.id)
     }
 
     fn save(
@@ -501,6 +509,12 @@ impl Editor {
             language.bracket_colors = Some(preferences.script_bracket_colors);
         }
         self.show_script_toolbar(ui);
+        if self.play.has_script_faults() {
+            ui.horizontal_wrapped(|ui| {
+                self.play_script_errors(ui);
+                self.script_restart_button(ui);
+            });
+        }
         ui.separator();
         let root = self
             .document

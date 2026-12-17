@@ -11,7 +11,7 @@ use zeph_asset::{
     AssetId, ContentHash, CookedAssetDir, Dependency, DependencyKind, is_shared_gltf_texture_id,
 };
 
-use crate::gltf_image::ImageInput;
+use crate::{gltf_image::ImageInput, mesh_texture::Codec};
 
 const MAX_MEMO_BYTES: u64 = 1024;
 
@@ -24,6 +24,7 @@ pub struct ImageMemo<'a> {
     shared: &'a CookedAssetDir,
     cache: &'a Path,
     source: ContentHash,
+    codec: Codec,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,12 +54,13 @@ impl SharedTextures {
         Ok(Self { directory, cache })
     }
 
-    pub fn memo(&self, image: &ImageInput<'_>) -> Option<ImageMemo<'_>> {
+    pub fn memo(&self, image: &ImageInput<'_>, codec: Codec) -> Option<ImageMemo<'_>> {
         let cache = self.cache.as_deref()?;
         Some(ImageMemo {
             shared: &self.directory,
             cache,
             source: image.fingerprint(),
+            codec,
         })
     }
 }
@@ -99,6 +101,10 @@ impl ImageMemo<'_> {
         };
         let texture = self.shared.load_shared_texture(&dependency)?;
         ensure!(
+            texture.encoding() == self.codec.into(),
+            "cached texture has the wrong encoding"
+        );
+        ensure!(
             texture.srgb() == srgb && texture.dimensions() == [dimensions.0, dimensions.1],
             "cached texture {} does not match the source dimensions or transfer mode",
             dependency.id
@@ -121,7 +127,11 @@ impl ImageMemo<'_> {
     }
 
     fn path(&self, srgb: bool) -> PathBuf {
-        let mut name = String::from("1-");
+        let mut name = String::from(match self.codec {
+            Codec::Rgba8 => "1-",
+            Codec::Uastc => "1-uastc-q2-",
+            Codec::Etc1s => "1-etc1s-q255-c2-",
+        });
         for byte in self.source {
             write!(&mut name, "{byte:02x}").expect("format content hash");
         }

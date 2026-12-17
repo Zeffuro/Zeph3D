@@ -308,7 +308,7 @@ impl Materials {
                     material = None;
                 }
             }
-            if shade != IndexedShade::Solid && material != Some(draw.set) {
+            if material != Some(draw.set) {
                 self.bind_indexed_material(cmd, pipeline, draw);
                 material = Some(draw.set);
             }

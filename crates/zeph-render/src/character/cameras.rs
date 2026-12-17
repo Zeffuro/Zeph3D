@@ -20,6 +20,10 @@ pub struct FirstPersonCameraSettings {
     pub pitch_limits: [f32; 2],
     pub sensitivity: f32,
     pub capture_on_drag: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_capture: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interpolate_movement: bool,
 }
 
 impl FirstPersonCameraSettings {
@@ -33,6 +37,8 @@ impl FirstPersonCameraSettings {
             pitch_limits: camera.look.pitch_limits,
             sensitivity: camera.look.sensitivity,
             capture_on_drag: camera.look.capture_on_drag,
+            auto_capture: camera.look.auto_capture,
+            interpolate_movement: camera.look.interpolate_movement,
         }
     }
 
@@ -44,6 +50,37 @@ impl FirstPersonCameraSettings {
         camera.look.pitch_limits = self.pitch_limits;
         camera.look.sensitivity = self.sensitivity;
         camera.look.capture_on_drag = self.capture_on_drag;
+        camera.look.auto_capture = self.auto_capture;
+        camera.look.interpolate_movement = self.interpolate_movement;
+    }
+}
+
+impl super::CharacterScene {
+    pub(crate) fn set_live_fraction(&mut self, fraction: Option<f32>) {
+        // Resuming can rewind the clock fraction without a new movement tick.
+        self.live_fraction = fraction.map(|alpha| alpha.max(self.live_fraction.unwrap_or(0.0)));
+    }
+
+    pub(crate) fn display_camera(&self) -> super::CameraRig {
+        let mut rig = self.camera;
+        if let Some(alpha) = self.live_fraction
+            && rig.config().look.perspective == CameraPerspective::FirstPerson
+            && !self.locks_camera_input()
+        {
+            // Preview unconsumed mouse input without advancing the simulation or replay.
+            let feet = if rig.config().look.interpolate_movement {
+                self.previous_feet.lerp(self.position(), alpha)
+            } else {
+                self.position()
+            };
+            let step = rig.step(feet, self.orbit, 1.0 / super::FIXED_HZ as f32, |_| {
+                Ok::<_, ()>(None)
+            });
+            if step.is_err() {
+                return self.camera;
+            }
+        }
+        rig
     }
 }
 

@@ -24,6 +24,7 @@ mod source;
 pub(super) mod source_import;
 mod source_review_tool;
 mod starter_player;
+mod texture_policy;
 mod thumbnail;
 mod view;
 mod watch;
@@ -192,6 +193,8 @@ impl From<AssetKind> for BrowserKind {
 
 pub(super) struct AssetBrowser {
     root: PathBuf,
+    pub(super) ask_mesh_textures: bool,
+    texture_settings: texture_policy::Panel,
     index: Arc<Index>,
     job: Option<Job>,
     file_drops: VecDeque<queued_file_drops::QueuedFileDrop>,
@@ -280,6 +283,8 @@ impl AssetBrowser {
     fn with_index(root: &Path, index: Index) -> Self {
         let mut browser = Self {
             root: root.into(),
+            ask_mesh_textures: false,
+            texture_settings: Default::default(),
             index: Arc::new(index),
             job: None,
             file_drops: VecDeque::new(),

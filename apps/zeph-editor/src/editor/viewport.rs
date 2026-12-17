@@ -25,6 +25,7 @@ mod resolution;
 mod tool_icons;
 mod toolbar;
 mod transform;
+mod views;
 
 pub(super) use resolution::{AdaptiveResolution, ResolutionMode, reduced_extent};
 pub(super) use transform::{

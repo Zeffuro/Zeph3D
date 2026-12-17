@@ -33,12 +33,17 @@ pub(super) fn geometry_pipeline(
     samples: u32,
 ) -> wgpu::RenderPipeline {
     let blended = depth == Some(AlphaMode::Blend);
+    let depth_only = fragment.is_some_and(|(entry, _)| entry == "fs_hdr_opaque_depth");
     let target = fragment
         .and_then(|(_, format)| format)
         .map(|format| wgpu::ColorTargetState {
             format,
             blend: blended.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            write_mask: coverage_color_writes(depth == Some(AlphaMode::Coverage)),
+            write_mask: if depth_only {
+                wgpu::ColorWrites::empty()
+            } else {
+                coverage_color_writes(depth == Some(AlphaMode::Coverage))
+            },
         });
     let targets = if target.is_some() {
         std::slice::from_ref(&target)
@@ -85,7 +90,15 @@ pub(super) fn geometry_pipeline_targets(
             depth_write_enabled: Some(depth != Some(AlphaMode::Blend)),
             depth_compare: Some(wgpu::CompareFunction::Greater),
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+            // Reverse Z. Leave room for the original strict comparison and first-drawn depth ties.
+            bias: wgpu::DepthBiasState {
+                constant: if fragment.is_some_and(|(entry, _)| entry == "fs_hdr_opaque_depth") {
+                    -2
+                } else {
+                    0
+                },
+                ..Default::default()
+            },
         }),
         multisample: wgpu::MultisampleState {
             count: samples,

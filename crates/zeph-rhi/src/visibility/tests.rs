@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn draw_group_lookup_preserves_boundaries_and_sentinels() -> Result<()> {
+    let vertex = VisibilityMaterialVertex {
+        normal_roughness: [0.0, 0.0, 1.0, 1.5],
+        ..Default::default()
+    };
+    let part = VisibilityMesh::new_textured(vec![vertex; 3], vec![0, 1, 2, 0, 2, 1])?;
+    assert_eq!(part.draw_group(0), 0);
+    assert_eq!(part.draw_group(usize::MAX), 0);
+    assert_eq!(VisibilityMesh::empty_authored().draw_group(0), 0);
+
+    let mesh = VisibilityMesh::new_grouped(vec![
+        (part.clone(), vec![3, 3]),
+        (part.clone(), vec![6]),
+        (part, vec![3, 3]),
+    ])?;
+    for (draw, expected) in [0, 0, 1, 2, 2, 3].into_iter().enumerate() {
+        assert_eq!(mesh.draw_group(draw), expected);
+    }
+
+    let mut groups = vec![vec![3]; MAX_AUTHORED_GROUPS];
+    groups[0].resize(1 + MAX_AUTHORED_DRAW_COUNT - MAX_AUTHORED_GROUPS, 3);
+    let wide = VisibilityMesh::new_authored(
+        vec![vertex; 3],
+        [0, 1, 2].repeat(MAX_AUTHORED_DRAW_COUNT),
+        groups,
+    )?;
+    for draw in 0..=MAX_AUTHORED_DRAW_COUNT {
+        let expected = wide
+            .draw_group_ends()
+            .partition_point(|&end| (end as usize) <= draw);
+        assert_eq!(wide.draw_group(draw), expected);
+    }
+    assert_eq!(wide.draw_group(usize::MAX), MAX_AUTHORED_GROUPS);
+    Ok(())
+}
+
+#[test]
 fn inactive_authored_slots_preserve_camera_groups_and_motion_identity() -> Result<()> {
     let vertex = VisibilityMaterialVertex {
         color: [1.0; 4],

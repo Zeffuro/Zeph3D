@@ -31,6 +31,7 @@ pub(super) struct LiveInput {
     active: bool,
     composing: bool,
     clock: TickClock,
+    pub(super) steps: u8,
 }
 
 impl LiveInput {
@@ -49,6 +50,7 @@ impl LiveInput {
             active: false,
             composing: false,
             clock: TickClock::default(),
+            steps: 0,
         })
     }
 
@@ -146,7 +148,8 @@ impl LiveInput {
                 return Ok(time);
             }
             let mut tick = u64::try_from(TickClock::tick(time))?;
-            for _ in 0..self.clock.steps(elapsed) {
+            self.steps = self.clock.steps(elapsed) as u8;
+            for _ in 0..self.steps {
                 let frame = if consumed {
                     InputFrame {
                         context: zeph_input::Context::Menu,
@@ -171,6 +174,7 @@ impl LiveInput {
             scene.clear_script_action_input();
         }
         let steps = self.clock.steps(elapsed);
+        self.steps = steps as u8;
         if steps != 0 && scene.requires_input_tick_simulation() {
             let last = u64::try_from(self.clock.0)?;
             let boundary = last - steps as u64;

@@ -29,6 +29,7 @@ use crate::timings::{Mode, Run, Scopes, Timings};
 mod camera_orbit;
 mod controls;
 mod events;
+mod frame_log;
 #[cfg(windows)]
 mod latency;
 mod pacing;
@@ -63,6 +64,7 @@ pub(super) struct Player {
     temporal: Option<History>,
     timings: Option<Timings>,
     stats: stats::Stats,
+    frame_log: Option<frame_log::Log>,
     presented: u64,
     scene_presented: u32,
     gpu_samples: u64,
@@ -128,6 +130,7 @@ impl Player {
         }
         let temporal = History::new(args.graphics.anti_aliasing);
         let stats = stats::Stats::new(args.stats);
+        let frame_log = args.frame_log.as_ref().map(|_| frame_log::Log::default());
         let audio = if args.live_audio() {
             LiveAudio::Idle
         } else {
@@ -152,6 +155,7 @@ impl Player {
             output: None,
             timings,
             stats,
+            frame_log,
             presented: 0,
             scene_presented: 0,
             gpu_samples: 0,
@@ -219,6 +223,9 @@ impl Player {
             );
         }
         if let Some((adapter, driver, anti_aliasing)) = shutdown? {
+            if let Some((log, path)) = self.frame_log.zip(self.args.frame_log.as_ref()) {
+                log.write(path, &adapter)?;
+            }
             if let Some((timings, path)) =
                 self.timings.as_ref().zip(self.args.timing_output.as_ref())
             {
@@ -445,6 +452,19 @@ impl Player {
             .requires_input_tick_simulation()
             .then(|| self.scene.simulation_elapsed());
         self.clock.set_menu_paused(menu_paused, pause_time);
+        let live = self.args.frames.is_none()
+            && self.camera_path.is_none()
+            && self.clock.started.is_some();
+        output.character_orbit.sync_lock(
+            &output.window,
+            live && output.focused
+                && !self.controls.capturing()
+                && CameraOrbit::pointer_free(menu)
+                && self.scene.camera_auto_capture(&self.project),
+        );
+        if output.character_orbit.grabbed() {
+            output.cursor = None;
+        }
         let camera = self
             .camera_path
             .as_ref()
@@ -457,6 +477,7 @@ impl Player {
             };
         let scene = self.scene.scene_index();
         let fixed_pose = self.recording.is_some() || camera.is_some();
+        let camera_time = time;
         if let Some(recording) = &mut self.recording {
             recording.collect_menu(&mut self.scene, extent, output.window.scale_factor() as f32);
             let menu_captures = self
@@ -471,6 +492,7 @@ impl Player {
             )?;
         }
         let started = (self.timings.is_some() || self.stats.enabled).then(Instant::now);
+        self.input.steps = 0;
         let mut prep = Duration::ZERO;
         if has_input && !fixed_pose {
             time = self
@@ -483,6 +505,9 @@ impl Player {
         {
             self.scene.apply_input(&Default::default())?;
             self.scene.advance_simulation(time)?;
+        }
+        if live && !fixed_pose {
+            self.scene.sample_live_camera(Some(camera_time));
         }
         let fixed_pose = fixed_pose || self.scene.requires_synchronized_actor_ticks();
         self.audio.update(
@@ -546,6 +571,14 @@ impl Player {
                 settings.mark_presented(&output.window, extent, output.renderer.vsync_enabled());
             }
             let presented_at = started.map(|_| Instant::now());
+            if let Some(log) = self.frame_log.as_mut() {
+                log.present(
+                    presented_at.unwrap_or_else(Instant::now),
+                    scene,
+                    self.input.steps,
+                    output.focused,
+                );
+            }
             if self.stats.enabled {
                 self.stats.record(presented_at.unwrap(), prep, gpu_ns);
             }
@@ -690,6 +723,9 @@ impl Player {
         self.input = input;
         ui::configure_default(&self.args, &mut self.scene);
         self.scene_presented = 0;
+        if let Some(log) = &mut self.frame_log {
+            log.interrupt();
+        }
         self.stats.reset();
         self.audio
             .select(&self.project, &self.project.scenes[index]);
@@ -765,6 +801,9 @@ impl Player {
                 self.clock.toggle();
                 self.refresh_input();
                 if self.clock.started.is_none() {
+                    if let Some(output) = &mut self.output {
+                        output.character_orbit = CameraOrbit::Idle;
+                    }
                     self.audio.pause();
                 }
                 if let Some(output) = &self.output {

@@ -83,6 +83,8 @@ fn distinct_profiles(legacy: &CharacterSettings, shared_pivot: bool) -> Characte
     eyes.look.pivot_offset = [0.25, -0.5];
     eyes.look.sensitivity = 5.0;
     eyes.look.capture_on_drag = false;
+    eyes.look.auto_capture = true;
+    eyes.look.interpolate_movement = true;
     settings.set_authored_camera(
         eyes,
         Some(if shared_pivot { "follow" } else { "eyes" }.into()),
@@ -105,6 +107,10 @@ fn camera_perspective_selects_authored_profiles_in_runtime_after_reopen() -> Res
         assert_eq!(loaded, &settings);
         assert_eq!(loaded.camera_config(world(&reopened))?, expected[index]);
         let scene = SceneRenderer::new(&reopened, 0)?;
+        assert_eq!(
+            scene.camera_auto_capture(&reopened),
+            perspective == CameraPerspective::FirstPerson
+        );
         assert_eq!(
             scene.camera_captures_pointer(),
             perspective == CameraPerspective::ThirdPerson

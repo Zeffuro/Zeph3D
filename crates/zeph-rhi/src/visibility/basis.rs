@@ -31,6 +31,11 @@ impl VisibilityBasis {
         } else {
             half
         };
+        // The intermediate f32 sum in offset() can round above the exact row sum.
+        let [a, b, c] = columns;
+        let half = (0..3)
+            .map(|axis| a[axis].abs() + b[axis].abs() + c[axis].abs())
+            .fold(half, f32::max);
         ensure!(half.is_finite(), "visibility basis extent is not finite");
         let divisor = columns
             .iter()
@@ -121,6 +126,9 @@ impl ResidentVisibilityInstances {
 
     pub fn basis(&self, slot: usize) -> Option<&VisibilityBasis> {
         let bases = self.bases();
+        if bases.len() == self.len() {
+            return bases.get(slot).map(|(_, basis)| basis);
+        }
         let index = bases.binary_search_by_key(&slot, |(slot, _)| *slot).ok()?;
         Some(&bases[index].1)
     }

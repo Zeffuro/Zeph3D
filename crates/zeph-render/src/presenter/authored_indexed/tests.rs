@@ -3,6 +3,8 @@ use zeph_scene::{LocalTransform, Runtime};
 
 use super::*;
 
+mod batching;
+
 fn project() -> Result<Project> {
     Project::read_manifest(
         br#"{"version":1,"title":"Indexed fixture","default_scene":"cube","scenes":[

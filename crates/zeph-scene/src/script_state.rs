@@ -26,6 +26,12 @@ pub(crate) use world_selection::WorldSelectionIds;
 
 pub type AnimationProperties = HashMap<EntityId, EntityAnimationProperties>;
 
+#[cfg(any(feature = "luau", feature = "wasm"))]
+pub(super) struct ScriptFault {
+    pub source: Option<std::sync::Arc<str>>,
+    pub message: std::sync::OnceLock<String>,
+}
+
 #[derive(Default)]
 pub(super) struct ScriptState {
     #[cfg(any(feature = "luau", feature = "wasm"))]

@@ -46,6 +46,46 @@ fn feet(scene: &SceneRenderer) -> Vec3 {
     Vec3::from_array(scene.character_snapshot().unwrap().feet)
 }
 
+#[test]
+fn mapped_stick_looks_right_and_up_in_both_perspectives() -> Result<()> {
+    use zeph_input::{Control, Device, DeviceKind, Event, GamepadControl};
+    for perspective in ["third_person", "first_person"] {
+        let mut value = source();
+        let scene = &mut value["scenes"][0];
+        scene.as_object_mut().unwrap().remove("cameras");
+        scene["geometry"]["character"]["camera"] = json!({
+            "pitch":0,"yaw":0,"look":{"perspective":perspective}
+        });
+        let project = load(&value)?;
+        for (x, y, sign) in [
+            (GamepadControl::LookRight, GamepadControl::LookUp, 1.0),
+            (GamepadControl::LookLeft, GamepadControl::LookDown, -1.0),
+        ] {
+            let mut game = SceneRenderer::new(&project, 0)?;
+            let mut router = Router::new(project.input_map())?;
+            for control in [x, y] {
+                router.event(Event::Button {
+                    device: Device {
+                        kind: DeviceKind::Gamepad,
+                        id: 0,
+                    },
+                    control: Control::Gamepad(control),
+                    pressed: true,
+                    modifiers: Default::default(),
+                })?;
+            }
+            game.apply_action_input(&router.next_tick())?;
+            advance_replay_tick(&mut game, 0)?;
+            let forward = -game.character.as_ref().unwrap().camera().direction();
+            assert!(
+                forward.x * sign > 0.0 && forward.y * sign > 0.0,
+                "{perspective} {forward:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn travel(project: &Project, key: Key) -> Result<Vec3> {
     let mut scene = SceneRenderer::new(project, 0)?;
     let mut router = Router::new(project.input_map())?;
@@ -56,6 +96,159 @@ fn travel(project: &Project, key: Key) -> Result<Vec3> {
         advance_replay_tick(&mut scene, tick)?;
     }
     Ok((feet(&scene) - origin).with_y(0.0))
+}
+
+#[test]
+fn strafing_rejects_a_play_mount_inheriting_the_actor_rotation_in_either_edit_order() -> Result<()>
+{
+    use crate::{
+        CharacterFacing,
+        editing::{EditCommand, EditSession, ReparentMode},
+    };
+    let mut invalid = source();
+    invalid["scenes"][0]["geometry"]["entities"][2]["parent"] = json!("actor");
+    invalid["scenes"][0]["geometry"]["character"]["facing"] = json!("camera_yaw");
+    assert!(load(&invalid).is_err());
+    for mount_first in [true, false] {
+        let mut session = EditSession::read_manifest(serde_json::to_vec(&source())?.as_slice())?;
+        let mut character = session.project().scenes[0].character().unwrap().clone();
+        character.facing = Some(CharacterFacing::CameraYaw);
+        let mount = EditCommand::ReparentEntity {
+            scene: "yard".into(),
+            entity: "rig".into(),
+            parent: Some("actor".into()),
+            mode: ReparentMode::KeepWorld,
+        };
+        let strafe = EditCommand::SetCharacter {
+            scene: "yard".into(),
+            character: Some(Box::new(character)),
+        };
+        let (first, second) = if mount_first {
+            (mount, strafe)
+        } else {
+            (strafe, mount)
+        };
+        session.execute(first)?;
+        let before = session.manifest_json()?;
+        assert!(session.execute(second).is_err());
+        assert_eq!(session.manifest_json()?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn smooth_facing_edits_round_trip_and_limit_yaw_without_changing_travel() -> Result<()> {
+    use crate::{
+        CharacterFacing,
+        editing::{EditCommand, EditSession},
+    };
+
+    let mut session = EditSession::read_manifest(serde_json::to_vec(&source())?.as_slice())?;
+    let original = session.manifest_json()?;
+    let mut config = session.project().scenes[0].character().unwrap().clone();
+    assert!(
+        serde_json::to_value(&config)?
+            .get("turn_speed_degrees_per_second")
+            .is_none()
+    );
+    let mut legacy = SceneRenderer::new(session.project(), 0)?;
+    assert!(
+        legacy
+            .character_snapshot()
+            .unwrap()
+            .heading_degrees
+            .is_none()
+    );
+    config.facing = Some(CharacterFacing::SmoothMovement);
+    let edit = |character| EditCommand::SetCharacter {
+        scene: "yard".into(),
+        character: Some(Box::new(character)),
+    };
+    for speed in [0.0, -1.0, 3601.0, f32::NAN] {
+        config.turn_speed_degrees_per_second = speed;
+        assert!(session.execute(edit(config.clone())).is_err());
+        assert_eq!(session.manifest_json()?, original);
+    }
+    config.turn_speed_degrees_per_second = 420.0;
+    session.execute(edit(config.clone()))?;
+    let saved = session.manifest_json()?;
+    session.execute(EditCommand::Undo {})?;
+    assert_eq!(session.manifest_json()?, original);
+    session.execute(EditCommand::Redo {})?;
+    assert_eq!(session.manifest_json()?, saved);
+    let project = Project::read_manifest(saved.as_slice())?;
+    assert_eq!(project.scenes[0].character().unwrap(), &config);
+    let mut play = SceneRenderer::new(&project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    router.keyboard_button(Key::W, true, Default::default())?;
+    for tick in 0..15 {
+        let input = router.next_tick();
+        for scene in [&mut play, &mut legacy] {
+            scene.apply_action_input(&input)?;
+            advance_replay_tick(scene, tick)?;
+        }
+        assert_eq!(feet(&play), feet(&legacy));
+        let angle = play.character_snapshot().unwrap().heading_degrees.unwrap();
+        assert!(
+            (angle - (7.0 * (tick + 1) as f32).min(90.0)).abs() < 1e-4,
+            "{tick}: {angle}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn camera_facing_strafes_on_a_mounted_camera_and_follows_idle_orbit() -> Result<()> {
+    let mut manifest = source();
+    manifest["scenes"][0]["geometry"]["character"]["facing"] = json!("camera_yaw");
+    for (basis, expected) in [("world", Vec3::X), ("camera_yaw", Vec3::NEG_Z)] {
+        manifest["scenes"][0]["geometry"]["character"]["movement_basis"] = json!(basis);
+        let project = load(&manifest)?;
+        let mut play = SceneRenderer::new(&project, 0)?;
+        let mut router = Router::new(project.input_map())?;
+        router.keyboard_button(Key::D, true, Default::default())?;
+        let origin = feet(&play);
+        for tick in 0..12 {
+            play.apply_action_input(&router.next_tick())?;
+            advance_replay_tick(&mut play, tick)?;
+        }
+        assert!(
+            (feet(&play) - origin)
+                .with_y(0.0)
+                .normalize()
+                .abs_diff_eq(expected, 1e-5)
+        );
+        let angle = play.character_snapshot().unwrap().heading_degrees.unwrap();
+        assert!((angle - 90.0).abs() < 1e-4, "{angle}");
+    }
+
+    manifest["scenes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cameras");
+    let project = load(&manifest)?;
+    let mut play = SceneRenderer::new(&project, 0)?;
+    let mut router = Router::new(project.input_map())?;
+    router.keyboard_button(Key::L, true, Default::default())?;
+    for tick in 0..12 {
+        play.apply_action_input(&router.next_tick())?;
+        advance_replay_tick(&mut play, tick)?;
+        let snapshot = play.character_snapshot().unwrap();
+        let heading = glam::Quat::from_rotation_y(snapshot.heading_degrees.unwrap().to_radians())
+            * Vec3::NEG_Z;
+        let camera =
+            Vec3::from_array(snapshot.camera_target) - Vec3::from_array(snapshot.camera_eye);
+        assert!(heading.abs_diff_eq(camera.with_y(0.0).normalize(), 1e-5));
+    }
+    assert!(
+        play.character_snapshot()
+            .unwrap()
+            .heading_degrees
+            .unwrap()
+            .abs()
+            > 20.0
+    );
+    Ok(())
 }
 
 fn goal_direction(project: &Project) -> Result<Vec3> {

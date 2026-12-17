@@ -13,7 +13,7 @@ use super::{
     index::{DependencyState, IndexedFile},
     reimport::SourceReimportActions,
     row_actions::SceneCreation,
-    source, thumbnail_texture,
+    source, texture_policy, thumbnail_texture,
 };
 
 mod dependencies;
@@ -37,6 +37,7 @@ pub(super) struct ImportForm {
     cooker: String,
     kind: Option<BrowserKind>,
     mesh_lods: bool,
+    pub(super) texture_encoding: Option<texture_policy::Encoding>,
 }
 
 impl ImportForm {
@@ -171,6 +172,9 @@ impl AssetBrowser {
         }
         if toggle_import {
             self.form.open = !self.form.open;
+            if !self.form.open {
+                self.form.texture_encoding = None;
+            }
         }
         if toggle_details {
             self.details_open = !self.details_open;
@@ -664,11 +668,19 @@ impl AssetBrowser {
             .vscroll(true)
             .show(ctx, |ui| self.show_import(ui));
         self.form.open = open;
+        if !open {
+            self.form.texture_encoding = None;
+        }
     }
 
     fn show_import(&mut self, ui: &mut egui::Ui) {
         let form = &mut self.form;
         ui.weak("Drop files onto Assets to copy and import them.");
+        texture_policy::choose(ui, &mut form.texture_encoding, None);
+        ui.weak(
+            "For the next static mesh import or drop. Overrides stay with the mesh on reimport.",
+        );
+        ui.separator();
         #[cfg(windows)]
         let mut browse = false;
         ui.horizontal_wrapped(|ui| {
@@ -745,10 +757,16 @@ impl AssetBrowser {
                     id,
                     cooker: self.form.cooker_path(),
                     mesh_lods: self.form.kind == Some(BrowserKind::Mesh) && self.form.mesh_lods,
+                    texture_encoding: self
+                        .form
+                        .texture_encoding
+                        .filter(|_| self.form.kind == Some(BrowserKind::Mesh)),
                 })
             })();
             if let Err(error) = result {
                 self.failure(error);
+            } else if self.form.kind == Some(BrowserKind::Mesh) {
+                self.form.texture_encoding = None;
             }
         }
     }

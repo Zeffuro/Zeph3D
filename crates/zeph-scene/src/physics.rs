@@ -163,6 +163,7 @@ impl Runtime {
                 );
             }
         }
+        self.invalidate_poses();
         for &(entity, body) in &bindings {
             let (position, rotation) = world.pose(body).expect("binding was validated");
             let mut pose = self.world.get_mut::<Pose>(entity)?;

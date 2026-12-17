@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use rustc_hash::FxHashMap;
 use zeph_rhi::{
     Extent, LightingMaterialBindings, OwnedTextureUpload, SAMPLER_BINDING, TEXTURE_BINDING,
     TextureAddressMode, TextureFilter, TextureFormat, TextureHandle, TextureMipFilter,
@@ -14,6 +15,9 @@ use zeph_rhi::{
 };
 
 use crate::gpu_errors;
+
+mod material;
+pub(super) use material::material_runs;
 
 const USAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::COPY_DST);
@@ -27,12 +31,13 @@ pub(super) struct Textures {
     bindings: TextureSlots<TextureBinding>,
     variants: HashMap<(TextureHandle, TextureSampler), wgpu::BindGroup>,
     detail_layout: Option<wgpu::BindGroupLayout>,
-    details: HashMap<DetailBindings, wgpu::BindGroup>,
+    details: FxHashMap<DetailBindings, wgpu::BindGroup>,
     lighting_material_layout: Option<wgpu::BindGroupLayout>,
-    lighting_materials: HashMap<LightingMaterialBindings, wgpu::BindGroup>,
+    lighting_materials: FxHashMap<LightingMaterialBindings, wgpu::BindGroup>,
 }
 
 struct TextureBinding {
+    white: bool,
     view: wgpu::TextureView,
     environment_view: Option<wgpu::TextureView>,
     group: wgpu::BindGroup,
@@ -97,9 +102,9 @@ impl Textures {
             bindings: TextureSlots::default(),
             variants: HashMap::new(),
             detail_layout: None,
-            details: HashMap::new(),
+            details: FxHashMap::default(),
             lighting_material_layout: None,
-            lighting_materials: HashMap::new(),
+            lighting_materials: FxHashMap::default(),
         }
     }
 
@@ -284,8 +289,20 @@ impl Textures {
                 device,
                 "creating wgpu HDR material layout",
                 || {
-                    let entries: [_; 10] = std::array::from_fn(|binding| {
+                    let entries: [_; 11] = std::array::from_fn(|binding| {
                         let binding = binding as u32;
+                        if binding == 10 {
+                            return wgpu::BindGroupLayoutEntry {
+                                binding,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Buffer {
+                                    ty: wgpu::BufferBindingType::Uniform,
+                                    has_dynamic_offset: false,
+                                    min_binding_size: None,
+                                },
+                                count: None,
+                            };
+                        }
                         if binding.is_multiple_of(2) {
                             image_layout(binding)
                         } else {
@@ -332,7 +349,29 @@ impl Textures {
                 .as_ref()
                 .expect("prepared wgpu HDR material layout");
             let group = gpu_errors(device, "creating wgpu HDR material bindings", || {
-                let entries: [_; 10] = std::array::from_fn(|binding| {
+                use wgpu::util::DeviceExt;
+                let mut flags =
+                    u32::from(views[2].texture().format() == wgpu::TextureFormat::Bc5RgUnorm);
+                if std::env::var_os("ZEPH_REFERENCE_SHADING").is_none() {
+                    for (i, h) in handles.into_iter().enumerate() {
+                        if self.bindings.get(h).unwrap().white {
+                            flags |= 2 << i;
+                        }
+                    }
+                    flags |= 64;
+                }
+                let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("HDR material channels"),
+                    contents: bytemuck::cast_slice(&[flags, 0, 0, 0]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let entries: [_; 11] = std::array::from_fn(|binding| {
+                    if binding == 10 {
+                        return wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: params.as_entire_binding(),
+                        };
+                    }
                     let role = binding / 2;
                     if binding.is_multiple_of(2) {
                         image_binding(binding as u32, views[role])
@@ -454,6 +493,10 @@ fn create_binding(
     (
         texture,
         TextureBinding {
+            white: matches!(
+                upload.format,
+                TextureFormat::Rgba8Unorm | TextureFormat::Rgba8Srgb
+            ) && upload.mips[0].as_slice() == [255; 4],
             view,
             environment_view,
             group,
@@ -621,6 +664,9 @@ fn native_format(format: TextureFormat) -> wgpu::TextureFormat {
     match format {
         TextureFormat::Rgba8Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
         TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        TextureFormat::Bc1Srgb => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+        TextureFormat::Bc4Unorm => wgpu::TextureFormat::Bc4RUnorm,
+        TextureFormat::Bc5Unorm => wgpu::TextureFormat::Bc5RgUnorm,
         TextureFormat::Bc7Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
         TextureFormat::Bc7Unorm => wgpu::TextureFormat::Bc7RgbaUnorm,
         TextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
@@ -684,6 +730,21 @@ mod tests {
             );
             assert_eq!(layout.bytes_per_row, Some(row_bytes));
             assert_eq!(layout.rows_per_image, Some(block_rows));
+            for format in [
+                TextureFormat::Bc1Srgb,
+                TextureFormat::Bc4Unorm,
+                TextureFormat::Bc5Unorm,
+            ] {
+                let (actual_size, actual) = mip_copy(extent, format);
+                assert_eq!(actual_size, size);
+                let pitch = if format == TextureFormat::Bc5Unorm {
+                    row_bytes
+                } else {
+                    row_bytes / 2
+                };
+                assert_eq!(actual.bytes_per_row, Some(pitch));
+                assert_eq!(actual.rows_per_image, Some(block_rows));
+            }
         }
     }
 

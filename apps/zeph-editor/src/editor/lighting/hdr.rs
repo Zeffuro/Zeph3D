@@ -1,7 +1,7 @@
 use eframe::egui;
-use zeph_render::{HdrSettings, LightingEnvironment, Scene, editing::EditCommand};
+use zeph_render::{HdrSettings, LightingEnvironment, Scene, SunPreview, editing::EditCommand};
 
-use super::{Editor, number, scene};
+use super::{Editor, LightingDraft, scene};
 use crate::editor::assets::{AssetPicker, BrowserKind};
 
 pub(in crate::editor) const SET_ENTITY_HDR: &str = "set_entity_hdr";
@@ -17,6 +17,53 @@ impl Editor {
 
     pub(in crate::editor) fn supports_scene_hdr(&self) -> bool {
         scene(&self.session, &self.selected).is_some_and(Scene::supports_scene_hdr)
+    }
+
+    pub(in crate::editor) fn viewport_sun(&self) -> Option<SunPreview> {
+        if self.play.active() {
+            return None;
+        }
+        let current = self.hdr()?;
+        self.hdr_draft
+            .at_revision(&self.selected, self.session.revision())
+            .and_then(LightingDraft::preview)
+            .or_else(|| SunPreview::from_hdr(current))
+    }
+
+    pub(in crate::editor) fn lighting_button(&mut self, ui: &mut egui::Ui) {
+        let Some(current) = self.hdr() else { return };
+        let changed = self
+            .hdr_draft
+            .at_revision(&self.selected, self.session.revision())
+            .is_some_and(|draft| draft.settings != *current);
+        let label = if changed { "Lighting *" } else { "Lighting" };
+        if ui
+            .selectable_label(self.lighting_open, label)
+            .on_hover_text(
+                "Compare day and night, adjust the sun, sky fill and directional shadows.",
+            )
+            .clicked()
+        {
+            self.lighting_open = !self.lighting_open;
+        }
+    }
+
+    pub(in crate::editor) fn lighting_window(&mut self, ctx: &egui::Context) {
+        if !self.lighting_open || self.play.active() || self.hdr().is_none() {
+            return;
+        }
+        let mut open = true;
+        let space = ctx.content_rect();
+        egui::Window::new("Sun and sky")
+            .id(egui::Id::new("lighting-workbench"))
+            .default_pos(egui::pos2(space.right() - 294.0, space.top() + 95.0))
+            .default_width(264.0)
+            .min_width(222.0)
+            .max_height((space.height() - 144.0).max(130.0))
+            .vscroll(true)
+            .open(&mut open)
+            .show(ctx, |ui| self.light_controls(ui));
+        self.lighting_open = open;
     }
 
     pub(in crate::editor) fn scene_hdr_settings(&mut self, ui: &mut egui::Ui) {
@@ -40,43 +87,26 @@ impl Editor {
             });
             return;
         }
-        let Some(current) = current else {
+        if enabled {
+            self.light_controls(ui);
+        }
+    }
+
+    fn light_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(current) = scene(&self.session, &self.selected).and_then(Scene::hdr) else {
             return;
         };
-        let draft = self
+        let editable = !self.play.active() && !self.session.has_active_transaction();
+        let study = self
             .hdr_draft
-            .value(&self.selected, self.session.revision(), || current.clone());
-        let apply = ui
-            .add_enabled_ui(editable, |ui| {
-                number(
-                    ui,
-                    "Exposure (EV)",
-                    &mut draft.exposure_ev,
-                    -8.0..=8.0,
-                    0.05,
-                );
-                number(
-                    ui,
-                    "Sun intensity",
-                    &mut draft.sun_intensity,
-                    0.0..=100.0,
-                    0.05,
-                );
-                let mut fixed_sun = draft.sun_direction.is_some();
-                if ui.checkbox(&mut fixed_sun, "Set sun direction").changed() {
-                    draft.sun_direction = fixed_sun.then_some([-0.5, 0.75, -0.43]);
-                }
-                if let Some(direction) = &mut draft.sun_direction {
-                    ui.horizontal_wrapped(|ui| {
-                        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(direction) {
-                            crate::editor::theme::axis_drag(
-                                ui,
-                                axis,
-                                egui::DragValue::new(value).speed(0.01).range(-1.0..=1.0),
-                            );
-                        }
-                    });
-                }
+            .value(&self.selected, self.session.revision(), || {
+                LightingDraft::new(current)
+            });
+        let before = study.preview();
+        let apply = ui.add_enabled_ui(editable, |ui| {
+            study.controls(ui, current);
+            ui.add_enabled_ui(!study.original, |ui| {
+                let draft = &mut study.settings;
                 ui.horizontal(|ui| {
                     let label = ui.label("Environment").on_hover_text(
                         "Controls ambient light and reflections. An imported HDR, PNG or JPEG panorama also draws the visible sky.",
@@ -125,24 +155,18 @@ impl Editor {
                         draft.environment_map = Some(asset);
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    let changed = draft != current;
-                    let apply = ui
-                        .add_enabled(changed, egui::Button::new("Apply HDR settings"))
-                        .clicked();
-                    if ui
-                        .add_enabled(changed, egui::Button::new("Revert changes"))
-                        .clicked()
-                    {
-                        draft.clone_from(current);
-                    }
-                    apply
-                })
-                .inner
-            })
-            .inner;
+                if draft.environment != current.environment || draft.environment_map != current.environment_map {
+                    ui.weak("The environment changes on Apply.");
+                }
+            });
+            study.actions(ui, current)
+        }).inner;
+        if before != study.preview() {
+            self.preview_pending = true;
+            ui.ctx().request_repaint();
+        }
         if apply {
-            let hdr = Some(Box::new(draft.clone()));
+            let hdr = Some(Box::new(study.settings.clone()));
             self.execute(EditCommand::SetEntityHdr {
                 scene: self.selected.clone(),
                 hdr,

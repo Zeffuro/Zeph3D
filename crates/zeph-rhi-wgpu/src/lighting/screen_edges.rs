@@ -19,7 +19,7 @@ impl Lighting {
         if ambient_occlusion || screen_edges {
             let edges_only =
                 !ambient_occlusion && (self.surface.is_none() || self.screen_edges_only_surface);
-            self.prepare_surface(device, samples, opaque_ao_depth)?;
+            self.prepare_surface(device, opaque_ao_depth)?;
             self.screen_edges_only_surface = edges_only;
         } else {
             self.release_opaque_ao_depth();

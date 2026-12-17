@@ -172,6 +172,7 @@ impl Snapshot {
             });
             picks.push(IndexedPick {
                 entity: pose.entity,
+                cube: false,
                 slot,
                 indices: skin.indices.clone(),
                 geometry_center: Vec3::ZERO,

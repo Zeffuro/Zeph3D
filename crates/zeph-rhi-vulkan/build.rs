@@ -41,6 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in [
         "geometry/coverage.wgsl",
         "lighting/lighting.wgsl",
+        "lighting/directional_shadow.wgsl",
         "lighting/local_shadow.wgsl",
         "lighting/material_decals.wgsl",
         "lighting/material_decals_disabled.wgsl",

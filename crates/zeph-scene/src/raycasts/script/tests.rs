@@ -69,6 +69,7 @@ fn test_pose(x: f32) -> crate::Pose {
         ..LocalTransform::default()
     };
     crate::Pose {
+        node_index: usize::MAX,
         previous: local,
         current: local,
         offset: glam::Quat::IDENTITY,

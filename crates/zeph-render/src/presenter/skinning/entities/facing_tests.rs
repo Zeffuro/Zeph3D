@@ -72,7 +72,16 @@ fn character_facing_turns_an_authored_animator_child_and_restores_heading_on_res
     }))?;
     let time = |tick: u64| Duration::from_nanos((tick * 1_000_000_000).div_ceil(60));
 
-    for policy in [None, Some("movement"), Some("fixed")] {
+    for (policy, direction) in [
+        (None, Vec3::NEG_X),
+        (Some("movement"), Vec3::X),
+        (Some("fixed"), Vec3::NEG_X),
+        (
+            Some("smooth_movement"),
+            Quat::from_rotation_y(9.0_f32.to_radians()) * Vec3::NEG_X,
+        ),
+        (Some("camera_yaw"), Vec3::NEG_Z),
+    ] {
         if let Some(policy) = policy {
             manifest["scenes"][0]["geometry"]["character"]["facing"] = json!(policy);
         }
@@ -84,11 +93,6 @@ fn character_facing_turns_an_authored_animator_child_and_restores_heading_on_res
 
         play.apply_input(&moving)?;
         play.advance_simulation(time(1))?;
-        let direction = if policy == Some("movement") {
-            Vec3::X
-        } else {
-            Vec3::NEG_X
-        };
         assert_heading(&play, direction);
         assert_eq!(play.animation_machine_state("visual").unwrap().0, "Turn");
 

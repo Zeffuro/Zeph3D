@@ -2,6 +2,8 @@ use serde_json::Value;
 
 use super::*;
 
+mod pinned;
+
 #[test]
 fn viewport_fps_measures_render_cadence_and_expires_when_idle() {
     let mut profiler = Profiler::default();

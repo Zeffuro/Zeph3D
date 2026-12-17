@@ -10,7 +10,7 @@ use ruzstd::decoding::{
 use super::{MAX_TEXTURE_DIMENSION, mip_bytes};
 
 pub(super) fn inflate(mut input: &[u8], mut output: &mut [u8]) -> Result<()> {
-    let window = mip_bytes(MAX_TEXTURE_DIMENSION, MAX_TEXTURE_DIMENSION, 0, 1);
+    let window = mip_bytes(MAX_TEXTURE_DIMENSION, MAX_TEXTURE_DIMENSION, 0, 1, 4);
     while !input.is_empty() {
         let mut stream = match StreamingDecoder::new_with_max_window_size(input, window) {
             Ok(stream) => stream,

@@ -167,6 +167,9 @@ impl RenderDevice {
         let available_features = adapter.features();
         let mut required_features = available_features
             & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::INDIRECT_FIRST_INSTANCE);
+        if visibility::counted::requested() {
+            required_features |= available_features & wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+        }
         if options.gpu_timing {
             let mut feature = wgpu::Features::TIMESTAMP_QUERY;
             if interval_timing || options.anti_aliasing == AntiAliasing::Taa {
@@ -441,6 +444,7 @@ impl RenderDevice {
             lighting.prepare_bloom(&self.device, self.color_format, bloom_source)?;
         }
         let ao = scene.uses_ao();
+        lighting.select_ao_input(frame, samples, effects.screen_edges);
         lighting.prepare_surface_effects(
             &self.device,
             samples,
@@ -459,7 +463,6 @@ impl RenderDevice {
             let cache = cache.as_mut().unwrap();
             cache.prepare(&self.device, &self.queue, plan)?;
             indexed_radiance = cache.indexed_output(plan);
-            lighting.prepare_radiance_shade(&self.device, scene.uses_ao(), samples)?;
         }
         if frame.terrain.is_some() {
             lighting.prepare_terrain_shade(
@@ -481,14 +484,19 @@ impl RenderDevice {
                     .iter()
                     .any(|draw| draw.alpha == AlphaMode::Coverage);
             let layout = self.textures.lighting_material_layout(&self.device)?;
-            if indexed {
+            if let Some(batch) = frame.visibility {
                 let camera = self.visibility.indexed_camera(frame, gpu);
                 lighting.prepare_indexed(
                     &self.device,
                     layout,
                     frame,
                     (samples, coverage, uses_surface),
-                    (camera, indexed_radiance),
+                    (
+                        camera,
+                        indexed_radiance,
+                        self.visibility.material_packing(batch),
+                        self.visibility.compact_shadows(batch),
+                    ),
                     self.visibility.has_indexed_blends().then_some(mode),
                 )?;
             } else {
@@ -500,9 +508,7 @@ impl RenderDevice {
                     radiance.is_some_and(|plan| plan.material_vertex_count() != 0),
                 )?;
             }
-            for bindings in frame
-                .draws
-                .iter()
+            for bindings in texture::material_runs(frame.draws, true)
                 .filter_map(|draw| draw.lighting_material_bindings())
             {
                 self.textures
@@ -634,12 +640,17 @@ impl RenderDevice {
             lighting.write_ray_shadows(&self.queue, scene);
             scene.uniforms.local_shadows.counts[3] = 1;
         }
+        // Both depth and cascade previews can still sample a disabled atlas.
+        let skip_directional =
+            lighting.begin_directional_shadow(frame, target.destination, &self.visibility)
+                || (!scene.needs_directional_shadow_depth()
+                    && !matches!(scene.uniforms.settings[2], 1.0 | 11.0));
         let reuse_local_atlas = lighting.local_shadow_update() == LocalShadowUpdate::Reuse;
         if reuse_local_atlas {
             visibility.shadows.reuse_local_atlas();
         }
         if let Some(timing) = &self.timing {
-            timing.set_local_atlas_reused(reuse_local_atlas);
+            timing.set_shadow_reuse(skip_directional, reuse_local_atlas);
         }
         let plan = if let Some(pass) = temporal.filter(|pass| pass.visualize_motion) {
             lighting_motion_plan(frame, pass.inputs, visibility)
@@ -701,6 +712,7 @@ impl RenderDevice {
                 radiance: radiance.as_mut().filter(|_| plan.uses_radiance_3d()),
                 cull: gpu.then_some(&self.visibility),
                 ray_shadows,
+                skip_directional,
                 overlay: (has_vertices && scene.shows_overlay())
                     .then_some((&self.vertices, &self.textures)),
                 indexed_sprites: (has_vertices
@@ -770,6 +782,7 @@ impl RenderDevice {
             lighting.forget_environment(texture);
             lighting.retire_material_decal_texture(texture);
             lighting.retire_local_shadow_texture(texture);
+            lighting.invalidate_directional_shadow();
         }
         Ok(())
     }
@@ -1174,6 +1187,7 @@ impl RenderDevice {
         }
         if let Some(lighting) = self.frame_lighting(frame, temporal) {
             lighting.commit_local_shadow_atlas();
+            lighting.commit_directional_shadow();
         }
         if let Some(plan) = frame.lighting.and_then(|scene| scene.radiance_3d)
             && let Some(cache) = self.radiance_3d.borrow_mut().as_mut()
@@ -1201,8 +1215,10 @@ impl RenderDevice {
         let submission = if radiance_pending
             || self
                 .frame_lighting(frame, temporal)
-                .is_some_and(Lighting::has_pending_local_shadow_atlas)
-        {
+                .is_some_and(|lighting| {
+                    lighting.has_pending_local_shadow_atlas()
+                        || lighting.has_pending_directional_shadow()
+                }) {
             gpu_errors(&self.device, "submitting wgpu HDR caches", submit)?
         } else {
             submit()

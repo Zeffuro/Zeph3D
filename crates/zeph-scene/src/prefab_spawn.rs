@@ -449,6 +449,7 @@ impl SpawnState {
                             local.translation = position;
                         }
                         let entity = commit.world.spawn((Pose {
+                            node_index: first + index,
                             previous: local,
                             current: local,
                             offset: local.rotation,
@@ -636,6 +637,8 @@ fn retire_instance(
 ) {
     let first = extraction.indices[&instance.root];
     let end = first + instance.cost.nodes;
+    extraction.root_keys.clear();
+    extraction.root_order_mismatch = false;
     for node in extraction.nodes.drain(first..end) {
         extraction.indices.remove(&node.entity);
         entities.retire_handles(node.entity);
@@ -645,6 +648,10 @@ fn retire_instance(
     }
     for (index, node) in extraction.nodes.iter_mut().enumerate().skip(first) {
         extraction.indices.insert(node.entity, index);
+        world
+            .get_mut::<Pose>(node.entity)
+            .expect("surviving scene node has a pose")
+            .node_index = index;
         node.parent = node.parent.map(|parent| {
             if parent >= end {
                 parent - instance.cost.nodes

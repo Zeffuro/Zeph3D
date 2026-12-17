@@ -100,11 +100,32 @@ pub(super) enum JobResult {
     Folder(super::files::Folder),
 }
 
+struct ActiveCook {
+    child: Child,
+    lease: Option<tempfile::NamedTempFile>,
+}
+
+impl Drop for ActiveCook {
+    fn drop(&mut self) {
+        self.lease.take();
+        // Give the cooker time to reap its encoder before stopping a custom or stuck tool.
+        for _ in 0..20 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct JobProgress {
+    pub texture_prompt: Mutex<Option<super::texture_policy::Prompt>>,
+    cook: Mutex<Option<ActiveCook>>,
     cancelled: AtomicBool,
     processed: AtomicUsize,
-    child: Mutex<Option<Child>>,
 }
 
 impl JobProgress {
@@ -128,44 +149,47 @@ impl JobProgress {
     pub fn run_child(
         &self,
         command: &mut Command,
+        scratch: &Path,
         monitor: impl Fn() -> Result<()>,
     ) -> Result<ExitStatus> {
+        let lease = tempfile::NamedTempFile::new_in(scratch)?;
         {
-            let mut slot = self.child.lock().expect("asset process lock");
+            let mut active = self.cook.lock().unwrap();
             self.check()?;
-            *slot = Some(command.spawn()?);
+            ensure!(active.is_none(), "Cooker already running");
+            let child = command.env("ZEPH_COOK_LEASE", lease.path()).spawn()?;
+            *active = Some(ActiveCook {
+                child,
+                lease: Some(lease),
+            });
         }
         let result = (|| loop {
             self.check()?;
             monitor()?;
-            let status = self
-                .child
-                .lock()
-                .expect("asset process lock")
-                .as_mut()
-                .expect("running asset process")
-                .try_wait()?;
-            if let Some(status) = status {
-                return Ok(status);
+            {
+                let mut active = self.cook.lock().unwrap();
+                self.check()?;
+                if let Some(status) = active.as_mut().unwrap().child.try_wait()? {
+                    return Ok(status);
+                }
             }
             std::thread::sleep(Duration::from_millis(25));
         })();
-        let child = self.child.lock().expect("asset process lock").take();
-        if result.is_err()
-            && let Some(mut child) = child
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.finish_cook();
         result
     }
 
+    fn finish_cook(&self) {
+        let mut active = self.cook.lock().unwrap();
+        drop(active.take());
+    }
+
     fn cancel(&self) -> bool {
-        let changed = !self.cancelled.swap(true, Relaxed);
-        if changed && let Some(child) = self.child.lock().expect("asset process lock").as_mut() {
-            let _ = child.kill();
+        let first = !self.cancelled.swap(true, Relaxed);
+        if let Some(active) = self.cook.lock().unwrap().as_mut() {
+            active.lease.take();
         }
-        changed
+        first
     }
 }
 
@@ -228,6 +252,7 @@ impl Drop for WorkerSlot {
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel();
+        self.progress.finish_cook();
     }
 }
 
@@ -252,5 +277,62 @@ pub(super) fn require_absent(path: &Path) -> Result<()> {
         Ok(_) => anyhow::bail!("Asset path {} already exists", path.display()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_job_revokes_lease_and_reaps_cooker_without_worker_poll() {
+        const CHILD: &str = "ZEPH_TEST_LEASE_CHILD";
+        if let Some(marker) = std::env::var_os(CHILD) {
+            let lease = PathBuf::from(std::env::var_os("ZEPH_COOK_LEASE").unwrap());
+            assert!(lease.is_file());
+            std::fs::write(&marker, "ready").unwrap();
+            for _ in 0..500 {
+                if !lease.exists() {
+                    std::fs::write(marker, "stopped").unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("Lease stayed active");
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let marker = scratch.path().join("state");
+        let progress = Arc::new(JobProgress::default());
+        let job = Job {
+            kind: JobKind::Import,
+            progress: progress.clone(),
+            result: mpsc::channel().1,
+        };
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .arg("dropping_job_revokes_lease_and_reaps_cooker_without_worker_poll")
+            .env(CHILD, &marker)
+            .stdout(std::process::Stdio::null());
+        std::thread::scope(|scope| {
+            let (resume, paused) = mpsc::channel::<()>();
+            let path = scratch.path();
+            let worker = scope.spawn(move || {
+                progress.run_child(&mut command, path, || {
+                    let _ = paused.recv_timeout(Duration::from_secs(10));
+                    Ok(())
+                })
+            });
+            for _ in 0..500 {
+                if std::fs::read(&marker).is_ok_and(|s| s == b"ready") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(job);
+            assert_eq!(std::fs::read(&marker).unwrap(), b"stopped");
+            let _ = resume.send(());
+            assert!(worker.join().unwrap().is_err());
+        });
     }
 }

@@ -6,8 +6,8 @@ use eframe::egui_wgpu;
 use zeph_render::editing::{CameraProjection, EditCommand, EditSession};
 use zeph_render::{
     AmbientOcclusionSettings, AnimationMarker, AnimationPlayback, BloomSettings, EntityScene,
-    FogSettings, GradeSettings, HdrSettings, HeightFogSettings, LightingView, LocalLight,
-    PhysicsConstraint, PhysicsHinge, ShadowCascadeSettings,
+    FogSettings, GradeSettings, HeightFogSettings, LightingView, LocalLight, PhysicsConstraint,
+    PhysicsHinge, ShadowCascadeSettings,
 };
 use zeph_rhi::{AntiAliasing, TEMPORAL_SAMPLES};
 
@@ -149,7 +149,8 @@ pub(super) struct Editor {
     particle_draft: particles::Draft,
     particle_preview: Option<particles::Preview>,
     terrain_tools: terrain::Tools,
-    hdr_draft: lighting::Draft<HdrSettings>,
+    hdr_draft: lighting::Draft<lighting::LightingDraft>,
+    lighting_open: bool,
     environment_picker: assets::AssetPicker,
     local_light_draft: lighting::Draft<Vec<LocalLight>>,
     shadow_cascade_draft: lighting::Draft<Option<ShadowCascadeSettings>>,
@@ -294,6 +295,7 @@ impl Editor {
             particle_preview: None,
             terrain_tools: terrain::Tools::default(),
             hdr_draft: lighting::Draft::default(),
+            lighting_open: false,
             environment_picker: assets::AssetPicker::default(),
             local_light_draft: lighting::Draft::default(),
             shadow_cascade_draft: lighting::Draft::default(),
@@ -343,6 +345,7 @@ impl Editor {
         self.clear_recipe_preview();
         self.recipes.leave_scene();
         self.lighting_preview = None;
+        self.lighting_open = false;
         self.hdr_draft = lighting::Draft::default();
         self.environment_picker = assets::AssetPicker::default();
         self.particle_draft = particles::Draft::default();
@@ -520,6 +523,7 @@ impl Editor {
             }
             self.clear_recipe_preview();
             self.recipe_packages.clear_preview();
+            self.hdr_draft = lighting::Draft::default();
         }
         if ui_command && self.session.revision() == revision {
             return Ok(());
@@ -592,7 +596,6 @@ impl Editor {
             }
         }
         if effects.lighting {
-            self.hdr_draft = lighting::Draft::default();
             if self.local_lights().is_none() {
                 self.lighting_preview = None;
             }
@@ -673,6 +676,7 @@ impl Editor {
             .ui_progress_preview()
             .map(|(id, bar)| (id, bar.clone()));
         let scene_effects = self.viewport_scene_effects();
+        let sun = self.viewport_sun();
         let capture_projection =
             self.construction_grid_requested() || self.entity_guide_requested();
         let monitor = self.monitor_camera().cloned();
@@ -758,6 +762,13 @@ impl Editor {
                 }
             }
             preview.set_graphics_preview(self.project_settings.preview_settings(project));
+            if let Some(sun) = sun
+                && preview
+                    .scene_renderer_mut()
+                    .is_some_and(|renderer| renderer.set_sun_preview(sun))
+            {
+                preview.reset_motion_history();
+            }
             if let Some((authored, draft)) = scene_effects {
                 preview.set_scene_effects(authored, draft);
             }

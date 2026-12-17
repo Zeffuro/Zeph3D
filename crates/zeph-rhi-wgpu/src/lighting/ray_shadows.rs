@@ -245,14 +245,19 @@ impl Lighting {
     }
 }
 
-pub(super) fn lighting_source(ray: bool, material_decals: bool) -> Cow<'static, str> {
+pub(super) fn lighting_source(
+    screen_scale: Option<u32>,
+    ray: bool,
+    material_decals: bool,
+) -> Cow<'static, str> {
     let source = if material_decals {
         LIGHTING_SHADER
     } else {
         LIGHTING_BASE_SHADER
     };
+    let source = super::screen_ao::sampling(screen_scale, super::surface::sample_pattern(source));
     if !ray {
-        return source.into();
+        return source;
     }
     let standard = "attenuation *= local_shadow_visibility(local, position, geometric);";
     let augmented = "if lighting.local_light_count.y == 0u { attenuation *= local_shadow_visibility(local, position, geometric) * lantern_ray_visibility(i, position); }";

@@ -69,11 +69,22 @@ impl Profiler {
         let scroll = egui::ScrollArea::vertical().id_salt(("profiler", self.page));
         match self.page {
             Page::Overview => {
-                scroll.show(ui, |ui| self.show_overview(ui, availability, compact));
+                scroll.show(ui, |ui| {
+                    if let Some(id) = self.show_overview(ui, availability, compact) {
+                        self.pin_sample(id);
+                    }
+                    self.frame_controls(ui);
+                });
             }
             Page::RenderGraph => {
                 scroll.show(ui, |ui| {
-                    ui.collapsing("Latest submission", |ui| self.show_submission(ui));
+                    self.frame_controls(ui);
+                    let label = if self.pinned.is_some() {
+                        "Pinned submission"
+                    } else {
+                        "Latest submission"
+                    };
+                    ui.collapsing(label, |ui| self.show_submission(ui));
                     self.show_render_graph(ui);
                 });
             }
@@ -93,16 +104,19 @@ impl Profiler {
         (overlay != collider_overlay).then_some(overlay)
     }
 
-    fn show_samples(&self, ui: &mut egui::Ui, scroll: egui::ScrollArea) {
+    pub(super) fn show_samples(&mut self, ui: &mut egui::Ui, scroll: egui::ScrollArea) {
         if self.samples.is_empty() {
             ui.weak("No frame samples");
             return;
         }
+        self.frame_controls(ui);
         ui.weak(format!(
-            "{} frame samples, Newest first",
+            "{} samples · newest first · select a frame to pin it",
             self.samples.len()
         ));
-        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+        let row_height = ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Monospace) + 2.0 * ui.spacing().button_padding.y,
+        );
         scroll.show_rows(ui, row_height, self.samples.len(), |ui, rows| {
             for offset in rows {
                 let sample = &self.samples[self.samples.len() - 1 - offset];
@@ -111,21 +125,26 @@ impl Profiler {
                     .gpu_viewport_ns
                     .map_or_else(|| "—".to_owned(), |ns| duration_text(ns, 1e3, "µs"));
                 let text = format!("#{}  CPU {cpu}  GPU {gpu}", sample.id);
-                ui.add(
-                    egui::Label::new(egui::RichText::new(text).monospace())
-                        .truncate()
-                        .show_tooltip_when_elided(false),
-                )
-                .on_hover_ui(|ui| {
-                    ui.label(format!("{}, Tick {}", sample.scene, sample.tick));
-                    ui.label(format!("CPU {cpu}, GPU {gpu}"));
-                });
+                let selected = self.pinned.as_ref().is_some_and(|p| p.id == sample.id);
+                let id = sample.id;
+                let response = ui
+                    .add(
+                        egui::Button::selectable(selected, egui::RichText::new(text).monospace())
+                            .truncate(),
+                    )
+                    .on_hover_ui(|ui| {
+                        ui.label(format!("{}, Tick {}", sample.scene, sample.tick));
+                        ui.label(format!("CPU {cpu}, GPU {gpu}"));
+                    });
+                if super::selection::select_frame(&response) {
+                    self.pin_sample(id);
+                }
             }
         });
     }
 
     fn show_submission(&self, ui: &mut egui::Ui) {
-        let Some(sample) = self.samples.back() else {
+        let Some(sample) = self.displayed_sample() else {
             ui.weak("No samples");
             return;
         };

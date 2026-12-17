@@ -678,9 +678,10 @@ pub(super) fn build<'a>(
     definition: &'a Scene,
     project: &Project,
     entities: Option<&'a crate::EntityScene>,
-    play: bool,
+    scripts: Option<&mut entity_runtime::ScriptSources>,
 ) -> Result<WorldParts<'a>> {
     zeph_profile::scope!("Build scene world");
+    let play = scripts.is_some();
     let mut runtime = Runtime::default();
     let scene = entities.or_else(|| definition.entities());
     let local_values = scene.map(|scene| &scene.gameplay_values);
@@ -739,15 +740,15 @@ pub(super) fn build<'a>(
                 (definition.style, definition.hdr().is_some()),
                 &mut entity_skins,
             )?;
-            if play {
+            if let Some(sources) = scripts {
                 prefab_instances = entity_runtime::attach_runtime_components(
                     &mut runtime,
                     project,
                     scene,
                     &ids,
                     definition,
-                    &mut surfaces,
-                    &mut entity_skins,
+                    (&mut surfaces, &mut entity_skins),
+                    sources,
                 )?;
                 if scene.world_selection.is_some() {
                     runtime.enable_world_selection();

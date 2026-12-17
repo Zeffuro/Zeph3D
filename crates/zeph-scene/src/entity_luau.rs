@@ -1,7 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, OnceLock},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use glam::Vec3;
@@ -15,7 +12,7 @@ use zeph_schedule::{SystemContext, SystemError};
 
 use crate::{
     EntityId, Extraction, LuauPropertyValue, MAX_ENTITY_SCRIPTS, Pose, Runtime,
-    script_state::ScriptState,
+    script_state::{ScriptFault, ScriptState},
 };
 
 mod spawned;
@@ -27,11 +24,9 @@ const ENTITY_GRANTS: Capabilities = Capabilities {
     move_actors: true,
 };
 
-type Fault = Arc<OnceLock<String>>;
-
 #[derive(Default)]
 pub(super) struct EntityLuau {
-    faults: BTreeMap<EntityId, Fault>,
+    faults: BTreeMap<EntityId, Arc<ScriptFault>>,
     property_users: usize,
     system_installed: bool,
     spawned_enabled: bool,
@@ -42,18 +37,21 @@ pub(super) struct Attachment {
     speed: f32,
     pub(super) script: Script,
     pub(super) references: crate::entity_references::ReferenceBindings,
-    fault: Fault,
+    fault: Arc<ScriptFault>,
     spawned: bool,
 }
 
 impl Attachment {
-    fn new(entity: EntityId, speed: f32, script: Script, spawned: bool) -> Self {
+    fn new(entity: EntityId, speed: f32, script: Script, source: Arc<str>, spawned: bool) -> Self {
         Self {
             entity,
             speed,
             script,
             references: Default::default(),
-            fault: Fault::default(),
+            fault: Arc::new(ScriptFault {
+                source: Some(source),
+                message: Default::default(),
+            }),
             spawned,
         }
     }
@@ -157,7 +155,7 @@ impl Runtime {
             .expect("entity Luau attachments");
         self.entity_luau.install(
             &mut state.luau,
-            Attachment::new(entity, speed, script, false),
+            Attachment::new(entity, speed, script, Arc::from(name), false),
         );
         state.prefab_spawns.reserve_authored_script(0);
         Ok(())
@@ -184,15 +182,26 @@ impl Runtime {
         self.entity_luau
             .faults
             .get(&entity)?
+            .message
             .get()
             .map(String::as_str)
     }
 
     pub fn luau_faults(&self) -> impl Iterator<Item = (EntityId, &str)> {
+        self.luau_fault_details().map(|(id, fault, _)| (id, fault))
+    }
+
+    pub fn luau_fault_details(&self) -> impl Iterator<Item = (EntityId, &str, Option<&str>)> {
         self.entity_luau
             .faults
             .iter()
-            .filter_map(|(&entity, error)| Some((entity, error.get()?.as_str())))
+            .filter_map(|(&entity, error)| {
+                Some((
+                    entity,
+                    error.message.get()?.as_str(),
+                    error.source.as_deref(),
+                ))
+            })
     }
 
     pub(super) fn has_attached_luau(&self, entity: EntityId) -> bool {
@@ -286,7 +295,7 @@ fn step(
         } else {
             pose.previous.translation = pose.current.translation;
         }
-        if attachment.fault.get().is_some() {
+        if attachment.fault.message.get().is_some() {
             continue;
         }
         let actor = Actor {
@@ -378,7 +387,7 @@ fn step(
                     if let Err(error) = result {
                         prefab_spawns.rollback(spawn_checkpoint);
                         attachment.script.finish_declared_properties(false);
-                        let _ = attachment.fault.set(error.to_string());
+                        let _ = attachment.fault.message.set(error.to_string());
                         continue;
                     }
                 } else if let (Some(before), Some(after)) = (entity, writes.entity) {
@@ -391,7 +400,7 @@ fn step(
                     ) {
                         prefab_spawns.rollback(spawn_checkpoint);
                         attachment.script.finish_declared_properties(false);
-                        let _ = attachment.fault.set(error.to_string());
+                        let _ = attachment.fault.message.set(error.to_string());
                         continue;
                     }
                     if after.outline != before.outline
@@ -427,7 +436,7 @@ fn step(
             Err(error) => {
                 prefab_spawns.rollback(spawn_checkpoint);
                 attachment.script.finish_declared_properties(false);
-                let _ = attachment.fault.set(error.to_string());
+                let _ = attachment.fault.message.set(error.to_string());
             }
         }
     }

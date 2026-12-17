@@ -5,6 +5,9 @@ use glam::{Mat4, Vec3};
 
 use crate::{EntityId, Extraction, Runtime};
 
+#[derive(Default)]
+pub struct VisualSlot(usize);
+
 #[derive(Clone, Debug, Default)]
 pub struct VisualTransform(Option<Arc<Mat4>>);
 
@@ -45,6 +48,43 @@ impl VisualTransform {
 }
 
 impl Runtime {
+    pub fn extracted_transform(&self, entity: EntityId) -> Option<Mat4> {
+        let extraction = self
+            .resources
+            .get::<Extraction>()
+            .expect("extraction resource");
+        let node = &extraction.nodes[*extraction.indices.get(&entity)?];
+        node.extracted_visible.then_some(node.global)
+    }
+
+    pub fn extracted_visual_position(&self, entity: EntityId) -> Option<Vec3> {
+        self.extracted_visual_transform(entity)
+            .map(|transform| transform.w_axis.truncate())
+    }
+
+    pub fn extracted_visual_transform(&self, entity: EntityId) -> Option<Mat4> {
+        self.visual_transform_reader()(entity, &mut VisualSlot::default())
+    }
+
+    /// Reuse a slot across frames. Prefab retirement can move the requested node.
+    pub fn visual_transform_reader(
+        &self,
+    ) -> impl Fn(EntityId, &mut VisualSlot) -> Option<Mat4> + '_ {
+        let extraction = self.resources.get::<Extraction>();
+        move |entity, slot| {
+            let extraction = extraction.as_deref()?;
+            let node = match extraction.nodes.get(slot.0) {
+                Some(node) if node.entity == entity => node,
+                _ => {
+                    slot.0 = *extraction.indices.get(&entity)?;
+                    &extraction.nodes[slot.0]
+                }
+            };
+            (node.extracted_visible && node.visual.is_some())
+                .then(|| node.visual_transform(node.global))
+        }
+    }
+
     pub fn set_visual_offset(&mut self, entity: EntityId, offset: Vec3) -> Result<()> {
         self.update_visual_transform(entity, |visual| visual.with_offset(offset))
     }
@@ -72,6 +112,7 @@ impl Runtime {
             .context("visual transform entity is outside this scene")?;
         let local = &mut extraction.nodes[index].local_visual;
         *local = update(local)?;
+        extraction.dirty = true;
         #[cfg(any(feature = "luau", feature = "wasm"))]
         self.property_topology.node_added();
         Ok(())
@@ -86,6 +127,38 @@ mod tests {
 
     use super::*;
     use crate::{LocalTransform, Visual};
+
+    #[test]
+    fn visual_slot_tracks_current_visibility_and_local_offsets() -> Result<()> {
+        let mut scene = Runtime::default();
+        let parent = scene.spawn(None, LocalTransform::default(), None, None)?;
+        let actor = scene.spawn(
+            Some(parent),
+            LocalTransform::default(),
+            None,
+            Some(Visual::Cube),
+        )?;
+        let mut slot = VisualSlot::default();
+        scene.advance_current_pose(Duration::ZERO)?;
+        {
+            let read = scene.visual_transform_reader();
+            assert_eq!(read(actor, &mut slot), Some(Mat4::IDENTITY));
+            assert_eq!(read(parent, &mut slot), None);
+            assert_eq!(read(actor, &mut slot), Some(Mat4::IDENTITY));
+        }
+        scene.set_subtree_visible(parent, false)?;
+        scene.advance_current_pose(Duration::ZERO)?;
+        assert_eq!(scene.visual_transform_reader()(actor, &mut slot), None);
+        scene.set_visual_offset(actor, Vec3::X)?;
+        scene.set_subtree_visible(parent, true)?;
+        scene.publish_translation(parent, Vec3::Y)?;
+        scene.advance_current_pose(Duration::ZERO)?;
+        assert_eq!(
+            scene.visual_transform_reader()(actor, &mut slot),
+            Some(Mat4::from_translation(Vec3::X + Vec3::Y))
+        );
+        Ok(())
+    }
 
     #[test]
     fn visual_yaw_preserves_legacy_matrices_and_rejects_invalid_values() -> Result<()> {

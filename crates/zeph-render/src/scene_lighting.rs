@@ -21,18 +21,20 @@ mod height_fog;
 mod local_lights;
 mod local_shadow;
 mod mesh;
+mod preview;
 mod probe;
 mod radiance;
 mod screen_edges;
 pub use ambient_occlusion::AmbientOcclusionSettings;
 use boxes::LightingBox;
-pub use cascades::ShadowCascadeSettings;
 use cascades::{CasterBounds, ShadowCascades, sun_up};
+pub use cascades::{ShadowCascadeSettings, ShadowFilter};
 pub use effects::SceneEffects;
 pub use grade::{ColorBalance, GradeSettings};
 pub use height_fog::HeightFogSettings;
 use local_lights::PreparedLocalLights;
 pub(crate) use mesh::{LightingMesh, MaterialPrimitive, append_flat};
+pub use preview::SunPreview;
 pub use radiance::RadianceCascades;
 pub use screen_edges::ScreenEdgeSettings;
 
@@ -350,6 +352,8 @@ pub struct HdrSettings {
     pub environment: LightingEnvironment,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_map: Option<AssetId>,
+    #[serde(skip_serializing_if = "unit_intensity")]
+    pub environment_intensity: f32,
     pub sun_intensity: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sun_direction: Option<[f32; 3]>,
@@ -379,6 +383,7 @@ impl Default for HdrSettings {
             exposure_ev: 0.0,
             environment: LightingEnvironment::Studio,
             environment_map: None,
+            environment_intensity: 1.0,
             sun_intensity: 2.4,
             sun_direction: None,
             local_lights: Vec::new(),
@@ -434,6 +439,10 @@ impl<'de> Deserialize<'de> for LightingScene {
             swatch_emission: legacy.swatch_emission,
         })
     }
+}
+
+fn unit_intensity(value: &f32) -> bool {
+    *value == 1.0
 }
 
 fn no_swatch_emission(value: &[f32; 2]) -> bool {
@@ -539,12 +548,10 @@ impl Scene {
 }
 
 impl HdrSettings {
-    pub(super) fn validate(&self) -> Result<()> {
+    fn validate_sun(&self) -> Result<()> {
         ensure!(
-            self.environment_map
-                .as_ref()
-                .is_none_or(|id| id.as_str().starts_with("environment/")),
-            "HDR environment asset ID must start with environment/"
+            (0.0..=4.0).contains(&self.environment_intensity),
+            "environment intensity must be in 0..=4"
         );
         ensure!(
             valid_exposure(self.exposure_ev) && (0.0..=100.0).contains(&self.sun_intensity),
@@ -557,15 +564,26 @@ impl HdrSettings {
             }),
             "sun direction must be a finite nonzero vector"
         );
+        if let Some(shadows) = self.shadow_cascades {
+            shadows.validate()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.environment_map
+                .as_ref()
+                .is_none_or(|id| id.as_str().starts_with("environment/")),
+            "HDR environment asset ID must start with environment/"
+        );
+        self.validate_sun()?;
         validate_local_lights(&self.local_lights)?;
         if let Some(fog) = self.fog {
             fog.validate()?;
         }
         if let Some(fog) = self.height_fog {
             fog.validate()?;
-        }
-        if let Some(shadows) = self.shadow_cascades {
-            shadows.validate()?;
         }
         if let Some(bloom) = self.bloom {
             bloom.validate()?;
@@ -615,6 +633,7 @@ pub(super) struct PreparedLighting {
     geometry_shadow: Option<GeometryShadow>,
     exposure_ev: f32,
     environment: probe::PreparedEnvironment,
+    environment_intensity: f32,
     view: LightingView,
     sun_intensity: f32,
     sun_direction: Option<Vec3>,
@@ -776,6 +795,7 @@ impl PreparedLighting {
             radiance_cache: None,
             exposure_ev: settings.exposure_ev,
             environment: probe::PreparedEnvironment::from_settings(settings),
+            environment_intensity: settings.environment_intensity,
             geometry_shadow,
             view: if style == ViewStyle::WorldNormals {
                 LightingView::Normals
@@ -873,7 +893,8 @@ impl PreparedLighting {
                 light.cone[2] = 0.0;
             }
         }
-        let (environment, environment_irradiance) = self.environment.uniforms();
+        let (environment, mut environment_irradiance) = self.environment.uniforms();
+        environment_irradiance[0][3] = self.environment_intensity - 1.0;
         let sun_time = if self.geometry_shadow.is_some() {
             0.0
         } else {

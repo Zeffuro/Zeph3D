@@ -84,6 +84,22 @@ async function idle(page, state, reference) {
     return {image, ...before};
 }
 
+async function restoreIdle(page, before, button) {
+    await page.evaluate(() => window.loseDevice());
+    await page.waitForFunction(() => window.zephProbe.state === "blocked", null, {polling: 50});
+    assert.match(await page.locator("#status").innerText(), /Restore graphics/);
+    assert.ok(await page.locator(button).isHidden());
+    assert.equal(await page.evaluate(() => document.activeElement.id), "restore");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(state => window.zephProbe.state === state, before.state);
+    assert.ok(await page.locator(button).evaluate(el => el === document.activeElement));
+    const after = await idle(page, before.state, before.image);
+    assert.equal(after.frames, before.frames + 1);
+    assert.equal(after.finishes, before.finishes);
+    assert.deepEqual(after.activeIntervals, before.activeIntervals);
+    assert.deepEqual(after.position, before.position);
+}
+
 async function verify(page, url) {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -116,6 +132,7 @@ async function verify(page, url) {
     assert.equal(finish.intervals.length, Math.min(timing.count, 400));
     assert.ok(timing.longestMs >= Math.max(...finish.intervals));
     assert.ok(timing.overBudget >= finish.intervals.filter(ms => ms > timing.budgetMs).length);
+    await restoreIdle(page, finish, "#restart");
     await page.locator("#restart").click();
     await page.waitForFunction(({frames, position}) => {
         const probe = window.zephProbe;
@@ -129,10 +146,7 @@ async function verify(page, url) {
     assert.deepEqual(reopened.intervals, []);
     assert.deepEqual(reopened.activeIntervals, spawn.activeIntervals);
     assert.ok(reopened.image.equals(spawn.image));
-    await page.evaluate(() => window.loseDevice());
-    await page.waitForFunction(() => window.zephProbe.state === "blocked", null, {polling: 50});
-    assert.match(await page.locator("#status").innerText(), /Reload the page/);
-    assert.ok(await page.locator("#play").isHidden());
+    await restoreIdle(page, reopened, "#play");
     assert.deepEqual(errors, []);
 }
 

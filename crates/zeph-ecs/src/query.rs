@@ -34,6 +34,37 @@ impl<A: Component, B: Component> PairQuery<'_, A, B> {
     }
 }
 
+/// Reuses lookup storage across calls without keeping the world borrowed.
+pub struct WriteQuery<T: Component>(hecs::PreparedQuery<&'static mut T>);
+
+impl<T: Component> Default for WriteQuery<T> {
+    fn default() -> Self {
+        Self(hecs::PreparedQuery::new())
+    }
+}
+
+pub struct WriteView<'w, T: Component> {
+    world: &'w World,
+    storage: hecs::PreparedView<'w, &'static mut T>,
+}
+
+impl<T: Component> WriteView<'_, T> {
+    #[inline]
+    pub fn get_mut(&mut self, id: EntityId) -> Result<&mut T, EntityError> {
+        let entity = self.world.resolve(id)?;
+        self.storage.get_mut(entity).ok_or_else(|| {
+            if self.world.storage.contains(entity) {
+                EntityError::MissingComponent {
+                    entity: id,
+                    component: type_name::<T>(),
+                }
+            } else {
+                EntityError::NoSuchEntity(id)
+            }
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AliasedQuery {
     pub component: &'static str,
@@ -108,6 +139,20 @@ impl World {
 pub struct SharedAccess<'w>(&'w World);
 
 impl SharedAccess<'_> {
+    /// Borrows all components of this type until the callback returns.
+    #[inline]
+    pub fn with_write_view<T: Component, R>(
+        &self,
+        query: &mut WriteQuery<T>,
+        visit: impl FnOnce(WriteView<'_, T>) -> R,
+    ) -> R {
+        let mut borrow = query.0.query(&self.0.storage);
+        visit(WriteView {
+            world: self.0,
+            storage: borrow.view(),
+        })
+    }
+
     pub fn query<T: Component>(&self) -> Query<'_, T> {
         self.0.query()
     }

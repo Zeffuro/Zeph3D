@@ -31,6 +31,10 @@ cargo clippy --manifest-path experiments/browser-player/Cargo.toml --locked --of
 
 With the local server running, `playwright-core` available to Node and a WebGPU-capable Chrome installation, run `node experiments/browser-player/test_pointer.cjs`. For Edge, run `node experiments/browser-player/test_pointer.cjs http://127.0.0.1:8765/ msedge`. The test uses a fresh headless browser, checks capture retry and destroys the game's WebGPU device during pointer lock and drag to verify that the browser releases the pointer.
 
+If the graphics device disconnects after the game loads, choose Restore graphics. The player redraws the current view and keeps any unsaved finishes in this tab. If the device is still unavailable, you can retry. Press movement keys again or recapture the pointer to resume.
+
+Run `node experiments/browser-player/test_recovery.cjs` with the same server and browser options to check a refused retry, restoring mid-walk and saving a queued finish once after recovery.
+
 Run `node experiments/browser-player/test_audio.cjs` with the same server and browser options to check audio recovery. If sound stops during play, choose Enable sound. You can still hear a missed finish cue until you restart or reload.
 
 Run `node experiments/browser-player/test_frames.cjs` to check the gate and floor in screenshots of Signal Crossing at spawn and finish. When Restart receives keyboard focus, the player must already report the final position and draw. The browser can display the submitted image later. The test allows up to two seconds for each view to appear, then checks that idle images stay unchanged without further GPU submissions. Restart and reload must restore the original spawn image.

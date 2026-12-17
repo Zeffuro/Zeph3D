@@ -27,6 +27,7 @@ pub struct IndexedBlendRun {
 #[derive(Default)]
 pub struct IndexedBlend {
     mesh: Option<VisibilityMesh>,
+    camera_occlusion: Vec<bool>,
     projection: Option<(
         ResidentVisibilityInstances,
         VisibilityView,
@@ -119,6 +120,7 @@ impl IndexedBlend {
                 .map(|(index, draw)| (index, draw.first_vertex, draw.vertex_count)));
         if same_mesh
             && same_ranges
+            && self.camera_occlusion == batch.camera_occlusion()
             && self
                 .projection
                 .as_ref()
@@ -132,6 +134,9 @@ impl IndexedBlend {
             return Ok(());
         }
         self.projection = None;
+        batch
+            .camera_occlusion()
+            .clone_into(&mut self.camera_occlusion);
         if !(same_mesh && same_ranges) {
             self.update_ranges(mesh, draws, same_ranges)?;
         }

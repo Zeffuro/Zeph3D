@@ -6,13 +6,16 @@ use ktx2::{ColorModel, Format, Reader, SupercompressionScheme, TransferFunction}
 
 use crate::{Asset, AssetKind, MAX_FILE_BYTES};
 
+mod compact;
 mod zstandard;
+
+pub use compact::CompactTextureFormat;
 
 pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
 const MAX_DECODED_BYTES: u64 = 96 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Encoding {
+pub enum Encoding {
     Rgba8,
     Uastc,
     Etc1s,
@@ -79,6 +82,10 @@ impl Texture {
         inspect_ktx2(asset.payload)
     }
 
+    pub fn encoding(&self) -> Encoding {
+        self.meta.encoding
+    }
+
     pub fn srgb(&self) -> bool {
         self.meta.srgb
     }
@@ -94,7 +101,7 @@ impl Texture {
     pub fn rgba8_payload_bytes(&self, first_level: u32) -> Option<u64> {
         let meta = self.meta;
         (meta.encoding == Encoding::Rgba8 && first_level < meta.level_count)
-            .then(|| meta.payload_bytes(first_level, false))
+            .then(|| meta.payload_bytes(first_level, TargetFormat::Rgba32))
     }
 
     /// Returns whether the mip suffix uses BC7 and its total upload payload bytes.
@@ -102,7 +109,7 @@ impl Texture {
         let meta = self.meta;
         (first_level < meta.level_count).then(|| {
             let bc7 = meta.uses_bc7(first_level, prefer_bc7);
-            (bc7, meta.payload_bytes(first_level, bc7))
+            (bc7, meta.payload_bytes(first_level, default_target(bc7)))
         })
     }
 
@@ -115,27 +122,49 @@ impl Texture {
     }
 
     pub fn transcode_from(&self, first_level: u32, prefer_bc7: bool) -> Result<TexturePixels> {
+        ensure!(
+            first_level < self.mip_count(),
+            "texture mip {first_level} is out of range"
+        );
+        let bc7 = self.meta.uses_bc7(first_level, prefer_bc7);
+        Ok(TexturePixels {
+            width: (self.meta.width >> first_level).max(1),
+            height: (self.meta.height >> first_level).max(1),
+            srgb: self.srgb(),
+            bc7,
+            mips: self.decode_mips(first_level, default_target(bc7))?,
+        })
+    }
+
+    fn decode_mips(&self, first_level: u32, target: TargetFormat) -> Result<Vec<Vec<u8>>> {
         let Metadata {
             width,
             height,
             level_count,
-            srgb,
             zstandard,
             ..
         } = self.meta;
-        ensure!(
-            first_level < level_count,
-            "texture mip {first_level} is out of range"
-        );
-        let output_width = (width >> first_level).max(1);
-        let output_height = (height >> first_level).max(1);
-        let bc7 = self.meta.uses_bc7(first_level, prefer_bc7);
-        let mips = if let Some(source_format) = self.meta.basis_source() {
+        let finish = |level: u32, bytes: Vec<u8>| {
+            compact::encode_channels(
+                target,
+                (width >> level).max(1),
+                (height >> level).max(1),
+                bytes,
+            )
+        };
+        if let Some(source_format) = self.meta.basis_source() {
             let inflated;
             let (source, start, decoder_size) = if zstandard {
                 let reader = Reader::new(self.ktx.as_slice()).context("read UASTC mip levels")?;
                 inflated = zstandard::inflate_uastc(&reader, first_level)?;
-                (inflated.as_slice(), 0, (output_width, output_height))
+                (
+                    inflated.as_slice(),
+                    0,
+                    (
+                        (width >> first_level).max(1),
+                        (height >> first_level).max(1),
+                    ),
+                )
             } else {
                 (self.ktx.as_slice(), first_level, (width, height))
             };
@@ -148,29 +177,32 @@ impl Texture {
                     && !decoder.is_video(),
                 "invalid Basis 2D texture"
             );
-            let target = if bc7 {
-                TargetFormat::Bc7Rgba
+            let decode_target = match target {
+                TargetFormat::Bc4R | TargetFormat::Bc5Rg => TargetFormat::Rgba32,
+                _ => target,
+            };
+            let flags = if target == TargetFormat::Bc1Rgb {
+                DecodeFlags::HIGH_QUALITY | DecodeFlags::BC1_FORBID_THREE_COLOR_BLOCKS
             } else {
-                TargetFormat::Rgba32
+                DecodeFlags::NONE
             };
             (start..decoder.level_count())
                 .enumerate()
                 .map(|(index, level)| {
                     let original_level = first_level + index as u32;
                     let mip = decoder
-                        .transcode(level, target, DecodeFlags::NONE)
+                        .transcode(level, decode_target, flags)
                         .map_err(|error| {
                             anyhow::anyhow!("transcode Basis mip {original_level}: {error:?}")
                         })?;
-                    let expected =
-                        mip_bytes(width, height, original_level, if bc7 { 4 } else { 1 });
+                    let expected = target_bytes(width, height, original_level, decode_target);
                     ensure!(
                         mip.len() as u64 == expected,
                         "Basis mip {original_level} returned an invalid size"
                     );
-                    Ok(mip)
+                    Ok(finish(original_level, mip))
                 })
-                .collect::<Result<_>>()?
+                .collect()
         } else {
             let reader = Reader::new(self.ktx.as_slice()).context("read RGBA8 mip levels")?;
             reader
@@ -179,22 +211,15 @@ impl Texture {
                 .skip(first_level as usize)
                 .map(|(index, mip)| {
                     if !zstandard {
-                        return Ok(mip.data.to_vec());
+                        return Ok(finish(index as u32, mip.data.to_vec()));
                     }
                     let mut pixels = vec![0; mip.uncompressed_byte_length as usize];
                     zstandard::inflate(mip.data, &mut pixels)
                         .with_context(|| format!("inflate RGBA8 mip {index}"))?;
-                    Ok(pixels)
+                    Ok(finish(index as u32, pixels))
                 })
-                .collect::<Result<_>>()?
-        };
-        Ok(TexturePixels {
-            width: output_width,
-            height: output_height,
-            srgb,
-            bc7,
-            mips,
-        })
+                .collect()
+        }
     }
 }
 
@@ -218,17 +243,20 @@ impl Metadata {
 
     fn uses_bc7(self, first_level: u32, prefer_bc7: bool) -> bool {
         prefer_bc7
-            && (self.width >> first_level).max(1).is_multiple_of(4)
-            && (self.height >> first_level).max(1).is_multiple_of(4)
+            && self.block_aligned(first_level)
             && self
                 .basis_source()
                 .is_some_and(|source| is_format_supported(TargetFormat::Bc7Rgba, source))
     }
 
-    fn payload_bytes(self, first_level: u32, bc7: bool) -> u64 {
-        let block = if bc7 { 4 } else { 1 };
+    fn block_aligned(self, first_level: u32) -> bool {
+        (self.width >> first_level).max(1).is_multiple_of(4)
+            && (self.height >> first_level).max(1).is_multiple_of(4)
+    }
+
+    fn payload_bytes(self, first_level: u32, target: TargetFormat) -> u64 {
         (first_level..self.level_count)
-            .map(|level| mip_bytes(self.width, self.height, level, block))
+            .map(|level| target_bytes(self.width, self.height, level, target))
             .sum()
     }
 
@@ -296,10 +324,10 @@ impl Metadata {
         let mut decoded_size = 0;
         for (index, mip) in reader.levels().enumerate() {
             let index = index as u32;
-            let rgba = mip_bytes(width, height, index, 1);
+            let rgba = mip_bytes(width, height, index, 1, 4);
             decoded_size += rgba;
             let expected = if encoding == Encoding::Uastc {
-                mip_bytes(width, height, index, 4)
+                mip_bytes(width, height, index, 4, 16)
             } else {
                 rgba
             };
@@ -343,10 +371,28 @@ fn srgb_transfer(transfer: Option<TransferFunction>) -> Result<bool> {
     }
 }
 
-fn mip_bytes(width: u32, height: u32, level: u32, block: u32) -> u64 {
+fn default_target(bc7: bool) -> TargetFormat {
+    if bc7 {
+        TargetFormat::Bc7Rgba
+    } else {
+        TargetFormat::Rgba32
+    }
+}
+
+fn target_bytes(width: u32, height: u32, level: u32, target: TargetFormat) -> u64 {
+    let block = if target.is_block_based() { 4 } else { 1 };
+    mip_bytes(
+        width,
+        height,
+        level,
+        block,
+        target.bytes_per_block_or_pixel() as u64,
+    )
+}
+
+fn mip_bytes(width: u32, height: u32, level: u32, block: u32, size: u64) -> u64 {
     let blocks_x = (width >> level).max(1).div_ceil(block);
     let blocks_y = (height >> level).max(1).div_ceil(block);
-    let size = if block == 4 { 16 } else { 4 };
     u64::from(blocks_x) * u64::from(blocks_y) * size
 }
 

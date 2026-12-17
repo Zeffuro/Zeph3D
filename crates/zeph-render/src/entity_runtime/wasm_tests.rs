@@ -19,6 +19,60 @@ const PROJECT: &str = r#"{
 
 #[cfg(feature = "wasm")]
 #[test]
+fn wasm_candidate_rejects_invalid_modules_and_unused_assets_without_replacing_play() -> Result<()> {
+    use std::{fs, time::Duration};
+    use zeph_asset::{AssetId, MAX_WASM_PLUGIN_BYTES};
+
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("assets/plugin/shuttle.wasm");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let original = include_bytes!("../../../../projects/showcase/assets/plugin/shuttle.wasm");
+    fs::write(&path, original)?;
+    fs::write(path.with_file_name("off.wasm"), original)?;
+    let manifest = PROJECT.replace(
+        r#""source":"plugin/shuttle","enabled":false"#,
+        r#""source":"plugin/off","enabled":false"#,
+    );
+    fs::write(root.path().join("project.json"), manifest)?;
+    let project = Project::load(root.path())?;
+    let mut running = SceneRenderer::new(&project, 0)?;
+    running.advance_simulation(Duration::from_millis(17))?;
+    let reject = |id: &str, bytes: &[u8], reason: &str| -> Result<()> {
+        let error = SceneRenderer::with_wasm_candidate(&project, 0, &AssetId::parse(id)?, bytes)
+            .err()
+            .expect("candidate must be rejected");
+        let details = format!("{error:#}");
+        assert!(details.contains(reason), "{details}");
+        Ok(())
+    };
+    reject("plugin/off", original, "not active")?;
+    reject("plugin/unknown", original, "not active")?;
+    reject("plugin/shuttle", b"broken", "invalid core Wasm header")?;
+    let oversized = vec![0; MAX_WASM_PLUGIN_BYTES + 1];
+    reject("plugin/shuttle", &oversized, "size limit")?;
+    reject(
+        "plugin/shuttle",
+        b"\0asm\x01\0\0\0",
+        "find Wasm plugin ABI version",
+    )?;
+    let mut bad_schema = super::pack_rust_script_properties(
+        r#"//@property {"name":"count","type":"integer","default":1}"#,
+        original,
+    )?;
+    *bad_schema.last_mut().unwrap() = b'!';
+    let reason = super::rust_script_properties(&bad_schema).unwrap_err();
+    reject("plugin/shuttle", &bad_schema, &reason.to_string())?;
+    assert_eq!(fs::read(path)?, original.as_slice());
+    running.advance_simulation(Duration::from_millis(34))?;
+    assert_eq!(
+        running.runtime_local_translation("active"),
+        Some([-1.75, 0.375, -0.875])
+    );
+    Ok(())
+}
+
+#[cfg(feature = "wasm")]
+#[test]
 fn entity_wasm_runs_only_in_play_and_reopens_the_artifact_at_restart() -> Result<()> {
     use std::{fs, time::Duration};
 
@@ -58,6 +112,12 @@ fn entity_wasm_runs_only_in_play_and_reopens_the_artifact_at_restart() -> Result
         anyhow::bail!("expected one Shuttle height instruction");
     };
     changed[offset + 1..offset + instruction.len()].copy_from_slice(&0.5_f32.to_le_bytes());
+    let asset = zeph_asset::AssetId::parse("plugin/shuttle")?;
+    let mut candidate = SceneRenderer::with_wasm_candidate(&project, 0, &asset, &changed)?;
+    assert_eq!(candidate.simulation_elapsed(), Duration::ZERO);
+    assert_eq!(sample(&mut candidate)?, [[-1.8125, 0.5, -0.875], [0.0; 3]]);
+    assert_eq!(fs::read(&artifact)?, original.as_slice());
+    assert_eq!(sample(&mut SceneRenderer::new(&project, 0)?)?, expected);
     fs::write(&artifact, changed)?;
     assert_eq!(
         sample(&mut SceneRenderer::new(&project, 0)?)?,
@@ -149,8 +209,8 @@ end
         scene,
         &ids,
         definition,
-        &mut surfaces,
-        &mut skins,
+        (&mut surfaces, &mut skins),
+        &mut Default::default(),
     )?;
     let entity = |name| {
         ids.iter()

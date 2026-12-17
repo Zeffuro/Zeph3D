@@ -8,11 +8,74 @@ use zeph_rhi::{
 use super::*;
 use crate::WgpuViewport;
 
+mod authored;
+mod views;
+
 const SIZE: Extent = Extent {
     width: 96,
     height: 48,
 };
 const MATERIAL: [u8; 8] = [255, 255, 255, 255, 255, 255, 255, 0];
+
+#[test]
+#[ignore = "requires native wgpu"]
+fn native_compact_vertices_preserve_hdr_and_masked_pixels_across_layout_changes() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut target = WgpuOffscreen::new_with_options(
+        SIZE,
+        Options {
+            gpu_timing: false,
+            validation: true,
+            anti_aliasing: AntiAliasing::Off,
+        },
+    )?;
+    let draws = draws(|texture| target.upload_texture(texture))?;
+    let instances = ResidentVisibilityInstances::new(vec![VisibilityInstance {
+        center_half_size: [0., 0., 0.25, 1.0],
+        color: [1.; 4],
+    }])?;
+    let mut uniforms = lighting();
+    uniforms.settings[2] = 2.0;
+    let view = VisibilityView::with_eye(uniforms.camera_matrix, uniforms.eye)?;
+    let source = mesh()?;
+    let mut vertices = source.material_vertices().unwrap().to_vec();
+    for v in &mut vertices {
+        let [u, v_coord] = v.uv;
+        v.metal_normal_uv = [u, v_coord, u, v_coord];
+        v.occlusion_emissive_uv = v.metal_normal_uv;
+    }
+    let shared = VisibilityMesh::new_textured(vertices, source.indices().to_vec())?;
+    for (mesh, stride) in [(&source, 92), (&shared, 84)] {
+        let frame = Frame {
+            draws: &draws,
+            lighting: Some(LightingFrame {
+                environment: None,
+                radiance_3d: None,
+                material_decals: None,
+                vertices: &[],
+                uniforms,
+            }),
+            ..indexed_frame(view, mesh, &instances)
+        };
+        target.render.visibility.set_compact_vertices(false);
+        let reference = target.draw_rgba8(frame)?;
+        assert_ne!(pixel(&reference, 65), [0, 0, 0, 255]);
+        assert_eq!(pixel(&reference, 90), [0, 0, 0, 255]);
+        target.render.visibility.set_compact_vertices(true);
+        let compact = target.draw_rgba8(frame)?;
+        let packing = target
+            .render
+            .visibility
+            .material_packing(frame.visibility.unwrap());
+        assert_eq!(packing.layout().buffers()[0].array_stride, stride);
+        assert!(reference == compact);
+        target.render.visibility.set_compact_vertices(false);
+        assert!(reference == target.draw_rgba8(frame)?);
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires native wgpu"]
@@ -107,7 +170,8 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
     replaced[1].center_half_size[0] = 3.0;
     let replaced = ResidentVisibilityInstances::new(replaced)?;
     let empty = ResidentVisibilityInstances::new(Vec::new())?;
-    let lighting = lighting();
+    let mut lighting = lighting();
+    lighting.sun[3] = 1.0;
     let view = VisibilityView::with_eye(lighting.camera_matrix, lighting.eye)?;
     let mut ids = Vec::new();
     view.select(instances.as_slice(), &mut ids);
@@ -147,7 +211,10 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
             ] {
                 assert_eq!(
                     render.indexed_shadow_work(frame).unwrap().instances,
-                    casters
+                    casters,
+                    "mode {} sun {}",
+                    uniforms.settings[2],
+                    uniforms.sun[3]
                 );
             }
             Ok(image)
@@ -170,6 +237,11 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
         let mut local_view = lighting;
         local_view.settings[2] = 12.;
         let local = compare(local_view, &instances, 6)?;
+        let mut local_only = local_view;
+        local_only.sun[3] = 0.0;
+        // Changing only sunlight leaves the point shadow atlas reusable.
+        assert_eq!(compare(local_only, &instances, 0)?, local);
+        assert_eq!(compare(local_only, &expanded, 2)?, local);
         assert_eq!(pixel(&local, 42), [0, 0, 0, 255]);
         assert_eq!(pixel(&local, 53), [255, 255, 255, 255]);
         let unshadowed = compare(local_view, &receiver, 3)?;
@@ -217,6 +289,151 @@ fn native_indexed_hdr_preserves_culled_casters_and_matches_cpu() -> Result<()> {
         println!(
             "{} {aa:?}, {ids:?} camera-visible, 6 caster instances across 3 of 10 tiles; excluded, moved tile, replaced and empty batches verified on indirect and direct paths",
             gpu.adapter_name()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires native wgpu timestamps"]
+fn native_directional_shadow_reuse() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let source = mesh()?;
+    let packed = || {
+        VisibilityMesh::new_authored(
+            source.material_vertices().unwrap().to_vec(),
+            source.indices().iter().copied().map(u32::from).collect(),
+            vec![vec![6, 6]],
+        )
+    };
+    let mesh = packed()?;
+    let replacement = packed()?;
+    let caster = VisibilityInstance {
+        center_half_size: [0., 0., 0.75, 0.8],
+        color: [1.; 4],
+    };
+    let instances = ResidentVisibilityInstances::new_authored_groups(vec![vec![caster]])?;
+    let empty = ResidentVisibilityInstances::new_authored_groups(vec![vec![]])?;
+    let mut uniforms = lighting();
+    uniforms.settings[2] = 1.;
+    let view = VisibilityView::with_eye(uniforms.camera_matrix, uniforms.eye)?;
+    for anti_aliasing in [AntiAliasing::Off, AntiAliasing::Msaa4x] {
+        let mut target = WgpuOffscreen::new_with_options(
+            SIZE,
+            Options {
+                gpu_timing: true,
+                validation: true,
+                anti_aliasing,
+            },
+        )?;
+        let masked = draws(|texture| target.upload_texture(texture))?;
+        let mut opaque = masked;
+        opaque[1].alpha = AlphaMode::Opaque;
+        let frame = Frame {
+            draws: &masked,
+            lighting: Some(LightingFrame {
+                environment: None,
+                radiance_3d: None,
+                material_decals: None,
+                vertices: &[],
+                uniforms,
+            }),
+            ..indexed_frame(view, &mesh, &instances)
+        };
+        let mut draw = |frame, skip: bool| -> Result<_> {
+            let image = target.draw_rgba8(frame)?;
+            let times = target.last_lighting_timings().unwrap();
+            // A small active pass can finish within one timestamp tick.
+            let queries = target
+                .render
+                .timing
+                .as_ref()
+                .unwrap()
+                .lighting_query_indices(frame.lighting.unwrap());
+            assert_eq!(queries[0].is_none(), skip);
+            assert_eq!(queries[1], Some(u32::from(!skip)));
+            assert_eq!(queries[2], Some(u32::from(!skip) + 1));
+            if skip {
+                assert_eq!(times[0], 0.);
+            }
+            Ok(image)
+        };
+        let original = draw(frame, false)?;
+        assert_eq!(draw(frame, true)?, original);
+        let changed = Frame {
+            draws: &opaque,
+            ..frame
+        };
+        assert_ne!(draw(changed, false)?, original);
+        assert_eq!(draw(frame, false)?, original);
+        let mut shifted = frame;
+        shifted
+            .lighting
+            .as_mut()
+            .unwrap()
+            .uniforms
+            .shadow_cascades
+            .far_matrix[3][0] = 0.5;
+        let moved = draw(shifted, false)?;
+        assert_ne!(moved, original);
+        assert_eq!(draw(shifted, true)?, moved);
+        shifted.lighting.as_mut().unwrap().uniforms.light_matrix[3][0] = -0.5;
+        assert_ne!(draw(shifted, false)?, moved);
+        let mut single = frame;
+        single.lighting.as_mut().unwrap().uniforms.shadow_cascades = Default::default();
+        let single_image = draw(single, false)?;
+        assert_eq!(draw(single, true)?, single_image);
+        assert_eq!(draw(frame, false)?, original);
+        let replaced = Frame {
+            visibility: Some(VisibilityFrame::with_mesh(view, &replacement, &instances)),
+            ..frame
+        };
+        assert_eq!(draw(replaced, false)?, original);
+        let cleared = Frame {
+            visibility: Some(VisibilityFrame::with_mesh(view, &replacement, &empty)),
+            ..frame
+        };
+        let blank = draw(cleared, false)?;
+        assert_ne!(blank, original);
+        assert_eq!(draw(cleared, true)?, blank);
+        assert_eq!(draw(replaced, false)?, original);
+        let mut inactive = replaced;
+        inactive.lighting.as_mut().unwrap().uniforms.settings[2] = 0.;
+        let unlit = draw(inactive, true)?;
+        assert_eq!(draw(replaced, false)?, original);
+        let disabled = &mut inactive.lighting.as_mut().unwrap().uniforms;
+        disabled.sun[3] = 1.;
+        disabled.local_light_count[1] = 1;
+        let lit = draw(inactive, true)?;
+        inactive.lighting.as_mut().unwrap().uniforms.settings[2] = 1.;
+        assert_eq!(draw(inactive, false)?, blank);
+        inactive.lighting.as_mut().unwrap().uniforms.settings[2] = 11.;
+        draw(inactive, false)?;
+        inactive.lighting.as_mut().unwrap().uniforms.settings[2] = 0.;
+        assert_eq!(draw(inactive, true)?, lit);
+        inactive.lighting.as_mut().unwrap().uniforms.sun[3] = 0.;
+        assert_eq!(draw(inactive, true)?, unlit);
+        assert_eq!(draw(replaced, false)?, original);
+        target.unload_texture(masked[0].textures().next().unwrap())?;
+        assert!(target.draw_rgba8(replaced).is_err());
+        let refreshed = draws(|texture| target.upload_texture(texture))?;
+        assert_eq!(
+            target.draw_rgba8(Frame {
+                draws: &refreshed,
+                ..replaced
+            })?,
+            original
+        );
+        assert_eq!(
+            target
+                .render
+                .timing
+                .as_ref()
+                .unwrap()
+                .lighting_query_indices(replaced.lighting.unwrap())[0],
+            Some(0)
         );
     }
     Ok(())

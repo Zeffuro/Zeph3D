@@ -20,7 +20,7 @@ pub(crate) const RETAINED_SETS: usize = 128;
 type SampledTexture = (TextureHandle, TextureSampler);
 
 pub(crate) fn create_detail_layout(gpu: &Gpu) -> Result<vk::DescriptorSetLayout> {
-    create_sampled_layout(gpu, IMAGE_BINDINGS, SAMPLER_BINDINGS)
+    create_sampled_layout(gpu, IMAGE_BINDINGS, SAMPLER_BINDINGS, None)
         .context("create Vulkan material detail layout")
 }
 
@@ -28,6 +28,7 @@ pub(crate) fn create_sampled_layout<const N: usize>(
     gpu: &Gpu,
     image_bindings: [u32; N],
     sampler_bindings: [u32; N],
+    uniform_binding: Option<u32>,
 ) -> Result<vk::DescriptorSetLayout> {
     let binding = vk::DescriptorSetLayoutBinding::default()
         .descriptor_count(1)
@@ -42,8 +43,13 @@ pub(crate) fn create_sampled_layout<const N: usize>(
             .binding(slot)
             .descriptor_type(vk::DescriptorType::SAMPLER)
     });
-    let bindings = [images, samplers];
-    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings.as_flattened());
+    let uniform = uniform_binding.map(|slot| {
+        binding
+            .binding(slot)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+    });
+    let bindings: Vec<_> = images.into_iter().chain(samplers).chain(uniform).collect();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     unsafe { gpu.device.create_descriptor_set_layout(&info, None) }
         .context("create Vulkan sampled texture layout")
 }
@@ -248,6 +254,7 @@ impl DrawDescriptors {
                     samplers,
                     IMAGE_BINDINGS,
                     SAMPLER_BINDINGS,
+                    None,
                 )?;
                 entry.insert(CachedSet {
                     set,
@@ -311,8 +318,9 @@ pub(crate) fn create_sampled_set<const N: usize>(
     samplers: [vk::Sampler; N],
     image_bindings: [u32; N],
     sampler_bindings: [u32; N],
+    uniform: Option<(u32, vk::DescriptorBufferInfo)>,
 ) -> Result<TextureSet> {
-    let set = TextureSet::new(gpu.clone(), layout, N as u32)?;
+    let set = TextureSet::sampled(gpu.clone(), layout, N as u32, uniform.is_some())?;
     let images = views.map(|view| {
         vk::DescriptorImageInfo::default()
             .image_view(view)
@@ -337,5 +345,13 @@ pub(crate) fn create_sampled_set<const N: usize>(
         gpu.device
             .update_descriptor_sets(writes.as_flattened(), &[])
     };
+    if let Some((binding, buffer)) = uniform {
+        let info = [buffer];
+        let uniform = write
+            .dst_binding(binding)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(&info);
+        unsafe { gpu.device.update_descriptor_sets(&[uniform], &[]) };
+    }
     Ok(set)
 }

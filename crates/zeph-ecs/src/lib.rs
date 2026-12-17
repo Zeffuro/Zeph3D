@@ -10,7 +10,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use bundle::Bundle;
-pub use query::{AliasedQuery, PairQuery, Query, SharedAccess};
+pub use query::{AliasedQuery, PairQuery, Query, SharedAccess, WriteQuery, WriteView};
 
 pub trait Component: Send + Sync + 'static {}
 
@@ -70,6 +70,7 @@ impl std::error::Error for EntityError {}
 
 pub struct World {
     id: u64,
+    structure_revision: u64,
     storage: hecs::World,
 }
 
@@ -87,6 +88,7 @@ impl World {
             .expect("world handle space exhausted");
         Self {
             id,
+            structure_revision: 0,
             storage: hecs::World::new(),
         }
     }
@@ -99,6 +101,15 @@ impl World {
         self.storage.is_empty()
     }
 
+    /// Changes on spawn, despawn, insertion (including replacement) and removal, not in-place edits.
+    pub fn structure_revision(&self) -> u64 {
+        self.structure_revision
+    }
+
+    fn changed_structure(&mut self) {
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+    }
+
     /// Spawn from a tuple of distinct component types. Duplicate types panic before insertion.
     pub fn spawn(&mut self, components: impl Bundle) -> EntityId {
         components.spawn_into(self)
@@ -108,7 +119,9 @@ impl World {
         let entity = self.resolve(id)?;
         self.storage
             .despawn(entity)
-            .map_err(|_| EntityError::NoSuchEntity(id))
+            .map_err(|_| EntityError::NoSuchEntity(id))?;
+        self.changed_structure();
+        Ok(())
     }
 
     pub fn contains(&self, id: EntityId) -> bool {
@@ -121,14 +134,19 @@ impl World {
         let entity = self.resolve(id)?;
         self.storage
             .insert_one(entity, value)
-            .map_err(|_| EntityError::NoSuchEntity(id))
+            .map_err(|_| EntityError::NoSuchEntity(id))?;
+        self.changed_structure();
+        Ok(())
     }
 
     pub fn remove<T: Component>(&mut self, id: EntityId) -> Result<T, EntityError> {
         let entity = self.resolve(id)?;
-        self.storage
+        let value = self
+            .storage
             .remove_one::<T>(entity)
-            .map_err(|error| EntityError::from_storage::<T>(id, error))
+            .map_err(|error| EntityError::from_storage::<T>(id, error))?;
+        self.changed_structure();
+        Ok(value)
     }
 
     pub fn get<T: Component>(
@@ -170,6 +188,30 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structural_revision_tracks_replacements_and_recycling() {
+        let mut world = World::new();
+        let mut revision = world.structure_revision();
+        let mut changed = |world: &World| {
+            assert_ne!(world.structure_revision(), revision);
+            revision = world.structure_revision();
+        };
+        let id = world.spawn((1_u32,));
+        changed(&world);
+        let before = world.structure_revision();
+        *world.get_mut::<u32>(id).unwrap() = 2;
+        assert!(world.remove::<bool>(id).is_err());
+        assert_eq!(world.structure_revision(), before);
+        world.insert(id, 3_u32).unwrap();
+        changed(&world);
+        assert_eq!(world.remove::<u32>(id).unwrap(), 3);
+        changed(&world);
+        world.despawn(id).unwrap();
+        changed(&world);
+        world.spawn(());
+        changed(&world);
+    }
 
     #[test]
     fn stale_handle_cannot_access_recycled_slot() {

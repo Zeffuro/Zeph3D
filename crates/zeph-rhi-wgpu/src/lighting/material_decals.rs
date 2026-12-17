@@ -48,7 +48,7 @@ pub(super) fn supported(limits: &wgpu::Limits, ray_shadows: bool) -> bool {
     limits.max_bindings_per_bind_group >= 11
         && limits.max_sampled_textures_per_shader_stage >= 14 + u32::from(ray_shadows)
         && limits.max_samplers_per_shader_stage >= 7
-        && limits.max_uniform_buffers_per_shader_stage >= 5
+        && limits.max_uniform_buffers_per_shader_stage >= 6
         && limits.max_uniform_buffer_binding_size >= TILES_SIZE.max(PROJECTOR_SIZE)
 }
 

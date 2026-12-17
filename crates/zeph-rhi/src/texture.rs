@@ -83,6 +83,9 @@ pub enum TextureFormat {
     Rgba8Srgb,
     Rgba8Unorm,
     Rgba16Float,
+    Bc1Srgb,
+    Bc4Unorm,
+    Bc5Unorm,
     Bc7Srgb,
     Bc7Unorm,
 }
@@ -91,15 +94,15 @@ impl TextureFormat {
     pub const fn block_extent(self) -> u32 {
         match self {
             Self::Rgba8Srgb | Self::Rgba8Unorm | Self::Rgba16Float => 1,
-            Self::Bc7Srgb | Self::Bc7Unorm => 4,
+            Self::Bc1Srgb | Self::Bc4Unorm | Self::Bc5Unorm | Self::Bc7Srgb | Self::Bc7Unorm => 4,
         }
     }
 
     pub const fn block_size(self) -> u32 {
         match self {
             Self::Rgba8Srgb | Self::Rgba8Unorm => 4,
-            Self::Rgba16Float => 8,
-            Self::Bc7Srgb | Self::Bc7Unorm => 16,
+            Self::Rgba16Float | Self::Bc1Srgb | Self::Bc4Unorm => 8,
+            Self::Bc5Unorm | Self::Bc7Srgb | Self::Bc7Unorm => 16,
         }
     }
 }

@@ -19,7 +19,7 @@ fn source_file_drop_preserves_text_and_existing_files_with_stable_names() -> Res
     fs::write(&wgsl, "fn incomplete(")?;
     let run = |paths| {
         Ok::<_, anyhow::Error>(
-            intake::stage(&root, paths, None, &JobProgress::default())?.install(),
+            intake::stage(&root, paths, Default::default(), &JobProgress::default())?.install(),
         )
     };
 
@@ -70,7 +70,12 @@ fn source_file_drop_never_clobbers_a_destination_created_after_staging() -> Resu
     let outside = tempfile::tempdir()?;
     let file = outside.path().join("late.luau");
     fs::write(&file, "return true")?;
-    let install = intake::stage(&root, vec![file], None, &JobProgress::default())?;
+    let install = intake::stage(
+        &root,
+        vec![file],
+        Default::default(),
+        &JobProgress::default(),
+    )?;
     let target = root.join("assets/script/late.luau");
     fs::write(&target, "return false")?;
     let report = install.install();
@@ -91,7 +96,13 @@ fn source_file_drop_never_follows_a_linked_project_directory() -> Result<()> {
     fs::write(&file, "fn unsafe_shader() {}")?;
     fs::create_dir_all(root.join("assets"))?;
     std::os::unix::fs::symlink(outside.path(), root.join("assets/shader"))?;
-    let report = intake::stage(&root, vec![file.clone()], None, &JobProgress::default())?.install();
+    let report = intake::stage(
+        &root,
+        vec![file.clone()],
+        Default::default(),
+        &JobProgress::default(),
+    )?
+    .install();
     assert!(report.source_files.files.is_empty());
     assert!(report.source_files.errors[0].contains("points outside"));
     assert_eq!(fs::read(&file)?, b"fn unsafe_shader() {}");

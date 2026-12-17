@@ -40,8 +40,9 @@ fn standalone_temporal_hdr_reports_total_and_active_lighting_passes() -> Result<
     assert_eq!(lighting.viewport_ns, Some(total));
     assert_eq!(
         lighting.lighting_pass_active,
-        [true, true, true, false, false, false]
+        [false, true, true, false, false, false]
     );
+    assert_eq!(lighting.lighting_pass_ns[0], 0.0);
     assert!(
         lighting.lighting_pass_ns[..3]
             .iter()
@@ -52,6 +53,17 @@ fn standalone_temporal_hdr_reports_total_and_active_lighting_passes() -> Result<
     let (_, samples) = output.draw_with_temporal(frame, None, true, false)?;
     assert_eq!(samples, Some(2));
     assert!(output.last_temporal_lighting().is_none());
+
+    let mut lit = frame;
+    lit.lighting.as_mut().unwrap().uniforms.sun[3] = 1.;
+    output.timed_frame_with_temporal(lit, None, true)?;
+    let active = output
+        .last_temporal_lighting()
+        .context("missing sun timings")?;
+    assert_eq!(
+        active.lighting_pass_active,
+        [true, true, true, false, false, false]
+    );
     Ok(())
 }
 

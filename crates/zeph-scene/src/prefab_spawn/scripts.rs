@@ -1,9 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use zeph_ecs::World;
 
-use crate::{EntityId, Runtime, native_properties::NativeProperties, script_state::ScriptState};
+use crate::{
+    EntityId, Runtime,
+    native_properties::NativeProperties,
+    script_state::{ScriptFault, ScriptState},
+};
 
 pub enum ScriptRecipe {
     #[cfg(feature = "luau")]
@@ -90,9 +97,43 @@ pub(super) struct StagedScript<'a> {
 pub(crate) struct ScriptNames {
     names: HashMap<EntityId, String>,
     next: u64,
+    #[cfg(feature = "luau")]
+    retired_luau: RetiredFaults,
+    #[cfg(feature = "wasm")]
+    retired_wasm: RetiredFaults,
+}
+
+#[derive(Default)]
+struct RetiredFaults(Vec<(String, Arc<ScriptFault>)>);
+
+impl RetiredFaults {
+    fn record(&mut self, name: &str, fault: Option<Arc<ScriptFault>>) {
+        if let Some(fault) = fault
+            && fault.message.get().is_some()
+        {
+            self.0.push((name.to_owned(), fault));
+        }
+    }
+
+    fn details(&self) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+        self.0.iter().filter_map(|(name, fault)| {
+            Some((
+                name.as_str(),
+                fault.message.get()?.as_str(),
+                fault.source.as_deref(),
+            ))
+        })
+    }
 }
 
 impl ScriptNames {
+    pub(crate) fn clear_retired_faults(&mut self) {
+        #[cfg(feature = "luau")]
+        self.retired_luau.0.clear();
+        #[cfg(feature = "wasm")]
+        self.retired_wasm.0.clear();
+    }
+
     pub(super) fn contains(&self, entity: EntityId) -> bool {
         self.names.contains_key(&entity)
     }
@@ -213,17 +254,33 @@ impl<'a> ScriptLists<'a> {
     }
 
     pub(super) fn retire(&mut self, entity: EntityId, owners: &mut ScriptOwners<'_>) {
-        if owners.names.names.remove(&entity).is_none() {
+        let Some(name) = owners.names.names.remove(&entity) else {
             return;
-        }
+        };
         #[cfg(feature = "luau")]
-        owners.luau.remove_spawned(self.luau, entity);
+        owners
+            .names
+            .retired_luau
+            .record(&name, owners.luau.remove_spawned(self.luau, entity));
         #[cfg(feature = "wasm")]
-        owners.wasm.remove_spawned(self.wasm, entity);
+        owners
+            .names
+            .retired_wasm
+            .record(&name, owners.wasm.remove_spawned(self.wasm, entity));
     }
 }
 
 impl Runtime {
+    #[cfg(feature = "luau")]
+    pub fn retired_luau_fault_details(&self) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+        self.spawned_script_names.retired_luau.details()
+    }
+
+    #[cfg(feature = "wasm")]
+    pub fn retired_wasm_fault_details(&self) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+        self.spawned_script_names.retired_wasm.details()
+    }
+
     pub fn spawned_script_name(&self, entity: EntityId) -> Option<&str> {
         self.spawned_script_names
             .names

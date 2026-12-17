@@ -43,6 +43,7 @@ struct Actor {
     feet_offset: f32,
     local_from_world: Mat4,
     facing: Option<Facing>,
+    heading: Vec3,
 }
 
 struct Facing {
@@ -104,6 +105,7 @@ impl SpatialMotors {
                 feet_offset: settings.feet_offset,
                 local_from_world: parent.inverse(),
                 facing,
+                heading: worlds[index].transform_vector3(Vec3::NEG_Z),
             };
             runtime.publish_translation(actor.entity, actor.local_translation())?;
             actors.push(actor);
@@ -156,6 +158,7 @@ impl SpatialMotors {
                 let rotation =
                     facing.local_from_world * Quat::from_rotation_y(yaw) * facing.authored_world;
                 runtime.publish_rigid_pose(actor.entity, translation, rotation.normalize())?;
+                actor.heading = direction;
             } else {
                 runtime.publish_translation(actor.entity, translation)?;
             }
@@ -187,6 +190,10 @@ impl SpatialMotors {
         Some(AnimationControllerSample::Spatial {
             grounded: snapshot.grounded,
             auto_stepping: actor.motor.state().auto_stepping,
+            direction: crate::AnimationDirection::from_motion(
+                actor.motor.state().locomotion_delta,
+                actor.heading,
+            ),
             horizontal_speed: snapshot.horizontal_speed,
             vertical_speed: snapshot.vertical_speed,
         })

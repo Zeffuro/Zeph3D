@@ -26,6 +26,9 @@ fn image_format(format: TextureFormat) -> vk::Format {
         TextureFormat::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
         TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
         TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        TextureFormat::Bc1Srgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
+        TextureFormat::Bc4Unorm => vk::Format::BC4_UNORM_BLOCK,
+        TextureFormat::Bc5Unorm => vk::Format::BC5_UNORM_BLOCK,
         TextureFormat::Bc7Srgb => vk::Format::BC7_SRGB_BLOCK,
         TextureFormat::Bc7Unorm => vk::Format::BC7_UNORM_BLOCK,
     }
@@ -168,6 +171,8 @@ pub(crate) struct Texture {
     memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub array_view: Option<vk::ImageView>,
+    pub format: TextureFormat,
+    pub white: bool,
     gpu: Rc<Gpu>,
 }
 
@@ -203,6 +208,15 @@ pub(crate) struct TextureSet {
 
 impl TextureSet {
     pub fn new(gpu: Rc<Gpu>, layout: vk::DescriptorSetLayout, count: u32) -> Result<Self> {
+        Self::sampled(gpu, layout, count, false)
+    }
+
+    pub fn sampled(
+        gpu: Rc<Gpu>,
+        layout: vk::DescriptorSetLayout,
+        count: u32,
+        uniform: bool,
+    ) -> Result<Self> {
         let sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
@@ -210,8 +224,11 @@ impl TextureSet {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(count),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1),
         ];
-        Self::with_pool_sizes(gpu, layout, &sizes)
+        Self::with_pool_sizes(gpu, layout, &sizes[..2 + usize::from(uniform)])
     }
 
     pub(crate) fn with_pool_sizes(

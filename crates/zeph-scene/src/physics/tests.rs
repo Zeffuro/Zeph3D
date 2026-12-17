@@ -26,6 +26,7 @@ fn bodies(scene: &mut Runtime) -> Result<[EntityId; 2]> {
 fn world_2d() -> Result<(Runtime, [EntityId; 2])> {
     let mut scene = Runtime::default();
     let entities = bodies(&mut scene)?;
+    scene.advance(Duration::ZERO)?;
     let mut world = PhysicsWorld2d::new(Vec2::new(0.0, -9.81), STEP_SECONDS)?;
     let floor = world.insert_body(BodyDesc2d {
         kind: BodyKind::Static,

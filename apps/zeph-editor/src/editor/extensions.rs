@@ -385,6 +385,7 @@ impl Editor {
         candidate.fast_indexed_drag = None;
         candidate.hide_asset_drop_preview = false;
         candidate.hide_asset_thumbnails = false;
+        candidate.ask_mesh_textures = false;
         candidate.console_timestamps = Default::default();
         candidate.search_double_shift = false;
         candidate.script_diagnostic_delay_ms =

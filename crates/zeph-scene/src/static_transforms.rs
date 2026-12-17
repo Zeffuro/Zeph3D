@@ -42,7 +42,7 @@ impl StaticTransformEdit {
 }
 
 impl LocalTransform {
-    fn same_bits(self, other: Self) -> bool {
+    pub(super) fn same_bits(self, other: Self) -> bool {
         self.translation.to_array().map(f32::to_bits)
             == other.translation.to_array().map(f32::to_bits)
             && self.rotation.to_array().map(f32::to_bits)
@@ -194,6 +194,8 @@ impl Runtime {
             }
         }
         let prepared = prepare(&edit.instances)?;
+        extraction.dirty = true;
+        extraction.root_keys.clear();
         for ((entity, previous), &local) in edit.roots.iter_mut().zip(locals) {
             let mut pose = self
                 .world

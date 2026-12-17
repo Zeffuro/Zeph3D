@@ -51,6 +51,9 @@ impl Editor {
             "obstruction mask",
             "forward",
             "facing",
+            "smooth turn",
+            "turn speed",
+            "strafe",
             "visual yaw",
             model_facing::LABEL,
             "move speed",
@@ -235,6 +238,8 @@ pub(super) fn facing(ui: &mut egui::Ui, config: &mut CharacterSettings) {
     let label_for = |policy| match policy {
         CharacterFacing::Fixed => "Keep rotation",
         CharacterFacing::Movement => "Face movement",
+        CharacterFacing::SmoothMovement => "Turn smoothly",
+        CharacterFacing::CameraYaw => "Strafe",
     };
     let selected = match config.facing {
         Some(policy) => egui::WidgetText::from(label_for(policy)),
@@ -250,14 +255,29 @@ pub(super) fn facing(ui: &mut egui::Ui, config: &mut CharacterSettings) {
             .truncate()
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut config.facing, None, "Scene default");
-                for policy in [CharacterFacing::Fixed, CharacterFacing::Movement] {
-                    ui.selectable_value(&mut config.facing, Some(policy), label_for(policy));
+                for (policy, hint) in [
+                    (CharacterFacing::Fixed, "Keep the actor's original rotation."),
+                    (CharacterFacing::Movement, "Turn immediately toward movement."),
+                    (CharacterFacing::SmoothMovement, "Turn toward movement at the selected speed."),
+                    (CharacterFacing::CameraYaw, "Face the Play camera's heading even while standing still. Use Camera yaw as the movement basis for camera-relative strafing."),
+                ] {
+                    ui.selectable_value(&mut config.facing, Some(policy), label_for(policy)).on_hover_text(hint);
                 }
             })
             .response
             .labelled_by(label)
             .on_hover_text("Choose how the actor turns during movement.");
     });
+    if config.resolved_facing() == CharacterFacing::SmoothMovement {
+        number_property(
+            ui,
+            "Turn speed (°/s)",
+            &mut config.turn_speed_degrees_per_second,
+            CharacterSettings::TURN_SPEED_RANGE,
+            1.0,
+            "Maximum turn in degrees per second. Movement responds immediately.",
+        );
+    }
 }
 
 pub(in crate::editor) fn motor_shape_picker(

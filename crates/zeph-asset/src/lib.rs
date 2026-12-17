@@ -39,7 +39,10 @@ pub use runtime_location::{
     RUNTIME_LOCATIONS_FILE, RuntimeAssetDir, runtime_relative_path, validate_runtime_path,
 };
 pub use script::{MAX_SCRIPT_SOURCE_BYTES, MAX_WASM_PLUGIN_BYTES, load_script, load_wasm_plugin};
-pub use texture::{MAX_TEXTURE_DIMENSION, Texture, TexturePixels};
+pub use texture::{
+    CompactTextureFormat, Encoding as TextureEncoding, MAX_TEXTURE_DIMENSION, Texture,
+    TexturePixels,
+};
 pub use wave::{load_audio_path, open_cue_wave, open_wave, read_cue_wave};
 
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;

@@ -137,6 +137,7 @@ fn staged_reimport_rejects_terrain_replacement_before_publication() -> Result<()
             textures.insert(id.clone(), Texture::decode(&Asset::decode(&bytes)?)?);
         }
         Ok(StagedReimport {
+            texture_settings: None,
             root: root.clone(),
             tree,
             inputs: BTreeMap::new(),

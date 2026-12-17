@@ -68,6 +68,7 @@ pub struct MouseProperties {
     pub(crate) selected_cursor: SelectedCursor,
     pub capture_count: u32,
     cursor_flags: CursorFlags,
+    owned_clip: Option<(i32, i32, i32, i32)>,
     pub last_position: Option<PhysicalPosition<f64>>,
 }
 
@@ -147,6 +148,7 @@ impl WindowState {
                 selected_cursor: SelectedCursor::default(),
                 capture_count: 0,
                 cursor_flags: CursorFlags::empty(),
+                owned_clip: None,
                 last_position: None,
             },
 
@@ -233,7 +235,7 @@ impl MouseProperties {
     {
         let old_flags = self.cursor_flags;
         f(&mut self.cursor_flags);
-        match self.cursor_flags.refresh_os_cursor(window) {
+        match self.cursor_flags.refresh_os_cursor(window, &mut self.owned_clip) {
             Ok(()) => (),
             Err(e) => {
                 self.cursor_flags = old_flags;
@@ -480,7 +482,11 @@ impl WindowFlags {
 }
 
 impl CursorFlags {
-    fn refresh_os_cursor(self, window: HWND) -> Result<(), io::Error> {
+    fn refresh_os_cursor(
+        self,
+        window: HWND,
+        owned_clip: &mut Option<(i32, i32, i32, i32)>,
+    ) -> Result<(), io::Error> {
         let client_rect = util::WindowArea::Inner.get_rect(window)?;
 
         if util::is_focused(window) {
@@ -528,9 +534,18 @@ impl CursorFlags {
             // loop with `WM_MOUSEMOVE` events, and `refresh_os_cursor` is called by
             // `set_cursor_flags` which at times gets called once every iteration of the
             // eventloop.
-            if active_cursor_clip != cursor_clip.map(rect_to_tuple) {
-                util::set_cursor_clip(cursor_clip)?;
+            // A focus change or another window may already have replaced our clip.
+            if active_cursor_clip.is_none() || active_cursor_clip == *owned_clip {
+                let requested = cursor_clip.map(rect_to_tuple);
+                if active_cursor_clip != requested {
+                    util::set_cursor_clip(cursor_clip)?;
+                }
+                *owned_clip = requested;
+            } else {
+                *owned_clip = None;
             }
+        } else {
+            *owned_clip = None;
         }
 
         let cursor_in_client = self.contains(CursorFlags::IN_WINDOW);

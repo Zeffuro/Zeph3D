@@ -1,6 +1,7 @@
 pub mod ascii;
 mod buffer;
 mod frame_streams;
+mod indexed_visibility;
 mod latency;
 mod lighting;
 mod lighting_material;
@@ -28,6 +29,7 @@ pub use buffer::{
     BufferRole, BufferSlots, BufferSubmission, BufferSubmissions,
 };
 pub use frame_streams::{VertexStream, VertexStreams};
+pub use indexed_visibility::{IndexedShadeSubmission, IndexedVisibility, VisibilityComputeLimit};
 pub use latency::{LatencyInput, ReflexMode, ReflexReport};
 pub use terrain::{
     HDR_TERRAIN_SHADER, HDR_TERRAIN_SURFACE_SHADER, MAX_TERRAIN_PAINT_AXIS,
@@ -46,11 +48,11 @@ pub use lighting::{
     MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_FACES, MAX_MATERIAL_DECALS, MaterialDecalFrame,
     MaterialDecalProjector, MaterialDecalTiles, MaterialDecalUniform, SCREEN_EDGES_SHADER,
     SHADOW_SIZE, ScreenEdgeUniform, ShadowCascadeUniform, TONEMAP_SHADER, bloom_extent,
-    environment_brdf_bytes, environment_bytes, lighting_motion_plan, lighting_plan,
-    lighting_plan_for_frame, lighting_plan_with_opaque_ao_depth, lighting_plan_with_visibility,
-    lighting_resource, lighting_resource_for, lighting_resource_for_effects,
-    lighting_resource_for_passes, lighting_resource_for_temporal, lighting_steps,
-    lighting_steps_for, lighting_steps_for_effects, lighting_steps_for_passes,
+    cascade_tile_size, environment_brdf_bytes, environment_bytes, lighting_motion_plan,
+    lighting_plan, lighting_plan_for_frame, lighting_plan_with_opaque_ao_depth,
+    lighting_plan_with_visibility, lighting_resource, lighting_resource_for,
+    lighting_resource_for_effects, lighting_resource_for_passes, lighting_resource_for_temporal,
+    lighting_steps, lighting_steps_for, lighting_steps_for_effects, lighting_steps_for_passes,
     lighting_steps_for_temporal, lighting_steps_for_temporal_mode,
 };
 pub use lighting_material::LightingMaterialBindings;
@@ -866,7 +868,19 @@ pub enum FrameStatus {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct SurfaceCpuTimings {
+    pub acquire_ns: u64,
+    pub prepare_ns: u64,
+    pub encode_ns: u64,
+    pub submit_ns: u64,
+    pub present_ns: u64,
+    pub timestamp_completion_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct PresentedLightingTimings {
+    pub surface_cpu: Option<SurfaceCpuTimings>,
+    pub indexed_visibility: Option<IndexedVisibility>,
     pub viewport_ns: Option<f64>,
     pub lighting_pass_ns: [f64; LIGHTING_PASSES],
     pub lighting_pass_active: [bool; LIGHTING_PASSES],

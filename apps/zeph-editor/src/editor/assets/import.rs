@@ -21,6 +21,7 @@ use super::{
     intake::StagedSources,
     jobs::{JobProgress, check_regular, project_root, require_absent},
     source::{self, GltfInput},
+    texture_policy::{Encoding, NewMesh, Project},
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -33,6 +34,8 @@ pub(in crate::editor) struct ImportRequest {
     pub cooker: Option<PathBuf>,
     #[serde(default)]
     pub mesh_lods: bool,
+    #[serde(default)]
+    pub texture_encoding: Option<Encoding>,
 }
 
 impl ImportRequest {
@@ -49,6 +52,10 @@ impl ImportRequest {
         ensure!(
             self.kind == BrowserKind::Mesh || !self.mesh_lods,
             "LOD generation is available for static mesh imports"
+        );
+        ensure!(
+            self.kind == BrowserKind::Mesh || self.texture_encoding.is_none(),
+            "Texture encoding is available for static mesh imports"
         );
         ensure!(
             self.id
@@ -89,6 +96,7 @@ pub(super) fn browse_source(
 }
 
 pub(super) struct StagedImport {
+    policy: Option<NewMesh>,
     root: PathBuf,
     relative: PathBuf,
     candidate: NamedTempFile,
@@ -133,9 +141,23 @@ impl StagedImport {
         );
         let output = self.root.join(&self.relative);
         require_absent(&output)?;
+        let update = self
+            .policy
+            .as_ref()
+            .map(|policy| policy.prepare(&self.root, &self.id))
+            .transpose()?
+            .flatten();
         if let Some(sources) = &sources {
             sources.check_install(&self.root)?;
         }
+        let publish = || self.publish(sources, output);
+        match update {
+            Some(update) => update.publish(publish),
+            None => publish(),
+        }
+    }
+
+    fn publish(self, sources: Option<StagedSources>, output: PathBuf) -> Result<AssetId> {
         prepare_parent(&self.root, &self.relative, true)?;
         self.install_shared(
             &CookedAssetDir::open(&self.root.join("assets"))?,
@@ -207,19 +229,35 @@ pub(super) fn stage(
     progress: &JobProgress,
 ) -> Result<StagedImport> {
     let root = project_root(root)?;
-    stage_from(&root, &root, request, progress)
+    let settings = (request.kind == BrowserKind::Mesh)
+        .then(|| Project::load(&root))
+        .transpose()?;
+    stage_from(&root, &root, request, settings.as_ref(), progress)
 }
 
 pub(super) fn stage_from(
     root: &Path,
     source_root: &Path,
-    request: ImportRequest,
+    mut request: ImportRequest,
+    settings: Option<&Project>,
     progress: &JobProgress,
 ) -> Result<StagedImport> {
     let relative = Path::new("assets").join(request.id.relative_path());
     prepare_parent(root, &relative, false)?;
     require_absent(&root.join(&relative))?;
-    let staged = cook_from(root, source_root, request, None, progress)?;
+    let policy = if request.kind == BrowserKind::Mesh {
+        let policy = NewMesh::resolve(
+            settings.context("Missing import settings")?,
+            &request.id,
+            request.texture_encoding,
+        );
+        request.texture_encoding = Some(policy.encoding);
+        Some(policy)
+    } else {
+        None
+    };
+    let mut staged = cook_from(root, source_root, request, None, progress)?;
+    staged.policy = policy;
     ensure!(
         CookedAssetDir::open(&root.join("assets"))?
             .find(&staged.id)?
@@ -277,6 +315,12 @@ fn cook_from(
     );
     if kind == AssetKind::Mesh {
         process.arg("--shared-textures").arg(&shared_directory);
+        let encoding = request
+            .texture_encoding
+            .context("Missing mesh texture policy")?;
+        if encoding != Encoding::Rgba8 {
+            process.arg("--texture-encoding").arg(encoding.argument());
+        }
         if let Some(batch) = batch {
             process.env(COOK_TEXTURE_CACHE, &batch.cache);
         }
@@ -423,6 +467,7 @@ fn cook_from(
     progress.advance();
     progress.check()?;
     Ok(StagedImport {
+        policy: None,
         root: root.to_owned(),
         relative,
         candidate,
@@ -453,7 +498,7 @@ pub(super) fn run_cooker(
         process.creation_flags(CREATE_NO_WINDOW);
     }
     let status = progress
-        .run_child(process, || {
+        .run_child(process, scratch, || {
             ensure!(
                 log.metadata()?.len() <= 65536,
                 "Cooker output exceeded the diagnostic limit"

@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use glam::{Mat4, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
-use zeph_rhi::{SHADOW_SIZE, ShadowCascadeUniform};
+use zeph_rhi::{ShadowCascadeUniform, cascade_tile_size};
 
 use crate::materials::View;
 
@@ -13,6 +13,22 @@ pub(super) fn sun_up(sun: Vec3) -> Vec3 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ShadowFilter {
+    #[default]
+    Box = 0,
+    Tent = 1,
+    Bilinear = 2,
+}
+
+impl ShadowFilter {
+    fn is_box(&self) -> bool {
+        *self == Self::Box
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShadowCascadeSettings {
@@ -20,6 +36,8 @@ pub struct ShadowCascadeSettings {
     pub split_depth: f32,
     pub blend_width: f32,
     pub far_depth: f32,
+    #[serde(default, skip_serializing_if = "ShadowFilter::is_box")]
+    pub filter: ShadowFilter,
 }
 
 impl Default for ShadowCascadeSettings {
@@ -29,6 +47,7 @@ impl Default for ShadowCascadeSettings {
             split_depth: 10.0,
             blend_width: 2.0,
             far_depth: 24.0,
+            filter: ShadowFilter::Tent,
         }
     }
 }
@@ -50,6 +69,7 @@ impl ShadowCascadeSettings {
 pub(super) struct ShadowCascades {
     depth: [f32; 4],
     bounds: CasterBounds,
+    filter: ShadowFilter,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -100,6 +120,7 @@ impl ShadowCascades {
         Self {
             depth: [start, end, fade, far],
             bounds,
+            filter: settings.filter,
         }
     }
 
@@ -118,7 +139,7 @@ impl ShadowCascades {
             ShadowCascadeUniform {
                 far_matrix: far.to_cols_array_2d(),
                 depth: self.depth,
-                bias: [near_bias, far_bias, 0.0, 0.0],
+                bias: [near_bias, far_bias, self.filter as u8 as f32, 0.0],
             },
         ))
     }
@@ -183,7 +204,7 @@ fn fit(light_view: Mat4, depth: f32, corners: [Vec3; 8]) -> (Mat4, f32) {
         .sqrt();
     // A fixed-size sphere and texel-aligned center reduce shimmer while panning.
     let half = (16.0 * (radius * 1.005 + 0.0625)).ceil() / 16.0;
-    let texel = 2.0 * half / SHADOW_SIZE as f32;
+    let texel = 2.0 * half / cascade_tile_size() as f32;
     let center_light = light_view.transform_point3(center);
     let snapped = (center_light / texel).round() * texel;
     let reverse_z = Mat4::orthographic_rh(

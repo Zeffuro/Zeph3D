@@ -151,6 +151,50 @@ mod tests {
     use crate::args::{Args, Capture};
 
     #[test]
+    fn passage_playback_tracks_the_same_route_as_both_lighting_captures() -> Result<()> {
+        let day: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../projects/showcase/scenes/passage-day.json"
+        ))?;
+        let night: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../projects/showcase/scenes/passage-night.json"
+        ))?;
+        assert_eq!(day["geometry"], night["geometry"]);
+        assert_eq!(day["cameras"], night["cameras"]);
+        assert_eq!(day["hdr"]["exposure_ev"], night["hdr"]["exposure_ev"]);
+        let cameras: zeph_render::SceneCameras = serde_json::from_value(day["cameras"].clone())?;
+        let active = cameras.play.as_deref().context("missing play camera")?;
+        let Some(zeph_render::CameraMotion::Path(tour)) = cameras.motion(active) else {
+            anyhow::bail!("the passage should play its camera path");
+        };
+        let capture = CameraPath::decode(include_bytes!(
+            "../../../projects/showcase/cameras/meridian-passage.json"
+        ))?;
+        for (tick, id) in [
+            (0, "approach"),
+            (120, "entry"),
+            (180, "hall"),
+            (240, "exit"),
+            (330, "court"),
+        ] {
+            let view = cameras.find(id).context("missing passage view")?;
+            assert_eq!(tour.sample(f64::from(tick) / 60.0)?.pose(), view.pose);
+        }
+        assert_eq!(capture.frame_count(), 331);
+        for tick in 0..capture.frame_count() {
+            let a = tour.sample(f64::from(tick) / 60.0)?;
+            let b = capture.pose(tick);
+            assert_eq!(a.pose().fov_y_degrees, b.pose().fov_y_degrees);
+            // Play interpolates authored poses, while capture follows a cubic eye and target.
+            for (p, q) in a.eye().into_iter().zip(b.eye()) {
+                assert!((p - q).abs() < 0.05, "camera drift at tick {tick}");
+            }
+            assert!((a.pose().yaw - b.pose().yaw).abs() < 0.005);
+            assert!((a.pose().pitch - b.pose().pitch).abs() < 0.005);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn path_passes_through_keys_and_keeps_velocity_continuous_across_unequal_intervals()
     -> Result<()> {
         let document = br#"{"version":1,"fov_y_degrees":55,"keys":[

@@ -201,12 +201,15 @@ impl EntityEditor {
                 let inline_controls = availability.is_some() && !compact;
                 let buttons = if inline_controls { state_width } else { 0.0 };
                 hierarchy_indent(ui, row.depth, buttons);
-                let collapsible = self.tree.has_children(row.node) && !self.tree.filtered();
-                if hierarchy_disclosure(
-                    ui,
-                    height,
-                    collapsible.then(|| self.tree.is_collapsed(row.node)),
-                ) {
+                let filtered = self.tree.filtered();
+                let collapsible = !filtered && self.tree.has_children(row.node);
+                if !filtered
+                    && hierarchy_disclosure(
+                        ui,
+                        height,
+                        collapsible.then(|| self.tree.is_collapsed(row.node)),
+                    )
+                {
                     return Some(RowAction::Toggle(row.node));
                 }
                 if let Some(draft) = frame.rename.as_mut().filter(|draft| draft.entity == id) {
@@ -246,14 +249,15 @@ impl EntityEditor {
                     (true, _) => egui::Sense::hover(),
                 };
                 let width = (ui.available_width() - buttons).max(0.0);
-                let (_, response) = ui.allocate_exact_size(vec2(width, height), sense);
+                let (_, rect) = ui.allocate_space(vec2(width, height));
+                let response = ui.interact(rect, ui.id().with("entity-row"), sense);
                 // Reserve the label before its controls in the accessibility tree.
                 let _ = ui.ctx().accesskit_node_builder(response.id, |_| {});
                 let shapes = SelectionShapes::new(
                     ui,
                     &response,
                     name,
-                    |_, _| None,
+                    |ui, galley| numbered_caption(ui, name, galley),
                     |center| {
                         kind.paint(ui, center, instance.is_some(), overridden);
                     },
@@ -385,6 +389,55 @@ impl EntityEditor {
         })
         .inner
     }
+}
+
+fn numbered_caption<'a>(
+    ui: &egui::Ui,
+    name: &'a str,
+    galley: &egui::Galley,
+) -> Option<Cow<'a, str>> {
+    let row = galley.rows.first()?;
+    let (ellipsis, shown) = row.glyphs.split_last()?;
+    let visible_bytes: usize = shown.iter().map(|glyph| glyph.chr.len_utf8()).sum();
+    let hidden = name.get(visible_bytes..)?;
+    let digit = visible_bytes + hidden.find(|c: char| c.is_ascii_digit())?;
+    let base = name[..digit].trim_end_matches(|c: char| c.is_ascii_digit());
+    if base.bytes().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let end = name[digit..]
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(name.len(), |n| digit + n);
+    let digits = &name[base.len()..end];
+
+    let ellipsis = ellipsis.advance_width;
+    let font = &galley.job.sections.first()?.format.font_id;
+    let mut room = galley.job.wrap.max_width - 1.0;
+    let mut tail = digits.len();
+    ui.fonts_mut(|fonts| {
+        for (index, digit) in digits.char_indices().rev() {
+            room -= fonts.glyph_width(font, digit);
+            if room < 0.0 {
+                break;
+            }
+            if room >= ellipsis {
+                tail = index;
+            }
+        }
+    });
+    if (0.0..ellipsis).contains(&room) {
+        return Some(digits.into());
+    }
+    if tail == digits.len() {
+        return Some(digits[digits.len() - 1..].into());
+    }
+    let prefix_bytes = shown
+        .iter()
+        .take_while(|glyph| glyph.max_x() <= room - ellipsis)
+        .map(|glyph| glyph.chr.len_utf8())
+        .sum();
+    let prefix = zeph_ui::entry_prefix(base, prefix_bytes).trim_end();
+    Some(format!("{prefix}…{}", &digits[tail..]).into())
 }
 
 fn row_menu(

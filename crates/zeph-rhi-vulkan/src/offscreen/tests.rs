@@ -330,6 +330,11 @@ fn native_msaa_resolves_cutout_depth_and_hdr_across_reused_frames() -> Result<()
     let downward = pixel(&target.draw_rgba8(filtered)?, 2, 4);
     assert!(upward[1] > upward[2] + 100, "{upward:?}");
     assert!(downward[2] > downward[1] + 100, "{downward:?}");
+    light.uniforms.environment_irradiance[0][3] = -1.0;
+    filtered.lighting = Some(light);
+    let no_fill = target.draw_rgba8(filtered)?;
+    assert_eq!(pixel(&no_fill, 2, 4), [0, 0, 0, 255]);
+    assert_eq!(pixel(&no_fill, 15, 15), [255, 0, 0, 255]);
     Ok(())
 }
 

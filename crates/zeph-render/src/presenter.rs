@@ -12,6 +12,7 @@ use crate::{
 use crate::{
     camera::Camera,
     character::CharacterScene,
+    entity_runtime::ScriptSources,
     navigation::NavigationScene,
     physics_2d::PhysicsScene2d,
     physics_3d::{RigidBodies3d, StandalonePhysics3d},
@@ -106,6 +107,7 @@ pub struct SceneRenderer {
     mesh_lod_samples: Vec<mesh_lod::Sample>,
     draws: Vec<Draw>,
     indexed_stream_draws: Vec<Draw>,
+    camera_occlusion: Vec<bool>,
     radiance_2d_blocks: Vec<zeph_rhi::radiance_2d::Block>,
     elapsed: Duration,
     pending_simulation_ticks: u128,
@@ -160,13 +162,57 @@ pub struct SceneRenderer {
     terrain_pick: Option<(ViewportProjection, Range<usize>)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RigidBatching {
+    #[default]
+    Disabled,
+    Adjacent,
+    /// Regroup opaque and masked draws even when coplanar depth ties may change.
+    Reorder,
+}
+
 impl SceneRenderer {
     pub fn new(project: &Project, scene: usize) -> Result<Self> {
-        Self::build(project, scene, None, true, None)
+        Self::with_rigid_batching(project, scene, RigidBatching::Disabled)
+    }
+
+    pub fn with_rigid_batching(
+        project: &Project,
+        scene: usize,
+        batching: RigidBatching,
+    ) -> Result<Self> {
+        Self::build(
+            project,
+            scene,
+            None,
+            Some(&mut ScriptSources::default()),
+            None,
+            batching,
+        )
+    }
+
+    #[cfg(feature = "wasm")]
+    pub fn with_wasm_candidate(
+        project: &Project,
+        scene: usize,
+        asset: &zeph_asset::AssetId,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        let mut sources = ScriptSources::with_wasm_candidate(project, asset, bytes)?;
+        let renderer = Self::build(
+            project,
+            scene,
+            None,
+            Some(&mut sources),
+            None,
+            RigidBatching::Disabled,
+        )?;
+        sources.check_wasm_candidate()?;
+        Ok(renderer)
     }
 
     pub fn authored(project: &Project, scene: usize) -> Result<Self> {
-        Self::build(project, scene, None, false, None)
+        Self::build(project, scene, None, None, None, RigidBatching::Disabled)
     }
 
     pub fn rebuild_authored(&self, project: &Project, scene: usize) -> Result<Self> {
@@ -174,7 +220,14 @@ impl SceneRenderer {
             .authored_indexed
             .as_ref()
             .filter(|_| self.scene == scene && self.allows_indexed_translation);
-        Self::build(project, scene, None, false, previous)
+        Self::build(
+            project,
+            scene,
+            None,
+            None,
+            previous,
+            RigidBatching::Disabled,
+        )
     }
 
     pub fn preview_entities(
@@ -182,17 +235,26 @@ impl SceneRenderer {
         scene: usize,
         entities: &crate::EntityScene,
     ) -> Result<Self> {
-        Self::build(project, scene, Some(entities), false, None)
+        Self::build(
+            project,
+            scene,
+            Some(entities),
+            None,
+            None,
+            RigidBatching::Disabled,
+        )
     }
 
     fn build(
         project: &Project,
         scene: usize,
         entities: Option<&crate::EntityScene>,
-        play: bool,
+        scripts: Option<&mut ScriptSources>,
         previous: Option<&authored_indexed::AuthoredIndexed>,
+        rigid_batching: RigidBatching,
     ) -> Result<Self> {
         zeph_profile::scope!("Prepare scene renderer");
+        let play = scripts.is_some();
         let definition = project
             .scenes
             .get(scene)
@@ -233,7 +295,7 @@ impl SceneRenderer {
         ) {
             WorldParts::default()
         } else {
-            world::build(definition, project, entities, play)?
+            world::build(definition, project, entities, scripts)?
         };
         let world_selection = if play {
             definition
@@ -429,6 +491,11 @@ impl SceneRenderer {
                             definition.source_mesh_coordinates,
                             if allows_indexed_translation {
                                 authored_indexed::GeometryReuse::Retain(previous)
+                            } else if play
+                                && rigid_batching != RigidBatching::Disabled
+                                && !crate::physics_3d::has_entity_scripts(entities)
+                            {
+                                authored_indexed::GeometryReuse::BatchRigid(rigid_batching)
                             } else {
                                 authored_indexed::GeometryReuse::Discard
                             },
@@ -585,6 +652,7 @@ impl SceneRenderer {
             material_decals,
             draws: Vec::new(),
             indexed_stream_draws: Vec::new(),
+            camera_occlusion: Vec::new(),
             radiance_2d_blocks: Vec::new(),
             elapsed: Duration::ZERO,
             sampled_current_pose: false,
@@ -724,6 +792,12 @@ impl SceneRenderer {
             self.invalidate_pick_frame();
         }
         lighting || density
+    }
+
+    pub fn set_sun_preview(&mut self, preview: crate::SunPreview) -> bool {
+        self.lighting
+            .as_mut()
+            .is_some_and(|lighting| lighting.set_sun_preview(preview))
     }
 
     pub fn set_effect_preview(&mut self, authored: SceneEffects, draft: SceneEffects) -> bool {
@@ -1251,7 +1325,7 @@ impl SceneRenderer {
             editor_camera.map_or_else(
                 || {
                     if let Some(character) = &self.character {
-                        player_camera.follow(extent, scene.style, character.camera())
+                        player_camera.follow(extent, scene.style, &character.display_camera())
                     } else if let Some(board) = board_view.filter(|board| !board.baked_terrain) {
                         player_camera.board(extent, scene.style, board.bounds)
                     } else if let Some(duel) = duel {

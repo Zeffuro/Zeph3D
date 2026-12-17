@@ -131,8 +131,9 @@ pub(super) fn run(args: &Args, project: &Project, mut playback: Option<Playback>
             }
             scene
         };
+        let formats = crate::textures::compact(project);
         scene.prepare_textures_batched(project, &mut textures, |sources| {
-            upload_offscreen(&mut output, sources, args.texture_rgba8)
+            upload_offscreen(&mut output, sources, args.texture_rgba8, &formats)
         })?;
         for atlas in textures.drain_retired_material_atlases() {
             output.unload_texture(atlas)?;

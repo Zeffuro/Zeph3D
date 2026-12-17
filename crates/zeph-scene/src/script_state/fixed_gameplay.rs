@@ -1,14 +1,22 @@
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 use anyhow::{Context, Result, ensure};
 use glam::Vec3;
-use zeph_ecs::{Component, EntityId};
+use zeph_ecs::{Component, EntityId, WriteQuery};
 use zeph_gameplay::GameplayValue;
 use zeph_input::PlayerActions;
 use zeph_schedule::{Access, SystemContext, SystemError};
 
 use super::{AnimationProperties, Runtime, ScriptState};
 use crate::Pose;
+
+#[cfg(test)]
+mod tests;
+
+thread_local! {
+    // Prepared queries are thread-bound. Take the scratch storage only for the write pass.
+    static POSE_WRITES: Cell<WriteQuery<Pose>> = Cell::default();
+}
 
 struct Observer<T> {
     state: T,
@@ -60,7 +68,18 @@ impl FixedGameplayEffects {
                     .expect("validated gameplay variable") = value;
             }
         }
-        for (entity, translation) in self.translations.drain(..) {
+        let translations = self.translations.drain(..);
+        if translations.len() >= 8 {
+            let mut query = POSE_WRITES.take();
+            let result = context.components.try_update(
+                &mut query,
+                translations,
+                Pose::set_fixed_translation,
+            );
+            POSE_WRITES.set(query);
+            return result;
+        }
+        for (entity, translation) in translations {
             context
                 .components
                 .get_mut::<Pose>(entity)?

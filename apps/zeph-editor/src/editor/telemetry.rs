@@ -27,7 +27,7 @@ impl Editor {
         Ok(())
     }
 
-    fn physics_scene(&self) -> bool {
+    pub(super) fn physics_scene(&self) -> bool {
         let project = self.session.project();
         project
             .scene_index(Some(&self.selected))
@@ -150,7 +150,10 @@ impl Editor {
             viewport_cpu_ns: elapsed.as_nanos().try_into().unwrap_or(u64::MAX),
             gpu_viewport_ns: None,
             tick,
-            scene: self.selected.clone(),
+            scene: self.play.session.as_ref().map_or_else(
+                || self.selected.clone(),
+                |session| self.session.project().scenes[session.scene].id.clone(),
+            ),
             graph: submission.graph,
             submission: Submission {
                 draw_calls: submission.draw_calls,

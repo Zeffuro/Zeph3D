@@ -83,7 +83,7 @@ fn small_camera_pan_changes_the_projection_only_in_whole_shadow_texels() {
     ] {
         assert_eq!(before.x_axis, after.x_axis);
         assert_eq!(before.y_axis, after.y_axis);
-        let delta = (after.w_axis - before.w_axis) * (SHADOW_SIZE as f32 * 0.5);
+        let delta = (after.w_axis - before.w_axis) * (cascade_tile_size() as f32 * 0.5);
         for steps in [delta.x, delta.y] {
             assert!(
                 steps.abs() <= 1.001 && (steps.round() - steps).abs() < 0.001,
@@ -91,4 +91,34 @@ fn small_camera_pan_changes_the_projection_only_in_whole_shadow_texels() {
             );
         }
     }
+}
+
+#[test]
+fn existing_scenes_keep_box_filter_and_new_cascades_use_tent() {
+    let legacy: ShadowCascadeSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.filter, ShadowFilter::Box);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("filter")
+            .is_none()
+    );
+    assert_eq!(ShadowCascadeSettings::default().filter, ShadowFilter::Tent);
+    let (mut cascades, _, sun) = test_cascades();
+    let eye = Vec3::new(3.0, 4.0, 7.0);
+    for (name, code) in [("box", 0.0), ("tent", 1.0), ("bilinear", 2.0)] {
+        let settings: ShadowCascadeSettings =
+            serde_json::from_value(serde_json::json!({ "filter": name })).unwrap();
+        cascades.filter = settings.filter;
+        let (_, data) = cascades
+            .matrices(camera(eye, -eye.normalize(), false, 1.6), sun)
+            .unwrap();
+        assert_eq!(data.bias[2..], [code, 0.0]);
+        let encoded = serde_json::to_value(settings).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ShadowCascadeSettings>(encoded).unwrap(),
+            settings
+        );
+    }
+    assert!(serde_json::from_str::<ShadowCascadeSettings>(r#"{"filter":"unknown"}"#).is_err());
 }

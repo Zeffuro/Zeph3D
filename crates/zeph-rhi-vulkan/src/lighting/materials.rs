@@ -1,3 +1,4 @@
+mod channels;
 mod indexed;
 
 use std::{
@@ -20,15 +21,18 @@ use crate::{
 };
 
 use super::{Bindings, GeometryPass};
+use channels::ChannelUniforms;
 
 const MATERIAL_SET: u32 = 3;
 const IMAGE_BINDINGS: [u32; 5] = [0, 2, 4, 6, 8];
 const SAMPLER_BINDINGS: [u32; 5] = [1, 3, 5, 7, 9];
+const CHANNEL_BINDING: u32 = 10;
 
 pub(super) struct Materials {
     pipelines: HashMap<(GeometryPass, AlphaMode, bool), Pipeline>,
     indexed_pipelines: HashMap<indexed::IndexedPipelineKey, Pipeline>,
     cached: HashMap<LightingMaterialBindings, CachedSet>,
+    channels: ChannelUniforms,
     draws: Vec<PreparedDraw>,
     opaque_count: usize,
     frame: u64,
@@ -53,12 +57,19 @@ pub(super) struct RadianceStream {
 
 impl Materials {
     pub fn new(gpu: Rc<Gpu>) -> Result<Self> {
-        let layout = create_sampled_layout(&gpu, IMAGE_BINDINGS, SAMPLER_BINDINGS)
-            .context("create Vulkan HDR material descriptor layout")?;
+        let channels = ChannelUniforms::new(gpu.clone())?;
+        let layout = create_sampled_layout(
+            &gpu,
+            IMAGE_BINDINGS,
+            SAMPLER_BINDINGS,
+            Some(CHANNEL_BINDING),
+        )
+        .context("create Vulkan HDR material descriptor layout")?;
         Ok(Self {
             pipelines: HashMap::new(),
             indexed_pipelines: HashMap::new(),
             cached: HashMap::new(),
+            channels,
             draws: Vec::new(),
             opaque_count: 0,
             frame: 0,
@@ -168,11 +179,10 @@ impl Materials {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let (handles, settings) = key;
-                    let views = handles.map(|handle| {
+                    let maps = handles.map(|handle| {
                         slots
                             .get(handle)
                             .expect("draw texture handle was validated")
-                            .view
                     });
                     let mut samplers = [vk::Sampler::null(); 5];
                     for (sampler, settings) in samplers.iter_mut().zip(settings) {
@@ -181,10 +191,11 @@ impl Materials {
                     let set = create_sampled_set(
                         self.gpu.clone(),
                         self.layout,
-                        views,
+                        maps.map(|map| map.view),
                         samplers,
                         IMAGE_BINDINGS,
                         SAMPLER_BINDINGS,
+                        Some((CHANNEL_BINDING, self.channels.descriptor(maps))),
                     )?;
                     entry.insert(CachedSet {
                         set,

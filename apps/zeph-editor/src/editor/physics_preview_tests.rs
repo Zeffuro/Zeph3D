@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use zeph_render::{ColliderFilter, ConstraintMotion, PhysicsCollider};
+use zeph_render::{ColliderFilter, ConstraintMotion, HdrSettings, PhysicsCollider};
 
 use super::*;
 

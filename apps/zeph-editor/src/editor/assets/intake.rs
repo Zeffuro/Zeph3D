@@ -30,7 +30,7 @@ use super::{
     BrowserKind, ImportRequest,
     import::{self, StagedImport},
     jobs::{JobProgress, project_root, require_absent},
-    source, source_import,
+    source, source_import, texture_policy,
 };
 
 pub(super) const MAX_DROPPED_FILES: usize = 64;
@@ -145,10 +145,18 @@ impl IntakeReport {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Options {
+    pub cooker: Option<PathBuf>,
+    pub ask: bool,
+    pub texture_encoding: Option<texture_policy::Encoding>,
+    pub settings: Option<texture_policy::Project>,
+}
+
 pub(super) fn stage(
     project: &Path,
     paths: Vec<PathBuf>,
-    cooker: Option<PathBuf>,
+    mut options: Options,
     progress: &JobProgress,
 ) -> Result<StagedIntake> {
     let root = project_root(project)?;
@@ -208,11 +216,23 @@ pub(super) fn stage(
         match plan.and_then(
             |plan| match names.choose(&plan, &mut fingerprint_bytes, progress)? {
                 Destination::Import(id, bundle) => {
+                    if plan.kind == BrowserKind::Mesh && options.settings.is_none() {
+                        let settings = texture_policy::Project::load(&root)?;
+                        if options.ask {
+                            options.texture_encoding = texture_policy::ask(
+                                &settings,
+                                &path,
+                                options.texture_encoding,
+                                progress,
+                            )?;
+                        }
+                        options.settings = Some(settings);
+                    }
                     let staged = plan.stage(
                         &root,
                         id.clone(),
                         bundle,
-                        cooker.clone(),
+                        &options,
                         &mut bytes_remaining,
                         progress,
                     )?;
@@ -286,7 +306,7 @@ impl Plan {
         root: &Path,
         id: AssetId,
         bundle: PathBuf,
-        cooker: Option<PathBuf>,
+        options: &Options,
         bytes_remaining: &mut usize,
         progress: &JobProgress,
     ) -> Result<(StagedImport, StagedSources)> {
@@ -295,8 +315,11 @@ impl Plan {
             kind: self.kind,
             source: source::portable_path(&bundle.join(name))?,
             id,
-            cooker,
+            cooker: options.cooker.clone(),
             mesh_lods: false,
+            texture_encoding: options
+                .texture_encoding
+                .filter(|_| self.kind == BrowserKind::Mesh),
         };
         request.validate()?;
         let staging = tempfile::Builder::new()
@@ -320,7 +343,13 @@ impl Plan {
             )
             .map_err(missing_drop_source)?;
         }
-        let asset = import::stage_from(root, staging.path(), request, progress)?;
+        let asset = import::stage_from(
+            root,
+            staging.path(),
+            request,
+            options.settings.as_ref(),
+            progress,
+        )?;
         Ok((asset, StagedSources { staging, bundle }))
     }
 }

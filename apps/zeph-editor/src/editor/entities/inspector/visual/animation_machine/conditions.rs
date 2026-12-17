@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use eframe::egui;
 use zeph_input::{Action, ActionMap, Context};
 use zeph_render::{
-    AnimationCondition, AnimationControllerSpeed, AnimationInputValue, AnimationSpeedComparison,
-    AnimationTransition, GameplayValue,
+    AnimationCondition, AnimationControllerSpeed, AnimationDirection, AnimationInputValue,
+    AnimationSpeedComparison, AnimationTransition, GameplayValue,
 };
 
 use super::{inputs, property_row};
@@ -37,7 +37,11 @@ impl Controller {
         !self.is_sprite()
             || !matches!(
                 kind,
-                Kind::Grounded | Kind::Airborne | Kind::AirborneOutsideStep | Kind::VerticalSpeed
+                Kind::Grounded
+                    | Kind::Airborne
+                    | Kind::AirborneOutsideStep
+                    | Kind::VerticalSpeed
+                    | Kind::Direction
             )
     }
 
@@ -53,7 +57,7 @@ impl Controller {
         };
         if kinds().any(|kind| !self.supports(kind)) {
             Some(
-                "Grounded, airborne, and vertical speed conditions need a 3D Character Controller.",
+                "Grounded, airborne, direction, and vertical speed conditions need a 3D Character Controller.",
             )
         } else if !self.applies() && kinds().any(Kind::uses_controller) {
             Some(match self {
@@ -81,10 +85,11 @@ enum Kind {
     AirborneOutsideStep,
     HorizontalSpeed,
     VerticalSpeed,
+    Direction,
 }
 
 impl Kind {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Pressed,
         Self::Equals,
         Self::InputEquals,
@@ -94,6 +99,7 @@ impl Kind {
         Self::AirborneOutsideStep,
         Self::HorizontalSpeed,
         Self::VerticalSpeed,
+        Self::Direction,
     ];
 
     fn from_condition(condition: &AnimationCondition) -> Self {
@@ -105,6 +111,7 @@ impl Kind {
             AnimationCondition::ControllerGrounded { grounded: true } => Self::Grounded,
             AnimationCondition::ControllerGrounded { grounded: false } => Self::Airborne,
             AnimationCondition::ControllerAirborneOutsideStep => Self::AirborneOutsideStep,
+            AnimationCondition::ControllerDirection { .. } => Self::Direction,
             AnimationCondition::ControllerSpeed { speed, .. } => match speed {
                 AnimationControllerSpeed::Horizontal => Self::HorizontalSpeed,
                 AnimationControllerSpeed::Vertical => Self::VerticalSpeed,
@@ -124,6 +131,7 @@ impl Kind {
             Self::HorizontalSpeed if controller.is_sprite() => "Movement speed",
             Self::HorizontalSpeed => "Horizontal speed",
             Self::VerticalSpeed => "Vertical speed",
+            Self::Direction => "Movement direction",
         }
     }
 
@@ -135,6 +143,7 @@ impl Kind {
                 | Self::AirborneOutsideStep
                 | Self::HorizontalSpeed
                 | Self::VerticalSpeed
+                | Self::Direction
         )
     }
 }
@@ -270,6 +279,9 @@ impl ConditionOptions<'_> {
                 grounded: kind == Kind::Grounded,
             },
             Kind::AirborneOutsideStep => AnimationCondition::ControllerAirborneOutsideStep,
+            Kind::Direction => AnimationCondition::ControllerDirection {
+                direction: AnimationDirection::Forward,
+            },
             Kind::HorizontalSpeed | Kind::VerticalSpeed => AnimationCondition::ControllerSpeed {
                 speed: if kind == Kind::HorizontalSpeed {
                     AnimationControllerSpeed::Horizontal
@@ -342,6 +354,23 @@ impl ConditionOptions<'_> {
                 ui.weak(
                     "Matches jumps and falls while ignoring brief contact loss during autostep.",
                 );
+            }
+            AnimationCondition::ControllerDirection { direction } => {
+                property_row(ui, "Direction", |ui, label| {
+                    egui::ComboBox::from_id_salt("direction")
+                        .truncate()
+                        .selected_text(direction.label())
+                        .show_ui(ui, |ui| {
+                            for choice in AnimationDirection::ALL {
+                                ui.selectable_value(direction, choice, choice.label());
+                            }
+                        })
+                        .response
+                        .labelled_by(label)
+                        .on_hover_text(
+                            "Actual travel relative to the actor's facing. Direction changes between loops keep the stride phase.",
+                        );
+                });
             }
             AnimationCondition::ControllerGrounded { .. } | AnimationCondition::Finished => {}
         }

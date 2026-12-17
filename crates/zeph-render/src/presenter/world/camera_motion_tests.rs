@@ -435,7 +435,7 @@ fn check_interpolated_crossing(mut value: Value) -> Result<()> {
     let project = Project::read_manifest(serde_json::to_vec(&value)?.as_slice())?;
     let scene = &project.scenes[0];
     let view = scene.cameras.find("follow").unwrap();
-    let mut parts = super::build(scene, &project, None, true)?;
+    let mut parts = super::build(scene, &project, None, Some(&mut Default::default()))?;
     let runtime = parts.runtime.as_mut().unwrap();
     let authored = parts.authored.as_ref().unwrap();
     let wall = authored

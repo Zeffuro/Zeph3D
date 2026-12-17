@@ -1,27 +1,28 @@
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::Deserialize;
 
-use super::{LOG_TAIL, MAX_BUILD_LOG, SourceSnapshot};
-
-const MAX_LOCATIONS: usize = 32;
+use super::{LOG_TAIL, MAX_BUILD_LOG, SourceSnapshot, TARGET};
 
 #[derive(Clone)]
 pub(in crate::editor) struct Diagnostic {
+    pub is_warning: bool,
     pub relative: PathBuf,
     pub source_hash: blake3::Hash,
     pub byte: usize,
     pub label: String,
-    pub message: String,
+    pub message: Arc<str>,
 }
 
 #[derive(Default)]
 pub(super) struct Messages {
     pub log: String,
     pub diagnostics: Vec<Diagnostic>,
+    first_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -37,9 +38,44 @@ enum CargoMessage {
 #[derive(Deserialize)]
 struct CompilerMessage {
     message: String,
+    code: Option<ErrorCode>,
     level: String,
     rendered: Option<String>,
     spans: Vec<Span>,
+}
+
+#[derive(Deserialize)]
+struct ErrorCode {
+    code: String,
+}
+
+impl CompilerMessage {
+    fn summary(&self, location: Option<&Diagnostic>) -> Option<String> {
+        let text = self.message.trim().lines().next()?;
+        let code = self.code.as_ref().map(|c| c.code.as_str());
+        let mut summary = match code {
+            Some(code) => format!("{code}: {text}"),
+            None => text.to_owned(),
+        };
+        if code == Some("E0463")
+            && matches!(
+                text,
+                "can't find crate for `core`" | "can't find crate for `std`"
+            )
+        {
+            summary.push_str(&format!(
+                ". Check that the Rust target {TARGET} is installed."
+            ));
+        }
+        if summary.len() > 240 {
+            summary.truncate(summary.floor_char_boundary(240));
+            summary.push('…');
+        }
+        if let Some(location) = location {
+            summary.push_str(&format!(" ({})", location.label));
+        }
+        Some(summary)
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,6 +88,12 @@ struct Span {
 }
 
 impl Messages {
+    pub fn failure_summary(&self) -> &str {
+        self.first_error
+            .as_deref()
+            .unwrap_or("Cargo failed. See Build Output for details.")
+    }
+
     pub fn append_compiler_output(
         &mut self,
         stream: impl Read,
@@ -60,6 +102,7 @@ impl Messages {
         let mut bytes = Vec::new();
         stream.take(MAX_BUILD_LOG + 1).read_to_end(&mut bytes)?;
         let mut rendered = String::new();
+        let mut warnings = Vec::new();
         for row in bytes.split(|&byte| byte == b'\n') {
             let Ok(CargoMessage::CompilerMessage { message }) = serde_json::from_slice(row) else {
                 continue;
@@ -67,20 +110,27 @@ impl Messages {
             if let Some(text) = &message.rendered {
                 rendered.push_str(text);
             }
-            if let Some(sources) = sources
-                && matches!(message.level.as_str(), "error" | "warning")
-                && self.diagnostics.len() < MAX_LOCATIONS
-            {
-                let remaining = MAX_LOCATIONS - self.diagnostics.len();
-                self.diagnostics.extend(
+            let locations = match message.level.as_str() {
+                "error" => &mut self.diagnostics,
+                "warning" => &mut warnings,
+                _ => continue,
+            };
+            let start = locations.len();
+            if let Some(sources) = sources {
+                let text = Arc::from(message.message.as_str());
+                let is_warning = message.level == "warning";
+                locations.extend(
                     message
                         .spans
                         .iter()
-                        .filter_map(|span| span.location(sources, &message.message))
-                        .take(remaining),
+                        .filter_map(|span| span.location(sources, Arc::clone(&text), is_warning)),
                 );
             }
+            if message.level == "error" && self.first_error.is_none() {
+                self.first_error = message.summary(locations.get(start));
+            }
         }
+        self.diagnostics.extend(warnings);
         let start = rendered.ceil_char_boundary(rendered.len().saturating_sub(LOG_TAIL as usize));
         if start > 0 {
             self.log.push_str("[Earlier compiler output omitted]\n");
@@ -91,7 +141,12 @@ impl Messages {
 }
 
 impl Span {
-    fn location(&self, sources: &SourceSnapshot, message: &str) -> Option<Diagnostic> {
+    fn location(
+        &self,
+        sources: &SourceSnapshot,
+        message: Arc<str>,
+        is_warning: bool,
+    ) -> Option<Diagnostic> {
         if !self.is_primary || self.line_start == 0 || self.column_start == 0 {
             return None;
         }
@@ -106,6 +161,7 @@ impl Span {
                 .1
         };
         Some(Diagnostic {
+            is_warning,
             relative: relative.into(),
             source_hash,
             byte: self.byte_start,
@@ -113,7 +169,7 @@ impl Span {
                 "{}:{}:{}",
                 self.file_name, self.line_start, self.column_start
             ),
-            message: message.into(),
+            message,
         })
     }
 }

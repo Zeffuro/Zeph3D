@@ -15,6 +15,7 @@ mod native_properties;
 pub use native_properties::NativeScriptFields;
 #[cfg(feature = "wasm")]
 mod entity_wasm;
+mod extraction;
 mod gameplay;
 pub mod physics;
 mod plugin_motion;
@@ -35,7 +36,7 @@ mod visual_changes;
 mod visual_pointer_events;
 mod visual_transform;
 mod world_selectables;
-pub use visual_transform::VisualTransform;
+pub use visual_transform::{VisualSlot, VisualTransform};
 pub use world_selectables::WorldSelectable;
 
 #[cfg(feature = "luau")]
@@ -108,6 +109,7 @@ impl Spin {
 }
 
 pub struct Pose {
+    node_index: usize,
     previous: LocalTransform,
     current: LocalTransform,
     offset: Quat,
@@ -203,10 +205,16 @@ impl Node {
 struct Extraction {
     nodes: Vec<Node>,
     indices: HashMap<EntityId, usize>,
-    local_samples: Vec<Option<Mat4>>,
+    local_samples: Vec<Option<extraction::LocalSample>>,
+    root_keys: Vec<Option<[u32; 7]>>,
+    root_order_mismatch: bool,
+    sample_epoch: u32,
+    basis_cooldown: u8,
+    stationary: bool,
     visible_nodes: usize,
     render_world: RenderWorld,
     current_pose: bool,
+    dirty: bool,
     sampled_alpha: Option<f32>,
     visual_changes: visual_changes::VisualChanges,
     #[cfg(any(feature = "luau", feature = "wasm"))]
@@ -246,6 +254,7 @@ impl Extraction {
             .indices
             .get(&entity)
             .context("visibility entity is outside this scene")?;
+        self.dirty |= self.nodes[index].visible != visible;
         self.nodes[index].visible = visible;
         Ok(())
     }
@@ -263,6 +272,7 @@ pub struct Runtime {
     #[cfg(any(feature = "luau", feature = "wasm"))]
     spawned_script_names: prefab_spawn::ScriptNames,
     world: World,
+    sampled_structure: u64,
     resources: Resources,
     schedule: Schedule,
     fixed_position_observers: Vec<pose_tracking::FixedPositionObserver>,
@@ -286,12 +296,13 @@ impl Default for Runtime {
             Phase::Extract,
             "extract world",
             Access::new().read::<Pose>().write_resource::<Extraction>(),
-            extract,
+            extraction::extract,
         );
         let mut resources = Resources::new();
         resources.insert(Extraction::default());
         Self {
             world: World::new(),
+            sampled_structure: 0,
             #[cfg(any(feature = "luau", feature = "wasm"))]
             property_topology: Default::default(),
             #[cfg(any(feature = "luau", feature = "wasm"))]
@@ -382,6 +393,7 @@ impl Runtime {
             local.rotation = (offset * spin.rotation(0)).normalize();
         }
         let pose = Pose {
+            node_index: extraction.nodes.len(),
             previous: local,
             current: local,
             offset,
@@ -422,6 +434,7 @@ impl Runtime {
 
     pub fn publish_translation(&mut self, entity: EntityId, translation: Vec3) -> Result<()> {
         ensure!(translation.is_finite(), "invalid external translation");
+        self.invalidate_poses();
         let mut pose = self.world.get_mut::<Pose>(entity)?;
         pose.current.translation = translation;
         pose.previous.translation = translation;
@@ -438,6 +451,7 @@ impl Runtime {
             translation.is_finite() && rotation.is_finite() && rotation.is_normalized(),
             "invalid external rigid pose"
         );
+        self.invalidate_poses();
         let mut pose = self.world.get_mut::<Pose>(entity)?;
         pose.current.translation = translation;
         pose.current.rotation = rotation;
@@ -462,10 +476,29 @@ impl Runtime {
         #[cfg(any(feature = "luau", feature = "wasm"))]
         self.refresh_property_hierarchy();
         self.clear_frame_contacts();
-        self.resources
-            .get_mut::<Extraction>()
-            .expect("extraction resource")
-            .current_pose = current_pose;
+        {
+            let only_spin =
+                self.schedule.system_count(Phase::FixedUpdate) == 1 && !self.has_prefab_spawning();
+            let mut extraction = self
+                .resources
+                .get_mut::<Extraction>()
+                .expect("extraction resource");
+            if self.sampled_structure != self.world.structure_revision() {
+                extraction.dirty = true;
+                extraction.root_order_mismatch = false;
+            }
+            // Spin is the only built-in fixed system. Any other system may publish poses.
+            if !only_spin {
+                extraction.stationary = false;
+            } else if extraction.dirty || extraction.sampled_alpha.is_none() {
+                extraction.stationary = self.world.query::<Spin>().iter().next().is_none()
+                    && self.world.query::<Pose>().iter().all(|(_, pose)| {
+                        pose.previous.same_bits(pose.current)
+                            && pose.current.rotation.is_normalized()
+                    });
+            }
+            extraction.current_pose = current_pose;
+        }
         #[cfg(any(feature = "luau", feature = "wasm"))]
         let result = if self.prefab_spawn_enabled {
             let topology = &mut self.property_topology;
@@ -479,11 +512,16 @@ impl Runtime {
                 #[cfg(feature = "wasm")]
                 wasm: &mut self.entity_wasm,
             };
+            let mut first_step = true;
             self.schedule.advance_with_fixed_commit(
                 elapsed,
                 &mut self.world,
                 &mut self.resources,
                 |world, resources, time| {
+                    if first_step {
+                        owners.names.clear_retired_faults();
+                        first_step = false;
+                    }
                     let (events, result) =
                         prefab_spawn::commit(world, resources, &mut owners, time.tick);
                     if let Some(events) = events {
@@ -508,7 +546,9 @@ impl Runtime {
         #[cfg(not(any(feature = "luau", feature = "wasm")))]
         let result = self.advance_without_prefabs(elapsed);
         self.fixed_started |= result.as_ref().map_or(true, |timing| timing.time.tick > 0);
-        Ok(result?)
+        let timing = result?;
+        self.sampled_structure = self.world.structure_revision();
+        Ok(timing)
     }
 
     fn advance_without_prefabs(
@@ -540,27 +580,6 @@ impl Runtime {
             .get::<Extraction>()
             .expect("extraction resource");
         read(&extraction.render_world)
-    }
-
-    pub fn extracted_transform(&self, entity: EntityId) -> Option<Mat4> {
-        let extraction = self
-            .resources
-            .get::<Extraction>()
-            .expect("extraction resource");
-        let node = &extraction.nodes[*extraction.indices.get(&entity)?];
-        node.extracted_visible.then_some(node.global)
-    }
-
-    pub fn extracted_visual_position(&self, entity: EntityId) -> Option<Vec3> {
-        self.extracted_visual_transform(entity)
-            .map(|transform| transform.w_axis.truncate())
-    }
-
-    pub fn extracted_visual_transform(&self, entity: EntityId) -> Option<Mat4> {
-        let extraction = self.resources.get::<Extraction>()?;
-        let node = &extraction.nodes[*extraction.indices.get(&entity)?];
-        (node.extracted_visible && node.visual.is_some())
-            .then(|| node.visual_transform(node.global))
     }
 
     pub fn extracted_local_transform(&self, entity: EntityId) -> Option<Mat4> {
@@ -623,86 +642,6 @@ fn animate(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
         })
 }
 
-fn extract(context: &mut SystemContext<'_>) -> Result<(), SystemError> {
-    let time = context.time();
-    let mut resource = context.resources.get_mut::<Extraction>()?;
-    let Extraction {
-        nodes,
-        indices,
-        local_samples,
-        visible_nodes,
-        render_world,
-        current_pose,
-        sampled_alpha,
-        visual_changes,
-        ..
-    } = &mut *resource;
-    let alpha = if *current_pose {
-        1.0
-    } else {
-        time.interpolation_alpha as f32
-    };
-    *sampled_alpha = Some(alpha);
-    render_world.instances.clear();
-    render_world.tick = time.tick;
-    render_world.sample_seconds = if time.tick == 0 {
-        0.0
-    } else {
-        (time.tick.saturating_sub(1) as f64 + f64::from(alpha)) / f64::from(FIXED_HZ)
-    };
-    local_samples.clear();
-    // Keep individual reads for tiny or mostly hidden scenes.
-    if *visible_nodes >= nodes.len().div_ceil(2).max(8) {
-        local_samples.resize(nodes.len(), None);
-        for (entity, pose) in context.components.query::<Pose>()?.iter() {
-            if let Some(&index) = indices.get(&entity)
-                && nodes
-                    .get(index)
-                    .is_some_and(|node| node.entity == entity && node.extracted_visible)
-            {
-                local_samples[index] = Some(pose.previous.interpolated_matrix(pose.current, alpha));
-            }
-        }
-    }
-    *visible_nodes = 0;
-    for index in 0..nodes.len() {
-        let (parent_global, parent_visible) = nodes[index]
-            .parent
-            .map_or((Mat4::IDENTITY, true), |parent| {
-                (nodes[parent].global, nodes[parent].extracted_visible)
-            });
-        let node = &mut nodes[index];
-        node.extracted_visible = node.visible && parent_visible;
-        if !node.extracted_visible {
-            if let Some(slot) = node.tracked_visual {
-                visual_changes.sample(slot, node.entity, None);
-            }
-            continue;
-        }
-        *visible_nodes += 1;
-        let local = match local_samples.get(index).copied().flatten() {
-            Some(local) => local,
-            None => {
-                let pose = context.components.get::<Pose>(node.entity)?;
-                pose.previous.interpolated_matrix(pose.current, alpha)
-            }
-        };
-        node.global = parent_global * local;
-        if let Some(visual) = node.visual {
-            let transform = node.visual_transform(node.global);
-            if let Some(slot) = node.tracked_visual {
-                visual_changes.sample(slot, node.entity, Some(transform));
-            }
-            render_world.instances.push(DrawInstance {
-                entity: node.entity,
-                transform,
-                visual,
-            });
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -713,7 +652,7 @@ mod tests {
     use super::*;
 
     thread_local! {
-        static ALLOCATIONS: Cell<Option<u32>> = const { Cell::new(None) };
+        pub(super) static ALLOCATIONS: Cell<Option<u32>> = const { Cell::new(None) };
     }
 
     struct AllocationTracker;

@@ -5,9 +5,16 @@ use crate::editor::theme;
 fn scene_controls_wrap_without_widening_the_image_past_the_dock() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut editor = Editor::from_session(EditSession::read_manifest(MANIFEST)?, root.path(), None);
-    for (moving, reduced) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (moving, reduced, diagnostic) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         editor.set_workspace_preview_options(reduced, false, true)?;
         editor.set_move_tool(moving, false)?;
+        editor.lighting_preview = diagnostic.then_some(zeph_render::LightingView::AmbientOcclusion);
         for width in [
             791.0, 640.0, 680.0, 720.0, 760.0, 780.0, 800.0, 840.0, 960.0,
         ] {
@@ -35,7 +42,10 @@ fn scene_controls_wrap_without_widening_the_image_past_the_dock() -> Result<()> 
             } else {
                 "AA Off"
             };
-            let mut labels = vec!["Add terrain", quality, "Preview", "Play"];
+            let mut labels = vec!["Views", "Add terrain", quality, "Preview", "Play"];
+            if diagnostic {
+                labels.push("Ambient occlusion ×");
+            }
             if moving {
                 labels.extend(["Active pivot", "Snap off"]);
             }

@@ -6,7 +6,9 @@ use zeph_rhi::{
 };
 
 mod bloom;
+mod compact_ao;
 mod composition;
+mod directional_shadow;
 mod encode;
 mod environment;
 mod indexed;
@@ -17,6 +19,7 @@ mod materials;
 mod pipeline;
 mod radiance;
 mod ray_shadows;
+mod screen_ao;
 mod screen_edges;
 mod surface;
 mod terrain;
@@ -72,21 +75,25 @@ pub(super) struct Lighting {
     shadow_map: wgpu::TextureView,
     shadow: wgpu::RenderPipeline,
     shadow_atlas: Option<ShadowAtlas>,
+    directional_shadow: std::cell::RefCell<directional_shadow::Cache>,
     local_shadows: Option<LocalShadows>,
+    screen_scale: Option<u32>,
     ray_shadows: Option<RayShadows>,
-    shade: wgpu::RenderPipeline,
+    samples: u32,
+    flat_shades: radiance::FlatShades<wgpu::RenderPipeline>,
     terrain_shade: [[Option<wgpu::RenderPipeline>; 3]; 2],
-    radiance_shade: [Option<wgpu::RenderPipeline>; 3],
     sky: [Option<wgpu::RenderPipeline>; 2],
     resolve: wgpu::RenderPipeline,
     geometry: wgpu::ShaderModule,
     tonemap: wgpu::ShaderModule,
     bloom: Option<Bloom>,
-    surface: Option<Surface>,
+    surface: Option<Box<Surface>>,
+    ao_inverse: Option<[[f32; 4]; 4]>,
     screen_edges: Option<wgpu::RenderPipeline>,
     screen_edges_only_surface: bool,
     materials: MaterialPipelines,
     indexed: IndexedLighting,
+    alternate_ao: Option<Box<IndexedLighting>>,
     indexed_motion: Option<IndexedMotion>,
     world_guides: Option<wgpu::RenderPipeline>,
     world_sprites: WorldSprites,
@@ -106,6 +113,7 @@ struct Targets {
 }
 
 struct ShadowAtlas {
+    clear: wgpu::RenderPipeline,
     view: wgpu::TextureView,
     far: wgpu::RenderPipeline,
     shade_group: wgpu::BindGroup,
@@ -113,6 +121,7 @@ struct ShadowAtlas {
 
 impl Lighting {
     pub(super) fn new(
+        adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         extent: Extent,
@@ -221,9 +230,11 @@ impl Lighting {
                 ],
             );
             let targets = Targets::new(device, extent, &shadow_map, &resolve_layout);
+            let screen_scale = screen_ao::scale(adapter, device);
             let geometry = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Lighting geometry shader"),
                 source: wgpu::ShaderSource::Wgsl(lighting_source(
+                    screen_scale,
                     ray_shadows.is_some(),
                     material_decals.is_some(),
                 )),
@@ -240,15 +251,6 @@ impl Lighting {
                 None,
                 true,
                 1,
-            );
-            let shade = pipeline(
-                device,
-                &geometry,
-                &[Some(&scene_layout), Some(&shade_layout)],
-                ("vs_lit", &VERTEX_BUFFERS),
-                Some(("fs_lit", HDR_FORMAT)),
-                true,
-                samples,
             );
             let resolve = pipeline(
                 device,
@@ -276,21 +278,25 @@ impl Lighting {
                 shadow_map,
                 shadow,
                 shadow_atlas: None,
+                directional_shadow: Default::default(),
                 local_shadows: None,
+                screen_scale,
                 ray_shadows,
-                shade,
+                samples,
+                flat_shades: Default::default(),
                 terrain_shade: Default::default(),
-                radiance_shade: [None, None, None],
                 sky: [None, None],
                 resolve,
                 geometry,
                 tonemap,
                 bloom: None,
                 surface: None,
+                ao_inverse: None,
                 screen_edges: None,
                 screen_edges_only_surface: false,
                 materials: MaterialPipelines::default(),
                 indexed: IndexedLighting::default(),
+                alternate_ao: None,
                 indexed_motion: None,
                 world_guides: None,
                 world_sprites: WorldSprites::default(),
@@ -354,14 +360,19 @@ impl Lighting {
 
     pub(super) fn prepare_shadow_atlas(&mut self, device: &wgpu::Device) -> Result<()> {
         if self.shadow_atlas.is_none() {
+            let side = zeph_rhi::cascade_tile_size();
+            anyhow::ensure!(
+                2 * side <= device.limits().max_texture_dimension_2d,
+                "directional atlas exceeds adapter limit, use ZEPH_CASCADE_SIZE=1024"
+            );
             let (atlas, resolve_group) =
                 gpu_errors(device, "creating wgpu directional shadow atlas", || {
                     let view = attachment(
                         device,
                         "Directional shadow atlas",
                         Extent {
-                            width: 2 * SHADOW_SIZE,
-                            height: SHADOW_SIZE,
+                            width: 2 * side,
+                            height: side,
                         },
                         DEPTH_FORMAT,
                         1,
@@ -389,6 +400,7 @@ impl Lighting {
                         resolve_textures(device, &self.resolve_layout, &self.targets.hdr, &view);
                     (
                         ShadowAtlas {
+                            clear: directional_shadow::tile_clear(device),
                             view,
                             far,
                             shade_group,
@@ -405,9 +417,15 @@ impl Lighting {
     pub(super) fn write(
         &self,
         queue: &wgpu::Queue,
-        lighting: LightingFrame<'_>,
+        mut lighting: LightingFrame<'_>,
         flat_vertices: bool,
     ) {
+        if let Some(inverse) = self.ao_inverse {
+            lighting.uniforms.sky_matrix = inverse;
+        }
+        lighting
+            .uniforms
+            .cull_lights_for_upload(self.targets.extent);
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&lighting.uniforms));
         if flat_vertices {
             queue.write_buffer(&self.vertices, 0, bytemuck::cast_slice(lighting.vertices));
@@ -446,34 +464,29 @@ impl Lighting {
     pub(super) fn prepare_surface(
         &mut self,
         device: &wgpu::Device,
-        samples: u32,
         opaque_depth: bool,
     ) -> Result<()> {
         let extent = self.targets.extent;
         let sampled_depth = self.ray_shadows.is_some() || opaque_depth;
         if self.surface.is_none() {
             self.surface = Some(gpu_errors(device, "creating wgpu AO resources", || {
-                Surface::new(
+                Box::new(Surface::new(
                     device,
                     extent,
-                    samples,
-                    &self.geometry,
+                    (&self.geometry, &self.uniforms),
                     &self.scene_layout,
-                    &self.shade_layout,
-                    sampled_depth,
-                )
+                    (sampled_depth, self.ao_inverse.is_some(), self.screen_scale),
+                ))
             })?);
         }
         let surface = self.surface.as_mut().unwrap();
-        if opaque_depth {
-            surface.prepare_opaque_shade(
-                device,
-                &self.geometry,
-                &self.scene_layout,
-                &self.shade_layout,
-            )?;
-        }
-        surface.prepare_targets(device, extent, sampled_depth, opaque_depth)
+        surface.prepare_targets(
+            device,
+            extent,
+            sampled_depth,
+            opaque_depth,
+            self.ao_inverse.is_some(),
+        )
     }
 
     pub(super) fn uses_opaque_ao_depth(&self) -> bool {
@@ -498,7 +511,7 @@ impl Lighting {
     ) -> Result<()> {
         let surface = lighting
             .uses_ao()
-            .then(|| self.surface.as_ref().expect("AO resources were prepared"));
+            .then(|| self.surface.as_deref().expect("AO resources were prepared"));
         let ao = surface.map_or(AoShade::Off, Surface::shade_mode);
         self.materials.prepare(
             device,

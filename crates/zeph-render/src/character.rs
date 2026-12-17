@@ -36,6 +36,7 @@ use crate::{
 mod cameras;
 mod checkpoint_shot;
 mod collision;
+mod facing;
 mod foot_placement;
 mod foot_placement_binding;
 mod locomotion;
@@ -50,6 +51,7 @@ mod triggers;
 pub use cameras::FirstPersonCameraSettings;
 use checkpoint_shot::CheckpointShot;
 pub use collision::CharacterCollisionSettings;
+pub use facing::CharacterFacing;
 pub(crate) use foot_placement::FootPlacementPose;
 pub use foot_placement::{
     FootContactSnapshot, FootEdgeSnapshot, FootPlacementJoint, FootPlacementSettings,
@@ -83,13 +85,6 @@ pub enum MovementBasis {
     World,
     ActorHeading,
     CameraYaw,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CharacterFacing {
-    Fixed,
-    Movement,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -131,6 +126,11 @@ pub struct CharacterSettings {
     pub movement_basis: Option<MovementBasis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facing: Option<CharacterFacing>,
+    #[serde(
+        default = "facing::default_speed",
+        skip_serializing_if = "facing::is_default_speed"
+    )]
+    pub turn_speed_degrees_per_second: f32,
     #[serde(default)]
     pub interaction: InteractionConfig,
     #[serde(default)]
@@ -198,14 +198,6 @@ impl CharacterSettings {
         })
     }
 
-    pub fn resolved_facing(&self) -> CharacterFacing {
-        self.facing.unwrap_or(if self.locomotion.is_some() {
-            CharacterFacing::Movement
-        } else {
-            CharacterFacing::Fixed
-        })
-    }
-
     fn extracts_root_yaw(&self) -> bool {
         self.root_motion
             .as_ref()
@@ -244,16 +236,7 @@ impl CharacterSettings {
         }
         self.foot_placement_asset(scene)?;
         let actor = root(scene, &self.actor)?;
-        if self.extracts_root_yaw() || self.resolved_movement_basis() == MovementBasis::ActorHeading
-        {
-            ensure!(
-                (actor.transform.local().rotation * Vec3::NEG_Z)
-                    .with_y(0.0)
-                    .length_squared()
-                    > 1e-8,
-                "root yaw and actor-relative movement require a horizontal actor heading"
-            );
-        }
+        self.validate_facing(actor)?;
         ensure!(
             self.feet_offset.is_finite(),
             "character feet offset must be finite"
@@ -392,13 +375,16 @@ pub(super) struct CharacterScene {
     camera: CameraRig,
     camera_mask: u32,
     movement_basis: MovementBasis,
-    movement_facing: bool,
+    facing_mode: CharacterFacing,
+    turn_radians_per_tick: f32,
     interaction: Interaction,
     respawn: Respawn,
     original_spawn: Vec3,
     authored_rotation: Quat,
     facing: Vec3,
     orbit: Vec2,
+    previous_feet: Vec3,
+    live_fraction: Option<f32>,
     zoom: f32,
     tick: u64,
     last_interaction: Option<usize>,
@@ -485,9 +471,21 @@ impl CharacterScene {
         &self,
     ) -> crate::animation_machine::AnimationControllerSample {
         let state = self.motor.state();
+        let heading = if self.facing_mode == CharacterFacing::Fixed
+            && self.shot_yaw_offset.is_none()
+            && !self
+                .root_motion
+                .as_ref()
+                .is_some_and(|root| root.extract_yaw)
+        {
+            heading_direction(self.authored_rotation)
+        } else {
+            self.facing
+        };
         crate::animation_machine::AnimationControllerSample::Spatial {
             grounded: state.grounded,
             auto_stepping: state.auto_stepping,
+            direction: crate::AnimationDirection::from_motion(state.locomotion_delta, heading),
             horizontal_speed: state.locomotion_delta.length() / self.world.fixed_dt(),
             vertical_speed: self.motor.vertical_speed(),
         }
@@ -534,7 +532,7 @@ impl CharacterScene {
     pub(crate) fn avatar_sample(&self) -> Option<(f32, f32)> {
         let root = self.root_motion.as_ref()?;
         let phase = root.snapshot().phase_seconds as f32;
-        let yaw = if root.extract_yaw {
+        let yaw = if root.extract_yaw || self.facing_mode.uses_actor_heading() {
             0.0
         } else {
             self.heading_angle()
@@ -711,7 +709,7 @@ impl CharacterScene {
             })
             .transpose()?
             .flatten();
-        let movement_facing = settings.resolved_facing() == CharacterFacing::Movement;
+        let facing_mode = settings.resolved_facing();
         Ok(Self {
             world,
             rigid_bodies,
@@ -729,18 +727,20 @@ impl CharacterScene {
             camera,
             camera_mask: collision.camera,
             movement_basis: settings.resolved_movement_basis(),
-            movement_facing,
+            facing_mode,
+            turn_radians_per_tick: settings.turn_speed_degrees_per_second.to_radians() * dt,
             interaction: Interaction::new(settings.interaction)?,
             respawn: Respawn::new(settings.respawn, state.feet)?,
             original_spawn: state.feet,
             authored_rotation,
-            facing: if movement_facing || root_motion.as_ref().is_some_and(|root| root.extract_yaw)
-            {
+            facing: if facing_mode != CharacterFacing::Fixed || settings.extracts_root_yaw() {
                 heading_direction(authored_rotation)
             } else {
                 Vec3::NEG_Z
             },
             orbit: Vec2::ZERO,
+            previous_feet: state.feet,
+            live_fraction: None,
             zoom: 0.0,
             tick: 0,
             last_interaction: None,
@@ -776,6 +776,7 @@ impl CharacterScene {
 
     pub(super) fn uses_camera_yaw(&self) -> bool {
         self.movement_basis == MovementBasis::CameraYaw
+            || self.facing_mode == CharacterFacing::CameraYaw
     }
 
     pub fn position(&self) -> Vec3 {
@@ -895,10 +896,6 @@ impl CharacterScene {
         let world_movement = heading.map_or(movement, |forward| {
             Vec3::new(-forward.z, 0.0, forward.x) * movement.x - forward * movement.z
         });
-        let steering = world_movement.try_normalize();
-        if !extract_yaw && let Some(facing) = steering {
-            self.facing = facing;
-        }
         let jump = active
             && match self.jump_source {
                 CharacterJumpSource::Input => actions.pressed(Action::Jump),
@@ -913,6 +910,7 @@ impl CharacterScene {
             let heading = heading.map(|forward| Vec2::new(forward.x, forward.z));
             root.request(input, heading)
         });
+        let previous_feet = self.position();
         let mut state = if let Some(step) = &root_step {
             self.motor
                 .step_root_motion(&self.world, step.displacement(), jump)?
@@ -933,13 +931,11 @@ impl CharacterScene {
             let rotation = Quat::from_rotation_y(yaw + offset) * self.authored_rotation;
             self.facing = heading_direction(rotation);
             Some(rotation)
+        } else if active {
+            self.steer(world_movement, camera_heading)
         } else {
             None
         };
-        if !extract_yaw && self.movement_facing && steering.is_some() {
-            let yaw = self.heading_angle() - facing_yaw(heading_direction(self.authored_rotation));
-            rotation = Some(Quat::from_rotation_y(yaw) * self.authored_rotation);
-        }
         let target = self.interact(
             active && actions.pressed(Action::Interact),
             state.feet,
@@ -977,12 +973,18 @@ impl CharacterScene {
                 camera_cast(&self.world, cast, self.camera_mask)
             })?;
             self.respawns = self.respawns.saturating_add(1);
-            if extract_yaw || turned || self.movement_facing {
+            if extract_yaw || turned || self.facing_mode != CharacterFacing::Fixed {
                 self.facing = heading_direction(self.authored_rotation);
                 rotation = Some(self.authored_rotation);
             }
         }
         let locks_camera = self.locks_camera_at(tick);
+        self.live_fraction = None;
+        self.previous_feet = if respawn.is_some() || locks_camera || shot_active {
+            state.feet
+        } else {
+            previous_feet
+        };
         if locks_camera {
             self.orbit = Vec2::ZERO;
             self.zoom = 0.0;
@@ -993,9 +995,10 @@ impl CharacterScene {
             actions.camera()
         };
         if yaw != 0.0 || pitch != 0.0 {
+            // Match pointer orbit signs for positive right/down action axes.
             self.orbit(
-                yaw * 120.0_f32.to_radians() * dt,
-                pitch * 90.0_f32.to_radians() * dt,
+                -yaw * 120.0_f32.to_radians() * dt,
+                -pitch * 90.0_f32.to_radians() * dt,
             );
         }
         if zoom != 0.0 {
@@ -1012,6 +1015,16 @@ impl CharacterScene {
             .step(state.feet, std::mem::take(&mut self.orbit), dt, |cast| {
                 camera_cast(&self.world, cast, self.camera_mask)
             })?;
+        if self.facing_mode == CharacterFacing::CameraYaw
+            && camera_heading.is_none()
+            && !extract_yaw
+            && active
+            && respawn.is_none()
+            && target.is_none()
+        {
+            self.facing = self.camera.facing();
+            rotation = Some(self.facing_rotation());
+        }
         let actor_position = state.feet - Vec3::Y * self.feet_offset;
         if let Some(rotation) = rotation {
             runtime.publish_rigid_pose(self.actor, actor_position, rotation)?;
@@ -1019,7 +1032,7 @@ impl CharacterScene {
             runtime.publish_translation(self.actor, actor_position)?;
         }
         if restart {
-            if !extract_yaw && !self.movement_facing {
+            if !extract_yaw && self.facing_mode == CharacterFacing::Fixed {
                 self.facing = Vec3::NEG_Z;
             }
             self.respawn.set_checkpoint(self.original_spawn)?;

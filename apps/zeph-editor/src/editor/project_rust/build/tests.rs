@@ -1,5 +1,7 @@
 use super::*;
 
+mod restart;
+
 #[test]
 fn rust_property_snapshot_rejects_source_changes_before_publish() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -231,12 +233,89 @@ fn project_rust_compiler_locations_only_link_registered_source_spans() -> Result
     assert_eq!(diagnostic.relative, Path::new("piece.rs"));
     assert_eq!(diagnostic.label, "src/piece.rs:2:23");
     assert_eq!(diagnostic.byte, source.find("MISSING").unwrap());
+    assert_eq!(
+        messages.failure_summary(),
+        "cannot find value `MISSING` (src/piece.rs:2:23)"
+    );
     assert_eq!(diagnostic.source_hash, blake3::hash(source.as_bytes()));
     assert!(messages.log.contains("error: cannot find value `MISSING`"));
     let mut stale = Messages::default();
     stale.append_compiler_output(rows.as_bytes(), None)?;
     assert!(stale.diagnostics.is_empty());
+    assert_eq!(stale.failure_summary(), "cannot find value `MISSING`");
     assert_eq!(stale.log, messages.log);
+    Ok(())
+}
+
+#[test]
+fn compiler_summary_keeps_the_first_error_ahead_of_warning_locations() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    scaffold(temp.path(), &ModuleName::parse("motion")?)?;
+    let snapshot = SourceSnapshot::read(temp.path(), &AssetId::parse("plugin/motion")?)?;
+    let row = |level: &str, text: &str, line: usize| {
+        serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": level, "message": text, "rendered": format!("{text}\n"),
+                "code": {"code": "E0425"},
+                "spans": [{"file_name": "src/lib.rs", "is_primary": true,
+                           "line_start": line, "column_start": 3, "byte_start": 2}]
+            }
+        })
+        .to_string()
+            + "\n"
+    };
+    let mut output = row("warning", "unused value", 4).repeat(40);
+    output += &row("error", "unknown value\nadditional detail", 7);
+    output += &row("error", "another error", 9);
+    let mut messages = Messages::default();
+    messages.append_compiler_output(output.as_bytes(), Some(&snapshot))?;
+    assert_eq!(
+        messages.failure_summary(),
+        "E0425: unknown value (src/lib.rs:7:3)"
+    );
+    assert_eq!(messages.diagnostics.len(), 42);
+    assert!(messages.diagnostics[..2].iter().all(|d| !d.is_warning));
+    assert!(messages.diagnostics[2..].iter().all(|d| d.is_warning));
+    assert_eq!(messages.diagnostics[0].label, "src/lib.rs:7:3");
+    assert_eq!(messages.diagnostics[1].label, "src/lib.rs:9:3");
+    assert_eq!(messages.diagnostics[2].message.as_ref(), "unused value");
+    assert_eq!(messages.diagnostics[41].message.as_ref(), "unused value");
+    assert!(messages.log.contains("additional detail\nanother error"));
+    Ok(())
+}
+
+#[test]
+fn compiler_summary_distinguishes_toolchain_errors_and_unlocated_failures() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    for path in [None, Some(temp.path().as_os_str())] {
+        let error = cargo_executable(temp.path(), path).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Cargo is unavailable. Install Rust and add Cargo to PATH."
+        );
+    }
+    let summary = |level: &str, text: &str| -> Result<String> {
+        let row = serde_json::json!({
+            "reason": "compiler-message",
+            "message": {"level": level, "message": text, "code": {"code":"E0463"}, "spans":[]}
+        });
+        let mut messages = Messages::default();
+        messages.append_compiler_output(row.to_string().as_bytes(), None)?;
+        assert!(messages.diagnostics.is_empty());
+        Ok(messages.failure_summary().to_owned())
+    };
+    assert_eq!(
+        summary("warning", "unused")?,
+        "Cargo failed. See Build Output for details."
+    );
+    assert!(summary("error", "can't find crate for `core`")?.contains(TARGET));
+    assert_eq!(
+        summary("error", "can't find crate for `other`")?,
+        "E0463: can't find crate for `other`"
+    );
+    let long = summary("error", &"€".repeat(1024))?;
+    assert!(long.len() <= 243 && long.ends_with('…'));
     Ok(())
 }
 

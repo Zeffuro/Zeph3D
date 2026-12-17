@@ -2,7 +2,7 @@ use std::{ffi::OsString, num::NonZeroU32, path::PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use zeph_render::{
-    LightingEnvironment, LightingOverrides, LightingView, Project, SceneRenderer,
+    LightingEnvironment, LightingOverrides, LightingView, Project, RigidBatching, SceneRenderer,
     project_manifest_path,
     settings::{
         FrameGeneration, FrameLimit, GraphicsPreset, RenderScale, Resolution, ResolvedSettings,
@@ -64,6 +64,7 @@ pub(super) const HELP: &str = "Zeph3D Player
   --headless             Time a fixed-step scene without a window or color readback
   --gpu-timing           Measure GPU frame passes or the passes of one HDR capture
   --stats                Show live performance statistics on startup (F3 toggles)
+  --frame-log PATH       Save recent presentation intervals and input tick counts on exit (new JSON file)
   --timings-json FILE    Save per-frame samples (requires --frames and --gpu-timing)
   --warmup COUNT         Exclude the first COUNT frames from timing summaries (default 0)
   --diagnose-visibility-uploads automatic|dense  Compare wgpu offscreen candidate uploads with AA off
@@ -138,6 +139,7 @@ pub(super) struct Args {
     pub ray_shadows: bool,
     pub visibility_upload_diagnostic: Option<bool>,
     pub stats: bool,
+    pub frame_log: Option<PathBuf>,
     pub timing_output: Option<PathBuf>,
     pub warmup_frames: u32,
     pub texture_rgba8: bool,
@@ -195,6 +197,7 @@ impl Args {
             ray_shadows: false,
             visibility_upload_diagnostic: None,
             stats: false,
+            frame_log: None,
             timing_output: None,
             warmup_frames: 0,
             texture_rgba8: false,
@@ -553,6 +556,7 @@ impl Args {
                     });
                 }
                 Some("--stats") => options.stats = true,
+                Some("--frame-log") => options.frame_log = Some(PathBuf::from(value()?)),
                 Some("--tracy-wait-ms") => {
                     #[cfg(feature = "tracy")]
                     {
@@ -886,6 +890,19 @@ impl Args {
             !options.stats || (render && !options.headless),
             "--stats requires a player window"
         );
+        if let Some(path) = &options.frame_log {
+            ensure!(
+                render && !options.headless && !options.smoke_all,
+                "--frame-log requires a single player window"
+            );
+            ensure!(
+                !path.exists()
+                    && path
+                        .parent()
+                        .is_some_and(|p| p.as_os_str().is_empty() || p.is_dir()),
+                "--frame-log needs a new file in an existing directory"
+            );
+        }
         ensure!(
             options.render_size.is_none() || render,
             "--size requires a player window or headless benchmark"
@@ -1113,8 +1130,18 @@ impl Args {
         !self.mute && self.frames.is_none() && !self.graphics.gpu_timing
     }
 
+    fn rigid_batching(&self, requested: Option<&str>) -> RigidBatching {
+        // Ray acceleration structures require static, scalar instance transforms.
+        match (self.ray_shadows, requested) {
+            (false, Some("1")) => RigidBatching::Adjacent,
+            (false, Some("reorder")) => RigidBatching::Reorder,
+            _ => RigidBatching::Disabled,
+        }
+    }
+
     pub fn make_scene(&self, project: &Project, index: usize) -> Result<SceneRenderer> {
-        let mut scene = SceneRenderer::new(project, index)?;
+        let batching = self.rigid_batching(std::env::var("ZEPH_RIGID_BATCHING").ok().as_deref());
+        let mut scene = SceneRenderer::with_rigid_batching(project, index, batching)?;
         if let Some(settings) = self.runtime_settings {
             scene.apply_runtime_effects(settings);
         }

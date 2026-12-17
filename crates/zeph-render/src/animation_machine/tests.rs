@@ -253,6 +253,76 @@ fn animation_machine_uses_authored_priority_for_typed_and_pressed_conditions() {
 }
 
 #[test]
+fn animation_direction_tracks_eight_sectors_relative_to_heading() {
+    use AnimationDirection::*;
+    use glam::{Vec2, Vec3};
+
+    let classify = AnimationDirection::from_motion;
+    assert_eq!(classify(Vec2::ZERO, Vec3::NEG_Z), None);
+    assert_eq!(classify(Vec2::Y, Vec3::Y), None);
+    assert_eq!(classify(Vec2::NAN, Vec3::NEG_Z), None);
+    for (delta, expected) in [
+        (Vec2::NEG_Y, Forward),
+        (Vec2::new(0.41, -1.0), Forward),
+        (Vec2::new(0.42, -1.0), ForwardRight),
+        (Vec2::X, Right),
+        (Vec2::new(1.0, 0.42), BackwardRight),
+        (Vec2::Y, Backward),
+        (Vec2::new(-1.0, 1.0), BackwardLeft),
+        (Vec2::new(-1.0, 0.41), Left),
+        (Vec2::new(-1.0, -1.0), ForwardLeft),
+    ] {
+        assert_eq!(classify(delta, Vec3::NEG_Z), Some(expected));
+        assert_eq!(classify(delta.perp(), Vec3::X), Some(expected));
+    }
+}
+
+#[test]
+fn animation_direction_matches_only_spatial_motion_and_keeps_loop_phase_on_pivots() {
+    use AnimationDirection::{Left, Right};
+
+    let mut machine = machine();
+    machine.states[1].looping = true;
+    let moving = |direction| AnimationCondition::ControllerDirection { direction };
+    machine.transitions = vec![
+        transition("Latch glows", "Ouvrir", moving(Right), 0.0),
+        transition("Ouvrir", "Open", moving(Left), 0.125),
+    ];
+    let document = serde_json::to_string(&machine).unwrap();
+    let machine: AnimationStateMachine = serde_json::from_str(&document).unwrap();
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    assert!(machine.validate_spawned().is_err());
+    let mut animator = Animator::new(&machine, resolve).unwrap();
+    let spatial = |direction| {
+        Some(AnimationControllerSample::Spatial {
+            grounded: true,
+            auto_stepping: false,
+            direction,
+            horizontal_speed: 2.0,
+            vertical_speed: 0.0,
+        })
+    };
+    for sample in [
+        None,
+        Some(AnimationControllerSample::Planar { speed: 2.0 }),
+        spatial(None),
+        spatial(Some(Left)),
+    ] {
+        animator.step(0.125, |_| false, |_| None, sample);
+        assert_eq!(animator.snapshot().state, "Latch glows");
+    }
+    animator.step(0.125, |_| false, |_| None, spatial(Some(Right)));
+    assert_eq!(animator.snapshot().state, "Ouvrir");
+    assert_eq!(animator.snapshot().seconds, 0.0);
+    animator.step(0.375, |_| false, |_| None, spatial(Some(Left)));
+    assert_eq!(animator.snapshot().state, "Open");
+    let pose = animator.pose();
+    assert_eq!(pose.previous.unwrap().seconds, 0.375);
+    assert_eq!(pose.current.seconds, 0.1875);
+    assert_eq!(animator.snapshot().clip_progress, 0.375);
+}
+
+#[test]
 fn animation_machine_matches_all_controller_conditions_on_the_same_tick() {
     let mut machine = machine();
     let transition = &mut machine.transitions[0];
@@ -273,6 +343,7 @@ fn animation_machine_matches_all_controller_conditions_on_the_same_tick() {
     let sample = |grounded, horizontal_speed| AnimationControllerSample::Spatial {
         grounded,
         auto_stepping: false,
+        direction: None,
         horizontal_speed,
         vertical_speed: -0.5,
     };
@@ -289,6 +360,7 @@ fn animation_machine_matches_all_controller_conditions_on_the_same_tick() {
     let spatial = Some(AnimationControllerSample::Spatial {
         grounded: false,
         auto_stepping: true,
+        direction: None,
         horizontal_speed: 2.0,
         vertical_speed: -0.5,
     });
@@ -307,6 +379,7 @@ fn animation_machine_can_distinguish_unsupported_steps_from_falls() {
     let sample = |grounded, auto_stepping| AnimationControllerSample::Spatial {
         grounded,
         auto_stepping,
+        direction: None,
         horizontal_speed: 2.0,
         vertical_speed: -0.5,
     };
@@ -333,6 +406,7 @@ fn animation_machine_drops_a_queued_press_when_its_guard_stops_matching() {
     let motion = |grounded| AnimationControllerSample::Spatial {
         grounded,
         auto_stepping: false,
+        direction: None,
         horizontal_speed: 0.0,
         vertical_speed: 0.0,
     };

@@ -19,9 +19,17 @@ impl RenderDevice {
         frame: Frame<'_>,
         samples: u32,
     ) -> Result<LocalShadowUpdate> {
+        for (index, slot) in self.lighting.iter_mut().enumerate() {
+            if (index != usize::from(samples > 1) || frame.lighting.is_none())
+                && let Some(lighting) = slot
+            {
+                lighting.invalidate_directional_shadow();
+            }
+        }
         let slot = &mut self.lighting[usize::from(samples > 1)];
         if slot.is_none() && frame.lighting.is_some() {
             *slot = Some(Lighting::new(
+                &self.adapter,
                 &self.device,
                 &self.queue,
                 extent,

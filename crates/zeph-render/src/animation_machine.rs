@@ -17,7 +17,8 @@ mod tests;
 
 use conditions::ConditionFrame;
 pub use conditions::{
-    AnimationControllerSample, AnimationControllerSpeed, AnimationSpeedComparison,
+    AnimationControllerSample, AnimationControllerSpeed, AnimationDirection,
+    AnimationSpeedComparison,
 };
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -92,6 +93,9 @@ pub enum AnimationCondition {
         grounded: bool,
     },
     ControllerAirborneOutsideStep,
+    ControllerDirection {
+        direction: AnimationDirection,
+    },
     ControllerSpeed {
         speed: AnimationControllerSpeed,
         comparison: AnimationSpeedComparison,
@@ -165,6 +169,7 @@ impl AnimationStateMachine {
                         condition,
                         AnimationCondition::ControllerGrounded { .. }
                             | AnimationCondition::ControllerAirborneOutsideStep
+                            | AnimationCondition::ControllerDirection { .. }
                             | AnimationCondition::ControllerSpeed { .. }
                     )
                 }),
@@ -243,6 +248,7 @@ impl AnimationStateMachine {
                 match condition {
                     AnimationCondition::Pressed { .. }
                     | AnimationCondition::ControllerGrounded { .. }
+                    | AnimationCondition::ControllerDirection { .. }
                     | AnimationCondition::ControllerAirborneOutsideStep => {}
                     AnimationCondition::Equals { variable, value } => ensure!(
                         valid_gameplay_reference(variable.as_bytes()) && value.is_valid(),
@@ -343,6 +349,7 @@ struct Transition {
     to: usize,
     conditions: Vec<AnimationCondition>,
     uses_press: bool,
+    directional: bool,
     blend_seconds: f64,
 }
 
@@ -350,6 +357,7 @@ struct Transition {
 struct Playback {
     state: usize,
     seconds: f64,
+    directional: bool,
 }
 
 impl Playback {
@@ -357,6 +365,7 @@ impl Playback {
         Self {
             state,
             seconds: 0.0,
+            directional: false,
         }
     }
 
@@ -438,6 +447,9 @@ impl Animator {
                     uses_press: transition
                         .conditions()
                         .any(|condition| matches!(condition, AnimationCondition::Pressed { .. })),
+                    directional: transition.conditions().any(|condition| {
+                        matches!(condition, AnimationCondition::ControllerDirection { .. })
+                    }),
                     blend_seconds: f64::from(transition.blend_seconds),
                 });
         }
@@ -547,7 +559,15 @@ impl Animator {
                     duration: transition.blend_seconds,
                     pending_press: None,
                 });
-                self.current = Playback::new(transition.to);
+                let next = &self.states[transition.to];
+                let mut playback = Playback::new(transition.to);
+                playback.directional = next.looping && transition.directional;
+                // Keep the stride phase across pivots, but start a new gait after idle or a jump.
+                if self.current.directional && playback.directional {
+                    playback.seconds =
+                        self.current.seconds / f64::from(state.duration) * f64::from(next.duration);
+                }
+                self.current = playback;
                 break;
             }
         }

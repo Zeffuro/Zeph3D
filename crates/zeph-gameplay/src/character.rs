@@ -64,6 +64,10 @@ pub struct CameraLook {
     pub follow_damping: f32,
     pub avoid_obstacles: bool,
     pub capture_on_drag: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_capture: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub interpolate_movement: bool,
 }
 
 impl Default for CameraLook {
@@ -77,6 +81,8 @@ impl Default for CameraLook {
             follow_damping: 0.0,
             avoid_obstacles: true,
             capture_on_drag: true,
+            auto_capture: false,
+            interpolate_movement: false,
         }
     }
 }

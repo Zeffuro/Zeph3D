@@ -298,6 +298,7 @@ fn default_character(actor: String) -> CharacterSettings {
         first_person_body: None,
         movement_basis: None,
         facing: None,
+        turn_speed_degrees_per_second: CharacterSettings::DEFAULT_TURN_SPEED,
         interaction: Default::default(),
         respawn: Default::default(),
         colliders: Vec::new(),

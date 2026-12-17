@@ -89,6 +89,9 @@ impl ApplicationHandler for Player {
         }
         self.scene.update_visual_pointer(Extent::default(), None);
         self.pacer.clear();
+        if let Some(log) = &mut self.frame_log {
+            log.interrupt();
+        }
         self.stats.reset();
         self.invalidate_temporal();
         self.refresh_input();
@@ -97,6 +100,7 @@ impl ApplicationHandler for Player {
     fn device_event(&mut self, _: &ActiveEventLoop, device: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event
             && !self.suspended
+            && !self.clock.manually_paused
             && !self.controls.capturing()
             && !self
                 .scene
@@ -111,7 +115,12 @@ impl ApplicationHandler for Player {
                 .relative(delta, output.window.scale_factor())
         {
             self.scene.orbit(yaw, pitch);
-            output.window.request_redraw();
+            if let Some(log) = &mut self.frame_log {
+                log.relative_motion();
+            }
+            if self.pacer.deadline().is_none() {
+                output.window.request_redraw();
+            }
             self.record_event(RecordedInput::Orbit { yaw, pitch });
         }
         if matches!(event, DeviceEvent::Removed) {
@@ -162,21 +171,30 @@ impl ApplicationHandler for Player {
         else {
             return;
         };
+        let locked = output.character_orbit.grabbed();
         if matches!(
+            event,
+            WindowEvent::Focused(false)
+                | WindowEvent::Occluded(true)
+                | WindowEvent::CloseRequested
+                | WindowEvent::Destroyed
+        ) || matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged {..} if locked)
+            || matches!(&event,
+                WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
+                    if event.physical_key == PhysicalKey::Code(KeyCode::Escape) && event.state.is_pressed()
+            )
+        {
+            output.character_orbit = CameraOrbit::Idle;
+        } else if matches!(
             event,
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Right,
                 ..
-            } | WindowEvent::Focused(false)
-                | WindowEvent::Occluded(true)
-                | WindowEvent::CloseRequested
-                | WindowEvent::Destroyed
-        ) || matches!(&event,
-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. }
-                if event.physical_key == PhysicalKey::Code(KeyCode::Escape) && event.state.is_pressed()
-        ) {
-            output.character_orbit = CameraOrbit::Idle;
+            }
+        ) && let Some(origin) = output.character_orbit.release_drag()
+        {
+            output.cursor = Some(origin);
         }
         let captured = self.controls.sample(
             &event,
@@ -234,6 +252,9 @@ impl ApplicationHandler for Player {
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Focused(focused) => {
+                if let Some(log) = &mut self.frame_log {
+                    log.interrupt();
+                }
                 output.focused = focused;
                 if !focused {
                     output.cursor = None;
@@ -246,6 +267,9 @@ impl ApplicationHandler for Player {
                 self.refresh_input();
             }
             WindowEvent::Resized(size) => {
+                if let Some(log) = &mut self.frame_log {
+                    log.interrupt();
+                }
                 self.stats.reset();
                 if let Some(history) = &mut self.temporal {
                     history.invalidate();
@@ -261,6 +285,9 @@ impl ApplicationHandler for Player {
                 self.refresh_input();
             }
             WindowEvent::Occluded(hidden) => {
+                if let Some(log) = &mut self.frame_log {
+                    log.interrupt();
+                }
                 output.occluded = hidden;
                 if hidden {
                     output.cursor = None;
@@ -375,6 +402,7 @@ impl ApplicationHandler for Player {
                 }
                 output.window.request_redraw();
             }
+            WindowEvent::CursorMoved { .. } if locked => {}
             WindowEvent::CursorMoved { position, .. } => {
                 if camera_active
                     && let Some(previous) = output.cursor
@@ -464,18 +492,25 @@ impl ApplicationHandler for Player {
                 ..
             } if camera_active
                 && !self.suspended
+                && !self.clock.manually_paused
                 && self.args.frames.is_none()
                 && output.focused
                 && !output.occluded
-                && matches!(output.character_orbit, CameraOrbit::Idle)
-                && output.cursor.is_some_and(|[x, y]| {
-                    let size = output.window.inner_size();
-                    (0.0..f64::from(size.width)).contains(&x)
-                        && (0.0..f64::from(size.height)).contains(&y)
-                }) =>
+                && matches!(
+                    output.character_orbit,
+                    CameraOrbit::Idle | CameraOrbit::Unavailable
+                )
+                && CameraOrbit::pointer_free(self.scene.menu())
+                && let Some(origin) = CameraOrbit::origin(&output.window, output.cursor) =>
             {
-                output.character_orbit =
-                    CameraOrbit::start(&output.window, self.scene.camera_captures_pointer());
+                output.character_orbit = CameraOrbit::start(
+                    &output.window,
+                    self.scene.camera_captures_pointer(),
+                    origin,
+                );
+                if output.character_orbit.grabbed() {
+                    output.cursor = None;
+                }
             }
             WindowEvent::MouseWheel { delta, .. }
                 if uses_action_input || runtime_ui || camera_active =>
@@ -535,7 +570,7 @@ impl ApplicationHandler for Player {
                 state,
                 button: MouseButton::Left,
                 ..
-            } if self.args.frames.is_none() => {
+            } if self.args.frames.is_none() && !locked => {
                 let handled = runtime_ui && {
                     let phase = if state.is_pressed() {
                         PointerPhase::Down

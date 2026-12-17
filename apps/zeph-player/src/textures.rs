@@ -1,8 +1,18 @@
 use std::{fmt, ops::RangeInclusive, time::Instant};
 
+use anyhow::Context;
 use anyhow::{Result, ensure};
 use zeph_asset::AssetId;
-use zeph_render::{PreparedTextureBatch, TextureSource};
+use zeph_render::{Project, TextureSource};
+mod blocks;
+
+pub(super) fn compact(project: &Project) -> std::collections::HashMap<AssetId, TextureFormat> {
+    if std::env::var("ZEPH_TEXTURE_BLOCKS").as_deref() == Ok("1") {
+        project.compact_mesh_formats()
+    } else {
+        Default::default()
+    }
+}
 use zeph_rhi::{Renderer, TextureFormat, TextureHandle, TextureUpload};
 
 use crate::offscreen::Offscreen;
@@ -31,6 +41,7 @@ pub(super) fn upload_offscreen(
     target: &mut Offscreen,
     sources: &[TextureSource<'_>],
     force_rgba8: bool,
+    formats: &std::collections::HashMap<AssetId, TextureFormat>,
 ) -> Result<Vec<TextureHandle>> {
     Ok(upload(
         target,
@@ -38,7 +49,7 @@ pub(super) fn upload_offscreen(
         force_rgba8,
         Offscreen::supports_texture_format,
         Offscreen::upload_textures,
-        |_| 0,
+        |id| (0, formats.get(id).copied()),
         0..=u64::MAX,
     )?
     .0)
@@ -48,6 +59,7 @@ pub(super) fn upload_window(
     target: &mut dyn Renderer,
     sources: &[TextureSource<'_>],
     force_rgba8: bool,
+    formats: &std::collections::HashMap<AssetId, TextureFormat>,
 ) -> Result<Vec<TextureHandle>> {
     Ok(upload(
         target,
@@ -55,7 +67,7 @@ pub(super) fn upload_window(
         force_rgba8,
         Renderer::supports_texture_format,
         Renderer::upload_textures,
-        |_| 0,
+        |id| (0, formats.get(id).copied()),
         0..=u64::MAX,
     )?
     .0)
@@ -67,17 +79,37 @@ fn upload<T: ?Sized>(
     force_rgba8: bool,
     supports_format: impl Fn(&T, TextureFormat) -> bool,
     upload_textures: impl FnOnce(&mut T, &[TextureUpload<'_>]) -> Result<Vec<TextureHandle>>,
-    first_level: impl Fn(&AssetId) -> u32,
+    selection: impl Fn(&AssetId) -> (u32, Option<TextureFormat>),
     allowed_bytes: RangeInclusive<u64>,
 ) -> Result<(Vec<TextureHandle>, u64)> {
     let started = Instant::now();
-    let prepared = PreparedTextureBatch::with_mip_selection(
-        sources,
-        force_rgba8,
-        |format| supports_format(target, format),
-        first_level,
-    )?;
-    let uploads = prepared.uploads();
+    let prepared = sources
+        .iter()
+        .map(|source| {
+            let TextureSource::Cooked(id, texture) = source else {
+                return Ok(None);
+            };
+            let (first, preferred) = selection(id);
+            let (format, bytes) =
+                blocks::layout(texture, first, preferred, force_rgba8, |format| {
+                    supports_format(target, format)
+                })
+                .with_context(|| format!("invalid texture mip {first} for {id}"))?;
+            blocks::prepare(texture, first, format, bytes)
+                .map(Some)
+                .with_context(|| format!("prepare cooked texture {id}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let uploads: Vec<_> = sources
+        .iter()
+        .zip(&prepared)
+        .map(|(source, cooked)| match source {
+            TextureSource::Cooked(..) => cooked.as_ref().unwrap().as_upload(),
+            TextureSource::White => TextureSource::white_upload(),
+            TextureSource::Environment(map) => TextureSource::environment_upload(map),
+            TextureSource::Generated(upload) => *upload,
+        })
+        .collect();
     let pixels: Vec<_> = uploads
         .iter()
         .map(|upload| upload.mips.iter().map(|mip| mip.len() as u64).sum::<u64>())

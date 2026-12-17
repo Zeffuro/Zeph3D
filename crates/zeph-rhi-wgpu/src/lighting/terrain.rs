@@ -15,7 +15,7 @@ impl Lighting {
         uses_ao: bool,
         radiance: bool,
     ) -> Result<()> {
-        let surface = uses_ao.then(|| self.surface.as_ref().expect("prepared AO resources"));
+        let surface = uses_ao.then(|| self.surface.as_deref().expect("prepared AO resources"));
         let ao = surface.map_or(AoShade::Off, Surface::shade_mode);
         let slot = &mut self.terrain_shade[usize::from(radiance)][ao.index()];
         if slot.is_some() {
@@ -32,8 +32,11 @@ impl Lighting {
             ("vs_lit", &VERTEX_BUFFERS[..])
         };
         *slot = Some(gpu_errors(device, "creating HDR terrain pipeline", || {
-            let source =
-                super::lighting_source(self.ray_shadows.is_some(), self.material_decals.is_some());
+            let source = super::lighting_source(
+                self.screen_scale,
+                self.ray_shadows.is_some(),
+                self.material_decals.is_some(),
+            );
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("HDR terrain shader"),
                 source: wgpu::ShaderSource::Wgsl(

@@ -79,6 +79,10 @@ fn native_indexed_shared_basis_matches_independently_baked_geometry() -> Result<
         vec![pose(-0.5, 0.5)],
         vec![pose(0.5, 0.25)],
     ])?;
+    let split = ResidentVisibilityInstances::new_partitioned_authored_groups(
+        vec![vec![pose(-0.5, 0.25)], vec![pose(0.5, 0.25)]],
+        [0],
+    )?;
     let control_mesh = |baked: [VisibilityMaterialVertex; 3]| {
         VisibilityMesh::new_authored(
             [baked, vertices].concat(),
@@ -87,6 +91,7 @@ fn native_indexed_shared_basis_matches_independently_baked_geometry() -> Result<
         )
     };
     let static_frame = indexed_frame(view, &shared, &rest);
+    let split_mesh = control_mesh(vertices)?;
     let rest_without_script = target.draw_rgba8(Frame {
         draws: &[draw(0, AlphaMode::Opaque)],
         ..static_frame
@@ -186,6 +191,14 @@ fn native_indexed_shared_basis_matches_independently_baked_geometry() -> Result<
             let image = render(&shared, &changed, &draws)?;
             assert_ne!(image, previous);
             assert_eq!(image, render(&shared, &changed, &draws)?);
+            if lighting.is_some() && alpha == AlphaMode::Opaque {
+                let two_groups = split.with_rest_basis_updates(&[VisibilityBasisUpdate {
+                    slot: 0,
+                    bounds: pose(-0.5, 0.5).center_half_size,
+                    basis: Some(basis),
+                }])?;
+                assert_eq!(image, render(&split_mesh, &two_groups, &control_draws)?);
+            }
             if script_bases && shear && sign > 0.0 {
                 let wrong_tangent = control_mesh(baked_vertices.map(|mut vertex| {
                     for axis in &mut vertex.tangent[..3] {

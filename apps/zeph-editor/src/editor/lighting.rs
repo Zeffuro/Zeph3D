@@ -11,6 +11,11 @@ use super::{Editor, PreviewRestart};
 mod hdr;
 mod local_lights;
 mod screen_edges;
+mod shadows;
+mod study;
+#[cfg(test)]
+mod study_tests;
+pub(super) use study::LightingDraft;
 mod transparency;
 pub(super) use hdr::SET_ENTITY_HDR;
 pub(super) use local_lights::{default_local_light, default_spot_cone};
@@ -168,84 +173,6 @@ impl Editor {
             self.preview_pending = true;
         }
         Ok(())
-    }
-
-    pub(super) fn shadow_cascade_settings(&mut self, ui: &mut egui::Ui) {
-        if self.local_lights().is_none() {
-            return;
-        }
-        let current = self.shadow_cascades();
-        let draft =
-            self.shadow_cascade_draft
-                .value(&self.selected, self.session.revision(), || current);
-        let editable = !self.play.active() && !self.session.has_active_transaction();
-        let mut preview = None;
-        let mut apply = None;
-        egui::CollapsingHeader::new("Directional shadows")
-            .default_open(current.is_some())
-            .show(ui, |ui| {
-                ui.add_enabled_ui(editable, |ui| {
-                    for (label, view) in [
-                        ("Preview cascade zones", LightingView::ShadowCascades),
-                        ("Preview shadow depth", LightingView::Shadow),
-                    ] {
-                        let mut enabled = self.lighting_preview == Some(view);
-                        if ui.checkbox(&mut enabled, label).changed() {
-                            preview = Some((view, enabled));
-                        }
-                    }
-                    if let Some(shadows) = draft {
-                        ui.checkbox(&mut shadows.enabled, "Use cascades")
-                            .on_hover_text("Disable to use a single shadow map.");
-                        number(
-                            ui,
-                            "Split depth",
-                            &mut shadows.split_depth,
-                            0.2..=128.0,
-                            0.1,
-                        );
-                        number(
-                            ui,
-                            "Blend width",
-                            &mut shadows.blend_width,
-                            0.25..=32.0,
-                            0.05,
-                        );
-                        number(ui, "Far depth", &mut shadows.far_depth, 0.2..=128.0, 0.1);
-                        if ui.small_button("Remove cascade settings").clicked() {
-                            *draft = None;
-                        }
-                    } else if ui.button("Add cascade settings").clicked() {
-                        *draft = Some(ShadowCascadeSettings::default());
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        let changed = *draft != current;
-                        if ui
-                            .add_enabled(changed, egui::Button::new("Apply shadow settings"))
-                            .clicked()
-                        {
-                            apply = Some(*draft);
-                        }
-                        if ui
-                            .add_enabled(changed, egui::Button::new("Revert changes"))
-                            .clicked()
-                        {
-                            *draft = current;
-                        }
-                    });
-                });
-            });
-        if let Some((view, enabled)) = preview
-            && let Err(error) = self.set_lighting_preview(view, enabled)
-        {
-            self.error = Some(format!("{error:#}"));
-        }
-        if let Some(shadow_cascades) = apply {
-            self.execute(EditCommand::SetShadowCascades {
-                scene: self.selected.clone(),
-                shadow_cascades,
-            });
-        }
     }
 
     pub(super) fn fog_settings(&mut self, ui: &mut egui::Ui) {

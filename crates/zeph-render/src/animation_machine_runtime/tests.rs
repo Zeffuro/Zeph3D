@@ -532,6 +532,49 @@ fn animator_replay_rejects_a_changed_referenced_game_default() -> Result<()> {
 }
 
 #[test]
+fn animation_direction_uses_camera_facing_and_resolved_travel_at_a_wall() -> Result<()> {
+    let mut manifest: Value = serde_json::from_slice(&source()?)?;
+    let geometry = &mut manifest["scenes"][0]["geometry"];
+    geometry["entities"][0]["parent"] = json!("actor");
+    geometry["entities"][0]["components"][0]["fields"] = json!({
+        "initial": "Idle", "states": [
+            {"name": "Idle", "clip": "Wide Sweep", "looping": true},
+            {"name": "Strafe", "clip": "Counter Signal", "looping": true}
+        ], "transitions": [
+            {"from": "Idle", "to": "Strafe", "when": {"type": "controller_direction", "direction":"right"},
+             "also":[{"type":"controller_speed","speed":"horizontal","comparison":"above","meters_per_second":0.1}]},
+            {"from": "Strafe", "to": "Idle", "when": {
+                "type":"controller_speed","speed":"horizontal","comparison":"at_or_below","meters_per_second":0.1}}
+        ]
+    });
+    geometry["entities"].as_array_mut().unwrap().extend([
+        json!({"id":"actor","name":"Actor"}),
+        json!({"id":"floor","name":"Floor","transform":{"translation":[0,-0.2,0],"scale":[10,0.2,10]}}),
+        json!({"id":"wall","name":"Wall","transform":{"translation":[0,1,-1.5],"scale":[4,2,0.2]}}),
+    ]);
+    geometry["character"] = json!({
+        "actor":"actor","movement_basis":"camera_yaw","facing":"camera_yaw",
+        "camera":{"yaw":-std::f32::consts::FRAC_PI_2},
+        "colliders":[{"entity":"floor"},{"entity":"wall"}]
+    });
+    let project = Project::read_with_assets(&root(), serde_json::to_vec(&manifest)?.as_slice())?;
+    let mut scene = SceneRenderer::new(&project, 0)?;
+    let right =
+        serde_json::from_value(json!({"held":[Action::MoveRight],"pressed":[],"released":[]}))?;
+    for tick in 1..=60 {
+        scene.apply_input(&right)?;
+        scene.advance_simulation(time(tick))?;
+        if tick == 1 {
+            assert_eq!(scene.animation_machine_state("arm-a").unwrap().0, "Strafe");
+        }
+    }
+    let [x, _, z] = scene.character_snapshot().unwrap().feet;
+    assert!(x.abs() < 0.01 && (-1.4..-0.4).contains(&z), "{x}, {z}");
+    assert_eq!(scene.animation_machine_state("arm-a").unwrap().0, "Idle");
+    Ok(())
+}
+
+#[test]
 fn animator_samples_resolved_controller_movement_on_the_same_tick() -> Result<()> {
     let mut manifest: Value = serde_json::from_slice(&source()?)?;
     let geometry = &mut manifest["scenes"][0]["geometry"];
@@ -594,6 +637,7 @@ fn animator_samples_resolved_controller_movement_on_the_same_tick() -> Result<()
         Some(AnimationControllerSample::Spatial {
             grounded: true,
             auto_stepping: false,
+            direction: None,
             horizontal_speed: 0.0,
             vertical_speed: 0.0,
         })

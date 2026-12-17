@@ -22,9 +22,9 @@ impl RenderDevice {
             .and_then(|batch| batch.resident_instances())
             .is_some_and(|resident| !resident.bases().is_empty());
         self.indexed_pose_motion_supported(frame, explicit_flat || has_prior_basis)
-            && limits.max_bindings_per_bind_group >= 10
+            && limits.max_bindings_per_bind_group >= 11
             && limits.max_bind_groups >= 4
-            && limits.max_uniform_buffers_per_shader_stage >= 3
+            && limits.max_uniform_buffers_per_shader_stage >= 4
             && limits.max_sampled_textures_per_shader_stage >= 9 + u32::from(lighting.uses_ao())
             && limits.max_samplers_per_shader_stage >= 6
             && limits.max_inter_stage_shader_variables >= 14

@@ -6,9 +6,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeph_asset::{
-    AssetId, CookedAssetDir, EnvironmentMap, ImportedAlphaMode, ImportedMagFilter,
-    ImportedMaterial, ImportedMinFilter, ImportedSampler, ImportedWrap, Mesh, MeshMaterial,
-    MeshMaterials, Texture, TexturePixels,
+    AssetId, CompactTextureFormat, CookedAssetDir, EnvironmentMap, ImportedAlphaMode,
+    ImportedMagFilter, ImportedMaterial, ImportedMinFilter, ImportedSampler, ImportedWrap, Mesh,
+    MeshMaterial, MeshMaterials, Texture,
 };
 use zeph_rhi::{
     AlphaMode, DrawTexture, Extent, OwnedTextureUpload, TextureAddressMode, TextureFilter,
@@ -17,6 +17,7 @@ use zeph_rhi::{
 
 use crate::{EntityVisual, Geometry, PrefabLibrary, Project, entity_scene::validate_entity_id};
 
+mod compact;
 mod shared_mesh_textures;
 mod texture_batch;
 #[cfg(test)]
@@ -490,10 +491,7 @@ impl TextureSource<'_> {
     }
 }
 
-pub struct PreparedTexture {
-    pixels: TexturePixels,
-    format: TextureFormat,
-}
+pub struct PreparedTexture(OwnedTextureUpload);
 
 impl PreparedTexture {
     pub fn new(
@@ -513,8 +511,14 @@ impl PreparedTexture {
         zeph_profile::scope!("Prepare cooked texture");
         let prefer_bc7 = !force_rgba8 && supports(Self::format(true, texture.srgb()));
         let pixels = texture.transcode_from(first_level, prefer_bc7)?;
-        let format = Self::format(pixels.bc7, pixels.srgb);
-        Ok(Self { pixels, format })
+        Ok(Self(OwnedTextureUpload {
+            extent: Extent {
+                width: pixels.width,
+                height: pixels.height,
+            },
+            format: Self::format(pixels.bc7, pixels.srgb),
+            mips: pixels.mips,
+        }))
     }
 
     /// Predicts the upload format and payload using the cooked texture metadata.
@@ -530,6 +534,51 @@ impl PreparedTexture {
         Some((Self::format(bc7, srgb), bytes))
     }
 
+    /// Only request compact formats for opaque color, red-only occlusion or XY normals.
+    pub fn compact_mip_layout(
+        texture: &Texture,
+        first_level: u32,
+        preferred: TextureFormat,
+        supports: impl Fn(TextureFormat) -> bool,
+    ) -> Option<(TextureFormat, u64)> {
+        if let Some(target) = Self::compact_target(preferred)
+            && let Some(bytes) = texture.compact_mip_bytes(first_level, target)
+            && supports(preferred)
+        {
+            return Some((preferred, bytes));
+        }
+        Self::mip_layout(texture, first_level, false, supports)
+    }
+
+    pub fn compact_from_mip(
+        texture: &Texture,
+        first_level: u32,
+        preferred: TextureFormat,
+        supports: impl Fn(TextureFormat) -> bool,
+    ) -> Result<Self> {
+        let (format, _) = Self::compact_mip_layout(texture, first_level, preferred, supports)
+            .with_context(|| format!("texture mip {first_level} is out of range"))?;
+        let Some(target) = Self::compact_target(format) else {
+            return Self::from_mip(texture, first_level, false, |bc7| bc7 == format);
+        };
+        zeph_profile::scope!("Prepare compact texture");
+        let [width, height] = texture.dimensions().map(|n| (n >> first_level).max(1));
+        Ok(Self(OwnedTextureUpload {
+            extent: Extent { width, height },
+            format,
+            mips: texture.compact_mips(first_level, target)?,
+        }))
+    }
+
+    fn compact_target(format: TextureFormat) -> Option<CompactTextureFormat> {
+        match format {
+            TextureFormat::Bc1Srgb => Some(CompactTextureFormat::Bc1Srgb),
+            TextureFormat::Bc4Unorm => Some(CompactTextureFormat::Bc4Unorm),
+            TextureFormat::Bc5Unorm => Some(CompactTextureFormat::Bc5Unorm),
+            _ => None,
+        }
+    }
+
     fn format(bc7: bool, srgb: bool) -> TextureFormat {
         match (bc7, srgb) {
             (true, true) => TextureFormat::Bc7Srgb,
@@ -540,25 +589,11 @@ impl PreparedTexture {
     }
 
     pub fn upload(&self) -> TextureUpload<'_> {
-        TextureUpload {
-            extent: Extent {
-                width: self.pixels.width,
-                height: self.pixels.height,
-            },
-            format: self.format,
-            mips: &self.pixels.mips,
-        }
+        self.0.as_upload()
     }
 
     pub fn into_upload(self) -> OwnedTextureUpload {
-        OwnedTextureUpload {
-            extent: Extent {
-                width: self.pixels.width,
-                height: self.pixels.height,
-            },
-            format: self.format,
-            mips: self.pixels.mips,
-        }
+        self.0
     }
 }
 

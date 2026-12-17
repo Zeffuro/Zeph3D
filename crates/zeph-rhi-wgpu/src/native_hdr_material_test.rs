@@ -167,6 +167,7 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
         "HDR blended pixel {blend:?}, expected {expected:?}"
     );
 
+    check_decal_receivers(target, frame, black, &image)?;
     let mut diagnostic = frame;
     diagnostic.lighting.as_mut().unwrap().uniforms.settings[2] = 1.0;
     let atlas = target.draw_rgba8(diagnostic)?;
@@ -227,6 +228,58 @@ fn check_materials(target: &mut WgpuOffscreen) -> Result<()> {
         })?,
         image
     );
+    Ok(())
+}
+
+fn check_decal_receivers(
+    target: &mut WgpuOffscreen,
+    frame: Frame<'_>,
+    data_atlas: TextureHandle,
+    original: &[u8],
+) -> Result<()> {
+    use bytemuck::Zeroable;
+    use zeph_rhi::{MaterialDecalFrame, MaterialDecalTiles, MaterialDecalUniform};
+
+    let color_atlas = target.upload_texture(TextureUpload {
+        extent: Extent {
+            width: 1,
+            height: 1,
+        },
+        format: TextureFormat::Rgba8Srgb,
+        mips: &[vec![0, 255, 0, 255]],
+    })?;
+    let mut stamps = MaterialDecalUniform::zeroed();
+    stamps.count_and_grid = [1, 5, 3, 2];
+    stamps.rects[0] = [0, 0, 1, 1];
+    let stamp = &mut stamps.projectors[0];
+    stamp.local_from_world = glam::Mat4::IDENTITY.to_cols_array_2d();
+    stamp.direction = [0.0, 0.0, 1.0, 0.0];
+    stamp.weights = [1.0; 4];
+    stamp.color = [0, 1, 1, 1];
+    stamp.emission = stamp.color;
+    let mut tiles = MaterialDecalTiles::zeroed();
+    for enabled in [false, true] {
+        if enabled {
+            tiles.masks[0][..3].fill(0x0001_0001);
+        }
+        let mut scene = frame;
+        scene.lighting.as_mut().unwrap().material_decals = Some(MaterialDecalFrame {
+            color_atlas,
+            data_atlas,
+            projectors: &stamps,
+            tiles: &tiles,
+            grid_extent: SIZE,
+        });
+        let image = target.draw_rgba8(scene)?;
+        if enabled {
+            let masked = pixel(&image, 10);
+            assert!(masked[1] > masked[0]);
+            assert_eq!(pixel(&image, 73), pixel(original, 73));
+        } else {
+            assert_eq!(image, original);
+        }
+    }
+    target.unload_texture(color_atlas)?;
     Ok(())
 }
 

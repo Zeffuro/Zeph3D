@@ -15,6 +15,7 @@ mod poses;
 mod runtime_groups;
 mod shadow_casters;
 mod translation;
+mod view;
 pub use authored_vertices::{AuthoredVertexCopy, AuthoredVertexStream};
 use authored_vertices::{AuthoredVertices, RetainedVertices};
 pub use basis::{VisibilityBasis, VisibilityBasisUpdate};
@@ -30,6 +31,7 @@ pub use motion_partition::VisibilityMotionPartition;
 use poses::InstanceValues;
 pub use shadow_casters::*;
 pub use translation::VisibilityTranslationSource;
+pub use view::VisibilityView;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -481,90 +483,10 @@ impl VisibilityMesh {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct VisibilityView {
-    clip: [[f32; 4]; 4],
-    planes: [[f32; 4]; 6],
-    eye: [f32; 4],
-}
-
-impl VisibilityView {
-    pub fn new(clip_from_world: [[f32; 4]; 4]) -> Result<Self> {
-        Self::with_eye(clip_from_world, [0.0, 0.0, 1.0, 0.0])
-    }
-
-    pub fn with_eye(clip_from_world: [[f32; 4]; 4], eye: [f32; 4]) -> Result<Self> {
-        let [x, y, z, w] = std::array::from_fn(|row| clip_from_world.map(|column| column[row]));
-        let side = |row: [f32; 4], sign| std::array::from_fn(|i| w[i] + row[i] * sign);
-        // The clip depth interval is [0, w] in both reverse-Z and forward-Z.
-        let planes = [
-            side(x, 1.),
-            side(x, -1.),
-            side(y, 1.),
-            side(y, -1.),
-            z,
-            side(z, -1.),
-        ];
-        let view = Self {
-            clip: clip_from_world,
-            planes,
-            eye,
-        };
-        view.validate()?;
-        Ok(view)
-    }
-
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            self.clip
-                .iter()
-                .chain(&self.planes)
-                .flatten()
-                .chain(&self.eye)
-                .all(|value| value.is_finite())
-                && matches!(self.eye[3], 0.0 | 1.0),
-            "nonfinite visibility transform"
-        );
-        Ok(())
-    }
-
-    pub fn clip_from_world(&self) -> &[[f32; 4]; 4] {
-        &self.clip
-    }
-
-    pub fn eye(&self) -> &[f32; 4] {
-        &self.eye
-    }
-
-    pub fn contains(&self, instance: &VisibilityInstance) -> bool {
-        let [x, y, z, half_size] = instance.center_half_size;
-        self.planes.iter().all(|&[a, b, c, d]| {
-            let distance = a * x + b * y + c * z + d;
-            let reach = half_size * (a.abs() + b.abs() + c.abs());
-            distance + reach >= 0.0
-        })
-    }
-
-    pub fn select(&self, instances: &[VisibilityInstance], visible: &mut Vec<u32>) {
-        visible.clear();
-        visible.extend(
-            instances
-                .iter()
-                .enumerate()
-                .filter_map(|(id, instance)| self.contains(instance).then_some(id as u32)),
-        );
-    }
-
-    fn transform(&self, [x, y, z]: [f32; 3]) -> [f32; 4] {
-        let [a, b, c, d] = self.clip;
-        std::array::from_fn(|i| a[i] * x + b[i] * y + c[i] * z + d[i])
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct VisibilityFrame<'a> {
     pub view: VisibilityView,
+    camera_occlusion: &'a [bool],
     geometry: VisibilityGeometry<'a>,
     transparency: IndexedTransparency,
     lod_view: Option<VisibilityLodView>,
@@ -584,6 +506,7 @@ impl<'a> VisibilityFrame<'a> {
         Self {
             view,
             geometry: VisibilityGeometry::Cubes(instances),
+            camera_occlusion: &[],
             transparency: IndexedTransparency::Sorted,
             lod_view: None,
             stream_draws: &[],
@@ -600,6 +523,7 @@ impl<'a> VisibilityFrame<'a> {
         Self {
             view,
             geometry: VisibilityGeometry::Mesh(mesh, instances),
+            camera_occlusion: &[],
             transparency: IndexedTransparency::Sorted,
             lod_view: None,
             stream_draws: &[],
@@ -686,23 +610,57 @@ impl<'a> VisibilityFrame<'a> {
         }
     }
 
+    /// Camera-only rejection for this view's authored slots. Shadow passes retain every caster.
+    pub fn with_camera_occlusion(mut self, hidden: &'a [bool]) -> Self {
+        if self
+            .mesh()
+            .is_some_and(|mesh| mesh.wide_indices().is_some())
+            && hidden.len() == self.instance_count()
+        {
+            self.camera_occlusion = hidden;
+        } else {
+            self.camera_occlusion = &[];
+        }
+        self
+    }
+
+    pub fn camera_occlusion(&self) -> &'a [bool] {
+        self.camera_occlusion
+    }
+
     pub fn camera_contains(&self, slot: usize) -> bool {
-        self.resident_instances().is_none_or(|resident| {
-            resident.slot_active(slot) && resident.camera_distance_visible(slot, self.view.eye())
-        }) && self.view.contains(self.instance(slot))
+        !self.camera_occlusion.get(slot).copied().unwrap_or(false)
+            && self.resident_instances().is_none_or(|resident| {
+                resident.slot_active(slot)
+                    && resident.camera_distance_visible(slot, self.view.eye())
+            })
+            && self.view.contains(self.instance(slot))
     }
 
     pub fn select_camera(&self, visible: &mut Vec<u32>) {
+        self.select_frustum(visible);
+        if !self.camera_occlusion.is_empty() {
+            visible.retain(|&slot| !self.camera_occlusion[slot as usize]);
+        }
+    }
+
+    fn select_frustum(&self, visible: &mut Vec<u32>) {
         if let Some(resident) = self.resident_instances()
-            && matches!(resident.values.as_ref(), InstanceValues::Sparse(_))
+            && let InstanceValues::Sparse(poses) = resident.values.as_ref()
         {
-            visible.clear();
-            visible.extend(resident.iter().enumerate().filter_map(|(slot, pose)| {
-                (resident.slot_active(slot)
-                    && self.view.contains(pose)
-                    && resident.camera_distance_visible(slot, self.view.eye()))
-                .then_some(slot as u32)
-            }));
+            poses.select(&self.view, visible);
+            if !resident.inactive_slots().is_empty() {
+                let mut inactive = resident.inactive_slots().iter().copied().peekable();
+                visible.retain(|&slot| {
+                    while inactive.next_if(|&i| i < slot as usize).is_some() {}
+                    inactive.peek().copied() != Some(slot as usize)
+                });
+            }
+            if resident.has_camera_distances() && self.view.eye()[3] != 0.0 {
+                visible.retain(|&slot| {
+                    resident.camera_distance_visible(slot as usize, self.view.eye())
+                });
+            }
             return;
         }
         let Some(resident) = self.resident_instances().filter(|resident| {
@@ -879,13 +837,17 @@ impl<'a> VisibilityFrame<'a> {
     }
 }
 
+fn validate_instance_bounds(bounds: [f32; 4]) -> Result<()> {
+    ensure!(
+        bounds.iter().all(|value| value.is_finite()) && bounds[3] > 0.0,
+        "invalid visibility bounds"
+    );
+    Ok(())
+}
+
 fn validate_instances(instances: &[VisibilityInstance]) -> Result<()> {
     for instance in instances {
-        let [x, y, z, half_size] = instance.center_half_size;
-        ensure!(
-            [x, y, z, half_size].iter().all(|value| value.is_finite()) && half_size > 0.0,
-            "invalid visibility bounds"
-        );
+        validate_instance_bounds(instance.center_half_size)?;
         ensure!(
             instance
                 .color

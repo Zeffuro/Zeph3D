@@ -7,12 +7,13 @@ use anyhow::{Result, ensure};
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 use zeph_rhi::{
     BufferUpdate, Draw, ResidentVisibilityInstances, VISIBILITY_INDICES, VisibilityFrame,
-    VisibilityInstance, VisibilityView,
+    VisibilityInputs, VisibilityInstance, VisibilityView,
 };
 
 use crate::gpu_errors;
 
 use super::{
+    authored_cull::{self, AuthoredCull},
     bind, buffer, index_count,
     indexed_hdr::IndexedIndirectRanges,
     is_grouped,
@@ -83,6 +84,8 @@ pub(crate) struct Culler {
     levels: usize,
     reset_tiers: bool,
     mixed: Option<MixedCull>,
+    authored: AuthoredCull,
+    authored_active: bool,
     mixed_lods: Option<Box<MixedLodCull>>,
     mixed_active: bool,
     stable: Option<StableCull>,
@@ -93,7 +96,33 @@ pub(crate) struct Culler {
 
 pub(crate) enum InstanceUpdate {
     Dense(BufferUpdate),
+    Span,
     Translated(BufferUpdate),
+}
+
+impl InstanceUpdate {
+    pub(super) fn camera(
+        self,
+        index_count_uploaded: bool,
+        ranges: BufferUpdate,
+    ) -> VisibilityInputs {
+        let instances = match self {
+            Self::Dense(update) => update,
+            Self::Span => BufferUpdate::Upload,
+            Self::Translated(source) => {
+                return VisibilityInputs::TranslatedIndirect {
+                    source,
+                    index_count_uploaded,
+                    ranges,
+                };
+            }
+        };
+        VisibilityInputs::Indirect {
+            instances,
+            index_count_uploaded,
+            ranges,
+        }
+    }
 }
 
 pub(crate) struct UploadDiagnostic {
@@ -133,7 +162,7 @@ impl Culler {
             device,
             "Visible instance IDs",
             (capacity * size_of::<u32>()) as u64,
-            Usage::STORAGE | Usage::COPY_SRC,
+            Usage::STORAGE | Usage::COPY_SRC | Usage::VERTEX,
         );
         let index_count = VISIBILITY_INDICES.len() as u32;
         let indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -177,6 +206,8 @@ impl Culler {
             levels: 1,
             reset_tiers: false,
             mixed: None,
+            authored: AuthoredCull::default(),
+            authored_active: false,
             mixed_lods: None,
             mixed_active: false,
             stable: None,
@@ -236,6 +267,10 @@ impl Culler {
         batch: VisibilityFrame<'_>,
         draws: &[Draw],
     ) -> Result<BufferUpdate> {
+        if self.authored_active {
+            let buffers = [&self.view, &self.instances, &self.visible, &self.indirect];
+            return self.authored.prepare(device, batch, draws, buffers);
+        }
         if self.levels > 1 {
             if self.mixed_lods.is_none() {
                 self.mixed_lods = Some(Box::new(gpu_errors(
@@ -357,7 +392,13 @@ impl Culler {
         &self,
         draw_count: usize,
     ) -> (&wgpu::Buffer, IndexedIndirectRanges<'_>) {
-        if self.mixed_active && self.levels > 1 {
+        if self.authored_active {
+            let ranges = self.authored.counted().map_or(
+                IndexedIndirectRanges::Uniform(1),
+                IndexedIndirectRanges::Counted,
+            );
+            (self.authored.arguments(), ranges)
+        } else if self.mixed_active && self.levels > 1 {
             let (arguments, data) = self.mixed_lods.as_ref().unwrap().arguments();
             (arguments, IndexedIndirectRanges::MixedLods(data))
         } else if self.mixed_active {
@@ -400,6 +441,7 @@ impl Culler {
         self.reset_tiers = self.levels != levels || self.mixed_active != mixed;
         self.levels = levels;
         self.mixed_active = mixed;
+        self.authored_active = mixed && authored_cull::wide(batch);
         if levels == 1 && !self.mixed_active {
             queue.write_buffer(
                 &self.counts,
@@ -433,17 +475,21 @@ impl Culler {
         let small_mixed_lods = mixed
             && levels > 1
             && count * size_of::<VisibilityInstance>() <= SMALL_MIXED_LOD_UPLOAD_BYTES;
-        let allow_translation = classify_draws
-            && !small_mixed_lods
-            && !diagnostic
-                .as_ref()
-                .is_some_and(|diagnostic| diagnostic.force_dense);
+        let force_dense = diagnostic.as_ref().is_some_and(|d| d.force_dense);
+        let allow_translation = classify_draws && !small_mixed_lods && !force_dense;
         let upload_started = diagnostic.as_ref().map(|_| Instant::now());
-        let instances_update =
-            self.write_instances(device, queue, batch, resident, allow_translation)?;
+        let instances_update = self.write_instances(
+            device,
+            queue,
+            batch,
+            resident,
+            allow_translation,
+            force_dense,
+        )?;
         if let Some((diagnostic, upload_started)) = diagnostic.zip(upload_started) {
             let mode = match instances_update {
                 InstanceUpdate::Dense(BufferUpdate::Upload) => "dense",
+                InstanceUpdate::Span => "span",
                 InstanceUpdate::Translated(_) => "translated",
                 InstanceUpdate::Dense(_) => "reuse_or_empty",
             };
@@ -465,6 +511,7 @@ impl Culler {
         batch: VisibilityFrame<'_>,
         resident: Option<&ResidentVisibilityInstances>,
         allow_translation: bool,
+        force_dense: bool,
     ) -> Result<InstanceUpdate> {
         if batch.instance_count() == 0 {
             if self.translation_pending.swap(false, Ordering::Relaxed) {
@@ -473,13 +520,15 @@ impl Culler {
             return Ok(InstanceUpdate::Dense(BufferUpdate::None));
         }
         if !self.translation_pending.load(Ordering::Relaxed)
-            && self
-                .resident
-                .as_ref()
-                .zip(resident)
-                .is_some_and(|(current, incoming)| same_snapshot(current, incoming))
+            && let Some((current, incoming)) = self.resident.as_ref().zip(resident)
         {
-            return Ok(InstanceUpdate::Dense(BufferUpdate::Resident));
+            if same_snapshot(current, incoming) {
+                return Ok(InstanceUpdate::Dense(BufferUpdate::Resident));
+            }
+            if !force_dense && write_pose_patch(queue, &self.instances, current, incoming) {
+                self.resident = Some(incoming.clone());
+                return Ok(InstanceUpdate::Span);
+            }
         }
         let update = if let Some((source, displacement)) = resident
             .filter(|_| allow_translation)
@@ -544,6 +593,11 @@ impl Culler {
                     });
             translation.encode(encoder, count, beginning);
         }
+        if self.authored_active {
+            self.authored
+                .encode(encoder, &self.indirect, timestamp_writes);
+            return;
+        }
         if self.mixed_active {
             self.mixed
                 .as_ref()
@@ -580,6 +634,36 @@ impl Culler {
             pass.dispatch_workgroups((draw_count as u32).div_ceil(WORKGROUP_SIZE), 1, 1);
         }
     }
+}
+
+fn write_pose_patch(
+    queue: &wgpu::Queue,
+    buffer: &wgpu::Buffer,
+    current: &ResidentVisibilityInstances,
+    incoming: &ResidentVisibilityInstances,
+) -> bool {
+    const STRIDE: usize = size_of::<VisibilityInstance>();
+    let Some((first, mut poses)) = incoming.pose_patch_from(current) else {
+        return false;
+    };
+    // Scattered edits can cover most of the buffer even with a short edit list.
+    if poses.len() > incoming.len() / 4 {
+        return false;
+    }
+    let offset = (first * STRIDE) as u64;
+    if poses.len() == 1 {
+        queue.write_buffer(buffer, offset, bytemuck::bytes_of(poses.next().unwrap()));
+        return true;
+    }
+    let size = wgpu::BufferSize::new((poses.len() * STRIDE) as u64).unwrap();
+    let Some(mut staging) = queue.write_buffer_with(buffer, offset, size) else {
+        return false;
+    };
+    let (slots, _) = staging.slice(..).into_chunks::<STRIDE>();
+    for (slot, &pose) in slots.into_iter().zip(poses) {
+        slot.write(bytemuck::cast(pose));
+    }
+    true
 }
 
 fn same_snapshot(

@@ -14,6 +14,7 @@ mod destinations;
 mod memory;
 mod overview;
 mod render_graph;
+mod selection;
 mod view;
 
 use destinations::LogLink;
@@ -49,7 +50,7 @@ pub(super) struct Resources {
     pub scene_assets: Option<Vec<String>>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub(super) struct Submission {
     pub draw_calls: usize,
     pub vertices: Option<usize>,
@@ -79,7 +80,7 @@ pub(super) struct Submission {
     pub gpu_sampled: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Sample {
     pub id: u64,
     pub viewport_cpu_ns: u64,
@@ -156,6 +157,7 @@ struct Snapshot<'a> {
     cpu_scope: &'static str,
     gpu_scope: &'static str,
     sample_count: usize,
+    pinned_sample: Option<&'a Sample>,
     viewport_fps: Option<f64>,
     log_count: usize,
     summary: &'a TimingSummary,
@@ -177,6 +179,7 @@ pub(super) struct Profiler {
     page: view::Page,
     next_id: u64,
     samples: VecDeque<Sample>,
+    pinned: Option<Box<Sample>>,
     frame_times: VecDeque<Instant>,
     summary: OnceCell<TimingSummary>,
     logs: VecDeque<Log>,
@@ -195,6 +198,7 @@ impl Default for Profiler {
             page: view::Page::Overview,
             next_id: 0,
             samples: VecDeque::new(),
+            pinned: None,
             frame_times: VecDeque::new(),
             summary: OnceCell::new(),
             logs: VecDeque::new(),
@@ -237,6 +241,7 @@ impl Profiler {
 
     pub fn clear_samples(&mut self) {
         self.samples.clear();
+        self.pinned = None;
         self.frame_times.clear();
         self.summary.take();
         self.gpu_memory = None;
@@ -277,17 +282,20 @@ impl Profiler {
         if !ns.is_finite() || ns < 0.0 {
             return;
         }
-        let Some(sample) = self.samples.iter_mut().rev().find(|sample| sample.id == id) else {
-            return;
-        };
-        if sample.submission.gpu_sampled && sample.gpu_viewport_ns.is_none() {
-            sample.gpu_viewport_ns = Some(ns);
-            self.summary.take();
+        let current = self.samples.iter_mut().rev().find(|sample| sample.id == id);
+        let pinned = self.pinned.as_deref_mut().filter(|sample| sample.id == id);
+        for sample in current.into_iter().chain(pinned) {
+            if sample.submission.gpu_sampled && sample.gpu_viewport_ns.is_none() {
+                sample.gpu_viewport_ns = Some(ns);
+                self.summary.take();
+            }
         }
     }
 
     pub fn apply_gpu_visibility(&mut self, id: u64, count: u32) {
-        if let Some(sample) = self.samples.iter_mut().rev().find(|sample| sample.id == id) {
+        let current = self.samples.iter_mut().rev().find(|sample| sample.id == id);
+        let pinned = self.pinned.as_deref_mut().filter(|sample| sample.id == id);
+        for sample in current.into_iter().chain(pinned) {
             let submission = &mut sample.submission;
             if submission.gpu_visibility_sampled
                 && submission.gpu_visible_instances.is_none()
@@ -372,6 +380,7 @@ impl Profiler {
             cpu_scope: CPU_SCOPE,
             gpu_scope: GPU_SCOPE,
             sample_count: self.samples.len(),
+            pinned_sample: self.pinned.as_deref(),
             viewport_fps: self.viewport_fps(Instant::now()).map(|(fps, _)| fps),
             log_count: self.logs.len(),
             summary: self.summary(),

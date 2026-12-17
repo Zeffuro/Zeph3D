@@ -121,6 +121,10 @@ impl Schedule {
         self.clock.max_steps = max_steps;
     }
 
+    pub fn system_count(&self, phase: Phase) -> usize {
+        self.plans[phase as usize].iter().map(Vec::len).sum()
+    }
+
     pub fn add_system(
         &mut self,
         phase: Phase,

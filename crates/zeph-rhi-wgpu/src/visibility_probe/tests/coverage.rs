@@ -110,6 +110,11 @@ fn native_alpha_coverage_writes_sample_depth_and_keeps_binary_fallbacks() -> Res
             let indirect = capture(&mut gpu, frame, gpu_draws)?;
             let direct = capture(&mut cpu, frame, cpu_draws)?;
             assert_eq!(indirect, direct, "indexed HDR {hdr}, AO {ao}");
+            let compact = ao
+                && aa == AntiAliasing::Msaa4x
+                && std::env::var_os("ZEPH_AO_INPUT").is_some_and(|s| s == "depth");
+            assert_eq!(gpu.render.compact_msaa_ao(), compact);
+            assert_eq!(cpu.render.compact_msaa_ao(), compact);
 
             let vertices = vertices(hdr);
             for (detailed, separate_uvs) in
@@ -131,6 +136,11 @@ fn native_alpha_coverage_writes_sample_depth_and_keeps_binary_fallbacks() -> Res
                     streamed,
                     draws(&gpu_textures, hdr, detailed, separate_uvs),
                 )?;
+                assert!(!gpu.render.compact_msaa_ao());
+            }
+            if compact {
+                assert_eq!(capture(&mut gpu, frame, gpu_draws)?, indirect);
+                assert!(gpu.render.compact_msaa_ao());
             }
             println!(
                 "{} {}, HDR {hdr}, AO {ao}: indexed midpoint {:?}; CPU and GPU matched",
@@ -195,6 +205,7 @@ fn capture(
         }
     }
     if let Some(mut lighting) = frame.lighting {
+        let check_ao = lighting.uses_ao() && target.anti_aliasing() == AntiAliasing::Msaa4x;
         lighting.uniforms.settings[2] = 1.0;
         let atlas = |draws| Frame {
             lighting: Some(lighting),
@@ -211,7 +222,7 @@ fn capture(
             values[0] < values[1] && values[1] == values[2],
             "{values:?}"
         );
-        if lighting.uses_ao() && target.anti_aliasing() == AntiAliasing::Msaa4x {
+        if check_ao {
             lighting.uniforms.settings[2] = 9.0;
             let ao = |draws| Frame {
                 lighting: Some(lighting),

@@ -14,7 +14,7 @@ use zeph_asset::{
 
 use crate::{
     gltf_image, gltf_shared_texture::SharedTextures, gltf_source::SourceDocument, image_source,
-    rgba_ktx,
+    mesh_import::MeshTextures, rgba_ktx,
 };
 
 const SRGB_ROLES: [bool; 5] = [true, false, false, false, true];
@@ -135,7 +135,13 @@ impl MaterialCooker {
         source: &mut SourceDocument,
         texture_budget: usize,
     ) -> Result<Option<MeshMaterials>> {
-        self.finish_with_shared_textures(primitive_materials, source, texture_budget, None)
+        self.finish_with_shared_textures(
+            primitive_materials,
+            source,
+            texture_budget,
+            None,
+            &MeshTextures::default(),
+        )
     }
 
     pub fn finish_with_shared_textures(
@@ -144,6 +150,7 @@ impl MaterialCooker {
         source: &mut SourceDocument,
         texture_budget: usize,
         shared: Option<&SharedTextures>,
+        policy: &MeshTextures,
     ) -> Result<Option<MeshMaterials>> {
         if self.materials.is_empty() {
             return Ok(None);
@@ -158,19 +165,33 @@ impl MaterialCooker {
             let context = || format!("import glTF image {index}");
             let image = gltf_image::read(source, index, &mut remaining_source_bytes)
                 .with_context(context)?;
-            let decoder = image.decoder(image_budget).with_context(context)?;
-            let memo = shared.and_then(|shared| shared.memo(&image));
-            if let Some(memo) = &memo {
-                for (srgb, needed) in [false, true].into_iter().zip(&mut transfers) {
-                    if *needed
-                        && let Some(dependency) = memo
-                            .lookup(srgb, decoder.dimensions())
-                            .with_context(context)?
-                    {
-                        texture_ids.insert((index, srgb), dependency.id.clone());
-                        dependencies.insert(dependency.id.clone(), dependency);
-                        *needed = false;
-                    }
+            // The temporary RGBA mip chain may exceed the final compressed asset budget.
+            let decoder = image.decoder(96 * 1024 * 1024).with_context(context)?;
+            let alpha = self.materials.iter().any(|material| {
+                material.images[0] == Some(index)
+                    && material.definition.alpha_mode != ImportedAlphaMode::Opaque
+            });
+            let encodings =
+                [false, true].map(|srgb| policy.select(decoder.dimensions(), srgb, alpha));
+            if transfers.iter().zip(&encodings).any(|(&needed, encoding)| {
+                needed && encoding.codec == crate::mesh_texture::Codec::Rgba8
+            }) {
+                let (width, height) = decoder.dimensions();
+                rgba_ktx::check_size(width, height, image_budget).with_context(context)?;
+            }
+            let memos = encodings
+                .each_ref()
+                .map(|encoding| shared.and_then(|shared| shared.memo(&image, encoding.codec)));
+            for (srgb, needed) in [false, true].into_iter().zip(&mut transfers) {
+                if *needed
+                    && let Some(memo) = &memos[usize::from(srgb)]
+                    && let Some(dependency) = memo
+                        .lookup(srgb, decoder.dimensions())
+                        .with_context(context)?
+                {
+                    texture_ids.insert((index, srgb), dependency.id.clone());
+                    dependencies.insert(dependency.id.clone(), dependency);
+                    *needed = false;
                 }
             }
             if !transfers.into_iter().any(|needed| needed) {
@@ -181,7 +202,9 @@ impl MaterialCooker {
                 if !needed {
                     continue;
                 }
-                let ktx = rgba_ktx::encode(&pixels, srgb);
+                let ktx = encodings[usize::from(srgb)]
+                    .encode(rgba_ktx::encode(&pixels, srgb), srgb, pixels.dimensions())
+                    .with_context(context)?;
                 let id = embedded_texture_id(&ktx);
                 if let Some(shared) = shared {
                     let dependency = match dependencies.entry(id.clone()) {
@@ -205,7 +228,7 @@ impl MaterialCooker {
                             entry.insert(dependency)
                         }
                     };
-                    if let Some(memo) = &memo {
+                    if let Some(memo) = &memos[usize::from(srgb)] {
                         memo.record(srgb, dependency)?;
                     }
                 } else if let Entry::Vacant(entry) = textures.entry(id.clone()) {

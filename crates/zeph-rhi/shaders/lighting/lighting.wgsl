@@ -114,80 +114,6 @@ fn unit(v: vec3<f32>) -> vec3<f32> {
     return v * inverseSqrt(max(dot(v, v), 1e-10));
 }
 
-fn filter_shadow(clip: vec4<f32>, extent: vec2<i32>, tile_x: i32, bias: f32, gradient: vec2<f32>) -> f32 {
-    let ndc = clip.xyz / clip.w;
-    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
-    if any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || ndc.z <= 0.0 || ndc.z >= 1.0 {
-        return 1.0;
-    }
-
-    let projected_texel = uv * vec2<f32>(extent);
-    let center = vec2<i32>(projected_texel);
-    var visibility = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let texel = clamp(center + vec2<i32>(x, y), vec2<i32>(0), extent - 1);
-            let occluder = textureLoad(shadow_map, texel + vec2<i32>(tile_x, 0), 0);
-            let delta = vec2<f32>(texel) + 0.5 - projected_texel;
-            visibility += select(0.0, 1.0, ndc.z + bias + dot(gradient, delta) >= occluder);
-        }
-    }
-    return visibility / 9.0;
-}
-
-fn cascade_blend(position: vec3<f32>) -> vec2<f32> {
-    let view_depth = dot(lighting.view_depth, vec4<f32>(position, 1.0));
-    let range = lighting.shadow_cascades.depth;
-    return vec2<f32>(smoothstep(range.x, range.y, view_depth), smoothstep(range.z, range.w, view_depth));
-}
-
-fn sample_directional_shadow(
-    matrix: mat4x4<f32>, world: vec4<f32>, normal: vec3<f32>,
-    extent: vec2<i32>, tile_x: i32, bias: f32,
-) -> f32 {
-    let x = vec3<f32>(matrix[0].x, matrix[1].x, matrix[2].x);
-    let y = vec3<f32>(matrix[0].y, matrix[1].y, matrix[2].y);
-    let z = vec3<f32>(matrix[0].z, matrix[1].z, matrix[2].z);
-    let slope = dot(normal, z);
-    let denominator = select(-1.0, 1.0, slope >= 0.0) * max(abs(slope), 0.15 * length(z));
-    // Predict the receiver's depth at each PCF tap to avoid biasing the whole footprint.
-    let gradient = vec2<f32>(dot(normal, x) / dot(x, x), -dot(normal, y) / dot(y, y))
-        * (vec2<f32>(-2.0 * dot(z, z)) / (vec2<f32>(extent) * denominator));
-    return filter_shadow(matrix * world, extent, tile_x, bias, gradient);
-}
-
-fn cascade_visibility(position: vec3<f32>, normal: vec3<f32>, n_dot_l: f32, blend: vec2<f32>) -> f32 {
-    if blend.y >= 1.0 {
-        return 1.0;
-    }
-    let side = i32(textureDimensions(shadow_map).y);
-    let world = vec4<f32>(position, 1.0);
-    let bias = max(vec2<f32>(0.00015), lighting.shadow_cascades.bias.xy * (0.30 + (1.0 - n_dot_l) * 0.45));
-    var visibility = 1.0;
-    if blend.x < 1.0 {
-        visibility = sample_directional_shadow(lighting.light_matrix, world, normal, vec2<i32>(side), 0, bias.x);
-    }
-    if blend.x > 0.0 {
-        let far = sample_directional_shadow(lighting.shadow_cascades.far_matrix, world, normal, vec2<i32>(side), side, bias.y);
-        visibility = mix(visibility, far, blend.x);
-    }
-    return mix(visibility, 1.0, blend.y);
-}
-
-fn shadow_visibility(position: vec3<f32>, normal: vec3<f32>, geometric: vec3<f32>, n_dot_l: f32) -> f32 {
-    if lighting.local_light_count.y != 0u {
-        return 1.0;
-    }
-    if lighting.shadow_cascades.depth.w > 0.0 {
-        return cascade_visibility(position, normal, n_dot_l, cascade_blend(position));
-    }
-    let bias = 0.0007 + (1.0 - n_dot_l) * 0.0015;
-    return sample_directional_shadow(
-        lighting.light_matrix, vec4<f32>(position, 1.0), unit(geometric),
-        vec2<i32>(textureDimensions(shadow_map)), 0, bias,
-    );
-}
-
 fn sample_environment(direction: vec3<f32>, mip: f32) -> vec3<f32> {
     let pi = 3.14159265;
     // At either pole the direction has no longitude.
@@ -367,20 +293,51 @@ fn fs_surface(vertex: LitVertex) -> @location(0) vec4<f32> {
     return vec4<f32>(vertex.position, 1.0);
 }
 
-fn occluder(pixel: vec2<i32>, extent: vec2<i32>, position: vec3<f32>, normal: vec3<f32>, radius2: f32, bias: f32) -> f32 {
-    if any(pixel < vec2<i32>(0)) || any(pixel >= extent) {
-        return 0.0;
-    }
-    let stored = textureLoad(surface_position, pixel, 0);
-    let delta = stored.xyz - position;
-    let distance2 = dot(delta, delta);
-    let height = dot(normal, delta) - bias;
-    if stored.w == 0.0 || distance2 <= bias * bias || distance2 >= radius2 || height <= 0.0 {
-        return 0.0;
-    }
-    let horizon = height * inverseSqrt(distance2);
-    let falloff = 1.0 - distance2 / radius2;
-    return horizon * falloff * falloff;
+fn ao_sample(pixel: vec2i, extent: vec2i) -> vec4f {
+    let inside = all(vec2u(pixel) < vec2u(extent));
+    let stored = textureLoad(surface_position, select(vec2i(0), pixel, inside), 0);
+    return vec4f(stored.xyz, select(0.0, stored.w, inside));
+}
+
+struct AoKernel {
+    pixel: vec2i,
+    extent: vec2i,
+    screen: vec2f,
+    position: vec3f,
+    normal: vec3f,
+    radius2: f32,
+    bias: f32,
+};
+
+struct AoState {
+    direction: vec2f,
+    sum: f32,
+};
+
+fn ao_ring(k: AoKernel, ring: f32, state: AoState) -> AoState {
+    let distance = 0.18 + 0.18 * ring;
+    let direction = state.direction;
+    let tangent = vec2f(-direction.y, direction.x);
+    let a = vec2i(round(distance * k.screen * direction));
+    let b = vec2i(round(distance * k.screen * tangent));
+    let a_plus = ao_sample(k.pixel + a, k.extent);
+    let a_minus = ao_sample(k.pixel - a, k.extent);
+    let b_plus = ao_sample(k.pixel + b, k.extent);
+    let b_minus = ao_sample(k.pixel - b, k.extent);
+    let d0 = a_plus.xyz - k.position;
+    let d1 = a_minus.xyz - k.position;
+    let d2 = b_plus.xyz - k.position;
+    let d3 = b_minus.xyz - k.position;
+    let distance2 = vec4f(dot(d0, d0), dot(d1, d1), dot(d2, d2), dot(d3, d3));
+    let height = vec4f(dot(k.normal, d0), dot(k.normal, d1), dot(k.normal, d2), dot(k.normal, d3)) - k.bias;
+    let valid = vec4f(a_plus.w, a_minus.w, b_plus.w, b_minus.w) != vec4f(0.0);
+    let contributes = valid & (distance2 > vec4f(k.bias * k.bias))
+        & (distance2 < vec4f(k.radius2)) & (height > vec4f(0.0));
+    let next = 0.92387953 * direction + 0.38268343 * tangent;
+    let horizon = height * inverseSqrt(max(distance2, vec4f(k.bias * k.bias)));
+    let falloff = 1.0 - distance2 / k.radius2;
+    let weights = select(vec4f(0.0), horizon * falloff * falloff, contributes);
+    return AoState(next, state.sum + weights.x + weights.y + weights.z + weights.w);
 }
 
 fn ambient_visibility(vertex: LitVertex) -> f32 {
@@ -399,25 +356,20 @@ fn ambient_visibility(vertex: LitVertex) -> f32 {
     let screen = clamp(0.5 * vec2<f32>(extent) * projection_scale * (radius / clip_w),
         vec2<f32>(2.0), vec2<f32>(80.0));
     let normal = unit(vertex.normal);
-    var occlusion = 0.0;
     // A stable screen-space rotation spreads silhouette transitions over the sample pattern.
     var pattern = u32(pixel.x) ^ (u32(pixel.y) * 0x9e3779b9u);
     pattern = (pattern ^ (pattern >> 16u)) * 0x7feb352du;
     pattern = (pattern ^ (pattern >> 15u)) * 0x846ca68bu;
     let phase = (pattern ^ (pattern >> 16u)) & 15u;
     let angle = f32(phase) * 0.09817477;
-    var direction = vec2<f32>(cos(angle), sin(angle));
-    for (var ring = 0u; ring < 4u; ring += 1u) {
-        let distance = 0.18 + 0.18 * f32(ring);
-        let tangent = vec2<f32>(-direction.y, direction.x);
-        let a = vec2<i32>(round(distance * screen * direction));
-        let b = vec2<i32>(round(distance * screen * tangent));
-        occlusion += occluder(pixel + a, extent, vertex.position, normal, radius2, bias);
-        occlusion += occluder(pixel - a, extent, vertex.position, normal, radius2, bias);
-        occlusion += occluder(pixel + b, extent, vertex.position, normal, radius2, bias);
-        occlusion += occluder(pixel - b, extent, vertex.position, normal, radius2, bias);
-        direction = 0.92387953 * direction + 0.38268343 * tangent;
-    }
+    let kernel = AoKernel(pixel, extent, screen, vertex.position, normal, radius2, bias);
+    // Expose the fixed rings to the shader compiler while preserving accumulation order.
+    var state = AoState(vec2f(cos(angle), sin(angle)), 0.0);
+    state = ao_ring(kernel, 0.0, state);
+    state = ao_ring(kernel, 1.0, state);
+    state = ao_ring(kernel, 2.0, state);
+    state = ao_ring(kernel, 3.0, state);
+    let occlusion = state.sum;
     return clamp(1.0 - lighting.ao.settings.y * occlusion / 10.0, 0.0, 1.0);
 }
 
@@ -529,6 +481,7 @@ fn shade_surface_base(
         let visibility = diffuse_ao_multi_bounce(ambient, albedo * (1.0 - metallic));
         color += diffuse * (visibility - vec3f(ambient)) * material_occlusion;
     }
+    color *= 1.0 + lighting.environment_irradiance[0].w;
     let n_dot_l = max(dot(n, l), 0.0);
     if lighting.sun.w > 0.0 && lighting.settings.z != 4.0 && n_dot_l > 0.0 {
         color += direct_light(v, n, l, albedo, metallic, roughness, f0)
@@ -589,6 +542,7 @@ fn fs_hdr_particle(vertex: HdrParticleVertex) -> @location(0) vec4<f32> {
 @group(3) @binding(7) var hdr_occlusion_sampler: sampler;
 @group(3) @binding(8) var hdr_emissive_map: texture_2d<f32>;
 @group(3) @binding(9) var hdr_emissive_sampler: sampler;
+@group(3) @binding(10) var<uniform> hdr_channels: vec4u;
 
 struct HdrMaterialVertex {
     @builtin(position) /* invariant with HDR velocity */ clip: vec4<f32>,
@@ -724,7 +678,7 @@ fn hdr_normal_direction(vertex: HdrMaterialVertex, front: bool) -> f32 {
 
 fn hdr_shade(vertex: HdrMaterialVertex, front: bool, ambient: f32) -> vec4<f32> {
     let base = vertex.color * textureSample(hdr_base_map, hdr_base_sampler, vertex.uv);
-    return hdr_shade_sample(vertex, front, ambient, base, true);
+    return hdr_shade_sample(vertex, front, ambient, base, true, 1.0);
 }
 
 fn hdr_shade_discard(side: f32, masked: bool, front: bool, alpha: f32, cutoff: f32) {
@@ -733,12 +687,36 @@ fn hdr_shade_discard(side: f32, masked: bool, front: bool, alpha: f32, cutoff: f
     }
 }
 
-fn hdr_shade_sample(vertex: HdrMaterialVertex, front: bool, ambient: f32, base: vec4f, use_cutoff: bool) -> vec4f {
-    let packed = textureSample(hdr_metal_map, hdr_metal_sampler, vertex.metal_normal_uv.xy).gb;
-    let encoded = textureSample(hdr_normal_map, hdr_normal_sampler, vertex.metal_normal_uv.zw).rgb;
-    let occlusion = textureSample(hdr_occlusion_map, hdr_occlusion_sampler, vertex.occlusion_emissive_uv.xy).r;
-    let emission = textureSample(hdr_emissive_map, hdr_emissive_sampler, vertex.occlusion_emissive_uv.zw).rgb
-        * vertex.emissive_occlusion.rgb;
+fn hdr_shade_sample(
+    vertex: HdrMaterialVertex, front: bool, ambient: f32, base: vec4f,
+    use_cutoff: bool, coverage: f32,
+) -> vec4f {
+    var packed = vec2f(1.0);
+    var encoded = vec3f(1.0);
+    var occlusion = 1.0;
+    var emission = vertex.emissive_occlusion.rgb;
+    if (hdr_channels.x & 4u) == 0u {
+        packed = textureSample(hdr_metal_map, hdr_metal_sampler, vertex.metal_normal_uv.xy).gb;
+    }
+    if (hdr_channels.x & 8u) == 0u {
+        encoded = textureSample(hdr_normal_map, hdr_normal_sampler, vertex.metal_normal_uv.zw).rgb;
+        if (hdr_channels.x & 1u) != 0u {
+            let xy = encoded.xy * 2.0 - 1.0;
+            encoded.z = 0.5 + 0.5 * sqrt(max(1.0 - dot(xy, xy), 0.0));
+        }
+    }
+    if (hdr_channels.x & 16u) == 0u {
+        occlusion = textureSample(hdr_occlusion_map, hdr_occlusion_sampler, vertex.occlusion_emissive_uv.xy).r;
+    }
+    if (hdr_channels.x & 32u) == 0u {
+        emission *= textureSample(hdr_emissive_map, hdr_emissive_sampler, vertex.occlusion_emissive_uv.zw).rgb;
+    }
+    // Keep quad derivatives available across alpha-to-coverage edges.
+    let world_dx = dpdx(vertex.position);
+    let world_dy = dpdy(vertex.position);
+    if !use_cutoff && coverage == 0.0 {
+        return vec4f(0.0);
+    }
     let side = vertex.flags_metallic.x;
     let mode = vertex.flags_metallic.y;
     hdr_shade_discard(side, use_cutoff && mode == 1.0, front, base.a, vertex.scale_cutoff.y);
@@ -750,12 +728,8 @@ fn hdr_shade_sample(vertex: HdrMaterialVertex, front: bool, ambient: f32, base: 
     let radiance = select(vertex.radiance_front, vertex.radiance_back, direction < 0.0);
     let surface = LitVertex(vertex.clip, vertex.position, normal, albedo, roughness, 0.0, radiance);
     let visibility = mix(1.0, occlusion, vertex.emissive_occlusion.w);
-    var color: vec4f;
-    if mode == 2.0 {
-        color = shade_surface_base(surface, ambient, visibility, emission, geometric * direction);
-    } else {
-        color = shade_projected_surface(surface, ambient, visibility, emission, geometric * direction, geometric);
-    }
+    let color = shade_projected_surface_grad(surface, ambient, visibility, emission,
+        geometric * direction, geometric, world_dx, world_dy, mode != 2.0);
     let alpha = select(1.0, base.a, mode == 2.0);
     return vec4<f32>(color.rgb * alpha, alpha);
 }
@@ -766,6 +740,13 @@ fn fs_hdr_material(vertex: HdrMaterialVertex, @builtin(front_facing) front: bool
 }
 
 fn hdr_material_ambient(vertex: HdrMaterialVertex, front: bool) -> f32 {
+    return hdr_material_ambient_for(vertex, front, vertex.flags_metallic.y == 2.0);
+}
+
+fn hdr_material_ambient_for(vertex: HdrMaterialVertex, front: bool, blended: bool) -> f32 {
+    if (hdr_channels.x & 64u) != 0u && !front && vertex.flags_metallic.x == 1.0 {
+        return 1.0;
+    }
     let geometric = hdr_normal_direction(vertex, front) * unit(vertex.normal_roughness.xyz);
     let surface = LitVertex(vertex.clip, vertex.position, geometric, vec4<f32>(0.0), 0.0, 0.0, vec3f(0.0));
     return ambient_visibility(surface);
@@ -773,7 +754,16 @@ fn hdr_material_ambient(vertex: HdrMaterialVertex, front: bool) -> f32 {
 
 @fragment
 fn fs_hdr_material_ao(vertex: HdrMaterialVertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return hdr_shade(vertex, front, hdr_material_ambient(vertex, front));
+    return hdr_shade_ao(vertex, front, vertex.flags_metallic.y == 2.0);
+}
+
+fn hdr_shade_ao(vertex: HdrMaterialVertex, front: bool, blended: bool) -> vec4f {
+    let base = vertex.color * textureSample(hdr_base_map, hdr_base_sampler, vertex.uv);
+    var ambient = 1.0;
+    if (hdr_channels.x & 64u) == 0u || vertex.flags_metallic.y != 1.0 || base.a >= vertex.scale_cutoff.y {
+        ambient = hdr_material_ambient_for(vertex, front, blended);
+    }
+    return hdr_shade_sample(vertex, front, ambient, base, true, 1.0);
 }
 
 fn hdr_material_ambient_depth(vertex: HdrMaterialVertex, front: bool) -> f32 {
@@ -791,7 +781,7 @@ fn fs_hdr_material_ao_depth(vertex: HdrMaterialVertex, @builtin(front_facing) fr
 fn hdr_coverage_shade(vertex: HdrMaterialVertex, front: bool, ambient: f32) -> vec4f {
     let base = vertex.color * textureSample(hdr_base_map, hdr_base_sampler, vertex.uv);
     let coverage = alpha_coverage_value(base.a, vertex.scale_cutoff.y);
-    let color = hdr_shade_sample(vertex, front, ambient, base, false);
+    let color = hdr_shade_sample(vertex, front, ambient, base, false, coverage);
     return vec4f(color.rgb, coverage);
 }
 
@@ -802,5 +792,12 @@ fn fs_hdr_coverage(vertex: HdrMaterialVertex, @builtin(front_facing) front: bool
 
 @fragment
 fn fs_hdr_coverage_ao(vertex: HdrMaterialVertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return hdr_coverage_shade(vertex, front, hdr_material_ambient(vertex, front));
+    let base = vertex.color * textureSample(hdr_base_map, hdr_base_sampler, vertex.uv);
+    let coverage = alpha_coverage_value(base.a, vertex.scale_cutoff.y);
+    var ambient = 1.0;
+    if (hdr_channels.x & 64u) == 0u || coverage > 0.0 {
+        ambient = hdr_material_ambient_for(vertex, front, false);
+    }
+    let color = hdr_shade_sample(vertex, front, ambient, base, false, coverage);
+    return vec4f(color.rgb, coverage);
 }

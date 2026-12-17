@@ -166,6 +166,11 @@ impl TextureBindings {
         let device = &self.gpu.device;
         let format = image_format(upload.format);
         let mut texture = Texture {
+            format: upload.format,
+            white: matches!(
+                upload.format,
+                TextureFormat::Rgba8Unorm | TextureFormat::Rgba8Srgb
+            ) && upload.mips[0].as_slice() == [255; 4],
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),

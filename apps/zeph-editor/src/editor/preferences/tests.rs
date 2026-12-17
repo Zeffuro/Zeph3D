@@ -39,6 +39,7 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     assert_eq!(prefs.current().viewport_resolution, ResolutionMode::Fixed);
     assert!(prefs.current().construction_grid);
     assert!(!prefs.current().rust_incremental);
+    assert!(!prefs.current().ask_mesh_textures);
     assert_eq!(
         prefs.current().script_diagnostic_delay_ms,
         DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS
@@ -57,6 +58,7 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     values.console_timestamps = ConsoleTimestamps::Elapsed;
     values.script_diagnostic_delay_ms = 750;
     values.rust_incremental = true;
+    values.ask_mesh_textures = true;
     values
         .enabled_extensions
         .insert("example.extension".to_owned(), false);
@@ -67,6 +69,7 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     assert_eq!(exported["console_timestamps"], "elapsed");
     assert_eq!(exported["script_diagnostic_delay_ms"], 750);
     assert_eq!(exported["rust_incremental"], true);
+    assert_eq!(exported["ask_mesh_textures"], true);
     assert_eq!(exported["future"], json!({"mode": ["a", 3]}));
     let (restored, error) = Preferences::load(root.path());
     assert!(error.is_none(), "{error:?}");
@@ -76,6 +79,7 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     values.console_timestamps = ConsoleTimestamps::WallClock;
     values.script_diagnostic_delay_ms = DEFAULT_SCRIPT_DIAGNOSTIC_DELAY_MS;
     values.rust_incremental = false;
+    values.ask_mesh_textures = false;
     values.enabled_extensions.remove("example.extension");
     prefs.reset(values.clone()).unwrap();
     let exported: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -83,6 +87,7 @@ fn persists_preferences_and_preserves_extension_and_document_data() {
     assert!(exported.get("console_timestamps").is_none());
     assert!(exported.get("script_diagnostic_delay_ms").is_none());
     assert!(exported.get("rust_incremental").is_none());
+    assert!(exported.get("ask_mesh_textures").is_none());
     assert_eq!(
         exported["enabled_extensions"],
         json!({"missing.extension": true})

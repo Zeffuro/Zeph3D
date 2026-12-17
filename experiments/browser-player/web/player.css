@@ -17,7 +17,7 @@ canvas { display: block; width: 100%; aspect-ratio: 16 / 9; touch-action: none; 
 #status { flex: 1 1 12rem; margin: 0; }
 #instructions { color: #a9c5c6; margin: .85rem 0; }
 button { font: inherit; background: #27434c; border: 1px solid #50717c; border-radius: .3rem; padding: .35rem .7rem; color: inherit; cursor: pointer; }
-#play, #restart { background: #edbe6b; border-color: #edbe6b; color: #151915; font-weight: 650; }
+#play, #restart, #restore { background: #edbe6b; border-color: #edbe6b; color: #151915; font-weight: 650; }
 button:hover { filter: brightness(1.16); }
 :focus-visible { outline: 2px solid #f4cb7d; outline-offset: 3px; }
 [hidden] { display: none; }

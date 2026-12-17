@@ -1,4 +1,4 @@
-use crate::{LightingUniforms, SHADOW_SIZE};
+use crate::{LightingUniforms, cascade_tile_size};
 
 use super::{Matrix, VisibilityView};
 
@@ -208,8 +208,8 @@ fn atlas_padding(light: &Matrix, sun: [f32; 4]) -> Option<([Vec3; 3], Vec3)> {
     }
     // Two texels cover the outer PCF tap and raster sample position. The shader
     // clamps the normal/sun denominator to 0.15 for the receiver depth gradient.
-    let dx = 4.0 / (f64::from(SHADOW_SIZE) * length(a));
-    let dy = 4.0 / (f64::from(SHADOW_SIZE) * length(b));
+    let dx = 4.0 / (f64::from(cascade_tile_size()) * length(a));
+    let dy = 4.0 / (f64::from(cascade_tile_size()) * length(b));
     let dz = dx.hypot(dy) / 0.15;
     if !(0.0..=16.0).contains(&dz) {
         return None;

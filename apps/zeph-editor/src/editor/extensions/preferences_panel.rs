@@ -8,6 +8,7 @@ use zeph_rhi::AntiAliasing;
 pub(super) enum Category {
     #[default]
     Appearance,
+    Imports,
     Viewport,
     Scripts,
     Shortcuts,
@@ -16,8 +17,9 @@ pub(super) enum Category {
 }
 
 impl Category {
-    const ITEMS: [(Self, &'static str); 6] = [
+    const ITEMS: [(Self, &'static str); 7] = [
         (Self::Appearance, "Appearance"),
+        (Self::Imports, "Imports"),
         (Self::Viewport, "Viewport"),
         (Self::Scripts, "Scripts"),
         (Self::Shortcuts, "Shortcuts"),
@@ -88,6 +90,13 @@ impl Editor {
                     self.extensions.preferences.apply(candidate)?;
                     ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 }
+            }
+            if matches(Category::Imports, "imports assets gltf glb mesh textures encoding compression always ask drop") {
+                let mut candidate = self.extensions.current().clone();
+                if ui.checkbox(&mut candidate.ask_mesh_textures, "Always ask about mesh textures").changed() {
+                    self.extensions.preferences.apply(candidate)?;
+                }
+                ui.weak("Choose once when importing new static models from disk or dropping them into the editor. Set the shared default in Project Settings → Imports.");
             }
             if matches(Category::Viewport, "viewport anti-aliasing aa msaa fxaa samples") {
                 let mut mode = self.anti_aliasing;

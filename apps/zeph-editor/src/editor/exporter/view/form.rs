@@ -151,6 +151,11 @@ impl Exporter {
                 && reports.is_some_and(|reports| {
                     !reports.is_empty() && reports.iter().all(|(_, report)| report.can_export())
                 });
+            ui.strong(if can_export {
+                "Next export"
+            } else {
+                "Next export blocked"
+            });
             if let Some(reports) = reports {
                 for (target, report) in reports {
                     if batch {

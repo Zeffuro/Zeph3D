@@ -141,6 +141,7 @@ fn viewport_temporal_hdr_indexed_motion_skips_empty_ranges_and_reuses_material()
             submitted_ranges: 3,
             empty_ranges: 1,
             draw_calls: 3,
+            prepass_draw_calls: 0,
             pipeline_binds: 2,
             material_binds: 2,
         })
@@ -251,6 +252,7 @@ fn verify(
         submitted_ranges: 2,
         empty_ranges: 0,
         draw_calls: 2,
+        prepass_draw_calls: 0,
         pipeline_binds: 2,
         material_binds: 2,
     };

@@ -1,11 +1,11 @@
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -228,7 +228,7 @@ fn build(
         .join(TARGET)
         .join("release")
         .join(format!("{}.wasm", name.as_str()));
-    let (cargo, tool_path) = cargo_executable(&root)?;
+    let (cargo, tool_path) = cargo_executable(&root, env::var_os("PATH").as_deref())?;
     messages.log = format!(
         "Cargo: {}\nManifest: {}\nTarget: {TARGET}\nIncremental: {incremental}\n",
         cargo.display(),
@@ -265,9 +265,15 @@ fn build(
             .log
             .push_str(&format!("Read compiler output: {error:#}"));
     }
-    result?;
+    let status = result?;
     ensure!(!cancelled.load(Relaxed), "Rust build cancelled");
     verified?;
+    if !status.success() {
+        messages
+            .log
+            .push_str(&format!("\nCargo failed ({status}).\n"));
+        anyhow::bail!("{}", messages.failure_summary());
+    }
     let wasm = read_artifact(&targets, &artifact)?;
     let wasm = zeph_render::pack_rust_script_properties(&snapshot.entry.text, &wasm)?;
     Ok(Candidate {
@@ -276,13 +282,13 @@ fn build(
     })
 }
 
-fn cargo_executable(root: &Path) -> Result<(PathBuf, OsString)> {
+fn cargo_executable(root: &Path, search: Option<&OsStr>) -> Result<(PathBuf, OsString)> {
     const UNAVAILABLE: &str = "Cargo is unavailable. Install Rust and add Cargo to PATH.";
-    let search = env::var_os("PATH").context(UNAVAILABLE)?;
+    let search = search.context(UNAVAILABLE)?;
     let executable = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     let mut tool_path = Vec::new();
     let mut cargo = None;
-    for entry in env::split_paths(&search).filter(|entry| entry.is_absolute()) {
+    for entry in env::split_paths(search).filter(|entry| entry.is_absolute()) {
         let Ok(absolute) = entry.canonicalize() else {
             continue;
         };
@@ -354,7 +360,7 @@ fn run(
     capture: &File,
     compiler: &File,
     cancelled: &AtomicBool,
-) -> Result<()> {
+) -> Result<ExitStatus> {
     ensure!(!cancelled.load(Relaxed), "Rust build cancelled");
     let mut child = process::CargoChild::spawn(command).context("Launch Cargo")?;
     let start = Instant::now();
@@ -374,11 +380,7 @@ fn run(
             "Cargo exceeded its output limit"
         );
         if let Some(status) = status {
-            ensure!(
-                status.success(),
-                "Cargo failed ({status}). Check the build log and that the Rust target {TARGET} is installed."
-            );
-            return Ok(());
+            return Ok(status);
         }
         std::thread::sleep(Duration::from_millis(25));
     }

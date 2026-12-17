@@ -94,7 +94,7 @@ fn camera_follow_terrain_checks_fixed_and_interpolated_motion_without_boxes() ->
         super::super::camera_tracking::sample(Some(runtime), scene, view, layers)
     };
     for velocity in [120.0, 240.0] {
-        let mut parts = super::super::build(scene, &project, None, true)?;
+        let mut parts = super::super::build(scene, &project, None, Some(&mut Default::default()))?;
         let runtime = parts.runtime.as_mut().unwrap();
         let authored = parts.authored.as_ref().unwrap();
         let subject = authored

@@ -5,6 +5,8 @@ use zeph_render::editing::EditSession;
 
 use super::*;
 
+mod numbered;
+
 const SCENE: &str = "entity-workshop";
 
 #[derive(Default)]

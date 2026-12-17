@@ -11,6 +11,8 @@ use super::{
 pub struct CharacterSnapshot<'a> {
     pub tick: u64,
     pub feet: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading_degrees: Option<f32>,
     pub velocity: [f32; 3],
     pub grounded: bool,
     pub ground: Option<&'a str>,
@@ -49,6 +51,10 @@ impl CharacterScene {
         CharacterSnapshot {
             tick: self.tick,
             feet: state.feet.to_array(),
+            heading_degrees: self
+                .facing_mode
+                .uses_actor_heading()
+                .then(|| self.heading_angle().to_degrees()),
             velocity: state.velocity.to_array(),
             grounded: state.grounded,
             ground: state.ground.and_then(|body| {

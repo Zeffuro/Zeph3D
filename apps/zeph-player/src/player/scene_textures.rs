@@ -30,8 +30,9 @@ impl WindowTextures {
                 }
             }
         } else {
+            let formats = crate::textures::compact(project);
             cache.prepare_project_batched(project, |sources| {
-                upload_window(renderer, sources, args.texture_rgba8)
+                upload_window(renderer, sources, args.texture_rgba8, &formats)
             })?;
             prepare_scene(args, project, scene, renderer, &mut cache)?;
             None
@@ -115,8 +116,9 @@ fn prepare_scene(
     renderer: &mut dyn Renderer,
     cache: &mut SceneTextureCache,
 ) -> Result<()> {
+    let formats = crate::textures::compact(project);
     scene.prepare_textures_batched(project, cache, |sources| {
-        upload_window(renderer, sources, args.texture_rgba8)
+        upload_window(renderer, sources, args.texture_rgba8, &formats)
     })?;
     for atlas in cache.drain_retired_material_atlases() {
         renderer.unload_texture(atlas)?;

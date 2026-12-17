@@ -4,6 +4,87 @@ use zeph_rhi::VisibilityMesh;
 use super::*;
 
 #[test]
+fn packed_patches_follow_reordered_visibility_and_camera_changes() -> Result<()> {
+    let mesh = VisibilityMesh::new_authored(
+        vec![
+            zeph_rhi::VisibilityMaterialVertex {
+                normal_roughness: [0., 0., 1., 1.5],
+                ..Default::default()
+            };
+            3
+        ],
+        vec![0, 1, 2],
+        vec![vec![3]],
+    )?;
+    let pose = |x| VisibilityInstance {
+        center_half_size: [x, 0., 0.5, 0.1],
+        color: [1.; 4],
+    };
+    let mut group = vec![pose(0.); 259];
+    group[0] = pose(-1.);
+    group[128] = pose(2.);
+    let base = ResidentVisibilityInstances::new_partitioned_authored_groups(
+        vec![group],
+        [1, 127, 128, 258],
+    )?;
+    let mut selection = DirectSelection::default();
+    let mut slots = Vec::new();
+    let mut packed = Vec::new();
+    for (shift, first, middle, last, reuse) in [
+        (0., 0., 2., 0., false),
+        (0., 2., 0., 0., false),
+        (0., 2., 0.3, 0.3, true),
+        (-0.5, 2., 0.3, 0.3, false),
+        (-0.5, 2., 0.5, 0.5, true),
+        (-0.5, 0., 2., 2., false),
+        (-0.5, 0.1, 2., 2., true),
+    ] {
+        let view = VisibilityView::new([
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [shift, 0., 0., 1.],
+        ])?;
+        let moved = base.with_pose_updates(&[
+            (1, pose(first).center_half_size),
+            (127, pose(last).center_half_size),
+            (128, pose(middle).center_half_size),
+            (258, pose(last).center_half_size),
+        ])?;
+        let frame = VisibilityFrame::with_mesh(view, &mesh, &moved);
+        assert_eq!(selection.select(frame, &mut slots), reuse);
+        let before = packed.clone();
+        if reuse {
+            let writes = selection.patch(frame, &slots, &mut packed);
+            let changed: Vec<_> = (0..packed.len())
+                .filter(|&i| before[i].center_half_size != packed[i].center_half_size)
+                .collect();
+            assert!(!changed.is_empty());
+            assert_eq!(
+                writes.iter().cloned().flatten().collect::<Vec<_>>(),
+                changed
+            );
+        } else {
+            packed = slots.iter().map(|&s| *frame.instance(s as usize)).collect();
+        }
+        let expected: Vec<_> = (0..259).filter(|&i| frame.camera_contains(i)).collect();
+        assert!(
+            slots
+                .iter()
+                .map(|&s| s as usize)
+                .eq(expected.iter().copied())
+        );
+        for (&slot, actual) in expected.iter().zip(&packed) {
+            assert_eq!(
+                actual.center_half_size,
+                frame.instance(slot).center_half_size
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn direct_selection_reuses_static_slots_across_motion() -> Result<()> {
     let mesh = VisibilityMesh::new(
         vec![

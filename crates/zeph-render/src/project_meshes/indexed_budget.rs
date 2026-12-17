@@ -49,6 +49,7 @@ pub(super) fn indexed_submission_needed(
     vertices: usize,
 ) -> bool {
     definition.source_mesh_coordinates
+        || definition.occlusion_culling
         || vertices > MAX_VERTICES
         || has_foliage_wind(scene)
         || has_foliage_density(scene)
@@ -139,6 +140,10 @@ impl Project {
         ensure!(
             !definition.source_mesh_coordinates || indexed,
             "source mesh coordinates require an indexed entity scene"
+        );
+        ensure!(
+            !definition.occlusion_culling || indexed,
+            "occlusion culling requires an indexed entity scene"
         );
         ensure!(
             (hdr.is_some() && indexed) || !has_foliage_wind(scene),

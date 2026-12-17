@@ -242,6 +242,12 @@ impl Lighting {
         if !inputs.uploads_flat_vertices() {
             frame.vertices = &[];
         }
+        if let Some(target) = &self.target {
+            frame.uniforms.cull_lights_for_upload(zeph_rhi::Extent {
+                width: target.extent.width,
+                height: target.extent.height,
+            });
+        }
         self.inputs
             .write(frame, needs_srgb_encoding(format))
             .context("upload Vulkan lighting uniforms and geometry")

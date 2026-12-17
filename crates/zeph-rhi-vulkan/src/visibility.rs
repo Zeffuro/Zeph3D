@@ -211,6 +211,7 @@ fn instance_attributes(location: u32) -> [vk::VertexInputAttributeDescription; 2
 #[derive(Default)]
 pub(crate) struct IndexedVisibility {
     compact: Vec<VisibilityInstance>,
+    camera_occlusion: Vec<bool>,
     basis_vertices: Vec<BasisVertex>,
     lod_slots: Vec<u32>,
     lod_bins: VisibilityLodBins,
@@ -325,11 +326,15 @@ impl IndexedVisibility {
                 && view.clip_from_world() == clip
                 && (!resident.has_camera_distances() || view.eye() == batch.view.eye())
         }) && self.lod_view == batch.lod_view()
+            && self.camera_occlusion == batch.camera_occlusion()
             && (self.compact.is_empty() || same_mesh)
         {
             return Ok(false);
         }
         self.prepared = None;
+        batch
+            .camera_occlusion()
+            .clone_into(&mut self.camera_occlusion);
         self.compact.clear();
         self.lod_view = batch.lod_view();
         self.tiers = None;

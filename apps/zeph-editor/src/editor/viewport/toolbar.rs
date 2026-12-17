@@ -59,7 +59,9 @@ impl Editor {
                     return None;
                 }
                 let editing = self.session.has_active_transaction();
+                self.lighting_button(ui);
                 if compact {
+                    self.viewport_views(ui);
                     self.tool_action(ui, actions::PLAY_START, None);
                     let button = ui.button("Viewport tools");
                     if button.clicked() {
@@ -68,6 +70,7 @@ impl Editor {
                     return Some(button);
                 }
                 self.viewport_scene_tools(ui, editing);
+                self.viewport_views(ui);
                 self.viewport_step_controls(ui, editing);
                 self.viewport_quality_controls(ui, editing);
                 self.tool_action(ui, actions::PLAY_START, None);
@@ -85,6 +88,7 @@ impl Editor {
         } else {
             self.viewport_tools.compact_toolbar_open = false;
         }
+        self.lighting_window(ui.ctx());
         grid
     }
 
@@ -111,6 +115,7 @@ impl Editor {
         );
         self.tool_action(ui, actions::PLAY_STEP, Some("Step"));
         self.tool_action(ui, actions::PLAY_STOP, Some("Stop"));
+        self.play_script_errors(ui);
         if compact {
             ui.end_row();
         } else {

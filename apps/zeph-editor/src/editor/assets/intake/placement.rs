@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use zeph_asset::AssetId;
 use zeph_ui::{Layer, Layout};
 
-use super::{IntakeReport, MAX_DROPPED_FILES, stage};
+use super::{IntakeReport, MAX_DROPPED_FILES, Options, stage};
 use crate::editor::assets::{
     AssetBrowser, BrowserKind, DraggedAsset, Outcome,
     jobs::{Job, JobKind, JobResult},
@@ -99,6 +99,29 @@ impl AssetBrowser {
         cooker: Option<PathBuf>,
         placement: Option<ImportPlacement>,
     ) -> Result<()> {
+        let has_model = paths.iter().any(|path| is_model_source(path));
+        self.start_intake_with_options(paths, self.intake_options(cooker), placement)?;
+        if has_model {
+            self.form.texture_encoding = None;
+        }
+        Ok(())
+    }
+
+    pub(in crate::editor::assets) fn intake_options(&self, cooker: Option<PathBuf>) -> Options {
+        Options {
+            cooker,
+            ask: self.ask_mesh_textures,
+            texture_encoding: self.form.texture_encoding,
+            settings: None,
+        }
+    }
+
+    pub(in crate::editor::assets) fn start_intake_with_options(
+        &mut self,
+        paths: Vec<PathBuf>,
+        options: Options,
+        placement: Option<ImportPlacement>,
+    ) -> Result<()> {
         ensure!(
             self.job.is_none(),
             "An asset job is already running. Drop the files again when it finishes."
@@ -132,13 +155,17 @@ impl AssetBrowser {
             None => JobKind::Intake,
         };
         ensure!(
-            kind == JobKind::SourceIntake || cooker.as_ref().is_none_or(|path| path.is_absolute()),
+            kind == JobKind::SourceIntake
+                || options
+                    .cooker
+                    .as_ref()
+                    .is_none_or(|path| path.is_absolute()),
             "The cooker executable path must be absolute"
         );
         let root = self.root.clone();
         self.job = Some(Job::start(kind, move |progress| {
             Ok(JobResult::Intake {
-                intake: Box::new(stage(&root, paths, cooker, progress)?),
+                intake: Box::new(stage(&root, paths, options, progress)?),
                 placement,
             })
         })?);

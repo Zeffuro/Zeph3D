@@ -2,13 +2,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
 
-use super::{AssetBrowser, ImportPlacement, intake::MAX_DROPPED_FILES};
+use super::{
+    AssetBrowser, ImportPlacement,
+    intake::{MAX_DROPPED_FILES, Options, is_model_source},
+};
 
 const MAX_PENDING_DROPS: usize = 16;
 
 pub(super) struct QueuedFileDrop {
     paths: Vec<PathBuf>,
-    cooker: Option<PathBuf>,
+    options: Options,
     placement: Option<ImportPlacement>,
     generation: u64,
 }
@@ -32,7 +35,7 @@ impl AssetBrowser {
         );
         self.defer_file_drop(QueuedFileDrop {
             paths,
-            cooker,
+            options: self.intake_options(cooker),
             placement: None,
             generation,
         })
@@ -51,7 +54,7 @@ impl AssetBrowser {
         };
         self.defer_file_drop(QueuedFileDrop {
             paths: vec![path],
-            cooker: self.form.cooker_path(),
+            options: self.intake_options(self.form.cooker_path()),
             placement: Some(placement),
             generation,
         })
@@ -62,6 +65,9 @@ impl AssetBrowser {
             self.file_drops.len() < MAX_PENDING_DROPS,
             "The file drop queue is full"
         );
+        if drop.paths.iter().any(|path| is_model_source(path)) {
+            self.form.texture_encoding = None;
+        }
         self.file_drops.push_back(drop);
         Ok(())
     }
@@ -119,6 +125,29 @@ impl AssetBrowser {
                 "Placement changed while the file drop was waiting. Drop it again in the current scene."
             );
         }
-        self.queue_intake(drop.paths, drop.cooker, drop.placement)
+        self.start_intake_with_options(drop.paths, drop.options, drop.placement)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn queued_drops_capture_their_own_texture_options() -> Result<()> {
+    use super::{tests::asset_fixture, texture_policy::Encoding};
+
+    let (_fixture, root) = asset_fixture()?;
+    let mut browser = AssetBrowser::new(root.path());
+    browser.ask_mesh_textures = true;
+    browser.form.texture_encoding = Some(Encoding::Balanced);
+    browser.submit_intake_file_drop(vec![root.path().join("first.glb")], None, Some(7))?;
+    assert_eq!(browser.form.texture_encoding, None);
+    browser.ask_mesh_textures = false;
+    browser.submit_intake_file_drop(vec![root.path().join("second.gltf")], None, Some(7))?;
+    browser.form.texture_encoding = Some(Encoding::Rgba8);
+    let first = &browser.file_drops[0].options;
+    assert_eq!(first.texture_encoding, Some(Encoding::Balanced));
+    assert!(first.ask);
+    let second = &browser.file_drops[1].options;
+    assert_eq!(second.texture_encoding, None);
+    assert!(!second.ask);
+    Ok(())
 }

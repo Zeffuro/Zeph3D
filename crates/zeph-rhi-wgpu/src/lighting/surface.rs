@@ -1,11 +1,27 @@
 use anyhow::Result;
 use zeph_rhi::Extent;
 
+use super::screen_ao::ScreenAo;
 use super::{
     DEPTH_FORMAT, HDR_FORMAT, SAMPLED_ATTACHMENT, VERTEX_BUFFERS, attachment, bind_group,
     bind_layout, pipeline, texture_binding,
 };
 use crate::gpu_errors;
+
+pub(super) fn sample_pattern(source: &'static str) -> std::borrow::Cow<'static, str> {
+    let shift = match std::env::var("ZEPH_AO_TILE").as_deref() {
+        Ok("2") => 1,
+        Ok("4") => 2,
+        Ok("8") => 3,
+        _ => return source.into(),
+    };
+    // Nearby lanes can fetch the same ring from adjacent texels without reducing sample count.
+    let pattern = "var pattern = u32(pixel.x) ^ (u32(pixel.y) * 0x9e3779b9u);";
+    assert!(source.contains(pattern));
+    let tile = format!("let tile = vec2u(pixel) >> vec2u({shift}u);");
+    let hash = "var pattern = tile.x ^ (tile.y * 0x9e3779b9u);";
+    source.replace(pattern, &format!("{tile} {hash}")).into()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AoShade {
@@ -25,42 +41,31 @@ impl AoShade {
 }
 
 pub(super) struct Surface {
+    pub(super) screen: Option<ScreenAo>,
     pub(super) position: wgpu::TextureView,
     depth: Option<wgpu::TextureView>,
     pub(super) group: wgpu::BindGroup,
     pub(super) fill: wgpu::RenderPipeline,
-    pub(super) shade: wgpu::RenderPipeline,
     pub(super) layout: wgpu::BindGroupLayout,
-    opaque_shade: Option<OpaqueShade>,
+    opaque_layout: Option<wgpu::BindGroupLayout>,
     opaque_group: Option<wgpu::BindGroup>,
     extent: Extent,
     sampled_depth: bool,
-}
-
-struct OpaqueShade {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
 }
 
 impl Surface {
     pub(super) fn new(
         device: &wgpu::Device,
         extent: Extent,
-        samples: u32,
-        shader: &wgpu::ShaderModule,
+        (shader, uniforms): (&wgpu::ShaderModule, &wgpu::Buffer),
         scene_layout: &wgpu::BindGroupLayout,
-        shade_layout: &wgpu::BindGroupLayout,
-        sampled_depth: bool,
+        (sampled_depth, compact, screen_scale): (bool, bool, Option<u32>),
     ) -> Self {
-        let layout = bind_layout(
-            device,
-            "Lighting surface layout",
-            &[texture_binding(
-                0,
-                wgpu::TextureSampleType::Float { filterable: false },
-                wgpu::TextureViewDimension::D2,
-            )],
-        );
+        let (position, depth) = targets(device, extent, sampled_depth, compact);
+        let screen =
+            screen_scale.map(|scale| ScreenAo::new(device, uniforms, &position, extent, scale));
+        let layout = surface_layout(device, screen.is_some(), false);
+        let group = surface_group(device, &layout, &position, screen.as_ref(), None);
         let fill = pipeline(
             device,
             shader,
@@ -70,72 +75,18 @@ impl Surface {
             true,
             1,
         );
-        let shade = pipeline(
-            device,
-            shader,
-            &[Some(scene_layout), Some(shade_layout), Some(&layout)],
-            ("vs_lit", &VERTEX_BUFFERS),
-            Some(("fs_lit_ao", HDR_FORMAT)),
-            true,
-            samples,
-        );
-        let (position, depth, group) = targets(device, extent, &layout, sampled_depth);
         Self {
+            screen,
             position,
             depth: Some(depth),
             group,
             fill,
-            shade,
             layout,
-            opaque_shade: None,
+            opaque_layout: None,
             opaque_group: None,
             extent,
             sampled_depth,
         }
-    }
-
-    pub(super) fn prepare_opaque_shade(
-        &mut self,
-        device: &wgpu::Device,
-        shader: &wgpu::ShaderModule,
-        scene: &wgpu::BindGroupLayout,
-        shade: &wgpu::BindGroupLayout,
-    ) -> Result<()> {
-        if self.opaque_shade.is_none() {
-            self.opaque_shade = Some(gpu_errors(
-                device,
-                "creating opaque AO depth shade",
-                || {
-                    let layout = bind_layout(
-                        device,
-                        "Opaque AO depth layout",
-                        &[
-                            texture_binding(
-                                0,
-                                wgpu::TextureSampleType::Float { filterable: false },
-                                wgpu::TextureViewDimension::D2,
-                            ),
-                            texture_binding(
-                                1,
-                                wgpu::TextureSampleType::Depth,
-                                wgpu::TextureViewDimension::D2,
-                            ),
-                        ],
-                    );
-                    let pipeline = pipeline(
-                        device,
-                        shader,
-                        &[Some(scene), Some(shade), Some(&layout)],
-                        ("vs_lit", &VERTEX_BUFFERS),
-                        Some(("fs_lit_ao_depth", HDR_FORMAT)),
-                        true,
-                        1,
-                    );
-                    OpaqueShade { layout, pipeline }
-                },
-            )?);
-        }
-        Ok(())
     }
 
     pub(super) fn prepare_targets(
@@ -144,12 +95,22 @@ impl Surface {
         extent: Extent,
         sampled_depth: bool,
         opaque: bool,
+        compact: bool,
     ) -> Result<()> {
-        if self.extent != extent {
-            let (position, depth, group) = gpu_errors(device, "resizing wgpu AO targets", || {
-                targets(device, extent, &self.layout, sampled_depth)
-            })?;
+        if self.extent != extent || self.position.texture().format() != position_format(compact) {
+            let (position, depth, group, screen) =
+                gpu_errors(device, "resizing wgpu AO targets", || {
+                    let (position, depth) = targets(device, extent, sampled_depth, compact);
+                    let screen = self
+                        .screen
+                        .as_ref()
+                        .map(|s| s.resized(device, &position, extent));
+                    let group =
+                        surface_group(device, &self.layout, &position, screen.as_ref(), None);
+                    (position, depth, group, screen)
+                })?;
             (self.position, self.depth, self.group) = (position, Some(depth), group);
+            self.screen = screen;
             self.extent = extent;
             self.sampled_depth = sampled_depth;
             self.opaque_group = None;
@@ -163,15 +124,20 @@ impl Surface {
         if !opaque {
             self.opaque_group = None;
         } else if self.opaque_group.is_none() {
-            self.opaque_group = Some(gpu_errors(device, "binding opaque AO depth", || {
-                bind_group(
+            if self.opaque_layout.is_none() {
+                self.opaque_layout = Some(gpu_errors(
                     device,
-                    "Opaque AO depth textures",
-                    &self.opaque_shader().layout,
-                    &[
-                        wgpu::BindingResource::TextureView(&self.position),
-                        wgpu::BindingResource::TextureView(self.depth()),
-                    ],
+                    "creating opaque AO depth layout",
+                    || surface_layout(device, self.screen.is_some(), true),
+                )?);
+            }
+            self.opaque_group = Some(gpu_errors(device, "binding opaque AO depth", || {
+                surface_group(
+                    device,
+                    self.shade_layout(AoShade::OpaqueDepth),
+                    &self.position,
+                    self.screen.as_ref(),
+                    Some(self.depth()),
                 )
             })?);
         }
@@ -198,17 +164,11 @@ impl Surface {
 
     pub(super) fn shade_layout(&self, ao: AoShade) -> &wgpu::BindGroupLayout {
         if ao == AoShade::OpaqueDepth {
-            &self.opaque_shader().layout
+            self.opaque_layout
+                .as_ref()
+                .expect("prepared opaque AO depth layout")
         } else {
             &self.layout
-        }
-    }
-
-    pub(super) fn shade_pipeline(&self, ao: AoShade) -> &wgpu::RenderPipeline {
-        if ao == AoShade::OpaqueDepth {
-            &self.opaque_shader().pipeline
-        } else {
-            &self.shade
         }
     }
 
@@ -221,36 +181,68 @@ impl Surface {
             &self.group
         }
     }
+}
 
-    fn opaque_shader(&self) -> &OpaqueShade {
-        self.opaque_shade
-            .as_ref()
-            .expect("prepared opaque AO depth pipeline")
+pub(super) fn position_format(compact: bool) -> wgpu::TextureFormat {
+    if compact {
+        wgpu::TextureFormat::R32Float
+    } else {
+        HDR_FORMAT
     }
 }
 
 fn targets(
     device: &wgpu::Device,
     extent: Extent,
-    layout: &wgpu::BindGroupLayout,
     sampled_depth: bool,
-) -> (wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup) {
+    compact: bool,
+) -> (wgpu::TextureView, wgpu::TextureView) {
     let position = attachment(
         device,
         "Lighting surface position",
         extent,
-        HDR_FORMAT,
+        position_format(compact),
         1,
         SAMPLED_ATTACHMENT,
     );
     let depth = depth_target(device, extent, sampled_depth);
-    let group = bind_group(
-        device,
-        "Lighting surface texture",
-        layout,
-        &[wgpu::BindingResource::TextureView(&position)],
-    );
-    (position, depth, group)
+    (position, depth)
+}
+
+fn surface_layout(device: &wgpu::Device, screen: bool, depth: bool) -> wgpu::BindGroupLayout {
+    let mut entries = Vec::with_capacity(3);
+    for binding in 0..=u32::from(screen) {
+        entries.push(texture_binding(
+            binding,
+            wgpu::TextureSampleType::Float { filterable: false },
+            wgpu::TextureViewDimension::D2,
+        ));
+    }
+    if depth {
+        entries.push(texture_binding(
+            entries.len() as u32,
+            wgpu::TextureSampleType::Depth,
+            wgpu::TextureViewDimension::D2,
+        ));
+    }
+    bind_layout(device, "Lighting surface layout", &entries)
+}
+
+fn surface_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    position: &wgpu::TextureView,
+    screen: Option<&ScreenAo>,
+    depth: Option<&wgpu::TextureView>,
+) -> wgpu::BindGroup {
+    let mut views = vec![wgpu::BindingResource::TextureView(position)];
+    if let Some(screen) = screen {
+        views.push(wgpu::BindingResource::TextureView(&screen.resolved));
+    }
+    if let Some(depth) = depth {
+        views.push(wgpu::BindingResource::TextureView(depth));
+    }
+    bind_group(device, "Lighting surface textures", layout, &views)
 }
 
 fn depth_target(device: &wgpu::Device, extent: Extent, sampled: bool) -> wgpu::TextureView {

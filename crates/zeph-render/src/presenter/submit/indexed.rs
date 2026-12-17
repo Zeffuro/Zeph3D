@@ -270,9 +270,15 @@ impl SceneRenderer {
             frame.indexed_sprite_ranges
         };
         frame.visibility = has_mesh.then(|| {
-            VisibilityFrame::with_mesh(view, mesh, batch.resident_instances())
+            let visibility = VisibilityFrame::with_mesh(view, mesh, batch.resident_instances())
                 .with_deforming_geometry(batch.has_deforming_geometry())
-                .with_script_bases(batch.may_use_script_bases())
+                .with_script_bases(batch.may_use_script_bases());
+            if scene.occlusion_culling {
+                batch.occlude(visibility, extent, &mut self.camera_occlusion);
+                visibility.with_camera_occlusion(&self.camera_occlusion)
+            } else {
+                visibility
+            }
         });
         Ok(frame)
     }

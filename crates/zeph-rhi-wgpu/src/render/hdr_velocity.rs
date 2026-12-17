@@ -13,6 +13,8 @@ impl RenderDevice {
             && limits.max_uniform_buffers_per_shader_stage >= 2
             && (frame.draws.first().and_then(opaque_material).is_none()
                 || (limits.max_bind_groups >= 4
+                    && limits.max_bindings_per_bind_group >= 11
+                    && limits.max_uniform_buffers_per_shader_stage >= 3
                     && limits.max_sampled_textures_per_shader_stage >= 6
                     && limits.max_vertex_buffers >= 3
                     && limits.max_vertex_attributes >= 9))

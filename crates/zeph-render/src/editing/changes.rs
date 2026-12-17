@@ -775,7 +775,9 @@ fn same_hdr(a: &HdrSettings, b: &HdrSettings) -> bool {
     a.exposure_ev.to_bits() == b.exposure_ev.to_bits()
         && a.environment == b.environment
         && a.environment_map == b.environment_map
+        && a.environment_intensity.to_bits() == b.environment_intensity.to_bits()
         && a.sun_intensity.to_bits() == b.sun_intensity.to_bits()
+        && same_optional(a.sun_direction, b.sun_direction, same_vector)
         && same_local_lights(&a.local_lights, &b.local_lights)
         && same_optional(a.fog, b.fog, FogSettings::same_authored_value)
         && same_optional(

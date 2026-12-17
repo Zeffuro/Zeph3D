@@ -174,6 +174,14 @@ fn vs_hdr_indexed_blend_basis(
     return indexed_hdr_basis_surface(input, center, tint, basis, 2.0);
 }
 
+@fragment
+fn fs_hdr_opaque_depth(vertex: HdrMaterialVertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    if vertex.flags_metallic.x == 1.0 && !front {
+        discard;
+    }
+    return vec4f(0.0);
+}
+
 fn hdr_shade_solid(vertex: HdrMaterialVertex, front: bool, ambient: f32) -> vec4f {
     let geometric = unit(vertex.normal_roughness.xyz);
     let normal = hdr_normal_direction(vertex, front) * geometric;

@@ -712,6 +712,16 @@ fn animation_state_machine_inspector_keeps_controller_conditions_without_a_contr
         transition.when,
         AnimationCondition::ControllerAirborneOutsideStep,
     );
+    click(&mut transition, &options, "Airborne outside autostep");
+    click(&mut transition, &options, "Movement direction");
+    click(&mut transition, &options, "Forward");
+    click(&mut transition, &options, "Backward left");
+    assert_eq!(
+        transition.when,
+        AnimationCondition::ControllerDirection {
+            direction: zeph_render::AnimationDirection::BackwardLeft,
+        },
+    );
 
     options.controller = Controller::TopDown2d(true);
     transition.when = options.pressed();
@@ -722,6 +732,7 @@ fn animation_state_machine_inspector_keeps_controller_conditions_without_a_contr
     assert!(position(&output, "Controller airborne").is_none());
     assert!(position(&output, "Airborne outside autostep").is_none());
     assert!(position(&output, "Vertical speed").is_none());
+    assert!(position(&output, "Movement direction").is_none());
     click(&mut transition, &options, "Movement speed");
     assert_eq!(
         transition.when,

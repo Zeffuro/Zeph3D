@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use zeph_rhi::{
     Draw, Frame, HdrTemporalInputs, HdrWorldSpriteMode, IndexedTransparency, LightingPlan,
-    LightingStage, SHADOW_SIZE, graph::CompiledGraph,
+    LightingStage, graph::CompiledGraph,
 };
 
 use super::{
     AoShade, DrawGeometry, Lighting, MaterialPass, ShadePhase, depth_attachment,
-    materials::MaterialRadiance, shadow_tile,
+    materials::MaterialRadiance, radiance::FlatDraw, shadow_tile,
 };
 use crate::{
     ascii::AsciiResolve,
@@ -53,6 +53,7 @@ pub(crate) struct LightingOutput<'a> {
     pub radiance: Option<&'a mut ShadeCache>,
     pub cull: Option<&'a Visibility>,
     pub ray_shadows: bool,
+    pub skip_directional: bool,
     pub overlay: Option<(&'a wgpu::Buffer, &'a Textures)>,
     pub indexed_sprites: Option<(&'a wgpu::Buffer, &'a Textures)>,
     pub terrain: Option<(u32, &'a wgpu::BindGroup)>,
@@ -75,6 +76,7 @@ impl Lighting {
             mut radiance,
             cull,
             ray_shadows,
+            skip_directional,
             overlay,
             indexed_sprites,
             terrain,
@@ -109,6 +111,8 @@ impl Lighting {
                 &self.targets.resolve_group,
             )
         };
+        let side = shadow_map.texture().height();
+        let refresh_tile = self.directional_tile_to_refresh();
         let bloom = if lighting.uses_bloom() {
             Some(self.bloom.as_ref().expect("bloom resources were prepared"))
         } else {
@@ -116,8 +120,9 @@ impl Lighting {
         };
         let screen_edges = plan.supports_screen_edges() && lighting.uses_screen_edges();
         let opaque_surface = (lighting.uses_ao() || screen_edges)
-            .then(|| self.surface.as_ref().expect("prepared opaque surface"));
+            .then(|| self.surface.as_deref().expect("prepared opaque surface"));
         let surface = opaque_surface.filter(|_| lighting.uses_ao());
+        let screen_ao = surface.and_then(|s| s.screen.as_ref());
         let opaque_ao_depth = plan.samples_opaque_ao_depth();
         let ao = match (surface, opaque_ao_depth) {
             (Some(_), true) => AoShade::OpaqueDepth,
@@ -127,6 +132,17 @@ impl Lighting {
         let velocity_shade = temporal
             .filter(|pass| pass.velocity)
             .map(|_| self.velocity_shade(surface.is_some()));
+        let shade_motion = temporal.and_then(|pass| pass.indexed_motion);
+        let flat_shade = self.flat_shade(
+            device,
+            FlatDraw {
+                vertices: terrain.map_or(0, |(count, _)| count)..vertices,
+                ao,
+                radiance: radiance.is_some(),
+                indexed_motion: shade_motion.is_some(),
+            },
+            velocity_shade.and_then(|shade| shade.flat.as_ref()),
+        )?;
         let local = lighting.uses_local_shadows().then(|| {
             self.local_shadows
                 .as_ref()
@@ -204,12 +220,19 @@ impl Lighting {
                     );
                     continue;
                 }
+                LightingStage::Shadow if skip_directional => continue,
                 LightingStage::Shadow => (
                     "Directional shadow",
                     0,
                     Some(&self.shadow),
                     None,
-                    Some(depth_attachment(shadow_map, wgpu::StoreOp::Store)),
+                    Some({
+                        let mut depth = depth_attachment(shadow_map, wgpu::StoreOp::Store);
+                        if refresh_tile.is_some() {
+                            depth.depth_ops.as_mut().unwrap().load = wgpu::LoadOp::Load;
+                        }
+                        depth
+                    }),
                     None,
                 ),
                 LightingStage::LocalShadow => {
@@ -226,17 +249,7 @@ impl Lighting {
                 LightingStage::Shade => (
                     "HDR shade",
                     1,
-                    Some(if radiance_vertices.is_some() {
-                        self.radiance_shade[ao.index()]
-                            .as_ref()
-                            .expect("prepared 3D radiance shade")
-                    } else {
-                        velocity_shade
-                            .and_then(|shade| shade.flat.as_ref())
-                            .unwrap_or_else(|| {
-                                surface.map_or(&self.shade, |surface| surface.shade_pipeline(ao))
-                            })
-                    }),
+                    flat_shade,
                     Some(shade_weighted.map_or_else(
                         || {
                             color_attachment(
@@ -397,7 +410,7 @@ impl Lighting {
                     (
                         "HDR opaque surface",
                         4,
-                        Some(&surface.fill),
+                        self.ao_inverse.is_none().then_some(&surface.fill),
                         Some(color_attachment(
                             &surface.position,
                             None,
@@ -436,9 +449,7 @@ impl Lighting {
                 }
                 LightingStage::Readback | LightingStage::Present => break,
             };
-            let indexed_motion = temporal
-                .and_then(|pass| pass.indexed_motion)
-                .filter(|_| stage == LightingStage::Shade);
+            let indexed_motion = shade_motion.filter(|_| stage == LightingStage::Shade);
             let colors = [
                 color,
                 indexed_motion
@@ -457,7 +468,8 @@ impl Lighting {
                 timestamp_writes: timing.as_ref().filter(|_| !composing).map(
                     |(timing, indices)| {
                         let index = indices[index].expect("active lighting timestamp");
-                        if (stage == LightingStage::Shade && shade_weighted.is_some())
+                        if (stage == LightingStage::Surface && screen_ao.is_some())
+                            || (stage == LightingStage::Shade && shade_weighted.is_some())
                             || (stage == LightingStage::ToneMap && fxaa.is_some())
                         {
                             timing.pass_start(index)
@@ -479,6 +491,11 @@ impl Lighting {
                 );
                 pass.set_bind_group(0, &self.scene_group, &[]);
                 pass.set_bind_group(1, shade_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if let (LightingStage::Shadow, Some(tile), Some(atlas)) = (stage, refresh_tile, atlas) {
+                shadow_tile(&mut pass, tile * side, 0, side);
+                pass.set_pipeline(&atlas.clear);
                 pass.draw(0..3, 0..1);
             }
             if let Some(pipeline) = pipeline.filter(|_| indexed_motion.is_none()) {
@@ -511,7 +528,7 @@ impl Lighting {
                 continue;
             }
             if let (LightingStage::Shadow, Some(_)) = (stage, atlas) {
-                shadow_tile(&mut pass, 0, 0, SHADOW_SIZE);
+                shadow_tile(&mut pass, 0, 0, side);
             }
             let indexed_radiance = radiance_vertices
                 .as_ref()
@@ -565,7 +582,9 @@ impl Lighting {
                     }
                 }
             }
-            if let Some(geometry) = &geometry {
+            if let Some(geometry) = &geometry
+                && !(stage == LightingStage::Shadow && refresh_tile == Some(1))
+            {
                 let submission = shade_submission
                     .as_deref_mut()
                     .filter(|_| {
@@ -680,8 +699,10 @@ impl Lighting {
                     IndexedTransparency::Sorted,
                 );
             }
-            if let (LightingStage::Shadow, Some(atlas)) = (stage, atlas) {
-                shadow_tile(&mut pass, SHADOW_SIZE, 0, SHADOW_SIZE);
+            if let (LightingStage::Shadow, Some(atlas)) = (stage, atlas)
+                && refresh_tile != Some(0)
+            {
+                shadow_tile(&mut pass, side, 0, side);
                 if vertices != 0 {
                     pass.set_pipeline(&atlas.far);
                     pass.set_bind_group(0, &self.scene_group, &[]);
@@ -697,6 +718,19 @@ impl Lighting {
                         None,
                     );
                 }
+            }
+            if stage == LightingStage::Surface
+                && let Some(screen) = screen_ao
+            {
+                drop(pass);
+                let writes =
+                    timing
+                        .as_ref()
+                        .map(|(timing, indices)| wgpu::ComputePassTimestampWrites {
+                            beginning_of_pass_write_index: None,
+                            ..timing.compute_writes(indices[4].expect("active AO timestamp"))
+                        });
+                screen.encode(encoder, writes);
             }
         }
         Ok(Some(plan.graph()))

@@ -1,0 +1,287 @@
+{
+  "id": "passage-night",
+  "title": "Meridian | Lantern Passage",
+  "background": [0.009, 0.022, 0.048],
+  "cameras": {
+    "play": "tour",
+    "views": [
+      {
+        "id": "tour",
+        "name": "Through the arches",
+        "pose": {"target": [0, 0.12, 5.2], "yaw": -0.0469781, "pitch": -0.0479025, "distance": 10.2330152, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+      },
+      {
+        "id": "approach",
+        "name": "Approach",
+        "pose": {"target": [0, 0.12, 5.2], "yaw": -0.0469781, "pitch": -0.0479025, "distance": 10.2330152, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+      },
+      {
+        "id": "entry",
+        "name": "Outer arch",
+        "pose": {"target": [0.04, 0.1, 2.7], "yaw": -0.0297363, "pitch": -0.0367943, "distance": 7.0679063, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+      },
+      {
+        "id": "hall",
+        "name": "Gallery",
+        "pose": {"target": [0, -0.17, 0.2], "yaw": 0.0380099, "pitch": -0.0688552, "distance": 7.1220081, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+      },
+      {
+        "id": "exit",
+        "name": "Inner arch",
+        "pose": {"target": [0.02, 0.16, -0.12], "yaw": 0.084858, "pitch": -0.0309984, "distance": 4.8397314, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+      },
+      {
+        "id": "court",
+        "name": "Meridian",
+        "pose": {"target": [0, 0.51, -0.26], "yaw": 0.2197436, "pitch": -0.0222897, "distance": 4.0380812, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+      }
+    ],
+    "motion": {
+      "tour": {
+        "type": "path",
+        "keys": [
+          {
+            "time": 0.0,
+            "interpolation": "linear",
+            "pose": {"target": [0.0, 0.12, 5.2], "yaw": -0.0469781, "pitch": -0.0479025, "distance": 10.2330152, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 0.25,
+            "interpolation": "linear",
+            "pose": {"target": [0.001719, 0.121784, 5.138151], "yaw": -0.0470044, "pitch": -0.0474341, "distance": 10.1255552, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 0.5,
+            "interpolation": "linear",
+            "pose": {"target": [0.00625, 0.125937, 4.965625], "yaw": -0.0469598, "pitch": -0.0461783, "distance": 9.8363179, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 0.75,
+            "interpolation": "linear",
+            "pose": {"target": [0.012656, 0.130664, 4.701953], "yaw": -0.0466388, "pitch": -0.0443295, "distance": 9.415024, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 1.0,
+            "interpolation": "linear",
+            "pose": {"target": [0.02, 0.134167, 4.366667], "yaw": -0.0457845, "pitch": -0.0420934, "distance": 8.9113899, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 1.25,
+            "interpolation": "linear",
+            "pose": {"target": [0.027344, 0.134648, 3.979297], "yaw": -0.0440689, "pitch": -0.0397441, "distance": 8.3751296, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 1.5,
+            "interpolation": "linear",
+            "pose": {"target": [0.03375, 0.130312, 3.559375], "yaw": -0.0410924, "pitch": -0.0376795, "distance": 7.8559531, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 1.75,
+            "interpolation": "linear",
+            "pose": {"target": [0.038281, 0.119362, 3.126432], "yaw": -0.0364271, "pitch": -0.036461, "distance": 7.4036049, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 2.0,
+            "interpolation": "linear",
+            "pose": {"target": [0.04, 0.1, 2.7], "yaw": -0.0297363, "pitch": -0.0367943, "distance": 7.0679063, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 2.25,
+            "interpolation": "linear",
+            "pose": {"target": [0.034219, 0.042813, 2.141094], "yaw": -0.0164012, "pitch": -0.0427784, "distance": 6.9802919, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 2.5,
+            "interpolation": "linear",
+            "pose": {"target": [0.02125, -0.050833, 1.417917], "yaw": 0.0031733, "pitch": -0.0538057, "distance": 7.1007277, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 2.75,
+            "interpolation": "linear",
+            "pose": {"target": [0.007656, -0.136563, 0.710781], "yaw": 0.022644, "pitch": -0.0640108, "distance": 7.219288, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 3.0,
+            "interpolation": "linear",
+            "pose": {"target": [0.0, -0.17, 0.2], "yaw": 0.0380099, "pitch": -0.0688552, "distance": 7.1220081, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 3.25,
+            "interpolation": "linear",
+            "pose": {"target": [0.001719, -0.126969, -0.039656], "yaw": 0.0487209, "pitch": -0.0655328, "distance": 6.6677074, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 3.5,
+            "interpolation": "linear",
+            "pose": {"target": [0.00875, -0.03525, -0.11325], "yaw": 0.0581895, "pitch": -0.0555736, "distance": 5.997394, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 3.75,
+            "interpolation": "linear",
+            "pose": {"target": [0.016406, 0.071594, -0.110219], "yaw": 0.0693677, "pitch": -0.0419466, "distance": 5.3189594, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 4.0,
+            "interpolation": "linear",
+            "pose": {"target": [0.02, 0.16, -0.12], "yaw": 0.084858, "pitch": -0.0309984, "distance": 4.8397314, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 4.25,
+            "interpolation": "linear",
+            "pose": {"target": [0.018519, 0.233148, -0.162315], "yaw": 0.1070065, "pitch": -0.0258145, "distance": 4.5629816, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 4.5,
+            "interpolation": "linear",
+            "pose": {"target": [0.014815, 0.311185, -0.197185], "yaw": 0.1351213, "pitch": -0.022726, "distance": 4.3517426, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 4.75,
+            "interpolation": "linear",
+            "pose": {"target": [0.01, 0.386, -0.2245], "yaw": 0.1652074, "pitch": -0.0214243, "distance": 4.2011528, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 5.0,
+            "interpolation": "linear",
+            "pose": {"target": [0.005185, 0.449481, -0.244148], "yaw": 0.192549, "pitch": -0.0213875, "distance": 4.1044776, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 5.25,
+            "interpolation": "linear",
+            "pose": {"target": [0.001481, 0.493519, -0.256019], "yaw": 0.2122537, "pitch": -0.021932, "distance": 4.0532095, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          },
+          {
+            "time": 5.5,
+            "interpolation": "linear",
+            "pose": {"target": [0.0, 0.51, -0.26], "yaw": 0.2197436, "pitch": -0.0222897, "distance": 4.0380812, "projection": "perspective", "orthographic_depth": 0, "fov_y_degrees": 54}
+          }
+        ]
+      }
+    }
+  },
+  "hdr": {
+    "exposure_ev": -0.5,
+    "sun_intensity": 0.18,
+    "shadow_cascades": {
+      "split_depth": 8,
+      "blend_width": 3,
+      "far_depth": 25
+    },
+    "ambient_occlusion": {
+      "radius": 0.42,
+      "intensity": 1.15
+    },
+    "environment": "courtyard",
+    "fog": {
+      "near": 7.5,
+      "far": 22,
+      "color": [0.027, 0.073, 0.165],
+      "strength": 0.52
+    },
+    "sun_direction": [0.42, 0.65, -0.63],
+    "environment_intensity": 0.22,
+    "local_lights": [
+      {"name": "Outer lanterns", "position": [0.86, 0.14, 9.9], "color": [1, 0.406, 0.115], "intensity": 8, "range": 3.65},
+      {"name": "Gallery lanterns", "position": [-0.86, 0.14, 7.3], "color": [1, 0.406, 0.115], "intensity": 8, "range": 3.65},
+      {"name": "Inner lanterns", "position": [0.86, 0.14, 4.7], "color": [1, 0.406, 0.115], "intensity": 8, "range": 3.65},
+      {"name": "Dial key", "position": [-1.28, 1.22, 1.28], "color": [1, 0.406, 0.115], "intensity": 13, "range": 4.6, "casts_shadows": true},
+      {
+        "name": "Moon rim",
+        "position": [2.1, 3.8, 0.85],
+        "color": [0.16, 0.58, 1],
+        "intensity": 90,
+        "range": 7,
+        "casts_shadows": true,
+        "spot": {"direction": [-0.24, -1, -0.28], "inner_degrees": 20, "outer_degrees": 38}
+      },
+      {"name": "Jade halo", "position": [-2.38, 1.14, -2.16], "color": [0.09, 0.92, 0.78], "intensity": 13, "range": 4.3},
+      {"name": "Arrival", "position": [0, 0.36, 12.7], "color": [0.17, 0.54, 1], "intensity": 5, "range": 3.8},
+      {"name": "Portal wash", "position": [0, 1.85, 11.36], "color": [1, 0.57, 0.25], "intensity": 6, "range": 3.35}
+    ],
+    "bloom": {
+      "threshold": 0.72,
+      "intensity": 0.21
+    }
+  },
+  "geometry": {
+    "type": "entities",
+    "entities": [
+      {"id": "dais", "name": "Observatory terrace"},
+      {"id": "dial", "name": "Meridian dial", "transform": {"translation": [0, 0.69, -0.26]}},
+      {"id": "inclined", "name": "Inclined scale", "parent": "dial", "transform": {"rotation_degrees": [0, 55, -24]}},
+      {"id": "sector-01", "name": "Hour 01", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 330]}},
+      {"id": "sector-02", "name": "Hour 02", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 300]}},
+      {"id": "sector-03", "name": "Hour 03", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 270]}},
+      {"id": "sector-04", "name": "Hour 04", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 240]}},
+      {"id": "sector-05", "name": "Hour 05", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 210]}},
+      {"id": "sector-06", "name": "Hour 06", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 180]}},
+      {"id": "sector-07", "name": "Hour 07", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 150]}},
+      {"id": "sector-08", "name": "Hour 08", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 120]}},
+      {"id": "sector-09", "name": "Hour 09", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 90]}},
+      {"id": "sector-10", "name": "Hour 10", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 60]}},
+      {"id": "sector-11", "name": "Hour 11", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 30]}},
+      {"id": "sector-12", "name": "Hour 12", "parent": "dial", "transform": {"rotation_degrees": [0, 0, 0]}},
+      {"id": "vernier-01", "name": "Graduation 01", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 330]}},
+      {"id": "vernier-02", "name": "Graduation 02", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 300]}},
+      {"id": "vernier-03", "name": "Graduation 03", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 270]}},
+      {"id": "vernier-04", "name": "Graduation 04", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 240]}},
+      {"id": "vernier-05", "name": "Graduation 05", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 210]}},
+      {"id": "vernier-06", "name": "Graduation 06", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 180]}},
+      {"id": "vernier-07", "name": "Graduation 07", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 150]}},
+      {"id": "vernier-08", "name": "Graduation 08", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 120]}},
+      {"id": "vernier-09", "name": "Graduation 09", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 90]}},
+      {"id": "vernier-10", "name": "Graduation 10", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 60]}},
+      {"id": "vernier-11", "name": "Graduation 11", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 30]}},
+      {"id": "vernier-12", "name": "Graduation 12", "parent": "inclined", "transform": {"rotation_degrees": [0, 0, 0]}},
+      {"id": "west-rear", "name": "West rear pillar", "transform": {"translation": [-2.34, -1.09, -1.29], "scale": [1, 1.29, 1]}},
+      {"id": "west-middle", "name": "West middle pillar", "transform": {"translation": [-2.34, -1.09, -0.33], "scale": [1, 0.89, 1]}},
+      {"id": "west-front", "name": "West front pillar", "transform": {"translation": [-2.34, -1.09, 0.63], "scale": [1, 0.48, 1]}},
+      {"id": "east-rear", "name": "East rear pillar", "transform": {"translation": [2.34, -1.09, -1.29], "scale": [1, 1.29, 1]}},
+      {"id": "east-middle", "name": "East middle pillar", "transform": {"translation": [2.34, -1.09, -0.33], "scale": [1, 0.89, 1]}},
+      {"id": "east-front", "name": "East front pillar", "transform": {"translation": [2.34, -1.09, 0.63], "scale": [1, 0.48, 1]}},
+      {"id": "bridge", "name": "Bridge", "transform": {"translation": [0, 0, 0]}},
+      {"id": "skyline", "name": "Skyline", "transform": {"translation": [0, 0, 0]}},
+      {"id": "outer", "name": "Outer", "transform": {"translation": [0, 0, 9.9]}},
+      {"id": "middle-arch", "name": "Middle Arch", "transform": {"translation": [0, 0, 7.3]}},
+      {"id": "inner", "name": "Inner", "transform": {"translation": [0, 0, 4.7]}}
+    ],
+    "prefab_instances": [
+      {"anchor": "dais", "prefab": "meridian-dais"},
+      {"anchor": "sector-01", "prefab": "meridian-sector"},
+      {"anchor": "sector-02", "prefab": "meridian-sector"},
+      {"anchor": "sector-03", "prefab": "meridian-sector"},
+      {"anchor": "sector-04", "prefab": "meridian-sector"},
+      {"anchor": "sector-05", "prefab": "meridian-sector"},
+      {"anchor": "sector-06", "prefab": "meridian-sector"},
+      {"anchor": "sector-07", "prefab": "meridian-sector"},
+      {"anchor": "sector-08", "prefab": "meridian-sector"},
+      {"anchor": "sector-09", "prefab": "meridian-sector"},
+      {"anchor": "sector-10", "prefab": "meridian-sector"},
+      {"anchor": "sector-11", "prefab": "meridian-sector"},
+      {"anchor": "sector-12", "prefab": "meridian-sector"},
+      {"anchor": "vernier-01", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-02", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-03", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-04", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-05", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-06", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-07", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-08", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-09", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-10", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-11", "prefab": "meridian-vernier"},
+      {"anchor": "vernier-12", "prefab": "meridian-vernier"},
+      {"anchor": "west-rear", "prefab": "meridian-pier"},
+      {"anchor": "west-middle", "prefab": "meridian-pier"},
+      {"anchor": "west-front", "prefab": "meridian-pier"},
+      {"anchor": "east-rear", "prefab": "meridian-pier"},
+      {"anchor": "east-middle", "prefab": "meridian-pier"},
+      {"anchor": "east-front", "prefab": "meridian-pier"},
+      {"anchor": "bridge", "prefab": "meridian-causeway"},
+      {"anchor": "skyline", "prefab": "meridian-horizon"},
+      {"anchor": "outer", "prefab": "meridian-arch"},
+      {"anchor": "middle-arch", "prefab": "meridian-arch"},
+      {"anchor": "inner", "prefab": "meridian-arch"}
+    ]
+  }
+}

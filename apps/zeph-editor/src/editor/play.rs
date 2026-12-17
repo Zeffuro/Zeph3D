@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -21,6 +20,9 @@ mod audio;
 mod hierarchy;
 mod positions;
 mod recording;
+mod script_faults;
+#[cfg(feature = "wasm")]
+pub(super) use script_faults::RestartPoint;
 mod ui_actions;
 mod view_input;
 
@@ -43,6 +45,7 @@ pub(super) enum Command {
     Start,
     StartRecording,
     StartUiTest,
+    RestartScripts,
     Pause,
     Resume,
     Step,
@@ -97,7 +100,7 @@ pub(super) struct Session {
     pub(super) input: Option<super::input::RuntimeInput>,
     camera_drag: Option<Box<view_input::CameraDrag>>,
     recording: Option<recording::Capture>,
-    reported_script_faults: HashSet<String>,
+    script_faults: script_faults::Faults,
 }
 
 impl Play {
@@ -122,6 +125,8 @@ impl Play {
             "recording": self.session.as_ref().is_some_and(|session| session.recording.is_some()),
             "recording_error": self.session.as_ref().and_then(|session| session.recording.as_ref()?.error.as_ref()),
             "last_recording": self.last_recording.as_ref().map(recording::summary),
+            "script_fault_count": self.session.as_ref().map_or(0, |s| s.script_faults.count()),
+            "script_faults": self.session.as_ref().map_or(&[][..], |s| s.script_faults.entries()),
         })
     }
 }
@@ -136,7 +141,15 @@ impl Session {
     }
 
     fn new(project: &Project, scene: usize, ui_test: Option<PreviewSettings>) -> Result<Self> {
-        let mut renderer = SceneRenderer::new(project, scene)?;
+        Self::from_renderer(project, scene, ui_test, SceneRenderer::new(project, scene)?)
+    }
+
+    fn from_renderer(
+        project: &Project,
+        scene: usize,
+        ui_test: Option<PreviewSettings>,
+        mut renderer: SceneRenderer,
+    ) -> Result<Self> {
         let mut input = renderer
             .supports_action_replay(project)
             .then(|| {
@@ -174,7 +187,7 @@ impl Session {
             instance: NEXT_PLAY_SESSION.fetch_add(1, Ordering::Relaxed),
             position_dialog: None,
             recording: None,
-            reported_script_faults: HashSet::new(),
+            script_faults: Default::default(),
             input,
             camera_drag: None,
         })
@@ -193,7 +206,12 @@ impl Session {
         [extent.width as f32, extent.height as f32]
     }
 
-    fn advance(&mut self, project: &Project, steps: u32) -> Result<()> {
+    fn advance(
+        &mut self,
+        project: &Project,
+        steps: u32,
+        profiler: &mut super::profiler::Profiler,
+    ) -> Result<()> {
         self.collect_menu_input();
         let final_tick = self
             .tick
@@ -209,6 +227,8 @@ impl Session {
             self.renderer
                 .frame_at_current_pose(project, Extent::default(), tick_time(tick))?;
             self.tick = tick;
+            // A spawned attachment can disappear on the next step of this batch.
+            self.note_script_faults(project, profiler);
             if let Some(frame) = frame {
                 self.record_step(frame);
             }
@@ -283,6 +303,9 @@ impl Editor {
     }
 
     pub(super) fn change_play(&mut self, command: Command) -> Result<()> {
+        if matches!(command, Command::RestartScripts) {
+            return self.restart_scripts();
+        }
         if matches!(
             command,
             Command::Start | Command::StartUiTest | Command::StartRecording
@@ -385,18 +408,22 @@ impl Editor {
                 }
                 let session = self.play.session.as_mut().expect("active play session");
                 if !menu_owns_tick
-                    && let Err(error) = session.advance(self.session.project(), steps)
+                    && let Err(error) =
+                        session.advance(self.session.project(), steps, &mut self.profiler)
                 {
                     self.fail_play();
                     return Err(error).context("Advance play");
                 }
                 self.preview_pending = true;
             }
-            Command::Start | Command::StartUiTest | Command::StartRecording | Command::Stop => {
+            Command::Start
+            | Command::StartUiTest
+            | Command::StartRecording
+            | Command::RestartScripts
+            | Command::Stop => {
                 unreachable!()
             }
         }
-        self.note_play_script_faults();
         self.sync_play_audio();
         Ok(())
     }
@@ -437,69 +464,12 @@ impl Editor {
         }
         let (steps, delay) = session.due(Instant::now());
         if steps > 0 {
-            session.advance(self.session.project(), steps)?;
+            session.advance(self.session.project(), steps, &mut self.profiler)?;
             self.preview_pending = true;
         }
-        self.note_play_script_faults();
         self.sync_play_audio();
         ctx.request_repaint_after(delay);
         Ok(())
-    }
-
-    fn note_play_script_faults(&mut self) {
-        let Some(play) = self.play.session.as_mut() else {
-            return;
-        };
-        let scene = &self.session.project().scenes[play.scene];
-        let faults = play
-            .renderer
-            .entity_script_faults()
-            .map(|(entity, fault)| {
-                (
-                    "Luau",
-                    zeph_render::components::LUAU_SCRIPT_ID,
-                    entity,
-                    fault,
-                )
-            })
-            .chain(play.renderer.entity_wasm_faults().map(|(entity, fault)| {
-                (
-                    "Rust",
-                    zeph_render::components::WASM_SCRIPT_ID,
-                    entity,
-                    fault,
-                )
-            }));
-        for (language, component, entity, fault) in faults {
-            if play.reported_script_faults.contains(entity) {
-                continue;
-            }
-            play.reported_script_faults.insert(entity.to_owned());
-            let script = scene
-                .entities()
-                .and_then(|scene| {
-                    scene
-                        .entities
-                        .iter()
-                        .find(|candidate| candidate.id == entity)
-                })
-                .and_then(|entity| entity.components.get(component))
-                .and_then(|record| record.fields().get("source"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(|id| zeph_asset::AssetId::parse(id).ok());
-            use super::profiler::{LogLocation, LogTarget};
-            let location = LogTarget::Entity(LogLocation {
-                scene: scene.id.clone(),
-                entity: entity.to_owned(),
-            });
-            let source = script
-                .as_ref()
-                .map_or_else(String::new, |id| format!(" ({id})"));
-            self.profiler.note_linked_error(
-                &format!("{language} Script on {entity:?}{source}: {fault}"),
-                std::iter::once(location).chain(script.map(LogTarget::Script)),
-            );
-        }
     }
 
     pub(super) fn inspect_runtime_ui(&mut self) -> Result<Value> {

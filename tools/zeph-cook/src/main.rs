@@ -10,6 +10,8 @@ mod gltf_skin;
 mod gltf_source;
 mod gltf_uv;
 mod image_source;
+mod mesh_import;
+mod mesh_texture;
 mod preflight;
 mod rgba_ktx;
 mod texture;
@@ -31,7 +33,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>]\n  zeph-cook texture <source.png|source.jpg|source.jpeg|source.ktx2> <asset-id> <output.zasset> [--linear] [--ktx <executable>]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook font <source.ttf|source.otf> <font-id> <output.zasset>\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook bind-clips <donor.gltf|donor.glb|donor.zasset> <asset-id> <output.zasset> --target <target.zasset>\n  zeph-cook bind-clips <donor.zasset> <asset-id> <output.zasset> --target <target.zasset> --retarget <mapping.json>\n  zeph-cook environment <source.hdr|source.png|source.jpg> <asset-id> <output.zasset>\n\nTexture options:\n  --linear uses linear instead of sRGB for PNG or JPEG.\n  --ktx (or KTX) selects UASTC encoding for PNG. PNG and JPEG otherwise use built-in RGBA8.";
+    const HELP: &str = "Usage:\n  zeph-cook mesh <source.gltf|source.glb> <asset-id> <output.zasset> [--lods] [--shared-textures <assets directory>] [--texture-encoding auto|rgba8|balanced|uastc|etc1s] [--ktx <executable>]\n  zeph-cook texture <source.png|source.jpg|source.jpeg|source.ktx2> <asset-id> <output.zasset> [--linear] [--ktx <executable>]\n  zeph-cook ui-font <bitmap-font.png> <asset-id> <output.zasset> [--ktx <executable>]\n  zeph-cook font <source.ttf|source.otf> <font-id> <output.zasset>\n  zeph-cook anim <source.json|source.gltf|source.glb> <asset-id> <output.zasset>\n  zeph-cook bind-clips <donor.gltf|donor.glb|donor.zasset> <asset-id> <output.zasset> --target <target.zasset>\n  zeph-cook bind-clips <donor.zasset> <asset-id> <output.zasset> --target <target.zasset> --retarget <mapping.json>\n  zeph-cook environment <source.hdr|source.png|source.jpg> <asset-id> <output.zasset>\n\nMesh textures:\n  Auto compresses large block-aligned opaque color maps when KTX is available. Balanced compresses all color maps with UASTC and preserves linear data. UASTC and ETC1S compress all maps. The CLI defaults to RGBA8 unless --ktx is supplied.\n\nTexture options:\n  --linear uses linear instead of sRGB for PNG or JPEG.\n  --ktx (or KTX) selects UASTC encoding for PNG. PNG and JPEG otherwise use built-in RGBA8.";
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     if command.is_none() || command.as_deref().is_some_and(|arg| arg == "--help") {
@@ -57,24 +59,27 @@ fn run() -> Result<()> {
         Some("mesh") => {
             let mut lods = false;
             let mut shared = None;
+            let mut encoding = None;
+            let mut ktx = None;
             while let Some(flag) = args.next() {
                 match flag.to_str() {
                     Some("--lods") if !lods => lods = true,
+                    Some("--texture-encoding") if encoding.is_none() => {
+                        encoding = Some(args.next().context(HELP)?);
+                    }
+                    Some("--ktx") if ktx.is_none() => ktx = Some(args.next().context(HELP)?),
                     Some("--shared-textures") if shared.is_none() => {
                         shared = Some(PathBuf::from(args.next().context(HELP)?));
                     }
                     _ => anyhow::bail!("{HELP}"),
                 }
             }
-            match shared {
-                Some(root) => {
-                    let cache =
-                        std::env::var_os("ZEPH_COOK_SHARED_TEXTURE_CACHE").map(PathBuf::from);
-                    gltf_mesh::cook_shared(&source, &id, lods, &root, cache.as_deref())?
-                }
-                None if lods => gltf_mesh::cook_with_lods(&source, &id)?,
-                None => gltf_mesh::cook(&source, &id)?,
-            }
+            let textures = mesh_import::MeshTextures::new(encoding, ktx)?;
+            let cache = std::env::var_os("ZEPH_COOK_SHARED_TEXTURE_CACHE").map(PathBuf::from);
+            let shared = shared
+                .map(|root| gltf_shared_texture::SharedTextures::open(&root, cache.as_deref()))
+                .transpose()?;
+            gltf_mesh::cook_internal(&source, &id, lods, shared.as_ref(), &textures)?
         }
         Some("anim") => {
             ensure!(args.next().is_none(), "{HELP}");

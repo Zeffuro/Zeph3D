@@ -39,6 +39,18 @@ pub(crate) struct IndexedShadowWork {
     pub instances: usize,
 }
 
+impl super::Visibility {
+    pub(crate) fn directional_casters(&self, cascaded: bool) -> Option<[Option<&[u32]>; 2]> {
+        let near = self.shadows.casters.tile(0)?.source_slots;
+        let far = if cascaded {
+            self.shadows.casters.tile(1)?.source_slots
+        } else {
+            None
+        };
+        Some([near, far])
+    }
+}
+
 impl ShadowInstances {
     pub(super) fn release_static_local(&mut self) {
         self.static_local = Default::default();

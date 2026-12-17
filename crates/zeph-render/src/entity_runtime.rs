@@ -29,6 +29,33 @@ mod wasm_schema;
 pub(super) use prefab_instances::PrefabInstances;
 pub use wasm_schema::{pack_rust_script_properties, rust_script_properties};
 
+#[derive(Default)]
+pub(crate) struct ScriptSources {
+    #[cfg(any(feature = "luau", feature = "wasm"))]
+    directory: Option<zeph_asset::RuntimeAssetDir>,
+    #[cfg(feature = "luau")]
+    spawned_luau: HashMap<zeph_asset::AssetId, luau::Source>,
+    #[cfg(feature = "wasm")]
+    wasm: HashMap<zeph_asset::AssetId, wasm::Source>,
+    #[cfg(feature = "wasm")]
+    candidate: Option<(zeph_asset::AssetId, wasm::Source)>,
+}
+
+#[cfg(any(feature = "luau", feature = "wasm"))]
+fn script_directory<'a>(
+    project: &Project,
+    directory: &'a mut Option<zeph_asset::RuntimeAssetDir>,
+) -> Result<&'a zeph_asset::RuntimeAssetDir> {
+    if directory.is_none() {
+        let root = project
+            .cooked_asset_root
+            .as_deref()
+            .context("attached scripts require a project asset directory")?;
+        *directory = Some(zeph_asset::RuntimeAssetDir::open(root)?);
+    }
+    Ok(directory.as_ref().expect("opened script directory"))
+}
+
 #[cfg(any(feature = "luau", feature = "wasm"))]
 pub(super) fn configure_runtime_transform_writes<'a>(
     runtime: &mut Runtime,
@@ -53,8 +80,8 @@ pub(super) fn attach_runtime_components(
     scene: &EntityScene,
     ids: &HashMap<EntityId, String>,
     _definition: &crate::Scene,
-    _surfaces: &mut MeshSurfaces,
-    _skins: &mut EntitySkins,
+    _visuals: (&mut MeshSurfaces, &mut EntitySkins),
+    _sources: &mut ScriptSources,
 ) -> Result<PrefabInstances> {
     #[cfg(any(feature = "luau", feature = "wasm"))]
     let mut spawn_grants = spawn_prefabs::Grants::default();
@@ -72,10 +99,6 @@ pub(super) fn attach_runtime_components(
     }
     #[cfg(feature = "luau")]
     let mut scripts = HashMap::new();
-    #[cfg(feature = "wasm")]
-    let mut plugins = HashMap::new();
-    #[cfg(any(feature = "luau", feature = "wasm"))]
-    let mut script_directory = None;
     for entity in &scene.entities {
         let mut game = entity.components.game_components().peekable();
         let script = entity.components.active_luau();
@@ -98,21 +121,16 @@ pub(super) fn attach_runtime_components(
         if let Some(trail) = trail {
             runtime.insert_component(id, trail)?;
         }
-        #[cfg(any(feature = "luau", feature = "wasm"))]
-        if has_script && script_directory.is_none() {
-            let directory = _project
-                .cooked_asset_root
-                .as_deref()
-                .context("attached scripts require a project asset directory")?;
-            script_directory = Some(zeph_asset::RuntimeAssetDir::open(directory)?);
-        }
         #[cfg(feature = "luau")]
         if let Some((source, speed)) = script {
             let script = match scripts.entry(source) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(
-                    luau::Source::load(script_directory.as_ref().unwrap(), source)
-                        .with_context(|| format!("Luau Script on {:?} ({source})", entity.id))?,
+                    luau::Source::load(
+                        script_directory(_project, &mut _sources.directory)?,
+                        source,
+                    )
+                    .with_context(|| format!("Luau Script on {:?} ({source})", entity.id))?,
                 ),
             };
             script
@@ -121,18 +139,10 @@ pub(super) fn attach_runtime_components(
         }
         #[cfg(feature = "wasm")]
         if let Some(source) = plugin {
-            let mut attach = || -> Result<()> {
-                let module = match plugins.entry(source) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(wasm::Source::load(
-                        &_project.wasm_modules,
-                        script_directory.as_ref().unwrap(),
-                        source,
-                    )?),
-                };
-                module.attach(runtime, id, entity, source, &mut spawn_grants)
-            };
-            attach().with_context(|| format!("Rust Script on {:?} ({source})", entity.id))?;
+            _sources
+                .wasm(_project, source)
+                .and_then(|module| module.attach(runtime, id, entity, source, &mut spawn_grants))
+                .with_context(|| format!("Rust Script on {:?} ({source})", entity.id))?;
         }
     }
     #[cfg(any(feature = "luau", feature = "wasm"))]
@@ -149,10 +159,9 @@ pub(super) fn attach_runtime_components(
         runtime,
         _project,
         (_definition, scene),
-        (_surfaces, _skins),
+        _visuals,
         &mut installed,
-        #[cfg(feature = "wasm")]
-        plugins,
+        _sources,
     )?;
     #[cfg(not(any(feature = "luau", feature = "wasm")))]
     let instances = PrefabInstances::default();

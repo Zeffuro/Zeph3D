@@ -12,6 +12,7 @@ use crate::{
 
 pub struct SpawnedLuauRecipe {
     program: SpawnedProgram,
+    name: Arc<str>,
     speed: f32,
     fields: Option<DeclaredProperties>,
     needs_topology: bool,
@@ -27,6 +28,7 @@ impl SpawnedLuauRecipe {
         ensure!(speed.is_finite(), "Luau speed must be finite");
         let mut recipe = Self {
             program: SpawnedProgram::compile(name, &source)?,
+            name: Arc::from(name),
             speed,
             fields,
             needs_topology: false,
@@ -66,7 +68,8 @@ impl SpawnedLuauRecipe {
             references.configure(frame);
             Ok::<_, anyhow::Error>(references)
         })?;
-        let mut attachment = Attachment::new(entity, self.speed, script, true);
+        let mut attachment =
+            Attachment::new(entity, self.speed, script, Arc::clone(&self.name), true);
         attachment.references = references;
         Ok(attachment)
     }
@@ -102,15 +105,17 @@ impl EntityLuau {
         self.install(attachments, attachment);
     }
 
-    pub(crate) fn remove_spawned(&mut self, attachments: &mut Vec<Attachment>, entity: EntityId) {
-        if let Some(index) = attachments
+    pub(crate) fn remove_spawned(
+        &mut self,
+        attachments: &mut Vec<Attachment>,
+        entity: EntityId,
+    ) -> Option<Arc<super::ScriptFault>> {
+        let index = attachments
             .iter()
-            .position(|attachment| attachment.spawned && attachment.entity == entity)
-        {
-            let attachment = attachments.remove(index);
-            self.property_users -= usize::from(attachment.script.uses_entity_properties());
-            self.faults.remove(&entity);
-        }
+            .position(|attachment| attachment.spawned && attachment.entity == entity)?;
+        let attachment = attachments.remove(index);
+        self.property_users -= usize::from(attachment.script.uses_entity_properties());
+        self.faults.remove(&entity)
     }
 }
 

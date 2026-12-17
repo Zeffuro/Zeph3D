@@ -144,6 +144,8 @@ Select Checkpoint sparks under Checkpoint beacon in the Third Person template, o
 
 Select an entity and choose Add Component > Luau Script. Choose Create Script, name it, and select Create & Attach. Use Edit Script to open it in Scripts. Choose Save Source before pressing F5. Stop and restart Play after saving script changes.
 
+If an attachment fails during Play, open **Script errors** in the viewport or Scripts. Select the source link, fix the script and choose **Save Source**. **Restart Play** resets the current scene to tick zero and keeps it paused if you paused it. Other runtime changes are lost on a successful restart. If the scene cannot load, the current session stays open. For a Rust fault, pause Play, save your changes and choose **Rebuild & Restart** under that script in **Script errors**. Keep the scene paused at the same tick until the build finishes. Reopen **Script errors** to cancel a running build or check a failure. Select a compiler location to open the corresponding source line. If you have changed the file since that build, rebuild to refresh the locations. The editor checks the replacement scene before publishing the new module. **Restart Play** on its own uses the last built module.
+
 Scripts > New Script creates an unattached file. Desktop builds with bundled Luau Tools start them automatically when you open a Luau file. Use Ctrl+Space for suggestions and Problems for diagnostics. In a source build, use Enable Luau Tools after putting luau-lsp on PATH.
 
 ## Write gameplay in Rust

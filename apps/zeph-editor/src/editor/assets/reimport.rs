@@ -15,7 +15,7 @@ use super::{
     BrowserKind, ImportRequest, import,
     index::{self, DependencyState, Index},
     jobs::{JobProgress, check_regular, project_root},
-    source,
+    source, texture_policy,
     watch::Changes,
 };
 
@@ -143,6 +143,7 @@ pub(super) fn plan(index: &Index, path: &Path) -> Vec<AffectedAsset> {
 }
 
 pub(super) struct StagedReimport {
+    texture_settings: Option<texture_policy::Project>,
     root: PathBuf,
     tree: tree::StagedTree,
     inputs: BTreeMap<PathBuf, ContentHash>,
@@ -183,6 +184,9 @@ impl StagedReimport {
                 "Cooked asset {} changed during reimport. Retry.",
                 path.display()
             );
+        }
+        if let Some(project) = &self.texture_settings {
+            project.verify()?;
         }
         self.report.retained_backup = self.tree.install(&self.root, &progress)?;
         Ok(self.report)
@@ -263,13 +267,15 @@ fn stage_candidates(
     let mut replacements = BTreeSet::new();
     let mut original = BTreeMap::new();
     let mut staged = Vec::with_capacity(candidates.len());
-    let share_textures = candidates
+    let mesh_count = candidates
         .iter()
         .filter(|item| index.files[item.row].kind == BrowserKind::Mesh)
         .take(2)
-        .count()
-        == 2;
-    let batch = (cooker.is_none() && share_textures)
+        .count();
+    let texture_settings = (mesh_count != 0)
+        .then(|| texture_policy::Project::load(&root))
+        .transpose()?;
+    let batch = (cooker.is_none() && mesh_count == 2)
         .then(|| import::CookBatch::new(&root))
         .transpose()?;
     for item in candidates {
@@ -307,6 +313,10 @@ fn stage_candidates(
                 id: item.id.clone(),
                 cooker: cooker.clone(),
                 mesh_lods,
+                texture_encoding: texture_settings
+                    .as_ref()
+                    .filter(|_| kind == BrowserKind::Mesh)
+                    .map(|project| project.reimport(&item.id)),
             },
             batch.as_ref(),
             progress,
@@ -400,6 +410,7 @@ fn stage_candidates(
         ReimportSources::Batch(sources) => (None, sources),
     };
     Ok(StagedReimport {
+        texture_settings,
         root,
         tree,
         inputs,

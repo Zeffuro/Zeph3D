@@ -6,6 +6,27 @@ use zeph_scene::{DrawInstance, EntityId};
 
 use crate::{EntityScene, picking::AuthoredGeometry};
 
+impl super::SceneRenderer {
+    pub fn camera_auto_capture(&self, project: &crate::Project) -> bool {
+        self.character.as_ref().is_some_and(|character| {
+            let look = character.camera().config().look;
+            look.perspective == CameraPerspective::FirstPerson
+                && look.auto_capture
+                && !character.locks_camera_input()
+                && project.scenes[self.scene].play_camera_view().is_none()
+        })
+    }
+
+    pub fn sample_live_camera(&mut self, elapsed: Option<std::time::Duration>) {
+        if let Some(character) = &mut self.character {
+            character.set_live_fraction(elapsed.map(|time| {
+                let phase = time.as_nanos() * u128::from(zeph_scene::FIXED_HZ);
+                (phase % 1_000_000_000) as f32 / 1_000_000_000.0
+            }));
+        }
+    }
+}
+
 pub(super) fn hidden_entities(
     scene: &EntityScene,
     geometry: &AuthoredGeometry,

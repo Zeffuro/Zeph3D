@@ -324,6 +324,11 @@ fn sequential_batch_keeps_a_successful_package_when_the_next_target_fails() -> R
             text.contains(&"Batch finished with failures (1 succeeded, 1 failed)"),
             "{text:?}"
         );
+        assert!(text.contains(&"Last batch"), "{text:?}");
+        assert!(
+            !text.iter().any(|label| label.starts_with("Last export")),
+            "{text:?}"
+        );
         assert!(!text.contains(&"Export complete"), "{text:?}");
     }
     Ok(())

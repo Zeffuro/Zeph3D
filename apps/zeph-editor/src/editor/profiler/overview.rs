@@ -13,7 +13,7 @@ impl Profiler {
         ui: &mut egui::Ui,
         availability: Availability,
         compact: bool,
-    ) {
+    ) -> Option<u64> {
         let summary = self.summary();
         let cpu = |ui: &mut egui::Ui| {
             timing(
@@ -24,12 +24,13 @@ impl Profiler {
                 compact,
                 History {
                     samples: &self.samples,
+                    pinned: self.pinned.as_ref().map(|s| s.id),
                     value: |sample| Some(sample.viewport_cpu_ns as f64),
                     scale: 1e6,
                     unit: "ms",
                     color: theme::accent(ui),
                 },
-            );
+            )
         };
         let gpu = |ui: &mut egui::Ui| {
             timing(
@@ -47,12 +48,13 @@ impl Profiler {
                 compact,
                 History {
                     samples: &self.samples,
+                    pinned: self.pinned.as_ref().map(|s| s.id),
                     value: |sample| sample.gpu_viewport_ns,
                     scale: 1e3,
                     unit: "µs",
                     color: theme::play(ui),
                 },
-            );
+            )
         };
         if compact {
             ui.horizontal_wrapped(|ui| {
@@ -60,9 +62,10 @@ impl Profiler {
                 ui.separator();
                 ui.horizontal(gpu);
             });
+            None
         } else {
-            cpu(ui);
-            gpu(ui);
+            let selected = cpu(ui);
+            selected.or(gpu(ui))
         }
     }
 }
@@ -74,7 +77,7 @@ fn timing(
     empty: &str,
     compact: bool,
     history: History<'_>,
-) {
+) -> Option<u64> {
     let heading = |ui: &mut egui::Ui| {
         ui.strong(title);
         if let Some(stats) = percentiles {
@@ -88,7 +91,7 @@ fn timing(
     };
     if compact {
         heading(ui);
-        return;
+        return None;
     }
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
@@ -98,14 +101,21 @@ fn timing(
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(heading);
             if let Some(stats) = percentiles {
-                history.plot(ui);
-                ui.weak(format!("{} samples", stats.count));
+                let selected = history.plot(ui);
+                ui.weak(format!(
+                    "{} samples · select a frame to pin it",
+                    stats.count
+                ));
+                return selected;
             }
-        });
+            None
+        })
+        .inner
 }
 
 struct History<'a> {
     samples: &'a VecDeque<Sample>,
+    pinned: Option<u64>,
     value: fn(&Sample) -> Option<f64>,
     scale: f64,
     unit: &'static str,
@@ -117,11 +127,11 @@ impl History<'_> {
         duration_text(ns, self.scale, self.unit)
     }
 
-    fn plot(&self, ui: &mut egui::Ui) {
+    fn plot(&self, ui: &mut egui::Ui) -> Option<u64> {
         let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::hover());
-        if !ui.is_rect_visible(rect) || rect.width() < 4.0 {
-            return;
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 58.0), egui::Sense::click());
+        if !ui.is_rect_visible(rect) || rect.width() <= 4.0 {
+            return None;
         }
         let painter = ui.painter_at(rect);
         let rect = rect.shrink(2.0);
@@ -159,6 +169,13 @@ impl History<'_> {
         };
         let mut points = Vec::new();
         for (index, sample) in self.samples.iter().enumerate() {
+            if self.pinned == Some(sample.id) {
+                painter.vline(
+                    point(index, 0.0).x,
+                    rect.y_range(),
+                    (1.0, ui.visuals().warn_fg_color),
+                );
+            }
             if let Some(ns) = (self.value)(sample) {
                 points.push(point(index, ns));
             } else {
@@ -177,11 +194,19 @@ impl History<'_> {
                     self.format(ns)
                 },
             );
-            response.on_hover_text(format!(
-                "Sample #{}, {duration}\nPlot range 0–{}",
-                sample.id,
-                self.format(peak),
-            ));
+            let clicked = super::selection::select_frame(&response);
+            response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!(
+                    "Sample #{}, {duration}\n{} · tick {} · {} draws\nPlot range 0–{}",
+                    sample.id,
+                    sample.scene,
+                    sample.tick,
+                    sample.submission.draw_calls,
+                    self.format(peak),
+                ));
+            return clicked.then_some(sample.id);
         }
+        None
     }
 }

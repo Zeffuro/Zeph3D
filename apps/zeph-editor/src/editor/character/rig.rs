@@ -407,6 +407,15 @@ fn camera_look_fields(ui: &mut egui::Ui, camera: &mut CameraRigConfig) {
     number(ui, "Maximum pitch (rad)", &mut camera.look.pitch_limits[1]);
     number(ui, "Starting pitch (rad)", &mut camera.pitch);
     number(ui, "Starting yaw (rad)", &mut camera.yaw);
+    if camera.look.perspective == CameraPerspective::FirstPerson {
+        camera_checkbox(ui, "Interpolate walking in player", &mut camera.look.interpolate_movement)
+            .on_hover_text("Blend position between physics updates. Adds up to one tick of movement delay. Mouse look stays direct.");
+        camera_checkbox(ui, "Lock mouse in player", &mut camera.look.auto_capture)
+            .on_hover_text("Hide and lock the mouse automatically during gameplay. Pause or switch windows to release it.");
+        if camera.look.auto_capture {
+            return;
+        }
+    }
     camera_checkbox(ui, "Capture pointer", &mut camera.look.capture_on_drag).on_hover_text(
         "Confine the gameplay pointer while you right-drag to look. Escape releases it.",
     );

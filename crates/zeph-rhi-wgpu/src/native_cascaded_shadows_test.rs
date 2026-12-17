@@ -132,6 +132,104 @@ fn native_single_map_directional_shadows_keep_terrain_clear_and_contact_shadows(
 
 #[test]
 #[ignore = "requires a native wgpu adapter"]
+fn native_cascaded_shadow_filters_resolve_subtexel_edges() -> Result<()> {
+    let _gpu = crate::NATIVE_GPU_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut offscreen = WgpuOffscreen::new_with_options(
+        Extent {
+            width: 64,
+            height: 64,
+        },
+        Options {
+            validation: true,
+            ..Default::default()
+        },
+    )?;
+    let quad = |end, z| {
+        let corners = [[-1.0, -1.0], [end, -1.0], [end, end], [-1.0, end]];
+        [0, 1, 2, 0, 2, 3].map(|i| LightingVertex {
+            position: [corners[i][0], corners[i][1], z],
+            normal: Vec3::Z.to_array(),
+            ..Default::default()
+        })
+    };
+    let vertices = [quad(1.0, 0.25), quad(0.0, 0.375)].concat();
+    // Hide the caster in the camera while its shadow covers the lower-left quadrant.
+    let mut camera = Mat4::IDENTITY.to_cols_array_2d();
+    camera[2][0] = 16.0;
+    camera[3][0] = -4.0;
+    // Eight screen pixels per shadow texel, independent of atlas resolution.
+    let scale = 8.0 / zeph_rhi::cascade_tile_size() as f32;
+    let light = Mat4::from_scale(Vec3::new(scale, scale, 1.0)).to_cols_array_2d();
+    for (depth, channel) in [(2.0, 1), (8.0, 2)] {
+        let mut render = |filter| -> Result<[[u8; 32]; 2]> {
+            let pixels = offscreen.draw_rgba8(Frame {
+                clear: [0.0, 0.0, 0.0, 1.0],
+                vertices: &[],
+                material_details: &[],
+                material_uvs: &[],
+                draws: &[],
+                lighting: Some(LightingFrame {
+                    vertices: &vertices,
+                    uniforms: LightingUniforms {
+                        camera_matrix: camera,
+                        light_matrix: light,
+                        eye: Vec3::Z.extend(1.0).to_array(),
+                        sun: Vec3::Z.extend(1.0).to_array(),
+                        settings: [0.0, 0.0, 11.0, 0.0],
+                        view_depth: [0.0, 0.0, -1.0, depth],
+                        shadow_cascades: ShadowCascadeUniform {
+                            far_matrix: light,
+                            depth: [3.0, 4.0, 9.0, 10.0],
+                            bias: [0.001, 0.001, filter, 0.0],
+                        },
+                        ..bytemuck::Zeroable::zeroed()
+                    },
+                    environment: None,
+                    radiance_3d: None,
+                    material_decals: None,
+                }),
+                project_surfaces: &[],
+                terrain: None,
+                radiance_2d: None,
+                visibility: None,
+            })?;
+            let sample = |x: usize, y: usize| pixels[4 * (64 * y + x) + channel];
+            Ok([
+                std::array::from_fn(|i| sample(16 + i, 48)),
+                std::array::from_fn(|i| sample(15, 47 - i)),
+            ])
+        };
+        let legacy = render(0.0)?;
+        let tent = render(1.0)?;
+        let bilinear = render(2.0)?;
+        assert_eq!(render(0.0)?, legacy);
+        for axis in 0..2 {
+            let dark = legacy[axis][0];
+            let lit = legacy[axis][31];
+            assert!(lit.saturating_sub(dark) > 35, "{depth} {axis}: {legacy:?}");
+            for (name, edge, margin, steps) in [
+                ("box", legacy[axis], 8, 3),
+                ("tent", tent[axis], 8, 17),
+                ("bilinear", bilinear[axis], 12, 9),
+            ] {
+                assert!(
+                    edge[..margin].iter().all(|&v| v == dark)
+                        && edge[32 - margin..].iter().all(|&v| v == lit)
+                        && edge.is_sorted()
+                        && edge.windows(2).filter(|p| p[0] != p[1]).count() == steps,
+                    "{name} depth {depth}, axis {axis}: {edge:?}"
+                );
+            }
+        }
+    }
+    println!("{}", offscreen.adapter_name());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native wgpu adapter"]
 fn native_cascaded_shadow_atlas_survives_scene_switch_and_viewport_resize() -> Result<()> {
     let _gpu = crate::NATIVE_GPU_TEST
         .lock()

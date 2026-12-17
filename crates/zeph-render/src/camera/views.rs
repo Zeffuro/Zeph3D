@@ -150,8 +150,15 @@ impl SceneCameras {
             !controller || self.motion.is_empty(),
             "Clear camera motion before adding a gameplay camera controller"
         );
-        if entities.character.is_some() {
+        if let Some(character) = &entities.character {
             self.validate_character_camera_modes(projection)?;
+            if character.resolved_facing() == crate::CharacterFacing::CameraYaw
+                && let Some(view) = self.play.as_deref().and_then(|id| self.find(id))
+                && self.motion(&view.id).is_none()
+                && let Some(mount) = view.attached_to.as_deref()
+            {
+                character.validate_camera_mount(entities, mount)?;
+            }
         }
         for view in &self.views {
             if let Some(id) = &view.attached_to {

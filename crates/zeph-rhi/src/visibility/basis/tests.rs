@@ -1,6 +1,20 @@
 use super::*;
 use crate::VisibilityInstance;
 
+#[test]
+fn basis_bounds_cover_rounded_corner_offsets() -> Result<()> {
+    let u = f32::EPSILON;
+    let basis = VisibilityBasis::from_columns([
+        [1.0 + u, 0.0, 0.0],
+        [0.5 * u, 1.0, 0.0],
+        [1.5 * u, 0.0, 1.0],
+    ])?;
+    let x = basis.offset([1.0; 3])[0];
+    assert_eq!(x, 1.0 + 4.0 * u);
+    assert!(x <= basis.half_extent());
+    Ok(())
+}
+
 fn pose(x: f32, half: f32) -> VisibilityInstance {
     VisibilityInstance {
         center_half_size: [x, 0.0, 0.0, half],

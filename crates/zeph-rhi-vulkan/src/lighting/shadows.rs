@@ -95,10 +95,20 @@ impl Shadows {
         frame: &LightingFrame<'_>,
     ) -> Result<()> {
         if frame.uses_cascaded_shadows() && self.cascades.is_none() {
+            let side = zeph_rhi::cascade_tile_size();
+            let limits = gpu.physical_limits();
+            anyhow::ensure!(
+                2 * side <= limits.max_framebuffer_width
+                    && side <= limits.max_framebuffer_height
+                    && side
+                        <= limits.max_viewport_dimensions[0].min(limits.max_viewport_dimensions[1])
+                    && (2 * side) as f32 <= limits.viewport_bounds_range[1],
+                "directional atlas exceeds adapter limit, use ZEPH_CASCADE_SIZE=1024"
+            );
             self.cascades = Some(ShadowTarget::new(
                 gpu,
                 bindings,
-                atlas_extent(SHADOW_SIZE, 2, 1),
+                atlas_extent(side, 2, 1),
                 GeometryPass::ShadowFar,
                 shadow_usage(),
             )?);
@@ -213,7 +223,8 @@ impl Lighting {
             } else {
                 0
             };
-            (self.shadows.directional(frame), 2, SHADOW_SIZE, tiles, 0)
+            let target = self.shadows.directional(frame);
+            (target, 2, target.extent.height, tiles, 0)
         };
         let uniform = [self.bindings.uniform];
         timer.start(slot);

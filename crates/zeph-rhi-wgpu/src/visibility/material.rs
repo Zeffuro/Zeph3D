@@ -5,7 +5,10 @@ use zeph_rhi::{
 };
 
 use crate::{
-    attachments::DEPTH_FORMAT, gpu_errors, render::coverage_color_writes, texture::Textures,
+    attachments::DEPTH_FORMAT,
+    gpu_errors,
+    render::coverage_color_writes,
+    texture::{Textures, material_runs},
     weighted,
 };
 
@@ -160,10 +163,7 @@ impl MaterialPipelines {
         if !draws.is_empty() {
             textures.detail_layout(device)?;
         }
-        for &draw in draws {
-            if !include_blend && draw.alpha == AlphaMode::Blend {
-                continue;
-            }
+        for draw in material_runs(draws, include_blend) {
             let (
                 [base, metal, normal, occlusion, emissive],
                 [base_sampler, metal_sampler, detail_samplers @ ..],

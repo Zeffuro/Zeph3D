@@ -79,8 +79,8 @@ end
             scene,
             &ids,
             definition,
-            &mut surfaces,
-            &mut skins,
+            (&mut surfaces, &mut skins),
+            &mut Default::default(),
         )?;
         assert!(instances.uses_movement_trails);
         let markers = |runtime: &Runtime| {

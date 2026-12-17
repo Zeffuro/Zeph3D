@@ -24,11 +24,13 @@ use super::{SurfaceKind, SurfaceRange};
 mod decals;
 mod deformation;
 mod indices;
+mod occlusion;
 mod pick;
 mod prefab;
 mod prefab_skin;
 mod reuse;
 mod rigid;
+mod rigid_batch;
 mod runtime_motion;
 mod shared;
 mod singleton;
@@ -86,6 +88,7 @@ pub(crate) struct AuthoredIndexed {
 
 pub(super) struct IndexedPick {
     pub(super) entity: EntityId,
+    cube: bool,
     slot: usize,
     pub(super) indices: Range<usize>,
     geometry_center: Vec3,
@@ -132,6 +135,8 @@ impl AuthoredIndexed {
             instances.len() <= MAX_RESIDENT_VISIBILITY_INSTANCES,
             "authored indexed scene supports up to {MAX_RESIDENT_VISIBILITY_INSTANCES} instances"
         );
+        let mut batch = rigid_batch::Batch::new(&reuse, project, authored_materials, instances);
+        let mut motion = batch.plan_cubes(instances, |id| (is_rotating(id), foliage(id)));
         let (previous, mut bake) = reuse.prepare(project, source_mesh_coordinates);
         let mut builder = Geometry {
             indices: indices::PackedIndices::new(previous.map(|batch| &batch.mesh)),
@@ -147,6 +152,8 @@ impl AuthoredIndexed {
         for instance in instances {
             let mut skin = None;
             let mut rigid_body = None;
+            let mut pose = None;
+            let mut foliage_settings = (None, None);
             let group = if let Visual::SkinnedEntity(binding) = instance.visual {
                 ensure!(
                     groups.len() < MAX_AUTHORED_GROUPS,
@@ -171,9 +178,15 @@ impl AuthoredIndexed {
             } else {
                 let shape = Shape::try_from(instance.visual)?;
                 let linear = Mat3::from_mat4(instance.transform);
-                let rotates = is_rotating(instance.entity);
+                let rotates;
+                (rotates, foliage_settings) = motion(instance);
+                let fixed = !rotates && matches!(foliage_settings, (None, None));
+                if fixed {
+                    pose = batch.place(shape, instance.transform, &groups);
+                }
+                let linear = pose.map_or(linear, |pose| pose.baked);
                 let key = (shape, basis_key(linear));
-                match by_geometry.entry((key, rotates.then_some(instance.entity))) {
+                let index = match by_geometry.entry((key, rotates.then_some(instance.entity))) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => {
                         ensure!(
@@ -213,24 +226,26 @@ impl AuthoredIndexed {
                         groups.push(group);
                         *entry.insert(index)
                     }
+                };
+                if fixed {
+                    batch.remember(shape, linear, index);
                 }
+                index
             };
             let geometry = &mut groups[group];
-            let center = instance.transform.w_axis.truncate() + geometry.center;
-            let half = Vec3::splat(geometry.half_size);
-            let (sway, distance) = if skin.is_none() {
-                foliage(instance.entity)
-            } else {
-                (None, None)
-            };
+            let (geometry_center, half_size) = pose
+                .map_or((geometry.center, geometry.half_size), |pose| {
+                    (pose.center, pose.half)
+                });
+            let center = instance.transform.w_axis.truncate() + geometry_center;
+            let (sway, distance) = foliage_settings;
             let sway_extent = sway.map_or(Vec3::ZERO, |sway| sway.amplitude().abs());
-            caster_bounds.include_instance(center, half + sway_extent)?;
+            caster_bounds.include_instance(center, Vec3::splat(half_size) + sway_extent)?;
             let placement = VisibilityInstance {
-                center_half_size: center.extend(geometry.half_size).to_array(),
+                center_half_size: center.extend(half_size).to_array(),
                 color: [1.0; 4],
             };
-            let local = geometry.instances.len();
-            geometry.instances.push(placement);
+            let local = batch.insert(geometry, group, placement, pose);
             if let Some(sway) = sway {
                 geometry.wind.push((local, sway));
             }
@@ -241,9 +256,10 @@ impl AuthoredIndexed {
                 group,
                 IndexedPick {
                     entity: instance.entity,
+                    cube: matches!(instance.visual, Visual::Cube),
                     slot: local,
                     indices: geometry.indices.clone(),
-                    geometry_center: geometry.center,
+                    geometry_center,
                     sway_extent,
                     skin,
                     rigid_body,
@@ -270,7 +286,6 @@ impl AuthoredIndexed {
             "authored indexed scene needs geometry"
         );
         let mut starts = Vec::with_capacity(groups.len());
-        let empty = groups.is_empty();
         let mut next = 0;
         let mut wind_slots = Vec::new();
         let mut distance_slots = Vec::new();
@@ -294,17 +309,7 @@ impl AuthoredIndexed {
                 group.instances
             })
             .collect();
-        let moving = !wind_slots.is_empty();
-        let instances = if moving {
-            ResidentVisibilityInstances::new_partitioned_authored_groups(
-                groups,
-                wind_slots.iter().map(|&(slot, _)| slot),
-            )?
-        } else if empty {
-            ResidentVisibilityInstances::empty_authored()
-        } else {
-            ResidentVisibilityInstances::new_authored_groups(groups)?
-        };
+        let instances = batch.finish(groups, &starts, &wind_slots)?;
         let instances = if distance_slots.is_empty() {
             instances
         } else {

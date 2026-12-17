@@ -3,6 +3,7 @@ const canvas = byId("game");
 const status = byId("status");
 const play = byId("play");
 const restart = byId("restart");
+const restore = byId("restore");
 const capture = byId("capture");
 const sound = byId("sound");
 
@@ -26,6 +27,9 @@ Object.defineProperty(window, "zephProbe", {get: () => structuredClone(report)})
 
 let guest;
 let renderer;
+let graphics;
+let graphicsAttempt = 0;
+let restoreFrom = null;
 let yaw = 0;
 let pitch = 0;
 let dragged = null;
@@ -36,7 +40,7 @@ let audioAttempt = 0;
 let pendingCue = false;
 let firstKeyMs = null;
 let movementPending = false;
-let framePending = false;
+let framePending = null;
 let previousFrame;
 let debt = 0;
 let savedFinishes = 0;
@@ -53,14 +57,25 @@ function fail(error) {
     const reason = report.gpu.at(-1)?.reason;
     let message = report.error;
     if (reason === "adapter_unavailable") message = "No WebGPU adapter is available in this browser session.";
-    if (reason === "device_lost") message = "The game lost its graphics device. Reload the page to try again.";
+    if (restoreFrom !== null) {
+        message = "Graphics could not restart. Your progress is still here. Try again.";
+    } else if (reason === "device_lost" && renderer) {
+        restoreFrom = report.state;
+        message = "Graphics connection lost. Restore graphics to continue.";
+    } else if (reason === "device_lost") {
+        message = "The game lost its graphics device. Reload the page to try again.";
+    }
     show(message, "blocked");
+    if (framePending !== null) cancelAnimationFrame(framePending);
+    framePending = null;
     playing = false;
-    pendingCue = false;
+    if (restoreFrom === null) pendingCue = false;
     audioAttempt++;
     releaseInput();
     play.hidden = restart.hidden = capture.hidden = sound.hidden = true;
     byId("instructions").hidden = true;
+    restore.hidden = restoreFrom === null;
+    if (!restore.hidden) restore.focus();
 }
 
 async function sha256(bytes) {
@@ -113,18 +128,68 @@ async function openRuntime(payload) {
         if (geometry.byteLength % 4) throw new Error("Invalid scene geometry.");
         const vertices = new Float32Array(geometry.byteLength / 4);
         for (let i = 0; i < vertices.length; i++) vertices[i] = geometry.getFloat32(i * 4, true);
-        renderer = await bindings.open_renderer(canvas, vertices, new Uint8Array(payload["texture.rgba"]),
-            ...scene.texture_size, (details) => {
-                const event = JSON.parse(details);
-                report.gpu.push(event);
-                if (event.stage === "blocked") fail(event.message);
-            });
+        graphics = {open: bindings.open_renderer, vertices, texture: new Uint8Array(payload["texture.rgba"]),
+            size: scene.texture_size};
+        await openGraphics();
         byId("title").textContent = scene.title;
         document.title = `${scene.title} | Zeph3D`;
         report.wasmGuestBytes = payload["guest.wasm"].byteLength;
         report.wasmRendererBytes = payload["renderer_bg.wasm"].byteLength;
     } finally {
         URL.revokeObjectURL(script);
+    }
+}
+
+async function openGraphics() {
+    const attempt = ++graphicsAttempt;
+    report.gpu = [];
+    const previous = renderer;
+    renderer = null;
+    previous?.free();
+    const {open, vertices, texture, size} = graphics;
+    renderer = await open(canvas, vertices, texture, ...size, details => {
+        // A retired device can still deliver a loss notification.
+        if (attempt !== graphicsAttempt || report.error !== null) return;
+        const event = JSON.parse(details);
+        report.gpu.push(event);
+        if (event.stage === "blocked") fail(event.message);
+    });
+}
+
+restore.addEventListener("click", async () => {
+    if (restoreFrom === null || report.state !== "blocked" || restore.disabled) return;
+    restore.disabled = restore.hidden = true;
+    report.error = null;
+    show("Restoring graphics…", "restoring");
+    try {
+        await openGraphics();
+        resumeFrames();
+    } catch (error) {
+        fail(error);
+    } finally {
+        restore.disabled = false;
+        if (!restore.hidden) restore.focus();
+    }
+});
+
+function finishRestore() {
+    const state = restoreFrom;
+    restoreFrom = null;
+    byId("instructions").hidden = false;
+    if (state === "playing") {
+        playing = true;
+        show(playingPrompt, "playing");
+        capture.hidden = !canvas.requestPointerLock;
+        canvas.focus();
+        unlockAudio();
+    } else if (state === "finishing" || state === "finished") {
+        report.state = "finishing";
+        if (report.audio === "blocked") sound.hidden = false;
+        else if (audio) syncAudio();
+    } else {
+        show("Ready to play", "ready");
+        play.hidden = false;
+        play.focus();
     }
 }
 
@@ -203,7 +268,7 @@ function setAudioState(state) {
 }
 
 function syncAudio() {
-    if (report.error !== null || report.audio === "blocked") return;
+    if (report.error !== null || restoreFrom !== null || report.audio === "blocked") return;
     if (audio.state !== "running") {
         setAudioState("waiting");
         return;
@@ -367,17 +432,21 @@ window.addEventListener("keyup", (event) => { held.delete(event.code); });
 function resumeFrames() {
     previousFrame = undefined;
     debt = 0;
+    // A lost surface can stall animation callbacks until a new image is submitted.
+    if (report.state === "restoring" && renderer && !document.hidden && framePending === null) {
+        frame(performance.now());
+        return;
+    }
     requestFrame();
 }
 
 function requestFrame() {
-    if (framePending || !renderer || document.hidden || report.error !== null) return;
-    framePending = true;
-    requestAnimationFrame(frame);
+    if (framePending !== null || !renderer || document.hidden || report.error !== null) return;
+    framePending = requestAnimationFrame(frame);
 }
 
 function frame(now) {
-    framePending = false;
+    framePending = null;
     if (document.hidden || report.error !== null) return;
     try {
         if (playing) {
@@ -414,6 +483,7 @@ function frame(now) {
             movementPending = false;
         }
         report.position = position;
+        if (restoreFrom !== null) finishRestore();
         if (report.documentReadyMs === null) {
             report.documentReadyMs = performance.now();
             play.hidden = false;

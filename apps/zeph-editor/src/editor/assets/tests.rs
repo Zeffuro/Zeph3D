@@ -580,6 +580,7 @@ fn editor_import_with_real_cooker() -> Result<()> {
         id: id.clone(),
         cooker: Some(cooker),
         mesh_lods: false,
+        texture_encoding: None,
     };
     let output = root.path().join("assets").join(id.relative_path());
     browser.start_import(request.clone())?;
@@ -647,6 +648,7 @@ fn editor_import_with_real_cooker() -> Result<()> {
             id: AssetId::parse(id)?,
             cooker: request.cooker.clone(),
             mesh_lods: false,
+            texture_encoding: None,
         })?;
         settle(&mut other);
         let data = inspect(&other);
